@@ -9,7 +9,6 @@ import math
 import os
 import re
 import select
-import socket
 import subprocess
 import sys
 import tempfile
@@ -23,6 +22,9 @@ from types import SimpleNamespace
 import pytest
 from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponse, ClientSession, UnixConnector, web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given
+from hypothesis import settings as property_settings
+from hypothesis import strategies as st
 from tests.routing.routing_fakes import (
     OPEN_DEADLINE,
     ROUTER_HASH,
@@ -75,7 +77,6 @@ from reef.routing.manifest import RoutingSnapshot
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 
-
 SERVICE_HEADERS = {"Authorization": "Bearer service"}
 CONTROL_HEADERS = {"Authorization": "Bearer control"}
 
@@ -119,10 +120,6 @@ class ManagedClients:
         return await self.route(path).post(path, **options)
 
 
-def client_for(acceptance: RequestAcceptance) -> ManagedClients:
-    return ManagedClients(acceptance)
-
-
 def settings() -> LifecycleSettings:
     return LifecycleSettings("deployment", "generation", "control", "snapshot")
 
@@ -157,11 +154,14 @@ def test_admission_status_round_trips_after_every_open_close_sequence_and_replay
             assert parsed.stopping == (action == "stop")
 
 
-@pytest.mark.unit
-def test_control_is_exclusive_and_terminal_with_monotonic_revisions() -> None:
+@pytest.mark.property
+@property_settings(max_examples=12, deadline=None)
+@given(st.lists(st.tuples(st.sampled_from(["open", "close", "stop"]), st.integers(0, 10)), min_size=1, max_size=12))
+@example([("open", 0), ("open", 0), ("close", 0), ("close", 1), ("open", 0), ("stop", 2), ("open", 3), ("stop", 2)])
+def test_only_fresh_private_commands_change_admission_on_public_and_encoded_routes(history):
     async def run() -> None:
         acceptance = RequestAcceptance(settings(), PendingWrites())
-        client = client_for(acceptance)
+        client = ManagedClients(acceptance)
 
         async def ok(request: web.Request) -> web.Response:
             return web.json_response({"ok": True})
@@ -169,6 +169,14 @@ def test_control_is_exclusive_and_terminal_with_monotonic_revisions() -> None:
         client.app.router.add_post("/v1/chat/completions", ok)
         client.app.router.add_post("/reef/report", ok)
         client.app.router.add_get("/healthz", ok)
+        called = []
+
+        async def evaluation(request: web.Request) -> web.Response:
+            called.append(request.rel_url.raw_path)
+            return web.json_response({"active": acceptance.status()["active_requests"]})
+
+        client.app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", evaluation)
+        evaluation_path = URL("/reef/scenarios/s/%65valuation/v1/chat/completions", encoded=True)
         async with client:
             for token in (None, "service", "evaluation"):
                 headers = {} if token is None else {"Authorization": f"Bearer {token}"}
@@ -185,18 +193,36 @@ def test_control_is_exclusive_and_terminal_with_monotonic_revisions() -> None:
             assert response.status == 200
             response = await client.post("/v1/chat/completions", headers=SERVICE_HEADERS, json={})
             assert response.status == 503
-            for body, status in (
-                (command("open"), 200),
-                (command("open"), 200),
-                (command("close"), 409),
-                (command("close", 1), 200),
-                (command("open"), 409),
-                (command("stop", 2), 200),
-                (command("open", 3), 409),
-                (command("stop", 2), 200),
-            ):
-                response = await client.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=body)
-                assert response.status == status, body
+
+            assert (await client.post(evaluation_path, headers=SERVICE_HEADERS, json={})).status == 503
+            assert not called
+            latest, last, stopping = -1, None, False
+            expected_paths = []
+            for action, revision in [*history, ("stop", 11), ("open", 12)]:
+                # Equal revisions replay only the identical command. A stop permanently forbids reopening.
+                replay = (revision, action) == (latest, last)
+                fresh = revision > latest and not (stopping and action == "open")
+                response = await client.post(
+                    "/reef/lifecycle", headers=CONTROL_HEADERS, json=command(action, revision)
+                )
+                assert response.status == (200 if fresh or replay else 409)
+                if fresh:
+                    latest, last = revision, action
+                    stopping |= action == "stop"
+                state = await (await client.get("/reef/lifecycle", headers=CONTROL_HEADERS)).json()
+                assert (state["control_revision"], state["accepting"], state["stopping"]) == (
+                    latest,
+                    last == "open",
+                    stopping,
+                )
+                assert state == acceptance.status()
+                response = await client.post(evaluation_path, headers=SERVICE_HEADERS, json={})
+                if last == "open":
+                    assert response.status == 200 and (await response.json())["active"] == 1
+                    expected_paths.append("/reef/scenarios/s/%65valuation/v1/chat/completions")
+                else:
+                    assert response.status == 503
+                assert called == expected_paths
             response = await client.post("/reef/report", headers=SERVICE_HEADERS, json={})
             assert response.status == 503
             response = await client.get("/reef/lifecycle", headers=CONTROL_HEADERS)
@@ -208,24 +234,27 @@ def test_control_is_exclusive_and_terminal_with_monotonic_revisions() -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("action", ["close", "stop"])
-def test_an_admitted_upload_counts_toward_the_drain(action: str) -> None:
-    """Admission happens when the headers arrive; closing drains the upload, stopping refuses it at its end."""
-
+@pytest.mark.property
+@property_settings(max_examples=5, deadline=None)
+@given(st.sampled_from(["close", "stop"]), st.lists(st.integers(1, 18), min_size=1, max_size=4))
+@example("close", [9])
+@example("stop", [9])
+@example("close", [1, 5, 18])
+@example("stop", [1, 5, 18])
+def test_all_admitted_partial_uploads_drain_on_close_or_are_refused_at_stop(action, splits):
     async def run() -> None:
         acceptance = RequestAcceptance(settings(), PendingWrites())
         acceptance.control(command("open"))
-        client = client_for(acceptance)
-        body_started = asyncio.Event()
+        client = ManagedClients(acceptance)
+
         body_finish = asyncio.Event()
         calls = []
+        body = b'{"model":"student"}'
 
-        async def upload() -> AsyncIterator[bytes]:
-            yield b'{"model":'
-            body_started.set()
+        async def upload(split):
+            yield body[:split]
             await body_finish.wait()
-            yield b'"student"}'
+            yield body[split:]
 
         async def inference(request: web.Request) -> web.Response:
             calls.append(await read_object(request))
@@ -233,61 +262,53 @@ def test_an_admitted_upload_counts_toward_the_drain(action: str) -> None:
 
         client.app.router.add_post("/v1/chat/completions", inference)
         async with client:
-            request = asyncio.create_task(client.post("/v1/chat/completions", headers=SERVICE_HEADERS, data=upload()))
-            await body_started.wait()
+
+            pending = [
+                asyncio.create_task(client.post("/v1/chat/completions", headers=SERVICE_HEADERS, data=upload(split)))
+                for split in splits
+            ]
             async with asyncio.timeout(5):
-                while not acceptance.active:
+                while len(acceptance.active) != len(splits):
                     await asyncio.sleep(0.01)
             response = await client.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command(action, 1))
             assert response.status == 200
-            assert (await response.json())["active_requests"] == 1
+            assert (await response.json())["active_requests"] == len(splits)
+            assert (await client.post("/v1/chat/completions", headers=SERVICE_HEADERS, json={})).status == 503
+            assert not calls
             body_finish.set()
-            assert (await request).status == (200 if action == "close" else 503)
-            assert calls == ([{"model": "student"}] if action == "close" else [])
+            responses = await asyncio.wait_for(asyncio.gather(*pending), 5)
+            assert [response.status for response in responses] == [200 if action == "close" else 503] * len(splits)
+            assert calls == ([{"model": "student"}] * len(splits) if action == "close" else [])
             assert acceptance.status()["active_requests"] == 0
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_encoded_evaluation_path_uses_resolved_route_admission() -> None:
-    async def run() -> None:
-        acceptance = RequestAcceptance(settings(), PendingWrites())
-        client = client_for(acceptance)
-        called = []
-
-        async def evaluation(request: web.Request) -> web.Response:
-            called.append(request.rel_url.raw_path)
-            return web.json_response({"active": acceptance.status()["active_requests"]})
-
-        client.app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", evaluation)
-        path = URL("/reef/scenarios/s/%65valuation/v1/chat/completions", encoded=True)
-        async with client:
-            response = await client.post(path, headers=SERVICE_HEADERS, json={})
-            assert response.status == 503
-            assert not called
-            acceptance.control(command("open"))
-            response = await client.post(path, headers=SERVICE_HEADERS, json={})
-            assert response.status == 200
-            assert (await response.json())["active"] == 1
-            assert called == ["/reef/scenarios/s/%65valuation/v1/chat/completions"]
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_unexpected_handler_error_returns_500_instead_of_connection_reset() -> None:
+@pytest.mark.integration
+def test_errors_before_and_after_headers_release_admission_for_the_next_request():
     async def run() -> None:
         acceptance = RequestAcceptance(settings(), PendingWrites())
         acceptance.control(command("open"))
-        client = client_for(acceptance)
+        client = ManagedClients(acceptance)
 
-        async def fail(request: web.Request) -> web.Response:
-            raise RuntimeError("deliberate handler failure")
+        async def infer(request: web.Request):
+            mode = (await request.json())["mode"]
+            if mode == "handler":
+                raise RuntimeError("deliberate handler failure")
+            if mode == "healthy":
+                return web.json_response({"ok": True})
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(b"data: partial\n\n")
+            raise RuntimeError("deliberate stream failure")
 
-        client.app.router.add_post("/v1/chat/completions", fail)
+        client.app.router.add_post("/v1/chat/completions", infer)
         async with client:
-            response = await client.post("/v1/chat/completions", headers=SERVICE_HEADERS, json={})
+
+            async def send(mode):
+                return await client.post("/v1/chat/completions", headers=SERVICE_HEADERS, json={"mode": mode})
+
+            response = await send("handler")
             assert response.status == 500
             assert "Internal Server Error" in await response.text()
             assert "deliberate" not in await response.text()
@@ -295,37 +316,73 @@ def test_unexpected_handler_error_returns_500_instead_of_connection_reset() -> N
             state = await client.get("/reef/lifecycle", headers=CONTROL_HEADERS)
             assert state.status == 200
 
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_unexpected_stream_error_does_not_send_a_successful_terminal_response() -> None:
-    async def run() -> None:
-        acceptance = RequestAcceptance(settings(), PendingWrites())
-        acceptance.control(command("open"))
-        client = client_for(acceptance)
-
-        async def fail(request: web.Request) -> web.StreamResponse:
-            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-            await response.prepare(request)
-            await response.write(b"data: partial\n\n")
-            raise RuntimeError("deliberate stream failure")
-
-        client.app.router.add_post("/v1/chat/completions", fail)
-        async with client:
-            response = await client.post("/v1/chat/completions", headers=SERVICE_HEADERS, json={})
+            response = await send("stream")
             assert response.status == 200
             with pytest.raises(ClientPayloadError):
                 await response.read()
             assert acceptance.status()["active_requests"] == 0
 
+            assert await (await send("healthy")).json() == {"ok": True}
+            assert (await (await client.get("/reef/lifecycle", headers=CONTROL_HEADERS)).json())[
+                "active_requests"
+            ] == 0
+
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@contextlib.asynccontextmanager
+async def routed_app(tmp_path: Path, inference, *, control_socket: Path | None = None):
+    """Serve provider requests and offer the routed app to either the test or the production HTTP runner."""
+    provider_app = web.Application()
+    provider_app.router.add_get("/v1/models", provider_models)
+    provider_app.router.add_post("/v1/chat/completions", inference)
+    async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
+        adapter = routing_adapter(tmp_path, str(provider.make_url("")))
+        dispatcher = stack.enter_context(routing_dispatcher(tmp_path))
+        router = await stack.enter_async_context(running_router(adapter.snapshot))
+        lifecycle = replace(
+            settings(),
+            snapshot_version=adapter.snapshot.version,
+            selection_token=SELECTION_TOKEN,
+            router_config_hash=ROUTER_HASH,
+            control_socket=str(control_socket) if control_socket else "",
+        )
+        app = create_app(
+            dispatcher,
+            tokens=SERVICE_TOKEN,
+            routing=adapter,
+            preview=router.settings,
+            lifecycle=lifecycle,
+            console_origins=["https://console.example"] if control_socket else [],
+        )
+        yield app, dispatcher, router
+
+
+@contextlib.asynccontextmanager
+async def completion_connection(host, port, body):
+    """Keep the raw HTTP connection accessible through a partial stream or an intentional disconnect."""
+    payload = json.dumps(body).encode()
+    headers = {
+        "Host": f"{host}:{port}",
+        "Content-Type": "application/json",
+        "Content-Length": str(len(payload)),
+        **routing_headers(),
+    }
+    request = "POST /v1/chat/completions HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        writer.write(request.encode() + payload)
+        await writer.drain()
+        yield reader
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", [ValueError, RecordConflictError, RuntimeError])
-def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
+def test_a_record_failure_truncates_one_stream_and_the_next_receipt_is_durable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
 ) -> None:
     """Error translation maps the first two to 400 and 409 inside admission; the third is unmapped."""
     appends: list[str] = []
@@ -342,52 +399,15 @@ def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
                 content_type="text/event-stream",
             )
 
-        provider_app = web.Application()
-        provider_app.router.add_get("/v1/models", provider_models)
-        provider_app.router.add_post("/v1/chat/completions", completion)
-        async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")))
-            dispatcher = dispatcher_stack.enter_context(routing_dispatcher(tmp_path))
-            stack.callback(dispatcher.close)
-            router = await stack.enter_async_context(running_router(adapter.snapshot))
-            lifecycle = LifecycleSettings(
-                "deployment",
-                "generation",
-                "control",
-                adapter.snapshot.version,
-                selection_token=SELECTION_TOKEN,
-                router_config_hash=ROUTER_HASH,
-            )
-            app = create_app(
-                dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings, lifecycle=lifecycle
-            )
+        async with routed_app(tmp_path, completion) as (app, dispatcher, _), TestServer(app) as server:
             acceptance = app[REQUEST_ACCEPTANCE]
             acceptance.control(command("open"))
-            server = await stack.enter_async_context(TestServer(app))
+            append = ItemRecordStore.append_result
             monkeypatch.setattr(ItemRecordStore, "append_result", fail_append)
-            payload = json.dumps({"model": "student", "messages": [{"role": "user", "content": "x"}], "stream": True})
-            headers = {
-                "Host": f"{server.host}:{server.port}",
-                "Content-Type": "application/json",
-                "Content-Length": str(len(payload)),
-                **routing_headers(),
-            }
-            reader, writer = await asyncio.open_connection(server.host, server.port)
-            try:
-                writer.write(
-                    (
-                        "POST /v1/chat/completions HTTP/1.1\r\n"
-                        + "".join(f"{name}: {value}\r\n" for name, value in headers.items())
-                        + "\r\n"
-                        + payload
-                    ).encode()
-                )
-                await writer.drain()
+            payload = {"model": "student", "messages": [{"role": "user", "content": "x"}], "stream": True}
+            async with completion_connection(server.host, server.port, payload) as reader:
                 # The connection is kept alive, so it ends only because Reef closes it after the failure.
                 raw = await asyncio.wait_for(reader.read(), 5)
-            finally:
-                writer.close()
-                await writer.wait_closed()
             async with asyncio.timeout(5):
                 while acceptance.active or acceptance.writes.tasks:
                     await asyncio.sleep(0.01)
@@ -400,131 +420,119 @@ def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
             assert len(appends) == expected_attempts and acceptance.writes.failed_count == 1
             assert dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding") == ()
 
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_drain_tracks_preclose_writes_and_late_inference_finalization_but_not_new_reports() -> None:
-    async def run() -> None:
-        writes = PendingWrites()
-        acceptance = RequestAcceptance(settings(), writes)
-        acceptance.control(command("open"))
-        old_report, inference, new_report = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-        async def blocked(event: asyncio.Event) -> None:
-            await event.wait()
-
-        before_close = asyncio.create_task(writes.run(blocked(old_report)))
-        await asyncio.sleep(0)
-        acceptance.control(command("close", 1))
-        context = INFERENCE_FINALIZATION.set(True)
-        after_close_inference = asyncio.create_task(writes.run(blocked(inference)))
-        INFERENCE_FINALIZATION.reset(context)
-        after_close_report = asyncio.create_task(writes.run(blocked(new_report)))
-        await asyncio.sleep(0)
-        try:
-            assert acceptance.status()["pending_writes"] == 3
-            assert acceptance.status()["drain_pending_writes"] == 2
-            acceptance.control(command("close", 2, cancel_active=True))
-            assert acceptance.status()["drain_pending_writes"] == 2
-            with pytest.raises(web.HTTPConflict):
-                acceptance.control(command("open", 3))
-            old_report.set()
-            await before_close
-            assert acceptance.status()["drain_pending_writes"] == 1
-            inference.set()
-            await after_close_inference
-            assert acceptance.status()["drain_pending_writes"] == 0
-            assert acceptance.status()["pending_writes"] == 1
-            acceptance.control(command("open", 3))
-            assert acceptance.accepting
-            acceptance.control(command("stop", 4))
-            assert acceptance.status()["drain_pending_writes"] == 1
-        finally:
-            old_report.set()
-            inference.set()
-            new_report.set()
-            await asyncio.gather(before_close, after_close_inference, after_close_report)
+            monkeypatch.setattr(ItemRecordStore, "append_result", append)
+            async with (
+                ClientSession() as client,
+                client.post(server.make_url("/v1/chat/completions"), headers=routing_headers(), json=payload) as reply,
+            ):
+                assert reply.status == 200
+                completed = await reply.read()
+                assert completed.count(b"[DONE]") == 1 and b'"reef"' in completed
+            (record,) = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
+            assert record.agent_record_id.encode() in completed
+            assert acceptance.writes.failed_count == 1
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_a_new_child_drains_earlier_writes_but_not_reports_that_start_while_it_waits() -> None:
-    async def run() -> None:
+@pytest.mark.property
+@property_settings(max_examples=15, deadline=None)
+@given(
+    st.sampled_from(["initial", "close", "policy-close", "policy-stop"]),
+    st.integers(1, 4),
+    st.lists(st.booleans(), min_size=1, max_size=6),
+    st.booleans(),
+)
+@example("initial", 1, [True, False], False)
+@example("close", 1, [True, False], False)
+@example("policy-close", 1, [False], True)
+@example("policy-stop", 1, [False], True)
+def test_a_drain_counts_the_preclose_prefix_and_late_inference_until_stop_counts_every_write(
+    boundary, early, late, reverse
+):
+    async def run():
         writes = PendingWrites()
-        earlier, inference, new_report = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        jobs = []
 
-        async def blocked(event: asyncio.Event) -> None:
-            await event.wait()
+        async def start(inference=False):
+            release = asyncio.Event()
+            context = INFERENCE_FINALIZATION.set(inference)
+            try:
+                job = asyncio.create_task(writes.run(release.wait()))
+            finally:
+                INFERENCE_FINALIZATION.reset(context)
+            jobs.append((release, job))
+            await asyncio.sleep(0)
 
-        before_construction = asyncio.create_task(writes.run(blocked(earlier)))
-        await asyncio.sleep(0)
-        acceptance = RequestAcceptance(settings(), writes)
-        context = INFERENCE_FINALIZATION.set(True)
-        finalizing = asyncio.create_task(writes.run(blocked(inference)))
-        INFERENCE_FINALIZATION.reset(context)
-        late_report = asyncio.create_task(writes.run(blocked(new_report)))
-        await asyncio.sleep(0)
-        try:
-            assert acceptance.status()["drain_pending_writes"] == 2
-            with pytest.raises(web.HTTPConflict):
-                acceptance.control(command("open"))
-            earlier.set()
-            inference.set()
-            await asyncio.gather(before_construction, finalizing)
-            # Only the report that started after construction is left, and it does not hold the first opening.
-            assert (acceptance.status()["pending_writes"], acceptance.status()["drain_pending_writes"]) == (1, 0)
+        if boundary != "initial":
+            acceptance = RequestAcceptance(
+                replace(settings(), router_config_hash=ROUTER_HASH), writes, publisher=ScriptedReadiness(0)
+            )
             acceptance.control(command("open"))
-            assert acceptance.accepting
-            acceptance.control(command("stop", 1))
-            assert acceptance.status()["drain_pending_writes"] == 1
-        finally:
-            earlier.set()
-            inference.set()
-            new_report.set()
-            await asyncio.gather(before_construction, finalizing, late_report)
+            if boundary.startswith("policy"):
+                acceptance.control(command("close_policy", 1))
+        for _ in range(early):
+            await start()
+        if boundary == "initial":
+            acceptance = RequestAcceptance(settings(), writes)
+        elif boundary == "close":
+            acceptance.control(command("close", 1))
+        else:
+            assert acceptance.status()["drain_pending_writes"] == 0
+            state = acceptance.control(command("stop" if boundary == "policy-stop" else "close", 2))
+            assert not state["policy_closed"] and state["drain_pending_writes"] == early
+            for action in ("open", "abort_policy"):
+                with pytest.raises(web.HTTPConflict):
+                    acceptance.control(command(action, 3, policy_close_revision=1))
+            with pytest.raises(web.HTTPConflict):
+                acceptance.control(command("close_policy", 3))
 
-    asyncio.run(run())
+        for inference in late:
+            await start(inference)
+        # Every writer before the cutoff blocks. Only inference can extend that set after a normal close.
+        blocking = [True] * early + [inference or boundary == "policy-stop" for inference in late]
+        order = [i for i, held in enumerate(blocking) if held]
+        if reverse:
+            order.reverse()
 
+        def check():
+            status = acceptance.status()
+            assert status["pending_writes"] == sum(not event.is_set() for event, _ in jobs)
+            assert status["drain_pending_writes"] == sum(blocking)
 
-@pytest.mark.unit
-def test_cancelled_record_write_is_retained_and_submitted_once() -> None:
-    async def run() -> None:
-        writes = PendingWrites()
-        started = threading.Event()
-        finish = threading.Event()
-        calls = []
-
-        def persist() -> str:
-            calls.append("write")
-            started.set()
-            if not finish.wait(timeout=5):
-                raise TimeoutError("test write was not released")
-            return "record"
-
-        task = asyncio.create_task(writes.run(asyncio.to_thread(persist)))
-        await asyncio.to_thread(started.wait, 5)
         try:
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
+            check()
+            if boundary == "close":
+                acceptance.control(command("close", 2, cancel_active=True))
+                check()
+            revision = 0 if boundary == "initial" else 3
+            for index in order:
+                with pytest.raises(web.HTTPConflict):
+                    acceptance.control(command("open", revision))
+                release, task = jobs[index]
+                release.set()
                 await task
-            assert len(writes.tasks) == 1
-            assert not await writes.wait(0.01)
-            assert calls == ["write"]
+                blocking[index] = False
+                check()
+            if boundary == "policy-stop":
+                with pytest.raises(web.HTTPConflict):
+                    acceptance.control(command("open", revision))
+            else:
+                acceptance.control(command("open", revision))
+                assert acceptance.accepting
+                acceptance.control(command("stop", revision + 1))
+                assert acceptance.status()["drain_pending_writes"] == late.count(False)
         finally:
-            finish.set()
-        assert await writes.wait(5)
-        assert len(writes.tasks) == 0
-        assert writes.failed_count == 0
+            for release, _ in jobs:
+                release.set()
+            await asyncio.gather(*(task for _, task in jobs))
+        assert not acceptance.accepting and acceptance.status()["pending_writes"] == 0
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_cancelled_scenario_initialization_remains_in_finalization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.integration
+def test_cancelled_callers_cannot_drop_or_duplicate_initialization_and_record_writes(tmp_path, monkeypatch):
     started = threading.Event()
     finish = threading.Event()
     dispatcher = routing_dispatcher(tmp_path)
@@ -540,23 +548,52 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
 
     monkeypatch.setattr(dispatcher.lifecycle.registry, "get_or_create", initialize)
 
-    async def run() -> None:
+    async def run():
         writes = PendingWrites()
+        acceptance = RequestAcceptance(settings(), writes)
+        acceptance.control(command("open"))
+        writing, release_write = threading.Event(), threading.Event()
+        calls = []
+
+        def persist():
+            calls.append("write")
+            writing.set()
+            if not release_write.wait(timeout=5):
+                raise TimeoutError("test write was not released")
+            return "record"
+
         service = RequestHandling(dispatcher, writes=writes)
         task = asyncio.create_task(
             service.routed.scenario({"x-reef-scenario": "coding"}, decision, "student-v1", create=True)
         )
-        await asyncio.to_thread(started.wait, 5)
+
+        record = asyncio.create_task(writes.run(asyncio.to_thread(persist)))
         try:
+            assert await asyncio.to_thread(started.wait, 5)
+            assert await asyncio.to_thread(writing.wait, 5)
+            acceptance.control(command("close", 1))
             task.cancel()
+            record.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            assert len(writes.tasks) == 1
+            with pytest.raises(asyncio.CancelledError):
+                await record
+            assert acceptance.status()["drain_pending_writes"] == len(writes.tasks) == 2
             assert not await writes.wait(0.01)
+            finish.set()
+            async with asyncio.timeout(5):
+                while len(writes.tasks) > 1:
+                    await asyncio.sleep(0.01)
+            assert dispatcher.lifecycle.registry.get_loaded("coding") is not None
+            assert len(writes.tasks) == 1 and not await writes.wait(0.01)
+            with pytest.raises(web.HTTPConflict):
+                acceptance.control(command("open", 2))
         finally:
             finish.set()
+            release_write.set()
         assert await writes.wait(5)
-        assert dispatcher.lifecycle.registry.get_loaded("coding") is not None
+        assert calls == ["write"] and not writes.tasks and writes.failed_count == 0
+        assert acceptance.control(command("open", 2))["accepting"]
 
     try:
         asyncio.run(run())
@@ -564,12 +601,12 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_forced_close_cancels_active_roots_but_not_finalization() -> None:
+@pytest.mark.integration
+def test_a_forced_close_cancels_only_the_root_and_reopens_after_finalization():
     async def run() -> None:
         acceptance = RequestAcceptance(settings(), PendingWrites())
         acceptance.control(command("open"))
-        client = client_for(acceptance)
+        client = ManagedClients(acceptance)
         started = asyncio.Event()
         finalization_started = asyncio.Event()
         finish = asyncio.Event()
@@ -598,11 +635,16 @@ def test_forced_close_cancels_active_roots_but_not_finalization() -> None:
             response = await client.get("/reef/lifecycle", headers=CONTROL_HEADERS)
             state = await response.json()
             assert state["pending_writes"] == state["drain_pending_writes"] == 1
+            blocked = await client.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("open", 2))
+            assert blocked.status == 409
+            assert acceptance.status()["control_revision"] == 1
             finish.set()
             with pytest.raises(ClientConnectionError):
                 await request
             assert await acceptance.writes.wait(1)
             assert acceptance.status()["forced_requests"] == 1
+            opened = await client.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("open", 2))
+            assert opened.status == 200 and (await opened.json())["accepting"]
 
     asyncio.run(run())
 
@@ -654,81 +696,9 @@ def test_only_positive_integer_sequences_admit_a_write(inference: bool) -> None:
             WriteAdmission(sequence, "no")
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("stream", [False, True])
-def test_managed_requests_keep_routing_records_and_refuse_record_imports(tmp_path: Path, stream: bool) -> None:
-    async def run() -> None:
-        async def inference(request: web.Request) -> web.Response:
-            if stream:
-                return web.Response(
-                    text='data: {"id":"chat","choices":[{"delta":{"content":"answer"}}]}\n\ndata: [DONE]\n\n',
-                    content_type="text/event-stream",
-                )
-            return web.json_response({"choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}]})
-
-        provider_app = web.Application()
-        provider_app.router.add_get("/v1/models", provider_models)
-        provider_app.router.add_post("/v1/chat/completions", inference)
-        async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")))
-            dispatcher = routing_dispatcher(tmp_path)
-            router = await stack.enter_async_context(running_router(adapter.snapshot))
-            configured = LifecycleSettings(
-                "deployment",
-                "generation",
-                "control",
-                adapter.snapshot.version,
-                selection_token=SELECTION_TOKEN,
-                router_config_hash=ROUTER_HASH,
-            )
-            app = create_app(
-                dispatcher,
-                tokens=SERVICE_TOKEN,
-                routing=adapter,
-                preview=router.settings,
-                lifecycle=configured,
-                console_origins=["https://console.example"],
-            )
-            try:
-                async with (
-                    TestClient(TestServer(app)) as client,
-                    TestClient(TestServer(app[CONTROL_APPLICATION])) as control,
-                ):
-                    unauthorized = await client.post("/v1/chat/completions", json={})
-                    assert unauthorized.status == 401
-                    opened = await control.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("open"))
-                    assert opened.status == 200, await opened.text()
-                    headers = routing_headers()
-                    response = await client.post(
-                        "/v1/chat/completions",
-                        headers=headers,
-                        json={"model": "auto", "messages": [{"role": "user", "content": "hello"}], "stream": stream},
-                    )
-                    assert response.status == 200, await response.text()
-                    await response.read()
-                    records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
-                    assert len(records) == 1
-                    assert records[0].payload["metadata"]["routing"]["execution_outcome"] == "completed"
-                    await control.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("close", 1))
-                    # A routed deployment serves no record import; reports stay open while closed.
-                    imported = {"agent_record_id": "imported", "request_type": "inference", "payload": {}}
-                    assert (await client.post("/reef/records", headers=headers, json=imported)).status == 404
-                    receipt = records[0].agent_record_id
-                    report = await client.post(
-                        "/reef/report", headers=headers, json={"score": 1, "references": [receipt]}
-                    )
-                    assert report.status == 200, await report.text()
-                    state = await (await control.get("/reef/lifecycle", headers=CONTROL_HEADERS)).json()
-                    assert state["active_requests"] == state["pending_writes"] == 0
-            finally:
-                dispatcher.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("cancel_on_disconnect", [False, True])
-def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path, cancel_on_disconnect: bool) -> None:
+def test_disconnect_finalization_and_a_fresh_completion_use_distinct_records(tmp_path, cancel_on_disconnect):
     async def run() -> None:
         started = asyncio.Event()
         finish = asyncio.Event()
@@ -738,58 +708,21 @@ def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path,
             await finish.wait()
             return web.json_response({"choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}]})
 
-        provider_app = web.Application()
-        provider_app.router.add_get("/v1/models", provider_models)
-        provider_app.router.add_post("/v1/chat/completions", inference)
-        async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")))
-            dispatcher = routing_dispatcher(tmp_path)
-            router = await stack.enter_async_context(running_router(adapter.snapshot))
-            app = create_app(
-                dispatcher,
-                tokens=SERVICE_TOKEN,
-                routing=adapter,
-                preview=router.settings,
-                lifecycle=LifecycleSettings(
-                    "deployment",
-                    "generation",
-                    "control",
-                    adapter.snapshot.version,
-                    selection_token=SELECTION_TOKEN,
-                    router_config_hash=ROUTER_HASH,
-                ),
-            )
+        async with routed_app(tmp_path, inference) as (app, dispatcher, _), contextlib.AsyncExitStack() as stack:
             # TestServer forces handler_cancellation=True. Use the production
             # AppRunner directly so both cancellation policies are exercised.
             runner = web.AppRunner(app, handler_cancellation=cancel_on_disconnect)
             await runner.setup()
-            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            listener.bind(("127.0.0.1", 0))
-            listener.listen()
+            listener = bind_listener("127.0.0.1", 0)
             host, port = listener.getsockname()
             await web.SockSite(runner, listener).start()
             control = await stack.enter_async_context(TestClient(TestServer(app[CONTROL_APPLICATION])))
             try:
                 opened = await control.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("open"))
                 assert opened.status == 200, await opened.text()
-                reader, writer = await asyncio.open_connection(host, port)
-                payload = json.dumps({"model": "auto", "messages": [{"role": "user", "content": "hello"}]}).encode()
-                headers = {
-                    "Host": f"{host}:{port}",
-                    "Content-Type": "application/json",
-                    "Content-Length": str(len(payload)),
-                    **routing_headers(),
-                }
-                request = (
-                    "POST /v1/chat/completions HTTP/1.1\r\n"
-                    + "".join(f"{name}: {value}\r\n" for name, value in headers.items())
-                    + "\r\n"
-                )
-                writer.write(request.encode() + payload)
-                await writer.drain()
-                await started.wait()
-                writer.close()
-                await writer.wait_closed()
+                payload = {"model": "auto", "messages": [{"role": "user", "content": "hello"}]}
+                async with completion_connection(host, port, payload) as reader:
+                    await asyncio.wait_for(started.wait(), 5)
                 # With cancellation, the provider stays blocked until Reef records the disconnect.
                 if not cancel_on_disconnect:
                     finish.set()
@@ -803,62 +736,50 @@ def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path,
                 expected = "cancelled" if cancel_on_disconnect else "completed"
                 assert records[0].payload["metadata"]["routing"]["execution_outcome"] == expected
                 await reader.read()
+                finish.set()
+                async with ClientSession() as client:
+                    response = await client.post(
+                        f"http://{host}:{port}/v1/chat/completions",
+                        headers=routing_headers(),
+                        json=payload,
+                    )
+                    assert response.status == 200, await response.text()
+                    receipt = response.headers["x-reef-agent-record-id"]
+                prior, current = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
+                assert prior.agent_record_id == records[0].agent_record_id != receipt == current.agent_record_id
+                assert current.payload["metadata"]["routing"]["execution_outcome"] == "completed"
             finally:
                 finish.set()
                 await runner.cleanup()
-                dispatcher.close()
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_gone_client(
-    dispatcher_stack, tmp_path: Path
-) -> None:
-    """The production server: Unix-only control (0600), public TCP, and real disconnect during selection.
-
-    The fake router holds the preview; the client's TCP connection closes; the router's answer comes later.
-    The provider must never be called and no record is kept.
-    """
+@pytest.mark.integration
+def test_managed_server_discards_disconnected_selections_then_serves_json_streams_and_reports(tmp_path: Path) -> None:
     import signal
     import stat
-    import tempfile
-
-    from aiohttp import UnixConnector
 
     async def run() -> None:
         provider_calls: list[object] = []
 
         async def inference(request: web.Request) -> web.Response:
-            provider_calls.append(await request.json())
-            return web.json_response({"choices": [{"message": {"content": "late"}, "finish_reason": "stop"}]})
+            payload = await request.json()
+            provider_calls.append(payload)
+            if payload.get("stream"):
+                return web.Response(
+                    text='data: {"id":"chat","choices":[{"delta":{"content":"answer"}}]}\n\ndata: [DONE]\n\n',
+                    content_type="text/event-stream",
+                )
+            return web.json_response({"choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}]})
 
-        provider_app = web.Application()
-        provider_app.router.add_get("/v1/models", provider_models)
-        provider_app.router.add_post("/v1/chat/completions", inference)
         directory = Path(tempfile.mkdtemp(prefix="reef-ctl-"))
         directory.chmod(0o700)
         control_socket = directory / "control.sock"
         # The server serves on this bound listener, as on the one that reef serve passes for reef.port 0.
         listener = bind_listener("127.0.0.1", 0)
         port = listener.getsockname()[1]
-        async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")))
-            dispatcher = dispatcher_stack.enter_context(routing_dispatcher(tmp_path))
-            stack.callback(dispatcher.close)
-            router = await stack.enter_async_context(running_router(adapter.snapshot))
-            lifecycle = LifecycleSettings(
-                "deployment",
-                "generation",
-                "control",
-                adapter.snapshot.version,
-                selection_token=SELECTION_TOKEN,
-                router_config_hash=ROUTER_HASH,
-                control_socket=str(control_socket),
-            )
-            app = create_app(
-                dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings, lifecycle=lifecycle
-            )
+        async with routed_app(tmp_path, inference, control_socket=control_socket) as (app, dispatcher, router):
             server = asyncio.create_task(
                 serve_managed(
                     app,
@@ -892,37 +813,63 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
                         response = await public.get(f"http://127.0.0.1:{port}/reef/lifecycle", headers=headers)
                         assert response.status in (401, 404)
                 router.hold = asyncio.Event()
-                payload = json.dumps({"model": "auto", "messages": [{"role": "user", "content": "hello"}]}).encode()
-                headers = {
-                    "Host": f"127.0.0.1:{port}",
-                    "Content-Type": "application/json",
-                    "Content-Length": str(len(payload)),
-                    **routing_headers(),
-                }
-                writer = (await asyncio.open_connection("127.0.0.1", port))[1]
-                writer.write(
-                    (
-                        "POST /v1/chat/completions HTTP/1.1\r\n"
-                        + "".join(f"{name}: {value}\r\n" for name, value in headers.items())
-                        + "\r\n"
-                    ).encode()
-                    + payload
-                )
-                await writer.drain()
-                await asyncio.wait_for(router.arrived.wait(), 5)
-                writer.close()
-                await writer.wait_closed()
+                payload = {"model": "auto", "messages": [{"role": "user", "content": "hello"}]}
+                async with completion_connection("127.0.0.1", port, payload):
+                    await asyncio.wait_for(router.arrived.wait(), 5)
                 # Reef's handler is cancelled, which closes its preview connection; only then does the router answer.
                 await asyncio.wait_for(router.disconnected.wait(), 5)
                 router.hold.set()
-                await asyncio.sleep(0.2)
+                async with asyncio.timeout(5):
+                    while app[REQUEST_ACCEPTANCE].active:
+                        await asyncio.sleep(0.01)
                 assert provider_calls == []
                 loaded = dispatcher.lifecycle.registry.get_loaded("coding")
                 assert loaded is None or loaded.records.replay("coding") == ()
+
+                # A subsequent request must still use the provider and receive a reportable receipt.
+                async with (
+                    ClientSession(base_url=f"http://127.0.0.1:{port}") as public,
+                    ClientSession(connector=UnixConnector(path=str(control_socket))) as control,
+                ):
+                    assert (await public.post("/v1/chat/completions", json={})).status == 401
+                    headers = routing_headers()
+                    receipts: list[str] = []
+                    for stream in (False, True):
+                        response = await public.post(
+                            "/v1/chat/completions", headers=headers, json={**payload, "stream": stream}
+                        )
+                        assert response.status == 200, await response.text()
+                        body = await response.read()
+                        assert b"answer" in body
+                        records = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
+                        assert len(records) == len(receipts) + 1
+                        record = records[-1]
+                        assert record.payload["metadata"]["routing"]["execution_outcome"] == "completed"
+                        if stream:
+                            assert record.agent_record_id.encode() in body and body.count(b"[DONE]") == 1
+                        else:
+                            assert response.headers["x-reef-agent-record-id"] == record.agent_record_id
+                        receipts.append(record.agent_record_id)
+                    assert len(set(receipts)) == len(provider_calls) == 2
+                    url = "http://control/reef/lifecycle"
+                    assert (await control.post(url, headers=CONTROL_HEADERS, json=command("close", 1))).status == 200
+                    imported = {"agent_record_id": "imported", "request_type": "inference", "payload": {}}
+                    assert (await public.post("/reef/records", headers=headers, json=imported)).status == 404
+                    for receipt in receipts:
+                        report = await public.post(
+                            "/reef/report", headers=headers, json={"score": 1, "references": [receipt]}
+                        )
+                        assert report.status == 200, await report.text()
+                    state = await (await control.get(url, headers=CONTROL_HEADERS)).json()
+                    assert state["active_requests"] == state["pending_writes"] == 0
             finally:
                 if not server.done():
                     os.kill(os.getpid(), signal.SIGTERM)
                 await asyncio.wait_for(server, 10)
+            # The owner may close explicitly before context teardown. A restart cannot reopen a closed dispatcher.
+            dispatcher.close()
+            with pytest.raises(RuntimeError, match="dispatcher is closed"):
+                dispatcher.start()
         # The server unlinked only its own socket; the private directory is the owner's to remove.
         assert not control_socket.exists() and directory.exists()
         directory.rmdir()
@@ -930,9 +877,9 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("cleanup_mode", ["normal", "blocked", "closed_loop"])
-def test_owner_pipe_eof_bounds_child_exit(cleanup_mode: str) -> None:
+def test_owner_eof_closes_open_admission_before_bounded_shutdown(cleanup_mode):
     owner_read, owner_write = os.pipe()
     code = """
 import asyncio
@@ -945,6 +892,13 @@ from reef.routing.lifecycle_app import configure_owner_watch
 print("imported", flush=True)
 app = web.Application()
 state = RequestAcceptance(LifecycleSettings('test', 'generation', 'control', finalization_timeout_seconds=0.1), PendingWrites())
+import time
+state.control(dict(deployment_id="test",generation="generation",control_revision=1,action="open",open_deadline_monotonic=time.monotonic()+30))
+assert state.accepting
+async def shutdown(app):
+    assert state.stopping and not state.accepting
+    print("admission-closed",flush=True)
+app.on_shutdown.append(shutdown)
 configure_owner_watch(app, state, int(sys.argv[1]))
 async def stuck_cleanup(app):
     await asyncio.to_thread(threading.Event().wait)
@@ -978,6 +932,7 @@ if sys.argv[2] == 'closed_loop':
             raise
         assert child.returncode in (0, 1), (stdout, stderr)
         assert stdout.startswith(b"imported\n"), (stdout, stderr)
+        assert stdout.count(b"admission-closed") == 1, (stdout, stderr)
         if cleanup_mode != "normal":
             assert child.returncode == 1
         if cleanup_mode == "closed_loop":
@@ -1020,27 +975,34 @@ def test_invalid_control_commands_do_not_change_acceptance(overrides: dict[str, 
     assert opened["control_revision"] == 0 and opened["accepting"] is True
 
 
-@pytest.mark.unit
-def test_an_open_past_its_deadline_never_opens_but_an_applied_open_still_answers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.property
+@property_settings(max_examples=12, deadline=None)
+@given(st.integers(1, 1000), st.integers(1, 600))
+@example(1, 60)
+def test_an_open_deadline_limits_fresh_commands_but_never_invalidates_an_applied_replay(revision, window):
     acceptance = RequestAcceptance(settings(), PendingWrites())
-    with pytest.raises(web.HTTPServiceUnavailable):
-        acceptance.control(command("open", open_deadline_monotonic=time.monotonic() - 1))
-    # An expired open changes nothing; the revision stays free.
-    assert (acceptance.control_revision, acceptance.accepting) == (-1, False)
-    deadline = time.monotonic() + 60
-    applied = command("open", 1, open_deadline_monotonic=deadline)
-    assert acceptance.control(applied)["accepting"] is True
-    monkeypatch.setattr("reef.routing.lifecycle.time", SimpleNamespace(monotonic=lambda: deadline + 1))
-    # The owner's retry after the deadline reads the open it already applied.
-    assert acceptance.control(applied)["control_revision"] == 1
-    with pytest.raises(web.HTTPConflict):
-        acceptance.control({**applied, "open_deadline_monotonic": deadline + 60})
-    # Only an open carries a deadline.
-    with pytest.raises(web.HTTPBadRequest):
-        acceptance.control(command("close", 2, open_deadline_monotonic=time.monotonic() + 60))
-    assert (acceptance.control_revision, acceptance.accepting) == (1, True)
+    now = 1000.0
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("reef.routing.lifecycle.time", SimpleNamespace(monotonic=lambda: now))
+        for expired in (now - 1, now):
+            with pytest.raises(web.HTTPServiceUnavailable):
+                acceptance.control(command("open", open_deadline_monotonic=expired))
+            assert (acceptance.control_revision, acceptance.accepting) == (-1, False)
+        deadline = now + window
+        applied = command("open", revision, open_deadline_monotonic=deadline)
+        before = acceptance.control(applied)
+        assert before["accepting"] and before["control_revision"] == revision
+        now = deadline + 1
+        assert acceptance.control(applied) == before
+        with pytest.raises(web.HTTPConflict):
+            acceptance.control({**applied, "open_deadline_monotonic": deadline + 60})
+        with pytest.raises(web.HTTPBadRequest):
+            acceptance.control(command("close", revision + 1, open_deadline_monotonic=now + 60))
+        assert acceptance.status() == before
+        acceptance.control(command("close", revision + 1))
+        with pytest.raises(web.HTTPConflict):
+            acceptance.control(applied)
+        assert not acceptance.accepting
 
 
 class ScriptedReadiness(RoutingPublisher):
@@ -1083,14 +1045,18 @@ def routed_acceptance(readiness: ScriptedReadiness) -> RequestAcceptance:
     )
 
 
-@pytest.mark.unit
-def test_only_an_unchanged_policy_abort_can_open_with_a_pending_selection() -> None:
-    async def run() -> None:
+@pytest.mark.integration
+def test_an_aborted_policy_can_be_retried_but_a_published_policy_cannot_be_abandoned(monkeypatch):
+    async def run():
         readiness = ScriptedReadiness(0)
+        published = []
+        monkeypatch.setattr(
+            readiness, "publish", lambda path, snapshot, router_hash: published.append((path, snapshot, router_hash))
+        )
         acceptance = routed_acceptance(readiness)
         acceptance.control(command("open", 0))
         task = acceptance.register(selects_route=True)
-        async with client_for(acceptance) as client:
+        async with ManagedClients(acceptance) as client:
             closed = acceptance.control(command("close_policy", 1))
             assert closed["policy_closed"] and closed["pending_selections"] == 1
             with pytest.raises(web.HTTPConflict):
@@ -1107,27 +1073,16 @@ def test_only_an_unchanged_policy_abort_can_open_with_a_pending_selection() -> N
         acceptance.finish(task)
         assert acceptance.status()["pending_selections"] == 0
 
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_policy_activation_waits_for_selection_but_reopens_with_an_old_record_write(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def run() -> None:
-        readiness = ScriptedReadiness(0)
-        monkeypatch.setattr(readiness, "publish", lambda path, snapshot, router_hash: None)
-        acceptance = routed_acceptance(readiness)
-        acceptance.control(command("open", 0))
         task = acceptance.register(selects_route=True)
         finish_write = asyncio.Event()
         write = asyncio.create_task(acceptance.writes.run(finish_write.wait()))
         await asyncio.sleep(0)
-        acceptance.control(command("close_policy", 1))
+
+        acceptance.control(command("close_policy", 3))
         publish = command(
             "activate",
-            2,
-            policy_close_revision=1,
+            4,
+            policy_close_revision=3,
             manifest_path="v2.yaml",
             snapshot_version="v2",
             router_config_hash="b" * 64,
@@ -1136,80 +1091,46 @@ def test_policy_activation_waits_for_selection_but_reopens_with_an_old_record_wr
         with pytest.raises(web.HTTPConflict) as error:
             acceptance.control(publish)
         assert "completed selections" in error.value.text
+
+        assert not published
         acceptance.release_selection(task)
         acceptance.release_selection(task)
         assert acceptance.control(publish)["snapshot_version"] == "v2"
+
+        assert acceptance.control(publish)["snapshot_version"] == "v2"
+        assert published == [("v2.yaml", "v2", "b" * 64)]
         with pytest.raises(web.HTTPConflict) as error:
-            acceptance.control(command("abort_policy", 3, policy_close_revision=1))
+            acceptance.control(command("abort_policy", 5, policy_close_revision=3))
         assert "cannot be abandoned" in error.value.text
-        status = acceptance.control(command("open", 3, policy_close_revision=1))
+        status = acceptance.control(command("open", 5, policy_close_revision=3))
         assert status["accepting"] and not status["policy_closed"]
         assert (status["active_requests"], status["pending_selections"], status["pending_writes"]) == (1, 0, 1)
         finish_write.set()
         await write
         acceptance.finish(task)
 
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("escalation", ["close", "stop"])
-def test_a_full_close_supersedes_the_policy_close_and_starts_its_own_write_cutoff(escalation: str) -> None:
-    async def run() -> None:
-        acceptance = routed_acceptance(ScriptedReadiness(0))
-        acceptance.control(command("open", 0))
-        acceptance.control(command("close_policy", 1))
-        started, finish = asyncio.Event(), asyncio.Event()
-
-        async def report() -> None:
-            started.set()
-            await finish.wait()
-
-        write = asyncio.create_task(acceptance.writes.run(report()))
-        await started.wait()
-        assert acceptance.status()["drain_pending_writes"] == 0
-        status = acceptance.control(command(escalation, 2))
-        assert not status["policy_closed"] and status["drain_pending_writes"] == 1
-        for action in ("open", "abort_policy"):
-            with pytest.raises(web.HTTPConflict):
-                acceptance.control(command(action, 3, policy_close_revision=1))
-        with pytest.raises(web.HTTPConflict):
-            acceptance.control(command("close_policy", 3))
-        with pytest.raises(web.HTTPConflict):
-            acceptance.control(command("open", 3))
-        finish.set()
-        await write
-        assert not acceptance.accepting
+        assert acceptance.status()["active_requests"] == acceptance.status()["pending_writes"] == 0
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_readiness_that_holds_the_event_loop_past_the_deadline_cannot_open() -> None:
-    async def run() -> None:
-        readiness = ScriptedReadiness(1.0, blocking=True)
-        acceptance = routed_acceptance(readiness)
-        async with TestClient(TestServer(create_control_app(acceptance))) as control:
-            late = command("open", open_deadline_monotonic=time.monotonic() + 0.5)
-            response = await control.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=late)
-            assert response.status == 503, await response.text()
-        assert readiness.checks == 1
-        assert (acceptance.control_revision, acceptance.accepting) == (-1, False)
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("interruption", ["stop", "owner_lost"])
-def test_a_stop_waits_for_a_running_open_and_owner_loss_refuses_it(interruption: str) -> None:
-    async def run() -> None:
-        readiness = ScriptedReadiness(0.3)
+def test_blocking_readiness_expires_then_a_retry_races_with_shutdown(interruption):
+    async def run():
+        readiness = ScriptedReadiness(1.0, blocking=True)
         acceptance = routed_acceptance(readiness)
         async with TestClient(TestServer(create_control_app(acceptance))) as control:
 
             async def lifecycle(body: dict[str, object]) -> int:
                 return (await control.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=body)).status
 
+            assert await lifecycle(command("open", open_deadline_monotonic=time.monotonic() + 0.5)) == 503
+            assert readiness.checks == 1
+            assert (acceptance.control_revision, acceptance.accepting) == (-1, False)
+            readiness.started.clear()
+            readiness.blocking = False
+            readiness.seconds = 0.3
             opening = asyncio.create_task(lifecycle(command("open")))
             await asyncio.wait_for(readiness.started.wait(), 5)
             if interruption == "stop":
@@ -1219,8 +1140,9 @@ def test_a_stop_waits_for_a_running_open_and_owner_loss_refuses_it(interruption:
             else:
                 acceptance.owner_lost()
                 assert await opening == 409
+            assert readiness.checks == 2
+            assert await lifecycle(command("open", 2)) == 409
         assert acceptance.stopping and not acceptance.accepting
-        assert readiness.checks == 1
 
     asyncio.run(run())
 
@@ -1322,11 +1244,9 @@ async def child_on_socket(
             yield SocketChild(socket_path, app[REQUEST_ACCEPTANCE], router, checks, posts, authorizations)
 
 
-@pytest.mark.unit
-def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Two concurrent provider checks stay within the per-provider timeout while finishing within the open budget."""
+@pytest.mark.integration
+@pytest.mark.parametrize("phase", ["provider_check", "preview"])
+def test_an_expired_readiness_wave_cannot_open_or_consume_the_next_owners_budget(tmp_path, monkeypatch, phase):
     policy = RoutingDeploymentSettings(deployment_id="unit-routing", selection_timeout_seconds=1)
     controller = RoutingDeploymentController(
         policy,
@@ -1335,42 +1255,6 @@ def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(
         registry_root=tmp_path / "registry",
     )
 
-    async def run() -> None:
-        async with child_on_socket(tmp_path, delay_seconds=0, timeout_s=6) as child:
-            loop = asyncio.get_running_loop()
-            real_loop_time = loop.time
-
-            # Charge concurrent provider checks as one parallel wave plus each Scenario preview.
-            def readiness_seconds() -> float:
-                return (5.8 if child.checks else 0.0) + 0.8 * len(child.router.previews)
-
-            allowance = controller.open_timeout_seconds(child.router.snapshot)
-            client = ReefLifecycleClient(
-                child.socket_path, "deployment", "generation", "control", open_timeout_seconds=allowance
-            )
-            clock = SimpleNamespace(monotonic=lambda: time.monotonic() + readiness_seconds())
-            with monkeypatch.context() as patches:
-                patches.setattr("reef.routing.lifecycle.time", clock)
-                patches.setattr("reef.routing.lifecycle_app.time", clock)
-                patches.setattr("reef.routing.managed.reef_lifecycle_client.time", clock)
-                patches.setattr(loop, "time", lambda: real_loop_time() + readiness_seconds())
-                status = await asyncio.to_thread(client.request, "open")
-            # The child's own status, read back through the owner's typed wire parser.
-            assert (status.accepting, status.control_revision) == (True, 1)
-            assert status.to_json() == child.acceptance.status()
-            # One attempt and one check per provider: a retry that read an applied open would hide a short budget.
-            assert child.posts == ["/reef/lifecycle"]
-            assert set(child.checks) == {"student", "teacher"} and len(child.checks) == 2
-            assert len(child.router.previews) == 1
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("phase", ["provider_check", "preview"])
-def test_an_open_whose_deadline_passes_during_readiness_stays_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
-) -> None:
     # Keep each timer that the lifecycle module starts, so the test fires the open's real timer once the phase runs.
     # Only that module's ``asyncio`` name changes: ``asyncio.wait_for`` and aiohttp keep their own timers.
     lifecycle_timers: list[asyncio.Timeout] = []
@@ -1414,15 +1298,51 @@ def test_an_open_whose_deadline_passes_during_readiness_stays_closed(
                 await asyncio.wait_for(child.router.disconnected.wait(), 5)
             # A readiness that outlived its timer could now finish, and the far deadline would let it open.
             hold.set()
-            await asyncio.sleep(1.0)
-            status = child.acceptance.status()
-            assert (status["accepting"], status["control_revision"]) == (False, -1)
+
+            client.close()
+            # Read back the child's authoritative revision before starting a new owner.
+            observer = ReefLifecycleClient(child.socket_path, "deployment", "generation", "control")
+            try:
+                assert (await asyncio.to_thread(observer.request)).to_json() == child.acceptance.status()
+            finally:
+                observer.close()
+            expired_status = child.acceptance.status()
+            assert (expired_status["accepting"], expired_status["control_revision"]) == (False, -1)
             # Readiness ran once and stopped in the held phase.
             if phase == "provider_check":
                 assert child.checks and set(child.checks) <= {"student", "teacher"}
             else:
                 assert set(child.checks) == {"student", "teacher"} and len(child.checks) == 2
             assert len(child.router.previews) == (0 if phase == "provider_check" else 1)
+
+            attempted = len(child.checks)
+            previews = len(child.router.previews)
+            loop = asyncio.get_running_loop()
+            real_loop_time = loop.time
+
+            # Slow, healthy providers share a parallel budget. Count only the new wave.
+            def readiness_seconds():
+                return (5.8 if len(child.checks) > attempted else 0.0) + 0.8 * (len(child.router.previews) - previews)
+
+            allowance = controller.open_timeout_seconds(child.router.snapshot)
+            client = ReefLifecycleClient(
+                child.socket_path, "deployment", "generation", "control", open_timeout_seconds=allowance
+            )
+            clock = SimpleNamespace(monotonic=lambda: time.monotonic() + readiness_seconds())
+            with monkeypatch.context() as patches:
+                patches.setattr("reef.routing.lifecycle.time", clock)
+                patches.setattr("reef.routing.lifecycle_app.time", clock)
+                patches.setattr("reef.routing.managed.reef_lifecycle_client.time", clock)
+                patches.setattr(loop, "time", lambda: real_loop_time() + readiness_seconds())
+                status = await asyncio.to_thread(client.request, "open")
+            # The child's own status, read back through the owner's typed wire parser.
+            assert (status.accepting, status.control_revision) == (True, 1)
+            assert status.to_json() == child.acceptance.status()
+
+            assert child.posts == ["/reef/lifecycle"] * 2
+            assert sorted(child.checks[attempted:]) == ["student", "teacher"]
+            assert len(child.router.previews) == previews + 1
+            client.close()
 
     asyncio.run(run())
 
@@ -1475,19 +1395,30 @@ async def post_check(child: SocketChild, body: object, headers: dict[str, str] =
         return response.status, await response.text()
 
 
-@pytest.mark.unit
-def test_a_candidate_check_probes_the_candidates_providers_with_the_childs_credentials_and_changes_nothing(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.integration
+def test_candidate_authentication_and_local_rejections_never_probe_or_publish_before_a_valid_check(tmp_path):
     async def run() -> None:
         async with child_on_socket(tmp_path, delay_seconds=0, timeout_s=2, environ=SPARE_CREDENTIAL) as child:
             before = child.acceptance.status()
             assert child.acceptance.publisher is not None
             current = child.acceptance.publisher.current()
+            path, version = candidate_manifest(child, tmp_path, "keyword")
+            body = check_body(child, path, version)
+            assert (await post_check(child, body, headers={}))[0] == 401
+            assert (await post_check(child, body, headers={"Authorization": f"Bearer {SERVICE_TOKEN}"}))[0] == 401
+            assert (await post_check(child, b"not json"))[0] == 400
+            assert (await post_check(child, [body]))[0] == 400
+            assert child.checks == []
+
+            assert child.acceptance.status() == before
             path, version = candidate_manifest(child, tmp_path, "spare_credential")
             client = ReefLifecycleClient(child.socket_path, "deployment", "generation", "control")
-            expected, deadline = str(before["snapshot_version"]), time.monotonic() + 5
-            await asyncio.to_thread(client.check_candidate, str(path), version, expected, deadline=deadline)
+            expected = str(before["snapshot_version"])
+            checked = len(child.posts)
+            # The same authenticated client can probe a new target without publishing the candidate.
+            await asyncio.to_thread(
+                client.check_candidate, str(path), version, expected, deadline=time.monotonic() + 5
+            )
             # A variable present at startup is usable although no earlier policy named it; only its provider sees it.
             # The checks run concurrently, so compare each provider with the credential that its request carried.
             assert sorted(zip(child.checks, child.authorizations, strict=True)) == [
@@ -1503,84 +1434,89 @@ def test_a_candidate_check_probes_the_candidates_providers_with_the_childs_crede
                     client.check_candidate, str(path), version, "sha256:" + "0" * 64, deadline=time.monotonic() + 5
                 )
             assert (error.value.status_code, error.value.retryable, client.revision) == (409, False, 0)
-            assert child.posts == [CANDIDATE_CHECK_PATH, CANDIDATE_CHECK_PATH]
+
+            assert child.posts[checked:] == [CANDIDATE_CHECK_PATH] * 2
+            assert child.acceptance.status() == before and child.acceptance.publisher.current() is current
+            assert len(child.checks) == 3
+            client.close()
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("change", "overrides", "status", "reason"),
-    [
-        ("missing_credential", {}, 409, "routing candidate rejected"),
-        ("selector", {}, 409, "routing candidate rejected"),
-        ("spare_credential", {"snapshot_version": "sha256:" + "0" * 64}, 409, "routing candidate rejected"),
-        ("spare_credential", {"manifest_path": "/missing/distinctive.json"}, 409, "routing candidate rejected"),
-        ("spare_credential", {"expected_snapshot_version": "sha256:" + "0" * 64}, 409, "another current snapshot"),
-        ("spare_credential", {"generation": "other"}, 409, "identity mismatch"),
-        ("spare_credential", {"control_revision": 1}, 400, "invalid routing candidate check fields"),
-        ("spare_credential", {"check_deadline_monotonic": True}, 400, "check_deadline_monotonic"),
-        ("spare_credential", {"check_deadline_monotonic": 10**1000}, 400, "check_deadline_monotonic"),
-        ("spare_credential", {"check_deadline_monotonic": 1.0}, 503, "deadline passed"),
-        ("unreachable", {}, 503, "target_unavailable"),
-    ],
-    ids=[
-        "missing_credential",
-        "restart_change",
-        "digest",
-        "unreadable_manifest",
-        "stale_snapshot",
-        "generation",
-        "command_field",
-        "deadline_type",
-        "unrepresentable_deadline",
-        "past_deadline",
-        "unavailable_provider",
-    ],
+CANDIDATE_ACTIONS = (
+    "missing_credential",
+    "selector",
+    "digest",
+    "file",
+    "stale",
+    "generation",
+    "field",
+    "type",
+    "overflow",
+    "expired",
+    "valid",
 )
-def test_a_refused_candidate_check_answers_a_bounded_reason_and_changes_nothing(
-    tmp_path: Path, change: str, overrides: dict[str, object], status: int, reason: str
-) -> None:
-    async def run() -> None:
+
+
+@pytest.mark.property
+@property_settings(max_examples=6, deadline=None)
+@given(
+    st.lists(st.sampled_from(CANDIDATE_ACTIONS), min_size=1, max_size=7),
+    st.text(alphabet="0123456789abcdef", min_size=1, max_size=64),
+    st.sampled_from([True, None, 0, -1, "tomorrow", []]),
+)
+@example(CANDIDATE_ACTIONS, "0" * 64, True)
+@example(["valid", "expired", "valid", "missing_credential", "valid"], "wrong", None)
+def test_candidate_histories_preserve_the_serving_policy_and_only_probe_after_local_validation(
+    history, suffix, invalid_deadline
+):
+    async def run(tmp_path):
         async with child_on_socket(tmp_path, delay_seconds=0, timeout_s=2, environ=SPARE_CREDENTIAL) as child:
             before = child.acceptance.status()
-            assert child.acceptance.publisher is not None
             current = child.acceptance.publisher.current()
-            path, version = candidate_manifest(child, tmp_path, change)
-            answer_status, text = await post_check(child, check_body(child, path, version, **overrides))
-            assert (answer_status, reason in text) == (status, True), text
-            # A refused candidate's own reason names paths and manifest names; it stays in the child's log.
-            assert "distinctive" not in text.casefold() and str(tmp_path) not in text and "spare-secret" not in text
-            assert child.acceptance.status() == before and child.acceptance.publisher.current() is current
-            # Only a candidate that passed every local check reaches a provider.
-            if change == "unreachable":
-                assert set(child.checks) <= {"student"}
-            else:
-                assert child.checks == []
+            wrong = "sha256:" + suffix
+            rejection = "routing candidate rejected"
+            cases = {
+                "missing_credential": ({}, 409, rejection),
+                "selector": ({}, 409, rejection),
+                "digest": ({"snapshot_version": wrong}, 409, rejection),
+                "file": ({"manifest_path": "/missing/distinctive.json"}, 409, rejection),
+                "stale": ({"expected_snapshot_version": wrong}, 409, "another current snapshot"),
+                "generation": ({"generation": "other"}, 409, "identity mismatch"),
+                "field": ({"control_revision": 1}, 400, "invalid routing candidate check fields"),
+                "type": ({"check_deadline_monotonic": invalid_deadline}, 400, "check_deadline_monotonic"),
+                "overflow": ({"check_deadline_monotonic": 10**1000}, 400, "check_deadline_monotonic"),
+                "expired": ({"check_deadline_monotonic": 1.0}, 503, "deadline passed"),
+                "unreachable": ({}, 503, "target_unavailable"),
+                "valid": ({}, 200, "snapshot_version"),
+            }
+            for step, action in enumerate([*history, "unreachable"], 1):
+                change = action if action in {"missing_credential", "selector", "unreachable"} else "spare_credential"
+                path, version = candidate_manifest(child, tmp_path, change)
+                overrides, status, reason = cases[action]
+                checkpoint = len(child.checks)
+                answer_status, text = await post_check(child, check_body(child, path, version, **overrides))
+                assert (answer_status, reason in text) == (status, True), text
+                assert (
+                    "distinctive" not in text.casefold() and str(tmp_path) not in text and "spare-secret" not in text
+                )
+                assert child.acceptance.status() == before and child.acceptance.publisher.current() is current
+                assert child.posts == [CANDIDATE_CHECK_PATH] * step and not child.router.previews
+                if action == "valid":
+                    assert json.loads(text) == {"snapshot_version": version}
+                    assert sorted(child.checks[checkpoint:]) == ["student", "teacher", "teacher"]
+                elif action == "unreachable":
+                    assert set(child.checks[checkpoint:]) <= {"student"}
+                else:
+                    assert len(child.checks) == checkpoint
 
-    asyncio.run(run())
+    with tempfile.TemporaryDirectory() as root:
+        asyncio.run(run(Path(root)))
 
 
-@pytest.mark.unit
-def test_a_candidate_check_needs_the_control_token_and_a_json_object(tmp_path: Path) -> None:
-    async def run() -> None:
-        async with child_on_socket(tmp_path, delay_seconds=0, timeout_s=2) as child:
-            path, version = candidate_manifest(child, tmp_path, "keyword")
-            body = check_body(child, path, version)
-            assert (await post_check(child, body, headers={}))[0] == 401
-            assert (await post_check(child, body, headers={"Authorization": f"Bearer {SERVICE_TOKEN}"}))[0] == 401
-            assert (await post_check(child, b"not json"))[0] == 400
-            assert (await post_check(child, [body]))[0] == 400
-            assert child.checks == []
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("interruption", ["stop", "publication", "deadline"])
-def test_a_candidate_check_never_holds_a_command_and_fails_once_it_is_overtaken(
-    tmp_path: Path, interruption: str
-) -> None:
+def test_an_overtaken_candidate_cannot_roll_back_a_command_or_block_the_next_check(tmp_path, interruption):
     async def run() -> None:
         # The first provider holds the check's model-list request until the test releases it.
         hold = asyncio.Event()
@@ -1626,5 +1562,17 @@ def test_a_candidate_check_never_holds_a_command_and_fails_once_it_is_overtaken(
                 assert (answer_status, text) == (503, "routing candidate check deadline passed")
             else:
                 assert answer_status == 409, text
+
+            hold.set()
+            settled = child.acceptance.status()
+            assert (await asyncio.to_thread(client.request)).to_json() == settled
+            status, text = await post_check(child, check_body(child, path, version))
+            if interruption == "stop":
+                assert status == 409 and "terminal" in text
+            else:
+                assert status == 200 and json.loads(text) == {"snapshot_version": version}
+            assert child.acceptance.status() == settled
+            assert not child.router.previews
+            client.close()
 
     asyncio.run(run())
