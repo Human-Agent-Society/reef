@@ -18,8 +18,6 @@ from collections import deque
 from collections.abc import Sequence
 from threading import Lock
 
-from sqlalchemy.exc import SQLAlchemyError
-
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
@@ -119,7 +117,7 @@ class ScenarioWork(StoreChanges):
         batch = [self.data_wakes.popleft() for _ in range(min(DATA_WAKES_PER_ROUND, len(self.data_wakes)))]
         try:
             revisions = self.data_store.uses.sync_revisions(batch)
-        except (OSError, ReefError, SQLAlchemyError):
+        except (OSError, ReefError):
             logger.exception("could not read data sync revisions, will retry next sweep")
             return
         for scope in batch:

@@ -210,6 +210,28 @@ def test_sync_repairs_change_only_the_requested_scope_and_preserve_uses(names):
         assert [store.uses.page(*scope, kinds=["trajectory"]) for scope in scopes] == original
 
 
+@settings(deadline=None, max_examples=6)
+@given(st.integers(1, MAX_QUERY_LIMIT))
+@example(499)
+@example(500)
+@example(MAX_QUERY_LIMIT)
+def test_sync_revision_lookups_bound_the_variables_of_each_scope_pair(count):
+    with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
+        with store.transaction(read_only=True) as connection:
+            connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        scopes = [("acme", f"s{i}") for i in range(count)]
+        # Keep a token in every chunk. Another owner of the same scenario must stay out of the result.
+        selected = {*scopes[:: IN_LIST_SIZE // 2], scopes[-1]}
+        for scope in sorted(selected):
+            store.uses.request_sync(*scope)
+        store.uses.request_sync("other", scopes[-1][1])
+        expected = store.uses.sync_revisions(sorted(selected))
+        assert set(expected) == selected
+        assert store.uses.sync_revisions(scopes) == expected
+        with pytest.raises(ValueError, match="at most"):
+            store.uses.sync_revisions([scopes[0]] * (MAX_QUERY_LIMIT + 1))
+
+
 def test_created_items_keep_their_content_and_arrival_order(store):
     first, second = store.create("acme", [trajectory("t1", "one"), trajectory("t2", "two", note="kept")])
     assert first.sequence < second.sequence

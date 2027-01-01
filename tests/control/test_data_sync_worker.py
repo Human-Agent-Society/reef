@@ -109,6 +109,7 @@ def test_after_commit_before_queue_or_ack_each_control_recovers_its_own_wake(tmp
     from types import SimpleNamespace
 
     import pytest
+    from sqlalchemy.exc import OperationalError
     from tests.support.trajectory_uploads import atif
 
     from reef.control.data_access import DataAccess
@@ -159,6 +160,14 @@ def test_after_commit_before_queue_or_ack_each_control_recovers_its_own_wake(tmp
         sweep(unloaded)
         assert not seen
         control = consumer(queue, ["held", "direct"], lambda current: seen.append(current.name))
+
+        def unavailable(**kwargs):
+            raise OperationalError("read revisions", {}, OSError("disconnected"))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "transaction", unavailable)
+            sweep(control)
+            assert not seen
         sweep(control)
         sweep(control)
         assert seen == ["direct", "held"]

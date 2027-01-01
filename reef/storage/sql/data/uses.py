@@ -8,7 +8,10 @@ from typing import Any
 
 from sqlalchemy import bindparam, delete, func, insert, select, tuple_
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from reef.core.errors import ServiceUnavailableError
 from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import ItemUse, StoredItem
@@ -17,7 +20,7 @@ from reef.storage.data.queries import check_page
 from reef.storage.data.sets import held_sets
 from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
-from reef.storage.sql.tables import batches
+from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 
 def scenarios_of(metadata: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -75,9 +78,18 @@ class SQLItemUses(ItemUses):
         if len(scopes) > MAX_QUERY_LIMIT:
             raise ValueError(f"a sync check names at most {MAX_QUERY_LIMIT} scenarios")
         table = self.database.sync_revisions_table
-        with self.database.transaction(single_read=True) as connection:
-            rows = connection.execute(select(table).where(tuple_(table.c.owner, table.c.scenario).in_(scopes)))
-            return {(row.owner, row.scenario): (row.revision, row.changed_at) for row in rows}
+        # Each scope binds two parameters. Larger checks read all batches from the same snapshot.
+        size = IN_LIST_SIZE // 2
+        revisions: dict[tuple[str, str], tuple[str, float]] = {}
+        try:
+            with self.database.transaction(read_only=True, single_read=len(scopes) <= size) as connection:
+                for batch in batches(scopes, size):
+                    rows = connection.execute(select(table).where(tuple_(table.c.owner, table.c.scenario).in_(batch)))
+                    for row in rows:
+                        revisions[row.owner, row.scenario] = (row.revision, row.changed_at)
+        except (OperationalError, InterfaceError, PoolTimeoutError) as exc:
+            raise ServiceUnavailableError("data sync revisions are unavailable") from exc
+        return revisions
 
     def request_sync(self, owner: str, scenario: str) -> bool:
         with self.database.transaction() as connection:
