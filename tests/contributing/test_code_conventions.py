@@ -505,3 +505,26 @@ ignore(Exception)
     expected = imported if declaration == "global ignore" else not imported
     findings = policy.inspect_source(source, "reef/example.py")
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == ([5, 6] if expected else [])
+
+
+@pytest.mark.unit
+@given(
+    holder=st.sampled_from(["Holder", "_Holder", "__Nested", "___"]),
+    module_import=st.booleans(),
+    qualified=st.booleans(),
+)
+def test_private_class_bindings_do_not_change_unrelated_module_aliases(policy, holder, module_import, qualified):
+    private = "__ignore"
+    prefix = holder.lstrip("_")
+    compiled = f"_{prefix}{private}" if prefix else private
+    imported, shadow = f"from contextlib import suppress as {private}", f"from builtins import print as {private}"
+    if not module_import:
+        imported, shadow = shadow, imported
+    source = f"""{imported}
+class {holder}:
+    {shadow}
+    value = {compiled if qualified else private}(Exception)
+{private}(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == ([5] if module_import else [4])

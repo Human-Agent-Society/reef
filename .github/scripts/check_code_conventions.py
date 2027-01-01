@@ -216,13 +216,14 @@ def broad_suppressions(
     inherited: Aliases,
     bindings: dict[tuple[int, str], symtable.SymbolTable],
     enclosing: dict[str, ast.AST],
+    private_class: str = "",
 ) -> Iterator[ast.Call]:
     """Find broad suppress calls using lexical bindings and a single pass over each suite.
 
     Alternative suites retain possible aliases. Deferred bodies use their enclosing scope's final bindings.
     This rule does not infer call timing, arbitrary side effects or path reachability.
     """
-    delayed: list[ast.AST] = []
+    delayed: list[tuple[ast.AST, str]] = []
 
     def namespace(
         node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, parent: dict[str, ast.AST]
@@ -240,13 +241,20 @@ def broad_suppressions(
     )
     current = lexical
 
+    def key(target: str) -> tuple[ast.AST | None, str]:
+        # The AST preserves the spelling in source. The symbol table mangles private names in class context.
+        name, dot, attribute = target.partition(".")
+        if private_class and name.startswith("__") and not name.endswith("__"):
+            name = f"_{private_class}{name}"
+        return current.get(name), name + dot + attribute
+
     def bind(names: Aliases, name: str) -> None:
-        owner = current.get(name)
+        owner, name = key(name)
         names.difference_update(((owner, name), (owner, f"{name}.suppress")))
 
     def delete(names: Aliases, name: str) -> None:
         bind(names, name)
-        owner = current.get(name)
+        owner, name = key(name)
         if isinstance(owner, ast.ClassDef):
             # Only deleted class attributes fall back to the module.
             for alias in (name, f"{name}.suppress"):
@@ -264,7 +272,7 @@ def broad_suppressions(
         names.update(surviving)
 
     def scan(nodes: Iterable[ast.AST], names: Aliases) -> Iterator[ast.Call]:
-        nonlocal current
+        nonlocal current, private_class
         for node in nodes:
             if isinstance(node, (ast.If, ast.IfExp)):
                 yield from scan([node.test], names)
@@ -327,25 +335,25 @@ def broad_suppressions(
                     if node.returns:
                         yield from scan([node.returns], names)
                     bind(names, node.name)
-                delayed.append(node)
+                delayed.append((node, private_class))
             elif isinstance(node, ast.ClassDef):
                 yield from scan([*node.decorator_list, *node.bases, *node.keywords], names)
                 # Class suites execute now. Nested bodies close over the lexical parent, skipping attributes.
-                previous = current
-                current = namespace(node, lexical)
+                previous = current, private_class
+                current, private_class = namespace(node, lexical), node.name.lstrip("_")
                 for name, owner in current.items():
                     if owner is node:
                         delete(names, name)
                 yield from scan(node.body, names)
-                names.difference_update({key for key in names if key[0] is node})
-                current = previous
+                names.difference_update({entry for entry in names if entry[0] is node})
+                current, private_class = previous
                 bind(names, node.name)
             elif isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
                 yield from scan([node.generators[0].iter], names)
                 if isinstance(node, ast.GeneratorExp):
-                    delayed.append(node)
+                    delayed.append((node, private_class))
                 else:
-                    yield from broad_suppressions(node, names, bindings, lexical)
+                    yield from broad_suppressions(node, names, bindings, lexical, private_class)
             elif isinstance(node, ast.AnnAssign) and node.value is None:
                 # A bare annotation does not replace a value already bound in this scope.
                 if not isinstance(node.target, ast.Name):
@@ -373,27 +381,28 @@ def broad_suppressions(
                     name = alias.asname or alias.name.split(".")[0]
                     bind(names, name)
                     if isinstance(node, ast.Import) and alias.name == "contextlib":
-                        names.add((current.get(name), f"{name}.suppress"))
+                        names.add(key(f"{name}.suppress"))
                     elif isinstance(node, ast.ImportFrom) and node.module == "contextlib" and alias.name == "suppress":
-                        names.add((current.get(name), name))
+                        names.add(key(name))
             else:
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del):
                     delete(names, node.id)
                 elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                     bind(names, node.id)
-                elif isinstance(node, ast.Call) and any(broad_argument(argument) for argument in node.args):
-                    target = ast.unparse(node.func)
-                    callee_owner = current.get(target.partition(".")[0])
-                    if (callee_owner, target) in names:
-                        yield node
+                elif (
+                    isinstance(node, ast.Call)
+                    and any(broad_argument(argument) for argument in node.args)
+                    and key(ast.unparse(node.func)) in names
+                ):
+                    yield node
                 yield from scan(ast.iter_child_nodes(node), names)
 
     names = inherited.copy()
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-        # AST spellings also cover private parameters mangled by the class symbol table.
+        # Parameters include those of anonymous functions, which can share a line.
         for parameter in ast.iter_child_nodes(scope.args):
             if isinstance(parameter, ast.arg):
-                lexical[parameter.arg] = scope
+                lexical[key(parameter.arg)[1]] = scope
         yield from scan([scope.body] if isinstance(scope, ast.Lambda) else scope.body, names)
     elif isinstance(scope, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
         for index, generator in enumerate(scope.generators):
@@ -403,8 +412,8 @@ def broad_suppressions(
         yield from scan([scope.key, scope.value] if isinstance(scope, ast.DictComp) else [scope.elt], names)
     else:
         yield from scan(ast.iter_child_nodes(scope), names)
-    for child in delayed:
-        yield from broad_suppressions(child, names, bindings, lexical)
+    for child, context in delayed:
+        yield from broad_suppressions(child, names, bindings, lexical, context)
 
 
 def inspect_source(source: str, path: str) -> list[Finding]:
