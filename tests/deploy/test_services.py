@@ -1017,6 +1017,53 @@ def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Pa
         control.close()
 
 
+@hypothesis.settings(max_examples=5, deadline=None)
+@hypothesis.example(b"w9")
+@given(st.binary(min_size=1, max_size=32))
+def test_a_reader_that_straddles_the_scenario_swap_reuses_the_completed_load(content):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        control, data = _control_and_data(root)
+        release = threading.Event()
+        try:
+            control.lifecycle.registry.get_or_create("math")
+            _listed(data)
+            artifact = _import_weights(control, root, content)
+            access = data.lifecycle.access
+            factory = access.registry.factory
+            original = factory.load_or_create
+
+            def load(scenario):
+                assert release.wait(10)
+                return original(scenario)
+
+            with (
+                patch.object(factory, "load_or_create", side_effect=load) as reload,
+                access.locked("math", wait_for_newest_commit=False) as previous,
+            ):
+                with access.lock:
+                    pending = access.loads["math"]
+                history = previous.store.history
+
+                def finish_during_read():
+                    records = history()
+                    release.set()
+                    pending.result(timeout=10)
+                    return records
+
+                # The second reader already holds the old instance when the first load swaps it out.
+                with patch.object(previous.store, "history", finish_during_read):
+                    rows = data.artifacts.list_artifacts("math")
+                assert artifact in {row["artifact_id"] for row in rows}
+                assert reload.call_count == 1
+            model = artifact_directory(data, "math", artifact, None) / "model.safetensors"
+            assert model.read_bytes() == content
+        finally:
+            release.set()
+            data.close()
+            control.close()
+
+
 @pytest.mark.unit
 def test_serving_read_returns_missing_when_control_deletes_during_reload(tmp_path: Path, monkeypatch) -> None:
     control, data = _control_and_data(tmp_path)
