@@ -1172,7 +1172,7 @@ def test_the_data_service_maintains_its_data_store_on_one_thread_that_answers_no
 
 
 @pytest.mark.unit
-def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispatcher_stack) -> None:
+def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispatcher_stack, tmp_path: Path) -> None:
     coordination = memory_coordination()
     assert coordination.control_lease.acquire("control-other") is not None
     with pytest.raises(ReefError, match="holds the control lease"):

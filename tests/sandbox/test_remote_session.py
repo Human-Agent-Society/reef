@@ -291,7 +291,7 @@ def test_a_tree_that_changes_while_it_is_packed_still_comes(
     assert (tmp_path / "copy" / "log").read_text() == "line"
 
 
-def test_a_tree_that_the_sandbox_cannot_take_raises(tmp_path: Path, session: LocalSession) -> None:
+def test_a_tree_that_the_sandbox_cannot_take_raises(tmp_path: Path, monkeypatch, session: LocalSession) -> None:
     (tmp_path / "file").write_text("")
     task = tmp_path / "task"
     task.mkdir()

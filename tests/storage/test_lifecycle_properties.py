@@ -343,7 +343,7 @@ def make_parent_and_children(count: int, filler: str) -> tuple[NewItem, list[New
     return parent, children
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(
     action=st.sampled_from(["purge_cascaded", "restore_sole", "restore_shared"]),
@@ -354,7 +354,7 @@ def make_parent_and_children(count: int, filler: str) -> tuple[NewItem, list[New
 @example(action="purge_cascaded", extra_live=1, external_sqlite=True)
 @example(action="restore_sole", extra_live=1, external_sqlite=False)
 @example(action="restore_shared", extra_live=1, external_sqlite=False)
-def test_pruning_with_lifecycle_stays_within_budget_after_cascaded_purge_or_restore(
+def test_pruning_compensates_for_concurrent_restore_or_purge_and_preserves_the_newest_record(
     action, extra_live, external_sqlite
 ):
     from reef.storage.sql.data import retention as retention_module
@@ -432,4 +432,17 @@ def test_pruning_with_lifecycle_stays_within_budget_after_cascaded_purge_or_rest
                 assert mutated is True
                 inactive_bytes, _, _ = store.record_retention.deleted_node_bytes()
                 assert store.record_retention.held_bytes() - inactive_bytes <= survivor_bytes
+                assert store.record_retention.prune(survivor_bytes) == 0
+                assert store.read("acme", survivor.item_id) is not None
+                assert actor.read("acme", survivor.item_id) is not None
+                assert actor.record_retention.prune(survivor_bytes) == 0
+                assert actor.record_retention.held_bytes() == store.record_retention.held_bytes()
+
+                # Switch writers. A later page must retire the first survivor exactly once.
+                actor.deleted_items.lifecycle = Policy(actor)
+                latest = make_inference_record("latest", "l" * 50)
+                actor.create("acme", [latest])
+                assert actor.record_retention.prune(survivor_bytes) == 1
+                assert store.read("acme", survivor.item_id) is None
+                assert store.read("acme", latest.item_id) is not None
                 assert store.record_retention.prune(survivor_bytes) == 0
