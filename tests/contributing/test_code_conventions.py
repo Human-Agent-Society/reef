@@ -461,3 +461,47 @@ def outer():
     assert [finding.subject for finding in findings if finding.rule == "broad-except"] == (
         ["ignore(Exception)"] if module_import else []
     )
+
+
+@pytest.mark.unit
+@given(
+    declaration=st.sampled_from(["global ignore", "nonlocal ignore", "pass"]),
+    update=st.sampled_from(["from contextlib import suppress as ignore", "ignore = print", "del ignore"]),
+)
+def test_class_writes_belong_to_the_declared_namespace(policy, declaration, update):
+    source = f"""from contextlib import suppress as ignore
+def outer():
+    ignore = print
+    class Holder:
+        {declaration}
+        {update}
+        item = ignore(Exception)
+        values = [ignore(Exception) for x in (1,)]
+        class Inner:
+            value = ignore(Exception)
+    ignore(Exception)
+"""
+    imported = update.startswith("from ")
+    direct = imported or (declaration == "pass" and update == "del ignore")
+    captured = imported and declaration == "nonlocal ignore"
+    expected = ([7] if direct else []) + ([8, 10, 11] if captured else [])
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@given(declaration=st.sampled_from(["global ignore", "pass"]), imported=st.booleans())
+def test_a_class_global_write_reaches_nested_and_subsequent_module_reads(policy, declaration, imported):
+    before, after = "ignore = print", "from contextlib import suppress as ignore"
+    if not imported:
+        before, after = after, before
+    source = f"""{before}
+class Outer:
+    {declaration}
+    {after}
+    items = [ignore(Exception) for x in (1,)]
+ignore(Exception)
+"""
+    expected = imported if declaration == "global ignore" else not imported
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == ([5, 6] if expected else [])
