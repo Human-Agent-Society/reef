@@ -38,6 +38,7 @@ from typing import Any, Self
 from reef.evaluation.harness.scoring import FailureObservation, ScoredRun
 from reef.harness.tree.tree import HarnessTree
 from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.durable_files import append_line
 
 CANDIDATES_FILE = "candidates.jsonl"
 RUNS_FILE = "runs.jsonl"
@@ -236,10 +237,8 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def append_jsonl(path: Path, row: Mapping[str, Any]) -> None:
     """Append one JSON object as a line of ``path`` and flush it to disk."""
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(dict(row), sort_keys=True, default=str) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    with path.open("ab", buffering=0) as handle:
+        append_line(handle.fileno(), json.dumps(dict(row), sort_keys=True, default=str), sync=True)
 
 
 def cut_torn_line(path: Path) -> None:
