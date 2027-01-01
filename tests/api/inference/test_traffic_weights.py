@@ -86,7 +86,16 @@ def test_every_two_artifact_split_gives_each_artifact_its_exact_range_in_id_orde
         other = BUCKET_COUNT - weight
         for mapping in ({"a": weight, "b": other}, {"b": other, "a": weight}):
             split = TrafficWeights.from_json(mapping)
-            assert [split.artifact_for(i) for i in range(BUCKET_COUNT)] == ["a"] * weight + ["b"] * other
+            # Editing a client's map after validation cannot change an already published assignment.
+            # Refining b into adjacent buckets for b and c must leave every assignment to a intact.
+            mapping.update(b=other // 2, c=other - other // 2)
+            refined = TrafficWeights.from_json(mapping)
+            before = [split.artifact_for(i) for i in range(BUCKET_COUNT)]
+            after = [refined.artifact_for(i) for i in range(BUCKET_COUNT)]
+            assert before == ["a"] * weight + ["b"] * other
+            assert Counter(after) == Counter(mapping)
+            assert ["b" if name == "c" else name for name in after] == before
+            assert after == sorted(after)
 
 
 @pytest.mark.property

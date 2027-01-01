@@ -242,15 +242,26 @@ def test_bulk_reads_preserve_order_and_duplicates_and_skip_missing_items(open_co
     second = queue.append(NewWork("jobs", "b", "s", "rollout", {"task_index": 4}))
     queue.append(NewWork("other", "missing", "s", "rollout", {}))
 
-    for payload in (True, False):
-        stored = {item.id: item if payload else dataclasses.replace(item, payload={}) for item in (first, second)}
-        assert queue.items("jobs", payload=payload) == tuple(stored.values())
-        assert queue.items("jobs", id_prefix="b", payload=payload) == (stored["b"],)
-        for ids in ([], ["missing"], ["b", "missing", "a", "b"], ["a", "a", "b"]):
-            expected = tuple(stored[key] for key in ids if key in stored)
-            assert queue.read_items("jobs", ids, payload=payload) == expected
-            assert WorkQueue.read_items(queue, "jobs", ids, payload=payload) == expected
-    assert queue.read_items("jobs", ["b", "a"]) == (second, first)
+    def check(items: tuple[WorkItem, WorkItem]) -> None:
+        for payload in (True, False):
+            stored = {item.id: item if payload else dataclasses.replace(item, payload={}) for item in items}
+            assert queue.items("jobs", payload=payload) == tuple(stored.values())
+            assert queue.items("jobs", id_prefix="b", payload=payload) == (stored["b"],)
+            for ids in ([], ["missing"], ["b", "missing", "a", "b"], ["a", "a", "b"]):
+                expected = tuple(stored[key] for key in ids if key in stored)
+                assert queue.read_items("jobs", ids, payload=payload) == expected
+                assert WorkQueue.read_items(queue, "jobs", ids, payload=payload) == expected
+        assert queue.read_items("jobs", ["b", "a"]) == items[::-1]
+
+    check((first, second))
+    claimed = queue.take("jobs", "worker", ["rollout"])
+    assert claimed is not None and claimed.id == "a"
+    cancelled = queue.cancel("jobs", "b", "superseded")
+    assert cancelled is not None and (cancelled.state, cancelled.error) == ("failed", "superseded")
+    check((claimed, cancelled))
+    finished = queue.finish("jobs", "a", "worker", {"score": 0.75}, claim=claimed)
+    assert (finished.state, finished.result) == ("finished", {"score": 0.75})
+    check((finished, cancelled))
 
 
 def test_the_items_of_an_id_prefix_are_the_items_whose_id_starts_with_it(open_coordination):
@@ -3364,3 +3375,26 @@ def test_training_stop_redelivery_survives_job_reuse_and_replacement_success(ope
         assert queue.maintenance.delete_final(finished_before=now + 1) == 1
 
     check()
+
+
+@pytest.mark.unit
+def test_only_the_current_import_claim_can_install_a_snapshot_once(open_coordination):
+    from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, IMPORT_SNAPSHOT
+
+    queue = open_coordination(lease_seconds=120).queue
+    payload = {"owner": "acme", "uri": "file:///example", "metadata": {"kind": "trajectory"}}
+    queue.append(NewWork(DATA_QUEUE, "transfer", "acme", DATA_IMPORT_KIND, payload))
+    first = queue.take(DATA_QUEUE, "worker", [DATA_IMPORT_KIND])
+    queue.write_metadata(DATA_QUEUE, first.id, IMPORT_SNAPSHOT, {}, lease=first)
+    queue.give_back(DATA_QUEUE, first.id, "worker")
+    second = queue.take(DATA_QUEUE, "worker", [DATA_IMPORT_KIND])
+    candidate = {"digest": "a" * 64}
+    for stale in (None, first, ("worker", second.attempt_count)):
+        with pytest.raises(WorkLeaseLostError):
+            queue.write_metadata(DATA_QUEUE, first.id, IMPORT_SNAPSHOT, candidate, lease=stale)
+    winner = queue.write_metadata(DATA_QUEUE, second.id, IMPORT_SNAPSHOT, candidate, lease=second)
+    other = {"digest": "b" * 64}
+    assert queue.write_metadata(DATA_QUEUE, second.id, IMPORT_SNAPSHOT, other, lease=second) == winner
+    with pytest.raises(ValueError):
+        queue.give_back(DATA_QUEUE, second.id, "worker", metadata={IMPORT_SNAPSHOT: other})
+    assert queue.read(DATA_QUEUE, first.id).metadata[IMPORT_SNAPSHOT] == candidate

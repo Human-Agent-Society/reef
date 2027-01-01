@@ -124,8 +124,9 @@ class NumberedChat(RolloutChat):
             }
             if content.endswith(" abort"):
                 training["finish_reason"] = "abort"
+            identifier = f"chatcmpl-{number}"
             completion = {
-                "id": f"chatcmpl-{number}",
+                "id": identifier,
                 "object": "chat.completion",
                 "created": 1,
                 "model": "m",
@@ -133,7 +134,7 @@ class NumberedChat(RolloutChat):
                 "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
                 "training": training,
             }
-            self.answers[completion["id"]] = completion
+            self.answers[identifier] = completion
         return 200, completion
 
 
@@ -175,7 +176,9 @@ class CallingLab(TaskLab):
         tags: Mapping[str, str],
         overrides: Mapping[str, object],
     ) -> RolloutRow:
-        url = f"{agent['kwargs']['api_base']}/chat/completions"
+        kwargs = agent["kwargs"]
+        assert isinstance(kwargs, Mapping)
+        url = f"{kwargs['api_base']}/chat/completions"
         for content in self.contents:
             answer = self.threads.submit(self.post, url, content)
             if content == "wait":
@@ -200,25 +203,9 @@ def training_runner(tmp_path: Path, endpoint: ChatEndpoint, lab: TaskLab) -> tup
     return TrainingRolloutRunner(settings, endpoint, model="m", work_dir=tmp_path / "work", lab=lab), task_path
 
 
-@pytest.mark.unit
-def test_a_training_runner_takes_each_setting_of_its_job_and_reports_nothing(tmp_path: Path) -> None:
-    agent = {"name": "own-agent"}
-    settings = HarborSettings(agent, sandbox="modal", agent_host="host", concurrency=3, verifier_timeout_reward=0.5)
-    chat = NumberedChat()
-    with ChatEndpoint(chat) as endpoint:
-        runner = TrainingRolloutRunner(
-            settings, endpoint, model="m", work_dir=tmp_path, lab=CallingLab((), chat), model_adapter="a"
-        )
-
-    assert (runner.agent, runner.environment, runner.agent_host) == (agent, "modal", "host")
-    assert (runner.concurrency, runner.verifier_timeout_reward) == (3, 0.5)
-    assert runner.policy_model == PolicyModel("m", "a")
-    assert (runner.is_reporting, runner.is_unrecorded, runner.keeps_turns) == (False, True, True)
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("streams", [False, True])
-def test_each_turn_gets_the_capture_of_its_own_call_and_the_agent_gets_no_capture(
+def test_parallel_duplicate_turns_keep_their_captures_private_through_abort_and_retry(
     tmp_path: Path, streams: bool
 ) -> None:
     chat = NumberedChat()
@@ -228,53 +215,76 @@ def test_each_turn_gets_the_capture_of_its_own_call_and_the_agent_gets_no_captur
         runner, task_path = training_runner(tmp_path, endpoint, lab)
         request = RolloutRequest(runner.harness, runner.policy_model, str(task_path))
         rollouts = runner.run_rollouts([request, request])
+        assert endpoint.captures.rollouts == {}
+        assert all(training_rollout(result).reward is None for result in rollouts)
+        lab.contents = ("again",)
+        retry = runner.run(task_path)
+        assert training_rollout(retry).reward == 1.0
+        assert [turn.response["id"] for turn in retry.turns] == ["chatcmpl-8"]
 
     assert [(len(rollout.turns), rollout.aborted_calls, rollout.error) for rollout in rollouts] == [(3, 1, "")] * 2
     turns = [turn for rollout in rollouts for turn in rollout.turns]
     # A turn is the whole answer of the chat to that call, streamed or not.
     assert [turn.response for turn in turns] == [chat.answers[turn.response["id"]] for turn in turns]
     assert len({turn.response["id"] for turn in turns}) == 6
-    assert len(lab.received) == 8 and not any("training" in body or "log_probs" in body for body in lab.received)
+    assert len(lab.received) == 9 and not any("training" in body or "log_probs" in body for body in lab.received)
     # No capture outlives its rollout, not even the one of an aborted call, which no turn takes.
     assert endpoint.captures.rollouts == {}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("content", ["hidden abort", "unfinished abort"])
-def test_an_engine_abort_that_only_the_capture_reports_counts_and_trains_nothing(tmp_path: Path, content: str) -> None:
+def test_configured_runner_filters_capture_only_aborts_in_the_training_job(tmp_path: Path, content: str) -> None:
+    agent = {"name": "own-agent", "kwargs": {"api_base": "{base_url}/v1"}}
+    settings = HarborSettings(
+        agent, sandbox="modal", agent_host="127.0.0.1", concurrency=3, verifier_timeout_reward=0.5
+    )
     chat = NumberedChat()
     lab = CallingLab(("first", content, "again"), chat)
+    task = tmp_path / "add"
+    task.mkdir()
+    (task / "task.toml").touch()
     with ChatEndpoint(chat) as endpoint:
-        runner, task_path = training_runner(tmp_path, endpoint, lab)
+        runner = TrainingRolloutRunner(settings, endpoint, model="m", work_dir=tmp_path, lab=lab, model_adapter="a")
+        assert (runner.agent, runner.environment, runner.agent_host) == (agent, "modal", "127.0.0.1")
+        assert (runner.concurrency, runner.verifier_timeout_reward) == (3, 0.5)
+        assert runner.policy_model == PolicyModel("m", "a")
+        assert (runner.is_reporting, runner.is_unrecorded, runner.keeps_turns) == (False, True, True)
         with runner.shared_capture_proxy():
-            rollout = runner.run(task_path)
-
+            rollout = runner.run(task)
+        assert endpoint.captures.rollouts == {}
     assert rollout.aborted_calls == 1 and rollout.model_calls_answered == (True, False, True)
     assert [turn.response["id"] for turn in rollout.turns] == ["chatcmpl-0", "chatcmpl-2"]
-    assert training_rollout(rollout).reward is None, "a rollout with an engine abort trains"
+    assert training_rollout(rollout).reward is None
+    assert all("training" not in answer for answer in lab.received)
 
 
-@pytest.mark.unit
-def test_a_call_that_is_answered_after_its_rollout_ended_leaves_no_capture(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_late_answers_cannot_attach_to_a_reused_capture_proxy(tmp_path: Path) -> None:
     chat = NumberedChat()
     lab = CallingLab(("first", "wait"), chat)
     with ChatEndpoint(chat) as endpoint:
         runner, task_path = training_runner(tmp_path, endpoint, lab)
         with runner.shared_capture_proxy():
             rollout = runner.run(task_path)
+            lab.contents = ("first",)
+            retry = runner.run(task_path)
+            assert [turn.response["id"] for turn in retry.turns] == ["chatcmpl-1"]
             chat.released.set()
             [late_answer] = lab.late_answers
-            assert "answer 1" in late_answer.result(timeout=60)
+            assert "answer 2" in late_answer.result(timeout=60)
 
     assert [turn.response["training"]["tokens"] for turn in rollout.turns] == [[1, 2, 100]]
     assert endpoint.captures.rollouts == {}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "ending", [RuntimeError("the agent failed"), asyncio.CancelledError()], ids=["fails", "cancelled"]
 )
-def test_a_rollout_that_fails_or_is_cancelled_leaves_no_capture(tmp_path: Path, ending: BaseException) -> None:
+def test_failed_or_cancelled_rollouts_leave_no_capture_for_the_next_attempt(
+    tmp_path: Path, ending: BaseException
+) -> None:
     chat = NumberedChat()
     lab = CallingLab(("first",), chat, ending=ending)
     with ChatEndpoint(chat) as endpoint:
@@ -282,49 +292,44 @@ def test_a_rollout_that_fails_or_is_cancelled_leaves_no_capture(tmp_path: Path, 
         with pytest.raises(type(ending)):
             asyncio.run(runner.run_async(task_path))
 
-    assert len(lab.received) == 1
-    assert endpoint.captures.rollouts == {}
-
-
-@pytest.mark.unit
-def test_an_answered_call_without_a_capture_fails_its_rollout(tmp_path: Path) -> None:
-    chat = NumberedChat()
-    with ChatEndpoint(chat) as endpoint, ChatEndpoint(chat) as other_captures:
-        runner, task_path = training_runner(tmp_path, endpoint, CallingLab(("first",), chat))
-        with pytest.raises(TaskRolloutError, match="chatcmpl-0 has no training capture"):
+        assert len(lab.received) == 1 and endpoint.captures.rollouts == {}
+        lab.ending = None
+        with (
+            ChatEndpoint(chat) as other_captures,
+            pytest.raises(TaskRolloutError, match="chatcmpl-1 has no training capture"),
+        ):
             asyncio.run(runner.run_async(task_path, inference_url=other_captures.url))
+        assert endpoint.captures.rollouts == {}
+        retry = asyncio.run(runner.run_async(task_path))
+        assert [turn.response["id"] for turn in retry.turns] == ["chatcmpl-2"]
+        assert endpoint.captures.rollouts == {}
 
-    assert endpoint.captures.rollouts == {}
 
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "header_lines",
     [b"Content-Length: abc\r\n", b"Content-Length: -1\r\n"],
     ids=["non-numeric", "negative"],
 )
-def test_chat_endpoint_rejects_invalid_content_length_with_400(header_lines: bytes) -> None:
+def test_chat_endpoint_refuses_bad_lengths_before_dispatch_but_serves_the_next_call(header_lines: bytes) -> None:
+    calls = []
+
     class EchoChat(RolloutChat):
-        """Stateless RolloutChat test double for header rejection tests.
-
-        Has no fields or mutable state. ``answer`` ignores ``path`` and ``payload`` and always returns
-        ``(200, {"ok": True})``.
-        """
-
         def answer(self, path: str, payload):
+            calls.append(payload)
             return 200, {"ok": True}
 
     with ChatEndpoint(EchoChat()) as endpoint:
         parsed = urlsplit(endpoint.url)
         with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=30.0) as sock:
-            sock.settimeout(30.0)
             sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n" + header_lines + b"\r\n{}")
-            response = b""
-            while chunk := sock.recv(4096):
-                response += chunk
-    status_line = response.split(b"\r\n", 1)[0]
-    assert b" 400 " in status_line, f"unexpected response: {response!r}"
-    assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]["message"]
+            with sock.makefile("rb") as reader:
+                status, body = reader.read().split(b"\r\n\r\n", 1)
+        assert b" 400 " in status.splitlines()[0] and json.loads(body)["error"]["message"]
+        assert calls == []
+        with urllib.request.urlopen(endpoint.url + "/v1/chat/completions", data=b"{}", timeout=30) as response:
+            assert response.status == 200 and json.load(response) == {"ok": True}
+        assert calls == [{}]
 
 
 @pytest.mark.property
@@ -333,11 +338,12 @@ def test_both_rollout_settings_agree_at_the_failure_fraction_boundaries() -> Non
     values.extend(index / 32 for index in range(-1, 34))
     for fraction in [None, *values, 0, 1, math.nan, math.inf, 10**400, True, False, "0.5"]:
         for settings_cls, extra in ((HarborSettings, {}), (RolloutSettings, {"rollouts_per_task": 2})):
+            fields: dict[str, Any] = {**extra, "max_failed_fraction": fraction}
             if fraction is None or (isinstance(fraction, float) and 0 < fraction < 1):
-                assert settings_cls(**extra, max_failed_fraction=fraction).max_failed_fraction == fraction
+                assert settings_cls(**fields).max_failed_fraction == fraction
             else:
                 with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
-                    settings_cls(**extra, max_failed_fraction=fraction)
+                    settings_cls(**fields)
 
 
 @pytest.mark.property
@@ -366,35 +372,47 @@ def test_a_step_deadline_is_a_positive_finite_number_of_seconds(repeats: int, de
             task_rollouts.task_rollout_settings({"rollout": fields}, "rollout", RolloutSettings)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(("step_deadline_seconds", "tasks_run"), [(None, 3), (15.0, 2), (5.0, 1)])
-def test_no_new_task_starts_after_the_step_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step_deadline_seconds: float | None, tasks_run: int
-) -> None:
-    clock = [0.0]
-    monkeypatch.setattr(task_rollouts, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    chat = NumberedChat()
-    with ChatEndpoint(chat) as endpoint:
-        runner, _ = training_runner(tmp_path, endpoint, CallingLab((), chat))
+@pytest.mark.property
+@settings(max_examples=24, deadline=None)
+@given(st.integers(1, 6), st.integers(2, 5), st.none() | st.integers(1, 80))
+@example(3, 2, None)
+@example(3, 2, 15)
+@example(3, 2, 5)
+@example(3, 2, 10)
+def test_deadlines_admit_whole_task_groups_at_exact_clock_boundaries(count, repeats, deadline):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        clock = [0.0]
+        patch.setattr(task_rollouts, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        runner = TaskRolloutRunner(
+            scenario="s",
+            model=None,
+            reef_url=None,
+            is_reporting=False,
+            is_unrecorded=True,
+            work_dir=root / "work",
+            lab=CallingLab((), NumberedChat()),
+            concurrency=2,
+        )
 
-        async def run_for_five_seconds(task_path: Path) -> TaskRollout:
-            clock[0] += 5.0
+        async def run(task_path):
+            clock[0] += 5
             return replace(rollout((), ()), task_path=task_path)
 
-        monkeypatch.setattr(runner, "run_async", run_for_five_seconds)
-        tasks = [TaskSample(tmp_path / f"task-{index}") for index in range(3)]
+        patch.setattr(runner, "run_async", run)
+        tasks = [TaskSample(root / f"task-{index}") for index in range(count)]
         for task in tasks:
             task.task_path.mkdir()
             (task.task_path / "task.toml").touch()
-        settings = RolloutSettings(rollouts_per_task=2, concurrency=2, step_deadline_seconds=step_deadline_seconds)
+        settings = RolloutSettings(rollouts_per_task=repeats, concurrency=2, step_deadline_seconds=deadline)
         executed, rollouts = run_task_batches(runner, tasks, settings)
+        expected = tasks if deadline is None else tasks[: math.ceil(deadline / (5 * repeats))]
+        assert executed == expected and clock[0] == len(expected) * repeats * 5
+        assert [r.task_path for r in rollouts] == [task.task_path for task in expected for _ in range(repeats)]
 
-    assert executed == tasks[:tasks_run]
-    assert [rollout.task_path for rollout in rollouts] == [task.task_path for task in executed for _ in range(2)]
 
-
-@pytest.mark.unit
-def test_a_free_slot_starts_the_next_group_while_a_slow_rollout_runs(
+@pytest.mark.integration
+def test_out_of_order_rollouts_fill_free_slots_and_return_in_submission_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     chat = NumberedChat()
@@ -405,14 +423,17 @@ def test_a_free_slot_starts_the_next_group_while_a_slow_rollout_runs(
         (second / "task.toml").touch()
         next_started = asyncio.Event()
         started: list[Path] = []
+        completed: list[int] = []
 
         async def run(task_path: Path) -> TaskRollout:
+            index = len(started)
             started.append(task_path)
             if len(started) == 1:
                 await asyncio.wait_for(next_started.wait(), timeout=3)
             if task_path == second:
                 next_started.set()
-            return replace(rollout((), ()), task_path=task_path)
+            completed.append(index)
+            return replace(rollout((), ()), task_path=task_path, reward=float(index))
 
         monkeypatch.setattr(runner, "run_async", run)
         tasks = [TaskSample(first), TaskSample(second)]
@@ -421,49 +442,18 @@ def test_a_free_slot_starts_the_next_group_while_a_slow_rollout_runs(
     assert executed == tasks
     assert started == [first] * 3 + [second] * 3
     assert [result.task_path for result in rollouts] == started
+    assert completed.index(0) > completed.index(3)
+    assert [r.reward for r in rollouts] == list(range(6))
 
 
-@pytest.mark.unit
-def test_deadline_groups_share_a_template_and_do_not_build_skipped_tasks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    chat = NumberedChat()
-    with ChatEndpoint(chat) as endpoint:
-        runner, first = training_runner(tmp_path, endpoint, CallingLab((), chat))
-        second = tmp_path / "skipped"
-        second.mkdir()
-        (second / "task.toml").touch()
-        builds: list[Path] = []
-
-        async def build(task_path: Path, slots: asyncio.Semaphore) -> str:
-            async with slots:
-                builds.append(task_path)
-                await asyncio.sleep(0)
-                return ""
-
-        async def run(task_path: Path) -> TaskRollout:
-            return replace(rollout((), ()), task_path=task_path)
-
-        monkeypatch.setattr(runner, "run_async", run)
-        monkeypatch.setattr(runner, "build_task_environment", build)
-        monkeypatch.setattr(runner, "builds_environment_first", lambda path: True)
-        decisions = iter([True, False])
-        requests = [
-            RolloutRequest(runner.harness, runner.policy_model, str(path))
-            for path in (first, first, second)
-            for _ in range(2)
-        ]
-        completed = runner.run_rollouts(requests, group_size=2, admit_next=lambda: next(decisions))
-    assert builds == [first]
-    assert [result.task_path for result in completed] == [first] * 4
-
-
-@pytest.mark.unit
+@pytest.mark.property
 @settings(deadline=None)
-@given(st.integers(2, 4), st.integers(1, 7), st.booleans())
-@example(2, 1, False)
-@example(2, 3, True)
-def test_an_admitted_group_keeps_its_slot_through_remote_builds(group_size, deadline, prepared_second):
+@given(st.integers(2, 4), st.integers(1, 10), st.booleans(), st.lists(st.sampled_from("ABC"), min_size=2, max_size=5))
+@example(2, 1, False, list("ABC"))
+@example(2, 3, True, list("ABC"))
+@example(2, 3, False, list("AAB"))
+def test_admission_shares_remote_builds_only_among_started_groups(group_size, deadline, prepared_second, names):
+
     built, started, checked_at = [], [], []
 
     async def build(path, slots):
@@ -499,15 +489,15 @@ def test_an_admitted_group_keeps_its_slot_through_remote_builds(group_size, dead
         patch.setattr(runner, "builds_environment_first", lambda path: not prepared_second or path.name != "B")
         patch.setattr(runner, "run_async", run)
         requests = []
-        for name in "ABC":
+        for name in names:
             path = root / name
-            path.mkdir()
+            path.mkdir(exist_ok=True)
             (path / "task.toml").touch()
             requests.extend([RolloutRequest(runner.harness, None, str(path))] * group_size)
         completed = runner.run_rollouts(requests, group_size=group_size, admit_next=admit)
 
-    admitted = "ABC"[: (deadline + group_size - 1) // group_size]
+    admitted = names[: (deadline + group_size - 1) // group_size]
     assert started == [name for name in admitted for _ in range(group_size)]
     assert [result.task_path.name for result in completed] == started
-    assert built == [name for name in admitted if not prepared_second or name != "B"]
-    assert checked_at == [group_size * i for i in range(1, min(len(admitted), 2) + 1)]
+    assert built == [name for name in dict.fromkeys(admitted) if not prepared_second or name != "B"]
+    assert checked_at == [group_size * i for i in range(1, min(len(admitted), len(names) - 1) + 1)]

@@ -417,10 +417,26 @@ def test_preview_requires_each_selection_field_and_its_source(
     ],
 )
 def test_any_foreign_or_incomplete_selection_is_refused(path: tuple[str, ...], value: object) -> None:
-    result, requests = select_once(json_reply(mutated(path, value)))
-    assert isinstance(result, RoutingRequestError)
-    assert (result.status, result.code) == (502, "routing_selection")
-    assert len(requests) == 1
+    async def run():
+        async with fake_router(json_reply(mutated(path, value))) as (router, url), started(url) as client:
+            with pytest.raises(RoutingRequestError) as error:
+                await client.select(ROUTING, SNAPSHOT.scenarios["chat-opd"], request_payload())
+            assert (error.value.status, error.value.code) == (502, "routing_selection")
+            assert len(router.requests) == 1
+            router.reply = json_reply(selection_reply("chat-opd", "teacher_requested", "shared-teacher"))
+            decision = await client.select(ROUTING, SNAPSHOT.scenarios["chat-opd"], request_payload())
+            assert decision == RoutingDecision(
+                SNAPSHOT.targets["shared-teacher"],
+                SNAPSHOT.version,
+                "chat-opd",
+                "auto",
+                "rule",
+                "teacher_requested",
+                ACTIVE,
+            )
+            assert len(router.requests) == 2
+
+    asyncio.run(run())
 
 
 @pytest.mark.integration

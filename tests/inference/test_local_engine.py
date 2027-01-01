@@ -261,6 +261,11 @@ subprocess.Popen([sys.executable, "-c", {child_script!r}, str(info_file)])
         second_child = psutil.Process(second_info["pid"])
         children.append(second_child)
         assert second_child.pid != first_child.pid
+        second = runtime.process
+        assert second is not None and second is not first and health_ok(runtime)
+        assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        assert runtime.process is second
+        assert json.loads(child_info_file.read_text()) == second_info
 
         runtime.shutdown()
         assert runtime.process is None and runtime.process_token is None

@@ -540,6 +540,9 @@ class WorkQueue(ABC):
 
         The queue reserves ``TAKE_RESERVED_METADATA`` for take. Setting one here raises ValueError.
         Registering a record upload requires the current jobs claim, including its creation sequence.
+        Only an import claim can write ``IMPORT_SNAPSHOT``. An empty object marks a new transfer. The first
+        nonempty snapshot wins, and later proposals return the stored item unchanged. An unmarked retry of a
+        legacy import cannot select a source retroactively. Settlement metadata cannot change the snapshot.
         """
 
     @abstractmethod

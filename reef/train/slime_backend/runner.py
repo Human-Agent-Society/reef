@@ -111,6 +111,12 @@ logger = logging.getLogger(__name__)
 SERVING_DISPOSE_TIMEOUT_S = 120.0
 
 
+def rollout_reward_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """The diagnostic and trained scores of one rollout, independent of its checkpoint retention score."""
+    names = ("rollout/raw_reward", "rollout/rewards", "rollout/trained_reward", "rollout/trained_rollouts")
+    return {name: metrics[name] for name in names if name in metrics}
+
+
 class SlimeJobRunner(SlimeJobs):
     """Train a job as Slime rollouts on the runner's workers, from Slime's latest checkpoint.
 
@@ -823,10 +829,12 @@ class SlimeJobRunner(SlimeJobs):
         if started is not None and started["rollout_id"] == self.loaded_rollout_id and started["step"] > recorded:
             # A restart stopped the job after Megatron saved this rollout, which the workers loaded again.
             rollout = SlimeRound(started["rollout_id"], started["step"], None, None, None, {})
-            # The loop records the retention reward before the save. A record from an older driver has none.
             reward = started.get("reward")
             metrics: dict[str, Any] = {"resumed": 1}
-            if reward is not None:
+            if "reward_metrics" in started:
+                metrics.update(rollout_reward_metrics(started["reward_metrics"]))
+            elif reward is not None:
+                # Older drivers stored only the whole-batch score, or no reward at all.
                 metrics["rollout/raw_reward"] = reward
             try:
                 self.recover_rollout(job.job_id, directory, rollout, None, metrics, reward=reward)
@@ -879,9 +887,7 @@ class SlimeJobRunner(SlimeJobs):
         interval = save_interval or total
         metrics: dict[str, Any] = {}
         if done and (saved := self.saved(directory)):
-            previous_metrics = saved[-1].metrics
-            if "rollout/raw_reward" in previous_metrics:
-                metrics["rollout/raw_reward"] = previous_metrics["rollout/raw_reward"]
+            metrics.update(rollout_reward_metrics(saved[-1].metrics))
         results_offset = 0
         all_results: list[TaskRolloutResult] = []
         trained_steps = done
@@ -963,6 +969,9 @@ class SlimeJobRunner(SlimeJobs):
                 # checkpoints under the ``best_reward`` retention policy.
                 raw_reward = rollout_metrics.get("rollout/raw_reward")
                 reported = raw_reward if raw_reward is not None else rollout_metrics.get("rollout/rewards")
+                if task_reward is None:
+                    # Keep the full-batch diagnostic. Older workers only report that mean.
+                    reported = rollout_metrics.get("rollout/trained_reward", reported)
                 reward = None if reported is None else float(reported)
                 protected = set() if self.loaded_rollout_id is None else {self.loaded_rollout_id}
                 with self.storage.admit(rollout_id=rollout_id, active_rollouts=protected) as storage_plan:
@@ -970,7 +979,16 @@ class SlimeJobRunner(SlimeJobs):
                         raise RuntimeError(
                             f"checkpoint storage is full at step {step}: {'; '.join(storage_plan['reasons'])}"
                         )
-                    write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout_id, "step": step, "reward": reward})
+                    # Local saves without a publication hook have no other copy of the reward diagnostics.
+                    write_json(
+                        directory / ROLLOUT_FILE,
+                        {
+                            "rollout_id": rollout_id,
+                            "step": step,
+                            "reward": reward,
+                            "reward_metrics": rollout_reward_metrics(rollout_metrics),
+                        },
+                    )
                     self.save_rollout(job, directory, rollout, None, rollout_metrics, reward)
                 self.publish_rollout(job.job_id, rollout_id, step, new_save=True)
                 metrics["rollout_id"] = rollout_id

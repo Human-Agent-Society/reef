@@ -13,13 +13,15 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import create_autospec
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core.training_request import TrainingRequest
@@ -28,7 +30,7 @@ from reef.execution.sandbox.process import LocalExecutor, ProcessOutcome, Progra
 from reef.execution.sandbox.remote import pack
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
-from reef.harness.tree.tree import TreePatch
+from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.calls import JobCalls
@@ -139,18 +141,11 @@ def post(url: str, body: dict) -> tuple[int, bytes]:
         return error.code, error.read()
 
 
-class NoRun:
-    """An agent run whose check and trial answer what they were asked, for the gateway's routes."""
-
-    def check(self) -> dict:
-        return {"admitted": True}
-
-    def trial(self, task: str, script: dict[str, object] | None = None) -> dict:
-        return {"task": task} if script is None else {"script": script}
-
-
 def no_tools() -> tuple[CheckTool, TrialTool]:
-    run = NoRun()
+    """The gateway echoes tasks and parsed scripts without launching pi."""
+    run = create_autospec(AgentRun, instance=True)
+    run.check.return_value = {"admitted": True}
+    run.trial.side_effect = lambda task, script=None: {"task": task} if script is None else {"script": script}
     return CheckTool(run), TrialTool(run)
 
 
@@ -227,11 +222,12 @@ def agent_step(tmp_path: Path, models: ModelBindings) -> tuple[Workspace, Servic
     return workspace, job_services(workspace, models)
 
 
-@pytest.mark.unit
-def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_reviewed(tmp_path, upstream) -> None:
+@pytest.mark.integration
+@pytest.mark.parametrize("configured", [False, True])
+def test_the_trial_and_published_tree_agree_even_when_speech_is_unavailable(tmp_path, upstream, configured) -> None:
     # The method takes the agent and the multimodal gateway from its job's services.
     agent = AgentSettings("pi", LocalExecutor(), 60.0, str(fake_pi(tmp_path)))
-    gateway = MultimodalSettings(PRESETS["openrouter"], f"{upstream.url}/api", "sk-or-test")
+    gateway = MultimodalSettings(PRESETS["openrouter"], f"{upstream.url}/api", "sk-or-test") if configured else None
     data = JobData("demo:1", (), request=ASK)
     result, activity = reefine_step(tmp_path, ReefineMethod(30.0), data, served_of(upstream), agent, gateway)
     metrics = result.metrics
@@ -249,6 +245,13 @@ def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_rev
     assert (job_dir / "output" / "agent-session.jsonl").read_text().count('"done"') == 1
     checks = [json.loads(line) for line in (job_dir / "output" / "agent-checks.jsonl").read_text().splitlines()]
     assert [check["kind"] for check in checks] == ["check", "trial"] and checks[0]["valid"] is True
+    published = HarnessTree.read(job_dir / "harness")
+    assert published.files["extensions/speak.ts"] == SPEAK
+    assert checks[0]["candidate"] == checks[1]["candidate"] == published.checksum()
+    if not configured:
+        assert "spoke with status 501" in json.dumps(checks[1])
+        assert not any("audio" in req["path"] for req in upstream.requests)
+        return
     # The trial's speech call reached the provider, and its refusal is in the step's call record for the agent.
     speech = [r for r in upstream.requests if r["path"] == "/api/v1/audio/speech"]
     assert speech and speech[0]["body"]["model"] == "not/real"
@@ -269,17 +272,7 @@ def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_rev
     assert kinds[-2:] == ["model", "model"] and activity[-1]["text"].startswith("served-model answered in")
 
 
-@pytest.mark.unit
-def test_without_a_gateway_the_trials_speech_call_answers_501(tmp_path, upstream) -> None:
-    agent = AgentSettings("pi", LocalExecutor(), 60.0, str(fake_pi(tmp_path)))
-    data = JobData("demo:1", (), request=ASK)
-    result, _ = reefine_step(tmp_path, ReefineMethod(30.0), data, served_of(upstream), agent)
-    checks = (Path(result.metrics["step_record"]) / "output" / "agent-checks.jsonl").read_text()
-    assert "spoke with status 501" in checks
-    assert [request["path"] for request in upstream.requests if "audio" in request["path"]] == []
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("mode", "failure"),
     [
@@ -288,9 +281,7 @@ def test_without_a_gateway_the_trials_speech_call_answers_501(tmp_path, upstream
         ("budget", "the agent's model response failed: the model's reply hit its token budget"),
     ],
 )
-def test_an_agent_that_changes_nothing_or_fails_its_model_call_hands_back_no_change(
-    tmp_path, upstream, mode, failure
-) -> None:
+def test_rejected_agent_changes_stay_in_diagnostics_and_skip_review(tmp_path, upstream, mode, failure) -> None:
     """A run that writes nothing, or that pi ends on a failed model response (exiting zero all the same), is no
     answer. A reasoning model that spends the reply budget on its reasoning ends the turn with nothing: the step
     names the budget, so the person raises it instead of guessing."""
@@ -300,23 +291,38 @@ def test_an_agent_that_changes_nothing_or_fails_its_model_call_hands_back_no_cha
     )
     assert answered.patch.changes == {} and answered.notes["failure"].startswith(failure)
     assert answered.notes["agent"]["exit_code"] == 0
+    assert not any("chat/completions" in request["path"] for request in upstream.requests)
+    assert TREE.apply(answered.patch) == TREE
+    diagnostic = workspace.output / "agent-harness"
+    if mode == "idle":
+        assert not diagnostic.exists()
+    else:
+        assert (diagnostic / "extensions" / "speak.ts").read_text() == SPEAK
+        assert answered.notes["agent"]["trials"] == 1
 
 
-@pytest.mark.unit
-def test_off_pi_the_agent_stays_idle_and_the_served_model_answers(tmp_path) -> None:
-    """The agent's rules and trials are pi's: on another adapter a job whose services hold an agent answers in
-    text."""
-    workspace = step_workspace(tmp_path, adapter="dsh")
-    served = Served(designed({"rules.md": "Run the tests first.\n"}), json.dumps(REVIEW))
-    execution = agent_of(tmp_path / "no-such-pi").execution
-    services = job_services(workspace, ModelBindings(served=served), agent=execution)
-    ReefineMethod().run(HarnessJob(workspace, services))
-    assert workspace.tree() == TREE.apply(TreePatch({"rules.md": "Run the tests first.\n"}))
-    assert workspace.read_output().notes["review"] == REVIEW and "This harness is" in served.prompts[1]
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(st.text(alphabet="abcdefXYZ日🌍", min_size=1, max_size=24))
+@example("Run the tests first.")
+def test_off_pi_the_text_review_covers_the_exact_rule_without_launching_pi(rule) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        workspace = step_workspace(root, adapter="dsh")
+        files = {"rules.md": rule + "\n"}
+        served = Served(designed(files), json.dumps(REVIEW))
+        services = job_services(workspace, ModelBindings(served=served), agent=agent_of(root / "no-such-pi").execution)
+        ReefineMethod().run(HarnessJob(workspace, services))
+        assert workspace.tree() == TREE.apply(TreePatch(files))
+        assert workspace.read_output().notes["review"] == REVIEW
+        prompts = vars(served)["prompts"]
+        assert "This harness is" in prompts[1]
+        assert len(prompts) == 3 and rule in prompts[-1]
+        assert not (workspace.output / "agent-session.jsonl").exists()
 
 
-@pytest.mark.unit
-def test_a_run_past_its_limit_keeps_its_tree_and_progress_without_publishing(tmp_path, monkeypatch) -> None:
+@pytest.mark.integration
+def test_timed_out_edits_are_diagnostic_only_when_the_method_settles(tmp_path, monkeypatch) -> None:
     def launch(*args, root, workspace, **kwargs):
         reference = (root / "scratch" / "reference" / "pi-extension-api.md").read_text()
         assert "pi.getActiveTools()" in reference and "**replaces**" in reference
@@ -325,15 +331,26 @@ def test_a_run_past_its_limit_keeps_its_tree_and_progress_without_publishing(tmp
         raise ProgramTimeoutError("deadline")
 
     monkeypatch.setattr(reefine_agent, "launch_pi", launch)
+    execution = agent_of(tmp_path / "pi")
     workspace, services = agent_step(tmp_path, ModelBindings(served=ModelBinding(base_url="http://unused", model="m")))
-    answered = answer_with_agent(workspace, services, TREE, ASK, agent_of(tmp_path / "pi"))
+    answered = answer_with_agent(workspace, services, TREE, ASK, execution)
     assert answered.patch.changes == {} and "past its" in answered.notes["failure"]
     assert (workspace.output / "agent-harness" / "rules.md").read_text() == "Unfinished candidate"
     assert "remains unchecked" in (workspace.output / "progress.md").read_text()
+    (tmp_path / "retry").mkdir()
+    result, activity = reefine_step(
+        tmp_path / "retry",
+        ReefineMethod(30.0),
+        JobData("retry", (), request=ASK),
+        services.models,
+        AgentSettings("pi", LocalExecutor(), 60.0, str(tmp_path / "pi")),
+    )
+    assert result.artifact is None and not activity
+    assert "past its" in result.metrics["method_notes"]["failure"]
 
 
-@pytest.mark.unit
-def test_the_tree_reads_back_only_the_changes_a_request_may_make(tmp_path) -> None:
+@pytest.mark.integration
+def test_repairing_a_link_restores_exactly_the_permitted_changes(tmp_path) -> None:
     workspace, services = agent_step(tmp_path, ModelBindings(served=ModelBinding(base_url="http://m", model="m")))
     run = AgentRun(workspace, services, TREE, agent_of(tmp_path / "pi"))
     assert run.read() == (TREE, [])
@@ -363,10 +380,13 @@ def test_the_tree_reads_back_only_the_changes_a_request_may_make(tmp_path) -> No
     (harness / "commands" / "linked.md").symlink_to(harness / "notes.txt")
     checked = run.check()
     assert checked["valid"] is False and checked["problems"] == ["harness/commands/linked.md is a symbolic link"]
+    (harness / "commands" / "linked.md").unlink()
+    assert run.read() == (candidate, unread)
+    assert TREE.apply(TREE.diff(candidate)) == candidate
 
 
-@pytest.mark.unit
-def test_a_binary_scratch_file_and_the_links_of_an_install_leave_the_change_readable(tmp_path) -> None:
+@pytest.mark.integration
+def test_install_artifacts_and_unreadable_subtrees_do_not_change_the_candidate(tmp_path, monkeypatch) -> None:
     """One stray file does not cost the request: a binary off the layout and the node_modules/ of an npm install,
     its .bin links included, are left out and named, the directory once. A file a request may write must be text."""
     workspace, services = agent_step(tmp_path, ModelBindings(served=ModelBinding(base_url="http://m", model="m")))
@@ -388,14 +408,8 @@ def test_a_binary_scratch_file_and_the_links_of_an_install_leave_the_change_read
     (harness / "extensions" / "speak.ts").write_bytes(b"\xff\xfe")
     assert run.check()["problems"][0].startswith("harness/extensions/speak.ts is not UTF-8 text")
 
+    (harness / "extensions" / "speak.ts").unlink()
 
-@pytest.mark.unit
-def test_agent_run_read_prunes_excluded_directories(tmp_path, monkeypatch) -> None:
-    import os
-
-    workspace, services = agent_step(tmp_path, ModelBindings(served=ModelBinding(base_url="http://m", model="m")))
-    run = AgentRun(workspace, services, TREE, agent_of(tmp_path / "pi"))
-    harness = workspace.harness
     (harness / "node_modules" / "pkg" / "deep").mkdir(parents=True)
     (harness / "node_modules" / "pkg" / "deep" / "index.js").write_text("module.exports = {};\n")
     (harness / ".git" / "objects" / "aa").mkdir(parents=True)
@@ -410,22 +424,38 @@ def test_agent_run_read_prunes_excluded_directories(tmp_path, monkeypatch) -> No
             yield directory, subdirectories, names
 
     monkeypatch.setattr(os, "walk", recording_walk)
-    _candidate, unread = run.read()
+    blocked = harness / ".git" / "a_blocked"
+    blocked.mkdir()
+    (blocked / "file").write_text("ignored")
+    scandir = os.scandir
+
+    def restricted(path):
+        if path == blocked:
+            raise PermissionError
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", restricted)
+    assert reefine_agent.first_entry_in_directory(harness / ".git") == harness / ".git" / "objects" / "aa" / "deadbeef"
+    candidate, unread = run.read()
+    assert candidate.checksum() == checked["candidate"]
 
     assert unread == [
         "harness/.git/ holds no file of the harness tree, so nothing in it is read",
-        "harness/node_modules/ holds no file of the harness tree, so nothing in it is read",
+        *checked["unread"],
     ]
     assert not any(path.startswith(("node_modules", ".git", "empty_excluded")) for path in visited)
 
 
-@pytest.mark.unit
-def test_concurrent_tool_calls_pull_the_sandbox_tree_one_at_a_time(tmp_path) -> None:
+@pytest.mark.integration
+def test_concurrent_checks_record_each_remote_snapshot_exactly_once(tmp_path) -> None:
     """pi runs the tool calls of one turn at once, and each pull replaces the tree's directory: they take turns, and
     every one answers from a whole copy."""
     workspace, services = agent_step(tmp_path, ModelBindings(served=ModelBinding(base_url="http://m", model="m")))
-    (workspace.harness / "skills" / "answer-style" / "SKILL.md").write_text("---\nname: x\n---\nnew")
-    archive = pack(workspace.harness)
+    archives, expected = [], set()
+    for index in range(6):
+        (workspace.harness / "skills" / "answer-style" / "SKILL.md").write_text(f"---\nname: x\n---\nnew {index}")
+        archives.append(pack(workspace.harness))
+        expected.add(workspace.tree().checksum())
 
     class Sandbox:
         """What a pull asks of the E2B sandbox, counting how many pulls are inside it at once."""
@@ -447,28 +477,23 @@ def test_concurrent_tool_calls_pull_the_sandbox_tree_one_at_a_time(tmp_path) -> 
             time.sleep(0.05)  # long enough for unserialized pulls to overlap
             with self.counter:
                 self.inside -= 1
-            return archive
+                return archives.pop()
 
     sandbox = Sandbox()
     run = AgentRun(workspace, services, TREE, agent_of(tmp_path / "pi"))
     run.session = E2BSession(sandbox)
-    results: list[dict] = []
-    errors: list[BaseException] = []
+    ready = threading.Barrier(len(archives))
 
-    def check() -> None:
-        try:
-            results.append(run.check())
-        except BaseException as exc:
-            errors.append(exc)
+    def check():
+        ready.wait(timeout=10)
+        return run.check()
 
-    threads = [threading.Thread(target=check) for _ in range(6)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert errors == []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(check) for _ in range(6)]
+        results = [future.result(timeout=30) for future in futures]
     assert all(r["valid"] and r["files"] == {"skills/answer-style/SKILL.md": "written"} for r in results)
-    assert len(results) == 6 and sandbox.most_at_once == 1
+    assert sandbox.most_at_once == 1 and len(results) == len(run.checks) == 6
+    assert {r["candidate"] for r in results} == {r["candidate"] for r in run.checks} == expected
 
 
 def gateway_run(tmp_path: Path, *, timeout_s: float = 60.0) -> tuple[AgentRun, ReefineGateway]:
@@ -481,55 +506,45 @@ def gateway_run(tmp_path: Path, *, timeout_s: float = 60.0) -> tuple[AgentRun, R
     return run, gateway
 
 
-@pytest.mark.unit
-def test_a_trial_reserves_finish_time_and_records_the_exact_candidate(tmp_path, monkeypatch) -> None:
+@pytest.mark.integration
+def test_trial_log_distinguishes_head_timeout_driver_failure_and_refused_edit(tmp_path, monkeypatch):
     timeouts = []
 
-    def launch(*args, timeout, **kwargs):
+    def launch(*args, timeout, script, **kwargs):
         timeouts.append(timeout)
+        if script:
+            return ProcessOutcome(1, "", "node could not load pi"), []
+        if len(timeouts) == 1:
+            return ProcessOutcome(0, "", ""), []
         raise ProgramTimeoutError("trial deadline")
 
     monkeypatch.setattr(reefine_agent, "launch_pi", launch)
     run, gateway = gateway_run(tmp_path, timeout_s=100)
     try:
-        (run.workspace.harness / "rules.md").write_text("A changed rule.\n")
+        assert run.check()["valid"]
+        head = run.trial("hello")
+        assert head["ran"] and head["candidate"] == TREE.checksum()
+        rule = run.workspace.harness / "rules.md"
+        rule.write_text("A changed rule.\n")
         run.deadline = time.monotonic() + 15
-        first = run.trial("hello")
-        assert first["ran"] and "timed_out" in first and 0 < timeouts[0] <= 5
-        assert first["candidate"] == run.check()["candidate"]
-        (run.workspace.harness / "rules.md").write_text("Another changed rule.\n")
-        assert first["candidate"] != run.check()["candidate"]
+        timed = run.trial("hello")
+        assert timed["ran"] and "timed_out" in timed and 0 < timeouts[-1] <= 5
+        assert timed["candidate"] == run.check()["candidate"] != head["candidate"]
+        rule.write_text("Another changed rule.\n")
+        new = run.check()["candidate"]
+        assert timed["candidate"] != new
+        script = trial_script({"steps": [{"prompt": "hello", "expect": {"model_called": True}}]})
+        failed = run.trial("", script)
+        assert not failed["passed"] and failed["stderr_tail"] == "node could not load pi"
+        assert failed["candidate"] == new
         run.deadline = time.monotonic() + 9
         refused = run.trial("another trial")
-        assert not refused["ran"] and len(timeouts) == 1
+        assert not refused["ran"] and len(timeouts) == run.trials == 3
         run.write_checks()
         records = [json.loads(line) for line in (run.workspace.output / "agent-checks.jsonl").read_text().splitlines()]
-        assert records[0]["candidate"] == first["candidate"] and records[-1]["ran"] is False
-    finally:
-        gateway.stop()
-
-
-@pytest.mark.unit
-def test_the_agent_can_try_the_head_tree_before_it_changes_a_file(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(reefine_agent, "launch_pi", lambda *args, **kwargs: (ProcessOutcome(0, "", ""), []))
-    run, gateway = gateway_run(tmp_path)
-    try:
-        assert run.check()["valid"]
-        assert run.trial("hello")["ran"]
-    finally:
-        gateway.stop()
-
-
-@pytest.mark.unit
-def test_a_scripted_driver_failure_is_returned_to_the_agent(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        reefine_agent, "launch_pi", lambda *args, **kwargs: (ProcessOutcome(1, "", "node could not load pi"), [])
-    )
-    run, gateway = gateway_run(tmp_path)
-    try:
-        (run.workspace.harness / "rules.md").write_text("A changed rule.\n")
-        result = run.trial("", trial_script({"steps": [{"prompt": "hello", "expect": {"model_called": True}}]}))
-        assert not result["passed"] and result["stderr_tail"] == "node could not load pi"
+        assert [r for r in records if r["kind"] == "trial"] == [
+            {"kind": "trial", **r} for r in (head, timed, failed, refused)
+        ]
     finally:
         gateway.stop()
 
@@ -547,8 +562,8 @@ class ThreeCalls(JobCalls):
         self.left -= 1
 
 
-@pytest.mark.unit
-def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(upstream) -> None:
+@pytest.mark.integration
+def test_shared_gateway_budget_counts_only_admitted_inference_and_provider_calls(upstream) -> None:
     record: list[dict] = []
     calls = ThreeCalls(record)
     served = ModelBinding(base_url=upstream.url, model="served-model", api_key="served-key")
@@ -580,30 +595,24 @@ def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(u
         assert post(f"{base}/reef/scenarios/s/update", {})[0] == 404
         wrong = base.replace(base.rsplit("/", 1)[1], "not-the-token")
         assert post(f"{wrong}/v1/chat/completions", {"messages": []})[0] == 404
-        # The budget of three is spent: the chat, the speech call, and this one is refused.
-        post(f"{base}/v1/chat/completions", {"messages": []})
+        assert len(upstream.requests) == 2 and calls.left == 1
+        assert post(f"{base}/v1/chat/completions", {"messages": []})[0] == 200
         status, body = post(f"{base}/v1/chat/completions", {"messages": []})
         assert status == 429 and b"budget" in body
+        assert len(upstream.requests) == 3 and calls.left == 0
+        assert post(f"{base}/check", {})[0] == 200
     finally:
         gateway.stop()
 
 
-@pytest.mark.unit
-def test_without_a_provider_a_provider_call_is_501(upstream) -> None:
-    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
-    gateway.start()
-    try:
-        assert post(f"{gateway.base_url}/v1/images", {"model": "x", "prompt": "reef"})[0] == 501
-    finally:
-        gateway.stop()
-
-
-@pytest.mark.unit
-def test_the_gateway_notes_each_tool_the_agent_calls_and_what_it_says(upstream) -> None:
+@pytest.mark.integration
+def test_missing_provider_does_not_interfere_with_later_model_activity(upstream) -> None:
     calls = JobCalls([])
     gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), calls, no_tools(), None)
     gateway.start()
     try:
+        assert post(f"{gateway.base_url}/v1/images", {"model": "x", "prompt": "reef"})[0] == 501
+        assert upstream.requests == [] and gateway.provider_calls_since(0) == []
         upstream.answer = {
             "choices": [{"message": {"tool_calls": [{"function": {"name": "edit", "arguments": '{"path": "x.md"}'}}]}}]
         }
@@ -669,55 +678,32 @@ def test_gateway_validates_scripted_trials_and_preserves_online_tasks(upstream) 
         gateway.stop()
 
 
-@pytest.mark.unit
-def test_first_entry_in_directory_skips_unreadable_subdirectory(tmp_path: Path) -> None:
-    import os
+@pytest.mark.integration
+def test_waiting_for_the_tree_can_exhaust_a_budget_without_spending_a_trial(tmp_path, monkeypatch):
+    run, gateway = gateway_run(tmp_path, timeout_s=100)
+    waiting = threading.Event()
+    snapshot = run.snapshot
 
-    if os.geteuid() == 0:
-        pytest.skip("root can still scan mode-000 directories")
-    blocked = tmp_path / "a_blocked"
-    blocked.mkdir()
-    readable = tmp_path / "b_readable"
-    readable.mkdir()
-    kept_file = readable / "item.txt"
-    kept_file.write_text("ok", encoding="utf-8")
-    blocked.chmod(0o000)
+    def observed_snapshot():
+        waiting.set()
+        return snapshot()
+
+    monkeypatch.setattr(run, "snapshot", observed_snapshot)
+    monkeypatch.setattr(reefine_agent, "launch_pi", lambda *args, **kwargs: (ProcessOutcome(0, "", ""), []))
     try:
-        assert reefine_agent.first_entry_in_directory(tmp_path) == kept_file
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with run.workspace_lock:
+                trial = pool.submit(run.trial, "say hi")
+                assert waiting.wait(timeout=10)
+                run.deadline = time.monotonic() + 5
+            refused = trial.result(timeout=10)
+        assert not refused["ran"] and "budget exhausted" in refused["refusal"]
+        assert run.trials == 0
+        run.deadline = time.monotonic() + 60
+        assert run.trial("retry")["ran"] and run.trials == 1
+        assert [row["ran"] for row in run.checks] == [False, True]
     finally:
-        blocked.chmod(0o755)
-
-
-@pytest.mark.unit
-def test_agent_run_trial_rechecks_budget_after_workspace_lock(tmp_path: Path, upstream) -> None:
-    workspace, services = agent_step(tmp_path, served_of(upstream))
-    agent = agent_of(fake_pi(tmp_path), timeout_s=60.0)
-    gateway = ReefineGateway(
-        ModelBinding(base_url=upstream.url, model="m"), services.calls, no_tools(), provider_of(upstream)
-    )
-    run = AgentRun(workspace, services, TREE, agent)
-    run.gateway = gateway
-    run.deadline = time.monotonic() + 120.0
-    run.finish_seconds = 10.0
-    run.workspace_lock.acquire()
-    result: list[dict] = []
-
-    def invoke_trial() -> None:
-        result.append(run.trial(task="say hi"))
-
-    thread = threading.Thread(target=invoke_trial)
-    thread.start()
-    time.sleep(0.05)
-    # Simulate a snapshot consuming the remaining trial budget while holding workspace_lock.
-    run.deadline = time.monotonic() + 5.0
-    run.workspace_lock.release()
-    thread.join(timeout=60.0)
-
-    assert not thread.is_alive()
-    assert len(result) == 1
-    assert result[0]["ran"] is False
-    assert "budget exhausted" in result[0]["refusal"]
-    assert run.trials == 0
+        gateway.stop()
 
 
 def node_supports_native_typescript(node: str) -> tuple[bool, str]:
@@ -771,8 +757,8 @@ def run_agent_tools_script(tmp_path: Path, base_url: str, script: str, *, timeou
     return json.loads(proc.stdout)
 
 
-@pytest.mark.unit
-def test_agent_tools_returns_trial_result_past_undici_idle_timeout(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_agent_tools_recheck_the_same_candidate_after_a_long_trial(tmp_path: Path) -> None:
     pi = tmp_path / "pi"
     pi.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(3600)\n", encoding="utf-8")
     pi.chmod(0o755)
@@ -798,7 +784,9 @@ def test_agent_tools_returns_trial_result_past_undici_idle_timeout(tmp_path: Pat
                 (await import("./agent_tools.ts")).default({ on() {}, registerTool(tool) { tools[tool.name] = tool; } });
                 const started = Date.now();
                 const result = await tools.harness_trial.execute("1", { task: "say hello" });
-                console.log(JSON.stringify({ elapsed_ms: Date.now() - started, result }));
+                const elapsed_ms = Date.now() - started;
+                const check = await tools.harness_check.execute("2", {});
+                console.log(JSON.stringify({ elapsed_ms, result, check }));
                 """
             ),
         )
@@ -811,76 +799,24 @@ def test_agent_tools_returns_trial_result_past_undici_idle_timeout(tmp_path: Pat
     assert "timed_out" in details
     assert json.loads(output["result"]["content"][0]["text"]) == details
     assert run.checks and details["timed_out"] == run.checks[0]["timed_out"]
-    assert details["candidate"] == run.checks[0]["candidate"]
+    assert details["candidate"] == run.checks[0]["candidate"] == TREE.checksum()
+    assert output["check"]["details"]["candidate"] == details["candidate"]
 
 
-@pytest.mark.unit
-def test_agent_tools_sends_utf8_byte_length(tmp_path: Path, upstream) -> None:
-    task = "héllo 🌍 日本語"
-    assert len(task.encode("utf-8")) > len(task.encode("utf-16-le")) // 2
-    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
-    gateway.start()
-    try:
-        output = run_agent_tools_script(
-            tmp_path,
-            gateway.base_url,
-            f"""\
-const tools = {{}};
-(await import("./agent_tools.ts")).default({{ on() {{}}, registerTool(tool) {{ tools[tool.name] = tool; }} }});
-const result = await tools.harness_trial.execute("1", {{ task: {json.dumps(task, ensure_ascii=False)} }});
-console.log(JSON.stringify(result));
-""",
-        )
-    finally:
-        gateway.stop()
-
-    assert output["details"] == {"task": task}
-    assert json.loads(output["content"][0]["text"]) == {"task": task}
-
-
-@pytest.mark.unit
-def test_agent_tools_propagates_http_400_error(tmp_path: Path, upstream) -> None:
-    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
-    gateway.start()
-    try:
-        output = run_agent_tools_script(
-            tmp_path,
-            gateway.base_url,
-            textwrap.dedent(
-                """\
-                const tools = {};
-                (await import("./agent_tools.ts")).default({ on() {}, registerTool(tool) { tools[tool.name] = tool; } });
-                try {
-                  await tools.harness_trial.execute("1", { task: "hi", script: { steps: [] } });
-                  console.log(JSON.stringify({ rejected: false }));
-                } catch (error) {
-                  console.log(JSON.stringify({ rejected: true, message: error.message }));
-                }
-                """
-            ),
-        )
-    finally:
-        gateway.stop()
-
-    assert output["rejected"] is True
-    assert output["message"].startswith("/trial answered 400:")
-
-
-@pytest.mark.unit
-def test_agent_tools_aborts_in_flight_request_with_signal(tmp_path: Path, upstream) -> None:
+@pytest.mark.integration
+def test_agent_tools_recover_after_an_inflight_abort_and_invalid_argument(tmp_path: Path, upstream) -> None:
     started = threading.Event()
     release = threading.Event()
 
-    class SlowRun:
-        def check(self) -> dict:
-            return {"admitted": True}
-
-        def trial(self, task: str, script: dict[str, object] | None = None) -> dict:
+    def blocked_trial(task: str):
+        if task == "slow":
             started.set()
             release.wait(timeout=10.0)
-            return {"task": task}
+        return {"task": task}
 
-    slow = SlowRun()
+    slow = create_autospec(AgentRun, instance=True)
+    slow.trial.side_effect = blocked_trial
+
     gateway = ReefineGateway(
         ModelBinding(base_url=upstream.url, model="m"),
         JobCalls([]),
@@ -899,18 +835,21 @@ def test_agent_tools_aborts_in_flight_request_with_signal(tmp_path: Path, upstre
                 const controller = new AbortController();
                 setTimeout(() => controller.abort(), 150);
                 const t0 = Date.now();
+                let aborted, refusal;
                 try {
                   await tools.harness_trial.execute("1", { task: "slow" }, controller.signal);
-                  console.log(JSON.stringify({ rejected: false, elapsed_ms: Date.now() - t0 }));
                 } catch (error) {
-                  console.log(JSON.stringify({
-                    rejected: true,
-                    elapsed_ms: Date.now() - t0,
-                    name: error.name,
-                    code: error.code,
-                    message: error.message,
-                  }));
+                  aborted = { elapsed_ms: Date.now() - t0, name: error.name, code: error.code };
                 }
+                try {
+                  await tools.harness_trial.execute("2", { task: "hi", script: { steps: [] } });
+                } catch (error) {
+                  refusal = error.message;
+                }
+                const result = await tools.harness_trial.execute("3", { task: "héllo 🌍 日本語" });
+                console.log(JSON.stringify({ aborted, refusal, result }));
+
+
                 """
             ),
             timeout=10.0,
@@ -920,10 +859,11 @@ def test_agent_tools_aborts_in_flight_request_with_signal(tmp_path: Path, upstre
         gateway.stop()
 
     assert started.is_set()
-    assert output["rejected"] is True
-    assert output["elapsed_ms"] < 3000
-    assert output["name"] == "AbortError"
-    assert output["code"] == "ABORT_ERR"
+    assert output["aborted"]["elapsed_ms"] < 3000
+    assert output["aborted"]["name"] == "AbortError" and output["aborted"]["code"] == "ABORT_ERR"
+    assert output["refusal"].startswith("/trial answered 400:")
+    result = output["result"]
+    assert result["details"] == json.loads(result["content"][0]["text"]) == {"task": "héllo 🌍 日本語"}
 
 
 @pytest.mark.integration

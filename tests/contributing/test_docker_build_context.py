@@ -109,11 +109,6 @@ def test_the_build_keeps_source_and_excludes_runtime_files_at_any_depth() -> Non
         assert in_context(CONTEXT, path), path
 
 
-@pytest.mark.unit
-def test_the_repository_copies_its_whole_context() -> None:
-    assert "COPY . ." in (REPO_ROOT / "docker/Dockerfile.reef").read_text(encoding="utf-8")
-
-
 @pytest.mark.property
 def test_a_pattern_reaches_other_directories_only_with_two_stars() -> None:
     for name in (".env", "run.log"):
@@ -127,8 +122,8 @@ def test_a_pattern_reaches_other_directories_only_with_two_stars() -> None:
             assert in_context(recursive, path + ".sample")
 
 
-@pytest.mark.unit
-def test_the_context_leaves_out_only_these_tracked_paths() -> None:
+@pytest.mark.integration
+def test_the_checkout_sends_every_required_source_and_patch_before_the_editable_install() -> None:
     git = shutil.which("git")
     if git is None:
         pytest.skip("git is not installed")
@@ -136,6 +131,14 @@ def test_the_context_leaves_out_only_these_tracked_paths() -> None:
     tracked = [path for path in listed.stdout.decode(encoding="utf-8").split("\0") if path]
     assert tracked, "the checkout lists no tracked file"
     assert {path.split("/")[0] for path in tracked if not in_context(CONTEXT, path)} <= UNSENT_TRACKED
+
+    recipe = (REPO_ROOT / "docker/Dockerfile.reef").read_text()
+    assert recipe.splitlines().count("COPY . .") == 1
+    assert recipe.index("COPY . .") < recipe.index(" -e .")
+    patches = set(re.findall(r"docker/patch/[-a-zA-Z0-9_]+\.patch", recipe))
+    assert patches
+    sent = {path for path in tracked if in_context(CONTEXT, path)}
+    assert patches | {"pyproject.toml", "reef/__init__.py", "docker/Dockerfile.reef"} <= sent
 
 
 # Fixes: a3fabe02d

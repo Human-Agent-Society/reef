@@ -30,6 +30,7 @@ from reef.core.trajectory.index import (
     value_bytes,
 )
 from reef.core.trajectory.payloads import OPENAI_CHAT
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
@@ -83,8 +84,8 @@ def test_calls_link_when_a_client_spells_a_resent_message_another_way() -> None:
     answer = {"role": "assistant", "content": [{"type": "text", "text": "yes"}]}
     second = {"system": "Judge.", "messages": [resent, reply, result], "response": {"type": "message", **answer}}
     records = [
-        AgentRecord(name, "s", RequestType.INFERENCE, payload, float(index))
-        for index, (name, payload) in enumerate([("first", first), ("second", second)])
+        AgentRecord("first", "s", RequestType.INFERENCE, first, 0.0),
+        AgentRecord("second", "s", RequestType.INFERENCE, second, 1.0),
     ]
     first_key, second_key = call_key(first), call_key(second)
     assert first_key is not None and second_key is not None
@@ -115,7 +116,7 @@ def test_a_key_checks_its_hashes() -> None:
 
 def test_recent_request_values_keep_the_values_used_last_within_their_limit() -> None:
     """A store keeps the request values of its writes for its lifetime, so the memory of them has a limit."""
-    messages = [{"role": "user", "content": f"message {index}"} for index in range(4)]
+    messages: list[JsonValue] = [{"role": "user", "content": f"message {index}"} for index in range(4)]
     sizes = [
         kept_bytes(value_bytes(message), RecentRequestValues().value(message, OPENAI_CHAT)) for message in messages
     ]
@@ -131,15 +132,15 @@ def test_recent_request_values_keep_the_values_used_last_within_their_limit() ->
 
     # The form of a tool call holds the nested values of its arguments. A caller that changes one after the write does
     # not change the kept form.
-    paths = ["a.py"]
-    function = {"name": "read", "arguments": {"paths": paths}}
-    call = {"role": "assistant", "content": None, "tool_calls": [{"id": "call", "function": function}]}
+    paths: list[JsonValue] = ["a.py"]
+    function: dict[str, JsonValue] = {"name": "read", "arguments": {"paths": paths}}
+    call: JsonValue = {"role": "assistant", "content": None, "tool_calls": [{"id": "call", "function": function}]}
     kept = values.value(call, OPENAI_CHAT)
     paths.append("b.py")
     assert kept.form[0]["tool_calls"][0]["arguments"] == {"paths": ["a.py"]}
 
     # Arguments that JSON can encode have a key, also when they are too deep for ``copy.deepcopy`` or for pickle.
-    nested: dict[str, object] = {}
+    nested: dict[str, JsonValue] = {}
     for _ in range(6000):
         nested = {"a": nested}
     for arguments in ('{"a":' * 900 + "1" + "}" * 900, nested):
@@ -152,7 +153,7 @@ def test_recent_request_values_keep_the_values_used_last_within_their_limit() ->
     # The parsed arguments of a tool call can take much more memory than their JSON text, and the limit counts them.
     arguments = '{"rows":[' + ",".join('{"a":1}' for _ in range(1000)) + "]}"
     function = {"name": "write", "arguments": arguments}
-    rows = {"role": "assistant", "tool_calls": [{"id": "call", "function": function}]}
+    rows: JsonValue = {"role": "assistant", "tool_calls": [{"id": "call", "function": function}]}
     assert kept_bytes(value_bytes(rows), values.value(rows, OPENAI_CHAT)) > 10 * len(arguments)
 
     # A value that alone passes the limit is made, and not kept.
@@ -203,8 +204,8 @@ def test_a_reader_that_keeps_its_request_values_links_a_call_with_a_value_too_de
     deep = {"role": "assistant", "content": None, "tool_calls": [{"id": "call", "function": function}]}
     second = {"messages": [SYSTEM, USER, reply, deep], "response": {"choices": [{"message": reply}]}}
     records = [
-        AgentRecord(name, "s", RequestType.INFERENCE, payload, float(index))
-        for index, (name, payload) in enumerate([("first", first), ("second", second)])
+        AgentRecord("first", "s", RequestType.INFERENCE, first, 0.0),
+        AgentRecord("second", "s", RequestType.INFERENCE, second, 1.0),
     ]
     (linked,) = conversations(records)
     assert [record.agent_record_id for record in linked] == ["first", "second"]
@@ -274,7 +275,7 @@ def calls() -> list[AgentRecord]:
     retry = replace(first, agent_record_id="retry", payload={**first.payload, "response": {"output": [turn(9)]}})
     newest = replace(first, agent_record_id="newest", payload={**first.payload, "response": {"output": [turn(11)]}})
     later = conversation("later", 1)
-    later.payload["messages"] += [turn(9), turn(2)]
+    later.payload["messages"].extend([turn(9), turn(2)])
     plain = AgentRecord.create(
         agent_record_id="plain", scenario="math", request_type=RequestType.INFERENCE, payload={"prompt": "hi"}
     )
@@ -425,9 +426,12 @@ def test_an_indexed_call_has_no_negative_child_count() -> None:
 def test_the_writes_of_a_store_share_the_hash_of_their_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[object] = []
     real_identity = trajectory_index.identity_sha256
-    monkeypatch.setattr(
-        trajectory_index, "identity_sha256", lambda identity: calls.append(identity) or real_identity(identity)
-    )
+
+    def counted(identity):
+        calls.append(identity)
+        return real_identity(identity)
+
+    monkeypatch.setattr(trajectory_index, "identity_sha256", counted)
     recent = RecentRequestValues()
     # A store makes one CreateValues for each write.
     for text in ("a", "b", "c"):
@@ -465,14 +469,16 @@ def test_changing_only_the_billing_header_keeps_the_parent_and_each_calls_raw_sy
     assert steps[0]["message"] == "Be brief.\nStay on topic."
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(
-    parts=st.lists(st.text(alphabet="abc 海", min_size=1, max_size=5), min_size=2, max_size=4), reverse=st.booleans()
+    parts=st.lists(st.text(alphabet="abc 海", min_size=1, max_size=5), min_size=2, max_size=4),
+    reverse=st.booleans(),
+    batch_size=st.integers(1, 3),
 )
-@example(parts=["a", "b"], reverse=False)
-@example(parts=["a", "b"], reverse=True)
-def test_linked_anthropic_calls_keep_their_own_system_spelling_without_a_header(parts, reverse):
+@example(parts=["a", "b"], reverse=False, batch_size=3)
+@example(parts=["a", "b"], reverse=True, batch_size=3)
+def test_sql_batches_and_the_live_index_link_mixed_system_spellings_without_rewriting_them(parts, reverse, batch_size):
     blocks = [{"type": "text", "text": text} for text in parts]
     header = {"type": "text", "text": "x-anthropic-billing-header: one"}
     systems = [[header, *blocks], "".join(parts), blocks]
@@ -485,12 +491,17 @@ def test_linked_anthropic_calls_keep_their_own_system_spelling_without_a_header(
         body = {"messages": messages, "system": system, "response": {"type": "message", **reply}}
         records.append(AgentRecord(str(i), "math", RequestType.INFERENCE, body, float(i)))
         messages = [*messages, reply, USER]
-    with (
-        TemporaryDirectory() as root,
-        closing(SQLiteDataStore(None, LocalTaskFileStore(Path(root) / "tasks"))) as store,
-    ):
-        store.create("math", [record_item(record) for record in records])
-        assert stored_trajectory(store, "2") == ("0", "1", "2")
+    assert conversations(records) == [records]
+    index = TrajectoryIndex()
+    with closing(LocalTaskFileStore(None)) as files, closing(SQLiteDataStore(None, files)) as store:
+        for start in range(0, len(records), batch_size):
+            batch = records[start : start + batch_size]
+            store.create("math", [record_item(record) for record in batch])
+            for record in batch:
+                index.add(record)
+                rid = record.agent_record_id
+                expected = tuple(str(i) for i in range(int(rid) + 1))
+                assert stored_trajectory(store, rid) == index.trajectory(rid) == expected
         for record in records:
             saved = store.read("math", f"math/{record.agent_record_id}").content["payload"]
             assert saved == record.payload
