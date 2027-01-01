@@ -18,7 +18,15 @@ from multiprocessing.connection import Connection, wait
 from time import monotonic
 from typing import Any
 
-from reef.execution.executor.base import ExecutorFuture, SubmittingExecutor, check_rank, remaining_time, resolve_class
+from reef.core.errors import InternalError
+from reef.execution.executor.base import (
+    ExecutorFuture,
+    LaunchCancellation,
+    SubmittingExecutor,
+    check_rank,
+    remaining_time,
+    resolve_class,
+)
 from reef.execution.executor.failure import ExecutorFailure, FailureState
 from reef.execution.executor.uniproc import ConcurrentExecutorFuture, shutdown_worker
 
@@ -26,6 +34,9 @@ from reef.execution.executor.uniproc import ConcurrentExecutorFuture, shutdown_w
 STOP_GRACE_S = 5.0
 #: How long ranks get after SIGTERM to finish cleanup (e.g. remote sandbox deletion) before SIGKILL.
 TERMINATE_GRACE_S = 40.0
+
+#: How often worker startup polling wakes up to observe launch cancellation.
+CANCEL_POLL_S = 0.1
 
 # -- Worker process --------------------------------------------------------
 
@@ -68,6 +79,13 @@ def _worker_main(connection: Connection, spec_data: bytes, cuda_visible_devices:
     if cuda_visible_devices is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
     signal.signal(signal.SIGTERM, _terminate_worker)
+
+    # Keep SIGINT as a Python handler rather than SIG_IGN so spawned service
+    # children do not inherit ignored SIGINT; the owner controls shutdown.
+    def ignore_sigint(signum, frame) -> None:
+        pass
+
+    signal.signal(signal.SIGINT, ignore_sigint)
     threading.Thread(target=_watch_parent, daemon=True, name="reef-worker-owner").start()
     worker = None
     try:
@@ -88,6 +106,10 @@ def _worker_main(connection: Connection, spec_data: bytes, cuda_visible_devices:
 
 
 # -- Owner side ------------------------------------------------------------
+
+
+class DisconnectedError(InternalError, RuntimeError):
+    """Raised when a worker pipe disconnects or hits EOF before sending a reply."""
 
 
 class _Rank:
@@ -112,9 +134,9 @@ class _Rank:
         finally:
             child.close()
 
-    def _disconnected(self, reason: str, exc: Exception) -> RuntimeError:
+    def _disconnected(self, reason: str, exc: Exception) -> DisconnectedError:
         self.failure_state.fail(ExecutorFailure("MultiprocExecutor", reason, self.index))
-        return RuntimeError(f"worker process {self.process.pid} {reason}")
+        return DisconnectedError(f"worker process {self.process.pid} {reason}")
 
     def receive(self) -> Any:
         try:
@@ -153,10 +175,18 @@ class _Rank:
         self.process.close()
 
 
-def _join_all(ranks: Iterable[_Rank], grace_s: float) -> None:
+def _join_all(ranks: Iterable[_Rank], grace_s: float, *, cancellation: LaunchCancellation | None = None) -> None:
     deadline = monotonic() + grace_s
     for rank in ranks:
-        rank.process.join(remaining_time(deadline))
+        while rank.process.is_alive():
+            if cancellation is not None and cancellation.is_forced():
+                return
+            remaining = remaining_time(deadline)
+            if remaining is not None and remaining <= 0:
+                break
+            if cancellation is not None:
+                remaining = CANCEL_POLL_S if remaining is None else min(CANCEL_POLL_S, remaining)
+            rank.process.join(remaining)
 
 
 def _alive(ranks: Iterable[_Rank]) -> list[_Rank]:
@@ -179,13 +209,51 @@ class MultiprocExecutor(SubmittingExecutor):
         specs = [self._spawn_spec(spec) for spec in self.config.workers]
         context = multiprocessing.get_context("spawn")
         deadline = None if self.config.launch_timeout_s is None else monotonic() + self.config.launch_timeout_s
+        cancellation = self.config.cancellation
+
+        def drain_ready(pending: list[_Rank], ready_now: list[_Rank]) -> None:
+            cancelled_disconnect: BaseException | None = None
+            for rank in ready_now:
+                pending.remove(rank)
+                try:
+                    rank.receive()
+                except DisconnectedError as exc:
+                    # Only a dead worker is attributable to the stop; a decoded error is a real startup failure.
+                    if self.failure is not None and cancellation is not None and cancellation.is_cancelled():
+                        if cancelled_disconnect is None:
+                            cancelled_disconnect = exc
+                        continue
+                    raise
+            if cancelled_disconnect is not None:
+                raise InterruptedError("executor launch cancelled") from cancelled_disconnect
+
         try:
             for index, (spec_data, devices) in enumerate(specs):
+                if cancellation is not None and cancellation.is_cancelled():
+                    ready_now = [rank for rank in self._ranks if rank.connection.poll(0)]
+                    drain_ready(list(self._ranks), ready_now)
+                    raise InterruptedError("executor launch cancelled")
                 self._ranks.append(_Rank(context, spec_data, index, self._failure_state, devices))
-            for rank in self._ranks:
-                if not rank.connection.poll(remaining_time(deadline)):
-                    raise TimeoutError("mp worker startup timed out")
-                rank.receive()
+            pending = list(self._ranks)
+            while pending:
+                ready_now = [rank for rank in pending if rank.connection.poll(0)]
+                if ready_now:
+                    drain_ready(pending, ready_now)
+                    continue
+                if cancellation is not None and cancellation.is_cancelled():
+                    ready_now = [rank for rank in pending if rank.connection.poll(0)]
+                    if ready_now:
+                        drain_ready(pending, ready_now)
+                        continue
+                    raise InterruptedError("executor launch cancelled")
+                remaining = remaining_time(deadline)
+                if cancellation is not None:
+                    remaining = CANCEL_POLL_S if remaining is None else min(CANCEL_POLL_S, remaining)
+                if not pending[0].connection.poll(remaining):
+                    if cancellation is not None and cancellation.is_cancelled():
+                        continue
+                    if deadline is not None and monotonic() >= deadline:
+                        raise TimeoutError("mp worker startup timed out")
             if self._ranks:
                 self._monitor_thread = threading.Thread(
                     target=self._monitor_workers, daemon=True, name="reef-mp-monitor"
@@ -271,14 +339,19 @@ class MultiprocExecutor(SubmittingExecutor):
             self._monitor_thread.join()
         for rank in self._ranks:
             rank.enqueue_stop()
+        cancellation = self.config.cancellation
+        forced = cancellation is not None and cancellation.is_forced()
         if self.failure is not None:
             # Peers of a dead rank get no grace: the group cannot continue.
             for rank in _alive(self._ranks):
                 rank.process.terminate()
-        _join_all(self._ranks, STOP_GRACE_S)
+        if not forced:
+            _join_all(self._ranks, STOP_GRACE_S, cancellation=cancellation)
+            forced = cancellation is not None and cancellation.is_forced()
         for rank in _alive(self._ranks):
             rank.process.terminate()
-        _join_all(self._ranks, TERMINATE_GRACE_S)
+        if not forced:
+            _join_all(self._ranks, TERMINATE_GRACE_S, cancellation=cancellation)
         for rank in self._ranks:
             if rank.process.is_alive():
                 rank.process.kill()
