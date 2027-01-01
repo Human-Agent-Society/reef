@@ -82,41 +82,48 @@ def _step(scenario: Scenario, component: str) -> str:
     return scenario.repository.require_current_artifact().revision
 
 
-@pytest.mark.unit
-def test_a_local_cycle_clears_only_the_errors_it_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The weights worker's failure stays in the status while a harness cycle runs after the wake."""
-    dispatcher = _dispatcher(tmp_path)
-    # The test runs each cycle itself; a wake starts no competing worker.
-    monkeypatch.setattr(dispatcher.lifecycle.local_workers, "start", lambda scenario, component=None: None)
-    dispatcher.open_local_cycles()
-    try:
-        scenario = _scenario(dispatcher)
-        queue_request(scenario, component=HARNESS)
-        # The training service checks the harness job first; the cycle below then commits the job's submission.
-        wait_for_job_check(scenario, HARNESS)
-        dispatcher.lifecycle.errors.record("agent", "RuntimeError: training job away", local_error_source(WEIGHTS))
-        assert dispatcher.lifecycle.local_workers.process_step("agent", HARNESS) is True
-        assert dispatcher.training_status.training_errors() == ["agent: RuntimeError: training job away"]
-        dispatcher.lifecycle.errors.record("agent", "harness away", local_error_source(HARNESS))
-        assert sorted(dispatcher.training_status.training_errors()) == [
-            "agent: RuntimeError: training job away",
-            "agent: harness away",
-        ]
-        finish_job(scenario, HARNESS)
-        queue_request(scenario, component=HARNESS)
-        wait_for_job_check(scenario, HARNESS)
-        # The harness cycle clears its own error; the weights worker's stays until that worker clears it.
-        assert dispatcher.lifecycle.local_workers.process_step("agent", HARNESS) is True
-        assert dispatcher.training_status.training_errors() == ["agent: RuntimeError: training job away"]
-        dispatcher.lifecycle.errors.clear("agent", local_error_source(WEIGHTS))
-        assert dispatcher.training_status.training_errors() == []
-    finally:
-        dispatcher.close()
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(st.lists(st.sampled_from([HARNESS, WEIGHTS]), min_size=1, max_size=4))
+@example([HARNESS, HARNESS, WEIGHTS])
+@example([WEIGHTS, WEIGHTS, HARNESS])
+def test_each_completed_component_cycle_clears_only_its_own_error(cycles: list[str]) -> None:
+    with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(root)
+        dispatcher = _dispatcher(tmp_path)
+        # The test runs each cycle itself; a wake starts no competing worker.
+        monkeypatch.setattr(dispatcher.lifecycle.local_workers, "start", lambda scenario, component=None: None)
+        dispatcher.open_local_cycles()
+        try:
+            scenario = _scenario(dispatcher)
+            failures = {WEIGHTS: "RuntimeError: training job away", HARNESS: "harness away"}
+            for name, message in failures.items():
+                dispatcher.lifecycle.errors.record("agent", message, local_error_source(name))
+            pending = set(failures)
+            for step, component in enumerate(cycles, start=1):
+                queue_request(scenario, component=component)
+                wait_for_job_check(scenario, component)
+                assert dispatcher.lifecycle.local_workers.process_step("agent", component) is True
+                pending.discard(component)
+                assert sorted(dispatcher.training_status.training_errors()) == sorted(
+                    "agent: " + failures[key] for key in pending
+                )
+                finish_job(scenario, component)
+                assert scenario.commit_number == step * 3
+                dispatcher.lifecycle.errors.record("agent", failures[component], local_error_source(component))
+                pending.add(component)
+                assert sorted(dispatcher.training_status.training_errors()) == sorted(
+                    "agent: " + msg for msg in failures.values()
+                )
+            for key in pending:
+                dispatcher.lifecycle.errors.clear("agent", local_error_source(key))
+            assert dispatcher.training_status.training_errors() == []
+        finally:
+            dispatcher.close()
 
 
-@pytest.mark.unit
-def test_activating_a_held_harness_artifact_leaves_held_admission_closed(tmp_path: Path) -> None:
-    """The activation binds the held harness to the weights that serve now, so it loads nothing."""
+@pytest.mark.integration
+def test_harness_activation_and_side_serving_do_not_reopen_admission_or_reload_weights(tmp_path, monkeypatch) -> None:
     harness = ComponentJobs(HARNESS, tmp_path / "candidates")
     dispatcher = _dispatcher(tmp_path, backends={HARNESS: harness})
     runtime = _runtime(dispatcher)
@@ -141,51 +148,49 @@ def test_activating_a_held_harness_artifact_leaves_held_admission_closed(tmp_pat
         wait_for_serving(dispatcher, "agent")
         assert not runtime.inference_admission_status["open"]
         assert runtime.served == "before"
-    finally:
-        dispatcher.close()
+        _step(scenario, HARNESS)
+        next_row = next(row for row in scenario.artifact_catalog.artifacts() if row["operation"] == "training")
+        scenario.artifact_changes.activate(next_row["artifact_id"], HARNESS)
+        wait_for_serving(dispatcher, "agent")
+        active = scenario.repository.require_current_artifact()
+        tip = scenario.repository.checkpoint_artifact
+        artifact_id = held["artifact_id"]
+        with pytest.raises(ReefError, match="answers only from the snapshot it has loaded"):
+            scenario.artifact_changes.serve(artifact_id, HARNESS)
+        # A runtime that keeps two artifacts loaded loads weights only, so it cannot answer for the weights that the
+        # harness artifact binds once other weights are active.
+        with monkeypatch.context() as two_places:
+            two_places.setattr(StubInferenceRuntime, "served_artifact_capacity", property(lambda self: 2))
+            with pytest.raises(ReefError, match=f"only from the artifacts of component {WEIGHTS!r}"):
+                scenario.artifact_changes.serve(artifact_id, HARNESS)
 
-
-@pytest.mark.unit
-def test_a_failed_activation_record_leaves_the_active_artifact_and_a_retry_completes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The weights load first; an append that fails leaves the log, and so the active artifact, as they were."""
-    dispatcher = _dispatcher(tmp_path)
-    runtime = _runtime(dispatcher)
-    try:
-        scenario = _scenario(dispatcher)
-        trained = _step(scenario, WEIGHTS)
-        append_commit = scenario.store.append_commit
-
-        def store_away(**keywords):
-            raise OSError("commit storage away")
-
-        monkeypatch.setattr(scenario.store, "append_commit", store_away)
-        with pytest.raises(OSError, match="commit storage away"):
-            scenario.artifact_changes.activate(
-                component_id(scenario, scenario.repository.start_artifact.revision, WEIGHTS), WEIGHTS
-            )
-        assert scenario.repository.require_current_artifact().revision == trained
-        assert scenario.store.history()[-1].operation == "training"
-        monkeypatch.setattr(scenario.store, "append_commit", append_commit)
-
-        activated = scenario.artifact_changes.activate(
-            component_id(scenario, scenario.repository.start_artifact.revision, WEIGHTS), WEIGHTS
-        )
-        assert scenario.artifact_status()[WEIGHTS]["active"] == activated.artifact_id
-        assert component_files(scenario, scenario.repository.require_current_artifact())[WEIGHTS] == "weights seed"
+        runtime.answers_each_artifact = True
+        served = scenario.artifact_changes.serve(artifact_id, HARNESS)
+        assert served.artifact_id == artifact_id
+        selection = scenario.artifact_catalog.served_beside()[artifact_id].selection
+        ref = scenario.repository.select(selection).ref
+        assert component_files(scenario, ref) == {WEIGHTS: "weights seed", HARNESS: "harness step 1"}
+        assert scenario.repository.require_current_artifact() == active
+        assert scenario.repository.checkpoint_artifact == tip
         record = scenario.store.history()[-1]
-        assert (record.operation, record.component, record.checkpoint) == ("activate", WEIGHTS, False)
-        assert record.components is not None and WEIGHTS in record.components
-        assert runtime.inference_admission_status["open"]
+        assert record.components is not None
+        assert (record.operation, record.component, record.components[HARNESS]) == ("serve", HARNESS, artifact_id)
+
+        stopped = scenario.artifact_changes.stop_serving(artifact_id)
+        assert stopped.selection == selection
+        assert scenario.store.history()[-1].components == record.components
+        assert artifact_id not in scenario.artifact_catalog.served_beside()
+        assert not runtime.inference_admission_status["open"] and runtime.served == "before"
+        assert scenario.repository.require_current_artifact() == active
+        assert scenario.repository.checkpoint_artifact == tip
     finally:
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_a_weights_start_the_training_component_refuses_is_refused_before_anything_changes(tmp_path: Path) -> None:
-    """The training component imports the snapshot as the next job's start; one it cannot train from refuses the
-    new start before any record lands, and serving stays as it was."""
+@pytest.mark.integration
+def test_rejected_training_then_failed_weight_activation_changes_only_the_successful_retry(
+    tmp_path, monkeypatch
+) -> None:
     dispatcher = _dispatcher(tmp_path, backends={WEIGHTS: RefusingImports(WEIGHTS, tmp_path / "candidates")})
     try:
         scenario = _scenario(dispatcher)
@@ -204,6 +209,33 @@ def test_a_weights_start_the_training_component_refuses_is_refused_before_anythi
         assert scenario.commit_number == steps
         assert dispatcher.live.runtime is not None
         assert dispatcher.live.runtime.inference_admission_status["open"]
+        runtime = _runtime(dispatcher)
+        append_commit = scenario.store.append_commit
+
+        def store_away(**keywords):
+            raise OSError("commit storage away")
+
+        monkeypatch.setattr(scenario.store, "append_commit", store_away)
+        with pytest.raises(OSError, match="commit storage away"):
+            scenario.artifact_changes.activate(
+                component_id(scenario, scenario.repository.start_artifact.revision, WEIGHTS), WEIGHTS
+            )
+        assert scenario.repository.require_current_artifact().revision == served
+        assert scenario.store.history()[-1].operation == "training"
+        monkeypatch.setattr(scenario.store, "append_commit", append_commit)
+
+        activated = scenario.artifact_changes.activate(
+            component_id(scenario, scenario.repository.start_artifact.revision, WEIGHTS), WEIGHTS
+        )
+        assert scenario.artifact_status()[WEIGHTS]["active"] == activated.artifact_id
+        assert component_files(scenario, scenario.repository.require_current_artifact())[WEIGHTS] == "weights seed"
+        record = scenario.store.history()[-1]
+        assert (record.operation, record.component, record.checkpoint) == ("activate", WEIGHTS, False)
+        assert record.components is not None and WEIGHTS in record.components
+        assert runtime.inference_admission_status["open"]
+        assert scenario.commit_number == steps + 1
+        tip = scenario.repository.checkpoint_artifact
+        assert tip is not None and tip.revision == served
     finally:
         dispatcher.close()
 
@@ -239,16 +271,17 @@ class PinnedSource(DirectorySource):
 
 
 # Fixes: d7bede585
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=5, deadline=None)
-@given(st.text("abc漢字. 9", min_size=1, max_size=32))
-@example("harness imported")
-def test_an_import_binds_one_component_on_the_active_selection_and_activates_nothing(contents):
+@given(st.text("abc漢字. 9", min_size=1, max_size=32), st.booleans())
+@example("harness imported", False)
+@example("second", True)
+def test_a_stored_harness_binds_the_weights_at_activation_even_if_training_advances(contents, advance):
     with TemporaryDirectory() as directory:
-        check_imported_component(Path(directory), contents)
+        check_imported_component(Path(directory), contents, advance)
 
 
-def check_imported_component(tmp_path: Path, contents: str):
+def check_imported_component(tmp_path: Path, contents: str, advance: bool):
     dispatcher = _dispatcher(tmp_path, harness_spec=IMPORTING_HARNESS)
     imported_dir = tmp_path / "imported"
     imported_dir.mkdir()
@@ -269,7 +302,6 @@ def check_imported_component(tmp_path: Path, contents: str):
             directory=store(tmp_path),
         )
 
-        assert imported.artifact_id in scenario.store.history()[-1].components.values()
         assert scenario.repository.require_current_artifact() == served
         assert scenario.repository.checkpoint_artifact == tip
         record = scenario.store.history()[-1]
@@ -308,53 +340,20 @@ def check_imported_component(tmp_path: Path, contents: str):
 
         # Removing the source proves that this component can read the imported copy independently.
         (imported_dir / f"{HARNESS}.txt").unlink()
+        assert scenario.store.history()[-1] == record
+        if advance:
+            _step(scenario, WEIGHTS)
+        current = scenario.artifact_status()[WEIGHTS]["active"]
         # Activating it binds the imported harness to the weights that serve now.
         scenario.artifact_changes.activate(imported.artifact_id, HARNESS)
         assert component_files(scenario, scenario.repository.require_current_artifact()) == {
-            WEIGHTS: "weights step 1",
+            WEIGHTS: "weights step 2" if advance else "weights step 1",
             HARNESS: contents,
         }
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_a_served_harness_binds_the_weights_served_now_and_leaves_the_active_selection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A serve records its component selection without publishing artifacts or moving a head."""
-    dispatcher = _dispatcher(tmp_path)
-    runtime = _runtime(dispatcher)
-    try:
-        scenario = _scenario(dispatcher)
-        first = _step(scenario, HARNESS)
-        _step(scenario, HARNESS)
-        active = scenario.repository.require_current_artifact()
-        tip = scenario.repository.checkpoint_artifact
-        artifact_id = component_id(scenario, first, HARNESS)
-        with pytest.raises(ReefError, match="answers only from the snapshot it has loaded"):
-            scenario.artifact_changes.serve(artifact_id, HARNESS)
-        # A runtime that keeps two artifacts loaded loads weights only, so it cannot answer for the weights that the
-        # harness artifact binds once other weights are active.
-        with monkeypatch.context() as two_places:
-            two_places.setattr(StubInferenceRuntime, "served_artifact_capacity", property(lambda self: 2))
-            with pytest.raises(ReefError, match=f"only from the artifacts of component {WEIGHTS!r}"):
-                scenario.artifact_changes.serve(artifact_id, HARNESS)
-
-        runtime.answers_each_artifact = True
-        served = scenario.artifact_changes.serve(artifact_id, HARNESS)
-        assert served.artifact_id == artifact_id
-        selection = scenario.artifact_catalog.served_beside()[artifact_id].selection
-        ref = scenario.repository.select(selection).ref
-        assert component_files(scenario, ref) == {WEIGHTS: "weights seed", HARNESS: "harness step 1"}
-        assert scenario.repository.require_current_artifact() == active
-        assert scenario.repository.checkpoint_artifact == tip
-        record = scenario.store.history()[-1]
-        assert (record.operation, record.component, record.components[HARNESS]) == ("serve", HARNESS, artifact_id)
-
-        stopped = scenario.artifact_changes.stop_serving(artifact_id)
-        assert stopped.selection == selection
-        assert scenario.store.history()[-1].components == record.components
-        assert artifact_id not in scenario.artifact_catalog.served_beside()
+        assert scenario.artifact_status()[WEIGHTS]["active"] == current
+        assert (current != weights_id) == advance
+        steps = scenario.commit_number
+        scenario.artifact_changes.activate(imported.artifact_id, HARNESS)
+        assert scenario.commit_number == steps
     finally:
         dispatcher.close()

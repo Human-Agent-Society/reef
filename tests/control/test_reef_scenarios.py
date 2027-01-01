@@ -3,8 +3,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -279,73 +282,66 @@ def weights_dispatcher(tmp_path, backend_factory, model: str) -> Dispatcher:
     ).start()
 
 
-@pytest.mark.unit
-def test_two_scenarios_own_distinct_root_snapshots(tmp_path) -> None:
-    dispatcher = weights_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(), "base-model")
-    try:
-        first, second = (dispatcher.lifecycle.registry.get_or_create(name) for name in ("first", "second"))
-        roots = [scenario.repository.start_artifact for scenario in (first, second)]
-        assert roots[0].revision != roots[1].revision
-        # Equal default bytes still have independently allocated artifact IDs.
-        assert (
-            first.repository.materialize(roots[0]).artifact_id != second.repository.materialize(roots[1]).artifact_id
-        )
-        assert all(root.parent_revision is None for root in roots)
-        # A new scenario serves its root, and its snapshot chain ends there.
-        for scenario, root in zip((first, second), roots, strict=True):
+@pytest.mark.integration
+def test_concurrent_registrations_allocate_one_root_per_name_and_keep_it_across_default_changes(tmp_path) -> None:
+    backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    roots = {}
+    with weights_dispatcher(tmp_path, backend_factory, "old-model") as dispatcher:
+        names = ["old", "peer"] * 8
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(dispatcher.lifecycle.create_scenario, names))
+        for name in set(names):
+            registrations = [
+                (scenario, created) for key, (scenario, created) in zip(names, results, strict=True) if key == name
+            ]
+            assert sum(created for _, created in registrations) == 1
+            (root,) = {scenario.repository.start_artifact for scenario, _ in registrations}
+            assert root.parent_revision is None
+            scenario = registrations[0][0]
             assert scenario.commit_number == 0
             assert scenario.repository.current_artifact == scenario.repository.checkpoint_artifact == root
-        (creation,) = first.artifact_catalog.artifacts()
-        assert (
-            creation["operation"] == "creation"
-            and creation["artifact_id"] == first.repository.materialize(roots[0]).artifact_id
-        )
-        assert creation["source"] == {"kind": "default", "inputs": {"model": "base-model"}}
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_a_changed_default_start_neither_blocks_nor_changes_an_existing_scenario(tmp_path) -> None:
-    """The old scenario keeps serving and training its own root; a new scenario gets the new default start."""
-    backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    first = weights_dispatcher(tmp_path, backend_factory, "old-model")
-    old_root = first.lifecycle.registry.get_or_create("old").repository.start_artifact
-    first.close()
-
+            (creation,) = scenario.artifact_catalog.artifacts()
+            assert creation["operation"] == "creation"
+            assert creation["artifact_id"] == scenario.repository.materialize(root).artifact_id
+            assert creation["source"] == {"kind": "default", "inputs": {"model": "old-model"}}
+            roots[name] = (root, creation["artifact_id"])
+        assert roots["old"][0].revision != roots["peer"][0].revision
+        assert roots["old"][1] != roots["peer"][1]
+    old_root, old_id = roots["old"]
     second = weights_dispatcher(tmp_path, backend_factory, "new-model")
     try:
         old = second.lifecycle.registry.get_or_create("old")
+        assert old is not None
         assert old.repository.start_artifact == old.repository.require_current_artifact() == old_root
         # The runtime serves the old scenario's own root.
         wait_for_serving(second, "old")
         assert second.live.runtime.served == "old-model"
         assert old.served_artifact_id() == old.repository.materialize(old_root).artifact_id
         # The trainer's start names the scenario's own root, with the inputs that the root was made from.
-        old_start = SnapshotStart.from_text(JobLoopState.from_dict(old.trainer.state).start)
+        start = JobLoopState.from_dict(old.trainer.state).start
+        assert start
+        old_start = SnapshotStart.from_text(start)
         assert old_start == SnapshotStart(old_root.revision, RootSource("default", inputs={"model": "old-model"}))
-        assert (old.repository.materialize(old_root).local_path / "model.txt").read_text() == "old-model"
+        old_path = old.repository.materialize(old_root).local_path
+        assert old_path is not None
+        assert (old_path / "model.txt").read_text() == "old-model"
         assert old.artifact_catalog.artifacts()[0]["source"] == {"kind": "default", "inputs": {"model": "old-model"}}
 
         new = second.lifecycle.registry.get_or_create("new")
+        assert new is not None
         new_root = new.repository.materialize(new.repository.start_artifact)
+        assert new_root.local_path is not None
         assert (new_root.local_path / "model.txt").read_text() == "new-model"
-        new_start = SnapshotStart.from_text(JobLoopState.from_dict(new.trainer.state).start)
+        start = JobLoopState.from_dict(new.trainer.state).start
+        assert start
+        new_start = SnapshotStart.from_text(start)
         assert new_start is not None and new_start.revision == new.repository.start_artifact.revision
+        assert old.served_artifact_id() == old_id != new_root.artifact_id
+        peer = second.lifecycle.registry.get_or_create("peer")
+        assert peer is not None
+        assert (peer.repository.start_artifact, peer.serving_artifact_id()) == roots["peer"]
     finally:
         second.close()
-
-
-@pytest.mark.unit
-def test_concurrent_creations_of_one_name_register_one_root(tmp_path) -> None:
-    dispatcher = weights_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(), "base-model")
-    try:
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            results = list(executor.map(lambda _: dispatcher.lifecycle.create_scenario("shared"), range(8)))
-        assert sum(created for _, created in results) == 1
-        assert len({scenario.repository.start_artifact for scenario, _ in results}) == 1
-    finally:
-        dispatcher.close()
 
 
 class _NoArtifactStarts(_RootImportingComponent):
@@ -357,10 +353,10 @@ class _NoArtifactStarts(_RootImportingComponent):
         return self.base_start
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("component", ["weights", "harness"])
 @pytest.mark.parametrize("accepts_item", [False, True])
-def test_composite_item_roots_are_checked_before_registration(
+def test_only_an_accepted_composite_item_survives_removing_the_upload_and_reloading(
     tmp_path: Path, component: str, accepts_item: bool
 ) -> None:
     training = _RootImportingComponent("base-model") if accepts_item else _NoArtifactStarts("base-model")
@@ -405,38 +401,55 @@ def test_composite_item_roots_are_checked_before_registration(
             scenario, created = dispatcher.lifecycle.create_scenario("retry")
         assert created
         assert scenario.repository.start_artifact.parent_revision is None
+        selection = scenario.artifact_selection()
+        for path in directory.iterdir():
+            path.unlink()
+        reloaded = dispatcher.lifecycle.registry.reload("retry")
+        assert reloaded.artifact_selection() == selection
+        assert reloaded.commit_number == 0
+        if accepts_item:
+            saved = reloaded.repository.materialize(reloaded.repository.start_artifact)
+            assert saved.local_path is not None
+            assert (saved.local_path / component / expected_file).read_text() == expected_text
     finally:
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_an_item_root_is_checked_by_the_layout_before_it_is_registered(tmp_path) -> None:
-    """A creation from an item writes the item as the root snapshot; an item that the layout refuses
-    registers nothing."""
-    weights = tmp_path / "weights"
-    weights.mkdir()
-    (weights / "config.json").write_text("{}")
-    (weights / "model.safetensors").write_text("w9")
-    notes = tmp_path / "notes"
-    notes.mkdir()
-    (notes / "notes.txt").write_text("no weights")
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(st.binary(min_size=1, max_size=128))
+@example(b"w9")
+def test_bad_items_reserve_no_name_and_a_repaired_root_owns_its_bytes(data: bytes) -> None:
+    with TemporaryDirectory() as root_dir:
+        tmp_path = Path(root_dir)
+        weights = tmp_path / "weights"
+        weights.mkdir()
+        (weights / "config.json").write_text("{}")
+        (weights / "model.safetensors").write_bytes(data)
+        notes = tmp_path / "notes"
+        notes.mkdir()
+        (notes / "notes.txt").write_text("no weights")
 
-    def item(directory: Path) -> ItemStart:
-        return ItemStart(
-            ItemIdentity("upload-1"), directory.as_uri(), DirectorySource(directory, source_version="v1", link=False)
-        )
+        def item(directory: Path) -> ItemStart:
+            return ItemStart(
+                ItemIdentity("upload-1"),
+                directory.as_uri(),
+                DirectorySource(directory, source_version="v1", link=False),
+            )
 
-    dispatcher = weights_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(), "base-model")
-    try:
-        with pytest.raises(ValueError, match=r"config\.json and weight files"):
-            dispatcher.lifecycle.create_scenario("refused", item(notes))
-        assert not dispatcher.scenarios.has("refused")
-        scenario, created = dispatcher.lifecycle.create_scenario("started", item(weights))
-        assert created
-        root = scenario.repository.start_artifact
-        assert scenario.repository.require_current_artifact() == root and root.parent_revision is None
-        assert (scenario.repository.materialize(root).local_path / "model.safetensors").read_text() == "w9"
-        (row,) = scenario.artifact_catalog.artifacts()
-        assert row["source"] == {"kind": "item", "item": "upload-1", "uri": weights.as_uri(), "version": "v1"}
-    finally:
-        dispatcher.close()
+        dispatcher = weights_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(), "base-model")
+        try:
+            with pytest.raises(ValueError, match=r"config\.json and weight files"):
+                dispatcher.lifecycle.create_scenario("refused", item(notes))
+            assert not dispatcher.scenarios.has("refused")
+            scenario, created = dispatcher.lifecycle.create_scenario("refused", item(weights))
+            assert created
+            root = scenario.repository.start_artifact
+            assert scenario.repository.require_current_artifact() == root and root.parent_revision is None
+            (weights / "model.safetensors").write_bytes(data + b"other")
+            stored = scenario.repository.materialize(root).local_path
+            assert stored is not None and (stored / "model.safetensors").read_bytes() == data
+            (row,) = scenario.artifact_catalog.artifacts()
+            assert row["source"] == {"kind": "item", "item": "upload-1", "uri": weights.as_uri(), "version": "v1"}
+        finally:
+            dispatcher.close()

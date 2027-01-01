@@ -6,12 +6,13 @@ import contextlib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.evaluation_reads import EvaluationReads
@@ -302,30 +303,45 @@ def test_reconcile_chooses_newest_commit_independently_of_store_and_finish_order
             assert not activations.due_activations
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("direct", [False, True])
-def test_a_valid_activation_does_not_retire_a_pending_rerun_of_the_same_artifact(direct: bool) -> None:
+@pytest.mark.property
+@example(direct=True, finishes=[1, 2])
+@example(direct=False, finishes=[1, 2])
+@given(direct=st.booleans(), finishes=st.lists(st.integers(1, 100), min_size=2, max_size=6, unique=True))
+def test_a_valid_activation_does_not_retire_a_pending_rerun_of_the_same_artifact(
+    direct: bool, finishes: list[int]
+) -> None:
     evaluations = FakeEvaluations()
     current = FakeScenario("s", {("a", "weights"): 1}, {}, evaluations)
     target = ActivationScenario(current)
     activations = target.results().activations
     request = make_request("a")
-    current.reruns["interrupted"] = "pending"
-    blocked = FakePending("interrupted", 1.0, request)
-    evaluations.pending[blocked.evaluation_id] = blocked
-    evaluations.pending["sibling"] = FakePending("sibling", 2.0, request)
+    for index, finish in enumerate(finishes):
+        name = f"evaluation-{index}"
+        evaluations.pending[name] = FakePending(name, float(finish), request)
+        if direct:
+            activations.remember_pending_activation("s", request, name, float(finish))
 
+    blocked = dict(evaluations.pending)
+    ready = blocked.popitem()[1]
+    current.reruns.update(dict.fromkeys(blocked, "pending"))
     if direct:
-        activations.remember_pending_activation("s", request, "interrupted", 1.0)
-        activations.remember_pending_activation("s", request, "sibling", 2.0)
-        activations.activate_finished("s", request, ("interrupted", 1.0))
-        assert not target.activated
-        activations.activate_finished("s", request, ("sibling", 2.0))
+        for marker in blocked.values():
+            activations.activate_finished("s", request, (marker.evaluation_id, marker.finished_at))
+            assert not target.activated
+        activations.activate_finished("s", request, (ready.evaluation_id, ready.finished_at))
     else:
         activations.reconcile_pending_activations()
     assert target.activated == [("s", "a", "weights")]
-    assert evaluations.pending == {"interrupted": blocked}
+    assert evaluations.pending == blocked
     assert set(activations.reconcile_at) == {"s"}
+
+    # A fresh reader must still defer the interrupted finishes after their sibling served.
+    recovered = target.results().activations
+    recovered.reconcile_pending_activations()
+    assert target.activated == [("s", "a", "weights")]
+    assert evaluations.pending == blocked
+    assert set(recovered.reconcile_at) == {"s"}
+    assert evaluations.cleared == [(ready.evaluation_id, ready.finished_at)]
 
 
 @pytest.mark.property
@@ -383,28 +399,32 @@ def test_a_popped_retry_never_activates_a_discarded_finish(
         assert set(evaluations.pending) == {"sibling"}
 
 
-@pytest.mark.unit
-def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.lists(st.tuples(st.integers(0, 2), st.integers(0, 1)), min_size=1, max_size=6))
+@example([(0, 0)])
+@example([(1, 0), (2, 1), (0, 1), (0, 0)])
+def test_replayed_composite_selections_resolve_to_the_first_commit_of_each_component(restores):
+    with TemporaryDirectory() as root:
+        check_catalog(Path(root), restores)
+
+
+def check_catalog(tmp_path: Path, restores: list[tuple[int, int]]) -> None:
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     storage = SQLiteScenarioStorage(tmp_path / "records")
     try:
         session = storage.open("s")
         step = {"algorithm_state": {}, "high_water_sequence": 0, "high_water_offset": 0, "scenario": "s"}
-        c1 = CommitRecord(
-            commit_number=1,
-            snapshot=SnapshotRef("w1", "h1"),
-            checkpoint=True,
-            selection=ArtifactSelection({"weights": "w1", "harness": "h1"}),
-            **step,
-        )
-        c2 = CommitRecord(
-            commit_number=2,
-            snapshot=SnapshotRef("w2", "h1"),
-            checkpoint=True,
-            selection=ArtifactSelection({"weights": "w2", "harness": "h1"}),
-            **step,
-        )
+        for number in (1, 2):
+            commit = CommitRecord(
+                commit_number=number,
+                snapshot=SnapshotRef(f"w{number}", "h1"),
+                checkpoint=True,
+                selection=ArtifactSelection({"weights": f"w{number}", "harness": "h1"}),
+                **step,
+            )
+            session.append_commit(expected_commit_number=number - 1, commit=commit)
         act = CommitRecord(
             commit_number=3,
             snapshot=SnapshotRef("w2", "h1"),
@@ -417,20 +437,16 @@ def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
             scenario="s",
             algorithm_state=None,
         )
-        session.append_commit(expected_commit_number=0, commit=c1)
-        session.append_commit(expected_commit_number=1, commit=c2)
         session.append_commit(expected_commit_number=2, commit=act)
 
         from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
 
+        queries = Mock()
+        queries.creation_components.return_value = {"weights": "w0", "harness": "h0"}
+        artifacts = Mock()
+        artifacts.commits.commit_number = 3
         catalog = ScenarioArtifactCatalog(
-            store=session,  # type: ignore[arg-type]
-            components=SimpleNamespace(),  # type: ignore[arg-type]
-            artifacts=SimpleNamespace(commits=SimpleNamespace(commit_number=4)),  # type: ignore[arg-type]
-            snapshot_queries=SimpleNamespace(
-                creation_components=lambda commit_number: {"weights": "w0", "harness": "h0"},
-                creation_artifact=SimpleNamespace(revision="w0"),
-            ),  # type: ignore[arg-type]
+            store=session, components=Mock(), artifacts=artifacts, snapshot_queries=queries
         )
         assert catalog.artifact_commit_number("w0", "weights") == 0
         assert catalog.artifact_commit_number("w1", "weights") == 1
@@ -439,62 +455,92 @@ def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
         assert catalog.active_commit_number("weights") == 2
         assert catalog.active_commit_number("harness") == 1
 
-        restore_root = CommitRecord(
-            commit_number=4,
-            snapshot=SnapshotRef("w0", "h0"),
-            checkpoint=False,
-            operation="restore",
-            selection=ArtifactSelection({"weights": "w0", "harness": "h0"}),
-            components={"weights": "w0", "harness": "h0"},
-            high_water_sequence=0,
-            high_water_offset=0,
-            scenario="s",
-            algorithm_state=None,
-        )
-        session.append_commit(expected_commit_number=3, commit=restore_root)
-        # After restore(0), active_commit_number must return 0 (not the restore commit 4).
-        assert catalog.artifact_commit_number("w0", "weights") == 0
-        assert catalog.active_commit_number("weights") == 0
+        for number, (weight, harness) in enumerate(restores, start=4):
+            ids = {"weights": f"w{weight}", "harness": f"h{harness}"}
+            restored = CommitRecord(
+                commit_number=number,
+                snapshot=SnapshotRef(ids["weights"], ids["harness"]),
+                checkpoint=False,
+                operation="restore",
+                selection=ArtifactSelection(ids),
+                components=ids,
+                high_water_sequence=0,
+                high_water_offset=0,
+                scenario="s",
+                algorithm_state=None,
+            )
+            session.append_commit(expected_commit_number=number - 1, commit=restored)
+            artifacts.commits.commit_number = number
+            for component, expected in (("weights", weight), ("harness", harness)):
+                assert catalog.artifact_commit_number(ids[component], component) == expected
+                assert catalog.active_commit_number(component) == expected
         session.close()
     finally:
         storage.close()
 
 
-@pytest.mark.unit
-def test_rollback_allows_intermediate_commit_activation() -> None:
+@pytest.mark.property
+@given(st.lists(st.integers(1, 100), min_size=3, max_size=3, unique=True))
+@example([1, 2, 3])
+def test_rollback_unlocks_intermediate_promotions_but_suppresses_stale_activations_under_lock(commits):
+    low, middle, high = sorted(commits)
     evaluations = FakeEvaluations()
     scenario = FakeScenario(
         "s",
-        {("a1", "weights"): 1, ("a2", "weights"): 2, ("a3", "weights"): 3},
+        {("a1", "weights"): low, ("a2", "weights"): middle, ("a3", "weights"): high},
         {},
         evaluations,
     )
-    target = ActivationScenario(scenario)
+    lock_depth = 0
+    observed_depth_on_activate: list[int] = []
+
+    class TrackingScenario(ActivationScenario):
+        @contextlib.contextmanager
+        def locked(self, name: str) -> Iterator[FakeScenario]:
+            nonlocal lock_depth
+            with super().locked(name) as current:
+                lock_depth += 1
+                try:
+                    yield current
+                finally:
+                    lock_depth -= 1
+
+        def record_activation(self, scenario: str, artifact_id: str, component: str | None) -> None:
+            observed_depth_on_activate.append(lock_depth)
+            super().record_activation(scenario, artifact_id, component)
+
+    target = TrackingScenario(scenario)
     results = target.results()
 
-    # Commit 3 activates first.
     req3 = make_request("a3")
-    assert results.end(scenario, "ev3", req3, result=passing_result()) is True  # type: ignore[arg-type]
+    assert results.end(scenario, "ev3", req3, result=passing_result()) is True
     results.activations.activate("s", req3)
-    # Operator rolls active selection back to commit 1.
-    scenario.active_by_component["weights"] = 1
+    assert scenario.active_by_component["weights"] == high
+    scenario.active_by_component["weights"] = low
 
-    # Commit 2 passes after rollback and must activate against active commit 1 (not historical max 3).
     req2 = make_request("a2")
     evaluations.pending["ev2"] = FakePending("ev2", 200.0, req2)
-    assert results.end(scenario, "ev2", req2, result=passing_result()) is True  # type: ignore[arg-type]
+    assert results.end(scenario, "ev2", req2, result=passing_result()) is True
     results.activations.activate("s", req2)
 
     assert target.activated == [("s", "a3", "weights"), ("s", "a2", "weights")]
     assert "ev2" not in evaluations.pending
+    stale = make_request("a1")
+    results.activations.remember_activation_commit("s", stale, low)
+    results.activations.activate("s", stale)
+    assert observed_depth_on_activate == [1, 1] and lock_depth == 0
+    assert scenario.active_by_component["weights"] == middle
 
 
-@pytest.mark.unit
-def test_known_commit_activation_suppresses_older_unknown_commit_retry() -> None:
+@pytest.mark.property
+@given(st.integers(1, 100), st.booleans())
+@example(2, True)
+@example(2, False)
+def test_known_and_unknown_activation_retries_respect_finish_order_even_when_pending_is_reversed(commit, reverse):
     evaluations = FakeEvaluations()
     scenario = FakeScenario(
         "s",
-        {("a2", "weights"): 2},
+        {("a2", "weights"): commit},
         {},
         evaluations,
     )
@@ -513,23 +559,21 @@ def test_known_commit_activation_suppresses_older_unknown_commit_retry() -> None
     # Known-commit B (order 2) activates in the same batch before A's retry runs.
     evaluations.pending["ev2"] = FakePending("ev2", 200.0, req2)
     activations.remember_pending_activation("s", req2, "ev2", 200.0)
-    activations.remember_activation_commit("s", req2, 2)
+    activations.remember_activation_commit("s", req2, commit)
     activations.activate("s", req2)
-    scenario.active_by_component["weights"] = 2
+    scenario.active_by_component["weights"] = commit
 
     # Retrying older unknown-commit A (order 1) must be suppressed by activated_orders.
     activations.activate_due(("s", "weights", "a0"), retry0)
 
     assert target.activated == [("s", "a0", "weights"), ("s", "a2", "weights")]
     assert evaluations.pending == {}
-
-
-@pytest.mark.unit
-def test_reconcile_preserves_finish_time_order_for_mixed_known_and_unknown_commits() -> None:
+    assert not activations.due_activations
+    # A separate reader must reconstruct the same order from storage.
     evaluations = FakeEvaluations()
     scenario = FakeScenario(
         "s",
-        {("a2", "weights"): 2},
+        {("a2", "weights"): commit},
         {},
         evaluations,
     )
@@ -540,6 +584,8 @@ def test_reconcile_preserves_finish_time_order_for_mixed_known_and_unknown_commi
     # Unknown-commit root A finished earlier (100); known-commit candidate B finished later (200).
     evaluations.pending["ev0"] = FakePending("ev0", 100.0, make_request("a0"))
     evaluations.pending["ev2"] = FakePending("ev2", 200.0, make_request("a2"))
+    if reverse:
+        evaluations.pending = dict(reversed(tuple(evaluations.pending.items())))
 
     activations.reconcile_pending_activations()
 
@@ -547,10 +593,17 @@ def test_reconcile_preserves_finish_time_order_for_mixed_known_and_unknown_commi
     assert ("s", "weights", "a2") in activations.due_activations
     assert "ev2" in evaluations.pending
     assert "ev0" not in evaluations.pending
+    key = ("s", "weights", "a2")
+    activations.activate_due(key, activations.due_activations.pop(key))
+    assert not evaluations.pending and not activations.due_activations
+    assert scenario.active_by_component["weights"] == commit
 
 
-@pytest.mark.unit
-def test_activate_due_requeues_newer_commit_on_marker_read_failure() -> None:
+@pytest.mark.property
+@given(st.integers(1, 5), st.booleans())
+@example(1, True)
+@example(1, False)
+def test_retries_survive_marker_read_outages_until_promotion_or_supersession(failures, superseded):
     evaluations = FakeEvaluations()
     scenario = FakeScenario(
         "s",
@@ -580,88 +633,31 @@ def test_activate_due_requeues_newer_commit_on_marker_read_failure() -> None:
     def fail_read() -> list[FakePending]:
         raise RuntimeError("transient read error")
 
-    evaluations.pending_activations = fail_read  # type: ignore[method-assign]
-    activations.activate_due(("s", "weights", "a2"), retry2)
+    key = ("s", "weights", "a2")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(evaluations, "pending_activations", fail_read)
+        for _ in range(failures):
+            activations.activate_due(key, retry2)
+            assert scenario.active_by_component["weights"] == 1
+            retry2 = activations.due_activations.pop(key)
+    if superseded:
+        # Later evaluation promotes a2 (advancing activated_orders and clearing tracked markers).
+        evaluations.pending["ev2-later"] = FakePending("ev2-later", 200.0, req2)
+        activations.remember_pending_activation("s", req2, "ev2-later", 200.0)
+        activations.remember_activation_commit("s", req2, 2)
+        activations.activate("s", req2)
+        # Operator restores commit 1 before retry2 runs.
+        scenario.active_by_component["weights"] = 1
+        before = list(target.activated)
 
-    assert ("s", "weights", "a2") in activations.due_activations
+        activations.activate_due(("s", "weights", "a2"), retry2)
 
-
-@pytest.mark.unit
-def test_detached_retry_after_later_promotion_and_restore_is_dropped() -> None:
-    evaluations = FakeEvaluations()
-    scenario = FakeScenario(
-        "s",
-        {("a1", "weights"): 1, ("a2", "weights"): 2},
-        {},
-        evaluations,
-    )
-    target = ActivationScenario(scenario)
-    target.pending_on.add("a2")
-    activations = EvaluationActivations(target.access, target.serving, Lock())
-
-    req2 = make_request("a2")
-    evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
-    activations.remember_pending_activation("s", req2, "ev2", 100.0)
-    activations.remember_activation_commit("s", req2, 2)
-    activations.activate("s", req2)
-    detached_retry = activations.due_activations.pop(("s", "weights", "a2"))
-
-    # Later evaluation promotes a2 (advancing activated_orders and clearing tracked markers).
-    evaluations.pending["ev2-later"] = FakePending("ev2-later", 200.0, req2)
-    activations.remember_pending_activation("s", req2, "ev2-later", 200.0)
-    activations.remember_activation_commit("s", req2, 2)
-    activations.activate("s", req2)
-    # Operator restores commit 1 before detached_retry runs.
-    scenario.active_by_component["weights"] = 1
-    before = list(target.activated)
-
-    activations.activate_due(("s", "weights", "a2"), detached_retry)
-
-    assert target.activated == before
-
-
-@pytest.mark.unit
-def test_activate_checks_active_commit_under_scenario_lock() -> None:
-    evaluations = FakeEvaluations()
-    scenario = FakeScenario(
-        "s",
-        {("a2", "weights"): 2},
-        {"weights": 1},
-        evaluations,
-    )
-    lock_depth = 0
-    observed_depth_on_activate: list[int] = []
-
-    class TrackingScenario(ActivationScenario):
-        """Use the same scenario and record the lock depth before each activation.
-
-        The enclosing test counts active locked contexts in lock_depth and collects the depths
-        in observed_depth_on_activate. Leaving a context restores its previous depth even on failure.
-        """
-
-        @contextlib.contextmanager
-        def locked(self, name: str) -> Iterator[FakeScenario]:
-            nonlocal lock_depth
-            with super().locked(name) as current:
-                lock_depth += 1
-                try:
-                    yield current
-                finally:
-                    lock_depth -= 1
-
-        def record_activation(self, scenario: str, artifact_id: str, component: str | None) -> None:
-            observed_depth_on_activate.append(lock_depth)
-            super().record_activation(scenario, artifact_id, component)
-
-    target = TrackingScenario(scenario)
-    activations = EvaluationActivations(target.access, target.serving, Lock())
-
-    req2 = make_request("a2")
-    activations.remember_activation_commit("s", req2, 2)
-    activations.activate("s", req2)
-
-    assert observed_depth_on_activate == [1]
-    assert lock_depth == 0
+        assert target.activated == before
+        assert scenario.active_by_component["weights"] == 1
+    else:
+        activations.activate_due(key, retry2)
+        assert scenario.active_by_component["weights"] == 2
+    assert not evaluations.pending and not activations.due_activations
 
 
 @pytest.mark.property
