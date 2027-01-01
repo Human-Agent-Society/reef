@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 from collections import Counter
 from pathlib import Path
+from textwrap import indent
 from types import ModuleType
 
 import pytest
@@ -343,3 +344,27 @@ ignore(Exception)
     findings = policy.inspect_source(source, "reef/example.py")
     can_skip = guarded or pattern in {"0 as matched", "0 | 1"}
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == ([4] if can_skip else [])
+
+
+@pytest.mark.unit
+@given(
+    binding=st.sampled_from(["local", "import", "global", "nonlocal"]),
+    branch=st.sampled_from(["try: ignore = print\nexcept OSError: pass", "while enabled: ignore = print"]),
+    error=st.sampled_from(["Exception", "BaseException", "ValueError"]),
+)
+def test_optional_assignment_cannot_restore_a_shadowed_outer_import(policy, binding, branch, error):
+    alias = "from contextlib import suppress as ignore"
+    declaration = {"local": "pass", "import": alias, "global": "global ignore", "nonlocal": "nonlocal ignore"}
+    source = f"""{alias}
+def outer():
+    {alias}
+    def run(enabled):
+        {declaration[binding]}
+{indent(branch, ' ' * 8)}
+        ignore({error})
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = binding != "local" and error != "ValueError"
+    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == (
+        [f"ignore({error})"] if expected else []
+    )
