@@ -37,6 +37,7 @@ from dataclasses import asdict, replace
 from itertools import batched
 from typing import Any, cast
 
+from reef.core.closing import CloseErrors
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import (
@@ -69,6 +70,10 @@ from reef.storage.scenario.observer import RecordObserver, notify_accepted
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 
 logger = logging.getLogger(__name__)
+
+#: Each inserted record's receipt (None for a duplicate), and any observer interruption to raise on the writer.
+GroupReceipts = tuple[tuple[AppendResult | None, ...], CloseErrors]
+
 #: The most record items that a read by ID reads at once.
 RECORD_PAGE_SIZE = 256
 #: The calls of a run's session whose bodies ``run_session_trajectories`` holds at a time. Each body holds the whole
@@ -555,9 +560,9 @@ class ItemRecordStore(RecordStore):
         return self.append_many([item])[0]
 
     def create_new(
-        self, items: Sequence[AgentRecord], *, notifies: bool
+        self, items: Sequence[AgentRecord], *, observer_errors: CloseErrors | None = None
     ) -> tuple[dict[str, AgentRecord], dict[str, StoredItem]]:
-        """Store the records of ``items`` that the scenario does not hold in one write, and with ``notifies`` give
+        """Store the records of ``items`` that the scenario does not hold in one write, and give
         them to the observers. Return the first of ``items`` with each record ID, and for each such ID the item that
         the data store holds now, which says whether this write stored it."""
         if any(item.scenario != self.scenario for item in items):
@@ -574,32 +579,35 @@ class ItemRecordStore(RecordStore):
             )
         except ItemConflictError as error:
             raise RecordConflictError(str(error)) from error
-        if notifies:
-            # Before any read of the retried records: the items are stored now, also when such a read fails.
-            notify_accepted(
-                self.observers,
-                [AppendResult(item, True) for item, new in zip(first.values(), created, strict=True) if new.inserted],
-            )
+        # Notify at the commit boundary. Losing a grouped reply after this point forces individual replays,
+        # which can no longer tell a new insertion from a record stored by another writer.
+        accepted = [
+            AppendResult(item, True) for item, new in zip(first.values(), created, strict=True) if new.inserted
+        ]
+        if observer_errors is None:
+            notify_accepted(self.observers, accepted)
+        else:
+            observer_errors.attempt(notify_accepted, self.observers, accepted)
         return first, dict(zip(first, created, strict=True))
 
-    def store_new(self, items: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
+    def store_new(self, items: Sequence[AgentRecord]) -> GroupReceipts:
         """Store the records of ``items`` that the scenario does not hold in one write. Return
         ``AppendResult(item, True)`` for each item that this write stored, and None for each other one: the scenario
         held a record of its ID, or an earlier item has it. It reads no stored record, so a retry gets no receipt
         here; ``append_many`` gives it one.
 
-        It does not give the stored records to the observers. Its caller does, with ``notify_accepted``, once it
-        kept the answers: the records can be those of several calls, and an interruption of an observer must not
-        cost another call its answer (``ItemScenarioStorage.append_record``)."""
-        _, stored = self.create_new(items, notifies=False)
+        The observer interruption travels with the answers so the writer can give the other calls their
+        answers before propagating the interruption (``ItemScenarioStorage.append_record``)."""
+        observer_errors = CloseErrors()
+        _, stored = self.create_new(items, observer_errors=observer_errors)
         results: list[AppendResult | None] = []
         for item in items:
             result = stored.pop(item.agent_record_id, None)
             results.append(AppendResult(item, True) if result is not None and result.inserted else None)
-        return tuple(results)
+        return tuple(results), observer_errors
 
     def append_many(self, items: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
-        first, stored = self.create_new(items, notifies=True)
+        first, stored = self.create_new(items)
         retry_ids = [result.item_id for result in stored.values() if not result.inserted]
         retried = (
             {item.item_id: self.record(item) for item in self.data.read_many(self.owner, retry_ids)}

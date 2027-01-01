@@ -379,13 +379,62 @@ def test_each_owner_sees_only_its_own_items(store):
     assert store.read("acme", "t1") is not None
 
 
+@settings(max_examples=15, deadline=None)
+@given(st.none() | st.sampled_from(["a", "b"]), st.none() | st.sampled_from(["a", "b"]))
+@example("a", "b")
+@example(None, "b")
+@example("a", None)
+def test_record_creation_requires_one_artifact_identity(origin, content):
+    metadata = {"kind": "record", "origin": {**ORIGIN, "artifact_id": origin}}
+    item = NewItem("coding/id", {**record_content("id"), "artifact_id": content}, metadata)
+    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as store:
+        if origin == content:
+            assert store.create("acme", [item])[0].inserted
+        else:
+            with pytest.raises(ValueError, match="artifact_id"):
+                store.create("acme", [trajectory("first"), item])
+            assert store.count("acme", ItemFilter()) == 0
+
+
+@settings(max_examples=10, deadline=None)
+@given(pair=st.sampled_from([("a", None), (None, "a"), ("a", "b")]), retry_time=st.integers(1, 20))
+@example(pair=("a", None), retry_time=1)
+def test_upgraded_record_retries_return_only_matching_legacy_receipts(pair, retry_time):
+    origin, artifact = pair
+    content = {**record_content("id"), "artifact_id": artifact}
+    metadata = {"kind": "record", "origin": {**ORIGIN, "artifact_id": artifact}}
+    with TemporaryDirectory() as root, closing(LocalTaskFileStore()) as files:
+        with closing(SQLiteDataStore(Path(root), files)) as old:
+            (receipt,) = old.create("acme", [NewItem("coding/id", content, metadata)])
+            # Older releases allowed this mismatched origin. Only content contributes to the digest.
+            legacy = {**metadata, "origin": {**ORIGIN, "artifact_id": origin}}
+            saved = {**receipt.metadata, "origin": legacy["origin"]}
+            with old.transaction() as connection:
+                connection.execute(old.items_table.update().values(metadata_json=canonical_json(saved)))
+
+        with closing(SQLiteDataStore(Path(root), files)) as store:
+            before = store.read("acme", "coding/id")
+            retry = NewItem("coding/id", {**content, "created_at": float(retry_time)}, legacy)
+            (kept,) = store.create("acme", [retry])
+            assert not kept.inserted and kept == replace(receipt, metadata=saved)
+            assert store.read("acme", "coding/id").content == before.content == content
+            changed = {**legacy, "origin": {**ORIGIN, "artifact_id": "other"}}
+            with pytest.raises(ValueError, match="artifact_id"):
+                store.create("acme", [replace(retry, metadata=changed)])
+            with pytest.raises(ValueError, match="artifact_id"):
+                store.create("acme", [replace(retry, content={**content, "payload": {"answer": "different"}})])
+            with pytest.raises(ValueError, match="artifact_id"):
+                store.create("other", [retry])
+            assert store.count("other", ItemFilter()) == 0
+
+
 def test_metadata_says_what_an_item_is_and_which_scenarios_use_it(store):
     (record,) = store.create(
         "acme",
         [
             NewItem(
                 "coding/r1",
-                record_content("r1"),
+                {**record_content("r1"), "artifact_id": "a1"},
                 {"kind": "record", "origin": ORIGIN, "scenarios": {"coding": "train"}},
             )
         ],
@@ -453,7 +502,7 @@ def test_non_finite_content_or_metadata_is_refused(store, number):
 
 
 def test_a_captured_call_with_a_non_finite_number_is_kept(store):
-    content = record_content("r1")
+    content = {**record_content("r1"), "artifact_id": "a1"}
     content["payload"] = {**content["payload"], "logprob": float("-inf")}
     store.create("acme", [NewItem("coding/r1", content, {"kind": "record", "origin": ORIGIN})])
     assert store.read("acme", "coding/r1").content["payload"]["logprob"] == float("-inf")

@@ -34,6 +34,23 @@ def generation_origin(
     return origins.pop()
 
 
+def check_record_artifact(item: NewItem, metadata: Mapping[str, Any], digest: str, stored: StoredItem | None) -> None:
+    """A mismatched origin is legal only for a retry of an unchanged record from an older release."""
+    if metadata["kind"] != "record" or not isinstance(item.content, Mapping):
+        return
+    origin = metadata["origin"]
+    if origin["artifact_id"] == item.content["artifact_id"]:
+        return
+    if (
+        stored is not None
+        and stored.kind == "record"
+        and stored.digest == digest
+        and stored.metadata["origin"] == origin
+    ):
+        return
+    raise ValueError("a record must name the same artifact_id in metadata.origin and content")
+
+
 def replaced_task_digest(
     owner: str, item: StoredItem, files: Path | TaskFilesReference, task_files: TaskFileStore
 ) -> str:

@@ -21,6 +21,7 @@ from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.item_writes import (
+    check_record_artifact,
     generation_origin,
     prepared_items,
     replaced_task_digest,
@@ -406,7 +407,8 @@ class ItemWrites:
             # Check every create against the first row for this ID, including concurrent retries. A conflict rolls
             # back all inserts of this batch.
             stored = {item.item_id: item for item in stored_items(list(stored_rows.values()))}
-            for item, _, digest in prepared:
+            for item, metadata, digest in prepared:
+                check_record_artifact(item, metadata, digest, stored.get(item.item_id))
                 row = stored_rows[item.item_id] if item.item_id in stored_rows else values[item.item_id]
                 if digest != row["digest"]:
                     raise ItemConflictError(f"item {item.item_id!r} of {owner!r} is stored with other content")
