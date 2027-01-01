@@ -11,6 +11,29 @@ from collections.abc import Sequence
 from numbers import Real
 
 
+def plain_ints(values: Sequence[int], allowed: tuple[int, ...] | None = None) -> bool:
+    """Whether every value of ``values`` is an ``int`` itself, not a ``bool`` or another subclass, and one of
+    ``allowed`` when that is given, else not negative. An empty sequence has none that is not.
+
+    A row has thousands of values, and a check of each in Python costs more than the rest of a job's preparation.
+    This asks for the set of their types and of their values, which Python makes without a call for each value.
+    The values come from JSON, so the annotation does not say what they are. False says only that they are not all
+    plain: the caller then checks each, with its own rule."""
+    if not values:
+        return True
+    if set(map(type, values)) != {int}:
+        return False
+    if allowed is not None:
+        return set(values) <= set(allowed)
+    return min(values) >= 0
+
+
+def finite_floats(values: Sequence[float]) -> bool:
+    """Whether every value of ``values`` is a ``float`` itself and finite; see ``plain_ints`` for why and for what
+    False means."""
+    return set(map(type, values)) <= {float} and all(map(math.isfinite, values))
+
+
 def policy_row_violation(
     tokens: Sequence[int],
     loss_mask: Sequence[int],
@@ -34,7 +57,9 @@ def policy_row_violation(
     # 0/1 value check below instead of failing here with a TypeError.
     if not any(loss_mask):
         return "loss_mask must select at least one response token"
-    if any(value not in (0, 1) or isinstance(value, bool) for value in loss_mask):
+    if not plain_ints(loss_mask, (0, 1)) and any(
+        value not in (0, 1) or isinstance(value, bool) for value in loss_mask
+    ):
         return "loss_mask must contain only 0 or 1"
     if action_mask is not None:
         if len(action_mask) != response_length:
@@ -51,7 +76,7 @@ def policy_row_violation(
             return (
                 f"rollout_log_probs length {len(rollout_log_probs)} does not match response length {response_length}"
             )
-        if any(
+        if not finite_floats(rollout_log_probs) and any(
             not isinstance(value, Real) or isinstance(value, bool) or not math.isfinite(value)
             for value in rollout_log_probs
         ):
