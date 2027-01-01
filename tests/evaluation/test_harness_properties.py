@@ -11,10 +11,14 @@ from hypothesis import strategies as st
 from tests.support.harness_jobs import PI_SEED, harness_backend
 
 from reef.core.model_metadata import ModelMetadata
-from reef.evaluation.harness.runner import BatchRuns
-from reef.evaluation.harness.scoring import ScoredRun
+from reef.evaluation.harness import runner as runner_module
+from reef.evaluation.harness.runner import BatchRuns, TaskEvaluationWorker
+from reef.evaluation.harness.scoring import ScoredRun, TaskScorer
+from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.run import TaskResult
 from reef.harness.runs.trajectory import final_assistant_text, reader_for
 from reef.protocol.evaluation.scores import RolloutScore
 
@@ -146,3 +150,106 @@ def test_a_wave_retries_only_the_missing_task_repeats(completed, repeats):
             assert [(record.task, record.repeat) for record in records] == expected
             assert [record.step for record in records] == [1 if done else 2 for done in successes]
             assert calls == [[task for task, _ in expected], [task for task, _ in missed]]
+
+
+@pytest.mark.unit
+@settings(max_examples=12, deadline=None)
+@given(
+    cancel_stage=st.sampled_from(["before_keep", "during_keep", "during_score"]),
+    events_written=st.integers(1, 5),
+)
+@example("before_keep", 1)
+@example("during_keep", 2)
+@example("during_score", 1)
+def test_cancelled_evaluation_run_leaves_record_dir_absent_for_next_run(cancel_stage, events_written):
+    """A cancelled evaluation run never publishes session.jsonl or run.json into record_dir."""
+    import threading
+
+    from tests.support.polling import wait_until
+
+    class ConfigurableScorer(TaskScorer):
+        def __init__(self, cancel_in_score: bool) -> None:
+            self.cancel_in_score = cancel_in_score
+
+        def score(self, task: str, result: TaskResult) -> float:
+            if self.cancel_in_score:
+                active = CURRENT_PROCESS_SCOPE.get()
+                assert active is not None
+                active.request_stop()
+            return 1.0
+
+    with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patcher:
+        base = Path(root)
+        record_dir = base / "history" / "runs" / "00000001"
+        payload = "".join(json.dumps({"type": "agent_end", "seq": idx}) + "\n" for idx in range(events_written))
+        worker = TaskEvaluationWorker(
+            descriptor=get_adapter("pi"),
+            scorer=ConfigurableScorer(cancel_stage == "during_score"),
+            binary=None,
+            timeout=30.0,
+            executor=LocalExecutor(),
+            forbid_residue=False,
+        )
+        scope = ProcessScope()
+        token = CURRENT_PROCESS_SCOPE.set(scope)
+        try:
+            if cancel_stage == "before_keep":
+                ready = base / "ready"
+                binary = base / "slow-agent"
+                binary.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, pathlib, time\n"
+                    "session = pathlib.Path(os.environ['PI_CODING_AGENT_SESSION_DIR'])\n"
+                    "session.mkdir(parents=True, exist_ok=True)\n"
+                    f"(session / 'session.jsonl').write_text({payload!r}, encoding='utf-8')\n"
+                    f"pathlib.Path({str(ready)!r}).write_text('ready')\n"
+                    "time.sleep(15)\n",
+                    encoding="utf-8",
+                )
+                binary.chmod(0o755)
+                worker.binary = str(binary)
+                stopper = threading.Thread(
+                    target=lambda: (wait_until(ready.is_file, timeout_seconds=5.0), scope.request_stop()),
+                    daemon=True,
+                )
+                stopper.start()
+                try:
+                    with pytest.raises(RuntimeError, match="evaluation worker was cancelled"):
+                        worker.run_and_score({}, "task", record_dir, None)
+                finally:
+                    stopper.join(timeout=5.0)
+            else:
+
+                def fake_cancelled_run(*args, keep_dir: Path | None = None, **kwargs):
+                    if keep_dir is not None:
+                        keep_dir.mkdir(parents=True, exist_ok=True)
+                        (keep_dir / "session.jsonl").write_text(payload, encoding="utf-8")
+                    if cancel_stage == "during_keep":
+                        scope.request_stop()
+                    return TaskResult(
+                        exit_code=0,
+                        stdout="",
+                        stderr="",
+                        trajectory=({"type": "agent_end"},),
+                        residue=(),
+                    )
+
+                patcher.setattr(runner_module, "run_task", fake_cancelled_run)
+                with pytest.raises(RuntimeError, match="evaluation worker was cancelled"):
+                    worker.run_and_score({}, "task", record_dir, None)
+        finally:
+            CURRENT_PROCESS_SCOPE.reset(token)
+        assert not record_dir.exists()
+
+        def fake_clean_run(*args, keep_dir: Path | None = None, **kwargs):
+            if keep_dir is not None:
+                keep_dir.mkdir(parents=True, exist_ok=True)
+                (keep_dir / "session.jsonl").write_text(payload, encoding="utf-8")
+            return TaskResult(exit_code=0, stdout="", stderr="", trajectory=({"type": "agent_end"},), residue=())
+
+        worker.scorer = ConfigurableScorer(False)
+        patcher.setattr(runner_module, "run_task", fake_clean_run)
+        scored = worker.run_and_score({}, "task", record_dir, None)
+        assert scored.score.value == 1.0
+        assert (record_dir / "session.jsonl").read_text(encoding="utf-8") == payload
+        assert (record_dir / runner_module.RECORD_RUN_FILE).is_file()
