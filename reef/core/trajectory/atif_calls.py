@@ -305,8 +305,8 @@ def atif_reply(
     }
     # The prefix index treats "ab" and separate "a", "b" blocks as equal. Either
     # spelling can follow a billing header, and the engine renders them differently.
-    if shape.provider == ANTHROPIC and shape.system_field == "system":
-        call["request"]["system"] = payload["system"]
+    if shape.provider == ANTHROPIC and shape.system_field is not None:
+        call["request"][shape.system_field] = payload[shape.system_field]
     if "response" in payload:
         response = payload["response"]
         messages = reply_messages(response) or []
