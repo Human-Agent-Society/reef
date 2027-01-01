@@ -1879,7 +1879,7 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
 def test_a_new_session_waits_for_the_processes_of_a_recorded_one_whose_owner_ended(
     tmp_path, monkeypatch, recorded
 ) -> None:
-    record = {"session": recorded, "lease": "0" * 32}
+    record = {"session": recorded, "lease": "0" * 32, "config_digest": "digest-fixed"}
     write_json(tmp_path / SERVING_FILE, record)
     retired: list[str] = []
 
