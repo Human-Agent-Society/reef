@@ -169,7 +169,19 @@ def test_findings_may_move_with_the_file_but_cannot_exceed_the_baseline(policy: 
 
 
 @pytest.mark.integration
-def test_conventions_command_refuses_to_create_or_raise_an_allowance_then_removes_it_after_repair(tmp_path, policy):
+def test_conventions_command_refuses_to_create_or_raise_an_allowance_then_removes_it_after_repair(
+    tmp_path, policy, monkeypatch
+):
+    for key in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ):
+        monkeypatch.delenv(key, raising=False)
     script = tmp_path / ".github/scripts/check_code_conventions.py"
     script.parent.mkdir(parents=True)
     shutil.copyfile(policy.__file__, script)
