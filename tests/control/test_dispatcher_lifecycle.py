@@ -712,9 +712,11 @@ def test_preload_scenarios_retains_priority_recorded_during_in_flight_rejected_l
         attempts: list[tuple[int, str]] = []
         current_pass = 0
         retry_waits: list[float] = []
+        state_during_a: tuple[set[str], tuple[str, ...], str | None] | None = None
         real_get_or_create = dispatcher.lifecycle.registry.get_or_create
 
         def rejecting_in_flight_pass(scenario: str, *args: Any, **kwargs: Any) -> Scenario | None:
+            nonlocal state_during_a
             attempts.append((current_pass, scenario))
             if current_pass == 0:
                 if scenario == "B":
@@ -724,9 +726,12 @@ def test_preload_scenarios_retains_priority_recorded_during_in_flight_rejected_l
                 # Demand arriving during a successful load must not linger once it finishes.
                 dispatcher.lifecycle.prioritize_preload("B")
             elif scenario == "A":
-                assert "B" not in dispatcher.lifecycle.preload_priority_set
-                assert "B" not in dispatcher.lifecycle.preload_priority
-                assert dispatcher.lifecycle.preload_in_flight == "A"
+                # Capture intermediate state instead of asserting here; preload_scenarios() catches Exception.
+                state_during_a = (
+                    set(dispatcher.lifecycle.preload_priority_set),
+                    tuple(dispatcher.lifecycle.preload_priority),
+                    dispatcher.lifecycle.preload_in_flight,
+                )
             return real_get_or_create(scenario, *args, **kwargs)
 
         def fake_wait(timeout: float | None = None) -> bool:
@@ -740,6 +745,7 @@ def test_preload_scenarios_retains_priority_recorded_during_in_flight_rejected_l
         monkeypatch.setattr(dispatcher.lifecycle.local_workers.closed, "wait", fake_wait)
 
         dispatcher.lifecycle.preload_scenarios(("A", "C", "B"))
+        assert dispatcher.lifecycle.registry.preload_errors == {}
         assert retry_waits == [PRELOAD_RETRY_SECONDS]
         assert attempts == [
             (0, "A"),
@@ -749,6 +755,11 @@ def test_preload_scenarios_retains_priority_recorded_during_in_flight_rejected_l
             (1, "A"),
             (1, "C"),
         ]
+        assert state_during_a is not None
+        priority_set_during_a, priority_during_a, in_flight_during_a = state_during_a
+        assert "B" not in priority_set_during_a
+        assert "B" not in priority_during_a
+        assert in_flight_during_a == "A"
         assert not dispatcher.lifecycle.preload_pending
         assert not dispatcher.lifecycle.preload_pending_set
         assert not dispatcher.lifecycle.preload_deferred_set
