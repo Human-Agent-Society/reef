@@ -582,7 +582,33 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 delayed.setdefault(node, set())
             elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
                 yield from scan([node.generators[0].iter], names, local_imports)
-                yield from broad_suppressions(node, enclosing(names))
+                # Keep iteration targets local while publishing writes by known callees.
+                # Each iterable or filter that may skip the element contributes an exit.
+                outer = enclosing(names)
+                body = outer | {f"@outer:{key}" for key in outer}
+                body.update(f"@fallback:{part.id}" for part in ast.walk(node) if isinstance(part, ast.Name))
+                class_globals.append(set())
+                skipped: set[str] = set()
+                for index, generator in enumerate(node.generators):
+                    iterable = generator.iter
+                    if index:
+                        yield from scan([iterable], body, None)
+                    if isinstance(iterable, (ast.Tuple, ast.List, ast.Set)) and not iterable.elts:
+                        break
+                    if not isinstance(iterable, (ast.Tuple, ast.List, ast.Set)) or all(
+                        isinstance(element, ast.Starred) for element in iterable.elts
+                    ):
+                        skipped.update(enclosing(body))
+                    yield from scan([generator.target], body, None)
+                    for condition in generator.ifs:
+                        yield from scan([condition], body, None)
+                        skipped.update(enclosing(body))
+                else:
+                    elements = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+                    yield from scan(elements, body, None)
+                updated = enclosing(body) | skipped
+                class_globals.pop()
+                publish_outer(names, updated)
             elif isinstance(node, ast.AnnAssign) and node.value is None:
                 if (
                     local_imports is not None

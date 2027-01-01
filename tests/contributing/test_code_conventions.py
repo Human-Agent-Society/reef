@@ -982,3 +982,22 @@ with contextlib.suppress(OSError):
 {alias}(Exception)
 """
     assert len(policy.inspect_source(source, "reef/example.py")) == int(not reset)
+
+
+@pytest.mark.unit
+@given(
+    expression=st.sampled_from(["[disable() FOR]", "{disable() FOR}", "{item: disable() FOR}"]),
+    iterable=st.sampled_from(["(1,)", "[]", "items", "[1] if flag"]),
+)
+def test_eager_comprehensions_publish_only_executed_global_writes(policy, expression, iterable):
+    source = f"""from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+def run():
+    ignore(Exception)
+{expression.replace("FOR", "for item in " + iterable)}
+run()
+ignore = print
+"""
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(iterable != "(1,)")
