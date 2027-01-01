@@ -21,6 +21,7 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
 from tests.support.slime_stack import Stack, batch_for
 
+from reef.plugins.training_backend import SaveRoot
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
@@ -266,22 +267,33 @@ def test_a_resumed_dataset_job_skips_the_rollouts_it_saved(tmp_path, dataset_arg
 
 # Fixes: 492b3e5c4, 2739c6237
 @pytest.mark.unit
+@pytest.mark.parametrize("lost_reply", [False, True])
 @settings(max_examples=8, deadline=None)
 @given(st.none() | st.integers(-100, 100).map(float))
 @example(0.25)
 @example(None)
-def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(reward) -> None:
+def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(lost_reply, reward) -> None:
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         set_dataset_args(patch)
-        interrupt_and_resume(Path(directory), reward)
+        interrupt_and_resume(Path(directory).resolve(), reward, lost_reply=lost_reply)
 
 
-def interrupt_and_resume(tmp_path, reward):
+def interrupt_and_resume(tmp_path, reward, *, lost_reply):
     stack, _, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
-    stack.group.rank_metrics = [{} if reward is None else {"rollout/raw_reward": reward}]
+    expected_metrics = {} if reward is None else {"rollout/raw_reward": reward, "train/pg_loss": -0.1}
+    stack.group.rank_metrics = [expected_metrics]
     job = dataset_job(stack, "job-0")
     directory = stack.component.job_directory("job-0")
     directory.mkdir(parents=True)
+
+    published = []
+
+    def publish(job_id, checkpoint):
+        published.append((job_id, checkpoint))
+        if lost_reply and len(published) == 1:
+            raise TimeoutError("lost transfer reply")
+
+    stack.component.publish_checkpoint = publish
 
     def interrupt(*args, **kwargs) -> None:
         raise OSError("checkpoint catalog unavailable")
@@ -291,6 +303,12 @@ def interrupt_and_resume(tmp_path, reward):
         with pytest.raises(OSError, match="checkpoint catalog unavailable"):
             stack.component.run(job, directory)
     stack.component.close()
+
+    assert not published
+    if lost_reply:
+        save = SaveRoot.of_options(stack.storage.hf_template, str(stack.storage.megatron_root))
+        with pytest.raises(TimeoutError, match="lost transfer reply"):
+            save.retry_publication("job-0", 1, 2, publish_checkpoint=publish)
 
     # The real driver checks capacity before it loads the job's last rollout.
     plan = stack.storage.validate_capacity()
@@ -305,8 +323,12 @@ def interrupt_and_resume(tmp_path, reward):
         loss_family_override="slime",
     )
     try:
+        restarted.component.publish_checkpoint = publish
         metrics = restarted.component.run(job, directory)
         assert restarted.group.train_calls == []
+        checkpoint = restarted.component.saved(directory)[0]
+        assert published == [("job-0", checkpoint)] * (2 if lost_reply else 1)
+        assert checkpoint.metrics == expected_metrics
         assert metrics.get("rollout/raw_reward") == reward
         assert read_json(stack.storage._record_path(1))["reward"] == reward
     finally:

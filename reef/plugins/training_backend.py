@@ -10,6 +10,8 @@ holds an image. A component that runs the job elsewhere copies the directory, ch
 task file store by ``job_tasks``. These reads need no data store. ``rendered_job_data`` renders the trajectories of a
 job with the ``ChatTemplate`` of the model, and ``render_trajectory`` renders one trajectory.
 ``TokenizerChatTemplate`` is the template of a Hugging Face tokenizer.
+A training image can publish the files of one attempt with ``write_checkpoint_atomic``. Its backend checks the
+``CheckpointManifest`` and the files with ``verify_checkpoint`` before accepting the result.
 
 The base classes of this kind: ``ChatTemplate``, ``TrainingComponent``, ``TrainingComponentFactory``,
 ``TrainingBackendFacts``, ``TrainingDeployment``.
@@ -59,6 +61,7 @@ from reef.core.work.jobs import JobPayload, JobRequestSummary, JobSource
 from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
 from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
 from reef.integration.tinker.weights import TinkerSamplerWeights
+from reef.storage.checkpoints import CheckpointFile, CheckpointManifest, verify_checkpoint, write_checkpoint_atomic
 from reef.storage.data.job_data import (
     IMAGE_JOB_DATA_FORMAT,
     JOB_DATA_FORMAT,
@@ -125,6 +128,8 @@ __all__ = [
     "ArtifactSourceError",
     "ArtifactValidator",
     "ChatTemplate",
+    "CheckpointFile",
+    "CheckpointManifest",
     "ComponentEntry",
     "ComponentSpec",
     "ConfiguredFactory",
@@ -190,6 +195,8 @@ __all__ = [
     "trained_turns",
     "trajectory_calls",
     "trajectory_tools",
+    "verify_checkpoint",
     "verify_job_data",
+    "write_checkpoint_atomic",
     "write_job_data",
 ]
