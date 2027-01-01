@@ -233,6 +233,8 @@ class EvaluationAdmission:
     def eval_split(self, current: Scenario) -> dict[str, str]:
         """Read the eligible files once under the scenario lock. The first use of a task determines its position."""
         samples = self.access.registry.storage.sample_store(current.name, current.store)
+        if samples is None:
+            return {}
         held: dict[str, str] = {}
         for listed in samples.listed_imported_tasks():
             if listed.split == "eval":

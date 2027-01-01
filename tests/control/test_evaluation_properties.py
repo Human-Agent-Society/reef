@@ -359,3 +359,14 @@ def test_a_disappearing_task_conflicts_only_when_the_caller_supplied_a_digest(na
     settings.expected_inputs_digest = None
     with pytest.raises(ValueError, match="holds no task"):
         EvaluationAdmission.evaluated_tasks(*args)
+
+
+@pytest.mark.unit
+@given(st.lists(st.sampled_from(["eval", "train"]), max_size=5), st.booleans())
+def test_an_absent_sample_store_is_an_empty_eval_split(splits, available):
+    rows = [SimpleNamespace(sample_id="task", digest=str(i), split=split) for i, split in enumerate(splits)]
+    samples = SimpleNamespace(listed_imported_tasks=lambda: rows) if available else None
+    storage = SimpleNamespace(sample_store=lambda name, store: samples)
+    admission = SimpleNamespace(access=SimpleNamespace(registry=SimpleNamespace(storage=storage)))
+    result = EvaluationAdmission.eval_split(admission, SimpleNamespace(name="s", store=None))
+    assert result == ({"task": str(splits.index("eval"))} if available and "eval" in splits else {})
