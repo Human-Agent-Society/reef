@@ -188,7 +188,11 @@ class SQLItemUses(ItemUses):
                 )
                 for user, sequence, split in connection.execute(statement):
                     splits[user].setdefault(int(sequence), set()).add(split)
-            for batch in batches(sorted(set().union(*members.values()))):
+            selected = {
+                (name, user): sorted(members[name] if user is None else members[name] & splits[user].keys())
+                for name, user in sets
+            }
+            for batch in batches(sorted(set().union(*selected.values()))):
                 statement = select(
                     items.c.sequence,
                     items.c.owner,
@@ -200,14 +204,12 @@ class SQLItemUses(ItemUses):
                 rows.extend(connection.execute(statement).mappings())
         found = {item.sequence: item for item in stored_items(rows)}
         return SetMembers(
+            {source: tuple(found[sequence] for sequence in sequences) for source, sequences in selected.items()},
             {
-                (name, user): tuple(
-                    found[sequence]
-                    for sequence in sorted(members[name] if user is None else members[name] & splits[user].keys())
-                )
-                for name, user in sets
+                found[sequence].item_id: frozenset(used)
+                for sequence, used in splits[scenario].items()
+                if sequence in found
             },
-            {found[sequence].item_id: frozenset(used) for sequence, used in splits[scenario].items()},
         )
 
     def record_watermarks(self, owner: str) -> dict[str, int]:
