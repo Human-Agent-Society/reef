@@ -16,6 +16,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from reef.train.slime_backend.objectives.distill import objective
+from reef.train.slime_backend.objectives.sdft import worker
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
 from tests.support.distill_cpu import install_cpu_batch_adapters, student_and_teacher_rows
 from tests.support.distill_worker_cpu import (
     PASS_VOCAB_SIZE,
@@ -25,10 +28,6 @@ from tests.support.distill_worker_cpu import (
     loss_and_gradient,
     two_step_teacher_passes,
 )
-
-from reef.train.slime_backend.objectives.distill import objective
-from reef.train.slime_backend.objectives.sdft import worker
-from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
 
 
 def loss_inputs(settings: SdftSettings, *, rollout_log_probs: bool) -> tuple[Namespace, dict]:

@@ -549,8 +549,7 @@ if waits:
     reef.resume_when(at=min(waits))
 elif job is not None and (
     # No batch is in check, or the next job has enough tasks once this one ends: the trainer waits for no check then.
-    batch is None
-    or pool.waiting_count + (len(job["tasks"]) if capacity else 0) >= min_job_tasks
+    batch is None or pool.waiting_count + (len(job["tasks"]) if capacity else 0) >= min_job_tasks
 ):
     reef.resume_when(done=f"job-{job['number']}")
 elif checking is not None:

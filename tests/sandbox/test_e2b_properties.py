@@ -11,10 +11,10 @@ import httpx
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.e2b_trials import harbor_e2b_environments, prepared_image
 
 from reef.execution.sandbox.e2b import executor, trial
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxCreateError, SandboxRequestError
+from tests.support.e2b_trials import harbor_e2b_environments, prepared_image
 
 e2b = pytest.importorskip("e2b")
 

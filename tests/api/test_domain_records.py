@@ -10,8 +10,6 @@ import httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers
-from tests.support.record_import import imported
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
@@ -32,6 +30,8 @@ from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers
+from tests.support.record_import import imported
 
 
 @pytest.fixture

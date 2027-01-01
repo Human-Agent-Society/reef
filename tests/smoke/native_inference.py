@@ -46,32 +46,6 @@ from typing import Any
 from urllib.parse import quote
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
-from tests.smoke.inference_features import (
-    TOP_ALTERNATIVES,
-    Checkpoint,
-    Exchange,
-    ExpectedTraffic,
-    LogprobOracle,
-    QualificationReport,
-    ReefClient,
-    answer_values,
-    artifact_of_bucket,
-    check_logprobs,
-    check_native_alternatives,
-    check_private_fields_absent,
-    check_secrets_absent,
-    check_stored_response,
-    check_traffic,
-    check_words,
-    file_sha256,
-    private_fields_in,
-    replay_records,
-    write_records,
-)
-from tests.smoke.inference_lifecycle import SeededWeights
-from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -119,6 +93,32 @@ from reef.routing.manifest import (
 from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.smoke.inference_features import (
+    TOP_ALTERNATIVES,
+    Checkpoint,
+    Exchange,
+    ExpectedTraffic,
+    LogprobOracle,
+    QualificationReport,
+    ReefClient,
+    answer_values,
+    artifact_of_bucket,
+    check_logprobs,
+    check_native_alternatives,
+    check_private_fields_absent,
+    check_secrets_absent,
+    check_stored_response,
+    check_traffic,
+    check_words,
+    file_sha256,
+    private_fields_in,
+    replay_records,
+    write_records,
+)
+from tests.smoke.inference_lifecycle import SeededWeights
+from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
 PROFILES = ("features", "routing", "recovery", "lifecycle")
 ENGINES = ("sglang", "vllm")
@@ -1479,9 +1479,9 @@ class FeatureChecks(RequestChecks):
             with suppress(BaseException):
                 await activation
             raise
-        assert (
-            during is not None and during.ended < long.ended
-        ), "no A request was refused while the A stream generated: the load did not overlap the stream"
+        assert during is not None and during.ended < long.ended, (
+            "no A request was refused while the A stream generated: the load did not overlap the stream"
+        )
         after = await self.refusal("A request after the load of B", self.native)
         assert after is not None, "A's route answered after the engine loaded B"
         served = runtime.served_artifact(artifact.artifact_id, SCENARIO)
@@ -1813,9 +1813,9 @@ class NativeSlot:
         hold before: a group loads each checkpoint that it binds.
         """
         loaded = parse_full_weight_name(route.model_name)
-        assert (
-            loaded is not None and loaded[0] == self.runtime.model_path
-        ), f"{arm.name}'s route names no load: {route}"
+        assert loaded is not None and loaded[0] == self.runtime.model_path, (
+            f"{arm.name}'s route names no load: {route}"
+        )
         groups = f"{self.component_url}{ENGINE_GROUPS_PATH}/"
         assert route.url.startswith(groups), f"{arm.name} serves at {route.url}, not on {self.component_url}"
         assert loaded[1] != self.load_id, f"{arm.name} serves under the load ID that the slot had, {self.load_id}"
@@ -2639,9 +2639,8 @@ async def public_app(run: Run, phase: Path, live: LiveObjects, component: str) -
 
 async def qualify_lifecycle(run: Run) -> None:
     # The harness component loads only for this profile.
-    from tests.support.harness_jobs import deployed_live
-
     from reef.harness.sync import HARNESS_COMPONENT
+    from tests.support.harness_jobs import deployed_live
 
     native, provider = run.native, run.provider
     assert revision_of(native) != revision_of(provider), "the checkpoints A and B have the same weights"

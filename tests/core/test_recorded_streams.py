@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
-from tests.support.sse_streams import FakeStream
 
 from reef.core.errors import CLIENT_DISCONNECT_ERROR, INFERENCE_ABORT_ERROR, unfinished_reason
 from reef.core.trajectory.atif import exchange_messages, make_trajectory
@@ -15,6 +14,7 @@ from reef.core.trajectory.rendering import trained_turns
 from reef.core.trajectory.streams import recorded_response
 from reef.inference.api.streaming import stream_record
 from reef.protocol.records import AgentRecord, RequestType
+from tests.support.sse_streams import FakeStream
 
 DIALECTS = ("chat", "messages", "responses")
 

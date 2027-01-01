@@ -8,8 +8,6 @@ import jinja2
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.chat_templates import CharTemplate
-from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 from tokenizers import AddedToken, Tokenizer, models
 
 from reef.core.chat_requests import LATER_SYSTEM_MESSAGE, chat_messages
@@ -26,6 +24,8 @@ from reef.inference.engines.vllm.chat import VLLMGenerateClient, VLLMStreamCaptu
 from reef.inference.types import EngineAnswerError
 from reef.protocol.samples import TrajectorySample
 from reef.samples.student_call import student_call
+from tests.support.chat_templates import CharTemplate
+from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 
 pytestmark = pytest.mark.unit
 

@@ -14,24 +14,6 @@ from unittest.mock import Mock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.artifact_evaluations import (
-    AUTH,
-    TOKEN,
-    ArtifactHandler,
-    ArtifactRuntime,
-    LoadingRuntime,
-    ModelCallingLab,
-    TreeCallingLab,
-    created,
-    evaluating_server,
-    finished,
-    imported_weights,
-)
-from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
-from tests.support.serving import wait_for_serving
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
@@ -54,6 +36,24 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.inference.startup import StartupFailedError
 from reef.protocol.base import ReefError
 from reef.train.harness_backend.facts import HarnessFacts
+from tests.support.artifact_evaluations import (
+    AUTH,
+    TOKEN,
+    ArtifactHandler,
+    ArtifactRuntime,
+    LoadingRuntime,
+    ModelCallingLab,
+    TreeCallingLab,
+    created,
+    evaluating_server,
+    finished,
+    imported_weights,
+)
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
+from tests.support.serving import wait_for_serving
+from tests.support.trajectory_uploads import dispatcher_for
 
 ROUTE = "/reef/scenarios/s/evaluations"
 

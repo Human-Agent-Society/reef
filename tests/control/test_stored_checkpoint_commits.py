@@ -11,7 +11,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, _dispatcher, two_trainer_live
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError, ArtifactValidator
 from reef.artifact.backend import ArtifactBackend
@@ -26,6 +25,7 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioNotFoundError
 from reef.train.types.results import TrainingCommit
+from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, _dispatcher, two_trainer_live
 
 MODEL = "model.safetensors"
 

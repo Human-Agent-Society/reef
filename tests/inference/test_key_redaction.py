@@ -3,9 +3,9 @@
 import json
 
 import pytest
-from tests.support.json_reads import count_json_reads
 
 from reef.inference.key_redaction import KeyRedaction
+from tests.support.json_reads import count_json_reads
 
 
 @pytest.mark.property
@@ -26,6 +26,7 @@ def test_a_key_of_digits_that_comes_back_as_a_number_is_hidden() -> None:
 @pytest.mark.property
 def test_event_visibility_and_parse_counts_are_invariant_to_provider_chunking(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
+
     from reef.inference.model_entry import ModelEntry
     from reef.inference.named_models import NamedModelHandler
 

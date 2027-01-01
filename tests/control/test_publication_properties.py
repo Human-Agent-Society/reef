@@ -11,8 +11,6 @@ from unittest.mock import Mock, patch
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.harness_jobs import COMPONENT, PI_SEED, changed_rules, harness_jobs
-from tests.support.harness_service import create_harness_scenario, harness_dispatcher, run_step
 
 from reef.artifact.artifact import Artifact
 from reef.control.operations import harness_imports
@@ -23,6 +21,8 @@ from reef.core.work.harness import HARNESS_SYNC_KIND, HARNESS_SYNC_QUEUE
 from reef.core.work.queue import DEFERRED_ATTEMPTS, WorkItem
 from reef.execution.workers import ItemDeferredError
 from reef.harness.tree.tree import TreePatch
+from tests.support.harness_jobs import COMPONENT, PI_SEED, changed_rules, harness_jobs
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher, run_step
 
 
 # Fixes: 94528fca0

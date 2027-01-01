@@ -5,6 +5,7 @@ The caller supplies the imports and global bindings needed by the definitions un
 """
 
 import __future__
+
 import ast
 import functools
 import re

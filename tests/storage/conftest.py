@@ -2,10 +2,10 @@ import os
 from contextlib import ExitStack, closing
 
 import pytest
-from tests.support.durable_storage import DurableStorage
 
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.durable_storage import DurableStorage
 
 
 @pytest.fixture

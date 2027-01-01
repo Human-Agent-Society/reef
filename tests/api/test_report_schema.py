@@ -13,10 +13,6 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from reef_client.client import ReportCheckError, check_schema_value
-from tests.api.test_domain_records import control_client, record_app, record_dispatchers
-from tests.api.test_recipe_directory_runs import AUTH, MANIFEST, RUNS, deployment
-from tests.support.recipe_sources import tar_gz
-from tests.support.record_import import dispatcher_for, imported
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
@@ -30,6 +26,10 @@ from reef.data.record_client import RemoteRecords
 from reef.deploy.server import startup as assembly
 from reef.protocol.reports import ReportValidationError
 from reef.storage.sql.scenario.state_documents import SQLStateStore
+from tests.api.test_domain_records import control_client, record_app, record_dispatchers
+from tests.api.test_recipe_directory_runs import AUTH, MANIFEST, RUNS, deployment
+from tests.support.recipe_sources import tar_gz
+from tests.support.record_import import dispatcher_for, imported
 
 __all__ = ["record_dispatchers"]
 REPO_ROOT = Path(__file__).resolve().parents[2]

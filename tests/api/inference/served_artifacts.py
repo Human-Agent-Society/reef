@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from tests.support.artifact_versions import ImportingComponent, ImportingInference, train
-from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import live_objects
-
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.inference.contracts import InferenceHandler
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.artifact_versions import ImportingComponent, ImportingInference, train
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import live_objects
 
 
 class ArtifactEcho(InferenceHandler):
