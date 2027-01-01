@@ -7,8 +7,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 import pytest
-from tests.support.chat_templates import CharTemplate
-from tests.support.trajectories import policy_trajectory
 
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.rendering import rendered_job_data
@@ -21,6 +19,8 @@ from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
 from reef.train.tinker_backend.objectives.group_mean_baseline import GroupMeanBaselineAlgorithm
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
 from reef.train.tinker_backend.preparation import prepare_tinker_job
+from tests.support.chat_templates import CharTemplate
+from tests.support.trajectories import policy_trajectory
 
 
 class ExampleObjective(ImportanceSamplingLoss):

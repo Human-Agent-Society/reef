@@ -57,6 +57,7 @@ class CoordinationTables:
     training_stop: Table
     control_lease: Table
     work_item: Table
+    trajectory_publication: Table
     work_log: Table
     work_request: Table
     work_signing_key: Table
@@ -258,6 +259,26 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         # The items of an ID prefix are a range of IDs in code point order (``WorkQueue.items``). The primary key has
         # the database's collation, whose order is another one; SQLite's is that order already.
         Index("work_item_by_id", work_item.c.queue, work_item.c.item_id.collate("C"))
+    # A publication belongs to one incarnation of a work item. Retention removes its receipts even when a
+    # deployment runs an older queue sweeper. No reference to a data row: a later delete must preserve the receipt.
+    trajectory_publication = Table(
+        "trajectory_publication",
+        metadata,
+        Column("queue", Text, nullable=False),
+        Column("item_id", Text, nullable=False),
+        Column("created_sequence", BigInteger, nullable=False),
+        Column("group_number", BigInteger, nullable=False),
+        Column("data_schema", Text, nullable=False),
+        Column("owner", Text, nullable=False),
+        Column("worker_id", Text, nullable=False),
+        Column("attempt", Integer, nullable=False),
+        Column("input_digest", String(64), nullable=False),
+        Column("items_json", Text, nullable=False),
+        PrimaryKeyConstraint("queue", "item_id", "created_sequence", "group_number"),
+        sqlalchemy.ForeignKeyConstraint(
+            ["queue", "item_id"], [work_item.c.queue, work_item.c.item_id], ondelete="CASCADE"
+        ),
+    )
     work_log = Table(
         "work_log",
         metadata,
@@ -296,6 +317,7 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         training_stop,
         control_lease,
         work_item,
+        trajectory_publication,
         work_log,
         work_request,
         work_signing_key,

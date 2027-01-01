@@ -7,7 +7,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PG_FAMILY
 
 from reef.train.slime_backend.arguments import slime_arguments
 from reef.train.slime_backend.objectives.loss_families import (
@@ -20,6 +19,7 @@ from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import hf_architecture_arguments
 from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 from reef.train.slime_backend.reef_adapters.startup import job_runtime_env, stamp_loss_family_reference
+from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PG_FAMILY
 
 pytestmark = pytest.mark.unit
 

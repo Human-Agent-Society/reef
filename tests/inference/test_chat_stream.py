@@ -5,7 +5,6 @@ from itertools import combinations, product
 
 import pytest
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
-from tests.support.json_reads import count_json_reads
 
 from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
 from reef.inference.chat_streaming import (
@@ -21,6 +20,7 @@ from reef.inference.chat_streaming import (
     stream_error_frame,
 )
 from reef.inference.dialects import event_bytes
+from tests.support.json_reads import count_json_reads
 
 
 @pytest.mark.property

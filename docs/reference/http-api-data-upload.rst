@@ -490,7 +490,16 @@ Starts a background import of task or trajectory items from a URI. `Read an impo
        "progress": null, "result": null, "error": null}
 
 A trajectory import checks all lines before it writes, and then writes in batches. A later failure keeps the written
-batches; a retry skips the items that it finds stored. An import does not wait for control to sync.
+batches. An import does not wait for control to sync.
+
+When the data worker opens the queue and the data store locally with the same PostgreSQL URL, it checks the
+worker's claim in the transaction of each trajectory batch. A worker that lost its claim cannot add another
+batch. A retry of a committed batch gets its original receipt, even if an item has since changed or been
+deleted. A different batch at the same position raises ``ItemConflictError``. Keep the source files unchanged
+until the transfer ends. Receipts cover the batches already committed, not future input.
+
+With SQLite, a remote queue or separate database URLs, imports keep the ordinary create behavior. A retry
+skips items that it finds stored. Those deployments cannot commit data under the queue's row lock.
 
 Read an import
 --------------

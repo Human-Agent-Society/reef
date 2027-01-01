@@ -17,14 +17,14 @@ import threading
 from pathlib import Path
 
 import pytest
-from tests.support.harness_render import write_rendered
-from tests.support.openai_stub import MODEL, StubOpenAI
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import run_task
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
+from tests.support.harness_render import write_rendered
+from tests.support.openai_stub import MODEL, StubOpenAI
 
 REAL_HERMES = os.environ.get("REEF_REAL_HERMES_BINARY", "")
 

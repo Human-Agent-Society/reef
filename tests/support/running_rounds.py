@@ -11,9 +11,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Self
 
-from tests.support.round_scripts import REPO_ROOT, TOKEN, ServedReef
-from tests.support.script_process import run_script
-
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.recipe.rounds.worker import RoundTrialWorker, named_models_url, round_routes_url, served_model_url
@@ -24,6 +21,8 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.deploy.recipe_cli import pack_recipe_directory
+from tests.support.round_scripts import REPO_ROOT, TOKEN, ServedReef
+from tests.support.script_process import run_script
 
 #: The longest run of one round's script.
 SCRIPT_TIMEOUT_SECONDS = 120

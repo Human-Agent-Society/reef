@@ -18,10 +18,6 @@ from unittest.mock import patch
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
-from tests.support.request_training import file_request, trained_sessions
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -36,6 +32,10 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types.results import TrainingCommit
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
+from tests.support.request_training import file_request, trained_sessions
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 
 class CountingComponent(StubTrainingComponent):

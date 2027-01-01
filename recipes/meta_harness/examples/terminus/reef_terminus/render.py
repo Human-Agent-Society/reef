@@ -13,10 +13,9 @@ where it may run.
 
 from __future__ import annotations
 
-from reef_terminus.tree import TerminusTreeError, extension_source
-
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
 from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
+from reef_terminus.tree import TerminusTreeError, extension_source
 
 
 class TerminusAdapterRenderer(AdapterRenderer):
