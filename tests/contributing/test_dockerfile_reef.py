@@ -61,6 +61,11 @@ def run_instructions(text: str) -> list[str]:
 @example({"other-opentelemetry-sdk"}, 2)
 @example(set(), 0)
 @example({"other-opentelemetry-sdk"}, 5)
+@example(set(), 1)
+@example(set(), 3)
+@example(set(), 4)
+@example(set(), 6)
+@example(set(), 7)
 def test_a_failed_install_or_probe_stops_the_cpu_build_at_that_command(packages, failure):
     """Run the build steps with pip, Python, Ray and cleanup recorded instead of changing the host."""
     import shutil
