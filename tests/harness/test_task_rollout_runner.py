@@ -827,6 +827,11 @@ def test_a_store_without_bodies_keeps_an_error_body_and_gives_the_observer_the_w
     cut = CapturedTurn("s", "/v1/chat/completions", 200, {"messages": ["long"]}, partial, None, True, 1.0)
     for turn in (answered, refused, cut):
         store.add(turn)
+    assert [(turn["request"], turn["response"]) for turn in store.snapshot()] == [
+        (None, None),
+        (None, {"error": "no"}),
+        (None, partial),
+    ]
     assert [
         (turn["status"], turn["request"], turn["response"], turn["tags"], turn["answered"]) for turn in store.drain()
     ] == [
@@ -835,7 +840,7 @@ def test_a_store_without_bodies_keeps_an_error_body_and_gives_the_observer_the_w
         (200, None, partial, {"task": "t1"}, False),
     ]
     assert observed.turns == [answered, refused, cut]
-    assert all(turn["request"] is None for turn in store.snapshot())
+    assert store.snapshot() == []
 
 
 def test_a_drained_capture_holds_the_bodies_of_its_call_and_no_copy_of_them() -> None:

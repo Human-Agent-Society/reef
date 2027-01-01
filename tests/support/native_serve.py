@@ -176,7 +176,11 @@ class FakeReefHandler(BaseHTTPRequestHandler):
                 reef.head_move.apply(reef)
             self._json(
                 200,
-                {"choices": [{"message": message}]},
+                {
+                    "choices": [
+                        {"message": message, "finish_reason": "tool_calls" if message.get("tool_calls") else "stop"}
+                    ]
+                },
                 x_reef_agent_record_id=f"r-{len(reef.requests)}",
             )
         else:
