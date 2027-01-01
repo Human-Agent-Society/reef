@@ -625,7 +625,7 @@ class ChatStreamRelay:
                 # text's whitespace. A stream can also emit whitespace between calls that the completed parse drops.
                 # Only that outer whitespace may differ; compare both texts without it.
                 emitted = emitted.lstrip()
-                if emitted.rstrip() == final.rstrip():
+                if emitted.rstrip() == final.strip():
                     emitted = final
             if not final.startswith(emitted):
                 raise ValueError(f"streamed {name} differs from the completed response")
@@ -634,43 +634,103 @@ class ChatStreamRelay:
         # Both lists are in the order of the text, so a completed call belongs to a streamed one after the last match.
         streamed = sorted(self._tools.ids)
         next_index = max(streamed, default=-1) + 1
-        for position, call in enumerate(tool_calls):
+        if finish_reason not in UNFINISHED_FINISH_REASONS:
+            streamed = self.ordered_announcements(streamed, tool_calls)
+        for call in tool_calls:
             name, arguments = call["function"]["name"], argument_text(call["function"]["arguments"])
-            skipped = next(
-                (count for count, index in enumerate(streamed) if self.completes(index, name, arguments)), None
-            )
-            if skipped is None and streamed and len(tool_calls) - position >= len(streamed):
-                # No streamed call was left out, so the next one of this name is this call: report how they differ.
-                skipped = 0 if self._tools.names[streamed[0]] == name else None
-            if skipped is None:
-                index, announced, emitted = next_index, True, ""
+            match = self.match_streamed_call(streamed, name, arguments)
+            if match is None:
+                # A new index is after every announced one. Reusing any of them later would reverse call order.
+                self.check_absent(streamed, finish_reason)
+                streamed.clear()
+                index, announced = next_index, True
                 next_index += 1
+                missing = remaining_tool_arguments("", arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
             else:
+                skipped, missing = match
                 self.check_absent(streamed[:skipped], finish_reason)
                 index, announced = streamed[skipped], False
                 streamed = streamed[skipped + 1 :]
                 call["id"] = self._tools.ids[index]
-                emitted = "".join(self._tools.arguments.get(index, ()))
-            missing = remaining_tool_arguments(emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
             if missing or announced:
                 output.extend(self.writer.tool_call(index, call["id"], name, missing, announced=announced))
         self.check_absent(streamed, finish_reason)
         return output
 
-    def completes(self, index: int, name: str, arguments: str) -> bool:
-        """Whether the completed call ``name`` with ``arguments`` continues the streamed call ``index``."""
-        emitted = "".join(self._tools.arguments.get(index, ()))
-        try:
-            remaining_tool_arguments(emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
-        except ValueError:
-            return False
-        return self._tools.names[index] == name
+    def ordered_announcements(self, indexes: list[int], calls: Sequence[Mapping[str, Any]]) -> list[int]:
+        """Keep every whole announcement and complete as many compatible fragments as possible.
+
+        A fragment before a whole call may match the same final object. Committing to it immediately
+        can strand the whole call. Each prefix length has the same remaining choices regardless of
+        how it was reached, so keep only the earliest sequence of indices for that length.
+        """
+        whole = {index for index in indexes if self.has_whole_arguments(index)}
+        if not whole or len(whole) == len(indexes):
+            return indexes
+        final = [(call["function"]["name"], argument_text(call["function"]["arguments"])) for call in calls]
+        if not all(is_json_object(arguments) for _, arguments in final):
+            # A raw, unfinished value must match the literal prefix already sent.
+            return indexes
+        prefixes: dict[int, tuple[int, ...]] = {0: ()}
+        for index in indexes:
+            # Dropping an incomplete announcement leaves every previous prefix available.
+            extended: dict[int, tuple[int, ...]] = {} if index in whole else prefixes.copy()
+            emitted = "".join(self._tools.arguments.get(index, ()))
+            for position, path in prefixes.items():
+                if position == len(final):
+                    continue
+                name, arguments = final[position]
+                if self._tools.names[index] != name:
+                    continue
+                try:
+                    remaining_tool_arguments(emitted, arguments)
+                except ValueError:
+                    continue
+                candidate = (*path, index)
+                previous = extended.get(position + 1)
+                if previous is None or candidate < previous:
+                    extended[position + 1] = candidate
+            if not extended:
+                raise ValueError(
+                    "a streamed tool call is missing from the completed response or its tool-call arguments differ"
+                )
+            prefixes = extended
+        return list(prefixes[max(prefixes)])
+
+    def match_streamed_call(self, indexes: Sequence[int], name: str, arguments: str) -> tuple[int, str] | None:
+        """Return the number of skipped calls and the suffix of the first compatible announcement.
+
+        Counts cannot establish identity. The whole-text parser can drop a malformed call and add an unsent
+        call of the same name. Give a new ID to a complete object when only incompatible fragments remain.
+        A conflicting streamed object or a divergent raw completion is still an error.
+        """
+        mismatch = None
+        for skipped, index in enumerate(indexes):
+            if self._tools.names[index] != name:
+                continue
+            emitted = "".join(self._tools.arguments.get(index, ()))
+            try:
+                suffix = remaining_tool_arguments(
+                    emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments
+                )
+            except ValueError as exc:
+                if is_json_object(emitted) or not is_json_object(arguments):
+                    mismatch = exc
+            else:
+                return skipped, suffix
+        if mismatch is not None:
+            raise mismatch
+        return None
+
+    def has_whole_arguments(self, index: int) -> bool:
+        """Whether the stream already sent a JSON object for this call."""
+        return is_json_object("".join(self._tools.arguments.get(index, ())))
 
     def check_absent(self, indexes: Sequence[int], finish_reason: str) -> None:
         """Raise ``ValueError`` when the completed message must hold a streamed call of ``indexes``."""
         if finish_reason in UNFINISHED_FINISH_REASONS:
             return
-        if any(is_json_object("".join(self._tools.arguments.get(index, ()))) for index in indexes):
+        if any(self.has_whole_arguments(index) for index in indexes):
             raise ValueError("a streamed tool call is missing from the completed response")
 
 

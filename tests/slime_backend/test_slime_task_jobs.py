@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import math
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from itertools import permutations
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
@@ -121,6 +124,12 @@ def task(root: Path, name: str) -> TaskSample:
 def task_stack(tmp_path, monkeypatch):
     """A Slime component on the slime family, with a fake rollout group."""
 
+    stack, events, group = new_task_stack(tmp_path, monkeypatch)
+    with closing(stack.component):
+        yield stack, events, group
+
+
+def new_task_stack(tmp_path, monkeypatch):
     original = slime_stack.worker_args
 
     def worker_args(tmp_path, **overrides):
@@ -146,8 +155,7 @@ def task_stack(tmp_path, monkeypatch):
         hf_checkpoint=str(tmp_path / "model"),
     )
     group.root = stack.root
-    yield stack, events, group
-    stack.component.close()
+    return stack, events, group
 
 
 def task_job(
@@ -836,6 +844,56 @@ def test_closing_the_rollout_group_detaches_the_driver_and_keeps_the_session() -
     group.close()
     # Slime's failure cleanup detaches the driver; its success cleanup would dispose the session.
     assert closes == [True]
+
+
+# Fixes: 492b3e5c4, 61624ef29
+@pytest.mark.unit
+@settings(max_examples=10, deadline=None)
+@given(st.integers(-12, 12), st.integers(-12, 12), st.booleans())
+@example(-3, 0, True)
+def test_generated_task_jobs_train_with_only_the_scored_rewards_in_the_checkpoint(left, right, failed):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        stack, _, group = new_task_stack(root, patch)
+        with closing(stack.component):
+            rewards = [float(left), float(right), *([None, None] if failed else [0.0, 0.0])]
+            group.queue_outcomes([(index // 2, score) for index, score in enumerate(rewards)])
+            job = task_job(stack, root, count=2)
+            stack.component.submit(job)
+            status = finished(stack.component, job.job_id)
+            assert status.state == "finished", status.error
+            assert stack.group.train_calls == [(0, "rollout-data-0")]
+            expected = (left + right) / (2 if failed else 4)
+            assert status.metrics["rollout/raw_reward"] == expected
+            assert read_json(stack.storage._record_path(0))["reward"] == expected
+
+
+# Fixes: a9e8ef75a
+@pytest.mark.unit
+@settings(max_examples=8, deadline=None)
+@given(st.sampled_from([ValueError, OSError, RuntimeError]), st.booleans())
+def test_the_rollout_failure_survives_an_attempt_to_release_colocated_engines(kind, release_fails):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        stack, events, group = new_task_stack(root, patch)
+        with closing(stack.component):
+            failure = kind("generation stopped")
+
+            def generate(rollout_id):
+                raise failure
+
+            def release():
+                events.append("release")
+                if release_fails:
+                    raise RuntimeError("cannot release")
+
+            patch.setattr(group, "generate", generate)
+            patch.setattr(group, "release", release)
+            with pytest.raises(kind) as caught:
+                stack.component.run_slime_loop(task_job(stack, root), root, 0, 1, None)
+            assert caught.value is failure
+            assert events == ["sync", "release"]
+            assert not stack.group.train_calls
 
 
 @pytest.mark.unit

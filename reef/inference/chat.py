@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import threading
 import time
 import uuid
@@ -31,6 +30,7 @@ import jinja2
 from reef.core.errors import UpstreamStatusError
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
+from reef.core.trajectory.atif import prompt_text_parts
 from reef.core.trajectory.rendering import merge_leading_system
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
@@ -42,7 +42,7 @@ from reef.inference.types import (
     InferenceStream,
     parse_full_weight_name,
 )
-from reef.protocol.base import JsonValue
+from reef.protocol.base import JsonValue, finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -823,13 +823,9 @@ def text_only_content(content: JsonValue) -> str | None:
     refused because the sample could not be captured exactly."""
     if content is None or isinstance(content, str):
         return content
-    if isinstance(content, list) and content:
-        texts = [
-            part.get("text") if isinstance(part, Mapping) and part.get("type") == "text" else None for part in content
-        ]
-        kept = [text for text in texts if isinstance(text, str)]
-        if len(kept) == len(content):
-            return "\n".join(kept)
+    text = prompt_text_parts(content)
+    if text is not None:
+        return text
     raise ValueError("exact chat capture currently requires text-only message content")
 
 
@@ -847,9 +843,10 @@ def integer_tokens(value: Any, label: str) -> list[int]:
 
 def finite_log_prob(value: Any, label: str) -> float:
     """Validate one rollout log probability."""
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(float(value)):
+    number = finite_float(value)
+    if number is None:
         raise ValueError(f"{label} must be a finite number")
-    return float(value)
+    return number
 
 
 def normalize_finish_reason(value: Any) -> str:

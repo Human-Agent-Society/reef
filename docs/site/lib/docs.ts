@@ -24,6 +24,7 @@ import {
 } from "rst-compiler";
 import { createHighlighterCoreSync } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
+import { escapeHtml, inlineCodeHtml } from "./code-html";
 import { siteConfig } from "./site";
 
 export type TocItem = {
@@ -216,15 +217,6 @@ function plainHtml(value: string) {
   return decodeHtml(value.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
 }
 
-function escapeHtml(value: string) {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&apos;");
-}
-
 // Every token color is a var(--syntax-*) reference, so the highlighted HTML is
 // theme-neutral: the light and dark values live in globals.css and the site's
 // data-theme toggle switches them with no second render. The unscoped entry
@@ -402,7 +394,7 @@ function writeConfig(generatorState: RstGeneratorState, node: RstDirective, sour
 // The HTML of a code directive: highlighted when the language loads, else escaped.
 function codeHtml(node: RstDirective) {
   const language = /^[a-z0-9_+#.-]+$/i.test(node.initContentText) ? node.initContentText.toLowerCase() : "text";
-  const fallback = escapeHtml(node.rawBodyText).replace(/\n/g, "&#10;");
+  const fallback = inlineCodeHtml(node.rawBodyText);
   return (
     highlightedHtml(node.rawBodyText, language) ?? `<pre class="code language-${escapeHtml(language)}">${fallback}</pre>`
   );
@@ -598,7 +590,7 @@ function compileMarkdown(content: string) {
         const language = lang?.match(/^[a-z0-9_+#.-]+/i)?.[0].toLowerCase() ?? "text";
         return (
           highlightedHtml(text, language) ??
-          `<pre class="code language-${escapeHtml(language)}">${escapeHtml(text).replace(/\n/g, "&#10;")}</pre>\n`
+          `<pre class="code language-${escapeHtml(language)}">${inlineCodeHtml(text)}</pre>\n`
         );
       },
     },

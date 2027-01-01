@@ -46,13 +46,14 @@ SGLANG_GENERATE_PATH = "/generate"
 PRIVATE_META_KEYS = frozenset({"input_token_logprobs", "output_token_logprobs"})
 
 
-def output_tensors(meta: Mapping[str, Any]) -> tuple[list[int], list[float]]:
-    """Split SGLang's ``output_token_logprobs`` pairs into sampled ids and their log-probs."""
+def output_tensors(
+    meta: Mapping[str, Any], raw_ids: object = None, *, incremental: bool = False
+) -> tuple[list[int], list[float]]:
+    """Read sampled IDs and log probabilities. When SGLang sends both views of the IDs they must agree."""
     pairs = meta.get("output_token_logprobs")
-    finish_type = normalize_finish_reason(meta.get("finish_reason"))
-    if finish_type == "abort" and not pairs:
-        return [], []
-    if not isinstance(pairs, list) or not pairs:
+    if not isinstance(pairs, list) or (
+        not pairs and not incremental and normalize_finish_reason(meta.get("finish_reason")) != "abort"
+    ):
         raise ValueError("SGLang response is missing non-empty meta_info.output_token_logprobs")
     output_ids: list[int] = []
     log_probs: list[float] = []
@@ -67,6 +68,13 @@ def output_tensors(meta: Mapping[str, Any]) -> tuple[list[int], list[float]]:
             raise ValueError(f"invalid SGLang output_token_logprobs entry at index {index}")
         log_probs.append(finite_log_prob(pair[0], f"SGLang output_token_logprobs entry {index}"))
         output_ids.append(pair[1])
+    # List equality alone accepts True and 1.0 as the integer token ID 1.
+    if raw_ids is not None and (
+        not isinstance(raw_ids, list)
+        or raw_ids != output_ids
+        or any(not isinstance(token, int) or isinstance(token, bool) for token in raw_ids)
+    ):
+        raise ValueError("SGLang response has inconsistent output ids and log-probs")
     return output_ids, log_probs
 
 
@@ -152,7 +160,7 @@ class SGLangGenerateClient(NativeGenerateClient):
                 raise ValueError("SGLang response is missing generated text")
             finish_reason = normalize_finish_reason(meta.get("finish_reason"))
             if meta.get("output_token_logprobs") is not None:
-                output_ids, rollout_log_probs = output_tensors(meta)
+                output_ids, rollout_log_probs = output_tensors(meta, normalized.get("output_ids"))
                 parsed_log_probs: list[float] | None = rollout_log_probs
             else:
                 raw_ids = normalized.get("output_ids")
@@ -377,8 +385,9 @@ class NativeStreamCapture:
     ``text_fragments`` starts empty. Each event appends its nonempty text delta.
     Reading ``text`` joins the fragments. ``output_ids`` joins the events' output token IDs.
     ``meta`` holds each list field of ``_LIST_META_KEYS`` joined over the events in order, and the newest value of
-    every other ``meta_info`` field. ``last_output_logprobs`` holds the newest event's own
-    ``output_token_logprobs``. ``seen`` is whether an event arrived.
+    every other ``meta_info`` field. ``last_output_logprobs`` holds the newest event's raw pairs and
+    ``last_output_tensors`` its validated IDs and log probabilities, or None when the event has no scored tokens.
+    ``seen`` is whether an event arrived.
 
     ``accept`` adds one event and returns its text delta. It raises ``ValueError`` for an event without
     ``meta_info``, for an event lacking ``output_token_logprobs`` when ``require_logprobs`` is True (or lacking both
@@ -403,6 +412,7 @@ class NativeStreamCapture:
         self.output_ids: list[int] = []
         self.meta: dict[str, Any] = {}
         self.last_output_logprobs: list[Any] = []
+        self.last_output_tensors: tuple[list[int], list[float]] | None = None
         self.seen = False
 
     @property
@@ -416,6 +426,7 @@ class NativeStreamCapture:
             raise ValueError("SGLang stream event lacks meta_info")
         self.seen = True
         self.last_output_logprobs = []
+        self.last_output_tensors = None
         total = meta.get("completion_tokens")
         pairs = meta.get("output_token_logprobs")
         raw_ids = event.get("output_ids")
@@ -428,11 +439,10 @@ class NativeStreamCapture:
                 raise ValueError(
                     "Reef requires SGLang --incremental-streaming-output; received a cumulative or malformed event"
                 )
-            if isinstance(raw_ids, list):
-                ids = [int(token_id) for token_id in raw_ids]
-                if len(ids) != len(pairs):
-                    raise ValueError("incremental SGLang stream event has inconsistent output ids and log-probs")
-                self.output_ids.extend(ids)
+            ids, log_probs = output_tensors(meta, raw_ids, incremental=True)
+            self.output_ids.extend(ids)
+            self.last_output_logprobs = list(pairs)
+            self.last_output_tensors = (ids, log_probs) if ids else None
         elif not self.require_logprobs and isinstance(raw_ids, list):
             if any(not isinstance(token_id, int) or isinstance(token_id, bool) for token_id in raw_ids):
                 raise ValueError("incremental SGLang stream event has invalid output ids")
@@ -456,8 +466,6 @@ class NativeStreamCapture:
                 if not isinstance(accumulated, list):
                     raise ValueError(f"incremental SGLang metadata {key} changed type")
                 accumulated.extend(value)
-                if key == "output_token_logprobs":
-                    self.last_output_logprobs = list(value)
             else:
                 self.meta[key] = value
 
@@ -578,10 +586,8 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
                         delta = capture.accept(native_event)
                         for kind, value in reasoning.feed(delta):
                             frames.extend(relay.piece(kind, value))
-                        if wants_logprobs and capture.last_output_logprobs:
-                            token_ids, log_probs = output_tensors(
-                                {"output_token_logprobs": capture.last_output_logprobs}
-                            )
+                        if wants_logprobs and capture.last_output_tensors is not None:
+                            token_ids, log_probs = capture.last_output_tensors
                             if self._token_logprob_cache_ready(token_ids):
                                 decoded_logprobs = self._openai_logprobs(token_ids, log_probs)
                             else:

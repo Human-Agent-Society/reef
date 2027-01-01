@@ -1,0 +1,140 @@
+"""Shared Slime locks, checkpoint cadence and restarts over real directories and CPU test workers."""
+
+import os
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+
+pytest.importorskip("ray", reason="Slime runner requires the optional Ray runtime")
+
+from tests.support.slime_component import finished
+from tests.support.slime_driver import new_service, stub_slime_parser
+from tests.support.slime_stack import Stack, batch_for, worker_args
+
+from reef.core.weight_layout import ADAPTER_DIR
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.train.local_jobs import RESULT_FILE
+from reef.train.slime_backend import component
+from reef.train.slime_backend.checkpoints import SlimeStart, published_start
+from reef.train.slime_backend.reef_adapters.startup import load_start_checkpoint
+
+pytestmark = pytest.mark.unit
+
+
+# Fixes: 329919315, b1bb5c886
+@settings(deadline=None, max_examples=12)
+@given(st.integers(0, 6), st.booleans())
+@example(0, False)
+@example(3, True)
+def test_driver_handoff_only_after_the_owner_is_idle_and_a_waiter_still_needs_it(busy_polls, cancel):
+    """Two services contend for one real lock. An already cancelled waiter never takes the workers."""
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        stub_slime_parser(Path(directory), patch)
+        owner, other = new_service(), new_service()
+        owner.root.mkdir(exist_ok=True, parents=True)
+        lock = owner.root / component.DRIVER_LOCK_FILE
+        owner_fd = component.open_lock_file(lock)
+        try:
+            assert owner.take_driver_lock(owner_fd) is not None
+        finally:
+            os.close(owner_fd)
+        idle = SimpleNamespace(job=SimpleNamespace(scenario="s", job_id="train"), process=Mock(returncode=0))
+        owner.idle_driver = idle
+        owner.is_job_active = busy_polls > 0
+        stops = Mock()
+        patch.setattr(component, "stop_driver", stops)
+        job = SimpleNamespace(job_id="waiting")
+        folder = other.job_directory(job.job_id)
+        folder.mkdir(parents=True)
+        polls = 0
+
+        def poll(_delay):
+            nonlocal polls
+            assert other.driver_lock is None and owner.driver_lock is not None
+            assert owner.is_driver_requested()
+            assert polls <= busy_polls
+            owner.is_job_active = polls < busy_polls
+            if cancel and polls == busy_polls:
+                (folder / RESULT_FILE).touch()
+            owner.hand_over_idle_driver()
+            polls += 1
+
+        patch.setattr(component, "time", SimpleNamespace(sleep=poll))
+        standby = Mock(lock_file=component.open_lock_file(lock))
+        try:
+            assert other.wait_for_driver_lock(job, folder, standby) is (not cancel)
+            assert polls == busy_polls + 1
+            assert (other.driver_lock is None) == cancel
+            assert (owner.driver_lock is not None) == cancel
+            if cancel:
+                stops.assert_not_called()
+            else:
+                stops.assert_called_once_with(idle.process)
+        finally:
+            os.close(standby.lock_file)
+            owner.is_job_active = False
+            owner.stop_idle_driver()
+            owner.drop_driver_lock()
+            other.drop_driver_lock()
+
+
+# Fixes: eba33dac6, f9e4fd1c4
+@settings(max_examples=12, deadline=None)
+@given(st.integers(1, 10), st.integers(1, 4), st.integers(1, 5), st.booleans())
+@example(7, 2, 3, True)
+def test_checkpoint_cadence_counts_optimizer_steps_and_keeps_the_partial_tail(count, width, interval, lora):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        stack = Stack(root, global_batch_size=width, lora=lora)
+        with closing(stack.component), closing(SQLiteDataStore(None, LocalTaskFileStore())) as store:
+            ref = store.job_directories.write(batch_for(0, rewards=(1.0,) * count))
+            job = TrainingJob(
+                "job", "slime", stack.start, ref, {"objective": "sft", "save_interval": interval}, scenario="s"
+            )
+            stack.component.submit(job)
+            status = finished(stack.component, job.job_id)
+            assert status.state == "finished", status.error
+            steps = (count + width - 1) // width
+            saved = [*range(interval, steps, interval), steps]
+            assert [checkpoint.step for checkpoint in status.checkpoints] == saved
+            assert [SlimeStart.read(Path(checkpoint.path)).rollout_id for checkpoint in status.checkpoints] == list(
+                range(len(saved))
+            )
+            for i, checkpoint in enumerate(status.checkpoints):
+                artifact = Path(checkpoint.artifact_path)
+                assert published_start(artifact) == checkpoint.path
+                if lora:
+                    assert (artifact / ADAPTER_DIR / "adapter_config.json").is_file()
+                    assert (artifact / ADAPTER_DIR / "adapter_model.safetensors").read_text() == f"adapter-{i}"
+            assert [sum(call["external_step_sizes"]) for call in stack.processor.calls] == [
+                min(width * interval, count - offset) for offset in range(0, count, width * interval)
+            ]
+
+
+# Fixes: 091d64994
+@settings(deadline=None, max_examples=18)
+@given(st.integers(0, 1000), st.integers(0, 10))
+@example(0, 2)
+def test_resuming_an_older_rollout_preserves_newer_checkpoints(selected, delta):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        args = worker_args(root, finetune=True, no_load_rng=True)
+        latest = selected + delta
+        for index in {selected, latest}:
+            (root / "megatron" / f"iter_{index:07d}").mkdir(parents=True)
+        (root / "megatron" / "latest_checkpointed_iteration.txt").write_text(str(latest))
+        load_start_checkpoint(args, selected, False)
+        assert (args.load, args.ckpt_step, args.start_rollout_id) == (args.save, selected, selected + 1)
+        assert not args.finetune and not args.no_load_rng and args.no_load_optim
+        stack = Stack(root, start_rollout_id=args.start_rollout_id, no_load_optim=args.no_load_optim)
+        with closing(stack.component):
+            assert stack.component.loaded_rollout_id == selected
+            assert stack.component.next_rollout_id == latest + 1

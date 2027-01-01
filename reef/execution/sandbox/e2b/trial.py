@@ -447,6 +447,8 @@ class E2BTrialEnvironment(E2BEnvironment):
                     raise
                 logger.info("verifier sandbox %s waits %.0f s for capacity: %s", self.session_id, pause_seconds, exc)
                 await asyncio.sleep(pause_seconds)
+                if time.monotonic() > wait_ends_at:
+                    raise
                 pause_seconds = min(2 * pause_seconds, VERIFIER_CAPACITY_MAX_PAUSE_SECONDS)
 
     async def create_sandbox_once(self, create_deadline: float) -> None:

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from sqlalchemy import and_, delete, func, insert, literal, or_, select, update
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.records_types import RecordLoss
 from reef.core.work.data import check_owner
@@ -43,6 +44,10 @@ class RecordRetention(RecordRetentionStore):
     def use_segment_archive(self) -> None:
         self.archive = True
 
+    def item_bytes(self) -> ColumnElement[int]:
+        """Use the same byte count for the total and for each eviction from that total."""
+        return func.coalesce(self.database.item_content_bytes(), self.database.items_table.c.segment_length, 0)
+
     def held_bytes(self, connection: Connection | None = None) -> int:
         """The inference row bytes in ``data_item`` plus all scenario-call node bytes in ``data_record_node``.
 
@@ -51,15 +56,11 @@ class RecordRetention(RecordRetentionStore):
         index (``data_item_of_inference``, ``data_record_node_scenario_bytes``). When ``connection`` is given, read
         from that transaction's snapshot instead of opening a new one.
         """
-        items, nodes = self.database.items_table, self.database.nodes_table
+        nodes = self.database.nodes_table
 
         def sum_held(active: Connection) -> int:
             held = active.execute(
-                select(
-                    func.coalesce(
-                        func.sum(func.coalesce(func.length(items.c.content_json), items.c.segment_length)), 0
-                    )
-                ).where(self.database.is_inference())
+                select(func.coalesce(func.sum(self.item_bytes()), 0)).where(self.database.is_inference())
             ).scalar_one()
             held += active.execute(
                 select(func.coalesce(func.sum(nodes.c.body_bytes), 0)).where(node_of_scenario_call(nodes))
@@ -356,9 +357,7 @@ class RecordRetention(RecordRetentionStore):
                             items.c.item_id,
                             items.c.message_field,
                             items.c.metadata_json,
-                            func.coalesce(func.length(items.c.content_json), items.c.segment_length, 0).label(
-                                "body_bytes"
-                            ),
+                            self.item_bytes().label("body_bytes"),
                         )
                         .where(self.database.is_inference(), items.c.sequence > after)
                         .order_by(items.c.sequence)
@@ -416,12 +415,11 @@ class RecordRetention(RecordRetentionStore):
         metadata = {row["item_id"]: json.loads(row["metadata_json"]) for row, _ in rows}
         with self.database.transaction() as connection:
             self.database.lock_scenarios(connection, owner, scenarios_of(metadata.values()))
-            present = set(
-                connection.execute(
-                    select(items.c.item_id).where(items.c.owner == owner, items.c.item_id.in_(list(metadata)))
-                ).scalars()
-            )
-            kept = [(row, size) for row, size in rows if row["item_id"] in present]
+            # A new item can reuse a scanned ID. Lock in the same order as ItemDeletes.delete_rows and
+            # release nodes, remove uses and charge losses only for the sequences the scan actually sized.
+            locked = self.database.rows(connection, owner, list(metadata), lock=True, content=False)
+            present = {row["sequence"] for row in locked.values()}
+            kept = [(row, size) for row, size in rows if row["sequence"] in present]
             if not kept:
                 return 0
             ids = [row["item_id"] for row, _ in kept]

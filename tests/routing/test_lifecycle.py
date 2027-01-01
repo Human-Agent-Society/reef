@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import select
 import socket
 import subprocess
 import sys
@@ -910,6 +911,7 @@ import threading
 from aiohttp import web
 from reef.routing.lifecycle import LifecycleSettings, PendingWrites, RequestAcceptance
 from reef.routing.lifecycle_app import configure_owner_watch
+print("imported", flush=True)
 app = web.Application()
 state = RequestAcceptance(LifecycleSettings('test', 'generation', 'control', finalization_timeout_seconds=0.1), PendingWrites())
 configure_owner_watch(app, state, int(sys.argv[1]))
@@ -934,12 +936,17 @@ if sys.argv[2] == 'closed_loop':
         os.close(owner_write)
         owner_write = -1
         try:
+            # Keep the early EOF, but measure the shutdown bound separately from interpreter imports.
+            assert child.stdout is not None
+            if not select.select([child.stdout], [], [], 30)[0]:
+                raise subprocess.TimeoutExpired(child.args, 30)
             stdout, stderr = child.communicate(timeout=5)
         except subprocess.TimeoutExpired:
             child.kill()
             child.communicate()
             raise
         assert child.returncode in (0, 1), (stdout, stderr)
+        assert stdout.startswith(b"imported\n"), (stdout, stderr)
         if cleanup_mode != "normal":
             assert child.returncode == 1
         if cleanup_mode == "closed_loop":

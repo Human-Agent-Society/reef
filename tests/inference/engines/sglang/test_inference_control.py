@@ -1,9 +1,11 @@
 """Real Ray control attachment with CPU engines and no model dependencies."""
 
 import os
+import time
 from pathlib import Path
 
 import pytest
+from tests.support.polling import wait_until
 
 from reef.execution.executor.base import ExecutorLaunch, WorkerSpec
 from reef.execution.executor.delegating import DelegatingExecutor
@@ -111,8 +113,19 @@ def test_a_borrowed_control_connection_reaches_the_engines_and_leaves_them_to_th
         assert ray.get(engine.current_weight.remote(), timeout=30) == 7
         owner.rpc(0, "check_health", timeout=30)
         owner.rpc(0, "shutdown", timeout=30)
-        with pytest.raises(ray.exceptions.RayActorError):
-            ray.get(engine.current_weight.remote(), timeout=30)
+
+        # ray.kill requests termination. A call sent by a different process can reach the actor first.
+        deadline = time.monotonic() + 30
+
+        def engine_stopped():
+            try:
+                weight = ray.get(engine.current_weight.remote(), timeout=max(0.0, deadline - time.monotonic()))
+            except ray.exceptions.RayActorError:
+                return True
+            assert weight == 7
+            return False
+
+        wait_until(engine_stopped, timeout_seconds=30, message="the owner's engine still accepts calls")
     finally:
         if borrower is not None:
             borrower.shutdown()

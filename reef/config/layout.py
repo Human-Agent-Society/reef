@@ -168,6 +168,8 @@ def translate_layout(config: Mapping[str, Any]) -> dict[str, Any]:
 
     Raise ``DeployConfigError`` for an unknown section or field, and for a former setting (``FORMER_SETTINGS``).
     """
+    if any(not isinstance(section, str) for section in config):
+        raise DeployConfigError("config section names must be strings")
     pending = copy.deepcopy(dict(config))
     reject_former_settings(pending)
     # A section name, like a field name, can use a hyphen for an underscore.

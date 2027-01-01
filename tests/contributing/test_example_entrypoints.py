@@ -15,6 +15,8 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from packaging.requirements import Requirement
 from tests.support.example_entrypoints import EXAMPLE_DIRS, ROOT, load_harness
 
@@ -422,3 +424,29 @@ def test_harbor_result_posts_verifier_reward_to_its_exact_receipts(monkeypatch, 
     assert (scenario, recipe) == ("example-host-test", None)
     assert payload["score"] == 0.75
     assert payload["references"] == ["receipt-7"]
+
+
+# Fixes: 6e163f497
+@settings(max_examples=16, deadline=None)
+@given(
+    st.sampled_from(["basic", "sao"]),
+    st.lists(st.integers(0, 10000), unique=True, min_size=1, max_size=6),
+    st.floats(min_value=0, max_value=1, allow_nan=False),
+)
+def test_every_example_reports_the_trial_reward_with_all_its_receipts(example, ids, reward):
+    with pytest.MonkeyPatch.context() as mp:
+        _, report = load_harness(mp, example)
+        receipts = [f"receipt-{i}" for i in ids]
+        result = {
+            "id": "trial",
+            "task_name": "smoke",
+            "agent_result": {"metadata": {"reef": {"agent_record_ids": list(receipts)}}},
+            "verifier_result": {"rewards": {"reward": reward}},
+        }
+        sent = []
+        client = SimpleNamespace(report=lambda scenario, payload, **kw: sent.append((scenario, payload)))
+        report.post_report(result, client=client, scenario="example")
+        ((scenario, payload),) = sent
+        assert scenario == "example"
+        assert payload["score"] == reward
+        assert payload["references"] == receipts

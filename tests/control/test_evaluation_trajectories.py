@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.control.evaluation_trajectories import (
     READ_CALLS,
@@ -294,8 +296,8 @@ def test_a_declared_parent_and_failed_calls_give_the_same_conversations_with_and
             chat_call(1, 1, question, "same"),
             replace(follow, request=request),
         ]
-        for given in (calls, store_calls(calls)):
-            positions = conversation_positions("s", "e1", given)
+        for source in (calls, store_calls(calls)):
+            positions = conversation_positions("s", "e1", source)
             assert sorted(positions[1]) == sorted(groups)
     failed = store_calls([chat_call(1, 0, question, "the engine stopped", status=502)])
     assert conversation_positions("s", "e1", failed) == {}
@@ -335,6 +337,59 @@ def test_a_call_after_a_failed_call_follows_the_retry_that_came_between_them() -
         assert conversation_positions("s", "e1", calls) == {1: groups}
         assert conversation_positions("s", "e1", stored) == {1: groups}
         assert (stored.data.reads > 0) == reads_bodies
+
+
+# Fixes: 3a8850414, 1870d410c, 6f148178d
+@pytest.mark.unit
+@given(st.lists(st.booleans(), min_size=1, max_size=12), st.booleans(), st.floats(0, 1))
+@example([True, False], False, 0.0)
+@example([False, True, False], True, 1.0)
+def test_interleaved_roles_replace_empty_replies_and_keep_only_earned_rewards(retries, title_has_tools, score):
+    """Each role gets its own two-turn conversation. A title request with tools is a primary conversation too."""
+    rollout = EvaluationRollout("s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {}, "docker", {})
+    item = WorkItem(
+        EVALUATIONS_QUEUE,
+        rollout.item_id(),
+        "s",
+        EVALUATION_ROLLOUT_KIND,
+        rollout.to_json(),
+        state="finished",
+        started_at=1.0,
+        ended_at=2.0,
+        attempt_count=1,
+        result={"score": score},
+    )
+    calls, prompts, kept = [], [], []
+    for i in range(len(retries)):
+        prompt = [{"role": "user", "content": f"task {i}"}]
+        calls.append(chat_call(1, i, prompt, "first"))
+        prompts.append([*prompt, {"role": "assistant", "content": "first"}, {"role": "user", "content": "next"}])
+    title = chat_call(
+        1, len(calls), [{"role": "user", "content": "Generate a title for this conversation: task"}], "heading"
+    )
+    if title_has_tools:
+        tool = {"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}
+        title = replace(title, request={**title.request, "tools": [tool]})
+    calls.append(title)
+    for i, retry in enumerate(retries):
+        if retry:
+            calls.append(chat_call(1, len(calls), prompts[i], ""))
+        kept.append(len(calls))
+        calls.append(chat_call(1, len(calls), prompts[i], f"answer {i}"))
+    counted = CountedCalls(calls)
+    *documents, heading = iter_attempt_trajectories("s", "e1", item, counted)
+    assert len(documents) == len(retries)
+    assert counted.most <= 4
+    for i, document in enumerate(documents):
+        extra = document["extra"]["reef"]
+        assert extra["reward"] == score and extra["evaluation"]["conversation"] == i
+        assert [row["agent_record_id"] for row in extra["records"]] == [f"e1:2:0:1:{j}" for j in (i, kept[i])]
+        assert [row["message"] for row in document["steps"]] == [f"task {i}", "first", "next", f"answer {i}"]
+    info = heading["extra"]["reef"]
+    assert info["evaluation"]["scored"] is title_has_tools
+    assert info["reward"] == (score if title_has_tools else None)
+    (selected,) = iter_attempt_trajectories("s", "e1", item, calls, chosen=(1, len(documents)))
+    assert selected == heading
 
 
 @pytest.mark.unit

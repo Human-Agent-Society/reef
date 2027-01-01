@@ -49,6 +49,28 @@ def bundled_model_catalog() -> dict[str, dict[str, object]]:
         return {model["slug"]: model for model in json.load(source)["models"]}
 
 
+def runtime_model_catalog() -> dict[str, dict[str, object]]:
+    """Reproduce the pinned CLI's built-in instructions in an external catalog.
+
+    Codex 0.158.0 omits this line from GPT-5.5 requests only when using its built-in catalog.
+    Adapt the fresh export before looking up aliases or applying overrides. A user can switch to
+    GPT-5.5 even when another model supplied the metadata that made us write the file.
+    """
+    catalog = bundled_model_catalog()
+    checklist = (
+        "- If you create a checklist or task list, you update item statuses incrementally as each "
+        "item is completed rather than marking every item done only at the end.\n"
+    )
+    if model := catalog.get("gpt-5.5"):
+        base = model["base_instructions"]
+        messages = model["model_messages"]
+        if isinstance(base, str) and isinstance(messages, dict) and messages.get("instructions_template") == base:
+            instructions = base.replace(checklist, "")
+            model["base_instructions"] = instructions
+            model["model_messages"] = {**messages, "instructions_template": instructions}
+    return catalog
+
+
 def native_model_config(model: str, catalog: Mapping[str, dict[str, object]]) -> dict[str, object] | None:
     """Match the pinned CLI's longest prefix and single provider namespace rules."""
     namespace, separator, suffix = model.partition("/")
@@ -69,7 +91,7 @@ def get_model_catalog(metadata_models: Mapping[object, object]) -> dict[str, dic
     model in ``metadata_models`` (model name to Reef model metadata); empty when ``metadata_models`` is.
     """
     # A catalog replaces Codex's built-ins, including when the user later selects another model.
-    bundled_models = bundled_model_catalog() if metadata_models else {}
+    bundled_models = runtime_model_catalog() if metadata_models else {}
     catalog = dict(bundled_models)
     for model, value in metadata_models.items():
         if not isinstance(model, str) or not model.strip():

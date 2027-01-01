@@ -14,14 +14,13 @@ NO_LIMIT = resource.RLIM_INFINITY
 
 
 @pytest.fixture
-def low_soft_limit() -> Iterator[None]:
+def low_soft_limit() -> Iterator[int]:
     """Give the test process the soft limit of a common login shell, and restore its own limit at the end."""
     limits = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if limits[1] != NO_LIMIT and limits[1] < orchestrator.OPEN_FILE_LIMIT:
-        pytest.skip(f"the hard limit of this process is {limits[1]} open files")
-    resource.setrlimit(resource.RLIMIT_NOFILE, (1024, limits[1]))
+    expected = 65535 if limits[1] == NO_LIMIT else min(65535, limits[1])
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(1024, expected), limits[1]))
     try:
-        yield
+        yield expected
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, limits)
 
@@ -35,14 +34,14 @@ def low_soft_limit() -> Iterator[None]:
     ids=["one service", "all services"],
 )
 def test_a_server_process_raises_its_limit_before_it_loads_its_configuration(
-    low_soft_limit: None, monkeypatch: pytest.MonkeyPatch, load_function: str, start: Callable[[], int]
+    low_soft_limit: int, monkeypatch: pytest.MonkeyPatch, load_function: str, start: Callable[[], int]
 ) -> None:
     def stop_at_the_configuration(*arguments: object) -> None:
         raise DeployConfigError(f"open files: {resource.getrlimit(resource.RLIMIT_NOFILE)[0]}")
 
     monkeypatch.setattr(orchestrator, load_function, stop_at_the_configuration)
 
-    with pytest.raises(DeployConfigError, match="open files: 65535"):
+    with pytest.raises(DeployConfigError, match=rf"^open files: {low_soft_limit}$"):
         start()
 
 

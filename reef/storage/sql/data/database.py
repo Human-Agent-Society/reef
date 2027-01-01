@@ -247,6 +247,10 @@ class SQLDataDatabase(ABC):
         """The condition that an item row is a record item of the source ``inference``, which ``RecordRetention.prune``
         counts and deletes (``item_is_inference``)."""
 
+    @abstractmethod
+    def item_content_bytes(self) -> ColumnElement[int]:
+        """The UTF-8 size of inline item content, or NULL when the row has no inline content."""
+
     @contextmanager
     def pack_lock(self, owner: str) -> Iterator[bool]:
         """Try to take the lock that lets one caller at a time ``pack`` the content of ``owner``; yield whether it
