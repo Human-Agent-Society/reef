@@ -199,7 +199,7 @@ def make_args(root: Path, *, rollout_batch_size: int = 2, rollout_shuffle: bool 
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_task_job_source_cursor_state_round_trip_and_legacy_omission(tmp_path: Path) -> None:
     legacy = make_task_source(tmp_path, token="tok-legacy")
     legacy_record = legacy.to_record()
@@ -230,7 +230,7 @@ def test_task_job_source_cursor_state_round_trip_and_legacy_omission(tmp_path: P
         )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dataset_source_resumes_pending_prompts_without_drops_or_duplicates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -289,7 +289,7 @@ def test_dataset_source_resumes_pending_prompts_without_drops_or_duplicates(
         assert (restarted.sample_group_index, restarted.sample_index) == (4, 8)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dataset_source_respects_shuffle_and_legacy_skip_rollouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -327,7 +327,7 @@ def test_dataset_source_respects_shuffle_and_legacy_skip_rollouts(
         assert legacy_reader.advance_prompt_turns("e0-c0", 1) is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dataset_source_state_dict_persists_cursor_without_mutating_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -392,7 +392,7 @@ def test_dataset_source_state_dict_persists_cursor_without_mutating_metadata(
         assert dataset_source.CURSOR_STATE_METADATA_KEY not in legacy_saved["metadata"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dataset_source_load_state_dict_rejects_invalid_state_without_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -500,7 +500,7 @@ def test_dataset_source_load_state_dict_rejects_invalid_state_without_mutation(
         assert reader._restored_consumers == {"initial"}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dataset_source_load_state_dict_checks_job_id_and_allows_cold_legacy_restore(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -593,7 +593,7 @@ def test_dataset_source_load_state_dict_checks_job_id_and_allows_cold_legacy_res
         assert restarted.cursor_state.pending["e0-c0"].completed_turns == 2
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dataset_source_load_state_dict_legacy_omission_preserves_active_cursor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

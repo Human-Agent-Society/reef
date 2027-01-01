@@ -522,7 +522,7 @@ def test_admission_preserves_a_route_until_its_weights_or_accepted_config_change
                 admission.check_model_stays(current, served, before)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_automatic_evaluation_waits_for_the_model_of_its_scenario(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

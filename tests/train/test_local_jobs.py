@@ -176,7 +176,7 @@ def test_retry_writes_the_original_result_once_and_the_worker_keeps_serving(
     assert component.status("b").state == "finished"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_submitted_job_is_durable_runs_and_finishes_with_checkpoints(tmp_path, make_component):
     component = make_component(tmp_path, checkpoint_count=2, gated=True)
     component.start_jobs()
@@ -197,7 +197,7 @@ def test_submitted_job_is_durable_runs_and_finishes_with_checkpoints(tmp_path, m
     assert status.metrics == {"steps": 2}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_result_write_error_keeps_the_job_at_the_front_of_the_queue(tmp_path, make_component, monkeypatch):
     """While the disk stays full, the write is tried again after the retry delay and the other jobs wait behind it."""
     component = make_component(tmp_path, gated=True)
@@ -232,7 +232,7 @@ def test_a_result_write_error_keeps_the_job_at_the_front_of_the_queue(tmp_path, 
     assert (component.status("a").state, component.status("b").state) == ("finished", "finished")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_result_write_keeps_the_error_of_a_failed_run(tmp_path, make_component, monkeypatch):
     component = make_component(tmp_path)
     result_write_fails_once(monkeypatch, component, "a")
@@ -246,7 +246,7 @@ def test_a_failed_result_write_keeps_the_error_of_a_failed_run(tmp_path, make_co
     assert component.runs == ["a"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_result_write_error_does_not_resubmit_a_closed_component(tmp_path, make_component, monkeypatch):
     component = make_component(tmp_path, checkpoint_count=2, gated=True)
     result_write_fails_once(monkeypatch, component, "a")
@@ -265,7 +265,7 @@ def test_a_result_write_error_does_not_resubmit_a_closed_component(tmp_path, mak
     assert component.job_thread is None or not component.job_thread.is_alive()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_failing_run_ends_failed_with_the_error_text(tmp_path, make_component):
     component = make_component(tmp_path)
     component.start_jobs()
@@ -278,7 +278,7 @@ def test_failing_run_ends_failed_with_the_error_text(tmp_path, make_component):
     assert status.metrics == {}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_run_that_fails_with_metrics_reports_them(tmp_path, make_component):
     component = make_component(tmp_path)
     component.start_jobs()
@@ -338,7 +338,7 @@ def test_rejected_job_raises_and_records_nothing(tmp_path, make_component):
         assert not (component.job_directory(absent) / JOB_FILE).exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_cancelled_while_it_waits_never_runs(tmp_path, make_component):
     component = make_component(tmp_path)
     component.submit(training_job("a"))
@@ -353,7 +353,7 @@ def test_a_job_cancelled_while_it_waits_never_runs(tmp_path, make_component):
     assert (status.state, status.error, status.checkpoints) == ("failed", "cancelled", ())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_cancel_keeps_a_result_another_service_published_during_the_write(tmp_path, make_component, monkeypatch):
     component = make_component(tmp_path)
     component.submit(training_job("a"))
@@ -371,7 +371,7 @@ def test_cancel_keeps_a_result_another_service_published_during_the_write(tmp_pa
     assert sorted(path.name for path in directory.iterdir()) == [JOB_FILE, RESULT_FILE]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_component_with_concurrent_jobs_runs_its_jobs_at_the_same_time(tmp_path, make_component):
     component = make_component(tmp_path, gated=True, concurrent=True)
     component.start_jobs()
@@ -386,7 +386,7 @@ def test_a_component_with_concurrent_jobs_runs_its_jobs_at_the_same_time(tmp_pat
     assert (component.status("a").state, component.status("b").state) == ("finished", "finished")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_status_of_an_ended_job_lists_its_last_checkpoint_when_the_job_ends_during_the_read(
     tmp_path, make_component, monkeypatch
 ):
@@ -417,7 +417,7 @@ def test_status_of_an_ended_job_lists_its_last_checkpoint_when_the_job_ends_duri
         assert status.state == "running" or status.checkpoints[-1].step == 2
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_cancelled_running_job_stops_and_keeps_the_cancelled_result(tmp_path, make_component):
     component = make_component(tmp_path, checkpoint_count=3, gated=True)
     component.start_jobs()
@@ -441,7 +441,7 @@ def test_cancelled_running_job_stops_and_keeps_the_cancelled_result(tmp_path, ma
     assert status.checkpoints == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_result_write_leaves_the_job_running_for_a_restart(tmp_path, make_component, monkeypatch):
     """The retry leaves the job without a result while the write fails, so another service or a restart can take it."""
     component = make_component(tmp_path, checkpoint_count=1)
@@ -467,7 +467,7 @@ def test_a_failed_result_write_leaves_the_job_running_for_a_restart(tmp_path, ma
     assert component.status("a").state == "finished"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_restarted_component_resumes_unfinished_jobs_in_submission_order(tmp_path, make_component):
     previous = make_component(tmp_path)
     for job_id in ("a", "b", "c", "done"):
@@ -491,7 +491,7 @@ def test_restarted_component_resumes_unfinished_jobs_in_submission_order(tmp_pat
     assert restarted.status("done").state == "finished"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_close_mid_job_leaves_it_to_resume_and_refuses_new_jobs(tmp_path, make_component):
     component = make_component(tmp_path, checkpoint_count=2, gated=True)
     component.start_jobs()
@@ -519,7 +519,7 @@ def test_close_mid_job_leaves_it_to_resume_and_refuses_new_jobs(tmp_path, make_c
     assert restarted.status("a").state == "finished"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_backend_that_trains_on_text_refuses_a_job_with_images(tmp_path, make_component):
     component = make_component(tmp_path)
     job = training_job("a")

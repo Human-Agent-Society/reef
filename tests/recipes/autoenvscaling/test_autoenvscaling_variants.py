@@ -426,7 +426,7 @@ def test_a_request_that_is_a_link_refuses_the_variant(start: Callable[..., Round
     assert rounds.progress()["results"] == {"variant_refused": 1} and rounds.progress()["parents"] == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_task_does_not_link_out_of_the_workspace(tmp_path: Path) -> None:
     task = write_workspace_task(tmp_path / "workspace" / "task", 9500)
     (tmp_path / "workspace" / "notes.txt").write_text("shared")
@@ -456,7 +456,7 @@ def test_a_finished_task_that_no_code_expects_refuses_its_variant_alone(start: C
     assert rounds.job() == ["b"] and rounds.progress()["results"] == {"variant_refused": 1}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_any_error_of_an_agents_text_is_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.syspath_prepend(str(SRC))
     import variants
@@ -749,7 +749,7 @@ NOT_READY = ReefClientError(
 )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Callable[..., Any]) -> None:
     reef, slot, step = calibrating(NOT_READY, NOT_READY, [1.0, 0.0, 1.0, 0.0])
     assert (step(), step()) == ("calibrates", "calibrates")
@@ -774,7 +774,7 @@ def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Ca
     assert step() == "calibrates" and slot["calibration"]["waits"] == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_calibration_starts_again_when_another_version_serves(calibrating: Callable[..., Any]) -> None:
     reef, slot, step = calibrating([1.0, None, None, 1.0], None, None, [1.0, 0.0, 0.0, 0.0], [1.0] * 4)
     assert step() == "calibrates" and slot["calibration"]["rewards"] == [1.0, 1.0]
@@ -787,7 +787,7 @@ def test_a_calibration_starts_again_when_another_version_serves(calibrating: Cal
     assert first.endswith("-0") and retry == f"{first[:-1]}1" and extra == f"{started[:-1]}1"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_calibration_starts_again_when_its_rollouts_ran_on_another_version(calibrating: Callable[..., Any]) -> None:
     # A person activates v2 after the round opened with v1.
     reef, slot, step = calibrating([1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 1.0, 0.0])
@@ -808,7 +808,7 @@ def test_a_calibration_starts_again_when_its_rollouts_ran_on_another_version(cal
     assert slot["calibration"]["artifact"] == "v2" and slot["calibration"]["until"] >= until
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_seen", [True, False], ids=("round", "answer"))
 def test_a_calibration_that_starts_again_keeps_its_end(calibrating: Callable[..., Any], is_seen: bool) -> None:
     # Each round opens with one version, and a person activates the next one: before the round, or right after it opened.
@@ -1189,7 +1189,7 @@ def test_a_run_whose_clock_died_ends_at_its_time(start: Callable[..., Rounds]) -
     assert rounds.progress()["results"] == {"variant_outage": 1} and designers.events()[-1] == "kill"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_check_command_says_when_to_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1347,7 +1347,7 @@ def test_admission_refuses_missing_or_misplaced_files_in_every_section() -> None
         admission.task_files(changed(DOCUMENT, "solution", "hint.txt", "text"))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "limits",
     [
@@ -1421,7 +1421,7 @@ def test_the_last_complete_result_determines_run_outcome_unless_time_expires() -
                 designer.check_end(end)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_task_that_is_too_large_is_refused_in_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     write_workspace_task(tmp_path, 9500)
     monkeypatch.setattr(task_check, "TASK_BYTES", 2000)

@@ -22,7 +22,7 @@ from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_back
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup, merge_rank_metrics
 from reef.train.slime_backend.reef_adapters.worker_hooks import finalize_critic_metrics
 
-pytestmark = pytest.mark.property
+pytestmark = pytest.mark.unit
 
 
 # Fixes: 9c76fea4e

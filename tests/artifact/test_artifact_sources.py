@@ -95,7 +95,7 @@ def tree(directory: Path) -> list[str]:
     return sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_checksum_covers_the_files_and_their_paths_only(tmp_path: Path) -> None:
     files = {"config.json": b"{}", "adapter/weights.bin": b"w"}
     first = directory_checksum(write_tree(tmp_path / "a", files))
@@ -213,7 +213,7 @@ def s3(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeS3Client, list[str | None]]
     return client, endpoints
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_s3_uri_opens_every_object_under_its_prefix(tmp_path: Path, s3) -> None:
     client, endpoints = s3
     client.objects = {"models/a/config.json": b"{}", "models/a/sub/w.bin": b"w", "models/ab/other": b"x"}
@@ -239,7 +239,7 @@ def test_an_s3_uri_opens_every_object_under_its_prefix(tmp_path: Path, s3) -> No
         copied(files, tmp_path / "failed")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_s3_download_stops_the_others_before_it_raises(tmp_path: Path, s3, monkeypatch) -> None:
     client, _ = s3
     client.objects = {f"set/{number:03d}": b"x" for number in range(1000)}
@@ -268,7 +268,7 @@ def test_a_failed_s3_download_stops_the_others_before_it_raises(tmp_path: Path, 
     assert 1 <= len(client.downloads) < 999
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_no_s3_download_starts_after_one_failed(tmp_path: Path, s3, monkeypatch) -> None:
     client, _ = s3
     client.objects = {f"set/{number:03d}": b"x" for number in range(100)}
@@ -294,7 +294,7 @@ def test_no_s3_download_starts_after_one_failed(tmp_path: Path, s3, monkeypatch)
     assert started == ["set/000"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_interrupt_stops_the_s3_downloads(tmp_path: Path, s3, monkeypatch) -> None:
     client, _ = s3
     client.objects = {f"set/{number:03d}": b"x" for number in range(1000)}
@@ -380,7 +380,7 @@ def s3_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[S3Server]:
         thread.join()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_boto3_copies_small_and_large_objects(tmp_path: Path, s3_server: S3Server) -> None:
     # boto3 downloads an object from 8 MiB on in parts.
     small = {f"task-{number}/task.toml": str(number).encode() for number in range(40)}
@@ -400,7 +400,7 @@ def test_boto3_copies_small_and_large_objects(tmp_path: Path, s3_server: S3Serve
         copied(reader.open("s3://bucket/set"), tmp_path / "failed")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_s3_prefix_files_sha256_streams_in_chunks_without_unbounded_read(s3) -> None:
     client, _ = s3
     payload = b"0123456789abcdef" * 100
@@ -437,7 +437,7 @@ def test_s3_prefix_files_sha256_streams_in_chunks_without_unbounded_read(s3) -> 
     assert len(read_sizes) > 1 and all(size == 1 << 20 for size in read_sizes)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_s3_uri_skips_folder_markers(tmp_path: Path, s3) -> None:
     client, _ = s3
     # The S3 console's "Create folder" writes an empty object whose key ends in "/".
@@ -459,7 +459,7 @@ def test_an_s3_uri_skips_folder_markers(tmp_path: Path, s3) -> None:
             reader.open("s3://bucket/models/b")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_s3_uri_refuses_two_keys_for_the_same_file(tmp_path: Path, s3) -> None:
     client, _ = s3
     client.objects = {
@@ -481,7 +481,7 @@ def test_an_s3_uri_refuses_two_keys_for_the_same_file(tmp_path: Path, s3) -> Non
     assert client.downloads == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("first", "second"),
     [
@@ -502,7 +502,7 @@ def test_an_s3_uri_refuses_keys_that_one_filesystem_stores_as_one_file(s3, first
     assert client.downloads == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("first", "second", "names"),
     [
@@ -546,7 +546,7 @@ def test_a_hugging_face_revision_is_a_repo_and_a_full_commit() -> None:
             HuggingFaceRevision.from_dict(value)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_revision_files_are_the_hub_listing_and_download_only_what_is_read(tmp_path: Path) -> None:
     files = {"config.json": b"{}", "model.safetensors": b"weights-bytes", "sub/tokenizer.json": b"tokenizer-bytes"}
     hub = MemoryHub(tmp_path / "cache", "org/model", files)
@@ -563,7 +563,7 @@ def test_revision_files_are_the_hub_listing_and_download_only_what_is_read(tmp_p
         HuggingFaceRevisionFiles("org/other", COMMIT, hub)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_commit_is_kept_by_reference_and_a_branch_is_copied_at_its_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -589,7 +589,7 @@ def test_a_commit_is_kept_by_reference_and_a_branch_is_copied_at_its_commit(
     assert directory_checksum(copied(branch, tmp_path / "copy")) == pinned.checksum()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_artifact_refers_to_a_revision_when_it_holds_the_reference(tmp_path: Path) -> None:
     stored = tmp_path / "stored"
     stored.mkdir()

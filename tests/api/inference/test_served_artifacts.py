@@ -41,7 +41,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hi"}]}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_served_artifact_answers_at_its_url_while_the_default_url_answers_from_the_active_artifact(
     tmp_path,
 ) -> None:
@@ -93,7 +93,7 @@ def test_a_served_artifact_answers_at_its_url_while_the_default_url_answers_from
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_id(tmp_path) -> None:
     """A harness scenario loads no weights, so one endpoint model answers every route. The route of an artifact that
     serves beside the active one still names that artifact, at its own URL and in a traffic split."""
@@ -176,7 +176,7 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
         control.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_mapping_serves_exactly_its_artifacts_and_the_commit_history_records_each_change(tmp_path) -> None:
     value, _, _, newest, older = two_artifacts(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")
@@ -233,7 +233,7 @@ def test_the_active_artifact_depends_on_weights_and_id_order_only(tmp_path) -> N
             assert len(scenario.store.history()) == steps
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_mapping_that_names_an_unknown_artifact_changes_nothing(tmp_path) -> None:
     value, _, _, newest, older = two_artifacts(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")
@@ -251,7 +251,7 @@ def test_a_mapping_that_names_an_unknown_artifact_changes_nothing(tmp_path) -> N
     value.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_empty_mapping_makes_the_scenario_serve_nothing_until_a_mapping_names_an_artifact(tmp_path) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
@@ -306,7 +306,7 @@ def restarted_dispatcher(tmp_path, backend_factory, component: ImportingComponen
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_scenario_created_with_serves_false_serves_nothing_until_an_update_names_an_artifact(tmp_path) -> None:
     async def run() -> None:
         value, _, _ = serving_dispatcher(tmp_path)
@@ -363,7 +363,7 @@ def test_served_artifacts_then_their_withdrawal_survive_restarts(tmp_path) -> No
         assert stopped.settings.scenario_settings("math")["served"] == {"weights": {}}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_runtime_that_answers_only_from_its_loaded_artifact_refuses_a_second_served_artifact(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
     train(value, 1)
@@ -385,7 +385,7 @@ def test_a_runtime_that_answers_only_from_its_loaded_artifact_refuses_a_second_s
     value.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_runtime_with_two_checkpoint_slots_serves_two_artifacts_and_refuses_a_third_over_http(tmp_path) -> None:
     async def run() -> None:
         trained = two_artifacts(tmp_path, checkpoint_slots=True)
@@ -483,7 +483,7 @@ def test_a_runtime_with_two_checkpoint_slots_serves_two_artifacts_and_refuses_a_
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_mapping_that_replaces_one_of_two_loaded_artifacts_counts_only_the_artifacts_that_it_names(tmp_path) -> None:
     trained = two_artifacts(tmp_path, checkpoint_slots=True)
     value, newest, older = trained[0], trained[3], trained[4]
@@ -506,7 +506,7 @@ def test_a_mapping_that_replaces_one_of_two_loaded_artifacts_counts_only_the_art
     value.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_served_http_api(tmp_path, monkeypatch) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)

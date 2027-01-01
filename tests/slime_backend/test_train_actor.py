@@ -209,7 +209,7 @@ def test_actor_reports_successful_optimizer_attempts(monkeypatch):
     assert actor.pop_metrics() == {}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("no_save_optim", [False, True])
 # An expert bias that no rollout changes makes no difference.
 @pytest.mark.parametrize("has_expert_bias", [False, True])
@@ -359,7 +359,7 @@ def test_full_weight_save_delegates_without_reopening_slimes_timer(monkeypatch: 
     assert _StubTimer.started == ["save_model"] * len(saved)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "rank,stateless,save_optim,expected",
     [(0, False, False, True), (0, False, True, True), (1, False, False, False), (0, True, False, False)],
@@ -471,7 +471,7 @@ def test_actor_init_wraps_super_init_with_aligned_optimizer_load(monkeypatch, fa
     assert optimizer.load_state_dict == seen.append
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("offload_train", [False, True])
 def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypatch, tmp_path, offload_train):
     module = _load_train_actor(monkeypatch)
@@ -517,7 +517,7 @@ def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypat
     assert events == ([("wake_up",), *saved, ("sleep",)] if offload_train else saved)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_offloaded_worker_checks_its_own_environment_before_it_builds_the_model(monkeypatch) -> None:
     # The variable reaches only the worker, as from the raylet of an external cluster; the service never saw it.
     module = _load_train_actor(monkeypatch)
@@ -609,7 +609,7 @@ def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: l
     return actor._get_rollout_data("ref")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch) -> None:
     module = _load_train_actor(monkeypatch)
     reduced_groups: list[str] = []
@@ -652,7 +652,7 @@ def test_step_plan_reports_exactly_the_number_of_converted_samples_it_drops(monk
                 assert "step plan" not in caplog.text
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
     slime = pytest.importorskip("slime")
     from slime.observability.metric_utils import compute_rollout_step
@@ -703,7 +703,7 @@ def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
     assert logged[0]["rollout/step"] == 7
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_compute_log_prob_reuses_precomputed_actor_log_probs_and_clears_after_step(monkeypatch) -> None:
     module = _load_train_actor(monkeypatch)
     base = module.ReefMegatronTrainRayActor.__mro__[1]
@@ -741,7 +741,7 @@ def test_compute_log_prob_reuses_precomputed_actor_log_probs_and_clears_after_st
     assert actor.precomputed_actor_log_probs is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("with_ref", "with_teacher"), [(True, False), (False, True), (True, True)])
 @pytest.mark.parametrize("offload", [False, True])
 def test_first_worker_hook_sees_the_actor_after_auxiliary_loads(monkeypatch, with_ref, with_teacher, offload):
@@ -795,7 +795,7 @@ def test_first_worker_hook_sees_the_actor_after_auxiliary_loads(monkeypatch, wit
     assert seen == [11]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("role", "rank", "writes_marker"), [("actor", 0, True), ("actor", 1, False), ("critic", 0, False)]
 )
@@ -831,7 +831,7 @@ def test_full_weight_save_writes_completion_marker_only_on_actor_rank_zero(
     assert hf_export_complete(output, 7) is writes_marker
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("offload_train", [False, True])
 def test_export_hf_for_full_weights_uses_slime_saver_and_writes_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offload_train: bool
@@ -868,7 +868,7 @@ def test_export_hf_for_full_weights_uses_slime_saver_and_writes_marker(
     assert _StubTimer.started == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("offload_train", [False, True])
 def test_export_hf_for_lora_exports_adapter_from_actor_backup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offload_train: bool
@@ -908,7 +908,7 @@ def test_export_hf_for_lora_exports_adapter_from_actor_backup(
     assert _StubTimer.started == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "rank,expects_sync,remote_error",
     [(0, False, None), (2, True, None), (1, False, None), (0, False, "OSError: disk")],
@@ -964,7 +964,7 @@ def test_finish_full_hf_export_syncs_node_writer_ranks_before_barrier(
     assert not hf_export_complete(output, 5)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_rank_zero", [True, False])
 def test_prepare_full_hf_export_creates_missing_hf_root_durably_on_rank_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_rank_zero: bool

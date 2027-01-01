@@ -1481,7 +1481,7 @@ def test_empty_data_service_url_is_refused():
         DataClient("", token=TOKEN)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_collections_use_aggregate_counts_and_batched_export_and_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

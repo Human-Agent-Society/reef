@@ -152,7 +152,7 @@ def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
     assert str(root) in sys.path
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_ray_executor_passes_source_root_to_process_worker(tmp_path: Path, monkeypatch) -> None:
     root, config_path = _checkout(tmp_path)
     monkeypatch.setenv("PYTHONPATH", "/root/Megatron-LM")

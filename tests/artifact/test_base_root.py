@@ -65,7 +65,7 @@ def test_a_missing_or_invalid_base_file_is_not_a_base_root(tmp_path):
             base_root_of(DirectoryFiles(directory))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_base_root_holds_no_other_file_but_the_repositorys_own(tmp_path):
     directory = base_root(tmp_path / "root", LORA_INPUTS)
     (directory / "reef-artifact.json").write_text("{}")

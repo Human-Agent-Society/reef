@@ -284,7 +284,7 @@ def test_an_ended_recipe_run_ends_the_wait(monkeypatch) -> None:
             waited.wait(1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("batch", [None, "16"])
 def test_the_config_of_the_run_takes_the_batch_of_the_shell(tmp_path, monkeypatch, capsys, batch) -> None:
     monkeypatch.delenv("SAO_BATCH", raising=False)

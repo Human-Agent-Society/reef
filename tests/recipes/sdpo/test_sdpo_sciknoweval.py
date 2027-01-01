@@ -59,7 +59,7 @@ def chemistry(tmp_path_factory: pytest.TempPathFactory):
     return module
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_split_loads_as_the_reference_writes_it(chemistry) -> None:
     train = chemistry.load_split("train")
     assert [row["answer"] for row in train] == ["B", "C"]
@@ -128,7 +128,7 @@ def test_the_grid_is_sampled_in_one_pool_and_kept_in_group_and_rollout_order(che
     assert all(text.endswith(receipt) for rollouts in grid for text, receipt in rollouts)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_evaluation_is_unreported_and_asks_one_choice_per_request(chemistry) -> None:
     """avg@n asks n unreported single-choice requests per question and scores the fraction correct."""
     asked = []
@@ -216,7 +216,7 @@ def reef_answering(state: str, training: dict | None) -> SimpleNamespace:
     return SimpleNamespace(get=answers.__getitem__)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("state", "training", "message"),
     [
@@ -242,7 +242,7 @@ def test_the_trial_ends_when_the_step_cannot_train(harness, state: str, training
     assert len(ended) == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_container_gets_the_client_token_and_not_the_service_token(harness) -> None:
     agent, _ = harness
     seen = {}

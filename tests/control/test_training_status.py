@@ -124,7 +124,7 @@ def test_status_names_the_served_artifact_and_the_inference_admission() -> None:
                 assert status["inference_admission"] == {"open": opened, "active": active}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer() -> None:
     finished = JobOutcome("job-2", "stub", "finished")
     jobs = (
@@ -187,7 +187,7 @@ def test_adapter_residency_tracks_only_the_training_runtime_across_capacity_chan
     assert serving_status(failing) == {"error": "RuntimeError: engines are down"}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_status_reports_a_build_failure_beside_a_training_failure_until_it_ends() -> None:
     reader = training_status(scenario_double())
     reader.errors.record("s", "RuntimeError: backend failed", local_error_source(None))
@@ -263,7 +263,7 @@ def test_a_worker_polls_only_while_the_trainer_needs_it() -> None:
         assert worker_wait_timeout(scenario) == (training_workers.POLL_SECONDS if polling else None)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_worker_unregisters_itself_on_unexpected_wait_error(monkeypatch: pytest.MonkeyPatch) -> None:
     first_failed = Event()
     second_ran = Event()
@@ -314,7 +314,7 @@ def test_exiting_worker_does_not_remove_replacement_worker(monkeypatch: pytest.M
                 assert key not in workers.workers
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_concurrent_start_during_worker_teardown_does_not_restart_when_stopping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -353,7 +353,7 @@ def test_concurrent_start_during_worker_teardown_does_not_restart_when_stopping(
             worker.thread.join(timeout=30.0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("held", ["wait", "record"])
 def test_a_start_while_a_worker_fails_starts_its_replacement(monkeypatch: pytest.MonkeyPatch, held: str) -> None:
     """The start arrives before the failing ``wait`` raises, or while the worker records its error."""
@@ -402,7 +402,7 @@ def test_a_start_while_a_worker_fails_starts_its_replacement(monkeypatch: pytest
             worker.thread.join(timeout=30.0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_failed_replacement_launch_rolls_back_registration(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

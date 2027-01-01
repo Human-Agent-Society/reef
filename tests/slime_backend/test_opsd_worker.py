@@ -128,7 +128,7 @@ def test_a_solved_attempt_is_a_sample_whose_teacher_sequence_holds_the_same_toke
         assert weights == [2.0 * scale, 1.0, 2.0]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("update_rate", [0.0, 0.05, 1.0])
 @pytest.mark.parametrize("top_k", [1, 3])
 def test_the_teacher_sequence_of_a_sample_selects_the_weights_that_score_it(
@@ -173,7 +173,7 @@ def test_the_teacher_sequence_of_a_sample_selects_the_weights_that_score_it(
     assert run.loaded == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_step_without_a_failed_attempt_has_one_pass_and_still_starts_the_self_teacher(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -199,7 +199,7 @@ def test_a_step_without_a_failed_attempt_has_one_pass_and_still_starts_the_self_
     assert run.weights == [2.0, 2.0, 2.0]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_named_checkpoint_is_the_anchor(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = OpsdSettings(top_k=2, anchor_checkpoint="/models/base")
 
@@ -244,7 +244,7 @@ def test_the_first_start_of_the_scenario_is_the_anchor_when_no_checkpoint_is_nam
     assert anchor("", None, None) == ""
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_self_teacher_of_the_next_job_goes_on_from_the_kept_copy(tmp_path) -> None:
     path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
     # The first job: the copy starts from the weights of the start, 1.0, and the job trains them to 2.0.
@@ -336,7 +336,7 @@ def previous_version_weight(path: Path, actor: JobActor) -> float:
     return model_weight
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("loaded_rollout", "trained_samples", "expected"),
     [
@@ -404,7 +404,7 @@ def test_legacy_teacher_files_and_separate_metadata_agree_on_resume_and_retry(tm
             assert actor.model["w"].tolist() == [3.0] * 3
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_metadata_for_other_weights_is_ignored(tmp_path) -> None:
     path = tmp_path / "rank-0.pt"
     three_warm_jobs(path)
@@ -416,7 +416,7 @@ def test_metadata_for_other_weights_is_ignored(tmp_path) -> None:
     assert teacher_weight(worker.KeptCopy(0.5, path), restarted_actor(2)) == 9.0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("moment", ["after the metadata", "before the weights"])
 def test_a_replica_has_the_writers_copy_when_the_writer_replaces_the_file_while_it_reads(
     tmp_path, monkeypatch: pytest.MonkeyPatch, moment: str
@@ -590,7 +590,7 @@ def save_skipped_rollouts(path: Path, last_rollout: int, **options: Any) -> None
         copy.record_skipped_rollout(actor.weights_backuper.get)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("loaded_rollout", [0, 1])
 def test_the_weights_file_alone_continues_the_copy_of_a_skipped_rollout(tmp_path, loaded_rollout: int) -> None:
     path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
@@ -649,7 +649,7 @@ def test_a_retry_with_a_new_number_keeps_the_copy_for_the_saved_rollouts(
     assert new_worker_weights(path, 4, skipped_rollouts=3, **options) == (2.25, 2.25)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("update_rate", [0.0, 0.01, 0.9])
 def test_skipped_rollouts_leave_every_bit_of_the_copy(tmp_path, update_rate: float) -> None:
     path = tmp_path / "rank-0.pt"
@@ -779,12 +779,12 @@ def pipeline_stage(rank: int, root: str) -> None:
         torch.distributed.destroy_process_group()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_all_pipeline_stages_move_the_copy_when_one_changed_its_expert_bias(tmp_path) -> None:
     torch.multiprocessing.spawn(pipeline_stage, args=(str(tmp_path),), nprocs=2, join=True)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_self_teacher_that_does_not_move_keeps_the_weights_of_the_start_over_the_jobs(tmp_path) -> None:
     path = tmp_path / "rank-0.pt"
     # With the update rate 0 the copy stays at the weights of the start, 1.0. Each job still writes the file,
@@ -797,7 +797,7 @@ def test_a_self_teacher_that_does_not_move_keeps_the_weights_of_the_start_over_t
     assert [teacher_weight(worker.KeptCopy(0.0, path), job) for job in jobs] == [1.0, 1.0, 1.0]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_kept_copy_of_later_weights_is_left_out(tmp_path) -> None:
     path = tmp_path / "rank-0.pt"
     later = JobActor(weight=4.0, trained_samples=24, loaded_rollout=2, trains_rollout=3)
@@ -807,7 +807,7 @@ def test_a_kept_copy_of_later_weights_is_left_out(tmp_path) -> None:
     assert teacher_weight(worker.KeptCopy(0.5, path), earlier) == 2.0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_kept_copy_of_another_branch_is_left_out(tmp_path) -> None:
     path = tmp_path / "rank-0.pt"
     # A job of another branch loaded the checkpoint of rollout 3 at 400 trained samples and trained rollout 9.
@@ -836,7 +836,7 @@ def test_the_kept_copy_is_a_file_beside_the_checkpoints(tmp_path) -> None:
     assert worker.kept_copy_path(Namespace(save=None)) is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_whole_distribution_of_each_teacher_is_kept_with_top_k_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = OpsdSettings(top_k=0)
 
@@ -913,7 +913,7 @@ def test_the_loss_is_the_library_loss_with_the_two_kinds_of_sample_apart(
             assert not rows.any()
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("block_size", [1, 2, 16])
 def test_half_precision_logits_give_the_values_of_their_float32_rows(
     monkeypatch: pytest.MonkeyPatch, block_size: int
@@ -1077,7 +1077,7 @@ def _sharded_block_top_k_worker(rank: int, world: int, rendezvous_file: str) -> 
         dist.destroy_process_group()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_sharded_block_top_k_uses_two_forward_and_zero_backward_collectives(tmp_path) -> None:
     import torch.multiprocessing as multiprocessing
 
@@ -1092,7 +1092,7 @@ class HalfPrecisionWrapper(torch.nn.Module):
         return rows.float() if fp32_output else rows
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_wrapped_model_hands_out_its_logits_in_the_dtype_of_the_weights(monkeypatch: pytest.MonkeyPatch) -> None:
     fresh_worker(monkeypatch)
     monkeypatch.setitem(sys.modules, "megatron.core.transformer", ModuleType("megatron.core.transformer"))
@@ -1142,7 +1142,7 @@ def test_score_centering_trains_with_the_library_loss(monkeypatch: pytest.Monkey
     assert actual[2].isfinite().all() and actual[2].abs().sum() > 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_pass_before_a_step_sets_the_weight_of_each_sample(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = OpsdSettings(top_k=2, anchor_weight=0.2)
     fresh_worker(monkeypatch)
@@ -1155,7 +1155,7 @@ def test_the_pass_before_a_step_sets_the_weight_of_each_sample(monkeypatch: pyte
     assert run.second["distill_sample_weights"] == [0.0, 0.2, 0.0]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("cap", "kept"), [(0.0, True), (2.0, False)])
 def test_the_logits_stay_float32_for_the_importance_weights(
     monkeypatch: pytest.MonkeyPatch, cap: float, kept: bool
@@ -1169,7 +1169,7 @@ def test_the_logits_stay_float32_for_the_importance_weights(
     assert bool(calls) == kept
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_empty_hinted_indices_advances_kept_copy_without_model_swap(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = OpsdSettings(teacher_update_rate=0.5, top_k=2)
     fresh_worker(monkeypatch)
@@ -1190,7 +1190,7 @@ def test_empty_hinted_indices_advances_kept_copy_without_model_swap(monkeypatch:
     assert swaps == 4
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_kept_copy_zero_rate_writes_weights_once_and_skips_torch_load_on_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1230,7 +1230,7 @@ def test_kept_copy_zero_rate_writes_weights_once_and_skips_torch_load_on_mismatc
     assert not readonly.exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_kept_copy_warm_worker_continuation_and_retry_recovery(tmp_path: Path) -> None:
     path = tmp_path / "rank-0.pt"
     copy = worker.KeptCopy(0.5, path)
@@ -1247,7 +1247,7 @@ def test_kept_copy_warm_worker_continuation_and_retry_recovery(tmp_path: Path) -
     assert teacher_weight(worker.KeptCopy(0.5, path), retry) == 1.5
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("cap", [0.0, 2.0])
 def test_opsd_loss_all_masked_microbatch_keeps_gradient_path(monkeypatch: pytest.MonkeyPatch, cap: float) -> None:
     install_cpu_batch_adapters(monkeypatch)
@@ -1267,7 +1267,7 @@ def test_opsd_loss_all_masked_microbatch_keeps_gradient_path(monkeypatch: pytest
     assert torch.count_nonzero(grad).item() == 0
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("divergence", ["forward", "reverse", "jsd"])
 @pytest.mark.parametrize("distribution", ["renormalized", "tail"])
 def test_block_top_k_preserves_shifted_probabilities_and_gradients(divergence, distribution):

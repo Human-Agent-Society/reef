@@ -179,7 +179,7 @@ def _post(
         return exc.code, exc.read(), dict(exc.headers.items())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_serve_stamps_session_and_captures_buffered_turn() -> None:
     upstream = _Upstream()
     proxy = _Proxy(
@@ -247,7 +247,7 @@ def test_the_stream_and_the_capture_agree_for_either_upstream_mode(buffered: boo
         upstream.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_serve_force_non_stream_gives_a_streaming_client_the_reasoning() -> None:
     # An agent that never receives the reasoning cannot send it back: the model then reads its own turns as empty.
     message = {**COMPLETION["choices"][0]["message"], "content": "", "reasoning": "think first"}
@@ -272,7 +272,7 @@ def test_serve_force_non_stream_gives_a_streaming_client_the_reasoning() -> None
         upstream.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_serve_reports_upstream_error_in_committed_stream() -> None:
     upstream = _Upstream(status=400)
     proxy = _Proxy(upstream.url, force_non_stream=True)

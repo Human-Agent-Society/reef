@@ -44,7 +44,7 @@ def test_a_host_clock_follows_its_last_good_sample(monkeypatch):
 
 
 @pytest.mark.parametrize("skew_seconds", [-3600.0, 3600.0])
-@pytest.mark.integration
+@pytest.mark.unit
 def test_services_with_wrong_clocks_agree_on_the_items_in_postgres(postgres_config, monkeypatch, skew_seconds):
     url, schema = postgres_config
     own_time = time.time
@@ -69,7 +69,7 @@ def test_services_with_wrong_clocks_agree_on_the_items_in_postgres(postgres_conf
         assert (backlog.ready, backlog.waiting, backlog.held) == (0, 1, 1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_no_caller_waits_for_a_sample_and_a_failed_one_is_taken_again_later(postgres_config, monkeypatch):
     url, schema = postgres_config
     with closing(PostgresCoordinationDatabase(url, schema=schema)) as database:
@@ -106,7 +106,7 @@ def test_no_caller_waits_for_a_sample_and_a_failed_one_is_taken_again_later(post
         assert database.current_time() == pytest.approx(time.time(), abs=30)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_lease_extension_never_shortens_the_lease():
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = SQLWorkQueue(database, lease_seconds=30)
@@ -117,7 +117,7 @@ def test_a_lease_extension_never_shortens_the_lease():
         assert queue.extend_lease("jobs", "a", "w", now=1010.0).lease_expires_at == 1040.0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_queue_client_takes_the_time_of_the_data_service_from_its_claims(tmp_path, monkeypatch):
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, local):

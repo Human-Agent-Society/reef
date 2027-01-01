@@ -239,7 +239,7 @@ def test_a_checkpoint_keeps_the_reward_that_its_rollout_reported(tmp_path, datas
         stack.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_dataset_job_trains_slimes_own_rollouts_and_saves_every_interval(tmp_path, dataset_args) -> None:
     stack, events, group = dataset_stack(tmp_path)
     try:
@@ -265,7 +265,7 @@ def test_a_dataset_job_trains_slimes_own_rollouts_and_saves_every_interval(tmp_p
         stack.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_resumed_dataset_job_skips_the_rollouts_it_saved(tmp_path, dataset_args, monkeypatch) -> None:
     stack, _, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
     job = dataset_job(stack, "job-0", epochs=2)
@@ -290,7 +290,7 @@ def test_a_resumed_dataset_job_skips_the_rollouts_it_saved(tmp_path, dataset_arg
 
 
 # Fixes: 492b3e5c4, 2739c6237
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("lost_reply", [False, True])
 @settings(max_examples=8, deadline=None)
 @given(st.none() | st.integers(-100, 100).map(float))
@@ -359,7 +359,7 @@ def interrupt_and_resume(tmp_path, reward, *, lost_reply):
         restarted.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("failing_call", "started"), [("sync", None), ("generate", {"rollout_id": 0, "step": 1})])
 def test_a_job_records_its_first_rollout_before_it_generates(
     tmp_path, dataset_args, monkeypatch, failing_call, started
@@ -381,7 +381,7 @@ def test_a_job_records_its_first_rollout_before_it_generates(
         stack.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_that_stopped_in_an_unsaved_rollout_resumes_after_its_last_checkpoint(
     tmp_path, dataset_args, monkeypatch
 ) -> None:
@@ -421,7 +421,7 @@ def test_a_job_that_stopped_in_an_unsaved_rollout_resumes_after_its_last_checkpo
         restarted.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_next_dataset_job_on_the_same_workers_has_its_own_prompts(tmp_path, dataset_args, monkeypatch) -> None:
     stack, events, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
     checks: list[object] = []
@@ -462,7 +462,7 @@ def test_the_next_dataset_job_on_the_same_workers_has_its_own_prompts(tmp_path, 
         stack.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_first_dataset_job_after_a_load_without_the_optimizer_state_reports_it(tmp_path, dataset_args) -> None:
     stack, _, _ = dataset_stack(tmp_path, rollouts_per_epoch=1, start_rollout_id=3, no_load_optim=True)
     SlimeStart(2, None, {}, None).write(Path(stack.start))
@@ -479,7 +479,7 @@ def test_the_first_dataset_job_after_a_load_without_the_optimizer_state_reports_
         stack.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -> None:
     stack, _, _ = dataset_stack(tmp_path)
     try:
@@ -511,7 +511,7 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
         stack.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, make_dataset_source) -> None:
     from reef.train.slime_backend.rollout_state import TaskJobSource
     from reef.train.task_rollouts import HarborSettings
@@ -537,7 +537,7 @@ def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, m
     assert [group[0].prompt for group in source.get_samples(2)] == ["b", "c"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_data_source_loads_the_recorded_job_and_skips_its_trained_rollouts(tmp_path, make_dataset_source) -> None:
     root = tmp_path / "save"
     prompts = tmp_path / "prompts.jsonl"
@@ -562,7 +562,7 @@ def test_the_data_source_loads_the_recorded_job_and_skips_its_trained_rollouts(t
     assert len(source) == 2
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("epochs", [1, 2])
 def test_a_dataset_job_rejects_an_incomplete_rollout_batch(
     tmp_path, dataset_args, make_dataset_source, monkeypatch, epochs
@@ -585,7 +585,7 @@ def test_a_dataset_job_rejects_an_incomplete_rollout_batch(
         stack.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("offset", [0, 1, 2, 4, 5])
 def test_dataset_input_offset_is_applied_once(tmp_path, dataset_args, monkeypatch, offset):
     stack, _, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
@@ -616,7 +616,7 @@ def test_dataset_input_offset_is_applied_once(tmp_path, dataset_args, monkeypatc
         stack.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "options",
     [
@@ -638,7 +638,7 @@ def test_dataset_offset_refuses_variable_prompt_consumption(tmp_path, dataset_ar
         stack.component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("shuffle", [False, True])
 def test_fresh_dataset_workers_continue_the_same_prompt_groups_across_epochs(
     tmp_path, dataset_args, make_dataset_source, monkeypatch, shuffle
@@ -724,7 +724,7 @@ def test_fresh_dataset_workers_continue_the_same_prompt_groups_across_epochs(
 
 
 # Fixes: cf04c91db, 5b94174a2
-@pytest.mark.property
+@pytest.mark.unit
 @given(st.integers(1, 16), st.integers(1, 16), st.integers(1, 32), st.booleans(), st.booleans())
 def test_native_rollouts_require_an_actor_only_and_whole_steps(prompts, repeats, size, ppo, critic):
     args = native_args(

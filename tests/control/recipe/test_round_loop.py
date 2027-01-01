@@ -348,7 +348,7 @@ def test_a_round_of_a_release_that_kept_no_attempts_loads_and_goes_on(tmp_path: 
         dispatcher.close()
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_a_stored_run_or_round_without_the_new_keys_loads_and_a_wrong_value_is_refused() -> None:
     kept = {"name": "demo", "version": "1", "started_at": 1.5, "deadline": 9.5, "labels": {"started_by": "u"}}
     run = RecipeRun("a" * 32, "0" * 64, "weights", {}, **kept)
@@ -774,7 +774,7 @@ def test_a_start_stopped_between_its_writes_leaves_no_run_that_the_open_index_mi
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_each_read_of_the_rounds_and_runs_is_one_query_of_the_keys_that_it_needs(tmp_path: Path) -> None:
     with closing(SQLiteScenarioStorage(tmp_path)) as storage, closing(storage.open("s")) as session:
         runs = ScenarioRecipeRuns(session.states.open(RUNS_STORE_NAME), RunReports(), scenario="s")
@@ -804,7 +804,7 @@ def test_each_read_of_the_rounds_and_runs_is_one_query_of_the_keys_that_it_needs
         assert len(queries) == 4 and all("document_key >= ?" in query for query in queries)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_many_threads_check_a_round_in_the_store_and_open_no_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

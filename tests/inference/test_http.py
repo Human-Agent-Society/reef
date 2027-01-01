@@ -68,7 +68,7 @@ async def answer_of(handler: HttpInferenceHandler, *, streamed: bool) -> bytes:
         await stream.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_cancellation_while_waiting_for_provider_headers_closes_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
     sessions = created_sessions(monkeypatch)
 
@@ -100,7 +100,7 @@ def test_cancellation_while_waiting_for_provider_headers_closes_the_session(monk
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("status", [200, 429])
 def test_a_returned_stream_owns_its_session_until_it_is_closed(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
     sessions = created_sessions(monkeypatch)
@@ -131,7 +131,7 @@ def test_a_returned_stream_owns_its_session_until_it_is_closed(monkeypatch: pyte
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_shared_connections_open_as_many_connections_as_concurrent_streams_need() -> None:
     # More streams than aiohttp's default limit of 100 connections; the provider answers none before all arrive.
     stream_count = 150
@@ -182,7 +182,7 @@ def test_shared_connections_open_as_many_connections_as_concurrent_streams_need(
             resource.setrlimit(resource.RLIMIT_NOFILE, saved_limit)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_shared_connections_serve_only_the_event_loop_that_opened_them() -> None:
     connections = ProviderConnections()
 
@@ -206,7 +206,7 @@ def test_shared_connections_serve_only_the_event_loop_that_opened_them() -> None
         loop.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_connections_given_to_a_handler_come_before_those_of_the_running_call() -> None:
     async def run() -> None:
         arrived: list[asyncio.BaseTransport | None] = []
@@ -271,7 +271,7 @@ def test_call_scopes_are_isolated_across_interleaved_completion_failure_and_canc
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("encoding", ["gzip", "deflate"])
 def test_a_compressed_error_body_of_a_stream_reaches_the_caller_as_its_text(encoding: str) -> None:
     # A stream's session reads the provider's bytes as they are, so its error body was compressed text.
@@ -538,7 +538,7 @@ class ClosingProvider:
             writer.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("connect_timeout_s", [None, 2.5])
 @pytest.mark.parametrize("streamed", [False, True])
 def test_a_call_on_a_pooled_connection_that_the_provider_closed_is_sent_once_more(
@@ -577,7 +577,7 @@ def test_a_call_on_a_pooled_connection_that_the_provider_closed_is_sent_once_mor
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("given", [True, False], ids=["given-connections", "connections-of-the-call"])
 def test_a_call_that_sends_once_is_not_sent_again_after_a_lost_idle_connection(given: bool) -> None:
     """The provider read the call before it closed, so a second send could run it twice."""
@@ -602,7 +602,7 @@ def test_a_call_that_sends_once_is_not_sent_again_after_a_lost_idle_connection(g
     assert asyncio.run(run()).requests == 2
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("provider_server", "pooled", "calls", "failure", "requests"),
     [
@@ -638,7 +638,7 @@ def test_a_call_is_sent_once_after_its_headers_or_on_a_new_connection(
     assert asyncio.run(run()).requests == requests
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_pooled_call_that_followed_a_redirect_is_not_sent_again() -> None:
     """The first hop takes an idle connection; the provider it redirects to reads the call and closes."""
 
@@ -674,7 +674,7 @@ def test_a_pooled_call_that_followed_a_redirect_is_not_sent_again() -> None:
     assert asyncio.run(run()) == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("streamed", [False, True])
 def test_a_handler_that_follows_no_redirect_sends_the_key_to_no_other_address(streamed: bool) -> None:
     async def run() -> None:
@@ -703,7 +703,7 @@ def test_a_handler_that_follows_no_redirect_sends_the_key_to_no_other_address(st
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("limited_by", ["the consumer", "the handler"])
 def test_the_read_after_a_read_that_timed_out_goes_on_from_the_same_place(limited_by: str) -> None:
     """The stream does not end as if its body were complete."""
@@ -739,7 +739,7 @@ def test_the_read_after_a_read_that_timed_out_goes_on_from_the_same_place(limite
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("arrived", ["bytes", "the end"])
 def test_a_read_takes_what_arrived_in_time_while_the_loop_stood_still(arrived: str) -> None:
     """The loop runs again after the idle limit, so it finds the limit and the provider's bytes at the same time."""
@@ -771,7 +771,7 @@ def test_a_read_takes_what_arrived_in_time_while_the_loop_stood_still(arrived: s
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("streamed", [False, True])
 def test_the_idle_limit_of_a_stream_does_not_count_the_wait_for_the_headers(streamed: bool) -> None:
     """A provider sends nothing before a buffered generation ends."""
@@ -788,7 +788,7 @@ def test_the_idle_limit_of_a_stream_does_not_count_the_wait_for_the_headers(stre
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("pooled", [False, True])
 @pytest.mark.parametrize("streamed", [False, True])
 def test_the_exit_of_a_call_policy_gets_the_error_that_ended_the_call(streamed: bool, pooled: bool) -> None:
@@ -835,7 +835,7 @@ def test_the_exit_of_a_call_policy_gets_the_error_that_ended_the_call(streamed: 
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("end", ["read", "cut", "silent", "closed early", "read cancelled"])
 def test_a_stream_keeps_its_call_policy_scope_until_it_is_closed(end: str) -> None:
     async def run() -> None:
@@ -889,7 +889,7 @@ def test_a_stream_keeps_its_call_policy_scope_until_it_is_closed(end: str) -> No
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("streamed", [False, True])
 def test_a_call_policy_that_refuses_or_waits_sends_nothing(streamed: bool) -> None:
     async def run() -> None:
@@ -934,7 +934,7 @@ class SuppressingPolicy(UpstreamCallPolicy):
         return SuppressingScope()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("streamed", [False, True])
 def test_a_call_policy_that_suppresses_the_error_of_a_call_fails_the_call(streamed: bool) -> None:
     async def refuse(request: web.Request) -> web.Response:
@@ -966,7 +966,7 @@ class CurrentTokenHeaders(UpstreamRequestHeaders):
         return {"Authorization": f"Bearer {self.token}", "x-session": REQUEST_SESSION_KEY.get() or ""}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("streamed", [False, True])
 def test_a_call_asks_for_its_headers_after_its_admission_and_leaves_the_scope_after_its_connection_closed(
     monkeypatch: pytest.MonkeyPatch, streamed: bool

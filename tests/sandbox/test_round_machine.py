@@ -128,7 +128,7 @@ def test_a_round_runs_in_one_sandbox_and_its_network_closes_before_a_script_star
     assert "models.test" not in machine.task["task.toml"] and "reef.test" not in machine.task["task.toml"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_round_without_tests_and_egress_has_no_internet_and_no_verification(tmp_path: Path) -> None:
     task, manifest = plain_round(tmp_path, tests=False)
     machine = Machine(left={"result.json": trial_result(), "verifier/decision.json": "{}"})
@@ -206,7 +206,7 @@ def test_the_output_of_the_scripts_comes_back_after_a_failed_harbor_run(
     check_nothing_is_left(tmp_path, slow)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_build_of_the_image_never_takes_the_time_of_the_scripts(tmp_path: Path) -> None:
     task, manifest = plain_round(tmp_path)
     machine = Machine()
@@ -217,7 +217,7 @@ def test_the_build_of_the_image_never_takes_the_time_of_the_scripts(tmp_path: Pa
     assert machine.steps[-1] == "close"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_sandbox_that_is_not_deleted_does_not_lose_the_round(tmp_path: Path) -> None:
     task, manifest = plain_round(tmp_path)
     left = {"result.json": trial_result(rewards={"reward": 1.0})}
@@ -282,7 +282,7 @@ def test_a_round_in_a_stopped_scope_never_opens_a_sandbox(tmp_path: Path) -> Non
         CURRENT_PROCESS_SCOPE.reset(binding)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("pending", CALLS)
 def test_the_limit_ends_the_round_whatever_call_waits(tmp_path: Path, monkeypatch, pending: str) -> None:
     task, manifest = plain_round(tmp_path)
@@ -293,7 +293,7 @@ def test_the_limit_ends_the_round_whatever_call_waits(tmp_path: Path, monkeypatc
     check_nothing_is_left(tmp_path, machine)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_recipe_with_secrets_gets_no_value_and_no_sandbox(tmp_path: Path) -> None:
     task, manifest = plain_round(tmp_path, secrets=["HF_TOKEN"])
     machine = Machine()
@@ -313,7 +313,7 @@ def test_a_recipe_with_secrets_gets_no_value_and_no_sandbox(tmp_path: Path) -> N
     assert machine.steps == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_environment_that_needs_more_than_its_dockerfile_gets_no_sandbox(tmp_path: Path) -> None:
     task, manifest = plain_round(tmp_path)
     (task.directory / "environment" / "docker-compose.yaml").write_text("services: {}\n")
@@ -545,7 +545,7 @@ def test_round_reserves_copy_time_without_shortening_the_provider_lifetime(tmp_p
 
 
 # Fixes: 18cd4804d
-@pytest.mark.property
+@pytest.mark.unit
 @settings(max_examples=10, deadline=None)
 @given(st.integers(1, 125), st.sampled_from(("docker", "harbor", "python3", "dockerd")), st.booleans())
 def test_each_round_checks_its_own_image_before_uploading(code, missing, tests):

@@ -134,7 +134,7 @@ def skip_retry_pause(environment: object, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(environment._create_sandbox.retry, "sleep", no_pause)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits(tmp_path: Path) -> None:
     pytest.importorskip("e2b")
     from harbor.environments.e2b import E2BEnvironment
@@ -171,7 +171,7 @@ def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits
     EnvironmentFactory.validate_resource_policies(config)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("environment", ["e2b", "modal"])
 def test_harbors_job_accepts_each_environment_config_that_reef_makes(environment: str, tmp_path: Path) -> None:
     """A ``harbor run`` child and a Harbor job check the config's kwargs against the class's ``options_model`` before
@@ -226,7 +226,7 @@ def test_saved_e2b_trial_paths_still_load_in_harbor() -> None:
         )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -270,7 +270,7 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("refusal", ["busy", "rate", "gateway", "client"])
 def test_reefs_e2b_sandbox_that_the_service_refuses_for_want_of_capacity_raises_sandbox_capacity_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str
@@ -299,7 +299,7 @@ def test_reefs_e2b_sandbox_that_the_service_refuses_for_want_of_capacity_raises_
     assert type(raised.value).__name__ in SANDBOX_CAPACITY_ERRORS
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("status", "raised", "creates"),
     [
@@ -340,7 +340,7 @@ def test_reefs_e2b_create_reads_the_status_of_the_services_answer(
         assert type(created.value).__name__ in SANDBOX_REQUEST_ERRORS
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("session", "refusals", "pauses", "created"),
     [
@@ -401,7 +401,7 @@ def created_on_e2b(environment: object, api: FakeE2BApi, monkeypatch: pytest.Mon
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("run", ["lost-reply", "dropped-reply"])
 def test_a_reefs_e2b_create_whose_reply_is_lost_gets_the_sandbox_of_the_first_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
@@ -416,7 +416,7 @@ def test_a_reefs_e2b_create_whose_reply_is_lost_gets_the_sandbox_of_the_first_ca
     assert len(api.keys) == 2 and api.keys[0] is not None and api.keys[0] == api.keys[1]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "runs",
     [
@@ -452,7 +452,7 @@ def test_a_reefs_e2b_verifier_refused_with_a_retryable_answer_keeps_its_key_and_
     assert api.keys == [reef_e2b.sandbox_create_key("t__verifier__tests")] * 5
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     # The second environment started 80 s ago, so 16 s of its wait for a sandbox remain.
     ("in_progress_calls", "seconds_since_start"),
@@ -486,7 +486,7 @@ def test_a_reefs_e2b_create_whose_first_call_still_runs_waits_and_gets_its_sandb
     assert api.listed == ([] if in_progress_calls < 10 else [{"session_id": "t__env"}])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("run", ["unknown", "unknown-nothing"])
 def test_a_reefs_e2b_create_with_an_unknown_outcome_takes_the_sessions_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
@@ -582,7 +582,7 @@ def modal_errors() -> dict[str, Exception]:
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("refusal", "raised", "names"),
     [
@@ -632,7 +632,7 @@ def test_reefs_modal_sandbox_creation_raises_reefs_error_for_modals_refusal(
         assert refused.value.__cause__ is error and str(error) in str(refused.value)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "refusal",
     ["invalid-request", "no-resources"],
@@ -665,7 +665,7 @@ def test_reefs_modal_start_keeps_modals_error_of_a_step_after_the_sandbox_creati
     assert started.value is error
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_upload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -711,7 +711,7 @@ def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_upload(
     ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("first_process", "systemctl_answers", "questions"),
     [
@@ -793,7 +793,7 @@ def test_a_dockerfile_for_e2b_sets_the_modes_of_copy_chmod_with_chmod(tmp_path: 
         assert dockerfile_with_copy_modes(rewritten, tmp_path) == rewritten
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_reefs_e2b_template_keeps_task_resources_and_the_modes_of_copy_chmod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -933,7 +933,7 @@ def write_separate_verifier_task(tmp_path: Path) -> None:
     (task_path / "tests" / "Dockerfile").write_text("FROM python:3.12-slim\nCOPY test.sh /tests/test.sh\n")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_trial_that_builds_no_template_starts_only_from_the_prepared_task_and_verifier_templates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -981,7 +981,7 @@ def test_a_trial_that_builds_no_template_starts_only_from_the_prepared_task_and_
     assert built[2:] == [verifier_environment._template_name]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_only_an_e2b_config_carries_prepared_images(tmp_path: Path) -> None:
     pytest.importorskip("e2b")
     from harbor.models.task.task import Task
@@ -1076,7 +1076,7 @@ def create_e2b_trial_environment(task_path: Path, trial_dir: Path, session_id: s
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "change",
     [
@@ -1182,7 +1182,7 @@ def test_template_aliases_partition_resources_but_ignore_numeric_representation(
             aliases.add(alias)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_separate_verifier_sharing_environment_dir_with_different_resources_builds_both_templates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

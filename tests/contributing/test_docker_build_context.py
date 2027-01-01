@@ -109,7 +109,7 @@ def test_the_build_keeps_source_and_excludes_runtime_files_at_any_depth() -> Non
         assert in_context(CONTEXT, path), path
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_repository_copies_its_whole_context() -> None:
     assert "COPY . ." in (REPO_ROOT / "docker/Dockerfile.reef").read_text(encoding="utf-8")
 
@@ -127,7 +127,7 @@ def test_a_pattern_reaches_other_directories_only_with_two_stars() -> None:
             assert in_context(recursive, path + ".sample")
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_context_leaves_out_only_these_tracked_paths() -> None:
     git = shutil.which("git")
     if git is None:

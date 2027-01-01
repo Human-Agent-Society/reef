@@ -178,7 +178,7 @@ def test_service_tracing_settings_reach_the_otlp_collector(monkeypatch) -> None:
     assert {a.key: a.value.string_value for a in span.attributes}["reef.agent_record_id"] == "i1"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     observer, exporter = observer_and_exporter()
     item = AgentRecord.create(
@@ -284,7 +284,7 @@ def test_streaming_records_without_usage_do_not_invent_token_counts(content: str
     assert "gen_ai.usage.output_tokens" not in attributes
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
     observer, exporter = observer_and_exporter()
     from reef.observability.open_telemetry import record_span_context
@@ -314,7 +314,7 @@ def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
     assert json.loads(unreferenced.attributes["reef.feedback"]) == {"note": "good"}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_commit_adds_a_child_span_below_every_consumed_record() -> None:
     observer, exporter = observer_and_exporter()
     from reef.observability.open_telemetry import commit_span_context, record_span_context
@@ -394,7 +394,7 @@ class _FailingObserver(_CapturingObserver):
         raise RuntimeError("collector down")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("observer_type", [_CapturingObserver, _FailingObserver])
 def test_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(tmp_path, observer_type) -> None:
     observer = observer_type()
@@ -432,7 +432,7 @@ def test_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(
     assert second.closed
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -> None:
     observer = _CapturingObserver()
     component = ImportingComponent(tmp_path / "checkpoints")
@@ -462,7 +462,7 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
     assert observer.closed
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_large_commit_emits_spans_off_the_callers_thread_without_drops() -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -585,7 +585,7 @@ def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(
         assert span_bytes(span) >= encode_spans([span]).ByteSize(), (name, size)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_each_request_counts_the_resource_of_its_spans() -> None:
     # The service name and OTEL_RESOURCE_ATTRIBUTES have no length limit, and each request holds the resource once.
     pytest.importorskip("opentelemetry.sdk")
@@ -615,7 +615,7 @@ def test_each_request_counts_the_resource_of_its_spans() -> None:
     assert max(encode_spans(request).ByteSize() for request in requests) <= max_request_bytes
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_batch_waits_for_a_backend_that_is_down_only_once(monkeypatch, caplog) -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace import ReadableSpan
@@ -645,7 +645,7 @@ def test_a_batch_waits_for_a_backend_that_is_down_only_once(monkeypatch, caplog)
     assert "4 OpenTelemetry spans of a batch were not delivered" in caplog.text
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_no_request_of_a_batch_starts_after_the_exporter_is_shut_down(caplog) -> None:
     # The batch processor shuts the exporter down when its shutdown timeout ends, while a batch can still be sent.
     pytest.importorskip("opentelemetry.sdk")
@@ -681,7 +681,7 @@ def test_no_request_of_a_batch_starts_after_the_exporter_is_shut_down(caplog) ->
         SizeLimitedSpanExporter(exporter, max_request_bytes=0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_traces_of_long_prompts_are_exported_in_several_requests() -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
@@ -734,7 +734,7 @@ def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -
         assert len(read) - before <= 2, count
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_event_queued_while_the_observer_closes_never_holds_up_a_flush() -> None:
     observer, _ = observer_and_exporter()
     commit = CommitRecord(

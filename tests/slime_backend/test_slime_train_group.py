@@ -92,7 +92,7 @@ def test_train_group_methods_fan_out(ray_group) -> None:
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_ray_launcher_preserves_placement_and_releases_only_owned_workers(ray_group) -> None:
     group, workers, allocations, killed, placement = ray_group
 

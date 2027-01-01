@@ -44,7 +44,7 @@ def load_module(name: str, path: Path):
     return loaded
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_run_sh_downloads_the_model_with_hf(tmp_path: Path) -> None:
     example_dir = tmp_path / "example"
     bin_dir = tmp_path / "bin"
@@ -69,7 +69,7 @@ def test_run_sh_downloads_the_model_with_hf(tmp_path: Path) -> None:
     assert "download reached: hf download Qwen/Qwen3-8B --local-dir work/model" in done.stdout
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_run_py_retries_after_a_failed_harbor_trial(tmp_path: Path) -> None:
     pytest.importorskip("reef_eval")
     example_dir = tmp_path / "tttd"

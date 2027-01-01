@@ -142,7 +142,7 @@ class TestStudentSession:
                 server.shutdown()
                 thread.join(timeout=5)
 
-    @pytest.mark.integration
+    @pytest.mark.unit
     def test_dictating_student_llm_reply_is_rejected_for_the_scripted_line(self, student_server):
         # The persona LLM sometimes solves the homework itself; that dictated
         # turn must not become the next state, or the agent gets rewarded for
@@ -231,7 +231,7 @@ class TestStreamTasks:
             compose = (env / "docker-compose.yaml").read_text()
             assert 'command: ["python", "-m", "student_server"]' in compose, task.name
 
-    @pytest.mark.property
+    @pytest.mark.unit
     def test_tasks_are_stock_harbor_shape_with_a_judge_allowlist(self):
         for task in sorted((EXAMPLE / "harbor-tasks").glob("gsm8k-s*")):
             toml = (task / "task.toml").read_text()
@@ -244,7 +244,7 @@ class TestStreamTasks:
             assert f"gsm8k-s{problem['index']:03d}" == task.name
             assert "hermes-agent" in (task / "environment" / "Dockerfile").read_text()
 
-    @pytest.mark.property
+    @pytest.mark.unit
     def test_container_scripts_are_stdlib_only(self):
         """The judge service runs on python:3.12-slim: no third-party imports."""
         allowed_prefixes = ("personas",)  # baked beside the student service
@@ -264,7 +264,7 @@ class TestStreamTasks:
 
 
 class TestHarness:
-    @pytest.mark.integration
+    @pytest.mark.unit
     def test_package_imports_without_harbor(self):
         sys.path.insert(0, str(REPO_ROOT))
         try:
@@ -293,7 +293,7 @@ class TestHarness:
             else:
                 assert HermesStreamAgent(logs_dir=tmp_path, **arguments).name() == "openclawrl-hermes-stream"
 
-    @pytest.mark.integration
+    @pytest.mark.unit
     def test_a_resumed_stream_needs_a_running_recipe(self, harbor_runtime, monkeypatch):
         from recipes.openclawrl.examples.openclawrl.harness import HermesStreamAgent
         from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
@@ -321,7 +321,7 @@ class TestHarness:
         with pytest.raises(RuntimeError, match="it never started"):
             agent._require_running_recipe("stream-1")
 
-    @pytest.mark.integration
+    @pytest.mark.unit
     def test_the_wait_ends_when_the_scenario_serves_with_a_running_recipe(self, harbor_runtime, monkeypatch):
         import asyncio
 
@@ -357,7 +357,7 @@ class TestHarness:
         with pytest.raises(RuntimeError, match="run r1 failed: the script exited with 1"):
             asyncio.run(agent._wait_until_serving("stream-1"))
 
-    @pytest.mark.integration
+    @pytest.mark.unit
     @pytest.mark.parametrize("stopped", ["before the start", "after the start"])
     def test_an_attempt_that_stopped_at_the_start_leaves_no_second_run(
         self, harbor_runtime, monkeypatch, tmp_path, stopped
@@ -407,7 +407,7 @@ class TestHarness:
         assert list(runs) == [kept]
         assert started == ([kept, kept] if stopped == "before the start" else [kept])
 
-    @pytest.mark.integration
+    @pytest.mark.unit
     def test_a_recipe_that_does_not_start_stops_the_session(self, harbor_runtime, monkeypatch):
         from types import SimpleNamespace
 
@@ -420,7 +420,7 @@ class TestHarness:
         with pytest.raises(RuntimeError, match="Reef refused"):
             agent._start_recipe("stream-1")
 
-    @pytest.mark.integration
+    @pytest.mark.unit
     def test_shim_only_relays_authenticated_chat(self, harbor_runtime, monkeypatch):
         from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
 
@@ -493,7 +493,7 @@ class TestHarness:
             finally:
                 upstream.shutdown()
 
-    @pytest.mark.integration
+    @pytest.mark.unit
     def test_session_loop_drives_hermes_against_the_judge(self, harbor_runtime, monkeypatch):
         import asyncio
         from types import SimpleNamespace
@@ -626,7 +626,7 @@ class TestHarness:
         assert "[ -f" not in config_writes[0]  # rewritten every position, never kept stale
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_reply_returns_before_the_reaction_exists(student_server):
     """The HTTP response must not wait on a persona-LLM generation.
 
@@ -647,7 +647,7 @@ def test_reply_returns_before_the_reaction_exists(student_server):
     assert _settled(session)["message"] == student_server.NEGATIVE_REACTION
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_reaction_that_raises_still_unblocks_the_session(student_server):
     session = student_server.StudentSession(dict(PROBLEM))
     session._react = lambda text: (_ for _ in ()).throw(RuntimeError("judge down"))

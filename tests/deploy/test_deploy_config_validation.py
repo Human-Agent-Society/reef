@@ -28,7 +28,7 @@ def _write(tmp_path: Path, text: str) -> Path:
     return path
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_relative_config_uses_working_directory_not_installation(tmp_path: Path, monkeypatch) -> None:
     installed = tmp_path / "installed"
     installed.mkdir()
@@ -44,7 +44,7 @@ def test_relative_config_uses_working_directory_not_installation(tmp_path: Path,
     assert str(tmp_path / "stack.yaml") in str(caught.value)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_relative_cli_config_passes_a_temporary_resolved_config_to_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, captured_stack: dict[str, Any]
 ) -> None:
@@ -93,7 +93,7 @@ def test_empty_file_loads_as_an_empty_config(tmp_path: Path) -> None:
         assert load_config(_write(tmp_path, empty)) == {}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_directory_is_reported_as_an_unreadable_config(tmp_path: Path, capsys) -> None:
     with pytest.raises(SystemExit) as caught:
         cli_main(["serve", "-c", str(tmp_path)])
@@ -145,7 +145,7 @@ def test_only_missing_required_environment_variables_are_reported(tmp_path: Path
             assert config["processes"][0]["env"]["MODEL"] == model
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("example", ["recipes/beta/reefine/examples"])
 def test_example_missing_environment_fails_before_launch_without_traceback(example, monkeypatch, capsys) -> None:
     for name in ("REEF_UPSTREAM_URL", "REEF_UPSTREAM_API_KEY"):
@@ -231,7 +231,7 @@ def test_process_lists_reject_bad_entries_at_every_position() -> None:
             validate_processes({"processes": [*services, *repeated]}, "stack.yaml")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_cli_overrides_satisfy_required_environment_references(
     tmp_path: Path, monkeypatch, captured_stack: dict[str, Any]
 ) -> None:

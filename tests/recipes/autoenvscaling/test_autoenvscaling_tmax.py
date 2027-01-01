@@ -118,7 +118,7 @@ def harbor_task(
     return task_dir
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("harbor", "relative"),
     [
@@ -154,7 +154,7 @@ def test_conversion_refuses_linked_sources_and_keeps_other_tasks(tmp_path: Path,
     assert not (out / "linked").exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_selection_refuses_ids_outside_the_tasks_directory(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     tmax_task(tasks, "good")
@@ -167,7 +167,7 @@ def test_selection_refuses_ids_outside_the_tasks_directory(tmp_path: Path) -> No
     assert [entry["task_id"] for entry in result["refused"]] == ids[:2]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_tmax_v11_harbor_task_becomes_a_seed_that_keeps_its_verifier_and_settings(tmp_path: Path) -> None:
     harbor_task(tmp_path / "tasks", "task_000007_ab12cd34")
     arguments = ["--harbor", "--tasks", str(tmp_path / "tasks"), "--out", str(tmp_path / "seeds")]
@@ -199,7 +199,7 @@ def test_a_tmax_v11_harbor_task_becomes_a_seed_that_keeps_its_verifier_and_setti
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_imported_harbor_settings_keep_literals_and_drop_runner_references(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     source = harbor_task(tasks, "task_000007_ab12cd34") / "task.toml"
@@ -237,7 +237,7 @@ X-Imported = "prefix ${REEF_TEST_RUNNER_VAR}"
     assert task.config["environment"]["mcp_servers"][0]["headers"] == {"X-Mode": "test"}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     harbor_task(tasks, "task_000001_aaaaaaaa", status="not_validated")
@@ -260,7 +260,7 @@ def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp
     assert [entry["task_id"] for entry in result["converted"]] == ["task_000005_eeeeeeee"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_v11_task_with_a_compose_file_that_mounts_the_host_is_refused(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     mounted = harbor_task(tasks, "task_000007_ab12cd34")
@@ -279,7 +279,7 @@ def test_a_v11_task_with_a_compose_file_that_mounts_the_host_is_refused(tmp_path
     assert result["converted"] == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_platform_only_compose_file_is_dropped_under_any_case(tmp_path: Path) -> None:
     environment = harbor_task(tmp_path / "tasks", "task_000007_ab12cd34") / "environment"
     (environment / "docker-compose.yaml").rename(environment / "Docker-Compose.yaml")
@@ -288,7 +288,7 @@ def test_a_platform_only_compose_file_is_dropped_under_any_case(tmp_path: Path) 
     assert not [name for name in tree(seed, "environment") if "compose" in name.casefold()]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_refused_task_names_the_seed_that_an_earlier_conversion_left(tmp_path: Path) -> None:
     tasks, seeds = tmp_path / "tasks", tmp_path / "seeds"
     task = harbor_task(tasks, "task_000007_ab12cd34")
@@ -299,7 +299,7 @@ def test_a_refused_task_names_the_seed_that_an_earlier_conversion_left(tmp_path:
     assert f"{seeds / 'task-000007-ab12cd34'} holds its seed of an earlier conversion" in refused["reason"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_deeply_nested_compose_file_refuses_only_its_own_task(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     nested = harbor_task(tasks, "task_000007_ab12cd34")
@@ -311,7 +311,7 @@ def test_a_deeply_nested_compose_file_refuses_only_its_own_task(tmp_path: Path) 
     assert [entry["task_id"] for entry in result["converted"]] == ["task_000008_cd34ef56"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_v11_task_with_a_compose_file_that_is_no_yaml_is_refused(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     broken = harbor_task(tasks, "task_000007_ab12cd34")
@@ -321,7 +321,7 @@ def test_a_v11_task_with_a_compose_file_that_is_no_yaml_is_refused(tmp_path: Pat
     assert "is no YAML" in result["refused"][0]["reason"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_tmax_task_becomes_a_reef_harbor_task_that_reads_back(tmp_path: Path) -> None:
     tmax_task(tmp_path / "tasks", "Task_007")
     assert tmax.main(["--tasks", str(tmp_path / "tasks"), "--out", str(tmp_path / "seeds")]) == 0
@@ -369,7 +369,7 @@ def test_a_tmax_task_becomes_a_reef_harbor_task_that_reads_back(tmp_path: Path) 
     assert tmax.main(["--tasks", str(tmp_path / "tasks"), "--out", str(tmp_path / "seeds")]) == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_tmax_task_with_a_binary_fixture_or_no_from_image_is_reported_not_converted(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -431,7 +431,7 @@ From: ubuntu:22.04
 """
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_each_fixture_keeps_its_own_file_under_a_name_a_variant_can_hold(tmp_path: Path) -> None:
     task_dir = tmax_task(tmp_path / "tasks", "t1", container_def=SHARED_NAMES_DEF)
     for folder, text in (("a", '{"a": 1}\n'), ("b", '{"b": 2}\n')):
@@ -521,7 +521,7 @@ def test_four():
 """
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("test_outputs", "reward"),
     [

@@ -75,7 +75,7 @@ def policy_of(evaluation: Evaluation, evaluator: ScoresOnRequest) -> EvaluationP
     return EvaluationPolicy(cast(HarnessCandidateEvaluator, evaluator), evaluation)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_every_class_that_reef_has_is_an_evaluation_and_decides_by_accepts() -> None:
     high, low = scores(1.0, 0.5), scores(0.0, 0.5)
     # The rules of a weight recipe.
@@ -111,7 +111,7 @@ def test_the_sides_of_a_class_are_a_start_of_candidate_then_current() -> None:
                 return True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_same_evaluation_class_decides_for_a_harness_recipe() -> None:
     candidate = UpdateCandidate("candidate-1")
     high, low = scores(1.0, 0.5), scores(0.0, 0.5)

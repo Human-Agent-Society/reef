@@ -72,7 +72,7 @@ def engine():
             actor.http_session.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_engine_extension_preserves_version_and_adapter_unload_requests(engine) -> None:
     assert engine.set_runtime_load_id("deployment:2") == {"success": True}
     assert engine.load_lora_adapter_from_disk("adapter", "/release/adapter") == {"success": True}
@@ -560,7 +560,7 @@ def test_hook_installation_is_atomic_for_every_incomplete_sglang_api(
                 assert dict(vars(hooked)) == before
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_weight_update_session_defers_to_the_caller_and_to_older_sglang(scheduler) -> None:
     updater = scheduler.weight_updater
     # A caller that opened its own session keeps it: SGLang refuses a second
@@ -589,7 +589,7 @@ def test_weight_update_session_defers_to_the_caller_and_to_older_sglang(schedule
     assert updater._session is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_session_that_sglang_refused_to_open_does_not_end_the_callers_next_one(scheduler) -> None:
     updater = scheduler.weight_updater
     # SGLang refuses "all", which the plugin asks for, when the draft model takes no update.
@@ -616,7 +616,7 @@ def test_a_session_flag_of_an_earlier_sglang_also_marks_the_callers_session(sche
     assert updater._session is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_colocated_retract_queue_is_idle_only_for_paused_gpu_operations(scheduler) -> None:
     suspended = scheduler.waiting_queue = [object(), object()]
 
@@ -647,7 +647,7 @@ def test_colocated_retract_queue_is_idle_only_for_paused_gpu_operations(schedule
     assert scheduler.waiting_queue is suspended
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_retract_flush_preserves_pending_grammar_and_gpu_guards(scheduler) -> None:
     # An SGLang whose scheduler has no weight updater pauses and flushes in the same way.
     del scheduler.weight_updater

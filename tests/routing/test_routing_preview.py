@@ -247,7 +247,7 @@ def test_one_preview_connection_selects_the_manifest_target_across_scenarios_and
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_request_holds_only_the_entrypoint_messages_and_selection_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -297,7 +297,7 @@ def test_the_request_holds_only_the_entrypoint_messages_and_selection_credential
     assert "caller-identity" not in everything and "x-reef" not in everything.lower()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_more_than_100_concurrent_selections_reach_the_router_together() -> None:
     concurrency = 120
     in_flight = 0
@@ -458,7 +458,7 @@ def test_only_the_configured_target_can_satisfy_a_preview_rule(scenario: Routing
                 assert (caught.value.status, caught.value.code) == (502, "routing_selection")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("body", "content_type"),
     [
@@ -533,7 +533,7 @@ def test_http_errors_are_classified_once_by_status_and_recognized_code() -> None
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_redirects_are_refused_and_never_followed() -> None:
     class ReplyImplementation(Reply):
         """Redirects the preview path; any other path would receive a valid selection."""
@@ -550,7 +550,7 @@ def test_redirects_are_refused_and_never_followed() -> None:
     assert [request[1] for request in requests] == [PREVIEW_PATH]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_connection_closed_before_any_reply_is_unavailable_and_not_retried() -> None:
     # As when the router process stops after accepting a preview and before answering it.
     class ReplyImplementation(Reply):
@@ -607,14 +607,14 @@ def select_from_raw_router(reply: bytes | None) -> tuple[object, list[bytes]]:
     return asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_reset_connection_is_unavailable_and_not_retried() -> None:
     result, received = select_from_raw_router(None)
     assert isinstance(result, RoutingRequestError) and (result.status, result.code) == (503, "routing_unavailable")
     assert len(received) == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "reply",
     [
@@ -632,7 +632,7 @@ def test_a_malformed_or_cut_off_reply_is_a_protocol_failure_not_unavailability(r
     assert len(received) == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_unreachable_router_is_unavailable() -> None:
     async def run() -> RoutingRequestError:
         # A bound port that does not listen refuses connections, and no other process can take it.
@@ -647,7 +647,7 @@ def test_an_unreachable_router_is_unavailable() -> None:
     assert (error.status, error.code) == (503, "routing_unavailable")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_environment_proxies_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> tuple[int, int]:
         proxy_reply = error_reply(500, "INTERNAL")
@@ -664,7 +664,7 @@ def test_environment_proxies_are_ignored(monkeypatch: pytest.MonkeyPatch) -> Non
     assert asyncio.run(run()) == (0, 1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_router_that_never_answers_times_out_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(routing_preview, "RESPONSE_WRITE_ALLOWANCE_SECONDS", 0.0)
 
@@ -687,7 +687,7 @@ def test_a_router_that_never_answers_times_out_once(monkeypatch: pytest.MonkeyPa
     assert (error.status, error.code, attempts) == (504, "routing_timeout", 1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_cancellation_closes_the_connection_and_leaves_the_client_usable() -> None:
     arrived, disconnected = asyncio.Event(), asyncio.Event()
     transport_after_cancel: list[object] = []
@@ -746,7 +746,7 @@ def sized_payload(size_bytes: int, character: str = "x") -> dict[str, object]:
     return request_payload(text)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_preview_body_at_the_limit_is_sent_and_one_byte_more_is_refused_locally() -> None:
     class ReplyImplementation(Reply):
         """A valid selection that echoes the last message as ``original_text``."""
@@ -765,7 +765,7 @@ def test_a_preview_body_at_the_limit_is_sent_and_one_byte_more_is_refused_locall
     assert requests == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_reply_limit_allows_gos_html_escaping_of_an_echoed_prompt() -> None:
     class ReplyImplementation(Reply):
         """Echoes the last message as ``original_text``, escaping ``<`` as Go's JSON encoder does."""
@@ -782,7 +782,7 @@ def test_the_reply_limit_allows_gos_html_escaping_of_an_echoed_prompt() -> None:
     assert isinstance(select_once(go_escaped_echo, payload)[0], RoutingDecision)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_reply_beyond_its_limit_is_refused() -> None:
     class ReplyImplementation(Reply):
         """A valid selection whose ``original_text`` alone exceeds the reply limit."""
@@ -837,7 +837,7 @@ def test_bad_message_at_any_position_never_leaves_the_client() -> None:
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_caller_contract_errors_never_reach_the_router() -> None:
     narrowed = RoutingScenario("chat-opd", "chat-student", ("chat-student",))
     unknown = RoutingScenario("missing", "chat-student", ("chat-student",))
@@ -861,7 +861,7 @@ def test_caller_contract_errors_never_reach_the_router() -> None:
     assert asyncio.run(run()) == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_readiness_previews_each_scenario_and_accepts_a_rule_selection() -> None:
     class ReplyImplementation(Reply):
         """Selects by rule for the chat Scenario and by default for every other one."""
@@ -886,7 +886,7 @@ def test_readiness_previews_each_scenario_and_accepts_a_rule_selection() -> None
     assert all(body["messages"] == [{"role": "user", "content": READINESS_TEXT}] for body in sent)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_client_must_be_started_once_and_closes_cleanly() -> None:
     with pytest.raises(ValueError):
         RoutingPreviewClient(object())

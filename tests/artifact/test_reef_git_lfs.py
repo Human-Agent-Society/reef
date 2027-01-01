@@ -987,7 +987,7 @@ def test_a_clone_stays_when_git_can_make_no_new_one(tmp_path: Path, fake_git_lfs
     assert (tmp_path / "work" / "repository" / "here").exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_default_start_writes_its_text_files_and_refuses_other_values(tmp_path: Path) -> None:
     start = DefaultStart(
         files={"harness/AGENTS.md": "seed rules\n", "weights/base.json": "{}\n"},
@@ -1532,7 +1532,7 @@ def test_a_backend_publishes_a_snapshot_of_stored_content_and_bound_artifacts_by
     assert files_of(backend("late").materialize(flat).local_path) == evolved
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_stored_files_name_content_or_an_artifact() -> None:
     assert StoredFiles(content="job:0") != StoredFiles(artifact_id="job:0")
     for values in ({}, {"content": ""}, {"content": "a", "artifact_id": "b"}, {"artifact_id": 3}):
@@ -1845,7 +1845,7 @@ def object_bytes(repository: Path) -> int:
     return sum(path.stat().st_size for path in (repository / "lfs" / "objects").rglob("*") if path.is_file())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_forgetting_an_empty_scenario_preserves_the_work_directory(tmp_path: Path) -> None:
     work = tmp_path / "work"
     clone = work / "existing" / "repository"

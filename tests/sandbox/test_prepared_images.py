@@ -157,7 +157,7 @@ def test_an_environment_selects_the_image_of_its_own_directory_and_source_image(
     assert select_prepared_image(shared, task, task / "environment", source) == shared[1]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_training_process_reads_the_images_of_its_tasks_by_their_absolute_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -25,7 +25,7 @@ from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import TrainingCommit
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_one_trainer_spec_is_bound_to_the_component_it_trains_or_to_the_records() -> None:
     spec = TrainerSpec()
 
@@ -79,7 +79,7 @@ class _RefusingRoots(RecordingComponent):
         raise ValueError("the root holds other weights")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_new_trainer_starts_from_its_root_and_a_refused_root_refuses_the_trainer() -> None:
     """A trainer without committed state starts at the component's start of its scenario's root; it needs the root,
     and a root that the component cannot start from is a ``TrainingStartRefusedError`` that names the root."""
@@ -102,7 +102,7 @@ def test_a_new_trainer_starts_from_its_root_and_a_refused_root_refuses_the_train
     assert restored.state == committed
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_restored_trainer_trains_the_next_request_from_its_committed_state() -> None:
     """The committed state is all that a new trainer needs: it reads no root, and it counts on from the finished
     jobs."""
@@ -154,7 +154,7 @@ def test_a_trainer_that_trains_needs_the_samples_and_a_lone_job_loop_gets_them_i
     idle.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_data_store(tmp_path) -> None:
     _session, samples = open_sample_store(tmp_path / "records", "math")
     job_store = SQLiteDataStore(
@@ -193,7 +193,7 @@ def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_dat
         job_store.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_batched_task_request_copies_task_files_to_a_separate_job_store(tmp_path) -> None:
     _session, samples = open_sample_store(tmp_path / "records", "math")
     job_tasks = LocalTaskFileStore(tmp_path / "job-tasks")

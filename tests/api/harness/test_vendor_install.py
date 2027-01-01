@@ -145,7 +145,7 @@ def test_only_the_exact_pi_version_is_reused_across_probes(tmp_path, on_path) ->
             assert log.read_text(encoding="utf-8").splitlines() == expected
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_git_kind_records_its_ref_and_reinstalls_when_only_the_ref_moved(tmp_path, monkeypatch) -> None:
     """``--version`` reports the package version, which a ref moves independently
     of, so the recorded ``repository@ref`` with its extras gates the git kind too."""
@@ -237,7 +237,7 @@ def _step(backend: HarnessBackend) -> TrainingCommit:
     return backend_step(backend, JobData("demo:1"), HarnessState().to_json())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_unset_binary_resolves_once_at_construction_and_is_reused(monkeypatch, tmp_path) -> None:
     """Startup resolves the agent, and every rollout reuses that result."""
     calls = _counting_resolver(monkeypatch, str(make_pi_binary(tmp_path)))
@@ -309,7 +309,7 @@ def test_pinned_binary_is_probed_offline_with_disposable_state(monkeypatch, tmp_
     assert list(scratch.iterdir()) == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("custom_prefix", [False, True])
 def test_sandboxed_backend_binds_the_vendor_tree_readonly(monkeypatch, tmp_path, custom_prefix) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -352,7 +352,7 @@ def test_sandboxed_backend_binds_the_vendor_tree_readonly(monkeypatch, tmp_path,
         assert "--unshare-net" not in argv
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_explicit_binary_does_not_add_a_vendor_mount(monkeypatch, tmp_path) -> None:
     calls = _counting_resolver(monkeypatch, "/should/not/be/used")
     monkeypatch.setattr(BwrapExecutor, "preflight", lambda self: None)

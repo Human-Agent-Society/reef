@@ -149,7 +149,7 @@ def test_loaded_service_config_keeps_handler_options_independent_of_port_interpo
                 assert args.inference_handler_config == ({"tool_call_parser": parser} if parser else {})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "config_name",
     [
@@ -184,7 +184,7 @@ def test_cookbook_configs_launch_internal_service_from_reef_settings(
     assert "recipe" not in config["reef"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "relative_path",
     # example-owned stacks (the openclawrl config lives with its example, like recipes/tttd/examples/tttd/serve.yaml)
@@ -207,7 +207,7 @@ def test_training_configs_make_checkpoint_budget_mandatory(relative_path, monkey
     assert "--reef-checkpoint-min-free-space-fraction=0.1" in command
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_build_dispatcher_builds_the_training_component(dispatcher_stack, monkeypatch, tmp_path) -> None:
     backend = {}
 
@@ -239,7 +239,7 @@ def test_build_dispatcher_builds_the_training_component(dispatcher_stack, monkey
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_build_dispatcher_builds_the_harness_component(stub_repository, tmp_path) -> None:
     # A harness deployment trains no weights.
     settings = {"adapter": "pi", "state_dir": str(tmp_path / "state")}
@@ -251,7 +251,7 @@ def test_build_dispatcher_builds_the_harness_component(stub_repository, tmp_path
         assert isinstance(harness, HarnessTrainingComponent)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured_inference_handler() -> None:
     from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
@@ -311,7 +311,7 @@ class AdapterInference(StubInferenceRuntime):
         return super().serve(artifact.materialize())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("per_scenario_adapters", [False, True], ids=["shared-weights", "per-scenario-adapters"])
 def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter(
     tmp_path, monkeypatch, per_scenario_adapters
@@ -442,7 +442,7 @@ def test_stack_graceful_shutdown_ignores_deliberate_child_termination(tmp_path: 
                 process.kill()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group lifecycle")
 def test_stack_shutdown_terminates_descendants_after_the_service_leader_exits(tmp_path: Path, monkeypatch) -> None:
     from reef.deploy.process import ProcessWorker as _Stack
@@ -556,7 +556,7 @@ def test_stack_shutdown_refuses_a_reused_process_group_id(tmp_path: Path, monkey
             assert signals == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("returncode", "signal_during_poll", "exit_code"),
     [
@@ -621,7 +621,7 @@ def test_stack_installs_signal_handlers_before_starting_watchdog(tmp_path: Path,
     assert started == [True]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> None:
     # Isolate the real signal and non-reentrant Event lock: a regression must
     # time out a child process, not leave the pytest runner deadlocked.
@@ -660,7 +660,7 @@ def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> Non
     assert result.stderr.count("received signal, shutting down") == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -> None:
     from reef.deploy import stack as stack_module
     from reef.execution.executor.uniproc import UniProcExecutor
@@ -705,7 +705,7 @@ def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -
     assert stopped == ["requested", 0]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("config_path", [example_owned("recipes/opd/examples/math/serve.yaml")])
 def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, config_path) -> None:
     from tests.support.config_helpers import load_deployment

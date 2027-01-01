@@ -29,7 +29,7 @@ from reef.inference.types import InferenceArtifact
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_runtime_registry_builds_the_configured_proxy_and_local_engine() -> None:
     repository = RuntimeRegistry()
     proxy = repository.build(
@@ -92,7 +92,7 @@ def test_deployment_rejects_unknown_runtime_before_scenario_is_created(tmp_path)
         deployment_objects(settings, {}, runs_training=False)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> None:
     settings = deployment_settings(
         tmp_path, {"type": "inference_proxy", "base_url": "http://provider", "api_key": "secret"}
@@ -120,7 +120,7 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
         assert live.runtime.model_path == ""
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_app_answers_through_the_handler_of_the_deployments_runtime() -> None:
     async def run() -> None:
         runtime, handler = StubInferenceRuntime(), ArtifactEcho()
@@ -145,7 +145,7 @@ def test_the_app_answers_through_the_handler_of_the_deployments_runtime() -> Non
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_deployment_without_an_inference_engine_serves_no_model() -> None:
     """The ``none`` runtime schedules no inference startup and serves no model."""
 
@@ -176,7 +176,7 @@ def test_a_deployment_without_an_inference_engine_serves_no_model() -> None:
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_proxy_runtime_proxies_the_provider_api(tmp_path) -> None:
     async def run() -> None:
         received = {}
@@ -232,7 +232,7 @@ def test_proxy_runtime_proxies_the_provider_api(tmp_path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_proxy_runtime_proxies_anthropic_auth_and_version() -> None:
     async def run() -> None:
         received = {}
@@ -294,7 +294,7 @@ def test_an_inference_proxy_runtime_refuses_an_empty_url_and_a_bad_timeout() -> 
             )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_inference_proxy_binds_no_weights_and_names_its_configured_model(tmp_path) -> None:
     runtime = InferenceProxyRuntime(model_path="mutable-model-alias", base_url="https://provider.invalid")
     # Nothing ties a Reef artifact's weights to what the provider serves under its model name.

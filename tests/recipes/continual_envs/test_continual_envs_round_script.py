@@ -392,7 +392,7 @@ class LimitedState(ScriptState):
         self.values.pop(key, None)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_progress_above_the_limit_of_one_value_is_saved_whole_or_not_at_all() -> None:
     state = LimitedState()
     assert ProgressStore(state).load() == {}
@@ -753,7 +753,7 @@ def test_the_attempt_after_a_stop_proposes_the_trained_artifact_again(start: Cal
 # ------------------------------------------------------------------------------------------------------- the config
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_task_names_only_the_sessions_of_its_run(tmp_path: Path) -> None:
     task = replace(
         task_for("one", "folder-a", 9001),
@@ -805,7 +805,7 @@ def trickle_port(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
     server.server_close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_slow_answer_ends_at_the_deadline_of_its_call(trickle_port: int) -> None:
     before = signal.getsignal(signal.SIGALRM)
     url = f"http://127.0.0.1:{trickle_port}"
@@ -817,7 +817,7 @@ def test_a_slow_answer_ends_at_the_deadline_of_its_call(trickle_port: int) -> No
     assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_deadline_of_a_call_covers_every_address_of_its_host(
     trickle_port: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -843,7 +843,7 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(
     assert service.fetch(f"{url}/whole", {})[0] == 200
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_digests_of_a_download_are_those_of_reef(tmp_path: Path) -> None:
     task = write_harbor_task(task_for("one", "a-report", 9001), tmp_path)
     for path in ("a-b", "a/b"):

@@ -22,7 +22,7 @@ from reef.plugins.training_backend import (
     write_checkpoint_atomic,
 )
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.unit
 
 
 @pytest.fixture

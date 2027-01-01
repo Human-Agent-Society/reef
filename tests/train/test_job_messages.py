@@ -186,7 +186,7 @@ def test_stored_malformed_messages_are_rejected_by_their_queue_readers(
             reader(item)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_contracts_build_and_read_the_items_of_each_queue() -> None:
     assert (JOBS_CONTRACT.name, CHECKS_CONTRACT.name) == (JOBS_QUEUE, CHECKS_QUEUE)
     assert JOBS_CONTRACT.work_kind(job_kind("steps")) is JOB_KIND_CONTRACT

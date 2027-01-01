@@ -28,7 +28,7 @@ from tokenizers import (
     trainers,
 )
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.unit
 
 #: The word pattern of Llama 3 and GLM.
 SPLIT_PATTERN = (

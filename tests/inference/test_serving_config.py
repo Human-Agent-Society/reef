@@ -96,7 +96,7 @@ def serving(tmp_path):
     return control, worker, runtime, handler, inference
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("change", ["settings", "delete", "refused"])
 def test_serving_artifacts_follow_control_without_a_new_commit(tmp_path, change):
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
@@ -133,7 +133,7 @@ def test_serving_artifacts_follow_control_without_a_new_commit(tmp_path, change)
         control.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_changed_serving_config_reaches_the_engine_and_each_request_without_an_activation(serving, tmp_path):
     control_of, worker, runtime, handler, inference_app = serving
     control = control_of()
@@ -189,7 +189,7 @@ def test_a_changed_serving_config_reaches_the_engine_and_each_request_without_an
         restarted.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_refused_serving_config_answers_400_and_stores_nothing(serving):
     control_of, worker = serving[0], serving[1]
     control = control_of()
@@ -216,7 +216,7 @@ def test_a_refused_serving_config_answers_400_and_stores_nothing(serving):
         control.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_another_service_reads_the_stored_serving_config_that_control_changed(serving, tmp_path):
     control_of, worker = serving[0], serving[1]
     control = control_of()
@@ -237,7 +237,7 @@ def test_another_service_reads_the_stored_serving_config_that_control_changed(se
         control.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_evaluation_serves_an_artifact_with_the_config_of_the_newest_request_before_it_publishes(
     serving, monkeypatch
 ):
@@ -291,7 +291,7 @@ def test_call_temperature_overrides_are_local_to_one_inference_artifact(tmp_path
             InferenceArtifact("artifact-1", serving_config=value)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_refused_stored_serving_config_preserves_live_route_and_blocks_default_fallback(tmp_path) -> None:
     """A stored serving config refused after a runtime change must never fall back to {} and overwrite serving."""
     from reef.core.evaluation.requests import ArtifactEvaluationSettings

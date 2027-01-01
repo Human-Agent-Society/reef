@@ -297,7 +297,7 @@ def test_the_loss_distils_the_chosen_candidate_on_the_shared_ids(
     assert metrics["distill_subset_mode_id"].item() == ("student", "overlap", "teacher").index(subset_mode)
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("w_rl", "w_opd", "entropy_coef", "kl_loss_coef", "rollout_log_probs"),
     [
@@ -347,7 +347,7 @@ def test_the_loss_refuses_a_batch_without_the_top_k_tensors(
     assert_expected_loss(worker, settings, args, batch, seed=3)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_openclawrl_loss_shares_one_global_lse_without_entropy(
     worker: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -420,7 +420,7 @@ def test_select_candidate_per_token_avoids_item_syncs(monkeypatch: pytest.Monkey
         assert gather_candidates(overlap, selected).tolist() == expected
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_openclawrl_teacher_flattens_unique_candidates_into_one_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 

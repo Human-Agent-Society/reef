@@ -148,7 +148,7 @@ def test_evaluation_addresses_the_selected_handler_with_its_admitted_sampling_va
     assert body == {"model": "agent", "top_p": -1.0, "temperature": -1.0}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_call_reaches_an_engine_that_another_process_started_with_the_engines_values() -> None:
     artifact = Artifact(
         SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
@@ -161,7 +161,7 @@ def test_a_call_reaches_an_engine_that_another_process_started_with_the_engines_
     assert runtime.engine.bodies == [{**chat, "model": "engine-model", "temperature": 0.2}]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("remote", [False, True])
 def test_evaluation_applies_the_request_policy_before_addressing_the_engine(remote: bool) -> None:
     runtime = StartedElsewhereRuntime() if remote else Runtime(any_artifact=True)
@@ -181,7 +181,7 @@ def test_evaluation_applies_the_request_policy_before_addressing_the_engine(remo
     assert body == {"model": "agent", "top_p": 1}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_each_call_of_an_endpoint_has_its_session_key_and_no_other_call_sees_it() -> None:
     artifact = Artifact(
         SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
@@ -200,7 +200,7 @@ def test_each_call_of_an_endpoint_has_its_session_key_and_no_other_call_sees_it(
     assert REQUEST_SESSION_KEY.get() is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_endpoint_with_log_probs_asks_each_protocol_for_log_probabilities_and_token_ids() -> None:
     artifact = Artifact(
         SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
@@ -221,7 +221,7 @@ def test_an_endpoint_with_log_probs_asks_each_protocol_for_log_probabilities_and
     ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_endpoint_answers_every_call_from_its_artifact_and_maps_each_failure_to_a_status() -> None:
     artifact = Artifact(
         SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
@@ -316,7 +316,7 @@ def short_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", 0.01)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_call_that_a_rate_limit_refused_is_sent_again_unchanged_until_it_is_answered(short_waits) -> None:
     # A 429, then OpenRouter's temporary in-flight 402 with no wait to name, then the answer.
     runtime, handler = scripted(rate_limited(), rate_limited(402, wait_seconds=0.0), REPLY)
@@ -326,7 +326,7 @@ def test_a_call_that_a_rate_limit_refused_is_sent_again_unchanged_until_it_is_an
     assert runtime.inference_admission_status == {"open": True, "active": 0}, "each try releases its admission"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("failure", "status", "code", "wait_seconds"),
     [
@@ -361,7 +361,7 @@ def test_no_other_failure_is_sent_again_and_a_refusal_keeps_its_status_limit_and
     assert len(handler.payloads) == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "failure_kind",
     ["502", "503", "504", "payload_eof", "server_disconnected", "connection_reset", "eof", "incomplete_read"],
@@ -391,7 +391,7 @@ def test_transient_upstream_and_eof_errors_retry_with_backoff_and_recover(
     assert runtime.inference_admission_status == {"open": True, "active": 0}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("failure_kind", "expected_status", "expected_wait"),
     [
@@ -423,7 +423,7 @@ def test_transient_errors_surface_clear_error_when_retry_budget_is_exhausted(
     assert runtime.inference_admission_status == {"open": True, "active": 0}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_streaming_call_retries_when_first_chunk_hits_unexpected_eof(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
 
@@ -476,7 +476,7 @@ def test_a_streaming_call_retries_when_first_chunk_hits_unexpected_eof(monkeypat
     assert [turn["status"] for turn in turns] == [200]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_transient_retry_stops_when_endpoint_closes_or_timeout_expires(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 30.0)
     # Timeout too short for backoff: exits immediately after 1 try.
@@ -496,7 +496,7 @@ def test_transient_retry_stops_when_endpoint_closes_or_timeout_expires(monkeypat
     assert status == 504 and len(handler.payloads) == 1 and time.monotonic() - closed_at < 5
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_transient_503_honors_retry_after_and_answers_at_once_past_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
     # A 503 with Retry-After waits at least that long before resending.
@@ -522,7 +522,7 @@ def test_transient_503_honors_retry_after_and_answers_at_once_past_deadline(monk
     assert time.monotonic() - started < 10
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_malformed_2xx_and_non_disconnect_client_errors_are_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     import ssl
 
@@ -548,7 +548,7 @@ def test_malformed_2xx_and_non_disconnect_client_errors_are_not_retried(monkeypa
         assert (status, len(handler.payloads)) == (expected_status, 1), f"{type(error).__name__} must not retry"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_transient_retry_timeout_preserves_original_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_MIN_RETRY_WINDOW_SECONDS", 0.2)
@@ -574,7 +574,7 @@ def test_transient_retry_timeout_preserves_original_refusal(monkeypatch: pytest.
     assert "503" in body["error"]["message"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rate_limited_call_has_a_bounded_number_of_tries_and_no_wait_past_its_time(short_waits) -> None:
     runtime, handler = scripted(rate_limited())
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
@@ -590,7 +590,7 @@ def test_a_rate_limited_call_has_a_bounded_number_of_tries_and_no_wait_past_its_
     assert time.monotonic() - started < 5
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_runtimes_request_timeout_bounds_every_try_after_the_first(short_waits) -> None:
     # A two-second wait passes a half-second timeout: no second try, and the agent gets the provider's wait.
     runtime, handler = scripted(rate_limited(wait_seconds=2.0), REPLY, inference_timeout_s=0.5)
@@ -609,7 +609,7 @@ def test_the_runtimes_request_timeout_bounds_every_try_after_the_first(short_wai
         assert answered(endpoint.url, CHAT) == (200, REPLY, None)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_call_that_waits_to_try_again_ends_when_its_endpoint_closes_or_its_task_is_cancelled() -> None:
     runtime, handler = scripted(rate_limited(wait_seconds=30.0), REPLY)
     with ThreadPoolExecutor(1) as pool:
@@ -640,7 +640,7 @@ def test_a_call_that_waits_to_try_again_ends_when_its_endpoint_closes_or_its_tas
     assert runtime.inference_admission_status == {"open": True, "active": 0}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_streaming_agent_gets_one_stream_after_its_call_was_sent_again(short_waits) -> None:
     runtime, handler = scripted(rate_limited(), REPLY)
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
@@ -665,7 +665,7 @@ def test_a_streaming_agent_gets_one_stream_after_its_call_was_sent_again(short_w
     assert [(turn["status"], turn["response"]) for turn in turns] == [(200, REPLY)]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_handler_that_fails_without_a_status_gives_a_502_that_the_capture_keeps() -> None:
     runtime, _ = scripted(OSError("the host is unreachable"))
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
@@ -680,7 +680,7 @@ def test_a_handler_that_fails_without_a_status_gives_a_502_that_the_capture_keep
     assert (status, [turn["status"] for turn in turns]) == (502, [502])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("provider_wait", "held_seconds"), [(600.0, range(590, 601)), (None, range(10, 31))])
 def test_a_rate_limit_holds_the_calls_to_its_model_route_and_no_other(monkeypatch, provider_wait, held_seconds):
     # The last try's refusal holds the route for the provider's wait, or for a backoff of 15 to 30 s without one.
@@ -709,7 +709,7 @@ def test_a_rate_limit_holds_the_calls_to_its_model_route_and_no_other(monkeypatc
     assert (handler.payloads, other_handler.payloads) == ([model_a, model_b], [model_a])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_peer_call_waits_until_the_route_wait_ends_and_then_runs(short_waits) -> None:
     cooldowns = ProviderCooldowns()
     runtime, handler = scripted(rate_limited(wait_seconds=0.3), REPLY)
@@ -726,7 +726,7 @@ def test_a_peer_call_waits_until_the_route_wait_ends_and_then_runs(short_waits) 
     assert len(handler.sent_at) == 3 and min(handler.sent_at[1:]) - handler.sent_at[0] >= 0.3
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("ends_by", ["closing", "cancelling"])
 def test_a_call_that_its_route_holds_ends_with_its_rollout_and_sends_nothing(ends_by: str) -> None:
     cooldowns = ProviderCooldowns()
@@ -774,7 +774,7 @@ def test_only_refusal_statuses_consult_the_error_code() -> None:
             assert refusal_limit(status, body) is fallback.get(status), (status, body)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("status", "wait_seconds"), [(429, None), (402, 0.0)])
 def test_an_older_handlers_status_only_refusal_is_retried_by_its_status(short_waits, status, wait_seconds) -> None:
     # A bare 429, and a 402 with a Retry-After, from a handler that names no limit, are rate limits.
@@ -798,7 +798,7 @@ class GatedRuntime(Runtime):
         return await super().acquire_inference()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_call_after_its_rollout_ended_reaches_no_provider_and_releases_its_admission() -> None:
     closed_answer = (503, {"error": {"message": CLOSED_ERROR}})
     # Closed before the call: no try.
@@ -835,7 +835,7 @@ class SlowAdmissionRuntime(Runtime):
         return await super().acquire_inference()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("start_by", "timeout"), [(0.05, 300.0), (60.0, 0.05)])
 def test_a_retry_admitted_after_its_time_sends_nothing(short_waits, monkeypatch, start_by, timeout) -> None:
     # The second try's admission comes after its latest start, or after the runtime's timeout of the call.
@@ -848,7 +848,7 @@ def test_a_retry_admitted_after_its_time_sends_nothing(short_waits, monkeypatch,
     assert runtime.inference_admission_status == {"open": True, "active": 0}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_answer_gives_a_status_and_a_body_and_only_a_refusal_gets_a_retry_after_header() -> None:
     runtime, _ = scripted(REPLY)
     status, body = asyncio.run(ArtifactEndpoint(runtime, ARTIFACT).answer("/v1/chat/completions", dict(CHAT)))
@@ -864,7 +864,7 @@ def test_answer_gives_a_status_and_a_body_and_only_a_refusal_gets_a_retry_after_
             assert answered(endpoint.url, CHAT)[2] == header
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_route_wait_keeps_no_handler_alive() -> None:
     cooldowns = ProviderCooldowns()
     handler, healthy = ScriptedHandler(REPLY), ScriptedHandler(REPLY)
@@ -962,7 +962,7 @@ def streamed(proxy: CaptureProxy) -> bytes:
         return response.read()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_streaming_proxy_gives_the_agent_the_engines_own_stream_and_captures_every_field(short_waits) -> None:
     runtime = Runtime(any_artifact=True)
     runtime.handler = handler = StreamingHandler(rate_limited(), ENGINE_STREAM)
@@ -987,7 +987,7 @@ def test_a_streaming_proxy_gives_the_agent_the_engines_own_stream_and_captures_e
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_endpoint_with_log_probs_streams_and_the_capture_adds_up_the_token_ids_and_log_probs() -> None:
     def piece(delta: Mapping[str, Any], token: str, token_id: int, **top: Any) -> dict[str, Any]:
         choice = {
@@ -1022,7 +1022,7 @@ def test_an_endpoint_with_log_probs_streams_and_the_capture_adds_up_the_token_id
     assert response["choices"][0]["message"]["content"] == "five"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "header_lines",
     [

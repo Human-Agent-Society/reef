@@ -263,7 +263,7 @@ def test_the_items_of_an_id_prefix_are_the_items_whose_id_starts_with_it(open_co
         queue.items("jobs", id_prefix="")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_items_filter_by_states_and_validate_states(open_coordination):
     queue = open_coordination().queue
     first = queue.append(job("rollout:e1:0", serial_key=None), now=0)
@@ -314,7 +314,7 @@ def job(
     return NewWork("jobs", item_id, scenario, kind, {"input": item_id}, serial_key=serial_key)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_attempt_that_its_worker_gave_back_does_not_count(open_coordination):
     queue = open_coordination(max_attempts={"jobs": 2}).queue
     queue.append(job("a"), now=0)
@@ -333,7 +333,7 @@ def test_an_attempt_that_its_worker_gave_back_does_not_count(open_coordination):
     assert [item.state for item in queue.maintenance.requeue_expired(now=100)] == ["failed"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_item_given_back_with_a_time_and_a_reason_waits_until_that_time(open_coordination):
     queue = open_coordination().queue
     queue.append(job("a"), now=0)
@@ -346,7 +346,7 @@ def test_an_item_given_back_with_a_time_and_a_reason_waits_until_that_time(open_
         queue.give_back("jobs", "a", "w", now=61, available_at=math.inf)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_deferred_give_back_counts_apart_and_only_for_the_attempt_that_holds_the_item(
     open_coordination, monkeypatch
 ):
@@ -410,7 +410,7 @@ def test_a_deferred_give_back_counts_apart_and_only_for_the_attempt_that_holds_t
     assert queue.retry("jobs", "a", now=105).deferred_attempt_count == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_assignment_records_the_current_attempts_run_scope(open_coordination):
     queue = open_coordination().queue
     queue.append(job("a"), now=0)
@@ -431,7 +431,7 @@ def test_assignment_records_the_current_attempts_run_scope(open_coordination):
     assert dataclasses.replace(unscoped, metadata=scoped.metadata).run_scope is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_give_back_clears_started_at_until_an_attempt_runs_and_attempt_started_at_tracks_each_take(open_coordination):
     queue = open_coordination().queue
     queue.append(job("a"), now=0)
@@ -495,7 +495,7 @@ def test_give_back_clears_started_at_until_an_attempt_runs_and_attempt_started_a
     assert WorkItem("jobs", "unstarted", "s", "k", {}).attempt_started_at is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_worker_takes_the_oldest_item_it_accepts_and_finishes_it_under_its_lease(open_coordination):
     queue = open_coordination().queue
     queue.append(job("a"), now=0)
@@ -537,7 +537,7 @@ def test_idempotent_replays_preserve_the_current_claim_and_terminal_result(open_
     assert queue.take("jobs", "w", [work.kind]) is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_items_with_one_serial_key_run_one_at_a_time_in_order(open_coordination):
     queue = open_coordination().queue
     queue.append(job("first"), now=0)
@@ -550,7 +550,7 @@ def test_items_with_one_serial_key_run_one_at_a_time_in_order(open_coordination)
     assert queue.take("jobs", "w", ["training_job:tinker"], now=2).id == "second"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_expired_lease_returns_the_item_and_a_late_worker_loses_it(open_coordination):
     queue = open_coordination(max_attempts={"jobs": 2}).queue
     queue.append(job("a"), now=0)
@@ -627,7 +627,7 @@ class RecordingStopEvent(threading.Event):
         return self.is_set()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("lease_seconds", "expected_waits"),
     [
@@ -658,7 +658,7 @@ def test_lease_extender_retries_with_bounded_short_wait_and_resets_after_recover
         assert queue.read("jobs", "a").lease_expires_at >= taken.lease_expires_at
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_lease_extender_recovers_before_lease_expiry_on_transient_error():
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = FlakyLeaseWorkQueue(database, lease_seconds=1.5, outcomes=[RuntimeError("transient"), None])
@@ -673,7 +673,7 @@ def test_lease_extender_recovers_before_lease_expiry_on_transient_error():
             assert queue.maintenance.requeue_expired() == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_lease_extender_exits_immediately_on_lease_lost_without_retrying():
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = FlakyLeaseWorkQueue(database, lease_seconds=0.06, outcomes=[WorkLeaseLostError("lost")])
@@ -686,7 +686,7 @@ def test_lease_extender_exits_immediately_on_lease_lost_without_retrying():
             assert queue.call_count == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_lease_extender_stop_wakes_promptly_during_wait():
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = FlakyLeaseWorkQueue(database, lease_seconds=60.0, outcomes=[])
@@ -702,7 +702,7 @@ def test_lease_extender_stop_wakes_promptly_during_wait():
         assert not extender.lease_lost.is_set()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_extending_a_lease_refreshes_expiry_without_taking_the_sequence_counter(open_coordination, monkeypatch):
     queue = open_coordination().queue
     queue.append(job("a"), now=0)
@@ -756,7 +756,7 @@ def test_the_expired_items_of_all_queues_return_in_one_update(open_coordination)
     assert queue.read("jobs", "live") == live
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_new_attempt_with_the_same_worker_id_fences_checkpoint_writes(open_coordination):
     queue = open_coordination().queue
     queue.append(job("a"))
@@ -796,7 +796,7 @@ def test_retryable_failures_requeue_exactly_until_each_attempt_limit(open_coordi
         assert queue.take("jobs", "late", [work.kind], now=1000) is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_request_reuses_the_queued_item_of_its_key_and_ended_items_go_after_the_retention(open_coordination):
     queue = open_coordination().queue
     first = queue.request("data", "s", "record_copy", "record_copy:s", {}, now=0)
@@ -942,7 +942,7 @@ def test_a_worker_warns_once_with_the_persisted_failure_after_its_last_attempt(c
         check()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_worker_logs_an_expired_item_that_has_no_attempts_left(caplog):
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = SQLWorkQueue(database, lease_seconds=10, max_attempts={"jobs": 1})
@@ -1002,7 +1002,7 @@ def test_only_valid_slot_counts_start_workers_and_bound_the_number_of_in_flight_
         assert worker.most_running == slots
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_stopped_worker_returns_every_item_in_progress_to_the_queue(tmp_path):
     with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
         queue = SQLWorkQueue(database, lease_seconds=10)
@@ -1048,7 +1048,7 @@ def test_capacity_backoff_survives_worker_replacement_without_spending_an_attemp
         assert queue.read("jobs", "a").state == "finished"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_retried_item_waits_for_capacity_as_a_new_item_does(monkeypatch):
     clock = {"wall": 1000.0}
     monkeypatch.setattr(workers.time, "time", lambda: clock["wall"])
@@ -1076,7 +1076,7 @@ def test_a_retried_item_waits_for_capacity_as_a_new_item_does(monkeypatch):
         assert (item.stopped_attempt_count, item.deferred_attempt_count) == (3, 1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_worker_runs_other_items_while_an_item_without_capacity_waits():
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = SQLWorkQueue(database)
@@ -1095,7 +1095,7 @@ def test_a_worker_runs_other_items_while_an_item_without_capacity_waits():
         assert queue.take("jobs", "w", ["training_job:tinker"], now=waiting.available_at).id == "large"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_item_records_when_a_worker_first_took_it_and_when_it_ended(open_coordination):
     queue = open_coordination(max_attempts={"jobs": 2}).queue
     added = queue.append(job("a"), now=1)
@@ -1118,7 +1118,7 @@ def test_an_item_records_when_a_worker_first_took_it_and_when_it_ended(open_coor
     assert cancelled.started_at is None and cancelled.ended_at is not None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_producer_cancels_many_items_in_one_call_and_final_items_stay(open_coordination):
     queue = open_coordination().queue
     # More items than one batch of the store, so that the cancel takes more than one transaction.
@@ -1155,7 +1155,7 @@ def test_a_producer_cancels_many_items_in_one_call_and_final_items_stay(open_coo
         queue.write_metadata("jobs", ids[0], "", "v")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_reader_sets_metadata_on_any_item_and_an_equal_value_changes_nothing(open_coordination):
     queue = open_coordination().queue
     assert queue.write_metadata("jobs", "missing", "experiment", {"run_id": "r"}) is None
@@ -1211,7 +1211,7 @@ def test_a_work_item_has_a_worker_exactly_while_it_is_held():
         WorkItem("jobs", "a", "s", "k", {}, started_at=1.0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_served_models_writes_need_the_current_control_lease_number(open_coordination):
     coordination = open_coordination(lease_seconds=10)
     lease, table = coordination.lease, coordination.served
@@ -1242,7 +1242,7 @@ def test_served_models_writes_need_the_current_control_lease_number(open_coordin
     assert not table.is_referenced(served)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_control_takeover_waits_for_the_serving_request_transaction(open_coordination, monkeypatch):
     coordination = open_coordination(lease_seconds=10)
     lease, table = coordination.lease, coordination.served
@@ -1278,7 +1278,7 @@ def test_control_takeover_waits_for_the_serving_request_transaction(open_coordin
         table.request("s", serve_payload("b"), control_lease_number=first.number, now=12)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_two_workers_never_hold_one_item(open_coordination):
     queue = open_coordination().queue
     for index in range(20):
@@ -1310,7 +1310,7 @@ def test_a_served_artifact_is_reachable_and_names_one_model():
         assert ServedArtifact.from_json(served.to_json()) == served
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_serving_rejects_a_control_lease_from_another_database():
     with (
         closing(SQLiteCoordinationDatabase(None)) as first,
@@ -1320,7 +1320,7 @@ def test_serving_rejects_a_control_lease_from_another_database():
         SQLServedModels(SQLWorkQueue(first), SQLControlLease(second))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_serving_routes_and_the_finished_request_commit_together_and_survive_retention(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1351,7 +1351,7 @@ def test_serving_routes_and_the_finished_request_commit_together_and_survive_ret
     assert table.current_request("s").state == "finished"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_new_selection_waits_for_held_engine_work_but_rejects_its_obsolete_routes(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1381,7 +1381,7 @@ def test_new_selection_waits_for_held_engine_work_but_rejects_its_obsolete_route
     assert table.current_request("s").id == newest.id
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_withdrawal_removes_routes_and_cannot_be_undone_by_a_running_start(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1432,7 +1432,7 @@ def test_withdrawal_removes_routes_and_cannot_be_undone_by_a_running_start(open_
     assert table.current_request("s").id == again.id
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_serving_completion_rejects_old_attempt_and_rolls_back_bad_routes(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1460,7 +1460,7 @@ def test_serving_completion_rejects_old_attempt_and_rolls_back_bad_routes(open_c
     assert table.current_request("s").state == "finished"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_failed_serving_retries_only_on_explicit_request_and_old_control_cannot_select(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1486,7 +1486,7 @@ def test_failed_serving_retries_only_on_explicit_request_and_old_control_cannot_
     assert table.current_request("s").id == other.id
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_unchanged_serving_request_skips_write_lock_and_checks_lease(open_coordination, monkeypatch):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1518,7 +1518,7 @@ def test_unchanged_serving_request_skips_write_lock_and_checks_lease(open_coordi
     assert retried.id != first.id and writes == [WORK_SEQUENCE]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_registered_calls_survive_withdrawal_and_block_stale_cache_hits(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1545,7 +1545,7 @@ def test_registered_calls_survive_withdrawal_and_block_stale_cache_hits(open_coo
     assert not table.has_requests(other)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_one_statement_finds_the_due_stops_and_the_idle_ones(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1584,7 +1584,7 @@ def test_one_statement_finds_the_due_stops_and_the_idle_ones(open_coordination):
     assert table.due_or_idle_stops(10) == (due, busy, idle, busy_alias, other_idle)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_admission_rechecks_a_binding_republished_while_waiting_for_the_row(open_coordination, monkeypatch):
     stores = open_coordination()
     table = stores.served
@@ -1607,7 +1607,7 @@ def test_admission_rechecks_a_binding_republished_while_waiting_for_the_row(open
     assert table.has_requests(served)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_withdrawal_waits_for_an_admission_that_already_read_the_binding(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1646,7 +1646,7 @@ def test_withdrawal_waits_for_an_admission_that_already_read_the_binding(open_co
     assert table.has_requests(served) and table.begin_request("s", served) is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_request_cleanup_does_not_fail_the_answer(open_coordination, monkeypatch, caplog):
     table = open_coordination().served
 
@@ -1658,7 +1658,7 @@ def test_a_failed_request_cleanup_does_not_fail_the_answer(open_coordination, mo
     assert "stop deadline still applies" in caplog.text
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_replaced_routes_stop_only_when_unreferenced_and_cleanup_keeps_a_newer_stop(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1684,7 +1684,7 @@ def test_replaced_routes_stop_only_when_unreferenced_and_cleanup_keeps_a_newer_s
     assert table.current_request("t").payload == {}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_new_inference_owner_recovers_only_completed_current_selections(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1723,7 +1723,7 @@ def test_a_new_inference_owner_recovers_only_completed_current_selections(open_c
     assert table.current_request("ready") == recovery
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_new_owner_keeps_the_routes_whose_engines_still_serve_until_it_serves_again(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1746,7 +1746,7 @@ def test_a_new_owner_keeps_the_routes_whose_engines_still_serve_until_it_serves_
     assert table.due_stops(14) == (ScheduledStop(gone, 14),)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("recreate_owner", [False, True])
 def test_startup_and_cleanup_completion_require_the_current_runtime_owner(open_coordination, recreate_owner):
     stores = open_coordination()
@@ -1789,7 +1789,7 @@ def test_startup_and_cleanup_completion_require_the_current_runtime_owner(open_c
     assert table.due_stops(15) == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_replacing_an_artifact_at_the_same_endpoint_does_not_stop_that_endpoint(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1809,7 +1809,7 @@ def test_replacing_an_artifact_at_the_same_endpoint_does_not_stop_that_endpoint(
     assert not table.is_referenced(previous) and table.due_stops(12) == (ScheduledStop(current, 12),)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_queue_pages_and_counts_are_scoped_and_newest_first(open_coordination):
     queue = open_coordination().queue
     first = queue.append(job("a", serial_key=None), now=0)
@@ -1830,7 +1830,7 @@ def test_queue_pages_and_counts_are_scoped_and_newest_first(open_coordination):
             queue.page("jobs", scenario="s", **kwargs)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_log_of_each_attempt_reads_in_pages_and_goes_with_its_item(open_coordination):
     queue = open_coordination().queue
     queue.append(job("a"), now=0)
@@ -1854,7 +1854,7 @@ def test_the_log_of_each_attempt_reads_in_pages_and_goes_with_its_item(open_coor
     assert queue.logs.read("jobs", "a", 1) == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_appending_existing_log_line_numbers_is_idempotent(open_coordination):
     from reef.core.work.queue import WorkLogLine
 
@@ -2531,7 +2531,7 @@ def test_delete_final_keeps_an_item_that_is_queued_again_after_the_look(open_coo
     assert len(queue.logs.read("jobs", "a", 1)) == 1 and queue.logs.read("jobs", "b", 1) == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(queue, monkeypatch) -> None:
     from reef.storage.coordination.work_leases import LeasePool
 
@@ -2587,7 +2587,7 @@ def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(queue, monkeyp
     assert pool.thread is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_queue_workers_share_requeue_expired_throttle_and_lease_pool_thread(queue, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 
@@ -2611,7 +2611,7 @@ def test_queue_workers_share_requeue_expired_throttle_and_lease_pool_thread(queu
     second.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(queue) -> None:
     from reef.execution.workers import QueueWorker
 
@@ -2698,7 +2698,7 @@ def test_requeue_schedules_follow_the_identity_of_an_unhashable_maintenance() ->
     assert key not in REQUEUE_SCHEDULES
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_requeue_schedule_finalizer_runs_on_a_thread_that_holds_the_registry_lock() -> None:
     from reef.execution.workers import (
         REQUEUE_SCHEDULES,
@@ -2726,7 +2726,7 @@ def test_a_requeue_schedule_finalizer_runs_on_a_thread_that_holds_the_registry_l
     assert id(owner) not in REQUEUE_SCHEDULES
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_slow_polling_worker_does_not_delay_the_requeue_scan_of_a_fast_sibling(queue, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 
@@ -2752,7 +2752,7 @@ def test_a_slow_polling_worker_does_not_delay_the_requeue_scan_of_a_fast_sibling
     fast.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_lease_pool_close_is_false_when_an_extend_starts_a_new_scheduler(queue) -> None:
     from contextlib import ExitStack
 
@@ -2788,7 +2788,7 @@ def test_lease_pool_close_is_false_when_an_extend_starts_a_new_scheduler(queue) 
     assert pool.thread is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_five_slot_worker_renews_fifth_slot_while_four_stalled(queue, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 
@@ -2842,7 +2842,7 @@ def test_five_slot_worker_renews_fifth_slot_while_four_stalled(queue, monkeypatc
         worker.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_lease_pool_recovers_from_executor_and_submit_failures(queue, monkeypatch) -> None:
     from reef.storage.coordination import work_leases as work_leases_module
     from reef.storage.coordination.work_leases import LeasePool
@@ -2906,7 +2906,7 @@ def test_lease_pool_recovers_from_executor_and_submit_failures(queue, monkeypatc
     assert pool.thread is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_drain(queue, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 

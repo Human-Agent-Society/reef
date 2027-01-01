@@ -43,7 +43,7 @@ def chat_call(attempt: int, index: int, messages: list[dict[str, str]], reply: s
     return EvaluationCall(summary, {"model": "m", "messages": messages}, response)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_calls_of_each_attempt_stitch_into_one_trajectory_and_the_scored_attempt_carries_the_reward() -> None:
     rollout = EvaluationRollout(
         "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
@@ -133,7 +133,7 @@ class CountedCalls(Sequence[EvaluationCall]):
         self.live -= 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_attempt_is_stitched_with_one_call_at_a_time_and_can_leave_out_the_raw_bodies() -> None:
     rollout = EvaluationRollout(
         "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
@@ -175,7 +175,7 @@ class CountedReads(SQLiteDataStore):
         return super().read_many(owner, item_ids, content=content)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_stored_calls_are_read_in_batches_and_stitched_like_calls_in_memory() -> None:
     rollout = EvaluationRollout(
         "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
@@ -210,7 +210,7 @@ def store_calls(calls: list[EvaluationCall]) -> StoredCalls:
     return StoredCalls(store, "o", tuple(items))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_stored_links_give_the_conversations_of_the_bodies_and_one_conversation_reads_only_its_calls() -> None:
     rollout = EvaluationRollout("s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {}, "docker", {})
     item = WorkItem(
@@ -252,7 +252,7 @@ def test_stored_links_give_the_conversations_of_the_bodies_and_one_conversation_
         assert list(iter_attempt_trajectories("s", "e1", item, stored, chosen=missing)) == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_declared_parent_and_failed_calls_give_the_same_conversations_with_and_without_stored_links() -> None:
     question = [{"role": "user", "content": "question"}]
     more = [*question, {"role": "assistant", "content": "same"}, {"role": "user", "content": "more"}]
@@ -273,7 +273,7 @@ def test_a_declared_parent_and_failed_calls_give_the_same_conversations_with_and
     assert failed.data.reads == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_call_after_a_failed_call_follows_the_retry_that_came_between_them() -> None:
     question = [{"role": "user", "content": "question"}]
     more = [*question, {"role": "assistant", "content": "same"}, {"role": "user", "content": "more"}]
@@ -310,7 +310,7 @@ def test_a_call_after_a_failed_call_follows_the_retry_that_came_between_them() -
 
 
 # Fixes: 3a8850414, 1870d410c, 6f148178d
-@pytest.mark.property
+@pytest.mark.unit
 @given(st.lists(st.booleans(), min_size=1, max_size=12), st.booleans(), st.floats(0, 1))
 @example([True, False], False, 0.0)
 @example([False, True, False], True, 1.0)
@@ -362,7 +362,7 @@ def test_interleaved_roles_replace_empty_replies_and_keep_only_earned_rewards(re
     assert selected == heading
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_attempt_that_plays_two_roles_gives_one_trajectory_for_each_role_without_replaced_calls() -> None:
     rollout = EvaluationRollout(
         "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
@@ -403,7 +403,7 @@ def test_an_attempt_that_plays_two_roles_gives_one_trajectory_for_each_role_with
     assert first["extra"]["reef"]["reward"] == second["extra"]["reef"]["reward"] == 0.5
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_auxiliary_title_generation_gets_no_reward_while_toolless_subagents_keep_reward() -> None:
     """Single-turn auxiliary title-generation conversations without tools receive ``scored=False`` and no reward,
     while both tool-bearing conversations and required tool-less subagent conversations (such as a native ``writer``
@@ -466,7 +466,7 @@ def test_auxiliary_title_generation_gets_no_reward_while_toolless_subagents_keep
     assert main_traj["extra"]["reef"]["evaluation"]["scored"] is True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_single_conversation_without_tools_still_carries_the_rollout_reward() -> None:
     """A text-only benchmark rollout without tool definitions keeps scored=True and the rollout reward."""
     rollout = EvaluationRollout(
@@ -493,7 +493,7 @@ def test_single_conversation_without_tools_still_carries_the_rollout_reward() ->
     assert trajectory["extra"]["reef"]["evaluation"]["scored"] is True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_streaming_releases_finished_conversations_and_preserves_shared_branches() -> None:
     rollout = EvaluationRollout("s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {}, "docker", {})
     item = WorkItem(

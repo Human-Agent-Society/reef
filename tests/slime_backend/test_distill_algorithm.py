@@ -81,7 +81,7 @@ def _payload(teacher_tokens: list[Any], sample_weight: Any = 1.0, **overrides: A
     return {"samples": [row], "rollout_ids": [0], "external_step_sizes": [1], "loss": "toydistill", **overrides}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_flags_carry_the_family_prefix_and_land_on_args_under_distill_names(toy_family) -> None:
     settings, remaining = toy_family.parse_driver_options(
         [
@@ -221,7 +221,7 @@ def test_selecting_the_support_with_the_student_needs_zero_dropout(toy_family):
             toy_family.validate_backend_args(args)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) -> None:
     sample = _sample()
 
@@ -304,7 +304,7 @@ def test_the_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_respo
         to_slime_rollout_data(_payload(TEACHER_TOKENS, advantages=[1.0]), resolve_loss_family(TOY))
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
     # The base is backend machinery: recipes build their families on it,
     # and it stays family-blind toward reef_adapters like the rest of the backend contract.
@@ -337,7 +337,7 @@ def test_distillation_rejects_per_token_loss_with_skipped_response_tokens():
 
 
 # Fixes: 5dee0a19e
-@pytest.mark.property
+@pytest.mark.unit
 @given(st.lists(st.one_of(st.none(), st.integers(1, 100)), min_size=1, max_size=8), st.integers(0, 2))
 @example([7, 20], 0)
 @example([7, None], 1)

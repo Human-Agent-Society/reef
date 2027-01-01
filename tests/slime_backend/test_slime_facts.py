@@ -78,7 +78,7 @@ def roots(tmp_path: Path, facts: SlimeFacts) -> list[ScenarioRoot]:
     ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("options", "parsed_values", "artifact_format"),
     [
@@ -124,7 +124,7 @@ def test_the_facts_of_a_config_answer_as_the_component_of_the_same_config(
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_component_refuses_options_whose_written_facts_differ_from_the_parsed_arguments(tmp_path, parsed) -> None:
     """A service that reads the facts without the component would describe other snapshots than the workers save."""
     parsed(**LORA_PARSED)
@@ -165,7 +165,7 @@ def test_the_facts_read_each_option_as_the_deployment_writes_it() -> None:
         SlimeFacts("/m", -1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_options_without_a_model_start_each_scenario_from_the_model_that_it_names(tmp_path) -> None:
     config = {"type": SlimeDeployment.component_type, "settings": {"training_backend_options": {"lr": 1e-6}}}
     facts = training_backend_facts(config, model_path="", environ={})

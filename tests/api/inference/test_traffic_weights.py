@@ -175,7 +175,7 @@ def test_every_traffic_split_tracks_its_share_of_conversations() -> None:
         assert abs(actual / 5000 - percent / 100) < 0.02, percent
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_weights_split_requests_and_each_record_names_the_artifact_that_answered(tmp_path) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
@@ -291,7 +291,7 @@ def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(t
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_answers_until_then(tmp_path) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
@@ -340,7 +340,7 @@ def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_an
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_artifact_that_stops_serving_sends_its_requests_to_the_active_artifact(tmp_path) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
@@ -458,7 +458,7 @@ def retried_request(
     return status, headers, body, calls, records
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("selection", "after"),
     [
@@ -491,7 +491,7 @@ def test_a_retry_reads_the_row_of_its_selection_again(tmp_path, selection, after
     assert stored.payload.get("metadata", {}).get("traffic") == (split if selection == "split" else None)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("selection", ["split", "named", "body_artifact", "body_active"])
 @pytest.mark.parametrize(("cause", "stream"), [("refuse", False), ("refuse", True), ("abort", False)])
 def test_a_retry_whose_artifact_stopped_serving_answers_503_instead_of_moving(
@@ -506,7 +506,7 @@ def test_a_retry_whose_artifact_stopped_serving_answers_503_instead_of_moving(
     assert records == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_second_refusal_answers_503_without_a_record(tmp_path, stream) -> None:
     answer = retried_request(tmp_path, selection="split", stream=stream, cause="refuse", after="refused")
@@ -518,7 +518,7 @@ def test_a_second_refusal_answers_503_without_a_record(tmp_path, stream) -> None
     assert records == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> None:
     value, _, _, newest, older = two_artifacts(tmp_path)
     try:

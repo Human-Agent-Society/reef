@@ -43,7 +43,7 @@ def test_execution_keeps_output_exit_status_and_explicit_environment(tmp_path: P
     assert scope.wait_closed(0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_timeout_preserves_the_cause_when_term_handler_exits_zero(tmp_path: Path) -> None:
     # A shell sets its handler long before the timeout, also on a slow machine. Python can take longer to start.
     script = "trap 'echo cleaned; exit 0' TERM; while :; do sleep 0.05; done"
@@ -55,7 +55,7 @@ def test_timeout_preserves_the_cause_when_term_handler_exits_zero(tmp_path: Path
     assert result.stdout == "cleaned\n"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_stop_waits_for_cleanup_and_rejects_new_launches(tmp_path: Path) -> None:
     scope = ProcessScope()
     source = (
@@ -81,7 +81,7 @@ def test_stop_waits_for_cleanup_and_rejects_new_launches(tmp_path: Path) -> None
         os.kill(pid, 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_ignoring_term_forces_group_kill_after_grace(tmp_path: Path) -> None:
     scope = ProcessScope()
     source = "import pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path('ready').touch(); time.sleep(60)"
@@ -97,7 +97,7 @@ def test_ignoring_term_forces_group_kill_after_grace(tmp_path: Path) -> None:
         os.killpg(pid, 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_child_scope_is_stopped_with_its_owner(tmp_path: Path) -> None:
     parent, child = ProcessScope(), ProcessScope()
     parent.attach(child)
@@ -115,7 +115,7 @@ def test_child_scope_is_stopped_with_its_owner(tmp_path: Path) -> None:
         child.attach(parent)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_concurrent_spawn_and_close_cannot_lose_a_child(tmp_path: Path) -> None:
     scope = ProcessScope()
     start = threading.Barrier(2)
@@ -159,7 +159,7 @@ def test_process_request_domains_allow_only_well_formed_launches(tmp_path: Path)
     assert (result.exit_code, result.stdout) == (0, "ok\n")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_execution_contract_controls_different_owners(tmp_path: Path) -> None:
     from reef.execution.lifecycle import Execution
     from reef.execution.sandbox.environment import ExecutorEnvironment, ProgramExecution

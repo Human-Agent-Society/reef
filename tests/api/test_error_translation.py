@@ -287,7 +287,7 @@ def test_unmapped_errors_stay_untranslated(error: Exception) -> None:
     asyncio.run(check())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_middleware_answers_mapped_errors_and_lets_the_rest_become_a_500(caplog: pytest.LogCaptureFixture) -> None:
     async def run() -> None:
         app = web.Application(middlewares=[translate_errors])
@@ -374,7 +374,7 @@ def test_middleware_answers_mapped_errors_and_lets_the_rest_become_a_500(caplog:
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_every_refusal_logs_its_request_id(caplog: pytest.LogCaptureFixture) -> None:
     async def run() -> None:
         app = service_application("secret")
@@ -413,7 +413,7 @@ def test_every_refusal_logs_its_request_id(caplog: pytest.LogCaptureFixture) -> 
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_missing_boto3_is_not_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     import builtins
 
@@ -576,7 +576,7 @@ def test_control_route_domain_errors_return_json_envelopes(tmp_path) -> None:
     served(dispatcher, check)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_inference_domain_errors_match_non_model_and_model_contracts(
     tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -667,7 +667,7 @@ def test_inference_domain_errors_match_non_model_and_model_contracts(
         coordination.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("failure", "expect_text_on_model_route"),
     [
@@ -744,7 +744,7 @@ def test_translate_errors_aborts_started_stream_without_second_response(
 
 
 # Fixes: c09af02c5
-@pytest.mark.property
+@pytest.mark.unit
 @settings(max_examples=12, deadline=None)
 @given(
     st.booleans(),

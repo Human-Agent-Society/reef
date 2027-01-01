@@ -302,7 +302,7 @@ def test_two_calls_of_one_tool_match_in_order_for_every_prefix_of_the_first() ->
         assert "".join(delta["function"]["arguments"] for delta in [sent[0], *rest]) == first
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("after", ["text", "tool_use", "finish"])
 def test_an_anthropic_stream_writer_emits_signature_delta_before_closing_thinking(after: str) -> None:
     writer = _AnthropicEventWriter("msg-1", model="model", input_tokens=1)

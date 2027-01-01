@@ -101,7 +101,7 @@ def test_a_request_carries_json_job_parameters_and_omits_empty_ones() -> None:
             TrainingRequest.from_json({**base, "parameters": bad})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_queue_restores_the_envelope_id_and_lists_counts_without_private_sample_ids() -> None:
     payload = {
         "text": "train",

@@ -252,7 +252,7 @@ def test_sao_advantages_hook_requires_critic_values() -> None:
     assert policy.grad.tolist() == pytest.approx([-0.75])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_critic_role_uses_lambda_one_while_actor_adapts_on_the_same_batch() -> None:
     # Role separation (paper: lambda_critic = 1, lambda_policy length-adaptive):
     # the critic role's args come out of configure_critic_args with the
@@ -281,7 +281,7 @@ def test_critic_role_uses_lambda_one_while_actor_adapts_on_the_same_batch() -> N
     assert critic_data["returns"][0].tolist() != pytest.approx(actor_lambda_ret, abs=1e-9)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_skip_observation_gae_runs_without_host_sync() -> None:
     from tests.slime_backend.sync_guard import HostSyncError, forbid_host_sync
 

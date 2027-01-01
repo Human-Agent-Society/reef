@@ -75,7 +75,7 @@ from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("replies", "error"),
     [
@@ -100,7 +100,7 @@ def test_a_refusal_that_reached_the_agent_fails_the_rollout_once_whatever_calls_
     assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": cause}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rate_limit_that_the_endpoint_sent_again_to_an_answer_keeps_the_score(tmp_path, monkeypatch):
     monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", 0.01)
     busy = (429, {"error": {"message": "busy"}}, {"Retry-After": "0"})
@@ -114,7 +114,7 @@ def test_a_rate_limit_that_the_endpoint_sent_again_to_an_answer_keeps_the_score(
     assert (item.state, RolloutScore.from_json(item.result["score"]).value) == ("finished", 0.0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("answered_later", [True, False])
 def test_a_later_answer_clears_a_rate_limit_that_reached_the_agent(tmp_path, monkeypatch, answered_later):
     # The agent sends a rate-limited call again on its own, so a later answer means that it lost no step.
@@ -135,7 +135,7 @@ def test_a_later_answer_clears_a_rate_limit_that_reached_the_agent(tmp_path, mon
         assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": "provider_throttled"}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("replies", "tool_calls", "fails_after_refusal", "expected_state", "expected_error"),
     [
@@ -214,7 +214,7 @@ def test_rollout_refusals_depend_on_the_last_answer_and_the_tool_bearing_subsequ
         check([(429, True)] * burst + [(200, True), (429, True), (200, True)])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("turns", "failure"),
     [
@@ -250,7 +250,7 @@ def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of
     assert calls.service_failure() == failure
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("late_status", [200, 429, 502])
 def test_a_call_that_ends_after_its_trial_ended_changes_no_count_of_the_trial(late_status: int) -> None:
     # A stream that the end of the rollout cut lands in the capture after the worker closed the calls.
@@ -262,7 +262,7 @@ def test_a_call_that_ends_after_its_trial_ended_changes_no_count_of_the_trial(la
     assert counts == (1, 1, 1, None, None)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_close_of_the_calls_waits_for_a_call_that_is_being_counted(monkeypatch) -> None:
     endpoints = UnreachableEndpoints()
     calls = RolloutCalls(endpoints, rollout(), 1, PendingCalls())
@@ -306,7 +306,7 @@ def test_the_close_of_the_calls_waits_for_a_call_that_is_being_counted(monkeypat
     assert [call.summary.index for call in endpoints.calls] == [0]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_call_whose_writer_thread_does_not_start_is_kept_once_with_its_own_index(monkeypatch) -> None:
     endpoints = UnreachableEndpoints()
     pending = PendingCalls()
@@ -332,7 +332,7 @@ def test_a_call_whose_writer_thread_does_not_start_is_kept_once_with_its_own_ind
     assert (calls.submitted, pending.count) == (2, 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("route", "ending"), list(STREAMS))
 def test_a_stream_that_ends_before_its_terminal_event_is_a_failed_call_of_the_service(route, ending):
     calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
@@ -352,7 +352,7 @@ def test_a_stream_that_ends_before_its_terminal_event_is_a_failed_call_of_the_se
         )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_whose_inference_service_failed_its_last_call_gets_no_score_and_runs_again(tmp_path, monkeypatch):
     # The endpoint sends a call again after a 502; a short wait keeps those tries fast.
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
@@ -375,7 +375,7 @@ def test_a_rollout_whose_inference_service_failed_its_last_call_gets_no_score_an
     assert lab.runs == 3
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("reward", [None, float("nan"), float("inf")], ids=["none", "nan", "inf"])
 def test_a_trial_whose_verifier_gave_no_finite_reward_fails_as_a_failed_verifier_and_never_scores_0(tmp_path, reward):
     # The agent called the model and the trial ended with no error, but the verifier wrote no finite reward.
@@ -391,7 +391,7 @@ def test_a_trial_whose_verifier_gave_no_finite_reward_fails_as_a_failed_verifier
     assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": "verifier_failed"}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_oversized_integer_reward_does_not_break_the_verifier_failure_diagnostic(tmp_path):
     class OversizedRewardLab(CallingLab):
         async def run(self, task_path, agent, *, key, tags, overrides):
@@ -408,7 +408,7 @@ def test_an_oversized_integer_reward_does_not_break_the_verifier_failure_diagnos
     assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": "verifier_failed"}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_verifier_without_a_primary_reward_fails_as_verifier_failed_without_retry(tmp_path):
     class MultiRewardLab(CallingLab):
         async def run(self, task_path, agent, *, key, tags, overrides):
@@ -426,7 +426,7 @@ def test_a_verifier_without_a_primary_reward_fails_as_verifier_failed_without_re
     assert lab.runs == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rate_limited_call_is_sent_again_in_the_same_sandbox_and_the_rollout_scores(tmp_path, monkeypatch):
     monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", 0.01)
     busy = (429, {"error": {"message": "No deployments available for selected model"}}, {"Retry-After": "0"})
@@ -443,7 +443,7 @@ def test_a_rate_limited_call_is_sent_again_in_the_same_sandbox_and_the_rollout_s
     assert lab.statuses == [200] and kept_codes(worker, artifacts) == [(200, "payment_required")]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rate_limit_longer_than_a_call_can_wait_fails_the_rollout_once_and_sends_nothing_early(tmp_path):
     busy = (429, {"error": {"message": "concurrency limit"}}, {"Retry-After": "600"})
     lab = CallingLab(2, reward=0.0)
@@ -464,7 +464,7 @@ def test_a_rate_limit_longer_than_a_call_can_wait_fails_the_rollout_once_and_sen
     assert queue.read(EVALUATIONS_QUEUE, first.item_id()).state == "failed", "no automatic retry"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("spending_cap", [True, False])
 def test_a_403_fails_the_rollout_once_as_a_spending_cap_or_a_refusal_of_access(tmp_path, spending_cap):
     metadata = {"metadata": {"limit_source": "openrouter_workspace_budget"}} if spending_cap else {}
@@ -486,7 +486,7 @@ def test_a_403_fails_the_rollout_once_as_a_spending_cap_or_a_refusal_of_access(t
     assert (item.error, kept_codes(worker, artifacts)) == (ACCESS_ERROR.format(status=403), [(403, "access_denied")])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_moderation_403_refuses_no_access_and_fails_only_the_attempt(tmp_path):
     lab = CallingLab(1, reward=0.0)
     with scripted_provider([(403, MODERATED_403, {})]) as (url, bodies):
@@ -498,7 +498,7 @@ def test_a_moderation_403_refuses_no_access_and_fails_only_the_attempt(tmp_path)
     assert (item.state, item.attempt_count, kept_codes(worker, artifacts)) == ("queued", 1, [(403, None)])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_verifier_output_keeps_valid_calls_and_trajectories_and_skips_the_rest(tmp_path, monkeypatch):
     judge = tmp_path / "verifier" / "judge"
     judge.mkdir(parents=True)
@@ -533,7 +533,7 @@ def test_the_verifier_output_keeps_valid_calls_and_trajectories_and_skips_the_re
     assert verifier_output(tmp_path / "missing", rollout(), 1) == ([], [], 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_verifier_output_skips_json_that_python_cannot_read_or_convert(tmp_path):
     judge = tmp_path / "verifier" / "judge"
     judge.mkdir(parents=True)
@@ -544,7 +544,7 @@ def test_the_verifier_output_skips_json_that_python_cannot_read_or_convert(tmp_p
     assert (len(calls), trajectories, skipped) == (1, [], 3)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_verifier_output_skips_a_file_over_the_byte_limit(tmp_path, monkeypatch):
     judge = tmp_path / "verifier" / "judge"
     judge.mkdir(parents=True)
@@ -555,7 +555,7 @@ def test_the_verifier_output_skips_a_file_over_the_byte_limit(tmp_path, monkeypa
     assert (len(calls), trajectories, skipped) == (1, [], 1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_verifier_output_that_cannot_be_kept_is_logged_and_changes_nothing(tmp_path, caplog):
     judge = tmp_path / "verifier" / "judge"
     judge.mkdir(parents=True)
@@ -568,7 +568,7 @@ def test_a_verifier_output_that_cannot_be_kept_is_logged_and_changes_nothing(tmp
     assert "could not keep verifier call 0 of rollout evaluation_rollout:e1:00002:00000" in caplog.text
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("event", "error"), [("lease_lost", WorkLeaseLostError), ("stopped", WorkerStoppedError)])
 def test_a_running_trial_is_cancelled_once_the_worker_loses_the_rollout_or_stops(monkeypatch, event, error):
     monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
@@ -594,7 +594,7 @@ def test_a_running_trial_is_cancelled_once_the_worker_loses_the_rollout_or_stops
     asyncio.run(check_cancellation())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("lease_lost", [False, True])
 def test_work_that_ended_before_the_stop_keeps_its_result_unless_the_lease_is_lost(lease_lost):
     lost, stopped = threading.Event(), threading.Event()
@@ -614,7 +614,7 @@ def test_work_that_ended_before_the_stop_keeps_its_result_unless_the_lease_is_lo
         assert asyncio.run(held()) == "scored"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_template_item_waits_again_for_a_template_that_found_no_free_builder(monkeypatch, tmp_path):
     pytest.importorskip("e2b")
     monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_FIRST_RETRY_S", 0.01)
@@ -631,7 +631,7 @@ def test_a_template_item_waits_again_for_a_template_that_found_no_free_builder(m
     assert builds.paths == [endpoints.task_directory(value)] * 2
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_template_item_builds_from_the_stored_files_not_the_trials_view(monkeypatch, tmp_path):
     pytest.importorskip("e2b")
 
@@ -655,7 +655,7 @@ def test_a_template_item_builds_from_the_stored_files_not_the_trials_view(monkey
     assert builds.paths == [endpoints.task_directory(value)]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("outcome", "message"),
     [
@@ -677,7 +677,7 @@ def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monke
     assert item.state == "queued" and message in str(item.error)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("behavior", DEADLINE_BEHAVIORS)
 def test_a_template_attempt_stops_at_its_deadline(monkeypatch, tmp_path, behavior):
     monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.3)
@@ -694,7 +694,7 @@ def test_a_template_attempt_stops_at_its_deadline(monkeypatch, tmp_path, behavio
     assert builder.cancelled.is_set() == (behavior != "busy")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_expired_task_lookup_starts_no_template_build(tmp_path, monkeypatch):
     monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.02)
     endpoints = OpenEndpoints(tmp_path)
@@ -717,7 +717,7 @@ def test_an_expired_task_lookup_starts_no_template_build(tmp_path, monkeypatch):
     assert builder.builds == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("queued_owner", "record_owner", "error"),
     [
@@ -749,7 +749,7 @@ def test_a_template_item_builds_for_the_owner_of_the_scenarios_record_and_never_
     assert error in str(item.error)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_pinned_rollout_refuses_a_mismatched_resolution(tmp_path):
     class WrongVersionEndpoints(OwnedEndpoints):
         def task_version(self, rollout):
@@ -762,7 +762,7 @@ def test_a_pinned_rollout_refuses_a_mismatched_resolution(tmp_path):
         worker.score(value, threading.Event(), 1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("pinned", [False, True])
 @pytest.mark.parametrize("resolver", ["base", "explicit"])
 def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolver):
@@ -827,7 +827,7 @@ def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolv
         worker.score(replace(value, requires_prepared_templates=True), threading.Event(), 1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("template_error", "reason"),
     [
@@ -855,7 +855,7 @@ def test_a_rollout_that_requires_prepared_templates_runs_no_trial_without_them(t
     assert preparer.events == [], "an attempt that cannot run opens no preparation"
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_rollout_attempt_message_validates_invariants_and_round_trips() -> None:
     from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
     from reef.core.work.evaluation import (
@@ -923,7 +923,7 @@ def test_rollout_attempt_message_validates_invariants_and_round_trips() -> None:
         parse_rollout_attempts({"01": deferred_attempt.to_json()}, max_attempt=2)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_rollout_worker_records_attempt_outcomes_in_metadata(tmp_path: Path) -> None:
     from tests.support.rollout_worker import SandboxErrorLab
 
@@ -994,7 +994,7 @@ def test_rollout_worker_records_attempt_outcomes_in_metadata(tmp_path: Path) -> 
     assert all(rec.started_at is not None and rec.ended_at is not None for rec in recorded.values())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("raw_error", "expected"),
     [
@@ -1060,7 +1060,7 @@ def test_rollout_worker_sanitizes_surrogate_errors_in_item_and_attempts_metadata
         ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("raw_reason", ["   \n ", ""])
 def test_rollout_worker_hand_back_replaces_blank_reason_consistently(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, raw_reason: str

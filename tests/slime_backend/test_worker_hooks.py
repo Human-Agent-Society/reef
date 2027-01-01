@@ -95,7 +95,7 @@ def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.M
     assert model.loss_function is wrapped_loss
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_metric_and_rollout_logging_hooks_keep_reef_fields_local(monkeypatch: pytest.MonkeyPatch) -> None:
     logged: list[object] = []
     logging_utils = _stub_module(
@@ -245,7 +245,7 @@ def test_critic_hf_bootstrap_keeps_the_new_value_head_bias_local(monkeypatch: py
     assert plain.load_model_hf_weights is load_model_hf_weights
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_lora_hf_bootstrap_loads_wrapped_base_and_skips_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
     parameter = torch.nn.Parameter(torch.zeros(1))
     named = [

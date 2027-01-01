@@ -117,7 +117,7 @@ def stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     return _load("skill_stream_run", EXAMPLE / "run.py")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_stage_runs_the_recipe_with_the_settings_of_the_experiment(
     stream, skills, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -156,7 +156,7 @@ def test_stage_ignores_incomplete_exports_and_resumes_at_the_highest_numeric_ste
         assert stream.latest_export(tmp_path) == exports / str(latest)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_recipe_starts_once_on_the_stage_s_scenario(stream, monkeypatch: pytest.MonkeyPatch) -> None:
     commands = []
     states: list[str] = []
@@ -181,7 +181,7 @@ def test_the_recipe_starts_once_on_the_stage_s_scenario(stream, monkeypatch: pyt
     assert commands[-1][4:6] == ["recipe", "run"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_rounds_of_the_stack_reach_docker_and_reef(
     stream, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -269,7 +269,7 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         del sys.modules[name]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("state", "training", "message", "stages"),
     [
@@ -366,7 +366,7 @@ def test_skill_stream_environment_scripts_match_between_tasks() -> None:
         compile(sources.pop(), filename, "exec")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_ask_retries_transient_errors_with_backoff_and_raises_on_non_transient(
     skills, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -418,7 +418,7 @@ def test_ask_retries_transient_errors_with_backoff_and_raises_on_non_transient(
     assert down.calls == skills.ASK_ATTEMPTS and sleeps == [0.5, 1.0, 2.0]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_judge_returns_503_on_scoring_error_and_stage_retries_or_fails(
     skills, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -492,7 +492,7 @@ def test_judge_returns_503_on_scoring_error_and_stage_retries_or_fails(
         verifier_server.server_close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("task", ["science", "tooluse"])
 def test_judge_deduplicates_retried_submit_and_stage_retries_dropped_response(
     skills, task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -588,7 +588,7 @@ def test_judge_deduplicates_retried_submit_and_stage_retries_dropped_response(
         verifier_server.server_close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_last_try_before_the_stage_is_at_the_deadline(harness, monkeypatch: pytest.MonkeyPatch) -> None:
     recipe_run = importlib.import_module("_skill_stream_harness.recipe_run")
     clock = [0.0]

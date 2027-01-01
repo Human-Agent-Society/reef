@@ -199,7 +199,7 @@ REFUSED_REPLIES = {
 }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("text", "holds"), SOUND_REPLIES.values(), ids=SOUND_REPLIES)
 def test_a_sound_reply_becomes_a_harbor_task(
     text: str, holds: dict[str, str], designer_module: ModuleType, tmp_path: Path
@@ -240,7 +240,7 @@ def test_two_tasks_with_one_content_hash_differ_only_in_the_hint(designer_module
         distinct.add(digest)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: ModuleType) -> None:
     def errors(dockerfile: str) -> str:
         with pytest.raises(designer_module.ReplyRefusedError) as refused:
@@ -253,7 +253,7 @@ def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: Module
     assert "needs FROM" in errors("RUN apt-get install tmux \\\nFROM ubuntu:24.04\n")
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_the_block_of_a_reply_is_the_one_that_a_single_pattern_finds(designer_module: ModuleType) -> None:
     # One pattern can find the block in one search, but its time grows with the square of the reply.
     block = re.compile(
@@ -296,7 +296,7 @@ HOSTILE_REPLIES = {
 }
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("text", HOSTILE_REPLIES.values(), ids=HOSTILE_REPLIES)
 def test_the_parse_of_a_long_reply_takes_little_time(text: str, designer_module: ModuleType) -> None:
     began = time.process_time()
@@ -1088,7 +1088,7 @@ def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
     assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_example_trains_and_plays_with_one_agent() -> None:
     config = json.loads((EXAMPLE / "config.json").read_text())
     rollout = config["job_parameters"]["rollout"]

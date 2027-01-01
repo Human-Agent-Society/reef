@@ -21,7 +21,7 @@ from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import hf_arch
 from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 from reef.train.slime_backend.reef_adapters.startup import job_runtime_env, stamp_loss_family_reference
 
-pytestmark = pytest.mark.property
+pytestmark = pytest.mark.unit
 
 
 # Fixes: 540e47c8a

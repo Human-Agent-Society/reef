@@ -77,7 +77,7 @@ def render(manifest: Path, output: Path, **settings: object) -> RoutingSnapshot:
     return generate(manifest, output, ManagedRoutingRender(policy, "test-routing", "test-owner", "test-generation"))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_each_scenario_becomes_a_native_recipe_behind_a_private_entrypoint(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
@@ -142,7 +142,7 @@ def test_private_entrypoint_prefix_is_reserved_case_insensitively_for_every_sele
             RoutingSnapshot.from_mapping(manifest)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_one_container_publishes_only_the_router_http_api_on_loopback(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
@@ -206,7 +206,7 @@ def test_one_container_publishes_only_the_router_http_api_on_loopback(
     assert services["api"]["routing_preview"] == {"request_timeout_seconds": 7, "max_concurrency": 48}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_snapshot_tracks_router_settings_but_not_the_output_directory(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
@@ -230,7 +230,7 @@ def without_image(manifest: Path) -> Path:
     return manifest
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("named", [True, False])
 def test_a_generation_runs_the_named_image_or_the_one_resolved_for_a_source_without_one(
     deployment_manifest: Path, tmp_path: Path, named: bool
@@ -259,7 +259,7 @@ QWEN_EXAMPLE = Path(__file__).resolve().parents[2] / "tutorials/semantic-router/
 NAMED_IMAGE = "example/router@sha256:" + "a" * 64
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("image", [None, NAMED_IMAGE, RESOLVED_IMAGE])
 def test_the_qwen_check_expects_the_versions_that_its_generation_renders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image: str | None
@@ -300,7 +300,7 @@ def test_the_qwen_check_expects_the_versions_that_its_generation_renders(
         )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_image_build_timeout_bounds_preparation_only_and_leaves_the_generation_unchanged(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
@@ -313,7 +313,7 @@ def test_the_image_build_timeout_bounds_preparation_only_and_leaves_the_generati
     ).read_text()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_source_without_an_image_renders_only_with_a_resolved_one(deployment_manifest: Path, tmp_path: Path) -> None:
     source = without_image(deployment_manifest)
     with pytest.raises(ValueError, match="no image was resolved"):
@@ -325,7 +325,7 @@ def test_a_source_without_an_image_renders_only_with_a_resolved_one(deployment_m
             ManagedRoutingRender(policy, "test-routing", "owner", "generation", image)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_external_router_needs_a_named_image_and_reef_never_builds_one(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
@@ -337,7 +337,7 @@ def test_an_external_router_needs_a_named_image_and_reef_never_builds_one(
     assert not (tmp_path / "omitted.yaml").exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_renderer_does_not_follow_output_symlinks(deployment_manifest: Path, tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -383,7 +383,7 @@ def policy_manifest(path: Path, classifier: dict[str, object] | None, **domain_r
     return path
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("code_rule_name", ["math_request", "algebra_request"])
 def test_keyword_options_and_domain_rules_become_native_signals_in_rule_order(
     tmp_path: Path, code_rule_name: str
@@ -462,7 +462,7 @@ def test_keyword_options_and_domain_rules_become_native_signals_in_rule_order(
     assert RoutingSnapshot.load(output / "manifest.yaml").domain_classifier == snapshot.domain_classifier
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_classifier_mount_paths_keep_literal_dollars_for_compose(tmp_path: Path) -> None:
     classifier = write_domain_classifier(tmp_path / "${REEF_TEST_COMPONENT}-$literal")
     output = tmp_path / "generated"
@@ -475,7 +475,7 @@ def test_classifier_mount_paths_keep_literal_dollars_for_compose(tmp_path: Path)
         assert volume["source"] == f"{classifier['model_directory']}/{name}".replace("$", "$$")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_manifest_without_a_classifier_keeps_every_learned_module_disabled(tmp_path: Path) -> None:
     output = tmp_path / "generated"
     render(policy_manifest(tmp_path / "manifest.json", None), output)
@@ -518,7 +518,7 @@ def break_classifier(directory: Path, fault: str, classifier: dict[str, object])
     return {**classifier, "files": files}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("fault", "message"),
     [
@@ -543,7 +543,7 @@ def test_classifier_files_are_checked_on_the_host_before_any_file_is_written(
     assert not output.exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("labels", "mapping_labels", "rule", "message"),
     [
@@ -676,7 +676,7 @@ def test_directly_made_routing_values_keep_their_definitions() -> None:
                 ManagedRoutingRender(policy, deployment, owner, generation)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("named", [True, False])
 def test_the_documented_validate_command_reads_a_public_configuration_without_docker(
     deployment_manifest: Path,
@@ -741,7 +741,7 @@ def routed_reef_yaml(script: Path) -> str:
     return "\n".join(lines[start : lines.index("YAML", start) + 1]) + "\n"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("script", ["qwen2.5/run.sh", "opd/run.sh"])
 def test_the_routed_reef_yaml_of_each_tutorial_passes_the_validate_command(
     deployment_manifest: Path,
@@ -787,7 +787,7 @@ def test_the_routed_reef_yaml_of_each_tutorial_passes_the_validate_command(
     assert json.loads(capsys.readouterr().out)["valid"] is True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_validate_checks_a_source_without_an_image_as_fully_as_a_render(tmp_path: Path) -> None:
     classifier = write_domain_classifier(tmp_path / "vela-domain")
     manifest = policy_manifest(tmp_path / "manifest.json", classifier)

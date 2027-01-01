@@ -122,7 +122,7 @@ def test_a_test_records_a_saved_rollout_and_asks_whether_a_job_continues_it(tmp_
         continues_rollout(save, None, None)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_tools_take_the_export_template_of_the_process(tmp_path: Path) -> None:
     from reef.testing.slime import complete_rollout, continues_rollout
 
@@ -135,7 +135,7 @@ def test_the_tools_take_the_export_template_of_the_process(tmp_path: Path) -> No
     assert continues_rollout(save, 3, None, export_template=template) is True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("samples,updates", [(0, 0), (49, 4)])
 def test_weights_only_progress_round_trips_separately_from_weights(tmp_path, samples, updates):
     from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState

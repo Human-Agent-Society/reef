@@ -33,7 +33,7 @@ def evaluation(*values: float) -> PolicyEvaluation:
     return PolicyEvaluation(PolicyHarness("terminus-2"), PolicyModel("m"), scores)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_built_in_rules_activate_always_never_or_after_an_evaluation_that_passes() -> None:
     weights = MadeArtifact("weights")
     assert build_activation_rule(None).activates(weights), "always is the default"
@@ -50,7 +50,7 @@ def test_the_built_in_rules_activate_always_never_or_after_an_evaluation_that_pa
     assert not AlwaysActivate().activates_evaluated("a1", evaluation(1.0))
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_decided_outcome_agrees_with_the_final_mean_when_the_sum_overflows() -> None:
     rule = EvaluatedActivation(1e308)
     for score, decision in ((1e308, "pass"), (-1e308, "fail")):
@@ -124,7 +124,7 @@ def test_an_evaluated_rule_without_a_scored_share_keeps_its_one_argument_form() 
                 assert rule.activates_evaluated("a1", evaluation(value)) == (value >= mean)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rule_that_reads_scores_decides_in_activates_evaluated() -> None:
     # Control never asks the accepts of an activation rule, so such a rule evaluates each version and serves none.
     with pytest.raises(PluginConfigError, match=r"AcceptsOnlyRule activates no version after its evaluation"):

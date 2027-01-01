@@ -149,7 +149,7 @@ def slime_modules(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     return common
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_global_named_backup_is_rekeyed_to_its_own_backup_tensors(slime_modules: types.ModuleType) -> None:
     from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_backup_to_vp_stages
 
@@ -202,7 +202,7 @@ def test_rekey_detects_weight_loss_and_permutations_anywhere_in_the_pipeline(sli
     assert all(repaired[local] is backup[key] for local, key in EXPECTED_BACKUP_NAMES.items())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_iterator_caches_rekey_table_and_name_resolver_across_exports(
     slime_modules: types.ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:

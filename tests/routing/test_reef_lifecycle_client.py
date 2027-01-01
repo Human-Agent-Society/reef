@@ -172,7 +172,7 @@ def client_for(path: Path, *, timeout_seconds: float = 0.2, open_timeout_seconds
     return RecordingClient(path, timeout_seconds=timeout_seconds, open_timeout_seconds=open_timeout_seconds)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("action", [None, "close"])
 def test_a_reply_that_times_out_is_requested_again_with_the_same_bytes_and_applied_once(action: str | None) -> None:
     child = SlowChild([5.0])
@@ -187,7 +187,7 @@ def test_a_reply_that_times_out_is_requested_again_with_the_same_bytes_and_appli
     assert child.applied == ([] if action is None else [1])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_persistent_timeouts_end_after_three_attempts_of_the_ordinary_allowance() -> None:
     child = SlowChild([1.0, 1.0, 1.0])
     with serving(child) as path:
@@ -203,7 +203,7 @@ def test_persistent_timeouts_end_after_three_attempts_of_the_ordinary_allowance(
     assert elapsed >= 0.6
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("reply", "failure", "retryable"),
     [({"reply": False}, "request failed", True), ({"reply_body": b"not json"}, "not a lifecycle status", False)],
@@ -252,7 +252,7 @@ def test_invalid_child_replies_do_not_retry_or_poison_the_next_revision() -> Non
         assert child.applied == list(range(1, len(malformed) + 2))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("protocol", ["HTTP/1.0", "HTTP/1.1"])
 def test_each_attempt_whose_body_times_out_closes_its_reply_and_the_retries_end_at_the_callers_deadline(
     protocol: str,
@@ -275,7 +275,7 @@ def test_each_attempt_whose_body_times_out_closes_its_reply_and_the_retries_end_
     assert max(client.attempt_ends) <= deadline <= ended
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_each_blocking_step_gets_only_the_time_left_before_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     now = 100.0
     monkeypatch.setattr(client_module, "time", SimpleNamespace(monotonic=lambda: now))
@@ -293,7 +293,7 @@ def test_each_blocking_step_gets_only_the_time_left_before_the_deadline(monkeypa
                 connection.limit_next_step()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_callers_deadline_ends_the_attempts_and_is_the_opens_deadline() -> None:
     child = SlowChild([1.0, 1.0, 1.0])
     with serving(child) as path:
@@ -312,14 +312,14 @@ def test_a_callers_deadline_ends_the_attempts_and_is_the_opens_deadline() -> Non
     assert json.loads(body)["open_deadline_monotonic"] == deadline
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_reply_within_the_callers_deadline_is_accepted() -> None:
     child = SlowChild([0.05])
     with serving(child) as path:
         assert client_for(path).request("close", deadline=time.monotonic() + 1).control_revision == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("action", ["open", "abort_policy"])
 def test_an_open_carries_the_end_of_its_first_attempt_and_every_retry_reuses_it(action: str) -> None:
     child = SlowChild([5.0])
@@ -336,7 +336,7 @@ def test_an_open_carries_the_end_of_its_first_attempt_and_every_retry_reuses_it(
     assert child.applied == [1]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("status", "retryable"), [(200, None), (302, False), (409, True), (503, True)])
 def test_control_uses_its_socket_ignores_proxies_and_never_follows_redirects(
     monkeypatch: pytest.MonkeyPatch, status: int, retryable: bool | None
@@ -387,7 +387,7 @@ def test_control_uses_its_socket_ignores_proxies_and_never_follows_redirects(
             worker.join()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("late_step", ["on_time", "exchange", "decode"])
 def test_a_candidate_check_confirmed_after_its_deadline_rejects_the_update(
     monkeypatch: pytest.MonkeyPatch, late_step: str
@@ -558,7 +558,7 @@ def test_a_deadline_that_already_passed_is_a_timeout_not_an_invalid_connection(
             assert connection.connected_socket is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_lifecycle_client_reuses_keep_alive_reconnects_once_on_stale_get_and_closes() -> None:
     connections_opened = 0
     requests_served = 0

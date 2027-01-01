@@ -38,7 +38,7 @@ def last_line(text: str) -> str:
     return text.strip().rsplit("\n", 1)[-1]
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("program", PROGRAMS.values(), ids=PROGRAMS)
 def test_a_program_ends_as_in_a_new_interpreter(program: str, tmp_path: Path) -> None:
     env = {"PATH": os.environ["PATH"], "PYTHONPATH": os.environ.get("PYTHONPATH", ""), "GIVEN": "a"}
@@ -50,7 +50,7 @@ def test_a_program_ends_as_in_a_new_interpreter(program: str, tmp_path: Path) ->
         assert last_line(ours.stderr) == last_line(theirs.stderr)
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("script", SCRIPTS)
 def test_a_recipe_script_imports_what_it_needs(script: str) -> None:
     # Outside a round, each script ends with an error that names what Reef sets.
@@ -77,7 +77,7 @@ def test_consecutive_scripts_have_isolated_modules_and_different_hash_seeds() ->
         previous = seed
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_a_script_that_does_not_end_is_killed() -> None:
     program = "import time\nprint('began', flush=True)\nwhile True:\n    time.sleep(1)"
     with pytest.raises(subprocess.TimeoutExpired) as late:
@@ -86,7 +86,7 @@ def test_a_script_that_does_not_end_is_killed() -> None:
     assert run_script(["-c", "print(1)"], env=dict(os.environ), timeout=30).stdout == "1\n"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_a_server_that_ended_is_replaced() -> None:
     def scripts() -> list[str]:
         return [run_script(["-c", "print(1)"], env=dict(os.environ), timeout=30).stdout for _ in range(2)]
@@ -97,7 +97,7 @@ def test_a_server_that_ended_is_replaced() -> None:
     assert scripts() == ["1\n", "1\n"]
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_sitecustomize_of_a_path_that_a_test_adds_runs_first(tmp_path: Path) -> None:
     (tmp_path / "sitecustomize.py").write_text("import json\njson.dumps = lambda value: 'patched'\n")
     env = {**os.environ, "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
@@ -106,7 +106,7 @@ def test_the_sitecustomize_of_a_path_that_a_test_adds_runs_first(tmp_path: Path)
     assert ours.stdout == in_interpreter(["-c", program], env).stdout == f"patched {tmp_path}\n"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_a_path_that_a_test_sets_for_its_own_process_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run_script(["-c", ""], env=dict(os.environ), timeout=30)
     (tmp_path / "only_of_this_test.py").write_text("value = 7\n")

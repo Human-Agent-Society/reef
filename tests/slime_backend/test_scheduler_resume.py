@@ -92,7 +92,7 @@ def test_confirmed_progress_restores_every_partial_batch_and_signed_scheduler_ad
         uninterrupted.step(1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("value", [b"", b"-1", b"3.5", b"1\n2", b" 4", b"\xff"])
 def test_malformed_counts_do_not_select_the_legacy_estimate(tmp_path, value):
     iteration = tmp_path / "iter_0000003"
@@ -104,7 +104,7 @@ def test_malformed_counts_do_not_select_the_legacy_estimate(tmp_path, value):
     assert scheduler.num_steps == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("source", ["legacy", "critic_init", "finetune", "stateless", "native"])
 def test_optimizer_resume_leaves_other_schedules_untouched(tmp_path, source):
     iteration = tmp_path / "iter_0000003"

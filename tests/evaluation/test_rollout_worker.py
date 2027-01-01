@@ -188,7 +188,7 @@ def test_the_trial_observer_reads_a_failed_trial_and_its_failure_changes_nothing
     assert (failed in caplog.text) == failing
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("has_lab", [True, False])
 def test_a_deployment_prepares_the_harness_and_the_lab_of_an_attempt(tmp_path, has_lab):
     trials: list[tuple[object, str, TaskLab]] = []
@@ -240,7 +240,7 @@ def test_a_deployment_prepares_the_harness_and_the_lab_of_an_attempt(tmp_path, h
         PreparedRollout(rollout().to_json())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_preparation_is_open_from_before_the_task_hold_until_after_the_score(tmp_path):
     prepared_agent = {"name": "prepared", "kwargs": {"api_base": "{base_url}/v1"}}
     preparer = RecordingPreparer({"agent": prepared_agent})
@@ -277,7 +277,7 @@ def test_the_preparation_is_open_from_before_the_task_hold_until_after_the_score
     assert not PREPARATION_OPEN.get()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("ending", ["failed-trial", "no-capacity", "lost-lease"])
 def test_the_preparation_closes_once_when_its_trial_gives_no_score(tmp_path, monkeypatch, ending):
     monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
@@ -306,7 +306,7 @@ def test_the_preparation_closes_once_when_its_trial_gives_no_score(tmp_path, mon
     assert preparer.events == [("open", rollout(), 1), ("trial", "x", True), "close"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("owner", "step"), [(OpenEndpoints, "held_task_version"), (RecordedPreparation, "wrap_lab")])
 def test_the_preparation_closes_once_when_a_step_before_the_trial_fails(tmp_path, monkeypatch, owner, step):
     monkeypatch.setattr(owner, step, Mock(side_effect=OSError("the step failed")))
@@ -323,7 +323,7 @@ def test_the_preparation_closes_once_when_a_step_before_the_trial_fails(tmp_path
     assert preparer.events == [("open", rollout(), 1), "close"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("raised", "state", "error", "given_back"),
     [
@@ -353,7 +353,7 @@ def test_the_error_of_an_opening_preparation_decides_whether_its_rollout_fails_w
     assert FAILURE_CAUSE_METADATA not in item.metadata
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_error_of_a_closing_preparation_replaces_a_wait_for_capacity(tmp_path):
     queue = memory_coordination().work_queue
     add_rollout(queue, rollout())
@@ -371,7 +371,7 @@ def test_an_error_of_a_closing_preparation_replaces_a_wait_for_capacity(tmp_path
     assert (item.attempt_count, item.stopped_attempt_count, item.deferred_attempt_count) == (1, 0, 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "changes",
     [
@@ -400,7 +400,7 @@ def test_a_preparer_that_changes_more_than_the_harness_fails_the_rollout_for_goo
     assert list(tmp_path.iterdir()) == [], "the worker resolved the task or ran a trial"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_preparer_that_changes_the_selection_in_place_fails_the_rollout_for_good(tmp_path):
     class SelectionEditor(RolloutPreparer):
         """A test preparer, with no state, for a rollout whose ``selection`` maps ``"weights"`` to a mapping with the
@@ -422,7 +422,7 @@ def test_a_preparer_that_changes_the_selection_in_place_fails_the_rollout_for_go
         worker.score(replace(rollout(), selection={"weights": {"model": "a"}}), threading.Event(), 1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_preparer_that_gives_1_for_a_true_serving_setting_fails_the_rollout_for_good(tmp_path):
     queued = replace(rollout(), serving_config={"dedicated_evaluation": True})
     preparer = RecordingPreparer({"serving_config": {"dedicated_evaluation": 1}})
@@ -438,7 +438,7 @@ def test_a_preparer_that_gives_1_for_a_true_serving_setting_fails_the_rollout_fo
         worker.score(queued, threading.Event(), 1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_error_of_a_closing_preparation_replaces_a_score(tmp_path):
     trials: list[tuple[int, str]] = []
 
@@ -462,7 +462,7 @@ def test_an_error_of_a_closing_preparation_replaces_a_score(tmp_path):
     assert trials == [(1, "")] and preparer.events[-1] == "close"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("close_error", [ItemDeferredError("no license"), asyncio.CancelledError("no license")])
 def test_a_closing_preparation_that_asks_to_wait_fails_its_scored_attempt(tmp_path, close_error):
     queue = memory_coordination().work_queue
@@ -484,7 +484,7 @@ def test_a_closing_preparation_that_asks_to_wait_fails_its_scored_attempt(tmp_pa
     assert (item.attempt_count, item.deferred_attempt_count) == (1, 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_cancellation_of_wrap_lab_fails_the_attempt(tmp_path):
     class CancelledWrap(PreparedRollout):
         def wrap_lab(self, lab: TaskLab) -> TaskLab:
@@ -510,7 +510,7 @@ def test_a_cancellation_of_wrap_lab_fails_the_attempt(tmp_path):
     assert item.error == "ReefError: the rollout preparation was cancelled while it wrapped the lab"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_attempt_keeps_its_cause_when_its_preparation_fails_to_close(tmp_path):
     preparer = RecordingPreparer(
         {"agent": {"name": "prepared"}, "task_name": "other"}, close_error=RuntimeError("the cleanup failed")
@@ -531,7 +531,7 @@ def test_a_failed_attempt_keeps_its_cause_when_its_preparation_fails_to_close(tm
     assert isinstance(caught.value.__cause__, LookupError)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_prepared_harness_keeps_the_calls_and_the_payload_on_the_queued_rollout(tmp_path):
     preparer = RecordingPreparer({"agent": {"name": "prepared", "kwargs": {"api_base": "{base_url}/v1"}}})
     with scripted_provider([ANSWER]) as (url, _):
@@ -624,7 +624,7 @@ def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_oth
         assert other.error == "ReefError: the rollout reached no model: the sandbox did not start"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_that_its_worker_lost_is_not_parked(tmp_path):
     queue = memory_coordination().work_queue
     value = rollout()
@@ -640,7 +640,7 @@ def test_a_rollout_that_its_worker_lost_is_not_parked(tmp_path):
     assert not cancelled.metadata.get(RETRY_WAIT_METADATA)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("exception_type", "state", "error", "given_back"),
     [
@@ -685,7 +685,7 @@ def test_the_error_that_ended_a_trial_decides_whether_its_rollout_waits_fails_or
     assert item.metadata.get(FAILURE_CAUSE_METADATA) == expected
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failure_cause_holds_only_when_its_attempt_ends_the_rollout(tmp_path):
     queue = memory_coordination().work_queue
     value = rollout()
@@ -714,7 +714,7 @@ def test_a_failure_cause_holds_only_when_its_attempt_ends_the_rollout(tmp_path):
     assert rollout_failure_cause(item) == "worker_lost"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_that_called_the_model_and_whose_verifier_failed_finishes_with_its_reason(tmp_path):
     queue = memory_coordination().work_queue
     value = replace(rollout(), agent={"name": "x", "kwargs": {"api_base": "{base_url}/v1"}})
@@ -736,7 +736,7 @@ def test_a_rollout_that_called_the_model_and_whose_verifier_failed_finishes_with
     assert rollout_failure_cause(item) == "verifier_failed"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_that_called_the_model_and_failed_for_another_reason_runs_again_with_its_cause(tmp_path):
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
     value = replace(rollout(), agent={"name": "x", "kwargs": {"api_base": "{base_url}/v1"}})
@@ -755,7 +755,7 @@ def test_a_rollout_that_called_the_model_and_failed_for_another_reason_runs_agai
     assert rollout_failure_cause(item) == "harness_error"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_scored_rollout_whose_agent_ran_out_of_time_keeps_the_class_of_the_error(tmp_path):
     queue = memory_coordination().work_queue
     value = replace(rollout(), agent={"name": "x", "kwargs": {"api_base": "{base_url}/v1"}})
@@ -775,7 +775,7 @@ def test_a_scored_rollout_whose_agent_ran_out_of_time_keeps_the_class_of_the_err
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_calls_of_a_rollout_count_the_replies_that_the_token_limit_cut_short(tmp_path):
     calls = RolloutCalls(OpenEndpoints(tmp_path), rollout(), 1, PendingCalls())
     try:
@@ -797,7 +797,7 @@ def test_the_calls_of_a_rollout_count_the_replies_that_the_token_limit_cut_short
     assert (calls.submitted, calls.truncated) == (6, 4)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("exception_type", "state", "error", "given_back"),
     [
@@ -827,7 +827,7 @@ def test_a_rollout_whose_verifier_sandbox_was_refused_gets_no_score(
     assert item.metadata.get(FAILURE_CAUSE_METADATA) == cause
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_that_cannot_reach_its_candidate_is_retried_then_fails():
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
     value = rollout()
@@ -842,7 +842,7 @@ def test_a_rollout_that_cannot_reach_its_candidate_is_retried_then_fails():
     assert worker.run_once() is False
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_rollouts_of_one_candidate_ask_inference_to_serve_it_one_at_a_time():
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
     worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
@@ -861,7 +861,7 @@ def test_the_rollouts_of_one_candidate_ask_inference_to_serve_it_one_at_a_time()
         assert [wait.result(5) for wait in waits] == [served, served]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dedicated_evaluations_do_not_block_each_other_or_shared_serving():
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
     worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
@@ -889,7 +889,7 @@ def test_dedicated_evaluations_do_not_block_each_other_or_shared_serving():
             lease_lost.set()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_that_stops_waiting_for_its_candidate_cancels_its_serve_item():
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
     worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
@@ -906,7 +906,7 @@ def test_a_rollout_that_stops_waiting_for_its_candidate_cancels_its_serve_item()
     assert queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND]) is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "cancel_error", [None, OperationalError("cancel", {}, OSError("disconnected")), ValueError("bad cancel")]
 )
@@ -1011,7 +1011,7 @@ def test_a_reply_summary_reads_each_model_api_dialect(path, reply, expected):
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_captured_call_becomes_an_evaluation_call_and_a_failed_one_keeps_its_error_body():
     answered = evaluation_call(
         turn("/v1/chat/completions", 200, {"choices": [{"finish_reason": "stop"}]}), rollout(repeat=1), 2, 5
@@ -1045,7 +1045,7 @@ def test_a_captured_call_becomes_an_evaluation_call_and_a_failed_one_keeps_its_e
         assert (kept.summary.status, kept.summary.finish_reason, kept.response) == (status, None, None)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_rollout_calls_number_the_calls_in_order_and_a_refused_call_does_not_stop_the_rollout(caplog):
     endpoints = UnreachableEndpoints(refused_index=1)
     pending = PendingCalls()
@@ -1062,7 +1062,7 @@ def test_rollout_calls_number_the_calls_in_order_and_a_refused_call_does_not_sto
     assert "could not keep call 1 of rollout evaluation_rollout:e1:00002:00000" in caplog.text
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_ends_before_the_store_keeps_its_calls_and_the_stop_waits_for_them(monkeypatch):
     endpoints, pending = HeldEndpoints(), PendingCalls()
     calls = RolloutCalls(endpoints, rollout(), 1, pending)
@@ -1091,7 +1091,7 @@ def test_a_rollout_ends_before_the_store_keeps_its_calls_and_the_stop_waits_for_
     assert (calls.submitted, pending.count) == (3, 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_stopping_worker_returns_once_the_store_keeps_its_last_call():
     worker = ServedWorker(memory_coordination().work_queue, UnreachableEndpoints(), worker_id="w")
     worker.pending_calls.add()
@@ -1104,7 +1104,7 @@ def test_a_stopping_worker_returns_once_the_store_keeps_its_last_call():
     assert not stopping.is_alive()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_drain_is_true_only_once_the_store_write_of_each_call_ended():
     worker = ServedWorker(memory_coordination().work_queue, UnreachableEndpoints(), worker_id="w")
     worker.pending_calls.add()
@@ -1114,7 +1114,7 @@ def test_a_drain_is_true_only_once_the_store_write_of_each_call_ended():
     worker.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_count_of_agent_calls_is_complete_when_the_store_keeps_each_counted_call():
     def ended(counts: object) -> WorkItem:
         value = rollout()
@@ -1128,7 +1128,7 @@ def test_the_count_of_agent_calls_is_complete_when_the_store_keeps_each_counted_
         assert agent_calls_kept(ended(counts), {})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("status", "response", "refusal"),
     [
@@ -1152,7 +1152,7 @@ def test_rollout_calls_read_each_refusal_and_a_later_answer_clears_only_a_rate_l
     assert (calls.all_refusals.last, calls.last_call_refusal) == (kept, None)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_trial_after_a_402_fails_its_rollout_once_and_spares_the_other_rollouts(tmp_path):
     # The second call gets a gateway's 402; the other rollout's calls, and those of the retry, are answered.
     lab = CallingLab(2, reward=0.0)
@@ -1180,7 +1180,7 @@ def test_a_failed_trial_after_a_402_fails_its_rollout_once_and_spares_the_other_
         )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("replies", [[ANSWER, WRAPPED_402], [WRAPPED_402]])
 def test_a_refused_last_call_fails_the_rollout_even_without_an_agent_error(tmp_path, replies):
     # Each trial exits with no agent error (as OpenCode does on HTTP 402/429), and its verifier writes a reward.
@@ -1275,7 +1275,7 @@ def test_harbor_item_rejects_unbound_agents_and_unsupported_options(data: bytes)
         artifact_agent(data)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_verifier_output_keeps_a_call_whose_text_holds_a_line_separator(tmp_path):
     """JSON leaves U+2028 and similar separators unescaped in a string: such a call is still one line."""
     judge = tmp_path / "verifier" / "judge"

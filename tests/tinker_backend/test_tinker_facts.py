@@ -75,7 +75,7 @@ def assert_same_answers(
     assert all(mine == theirs for mine, theirs in answers)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("options", "service"), [({"lora_rank": 8}, None), ({"lora_rank": 32, "base_url": SPINDLE}, SPINDLE)]
 )
@@ -121,7 +121,7 @@ def test_the_tinker_facts_of_a_config_answer_as_the_component_of_the_same_config
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_spindle_facts_of_a_config_answer_as_the_component_of_the_same_config(tmp_path) -> None:
     settings = spindle_settings(tmp_path)
     config = {
@@ -178,7 +178,7 @@ def test_the_facts_check_their_values() -> None:
         TinkerJobDefaults(1, 0.0, 0.0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_facts_state_the_default_job_parameters_of_the_deployment(tmp_path) -> None:
     config = {
         "type": TinkerDeployment.component_type,

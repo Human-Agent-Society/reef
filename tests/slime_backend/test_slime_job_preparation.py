@@ -208,7 +208,7 @@ def test_a_recorded_rollout_trains_once_it_is_rendered_and_its_action_mask_is_it
     assert data["response_lengths"] == [len(loss_mask)] and data["tokens"] == [row[1]]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_sao_preparation_counts_the_jobs_in_its_state() -> None:
     batch = JobData(
         "math:data:1",

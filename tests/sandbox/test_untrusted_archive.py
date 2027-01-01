@@ -14,7 +14,7 @@ import pytest
 import reef.execution.sandbox.untrusted_archive as untrusted_archive
 from reef.execution.sandbox.untrusted_archive import UntrustedArchiveError, unpack_untrusted
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.unit
 
 
 def member(name: str, data: bytes = b"", **fields: object) -> tuple[tarfile.TarInfo, bytes]:

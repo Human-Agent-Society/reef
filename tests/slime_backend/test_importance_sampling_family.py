@@ -82,7 +82,7 @@ def test_the_loss_trains_only_rows_with_the_samplers_log_probs(slime_loss):
             assert logits.grad is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_family_declares_its_truncation_so_score_centering_can_correct_it() -> None:
     pytest.importorskip("torch")
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args

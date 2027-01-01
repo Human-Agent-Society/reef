@@ -45,7 +45,7 @@ def test_algorithm_trains_every_step_and_refuses_a_job_without_samples() -> None
         assert signal.metrics["samples"] == width and signal.advantages is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_sdpo_settings_roundtrip_and_training_requirements() -> None:
     family = SdpoAlgorithm()
     settings, remaining = family.parse_driver_options(["--sdpo-top-k=20", "--lr=1e-5"])

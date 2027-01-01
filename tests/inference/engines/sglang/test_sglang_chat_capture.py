@@ -94,7 +94,7 @@ THINKING = {"role": "assistant", "content": "", "reasoning_content": "The answer
 ANSWERING = {"role": "assistant", "content": "The answer is 5."}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("handler_kwargs", "request_kwargs", "message"),
     [
@@ -147,7 +147,7 @@ def test_chat_facade_splits_a_tag_free_reply_by_the_rendered_prompt(
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "answer",
     [
@@ -362,7 +362,7 @@ def test_leading_system_and_developer_messages_become_one() -> None:
             assert normalize_messages_for_template(served) == served
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_chat_facade_answers_from_engine_native_ids_without_retokenizing(tmp_path) -> None:
     async def run() -> None:
         async def generate(request):
@@ -429,7 +429,7 @@ def test_chat_facade_answers_from_engine_native_ids_without_retokenizing(tmp_pat
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_pinned_chat_sends_the_selected_weight_name_and_the_base_model() -> None:
     body = {
         "text": "answer",
@@ -460,7 +460,7 @@ def test_pinned_chat_sends_the_selected_weight_name_and_the_base_model() -> None
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_chat_facade_parses_tool_calls(tmp_path) -> None:
     async def run() -> None:
         async def generate(request):
@@ -553,7 +553,7 @@ def test_chat_facade_parses_tool_calls(tmp_path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 @pytest.mark.parametrize(("engine_reason", "expected"), [("stop", "tool_calls"), ("length", "length")])
 def test_a_tool_call_cut_by_the_token_limit_keeps_its_length_finish_reason(
@@ -649,7 +649,7 @@ def test_a_tool_call_cut_by_the_token_limit_keeps_its_length_finish_reason(
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("asks_for_tokens", [False, True])
 def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_path, asks_for_tokens) -> None:
     """Reef's extension of Anthropic Messages: ``logprobs`` and ``return_token_ids`` add the sampled tokens' log
@@ -755,7 +755,7 @@ def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_anthropic_count_tokens_uses_the_exact_template_without_exposing_training(tmp_path) -> None:
     tokenizer = FakeTokenizer()
     backend = SGLangInferenceHandler(
@@ -786,7 +786,7 @@ def test_anthropic_count_tokens_uses_the_exact_template_without_exposing_trainin
     assert response == {"input_tokens": 2}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_anthropic_facade_converts_tool_history_and_sampled_tool_use(tmp_path) -> None:
     async def run() -> None:
         async def generate(request):
@@ -904,7 +904,7 @@ def test_anthropic_facade_converts_tool_history_and_sampled_tool_use(tmp_path) -
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("finished", [True, False], ids=["finished", "missing-finish"])
 def test_pinned_stream_ends_with_its_terminal_event_only_after_a_finish_reason(finished) -> None:
     artifact = InferenceArtifact("artifact-A", served_model=full_weight_name("/remote/model", "engine:6"))
@@ -974,7 +974,7 @@ def test_pinned_stream_ends_with_its_terminal_event_only_after_a_finish_reason(f
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("include_usage", [False, True])
 def test_streaming_chat_keeps_the_exact_response_for_recording(tmp_path, include_usage) -> None:
     async def run() -> None:
@@ -1059,7 +1059,7 @@ def test_streaming_chat_keeps_the_exact_response_for_recording(tmp_path, include
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_streaming_anthropic_messages_emits_native_sse_and_records_the_message(tmp_path) -> None:
     async def run() -> None:
         release_final = asyncio.Event()
@@ -1144,7 +1144,7 @@ def test_streaming_anthropic_messages_emits_native_sse_and_records_the_message(t
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_sglang_omits_logprobs_when_unrequested_for_buffered_and_streaming(tmp_path) -> None:
     received = []
     artifact = local_artifact(tmp_path)
@@ -1200,7 +1200,7 @@ def test_sglang_omits_logprobs_when_unrequested_for_buffered_and_streaming(tmp_p
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 def test_streaming_records_an_engine_abort_that_the_service_detects(path) -> None:
     async def run() -> None:
@@ -1250,7 +1250,7 @@ def test_streaming_records_an_engine_abort_that_the_service_detects(path) -> Non
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("pre_opened", [False, True])
 def test_a_reply_without_an_opening_tag_has_the_same_split_buffered_and_streamed(pre_opened: bool) -> None:
     text = "\nwork  </think>\n\nanswer"
@@ -1386,7 +1386,7 @@ def test_anthropic_live_stream_reports_parse_and_reconciliation_failures(argumen
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("malformed_call", ["not-json", "[]", "missing-function"])
 def test_anthropic_buffered_tool_call_errors_become_502_unusable_answer(
     tmp_path, monkeypatch: pytest.MonkeyPatch, malformed_call: str
@@ -1434,7 +1434,7 @@ def test_anthropic_buffered_tool_call_errors_become_502_unusable_answer(
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_anthropic_live_stream_turns_unusable_finish_error_into_sse_error_and_value_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1493,7 +1493,7 @@ def test_anthropic_live_stream_turns_unusable_finish_error_into_sse_error_and_va
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("pre_opened", [False, True])
 def test_streaming_anthropic_reassembles_incremental_sglang_thinking_chunks(pre_opened: bool) -> None:
     async def run() -> None:
@@ -1584,7 +1584,7 @@ def test_streaming_anthropic_reassembles_incremental_sglang_thinking_chunks(pre_
     asyncio.run(run())
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("path", "arguments", "failure", "repeated_think_tags", "completed_arguments"),
     [
@@ -2063,7 +2063,7 @@ def test_chat_facade_renders_content_of_text_parts_as_one_string(tmp_path) -> No
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_content(tmp_path) -> None:
     class ConfiguredHandler(SGLangInferenceHandler):
         SPLIT_REASONING = False
@@ -2113,7 +2113,7 @@ def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_conte
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_streamed_sentence_with_parallel_tool_calls_finishes_when_the_text_ends_in_a_break(tmp_path) -> None:
     """SGLang's qwen3_coder stream emits the newline between calls; the completed parse keeps the sentence's breaks."""
     first = '<tool_call>{"name":"read","arguments":{"path":"a.py"}}</tool_call>'
@@ -2228,7 +2228,7 @@ def test_a_streamed_sentence_with_parallel_tool_calls_finishes_when_the_text_end
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 def test_a_streamed_tool_call_with_invalid_json_completes_without_an_error(path: str) -> None:
     broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
@@ -2295,7 +2295,7 @@ def test_a_streamed_tool_call_with_invalid_json_completes_without_an_error(path:
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("stop_sequences", "finish_reason", "expected_reason", "expected_sequence"),
     [
@@ -2380,7 +2380,7 @@ def test_sglang_anthropic_reports_matched_stop_sequence_buffered_and_streamed(
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_sglang_anthropic_tool_use_keeps_the_matched_stop_sequence() -> None:
     class FakeToolParser:
         def has_tool_call(self, text: str) -> bool:
@@ -2443,7 +2443,7 @@ def test_sglang_anthropic_tool_use_keeps_the_matched_stop_sequence() -> None:
     asyncio.run(run())
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("detector_cls_name", ["Qwen25Detector", "HermesDetector", "MistralDetector"])
 def test_sglang_streaming_tool_parser_coalesces_deep_json_arguments_in_logarithmic_calls(
     detector_cls_name: str,
@@ -2593,7 +2593,7 @@ def test_sglang_streaming_tool_parser_leaves_non_coalesced_detectors_unbuffered(
             assert seen == tokens[:count]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_sglang_streaming_tool_parser_waits_for_name_announcement_before_coalescing() -> None:
     from reef.inference.engines.sglang.chat import SGLangStreamingToolParser
 

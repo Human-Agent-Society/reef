@@ -13,7 +13,7 @@ from reef.train.slime_backend.objectives.distill.objective import sum_of_weighte
 from reef.train.slime_backend.objectives.score_centering.term import centering_term
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, vocab_parallel_global_lse
 
-pytestmark = pytest.mark.property
+pytestmark = pytest.mark.unit
 
 
 # Fixes: af1ce7f80

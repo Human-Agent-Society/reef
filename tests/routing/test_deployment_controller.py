@@ -53,7 +53,7 @@ from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
 from reef.routing.preview import PreviewSettings
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.unit
 
 
 class SteppingClock:

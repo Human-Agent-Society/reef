@@ -129,7 +129,7 @@ def test_a_job_outcome_has_an_error_exactly_when_the_job_failed():
         JobOutcome.from_dict({**FINISHED.to_dict(), "extra": 1})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_ready_batch_is_one_submitted_job_whose_commit_consumes_it(component):
     loop = loop_with(component)
     submitted = submit_data(loop, JobLoopState("fake:base"), batch(), PARAMETERS)
@@ -145,7 +145,7 @@ def test_a_ready_batch_is_one_submitted_job_whose_commit_consumes_it(component):
     assert len(component.jobs) == 2
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_request_names_one_job_whatever_changes_between_two_submissions(component):
     loop = loop_with(component)
     submitted = submit_data(loop, JobLoopState("fake:base"), batch("r1"), PARAMETERS).result.training_job_id
@@ -157,7 +157,7 @@ def test_a_request_names_one_job_whatever_changes_between_two_submissions(compon
     assert beside.job_id(batch("r1").request) != submitted
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_key_of_job_data_holds_no_row():
     """A request can name tens of thousands of trajectories, whose content is gigabytes, and the control process
     computes the key of the rows. So no string of all the rows is ever built."""
@@ -185,7 +185,7 @@ def test_the_key_of_job_data_holds_no_row():
     assert one == same != other
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_every_job_names_its_scenario_component_and_the_job_that_the_trainer_committed_last(component):
     loop = JobLoop(component, scenario="math", scenario_component="weights")
     submit_data(loop, JobLoopState("fake:base"), batch(), PARAMETERS)
@@ -197,7 +197,7 @@ def test_every_job_names_its_scenario_component_and_the_job_that_the_trainer_com
     ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_component_without_concurrent_jobs_runs_one_job_at_a_time(component):
     loop = loop_with(component)
     running = JobLoopState("fake:base", (RunningJob("job-1", "fake:other", train_from="a1"),))
@@ -211,7 +211,7 @@ def test_a_component_without_concurrent_jobs_runs_one_job_at_a_time(component):
         loop.end(running, running.jobs[0], JobStatus("job-1", "running"))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_jobs_with_their_own_start_run_beside_the_one_job_that_continues_the_training_start():
     component = FakeComponent(runs_concurrent_jobs=True)
     loop = loop_with(component)
@@ -250,7 +250,7 @@ def test_jobs_with_their_own_start_run_beside_the_one_job_that_continues_the_tra
             submit_data(loop, JobLoopState("fake:base"), batch(), PARAMETERS, **named)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_candidate_keeps_its_isolation_across_restarts_and_every_checkpoint(component, tmp_path):
     loop = loop_with(component)
     request = TrainingRequest("trial", "", "", id="trial", train_from="a1", isolated=True)
@@ -277,7 +277,7 @@ def test_a_candidate_keeps_its_isolation_across_restarts_and_every_checkpoint(co
     assert [job.start for job in component.jobs] == ["fake:a1", "fake:base"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_checkpoint_moves_the_training_start_only_for_the_job_that_continues_it(tmp_path):
     component = FakeComponent(runs_concurrent_jobs=True)
     loop = loop_with(component)
@@ -298,7 +298,7 @@ def test_a_checkpoint_moves_the_training_start_only_for_the_job_that_continues_i
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_poll_reports_the_first_job_with_news_and_an_end_removes_only_that_job(component, tmp_path):
     loop = loop_with(component)
     jobs = tuple(RunningJob(f"job-{number}", "fake:other", train_from=f"a{number}") for number in (1, 2, 3))
@@ -318,7 +318,7 @@ def test_poll_reports_the_first_job_with_news_and_an_end_removes_only_that_job(c
     assert published.training_job_id == "job-3" and published.metrics["training_job"]["event"] == "checkpoint"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_new_start_cancels_only_the_job_that_continues_the_start_and_cancel_cancels_every_job(component):
     loop = loop_with(component)
     named, continuing = RunningJob("named", "fake:a1", train_from="a1"), RunningJob("continuing", "fake:base")
@@ -337,7 +337,7 @@ def test_a_new_start_cancels_only_the_job_that_continues_the_start_and_cancel_ca
     assert component.cancelled == ["continuing", "continuing", "named", "continuing"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_that_continues_the_start_waits_for_the_end_of_a_cancelled_one():
     loop = loop_with(FakeComponent(runs_concurrent_jobs=True))
     state = loop.started_from(JobLoopState("fake:base", (RunningJob("old", "fake:base"),)), "fake:new")
@@ -346,7 +346,7 @@ def test_a_job_that_continues_the_start_waits_for_the_end_of_a_cancelled_one():
     assert loop.accepts_job(JobLoopState("fake:new"), continues=True)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_cancelled_job_publishes_no_checkpoint_and_its_end_is_committed_as_failed(component, tmp_path):
     loop = loop_with(component)
     state = loop.started_from(JobLoopState("fake:base", (RunningJob("old", "fake:base"),)), "fake:new")
@@ -360,7 +360,7 @@ def test_a_cancelled_job_publishes_no_checkpoint_and_its_end_is_committed_as_fai
     assert JobLoopState.from_dict(ended.state).jobs == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_each_saved_checkpoint_is_published_and_the_next_job_continues_from_it(component, tmp_path):
     loop = loop_with(component)
     state = JobLoopState.from_dict(submit_data(loop, JobLoopState("fake:base"), batch(), PARAMETERS).result.state)
@@ -453,7 +453,7 @@ def test_a_state_from_before_concurrent_jobs_reads_as_one_job_that_continues_the
         JobLoopState.from_dict({**older, "job": {"job_id": "j"}})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_checkpoint_publication_refuses_a_training_metric_that_it_would_overwrite(component, tmp_path):
     loop = loop_with(component)
     state = JobLoopState.from_dict(submit_data(loop, JobLoopState("fake:base"), batch(), PARAMETERS).result.state)
@@ -469,7 +469,7 @@ def job_trainer(state: JobLoopState, component: TrainingComponent) -> Trainer:
     return trainer
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_start_from_an_imported_artifact_cancels_the_continuing_job_and_keeps_a_job_with_its_own_start(component):
     named = RunningJob("job-2", "fake:a1", train_from="a1")
     trainer = job_trainer(JobLoopState("/start", (RunningJob("job-1", "/start"), named), 1, FINISHED), component)
@@ -483,7 +483,7 @@ def test_start_from_an_imported_artifact_cancels_the_continuing_job_and_keeps_a_
     assert trainer.job_running
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_start_whose_stop_fails_changes_no_trainer_and_one_with_a_record_stops_the_job_at_its_retry(component):
     running = JobLoopState("/start", (RunningJob("job-1", "/start"),))
     refusals = ["the queue did not take the cancel"]
@@ -510,7 +510,7 @@ def test_a_start_whose_stop_fails_changes_no_trainer_and_one_with_a_record_stops
     assert component.cancelled == ["job-1"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_import_is_refused_without_a_change_when_the_trainer_cannot_start(component, monkeypatch):
     running = JobLoopState("/start", (RunningJob("job-1", "/start"),))
     trainer = job_trainer(running, component)
@@ -529,7 +529,7 @@ def test_an_import_is_refused_without_a_change_when_the_trainer_cannot_start(com
         observer.import_start(Artifact.local(Path("/snapshots/old")))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_start_from_is_refused_while_a_commit_is_pending(component):
     running = JobLoopState("fake:base", (RunningJob("job-2", "fake:base"),))
     pending = job_trainer(running, component)
@@ -542,7 +542,7 @@ def test_start_from_is_refused_while_a_commit_is_pending(component):
     assert component.cancelled == [] and JobLoopState.from_dict(pending.state) == running
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_poll_result_is_dropped_when_a_new_start_was_set_while_the_poll_ran(tmp_path):
     saved = SavedCheckpoint(0, str(tmp_path / "0"), None, content="stored:0")
 
@@ -564,7 +564,7 @@ def test_a_poll_result_is_dropped_when_a_new_start_was_set_while_the_poll_ran(tm
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_restarted_trainer_polls_its_running_job_before_it_reserves_a_batch(component, tmp_path):
     trainer = job_trainer(JobLoopState("fake:base", (RunningJob("job-1", "fake:base"),)), component)
     component.statuses["job-1"] = JobStatus("job-1", "running")
@@ -580,7 +580,7 @@ def test_a_restarted_trainer_polls_its_running_job_before_it_reserves_a_batch(co
     assert JobLoopState.from_dict(trainer.state) == JobLoopState(saved.path, (RunningJob("job-1", "fake:base", 1),))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_running_job_the_component_does_not_know_ends_failed_and_keeps_the_start(component):
     trainer = job_trainer(JobLoopState("/start", (RunningJob("lost", "/start"),)), component)
     ended = advance_job(trainer.jobs)
@@ -605,7 +605,7 @@ def train_record(record_id: str, parameters: dict, sample_id: str) -> TrainingRe
     return TrainingRequest.from_json(payload, request_id=record_id)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request(component, tmp_path):
     session, samples = open_sample_store(tmp_path / "records", "math")
     trajectory = policy_trajectory("t1", (1, 2, 3), (1, 1), (-0.1, -0.2), 1.0, artifact_id="v1")
@@ -645,7 +645,7 @@ def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request
     ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_loop_closes_only_the_data_store_that_it_made(component):
     made = loop_with(component)
     made.close()
@@ -656,7 +656,7 @@ def test_a_job_loop_closes_only_the_data_store_that_it_made(component):
         assert given.read("acme", "item") is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_task_in_two_train_benchmarks_and_an_eval_benchmark_is_one_row_of_a_job(component, tmp_path):
     session, samples = open_sample_store(tmp_path / "records", "math")
     task = write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path)

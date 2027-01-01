@@ -268,7 +268,7 @@ def test_executor_launch_rejects_malformed_fields(fields):
             ExecutorLaunch(backend=backend, **fields)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_local_executor_runs_in_process_without_importing_ray():
     code = """
 import builtins
@@ -336,7 +336,7 @@ def test_uni_propagates_context_into_rpc_thread():
         executor.shutdown()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_local_timeout_does_not_retry_or_cancel_worker():
     event = threading.Event()
     worker = WaitingWorker(event)
@@ -469,7 +469,7 @@ def test_ray_launch_uses_the_original_arguments_and_resources_for_each_rank(fake
     assert fake_ray.killed == list(executor.workers)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("owned", [False, True])
 def test_ray_attachment_preserves_ownership_and_is_pickleable(fake_ray, owned):
     actors = [FakeActor(fake_ray, Worker(0)), FakeActor(fake_ray, Worker(1))]
@@ -484,7 +484,7 @@ def test_ray_attachment_preserves_ownership_and_is_pickleable(fake_ray, owned):
         executor.collective_rpc("compute", args=(0,))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_ray_concurrency_groups_and_group_collective_rpc(fake_ray):
     class GroupWorker:
         def __init__(self, rank=0):
@@ -667,7 +667,7 @@ def test_rpc_dispatches_only_to_valid_integer_ranks(fake_ray, backend, size):
         executor.shutdown()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_ray_places_every_worker_on_the_requested_node(fake_ray, monkeypatch):
     import sys
     from types import ModuleType

@@ -20,7 +20,7 @@ from reef.deploy.stack import _Stack
 from reef.routing.managed.containers import ContainerRuntime
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.unit
 
 #: A managed owner run in its own process: the real ``_run_orchestrator`` and ``_Stack`` signal handling,
 #: run loop and shutdown, with a fake routing controller and no service start, so nothing touches Docker.

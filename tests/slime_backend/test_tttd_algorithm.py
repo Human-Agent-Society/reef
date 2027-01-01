@@ -114,7 +114,7 @@ def test_tttd_frozen_base_kl_executes_and_centers_masked_tokens(monkeypatch) -> 
         assert torch.cat(data["advantages"]).tolist() == pytest.approx(expected)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_slime_tttd_rejects_malformed_segments_and_mismatched_rewards() -> None:
     seg0 = replace(policy_trajectory("a", (5, 1), (1,), (-0.1,), 1.0), group_id="g").with_training(
         segment={"index": 0, "count": 2}

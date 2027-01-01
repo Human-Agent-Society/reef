@@ -79,7 +79,7 @@ def test_the_check_finds_a_recipe_class_by_any_name(source: str, classes: list[s
         assert recipe_classes(prefix + source) == classes
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_cookbook_has_no_recipe_class() -> None:
     classes = [
         f"{path.relative_to(REPO_ROOT)}: {name}"
@@ -90,7 +90,7 @@ def test_the_cookbook_has_no_recipe_class() -> None:
     assert not classes, f"write a recipe directory in place of a recipe class: {classes}"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_a_recipe_package_has_no_file_of_the_older_layout() -> None:
     older = [
         str(path.relative_to(REPO_ROOT))
@@ -102,7 +102,7 @@ def test_a_recipe_package_has_no_file_of_the_older_layout() -> None:
     ), f"name each file by the service that runs it (samples.py, jobs.py, algorithm.py, worker.py): {older}"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_an_example_config_sets_only_keys_that_its_recipe_declares() -> None:
     assert RUN_CONFIGS
     for directory, path in RUN_CONFIGS:
@@ -111,7 +111,7 @@ def test_an_example_config_sets_only_keys_that_its_recipe_declares() -> None:
         assert not unknown, f"{path.relative_to(REPO_ROOT)}: {sorted(unknown)}"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_a_recipe_names_each_model_that_it_calls() -> None:
     callers = 0
     for directory in RECIPE_DIRECTORIES:

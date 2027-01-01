@@ -28,7 +28,7 @@ from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rol
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, HarborSettings
 
-pytestmark = pytest.mark.property
+pytestmark = pytest.mark.unit
 limit = st.one_of(st.none(), st.integers(1, 40))
 
 

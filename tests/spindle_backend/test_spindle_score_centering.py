@@ -183,7 +183,7 @@ def chat(endpoint, **sampling: object):
         return json.loads(response.read())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_rollout_chat_records_the_sampler_head_at_temperature_one_only():
     sampler = TopkSampler()
     with ChatEndpoint(

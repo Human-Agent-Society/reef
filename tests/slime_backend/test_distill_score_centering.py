@@ -198,7 +198,7 @@ def test_per_token_distillation_reports_sample_and_sequence_weights_over_active_
         assert torch.isfinite(logits.grad).all() and not logits.grad[torch.tensor(mask) == 0].any()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_distill_loss_with_score_centering_and_is_runs_one_global_lse_and_skips_log_prob_pass(
     cpu_batch_adapters, monkeypatch: pytest.MonkeyPatch
 ) -> None:

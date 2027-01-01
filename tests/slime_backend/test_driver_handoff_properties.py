@@ -27,7 +27,7 @@ from reef.train.slime_backend.checkpoints import PUBLISHED_START, SlimeStart, pu
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
 from reef.train.slime_backend.reef_adapters.startup import load_start_checkpoint
 
-pytestmark = pytest.mark.property
+pytestmark = pytest.mark.unit
 
 
 # Fixes: 329919315, b1bb5c886

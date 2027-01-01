@@ -57,7 +57,7 @@ def test_a_config_that_is_not_an_object_is_a_tree_defect() -> None:
         terminus_kwargs({"terminus/config.json": "{"})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_agent_spec_names_harbors_own_agent_and_carries_the_tree(tmp_path: Path) -> None:
     files = _render(
         tmp_path,
@@ -84,7 +84,7 @@ def test_a_tree_without_a_model_name_cannot_run(tmp_path) -> None:
             runner.agent_spec(str(tmp_path), tree)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_runner_refuses_extension_before_importing_or_executing_it(monkeypatch) -> None:
     from reef.execution.sandbox.process import ISOLATION_ENV
 
@@ -217,7 +217,7 @@ def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
     assert [step["message"] for step in events[1:]] == ["first", "second", "last"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_load_tree_reads_both_roots_and_skips_the_run_s_own_output(tmp_path: Path) -> None:
     # terminus-commands is a sibling of terminus, and the run root also
     # holds the task workspace and, once running, sessions and trials.

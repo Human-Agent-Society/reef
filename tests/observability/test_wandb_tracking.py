@@ -148,7 +148,7 @@ def _tracker(client: _StubClient, **overrides) -> WandbExperimentTracker:
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_upload_checkpoints_reads_the_committed_snapshot_from_the_artifact_store(tmp_path: Path) -> None:
     """The process that commits holds no checkpoint file, so the tracker uploads the files of the committed
     snapshot, which it reads from the artifact store; without ``upload_checkpoints`` it reads none."""
@@ -235,7 +235,7 @@ def check_checkpoint_order(tmp_path: Path, failures: list[bool]) -> None:
     assert tracker.upload_queues == {} and tracker.logging_names == set()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_long_run_of_checkpoints_behind_a_slow_one_is_all_logged(tmp_path: Path) -> None:
     """Many checkpoints of one job read while the first is still read are all logged once it ends, in order, and the
     tracker closes: the versions are logged in a loop, not in a chain of callbacks."""
@@ -268,7 +268,7 @@ def test_a_long_run_of_checkpoints_behind_a_slow_one_is_all_logged(tmp_path: Pat
     assert [artifact.files["weights.txt"] for artifact in client.runs[0].artifacts] == ["w1"] + ["w2"] * 3000
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_generic_wandb_provider_records_committed_backend_event() -> None:
     client = _StubClient()
     tracker = _tracker(client)
@@ -343,7 +343,7 @@ def test_run_identity_is_stable_across_restart_and_separate_per_scenario() -> No
         previous = identities
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_train_from_finishes_one_curve_and_next_commit_starts_another_run() -> None:
     client = _StubClient()
     tracker = _tracker(client)
@@ -372,7 +372,7 @@ def test_train_from_finishes_one_curve_and_next_commit_starts_another_run() -> N
     assert client.runs[1].logged[0][1] is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_recipe_and_stage_share_the_scenario_logger_without_wandb_imports() -> None:
     client = _StubClient()
     tracker = _tracker(client)
@@ -414,7 +414,7 @@ def test_recipe_and_stage_share_the_scenario_logger_without_wandb_imports() -> N
     assert client.runs[1].logged[0][0]["stage/event"] == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_disabled_and_failed_tracking_never_fail_training() -> None:
     disabled_client = _StubClient(fail_init=True)
     disabled = WandbExperimentTracker(
@@ -499,7 +499,7 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
         WandbSettings(mode="dryrun")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
     client = _StubClient()
     tracker = _tracker(client)
@@ -539,7 +539,7 @@ def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
     assert (("step/*",), {"step_metric": "step/step"}) in run.defined
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_wandb_optimizer_step_counter_resumes_from_the_run_summary() -> None:
     client = _StubClient()
     tracker = _tracker(client)
@@ -609,7 +609,7 @@ def test_operation_measurements_remain_readable_and_preserve_failures() -> None:
     assert recovered["weight_sync/duration_seconds_total"] >= failed["weight_sync/duration_seconds_total"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_component_trainers_metrics_keep_their_own_names() -> None:
     """Two trainers of one scenario log into one run; a step says whose it is and its metrics carry the name."""
     client = _StubClient()
@@ -693,7 +693,7 @@ def test_the_run_of_a_context_is_named_with_its_page_while_the_run_is_open() -> 
     assert failed.experiment_run(_context()) is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_initialize_run_releases_console_writes_and_disables_wandb_console(monkeypatch) -> None:
     import io
     import sys
@@ -797,7 +797,7 @@ def check_console_writes(monkeypatch, patched, scenarios):
         tracker.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_load_client_releases_console_writes_after_importing_wandb(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     import types
@@ -813,7 +813,7 @@ def test_load_client_releases_console_writes_after_importing_wandb(monkeypatch: 
     assert events == ["released"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_blocking_init_on_one_scenario_does_not_block_another_and_skips_unchanged_config() -> None:
     import threading
 
@@ -915,7 +915,7 @@ def test_a_namespace_write_that_waits_beside_a_train_from_never_reopens_the_fini
     assert not second.finished and second.logged == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_checkpoint_upload_runs_outside_run_lock_drains_on_close_and_prunes_locks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -971,7 +971,7 @@ def test_checkpoint_upload_runs_outside_run_lock_drains_on_close_and_prunes_lock
     assert "ephemeral-run" not in tracker._run_locks
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_failed_init_retries_after_backoff_and_logs_subsequent_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
     from reef.observability import wandb as wandb_module
 
@@ -1029,7 +1029,7 @@ def test_failed_init_retries_after_backoff_and_logs_subsequent_metrics(monkeypat
     tracker.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_failed_define_metric_finishes_partial_run_and_retries_after_backoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1067,7 +1067,7 @@ def test_failed_define_metric_finishes_partial_run_and_retries_after_backoff(
     tracker.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("fail_stage", ["init", "define_metric"])
 def test_failed_component_init_defines_component_metrics_after_recovery(
     monkeypatch: pytest.MonkeyPatch, fail_stage: str
@@ -1149,7 +1149,7 @@ def test_a_failed_run_releases_only_the_live_process_connection_across_sdk_layou
         assert fallback == (runs if singleton is not current and alternate is legacy else [])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_failed_init_recovers_with_real_wandb_sdk_after_backoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

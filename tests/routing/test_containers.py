@@ -106,7 +106,7 @@ class FakeDocker(DockerComposeRuntime):
         return ""
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_registry_lock_is_stable_across_run_directories(tmp_path: Path) -> None:
     first = DeploymentRegistry("shared", root=tmp_path)
     second = DeploymentRegistry("shared", root=tmp_path)
@@ -125,7 +125,7 @@ def test_registry_lock_is_stable_across_run_directories(tmp_path: Path) -> None:
         assert second.load() == resumed
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_registry_rejects_symlink_and_foreign_owner_state(tmp_path: Path) -> None:
     target = tmp_path / "target"
     target.mkdir()
@@ -140,7 +140,7 @@ def test_registry_rejects_symlink_and_foreign_owner_state(tmp_path: Path) -> Non
             registry.load()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_registry_cannot_mutate_without_lock_or_adopt_new_owner(tmp_path: Path) -> None:
     registry = DeploymentRegistry("safe", root=tmp_path)
     with pytest.raises(RoutingOwnershipError, match="lock"):
@@ -274,7 +274,7 @@ def test_only_the_exact_digest_revision_can_create_compose_resources(ownership: 
     assert not runtime.mutation_pending(ownership)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("failure", ["missing-image", "malformed-labels", "timeout"])
 def test_image_inspection_failure_never_submits_container_creation(
     ownership: DeploymentOwnership, failure: str
@@ -455,7 +455,7 @@ def test_the_build_recipe_and_cache_tag_name_the_pinned_source_and_every_build_o
     assert arguments == image_build_arguments(metadata, recipe, tag)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_cached_image_with_this_recipes_labels_is_used_without_a_build(tmp_path: Path) -> None:
     docker = tmp_path / "docker"
     identity = {"id": CACHED_ID, "labels": {**RECIPE_LABELS, "maintainer": "other labels stay allowed"}}
@@ -470,7 +470,7 @@ def test_a_cached_image_with_this_recipes_labels_is_used_without_a_build(tmp_pat
     assert not log.exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("store", "metadata"),
     [
@@ -538,7 +538,7 @@ def test_a_missing_image_is_built_from_the_pinned_commit_and_bound_to_its_own_lo
     assert "load build definition" in log.read_text() and "#1 DONE" in log.read_text()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("state", "message"),
     [
@@ -613,7 +613,7 @@ def test_an_image_without_this_recipes_identity_is_refused_and_never_replaced(
         assert ["image", "inspect", "--format", IMAGE_IDENTITY_FORMAT, IMAGE_CACHE_TAG] not in runtime.commands
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_inventory_after_a_build_is_a_daemon_failure_not_a_missing_image(tmp_path: Path) -> None:
     docker = tmp_path / "docker"
     runtime = fake_docker(docker, inventory_fails=True)
@@ -625,7 +625,7 @@ def test_a_failed_inventory_after_a_build_is_a_daemon_failure_not_a_missing_imag
     assert calls == [["image", "ls"], ["buildx", "version"], ["buildx", "build"], ["image", "ls"]]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("state", "message"), [({"listing_fails": True}, "Docker image failed"), ({"buildx_status": 1}, "Buildx")]
 )
@@ -640,7 +640,7 @@ def test_a_failed_listing_is_not_a_missing_image_and_a_build_needs_buildx(
     assert not (tmp_path / "build.log").exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("build", "timeout_seconds", "outcome"),
     [("fail", 30, "failed with status 3"), ("hang", 1.5, "did not finish within 1.5 seconds")],
@@ -662,7 +662,7 @@ def test_a_failed_or_timed_out_build_names_its_log_and_never_echoes_its_output(
     assert [call["arguments"][:2] for call in docker_calls(docker)][-1] == ["buildx", "build"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_stop_request_ends_the_build_and_its_process_group(tmp_path: Path) -> None:
     docker = tmp_path / "docker"
     runtime = fake_docker(docker, build="hang")
@@ -685,7 +685,7 @@ def test_a_command_output_must_be_an_open_descriptor(monkeypatch: pytest.MonkeyP
             GuardedCommand([sys.executable], 1, discard_stderr=discard, output=output)  # type: ignore[arg-type]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_unknown_mutation_never_echoes_command_output() -> None:
     runtime = DockerComposeRuntime(sys.executable)
     with pytest.raises(ContainerCommandError) as caught:
@@ -753,7 +753,7 @@ def test_a_malformed_command_is_refused_before_any_pipe_exists(
                 DockerComposeRuntime(command[0])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("command", "environment", "error"),
     [([sys.executable, "embedded\0null"], None, ValueError), ([sys.executable], {"REEF_TEST": 1}, TypeError)],
@@ -788,7 +788,7 @@ def test_guarded_command_preserves_argument_boundaries_under_exact_json_round_tr
     assert json.loads(output) == values
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_command_timeout_is_bounded() -> None:
     runtime = DockerComposeRuntime(sys.executable)
     started = time.monotonic()
@@ -798,7 +798,7 @@ def test_command_timeout_is_bounded() -> None:
     assert time.monotonic() - started < 5
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_command_loses_owner_and_reaps_child(tmp_path: Path) -> None:
     pid_path = tmp_path / "child.pid"
     command = GuardedCommand(
@@ -816,7 +816,7 @@ def test_command_loses_owner_and_reaps_child(tmp_path: Path) -> None:
         os.kill(child_pid, 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("ending", ["timeout", "owner_loss"])
 def test_a_failed_command_retires_a_descendant_that_ignores_sigterm(tmp_path: Path, ending: str) -> None:
     """The CLI exits on SIGTERM, but the descendant it started ignores it and must still be gone afterwards.
@@ -870,7 +870,7 @@ def test_a_failed_command_retires_a_descendant_that_ignores_sigterm(tmp_path: Pa
                 stream.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_owner_sigkill_closes_lease_without_inheriting_lock(tmp_path: Path) -> None:
     command_pid = tmp_path / "command.pid"
     program = f"""
@@ -910,7 +910,7 @@ time.sleep(30)
             controller.wait(timeout=3)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_events_surface_disconnect_and_keep_container_identity() -> None:
     event = {"Actor": {"ID": "old-container"}, "Action": "die"}
     stream = DockerEventStream([sys.executable, "-c", f"print({json.dumps(event)!r})"])
@@ -923,7 +923,7 @@ def test_events_surface_disconnect_and_keep_container_identity() -> None:
         stream.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_interrupted_mutation_requires_matching_explicit_acknowledgement(ownership: DeploymentOwnership) -> None:
     runtime = FakeDocker(ownership)
     marker = ownership.configuration_directory / "docker-mutation.json"
@@ -944,7 +944,7 @@ def test_interrupted_mutation_requires_matching_explicit_acknowledgement(ownersh
     assert not marker.exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_mutation_marker_precedes_cli_and_survives_failure(ownership: DeploymentOwnership) -> None:
     class FailingDocker(FakeDocker):
         """A Docker whose every mutation fails with an unknown outcome, after checking its marker exists."""
@@ -961,7 +961,7 @@ def test_mutation_marker_precedes_cli_and_survives_failure(ownership: Deployment
     assert runtime.pending_operation_id(ownership) is not None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_status_can_read_owner_without_acquiring_running_controller_lock(tmp_path: Path) -> None:
     registry = DeploymentRegistry("shared", root=tmp_path)
     with registry:
@@ -972,7 +972,7 @@ def test_status_can_read_owner_without_acquiring_running_controller_lock(tmp_pat
             observer.prepare("two", tmp_path)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_sigkill_during_mutation_blocks_immediate_replacement(ownership: DeploymentOwnership, tmp_path: Path) -> None:
     command_pid = tmp_path / "mutation-child.pid"
     program = f"""
@@ -1017,7 +1017,7 @@ DockerComposeRuntime(sys.executable).mutate(["-c", "import os,time; open({str(co
             controller.wait(timeout=3)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_docker_event_filters_prevent_healthcheck_exec_noise_overflow(
     ownership: DeploymentOwnership,
     tmp_path: Path,
@@ -1088,7 +1088,7 @@ def test_invalid_inspect_responses_have_typed_sanitized_errors(
     assert not runtime.containers and not runtime.networks
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_cli_invalid_utf8_is_typed_and_preserves_mutation_uncertainty() -> None:
     runtime = DockerComposeRuntime(sys.executable)
     with pytest.raises(ContainerCommandError, match="UTF-8") as caught:
@@ -1113,7 +1113,7 @@ def test_corrupt_private_state_fails_closed_with_ownership_error(tmp_path: Path,
     assert "secret-marker" not in str(caught.value)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_inspect_reads_docker_unix_socket_and_checks_ownership(
     ownership: DeploymentOwnership, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1200,7 +1200,7 @@ def test_inspect_reads_docker_unix_socket_and_checks_ownership(
             worker.join()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_inspect_ends_a_slow_docker_socket_response_at_its_deadline(
     ownership: DeploymentOwnership, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1243,7 +1243,7 @@ def test_inspect_ends_a_slow_docker_socket_response_at_its_deadline(
             worker.join()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_inspect_runs_the_cli_for_a_replaced_run_or_a_selected_docker_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

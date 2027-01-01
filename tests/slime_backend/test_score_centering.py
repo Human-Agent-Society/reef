@@ -168,7 +168,7 @@ def test_disabled_importance_sampling_does_not_require_token_level() -> None:
                 _ = settings.score_centering_weight
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_payload_carries_each_wire_rows_top_k_in_schedule_order() -> None:
     samples = [
         policy_trajectory(
@@ -296,7 +296,7 @@ def test_sampler_head_validation_is_local_to_trained_tokens_and_kept_columns() -
         attached(4, *wire_data())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_bridge_checks_alignment_only_against_recorded_rollout_log_probs() -> None:
     misaligned = [log_probs_fixture(0.5, 0.2, 0.1), log_probs_fixture(0.4, 0.2, 0.3)]
     data = attached(3, *wire_data(log_probs=misaligned, rollout_log_probs=False))

@@ -24,7 +24,7 @@ from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.remote import LoopbackPort, RelayDestination, RemoteExecutor, TunnelPump
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.unit
 
 
 class Service:

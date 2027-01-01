@@ -265,7 +265,7 @@ class FakeSample:
         self.remove_sample = False
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_one_call_becomes_one_sample_with_the_verifiers_reward(tmp_path, sessions) -> None:
     source = source_of(tmp_path)
     fields = run_one(sessions(source, AgentLab(reward=0.5)), source)
@@ -280,7 +280,7 @@ def test_one_call_becomes_one_sample_with_the_verifiers_reward(tmp_path, session
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_several_calls_become_one_sample_whose_later_prompt_tokens_are_masked(tmp_path, sessions) -> None:
     source = source_of(tmp_path)
     fields = run_one(sessions(source, AgentLab(turns=2)), source)
@@ -292,13 +292,13 @@ def test_several_calls_become_one_sample_whose_later_prompt_tokens_are_masked(tm
     assert fields.weight_versions == ("3", "3")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_last_call_at_its_token_limit_truncates_the_sample(tmp_path, sessions) -> None:
     source = source_of(tmp_path)
     assert run_one(sessions(source, AgentLab(), answer=(200, LIMITED)), source).status == "truncated"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_score_centering_gets_a_head_per_response_token_with_a_uniform_head_where_masked(tmp_path, sessions) -> None:
     heads = [[[-0.1, 7, None], [-2.5, 9, None]], [[-0.2, 8, None], [-1.9, 7, None]]]
     answer = {"text": "done", "meta_info": {**GENERATED["meta_info"], "output_top_logprobs": heads}}
@@ -312,7 +312,7 @@ def test_score_centering_gets_a_head_per_response_token_with_a_uniform_head_wher
     assert removed.topk_token_ids == ((0, 1),) and len(removed.topk_log_probs) == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("lab", "answer", "reward", "error"),
     [
@@ -371,7 +371,7 @@ class RaisingLab(AgentLab):
         raise RuntimeError("the Modal client failed")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_that_raises_stops_only_itself(tmp_path, sessions) -> None:
     source = source_of(tmp_path)
     fields = run_one(sessions(source, RaisingLab()), source)
@@ -392,7 +392,7 @@ class ForkChat(Chat):
         return [1, 2, 3] if len(messages) == 1 else [40, 41, 42]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_calls_that_do_not_assemble_are_a_removed_sample(tmp_path) -> None:
     source = source_of(tmp_path, scaffold_tolerance=0)
     session = HarborRolloutSession(source, chat=ForkChat((200, GENERATED)), model="/models/m", top_k=0, lab=ForkLab())
@@ -405,7 +405,7 @@ def test_calls_that_do_not_assemble_are_a_removed_sample(tmp_path) -> None:
     assert (result.reward, result.assembled) == (1.0, False)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_importing_job_validation_does_not_load_the_harbor_loop_workers() -> None:
     # Other tests already use the workers. Check the startup path in a fresh interpreter.
     script = """
@@ -418,7 +418,7 @@ assert "litellm" not in sys.modules
     subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_session_lets_a_lab_of_its_own_run_trials_on_several_loops(tmp_path, monkeypatch) -> None:
     # A lab of the deployment can run Harbor's trials without reef-eval's lab, which installs the same objects.
     monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
@@ -465,7 +465,7 @@ def run_with_character_chat(tmp_path: Path, chat: CharacterChat, reward: float) 
         session.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("reply", "context", "reply_limits", "trained"),
     [
@@ -493,7 +493,7 @@ def test_a_full_context_ends_the_rollout_with_its_scored_calls_as_a_truncated_sa
     assert result == TaskRolloutResult("token", "add", 0, 0.75, True, "")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_first_prompt_that_fills_the_context_trains_no_token(tmp_path) -> None:
     chat = CharacterChat("ok", max_context_tokens=6)
     fields = run_with_character_chat(tmp_path, chat, 1.0)
@@ -516,7 +516,7 @@ class AgentRecordingLab(AgentLab):
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_a_named_agent_runs_as_named(
     tmp_path, sessions
 ) -> None:
@@ -567,7 +567,7 @@ class BlockingLab(AgentLab):
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_blocking_agent_leaves_slimes_loop_free_and_concurrency_bounds_the_rollouts(tmp_path, sessions) -> None:
     source = source_of(tmp_path, concurrency=2)
     lab = BlockingLab()
@@ -634,7 +634,7 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
     assert read_task_rollout_results(Path(source.job_directory)) == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_remote_environment_builds_once_for_the_tasks_rollouts(tmp_path, sessions) -> None:
     source = source_of(tmp_path, sandbox="modal", concurrency=2)
     lab = AgentLab()
@@ -648,7 +648,7 @@ def test_a_remote_environment_builds_once_for_the_tasks_rollouts(tmp_path, sessi
     assert lab.builds == ["add"] and lab.runs == 3
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_build_removes_the_tasks_samples_after_a_second_try(tmp_path, sessions) -> None:
     source = source_of(tmp_path, sandbox="e2b")
     lab = AgentLab(build_error="no template")
@@ -671,7 +671,7 @@ def test_a_failed_build_removes_the_tasks_samples_after_a_second_try(tmp_path, s
     assert lab.builds == ["add", "add", "add"] and lab.runs == 4
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_later_group_rebuilds_after_a_cancelled_build(tmp_path, sessions) -> None:
     source = source_of(tmp_path, sandbox="e2b")
     lab = AgentLab()
@@ -701,7 +701,7 @@ class EnvironmentLab(AgentLab):
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("listed", [True, False])
 def test_rollouts_of_a_task_with_prepared_images_start_with_no_build_first(
     tmp_path, sessions, monkeypatch, listed
@@ -923,7 +923,7 @@ def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(t
     assert [result.group_index for result in read_task_rollout_results(tmp_path)] == [0, 1]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_read_task_rollout_results_accepts_lines_without_cause(tmp_path: Path) -> None:
     legacy_line = {
         "token": "t",
@@ -979,7 +979,7 @@ def test_a_result_that_contradicts_itself_is_refused(tmp_path, result_fields: tu
             read_task_rollout_results(tmp_path)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("status", "expected_cause"),
     [
@@ -1007,7 +1007,7 @@ def test_session_records_failure_cause_for_provider_http_errors(
     assert recorded.reward is None and recorded.cause == expected_cause
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_session_records_failure_cause_for_verifier_and_sandbox_failures(tmp_path: Path, sessions) -> None:
     source = source_of(tmp_path)
     run_one(sessions(source, AgentLab(reward=None)), source)
@@ -1061,7 +1061,7 @@ def test_session_records_failure_cause_for_verifier_and_sandbox_failures(tmp_pat
     assert "cause" not in scored_line
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("failure", ["malformed_json", "missing_key", "invalid_exception_shape", "os_error"])
 def test_training_rollout_failure_cause_ignores_unreadable_or_malformed_result_json(
     tmp_path: Path, monkeypatch, failure: str
@@ -1132,7 +1132,7 @@ def test_sample_fields_that_slime_could_not_train_are_refused(overrides: dict[st
     assert sample.response_length == len(sample.loss_mask) == len(sample.rollout_log_probs) == 2
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_job_record_reads_back(tmp_path) -> None:
     source = source_of(
         tmp_path,
@@ -1155,7 +1155,7 @@ def test_the_job_record_reads_back(tmp_path) -> None:
         TaskJobSource("j", "t", (("a", "a"),), HarborSettings(), "/job", 1.0, 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("deadline", [None, 30.0])
 def test_a_job_record_with_the_step_deadline_of_an_earlier_reef_reads_back(tmp_path, caplog, deadline) -> None:
     source = source_of(tmp_path, sandbox="modal")
@@ -1249,7 +1249,7 @@ def test_partial_rollout_record_and_cursor_state_round_trip_and_validation() -> 
     assert round_tripped.finish("e0-c0", status="aborted") is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_rollout_cursor_state_resumes_partials_before_advancing_and_rolls_epochs() -> None:
     prompts = TaskPrompts(list("abc"), seed=11)
     state = RolloutCursorState()
@@ -1283,7 +1283,7 @@ def test_rollout_cursor_state_resumes_partials_before_advancing_and_rolls_epochs
     assert [prompt for _, prompt in batch3] == expected.samples[:2]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_older_driver(
     tmp_path, monkeypatch
 ) -> None:
@@ -1462,7 +1462,7 @@ def test_the_engine_chat_renders_the_ids_of_one_full_encode_and_encodes_only_new
     assert len(chat.render(messages[:1], truncated)) == 3
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_engine_chat_answers_with_the_capture_of_the_engines_tokens() -> None:
     chat = Chat((200, LIMITED))
     status, body = chat.answer("/v1/chat/completions", CHAT)
@@ -1581,7 +1581,7 @@ def test_rollout_generation_respects_every_configured_token_budget(job_context, 
         assert sent["sampling_params"]["max_new_tokens"] == min(limits + room), (agent, job, trial)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_refused_prompt_leaves_a_shorter_one_free_and_the_trial_records_the_last_call_only() -> None:
     # An agent that shortens its history after the refusal sends a prompt that fits, and its rollout goes on.
     chat = CharacterChat("ok", max_context_tokens=10)
@@ -1601,7 +1601,7 @@ def test_a_refused_prompt_leaves_a_shorter_one_free_and_the_trial_records_the_la
 ENGINE_INPUT_TOO_LONG = "The input (32803 tokens) is longer than the model's context length (32768 tokens)."
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("answer", "is_context"),
     [
@@ -1629,7 +1629,7 @@ def test_an_engines_own_context_refusal_is_a_context_overflow_and_other_errors_k
 HEADS = [[[-0.1, 7, None], [-2.5, 9, None]], [[-0.2, 8, None], [-1.9, 7, None]]]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_engine_chat_records_the_engines_heads() -> None:
     answer = {"text": "done", "meta_info": {**GENERATED["meta_info"], "output_top_logprobs": HEADS}}
     chat = Chat((200, answer), topk_logprobs=2)

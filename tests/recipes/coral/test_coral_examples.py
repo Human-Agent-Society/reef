@@ -22,7 +22,7 @@ CORAL = Path(__file__).resolve().parents[3] / "recipes" / "beta" / "coral"
 EXAMPLES = CORAL / "examples"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_deployment_keeps_recipe_directories_and_gives_the_rounds_its_address(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("REEF_TOKEN", "test-token")
     monkeypatch.setenv("REEF_CORAL_STATE_DIR", str(tmp_path))
@@ -96,7 +96,7 @@ def stand_in_coral(monkeypatch, tmp_path: Path) -> list:
     return managers
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_run_coral_connects_the_adapter_and_the_watcher(monkeypatch, tmp_path: Path) -> None:
     managers = stand_in_coral(monkeypatch, tmp_path)
     polled = []
@@ -114,7 +114,7 @@ def test_run_coral_connects_the_adapter_and_the_watcher(monkeypatch, tmp_path: P
     assert watcher.scenario == manager._gateway._middleware.app.scenario == "coral-demo"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_run_coral_stops_the_agents_when_the_watcher_does_not_start(monkeypatch, tmp_path: Path) -> None:
     managers = stand_in_coral(monkeypatch, tmp_path)
     script = shutil.copy(EXAMPLES / "run_coral.py", tmp_path)
@@ -134,7 +134,7 @@ def test_run_coral_stops_the_agents_when_the_watcher_does_not_start(monkeypatch,
     assert managers[0].stopped
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_run_coral_reports_the_last_attempts_after_an_interrupt(monkeypatch, tmp_path: Path) -> None:
     managers = stand_in_coral(monkeypatch, tmp_path)
     manager_class = sys.modules["coral.agent.manager"].AgentManager

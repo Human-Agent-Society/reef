@@ -68,7 +68,7 @@ def pid_gone(pid: int) -> bool:
     return not state or state.startswith("Z")
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @given(st.integers(min_value=1, max_value=255))
 @example(errno.ENOENT)
 @example(errno.ESRCH)
@@ -86,7 +86,7 @@ def test_only_disappearance_during_a_proc_stat_read_counts_as_exit(number: int) 
             assert failure.value.errno == number
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_empty_stdin_delivers_eof_and_early_exit_ignores_broken_pipe(tmp_path: Path) -> None:
     empty_result = ProcessScope().run(
         request(
@@ -103,7 +103,7 @@ def test_empty_stdin_delivers_eof_and_early_exit_ignores_broken_pipe(tmp_path: P
     assert (early_exit.reason, early_exit.exit_code, early_exit.stdout) == ("exited", 7, "bye\n")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_exited_child_returns_promptly_when_detached_grandchild_holds_pipes(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     source = (
@@ -146,7 +146,7 @@ print("done", flush=True)
     assert (result.reason, result.exit_code, result.stdout) == ("exited", 0, "done\n")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_child_exiting_during_empty_selector_sleep_is_not_reported_as_timed_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -181,7 +181,7 @@ def test_child_exiting_during_empty_selector_sleep_is_not_reported_as_timed_out(
     assert (result.reason, result.exit_code, result.stdout, result.stderr) == ("exited", 0, "", "")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_timed_out_child_does_not_hang_on_detached_grandchild(tmp_path: Path) -> None:
     pid_file = tmp_path / "detached.pid"
     source = (
@@ -228,7 +228,7 @@ class FakeExitWatcher(ExitWatcher):
         return None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_open_exit_watcher_falls_back_when_darwin_lacks_kqueue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -276,7 +276,7 @@ def test_successive_drains_account_for_queued_bytes_until_both_pipes_close(left,
     assert queued_pipe_bytes(*streams, None) == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_post_exit_drain_preserves_queued_output_above_default_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -306,7 +306,7 @@ def test_post_exit_drain_preserves_queued_output_above_default_cap(
     assert len(capped.stdout) + len(capped.stderr) == 16
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_exit_watcher_check_and_close_are_serialized_with_scope_condition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -355,7 +355,7 @@ def test_exit_watcher_check_and_close_are_serialized_with_scope_condition(
     assert close_held_lock == [True]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_post_exit_drain_does_not_exceed_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real_drain_pipes = processes.drain_pipes
     drain_calls: list[tuple[int, int]] = []
@@ -419,7 +419,7 @@ def test_post_exit_drain_does_not_exceed_byte_budget(tmp_path: Path, monkeypatch
     assert 0 < total_drained <= EXIT_DRAIN_MAX_BYTES
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_darwin_permission_error_is_suppressed_only_when_exit_is_confirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -449,7 +449,7 @@ def test_darwin_permission_error_is_suppressed_only_when_exit_is_confirmed(
         process.wait()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_process_scope_run_raises_promptly_on_darwin_eperm_for_live_child(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -487,7 +487,7 @@ def test_process_scope_run_raises_promptly_on_darwin_eperm_for_live_child(
 
 
 # Fixes: 5d4c9d623
-@pytest.mark.property
+@pytest.mark.unit
 @settings(max_examples=5, deadline=None)
 @given(
     st.text(alphabet="aβ🙂\r\n\x00", min_size=1, max_size=9),
@@ -519,7 +519,7 @@ def test_duplex_pipes_preserve_the_complete_input_while_draining_both_outputs(pa
 
 
 # Fixes: 5d4c9d623
-@pytest.mark.property
+@pytest.mark.unit
 @given(st.integers(1, 512), st.integers(1, 512), st.integers(1, 1024))
 @example(8, 8, 10)
 def test_post_exit_budget_is_shared_across_pipes_and_deferred_bytes_remain_readable(left, right, budget):

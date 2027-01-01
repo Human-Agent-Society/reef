@@ -39,12 +39,12 @@ def module_name(path: Path) -> str:
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_catalog_page_is_the_output_of_its_generator() -> None:
     assert reference.PAGE.read_text(encoding="utf-8") == reference.render(), f"run: {reference.COMMAND}"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_catalog_page_shows_a_sphinx_role_as_a_literal() -> None:
     class Session:
         """Closes what :meth:`open` started."""
@@ -53,7 +53,7 @@ def test_the_catalog_page_shows_a_sphinx_role_as_a_literal() -> None:
     assert re.search(r":[a-z]+:`", reference.render()) is None, "the site build fails on a Sphinx role"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_package_names_each_kind() -> None:
     package = (REPO_ROOT / "reef" / "plugins" / "__init__.py").read_text(encoding="utf-8")
     assert len(KINDS) >= 10
@@ -103,14 +103,14 @@ def imports_public_catalog(source: str, package: str) -> bool:
     )
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_catalog_imports_use_python_identifier_spelling() -> None:
     assert imports_public_catalog("import reef.\uff50lugins.data_store", "reef.control")
     assert imports_public_catalog("from ..\uff41ssembly import build", "reef.control")
     assert not imports_public_catalog("from reef.core.plugins import PluginSettings", "reef.control")
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
     # reef.plugins and reef.assembly are for code outside Reef. Reef's own code imports from the defining module.
     listed = subprocess.run(
@@ -217,7 +217,7 @@ def _classes_in_annotation_text(member: object) -> set[type]:
     return found
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("path", [*KINDS, ASSEMBLY], ids=module_name)
 def test_a_plugin_imports_from_its_kind_each_class_that_a_listed_base_class_names(path: Path) -> None:
     # A plugin subclasses the abstract classes of its kind. It imports each class that their methods take or return,
@@ -245,7 +245,7 @@ def test_a_plugin_imports_from_its_kind_each_class_that_a_listed_base_class_name
     assert sorted(missing) == []
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_guide_gives_the_from_config_of_each_base_class() -> None:
     guide = (REPO_ROOT / "docs" / "developer-guide" / "production-interfaces.rst").read_text(encoding="utf-8")
     table = guide.split("* - Signature\n", 1)[1].split("\n\n", 1)[0]
@@ -273,7 +273,7 @@ def test_the_guide_gives_the_from_config_of_each_base_class() -> None:
     assert documented == declared
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_plugin_kinds_export_every_wire_header_and_the_task_images_variable() -> None:
     from reef.plugins import inference_runtime, training_backend
     from reef.protocol import headers

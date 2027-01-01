@@ -71,7 +71,7 @@ def test_every_exception_class_derives_from_reef_error_and_ends_in_error() -> No
         assert issubclass(error_type, ConfigError)
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_wire_imports_only_stdlib_and_protocol() -> None:
     subprocess.run(
         [
@@ -95,7 +95,7 @@ def test_wire_imports_only_stdlib_and_protocol() -> None:
     )
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_protocol_headers_import_alone_and_are_reexported_identically() -> None:
     subprocess.run(
         [

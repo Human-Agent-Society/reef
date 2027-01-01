@@ -138,7 +138,7 @@ def test_a_report_schema_that_reef_cannot_check_in_full_is_refused(tmp_path, sch
         check_report_body({"score": "0"}, recovered)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_report_schema_reads_every_keyword_and_names_the_wrong_field(tmp_path):
     directory = recipe_directory(tmp_path)
     schema = {
@@ -170,7 +170,7 @@ def test_a_report_schema_reads_every_keyword_and_names_the_wrong_field(tmp_path)
             check_report_body(body, schema)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_manifest_reads_a_running_runs_report_schema_that_a_start_refuses(tmp_path):
     # A run that started before Reef checked the keywords reads its directory again in each round.
     directory = recipe_directory(tmp_path)
@@ -181,7 +181,7 @@ def test_the_manifest_reads_a_running_runs_report_schema_that_a_start_refuses(tm
         read_recipe_manifest(directory)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_manifest_reads_every_section(tmp_path):
     manifest = read_recipe_manifest(recipe_directory(tmp_path))
 
@@ -226,7 +226,7 @@ def test_a_manifest_refuses_a_value_out_of_format(tmp_path, change, message):
     assert read_recipe_manifest(directory) == original
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_tests_need_a_section_and_the_section_needs_tests(tmp_path):
     without_section = MANIFEST.replace("tests: {entry: tests/test.sh, timeout_sec: 600}\n", "")
     with pytest.raises(RecipeManifestError, match="no tests section"):
@@ -235,7 +235,7 @@ def test_tests_need_a_section_and_the_section_needs_tests(tmp_path):
         read_recipe_manifest(recipe_directory(tmp_path / "b", tests=False))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("deadline", "reason"),
     [
@@ -268,7 +268,7 @@ def test_unquoted_invalid_yaml_timestamp_reports_file_and_position(tmp_path, cap
     assert reason in err
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_load_config_reports_invalid_unquoted_yaml_date_as_config_error(tmp_path):
     from reef.config.loading import load_config
     from reef.core.errors import DeployConfigError
@@ -281,7 +281,7 @@ def test_load_config_reports_invalid_unquoted_yaml_date_as_config_error(tmp_path
     assert "line 2, column 9" in str(caught.value)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("tagged_scalar", "secret", "expected_reason"),
     [
@@ -308,7 +308,7 @@ def test_invalid_tagged_scalar_does_not_echo_value(tmp_path, tagged_scalar, secr
     assert secret not in str(config_caught.value)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
     directory = recipe_directory(tmp_path)
     manifest = read_recipe_manifest(directory)
@@ -366,7 +366,7 @@ def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
     assert solve.rstrip().endswith("exec ./src/run.sh")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_round_task_of_a_recipe_without_tests_runs_no_verifier(tmp_path):
     manifest_text = MANIFEST.replace("tests: {entry: tests/test.sh, timeout_sec: 600}\n", "")
     directory = recipe_directory(tmp_path, manifest_text, tests=False)
@@ -377,7 +377,7 @@ def test_a_round_task_of_a_recipe_without_tests_runs_no_verifier(tmp_path):
     assert Task(round_task.directory).config.verifier.environment_mode is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_round_task_refuses_another_recipe_and_unknown_carried_paths(tmp_path):
     directory = recipe_directory(tmp_path)
     manifest = read_recipe_manifest(directory)
@@ -417,7 +417,7 @@ def trial_directory(root: Path, *, rewards=None, decision=None, error=None) -> P
     return directory
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_round_check_reads_the_decision_and_the_rewards(tmp_path):
     decision = {"activate": "art-3", "reason": "heldout +0.02", "feedback": {"improved": True}}
 
@@ -428,7 +428,7 @@ def test_the_round_check_reads_the_decision_and_the_rewards(tmp_path):
     assert result.feedback == {"improved": True}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("rewards", "decision", "error", "reason"),
     [
@@ -447,7 +447,7 @@ def test_the_round_check_serves_nothing_when_the_tests_did_not_decide(tmp_path, 
     assert reason in result.reason
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_round_check_does_not_follow_a_link_left_in_the_trial_directory(tmp_path):
     # The tests run in a container that can write the trial directory, so a link there can point at a host file.
     # A decision that is a link reads as no decision, and the outside file is not read.
@@ -460,7 +460,7 @@ def test_the_round_check_does_not_follow_a_link_left_in_the_trial_directory(tmp_
     assert "no decision.json" in result.reason
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_round_task_for_a_local_environment_leaves_the_network_public(tmp_path):
     directory = recipe_directory(tmp_path)
     local = RoundNetwork("http://127.0.0.1:8900", "http://127.0.0.1:8900/models", restricted=False)

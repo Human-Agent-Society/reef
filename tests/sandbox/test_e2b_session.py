@@ -24,7 +24,7 @@ from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, P
 
 e2b = pytest.importorskip("e2b")
 commands = pytest.importorskip("reef.execution.sandbox.e2b.commands")
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.unit
 
 #: ``setsid`` of util-linux, which macOS does not have.
 SETSID = f"""#!{sys.executable}

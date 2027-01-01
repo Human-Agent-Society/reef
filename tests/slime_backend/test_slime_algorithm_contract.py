@@ -110,7 +110,7 @@ def cookbook_family(name: str) -> SlimeAlgorithm:
     return resolve_loss_family(SLIME_ALGORITHMS.get(name, name))
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_each_built_in_family_resolves_by_its_name_and_trains_its_loss_type() -> None:
     loss_types = {
         "importance_sampling": "custom_loss",
@@ -131,7 +131,7 @@ def test_each_built_in_family_resolves_by_its_name_and_trains_its_loss_type() ->
         assert loss_family_reference(resolve_loss_family(name)) == name
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_class_reference_resolves_without_any_table() -> None:
     spec = resolve_loss_family(TOY)
     assert isinstance(spec, ToyAlgorithm)
@@ -213,7 +213,7 @@ def test_backend_validation_matches_the_loss_and_source_of_old_probabilities(fam
             spec.validate_backend_args(args)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
     # The objective reads its knobs off args by name, so the parse -> stamp
     # path is what keeps a Megatron actor from silently running a default.
@@ -443,7 +443,7 @@ def _family_source_files() -> list[Path]:
     return sorted(files)
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_family_packages_never_import_the_adapter_layer() -> None:
     # The dependency points one way: reef_adapters consumes the registry and
     # the SlimeAlgorithm interface; no family package may reach back into the
@@ -473,7 +473,7 @@ def test_family_packages_never_import_the_adapter_layer() -> None:
     assert offenders == []
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_adapter_layer_never_compares_against_a_family_name() -> None:
     # The adapter layer stays family-blind: per-family behavior rides the
     # spec's declared attributes, never a family name in code. Scanning every
@@ -499,7 +499,7 @@ def test_adapter_layer_never_compares_against_a_family_name() -> None:
     assert offenders == []
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_family_flags_carry_the_package_prefix() -> None:
     # Every option string a family registers starts with --<pkg>-; the
     # whitelisted deprecated aliases are tolerated next to a canonical flag.
@@ -591,7 +591,7 @@ TOY_WORKER_FUNCTIONS = (
 )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_worker_sets_the_path_of_each_function_that_the_class_names(write_module) -> None:
     assert NamedFunctionsToyAlgorithm.worker_functions() == {
         "before_train": "toy_named_functions:toy_objective_actor_pre_train",
@@ -649,7 +649,7 @@ def test_a_class_that_sets_an_attribute_of_the_older_form_is_refused_when_it_is_
         type("Unknown", (_TestAlgorithm,), {"required_worker_functions": ("before_step",)})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_training_service_refuses_a_wrong_function_without_importing_its_module(monkeypatch, write_module) -> None:
     # The training service reads the source file of the module; it imports no worker module.
     imported: list[str] = []
@@ -700,7 +700,7 @@ def test_only_the_required_loss_channel_unlocks_worker_resolution(write_module, 
                 assert getattr(args, WORKER_FUNCTION_ARGUMENTS[channel], None) == expected
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_worker_whose_module_does_not_import_names_the_class_and_the_attribute(write_module) -> None:
     # The source defines the function, so the service accepts the family; the worker's import fails, and its
     # error names the class, the attribute and the reference.
@@ -723,7 +723,7 @@ def test_a_worker_whose_module_does_not_import_names_the_class_and_the_attribute
         resolve_objective_paths(SimpleNamespace(loss_family="toy_objective", loss_family_ref=reference))
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_family_spec_modules_stay_driver_side() -> None:
     # The spec module is the driver-side half of a family package: the driver
     # imports it without the GPU stack, so no torch/megatron/slime imports at
@@ -747,7 +747,7 @@ def test_family_spec_modules_stay_driver_side() -> None:
     assert offenders == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dotted_family_reference_survives_a_fresh_worker_process(tmp_path) -> None:
     # The recipe's declaration does not travel with args: a worker process that
     # only sees the canonical name of a recipe's family cannot resolve it.

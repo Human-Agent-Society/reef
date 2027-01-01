@@ -56,7 +56,7 @@ def rendered(sample: TrajectorySample) -> JobData:
     return data
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("score", "hinted"), [(0.0, True), (1.0, False), (0.0, False)])
 def test_the_row_of_a_sample_without_a_teacher_request_holds_its_own_sequence(score: float, hinted: bool) -> None:
     (sample,) = rendered(attempt(score, hinted=hinted)).samples

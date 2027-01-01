@@ -117,7 +117,7 @@ OBSERVATION_IDS = TurnTokenizer.text_ids({"content": "100"})
 ANSWER_IDS = TurnTokenizer.text_ids({"content": "100 C"})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_uploaded_trajectory_trains_every_agent_turn_and_masks_the_rest(tokenizer: TurnTokenizer) -> None:
     uploaded = upload_of(ASK, CALL, ANSWER, THANKS)
 
@@ -142,7 +142,7 @@ def test_an_uploaded_trajectory_trains_every_agent_turn_and_masks_the_rest(token
     assert "rollout_log_probs" not in training
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_copied_context_agent_steps_render_and_train_nothing(tokenizer: TurnTokenizer) -> None:
     template = TokenizerChatTemplate(tokenizer)
 
@@ -195,7 +195,7 @@ def test_a_bad_upload_is_isolated_at_every_position_of_a_rendered_job(steps, rea
         assert result.data.samples == expected.samples, index
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_trains_in_segments(
     tokenizer: TurnTokenizer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -216,7 +216,7 @@ def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_tra
     assert left_out_positions(sample, tokenizer) == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_requested_job_trains_the_uploaded_trajectory_that_it_names(tokenizer: TurnTokenizer) -> None:
     samples = memory_samples("science", memory_data_store())
     job_data = RequestJobData(samples.for_trainer(""), RequestInputs())

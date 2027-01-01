@@ -33,7 +33,7 @@ from recipes.tttd.examples.tttd.harness.search import (
 EXAMPLE = REPO_ROOT / "recipes" / "tttd" / "examples" / "tttd"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_run_config_reads_the_grid_and_the_steps_of_both_stacks():
     slime, tinker = RunConfig.load(EXAMPLE / "serve.yaml"), RunConfig.load(EXAMPLE / "serve-tinker.yaml")
     assert (slime.groups_per_step, slime.rollouts_per_group, slime.steps) == (8, 64, 1)
@@ -41,7 +41,7 @@ def test_the_run_config_reads_the_grid_and_the_steps_of_both_stacks():
     assert slime.max_new_tokens == tinker.max_new_tokens == 26000 and slime.enable_thinking
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("stack", "stack_values", "recipe_values", "error"),
     [

@@ -131,7 +131,7 @@ class SwitchReplies:
         return SwitchCursor((reply,))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_storage_opens_a_scenario_again_without_the_write_lock(tmp_path):
     """The first open of a scenario makes its tables and its generation in write transactions. A later open by the
     same storage only reads them, so it does not wait for a writer of the scenario's database or of the data store."""
@@ -173,7 +173,7 @@ def changed_by_another(storage: SQLiteScenarioStorage) -> Iterator[sqlite3.Conne
         yield connection
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("call", [read_settings, open_session])
 def test_an_open_of_a_current_database_waits_for_no_writer(tmp_path: Path, call) -> None:
     with closing(SQLiteScenarioStorage(tmp_path)) as writer, closing(SQLiteScenarioStorage(tmp_path)) as storage:
@@ -188,7 +188,7 @@ def test_an_open_of_a_current_database_waits_for_no_writer(tmp_path: Path, call)
             assert monotonic() - started < 25
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("call", [read_settings, open_session])
 def test_a_database_that_a_later_reef_upgraded_meanwhile_is_refused(storages, call) -> None:
     first, second = storages
@@ -201,7 +201,7 @@ def test_a_database_that_a_later_reef_upgraded_meanwhile_is_refused(storages, ca
         assert connection.execute("SELECT version FROM schema_version").fetchall() == [(999,)]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("call", [read_settings, open_session])
 @pytest.mark.parametrize("version", [SCENARIO_FIRST_VERSION, SCENARIO_FIRST_VERSION + 1])
 def test_an_older_database_that_replaces_the_file_is_upgraded(storages, call, version: int) -> None:
@@ -227,7 +227,7 @@ def test_an_older_database_that_replaces_the_file_is_upgraded(storages, call, ve
     assert settings == ScenarioSettings(owner="acme", artifact_evaluation={"sandbox": "e2b"})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("call", [read_settings, open_session])
 def test_an_open_makes_a_table_that_came_without_a_new_version(storages, call) -> None:
     storage, _ = storages
@@ -262,7 +262,7 @@ def test_a_read_of_settings_that_no_one_changed_runs_no_statement_and_a_change_i
     assert statements == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_storage_that_read_the_settings_makes_a_table_that_another_removed_after(storages) -> None:
     storage, _ = storages
     assert storage.read_settings("math").owner == "acme"
@@ -273,7 +273,7 @@ def test_a_storage_that_read_the_settings_makes_a_table_that_another_removed_aft
         assert connection.execute("SELECT count(*) FROM artifact_evaluation_model").fetchone() == (0,)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_settings_of_a_scenario_that_another_service_deleted_make_no_database(storages) -> None:
     first, second = storages
     first.archive("math")
@@ -281,7 +281,7 @@ def test_the_settings_of_a_scenario_that_another_service_deleted_make_no_databas
     assert not any(path.exists() for path in second.state_paths("math"))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_read_settings_creates_no_database_when_file_is_archived_after_exists_check(
     storages, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -313,7 +313,7 @@ def test_sqlite_scenario_database_refuses_create_false_for_in_memory_database(da
         SQLiteScenarioDatabase(database, create=False)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_read_settings_handles_operational_error_when_database_is_removed_during_read(
     storages, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -329,7 +329,7 @@ def test_read_settings_handles_operational_error_when_database_is_removed_during
     assert not any(path.exists() for path in second.state_paths("math"))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_read_settings_reraises_operational_error_when_database_still_exists(
     storages, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -343,7 +343,7 @@ def test_read_settings_reraises_operational_error_when_database_still_exists(
         storage.read_settings("math")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_read_of_the_settings_makes_the_tables_of_a_new_file(storages) -> None:
     storage, _ = storages
     for file in storage.state_paths("math"):
@@ -390,7 +390,7 @@ def test_a_switch_that_never_lands_names_the_database_and_the_wait(reply: str, r
         sql_setup.enable_wal(SwitchReplies(reply), "records.sqlite3", timeout_seconds=0.01, retry_seconds=0.001)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_concurrent_openers_all_upgrade_a_rollback_mode_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -418,7 +418,7 @@ def test_concurrent_openers_all_upgrade_a_rollback_mode_database(
         assert reopened.execute("PRAGMA journal_mode").fetchone() == ("wal",)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_open_adds_the_evaluation_indexes_without_a_new_version(tmp_path: Path) -> None:
     expected = {
         "artifact_evaluation_created_seq",
@@ -469,7 +469,7 @@ def test_repeated_read_settings_reuses_cached_database(tmp_path: Path, monkeypat
         assert storage.read_settings("math") == ScenarioSettings(owner="acme")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_cached_settings_database_evicts_on_archive_unlink_recreation_and_newer_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -513,7 +513,7 @@ def test_cached_settings_database_evicts_on_archive_unlink_recreation_and_newer_
         assert first.settings_databases == {}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_cached_settings_database_lru_eviction_and_close_closes_all(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

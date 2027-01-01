@@ -790,7 +790,7 @@ def test_an_attempt_after_a_stop_still_knows_the_model_of_the_scores_that_it_fin
     assert run.serving().files == SEED.files
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("recipe", ["meta_harness", "gepa"])
 def test_two_scores_come_from_one_model_as_far_as_both_name_it(recipe: str) -> None:
     script = f"""

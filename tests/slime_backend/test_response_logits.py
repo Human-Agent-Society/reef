@@ -345,7 +345,7 @@ def _check_cp1_step(
     assert not torch.allclose(logs_bad["values"], logs_ref["values"], rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("cp_rank", [0, 1])
 @pytest.mark.parametrize("recompute", [False, True])
 @pytest.mark.parametrize("with_top_p", [False, True])
@@ -425,7 +425,7 @@ def test_zigzag_cp2_response_only_logits_match_full_values_and_gradients(
     torch.testing.assert_close(head_opt.weight.grad, d_weight_ref, rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_zigzag_cp2_all_prompt_rank_uses_dummy_row_with_zero_gradient(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(17)
     mpu = FakeMpu(cp_size=2, cp_rank=1)
@@ -460,7 +460,7 @@ def test_zigzag_cp2_all_prompt_rank_uses_dummy_row_with_zero_gradient(monkeypatc
     torch.testing.assert_close(head.weight.grad, torch.zeros_like(head.weight))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_zigzag_cp2_forward_only_hook_handles_interleaved_non_last_stage(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(23)
     mpu = FakeMpu(cp_size=2, cp_rank=0)
@@ -685,7 +685,7 @@ def test_response_only_logits_disables_unsupported_modes(
         assert response_logits.STATE.pending is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_openclawrl_teacher_reads_sq_by_schedule_order_with_new_token_tensors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -803,7 +803,7 @@ def test_openclawrl_teacher_reads_sq_by_schedule_order_with_new_token_tensors(
             torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_openclawrl_teacher_callback_validates_schedule_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=FakeMpu()))
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.data", SimpleNamespace(DataIterator=object))

@@ -48,7 +48,7 @@ def test_check_and_write_agree_with_the_shipped_settings_page(reference, tmp_pat
     assert set(reference.EXCLUDED) <= reference.declared_settings_classes(), "EXCLUDED names a class without settings"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_inference_table_lists_prefix_sharing_as_enabled_by_default() -> None:
     page = Path(__file__).resolve().parents[2] / "docs/reference/configuration-inference.rst"
     table = " ".join(page.read_text(encoding="utf-8").split())

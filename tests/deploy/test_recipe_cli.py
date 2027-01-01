@@ -192,7 +192,7 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_run_refuses_a_directory_without_a_readable_recipe(tmp_path: Path) -> None:
     with pytest.raises(DeployConfigError, match=r"holds no recipe\.yml"):
         run_recipe(ReefServer("http://127.0.0.1:9", TOKEN), "s", tmp_path)
@@ -209,7 +209,7 @@ def test_run_refuses_a_directory_without_a_readable_recipe(tmp_path: Path) -> No
         run_recipe(ReefServer("http://127.0.0.1:9", TOKEN), "s", directory)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_path_that_is_no_recipe_directory_names_what_to_give(tmp_path: Path) -> None:
     server = ReefServer("http://127.0.0.1:9", TOKEN)
     directory = recipe_directory(tmp_path)
@@ -222,7 +222,7 @@ def test_a_path_that_is_no_recipe_directory_names_what_to_give(tmp_path: Path) -
         run_recipe(server, "s", tmp_path / "absent")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_binary_file_in_place_of_a_recipe_is_an_error(tmp_path: Path, capsys) -> None:
     archive = tmp_path / "recipe.tar.gz"
     directory = recipe_directory(tmp_path)
@@ -241,7 +241,7 @@ def test_a_binary_file_in_place_of_a_recipe_is_an_error(tmp_path: Path, capsys) 
         assert message in capsys.readouterr().err
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("command", ["status", "output", "stop"])
 def test_the_help_of_each_command_says_what_it_does_and_takes(command: str, capsys) -> None:
     with pytest.raises(SystemExit):
@@ -260,7 +260,7 @@ def test_the_help_of_each_command_says_what_it_does_and_takes(command: str, caps
     }[command] in text
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_unusable_address_or_token_is_an_error_that_names_the_variable_and_no_token(monkeypatch, capsys) -> None:
     # The shell gives an empty --url for "$REEF_URL" when the variable is not set.
     monkeypatch.delenv("REEF_URL", raising=False)
@@ -276,7 +276,7 @@ def test_an_unusable_address_or_token_is_an_error_that_names_the_variable_and_no
     assert "correct --token or REEF_TOKEN" in text and "secret-value" not in text
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("answer", "message"),
     [

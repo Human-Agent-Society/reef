@@ -174,7 +174,7 @@ def test_block_diagonal_mask():
         assert torch.equal(mask, (image[:, None] == image[None, :]).unsqueeze(0))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_bilinear_weights_follow_hf_order():
     supported_transformers()
     from transformers.vision_utils import get_vision_bilinear_indices_and_weights
@@ -186,7 +186,7 @@ def test_bilinear_weights_follow_hf_order():
     torch.testing.assert_close(weights.float(), hf_weights.float(), atol=2**-8, rtol=0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_rotary_uses_fp32_inv_freq_in_bf16_model():
     supported_transformers()
     model = tiny_vision_model(torch.bfloat16)
@@ -197,7 +197,7 @@ def test_rotary_uses_fp32_inv_freq_in_bf16_model():
     assert torch.equal(rotary(positions), (positions.unsqueeze(-1) * inv_freq).flatten(1))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_tower_matches_hf_in_fp32():
     supported_transformers()
     reference = tiny_vision_model(torch.float32)
@@ -211,7 +211,7 @@ def test_tower_matches_hf_in_fp32():
     torch.testing.assert_close(actual, expected, atol=5e-3, rtol=5e-3)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_tower_calls_the_hf_forward_once_per_image_with_sglang_weights(monkeypatch):
     supported_transformers()
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
@@ -242,7 +242,7 @@ def test_tower_calls_the_hf_forward_once_per_image_with_sglang_weights(monkeypat
         model(pixels[:-8], grid_thw=torch.tensor(GRIDS))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_patch_embedding_matches_sglang():
     supported_transformers()
     conv = pytest.importorskip("sglang.srt.layers.conv")
@@ -262,7 +262,7 @@ def test_patch_embedding_matches_sglang():
         assert torch.equal(patch_embed(pixels), expected)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_position_embedding_matches_sglang():
     supported_transformers()
     qwen3_vl = pytest.importorskip("sglang.srt.models.qwen3_vl")
@@ -290,7 +290,7 @@ def test_position_embedding_matches_sglang():
     assert torch.equal(patched, expected)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_block_attention_matches_sglang():
     supported_transformers()
     vision_attention = pytest.importorskip("sglang.srt.layers.attention.vision")

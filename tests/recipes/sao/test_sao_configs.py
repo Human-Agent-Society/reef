@@ -584,7 +584,7 @@ def test_user_facing_example_deployment_resolves(config_path: Path, tmp_path: Pa
         assert_one_optimizer_step(manifest.config)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> None:
     from reef.config.parsing import service_config_from_mapping
 
@@ -600,7 +600,7 @@ def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> 
     assert Path(config["training"]["checkpoint_dir"]) == state_dir / "checkpoints"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
 def test_cookbook_training_config_parses_and_validates(config_path: Path) -> None:
     pytest.importorskip("torch")
@@ -645,7 +645,7 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
         check_task_job_options(args)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "config",
     [

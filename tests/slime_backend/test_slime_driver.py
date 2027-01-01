@@ -185,7 +185,7 @@ def exit_calls(monkeypatch) -> list[tuple[Any, ...]]:
     return calls
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_component_parses_the_arguments_at_deployment_and_starts_nothing(tmp_path, parsed):
     component = Component(SETTINGS)
     component.start_jobs()
@@ -197,7 +197,7 @@ def test_the_component_parses_the_arguments_at_deployment_and_starts_nothing(tmp
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(tmp_path, parsed):
     component = Component(SETTINGS)
     component.start_jobs()
@@ -227,7 +227,7 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_relative_checkpoint_paths_name_the_same_save_root_in_the_service_and_in_each_driver(
     tmp_path, parsed, monkeypatch
 ):
@@ -258,7 +258,7 @@ def test_relative_checkpoint_paths_name_the_same_save_root_in_the_service_and_in
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_each_scenario_trains_in_a_save_root_of_its_own(tmp_path, parsed):
     options = {
         "hf-checkpoint": "/models/test",
@@ -313,7 +313,7 @@ def save_root_options(root: Path) -> dict[str, str]:
     return {"hf-checkpoint": "/models/test", "save": str(root / "megatron"), "save-hf": str(root / "hf/{rollout_id}")}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_scenario_of_another_model_trains_that_model_in_its_save_root(tmp_path, parsed):
     model = tmp_path / "coder"
     model.mkdir()
@@ -370,7 +370,7 @@ def test_a_scenario_of_another_model_trains_that_model_in_its_save_root(tmp_path
         written.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_deployment_without_a_model_keeps_its_architecture_flags_for_each_scenarios_model(tmp_path, parsed):
     options = save_root_options(tmp_path)
     options.pop("hf-checkpoint")
@@ -412,7 +412,7 @@ def test_a_kl_term_takes_the_jobs_model_as_its_reference_unless_the_options_name
         assert with_reference_model(projected) == projected
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_may_continue_an_earlier_rollout_until_retention_deletes_it(tmp_path, parsed):
     component = Component(SETTINGS)
     megatron = tmp_path / "megatron"
@@ -431,7 +431,7 @@ def test_a_job_may_continue_an_earlier_rollout_until_retention_deletes_it(tmp_pa
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("ending", "exit_status", "is_released"),
     [("sys.exit(1)", 1, True), ("os.kill(os.getpid(), signal.SIGKILL)", -signal.SIGKILL, False)],
@@ -555,7 +555,7 @@ def confirm_release(root: Path, job: TrainingJob, failure: str) -> None:
     record.unlink()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_continuing_job_trains_in_the_idle_driver_and_another_scenarios_job_replaces_it(reusing):
     first = ended(reusing, sft_job(reusing))
     # The pipe must preserve the complete job ID, including whitespace.
@@ -587,7 +587,7 @@ def test_a_continuing_job_trains_in_the_idle_driver_and_another_scenarios_job_re
     assert reusing.idle_driver is None and driver_events(reusing)[-1] == (other_id, "close")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_idle_driver_of_a_dataset_job_trains_the_next_dataset(reusing):
     def dataset_job(job: TrainingJob, path: str) -> TrainingJob:
         chosen = {**parameters("slime_dataset"), "dataset": {"path": path}}
@@ -601,7 +601,7 @@ def test_the_idle_driver_of_a_dataset_job_trains_the_next_dataset(reusing):
     assert driver_events(reusing) == [(process_id, "start"), (process_id, "train job-0"), (process_id, "train job-1")]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_restart_trains_an_unfinished_job_whose_parameters_a_new_job_cannot_have(stepped, monkeypatch):
     harbor = {"step_deadline_seconds": 30}
     job = replace(sft_job(stepped), parameters={**parameters("slime_dataset"), "harbor": harbor})
@@ -623,7 +623,7 @@ def test_a_restart_trains_an_unfinished_job_whose_parameters_a_new_job_cannot_ha
     assert [event for _, event in driver_events(stepped)] == ["start", "train job-0"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("cause", ["lost worker", "SIGTERM"])
 def test_a_new_driver_trains_the_job_when_the_idle_one_ended_and_released_its_workers(reusing, cause):
     ended(reusing, sft_job(reusing))
@@ -643,7 +643,7 @@ def test_a_new_driver_trains_the_job_when_the_idle_one_ended_and_released_its_wo
     assert events[0][0] != events[3][0] and reusing.idle_driver.job.job_id == "job-1"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("moment", ["before the request", "at the request"])
 def test_no_driver_replaces_a_killed_idle_one_until_an_operator_confirms_the_release(reusing, moment):
     ended(reusing, sft_job(reusing))
@@ -682,7 +682,7 @@ def test_no_driver_replaces_a_killed_idle_one_until_an_operator_confirms_the_rel
     assert status.state == "finished" and status.metrics["rollout_id"] == 1, status.error
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_signal_after_handoff_cannot_launch_another_driver(reusing):
     ended(reusing, sft_job(reusing))
     process = reusing.idle_driver.process
@@ -704,7 +704,7 @@ def test_a_signal_after_handoff_cannot_launch_another_driver(reusing):
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("marker", "trainings", "state", "error"),
     [
@@ -734,7 +734,7 @@ def test_a_continuing_job_that_ends_without_its_checkpoint_ends_its_driver_and_t
     assert len({process_id for process_id, _ in events}) == 1 and reusing.idle_driver is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("previous", "marker"),
     [
@@ -827,7 +827,7 @@ def kill_service_at(is_reached: Callable[[], bool], script: str, root: Path, *ar
         service.wait()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("moment", ["the driver starts", "the driver trains", "the driver is idle"])
 def test_a_new_service_waits_until_the_driver_of_a_killed_one_released_its_workers(
     tmp_path, parsed, monkeypatch, caplog, moment
@@ -892,7 +892,7 @@ def test_a_new_service_waits_until_the_driver_of_a_killed_one_released_its_worke
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("job_id", "trained"),
     [("job-0", ["start", "train job-0"]), ("job-1", ["start", "train job-0", "train job-1"])],
@@ -939,7 +939,7 @@ def lose_service(component: SlimeTrainingComponent) -> subprocess.Popen[bytes]:
     return idle.process
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("ending", ["failed release", "SIGKILL"])
 def test_a_waiting_service_trains_nothing_after_a_driver_that_did_not_release_its_workers(stepped, caplog, ending):
     assert ran(stepped, sft_job(stepped)).state == "finished"
@@ -985,7 +985,7 @@ def test_a_waiting_service_trains_nothing_after_a_driver_that_did_not_release_it
         restarted.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_cancel_ends_a_waiting_job_and_a_close_leaves_it_to_resume(stepped, caplog):
     assert ran(stepped, sft_job(stepped)).state == "finished"
     held_close = stepped.job_directory("job-0") / "held-close"
@@ -1020,7 +1020,7 @@ def test_a_cancel_ends_a_waiting_job_and_a_close_leaves_it_to_resume(stepped, ca
     assert [event for _, event in driver_events(stepped)] == events
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_waiting_job_that_is_cancelled_just_before_the_lock_is_free_starts_no_driver(stepped, monkeypatch):
     lock = slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE)
 
@@ -1055,7 +1055,7 @@ def stop_at(
     monkeypatch.setattr(component, step, call_and_stop)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("step", ["run", "prepare_driver_files", "take_driver_lock", "wait_for_archive"])
 def test_a_job_that_is_cancelled_before_it_has_a_driver_writes_nothing_and_keeps_no_lock(stepped, monkeypatch, step):
     prepare_driver_files, prepared = stepped.prepare_driver_files, []
@@ -1141,7 +1141,7 @@ def test_a_job_that_stops_before_it_has_a_driver_starts_none(
     assert scenario_save_root(reusing.root, "other").exists() is (step in ("check_launch", "stop_idle_driver"))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_local", [True, False], ids=["same service", "another service"])
 @pytest.mark.parametrize(
     ("moment", "error"),
@@ -1211,7 +1211,7 @@ def test_a_job_whose_driver_does_not_start_keeps_the_idle_one(reusing, monkeypat
     assert not list(directory.glob("driver*")) and not scenario_save_root(reusing.root, "other").exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_local", [True, False], ids=["same service", "another service"])
 def test_an_idle_driver_stops_only_once_the_process_of_the_next_driver_is_ready(reusing, is_local):
     assert ended(reusing, sft_job(reusing)).state == "finished"
@@ -1248,7 +1248,7 @@ def test_an_idle_driver_stops_only_once_the_process_of_the_next_driver_is_ready(
             service.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("change", "error"),
     [
@@ -1293,7 +1293,7 @@ slime_driver.ran(component, replace(slime_driver.sft_job(component, "job-1"), sc
 """
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("moment", ["during the imports", "while the ready process waits for the lock"])
 def test_a_service_that_is_killed_before_its_driver_starts_leaves_no_process_and_no_request(reusing, moment):
     directory, request = reusing.job_directory("job-1"), reusing.root / DRIVER_REQUEST_FILE
@@ -1337,7 +1337,7 @@ def test_a_service_that_is_killed_before_its_driver_starts_leaves_no_process_and
     assert [event for _, event in driver_events(reusing)] == [*trained, "close", "start", "train job-1", "close"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_process_that_a_driver_left_does_not_keep_the_lock_of_the_drivers(stepped):
     stepped.job_directory("job-0").mkdir()
     (stepped.job_directory("job-0") / "leaving-child").touch()
@@ -1352,7 +1352,7 @@ def test_a_process_that_a_driver_left_does_not_keep_the_lock_of_the_drivers(step
     assert not scenario_save_root(stepped.root, "s").exists() and stepped.driver_lock is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("moment", ["while the driver is idle", "while the job trains"])
 def test_a_service_hands_its_idle_driver_over_to_the_job_of_another_one(reusing, caplog, moment):
     events, hanging = reusing.root / "driver-events", reusing.job_directory("job-0") / "hanging"
@@ -1402,7 +1402,7 @@ def take_request(component: SlimeTrainingComponent) -> int:
     return request
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_started_job_keeps_the_idle_driver_and_its_end_hands_the_driver_over(stepped, monkeypatch):
     assert ran(stepped, sft_job(stepped)).state == "finished"
     write_driver_files, requests = stepped.write_driver_files, []
@@ -1426,7 +1426,7 @@ def test_a_started_job_keeps_the_idle_driver_and_its_end_hands_the_driver_over(s
     assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "train job-1", "close"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("ending", ["cancel", "close"])
 def test_a_job_that_no_longer_waits_takes_no_driver_from_another_service(reusing, caplog, ending):
     events, hanging = reusing.root / "driver-events", reusing.job_directory("job-0") / "hanging"
@@ -1458,7 +1458,7 @@ def test_a_job_that_no_longer_waits_takes_no_driver_from_another_service(reusing
     wait_until(lambda: not reusing.is_idle_driver_watched)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("moment", ["as soon as it has the request", "while it waits"])
 def test_a_cancel_withdraws_the_request_before_its_service_looks_again(reusing, monkeypatch, moment):
     assert ended(reusing, sft_job(reusing)).state == "finished"
@@ -1512,7 +1512,7 @@ def test_a_cancel_withdraws_the_request_before_its_service_looks_again(reusing, 
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "train job-2"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "failure",
     [
@@ -1576,7 +1576,7 @@ def test_a_service_without_a_driver_leaves_the_job_to_the_one_that_trains_it(reu
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "train job-1"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_launch_leaves_the_job_to_the_idle_driver_that_accepted_it(stepped, monkeypatch, caplog):
     assert ran(stepped, sft_job(stepped)).state == "finished"
     directory, other = stepped.job_directory("job-1"), new_service()
@@ -1602,7 +1602,7 @@ def test_a_failed_launch_leaves_the_job_to_the_idle_driver_that_accepted_it(step
     assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "train job-1"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_idle_driver_gets_no_job_whose_failure_another_service_records(stepped, monkeypatch, caplog):
     caplog.set_level("INFO", logger=slime_component.logger.name)
     assert ran(stepped, sft_job(stepped)).state == "finished"
@@ -1633,7 +1633,7 @@ def test_an_idle_driver_gets_no_job_whose_failure_another_service_records(steppe
     assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "train job-2"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_idle_driver_that_ended_before_its_next_job_leaves_no_record(stepped, monkeypatch):
     assert ran(stepped, sft_job(stepped)).state == "finished"
     process, record, synced = stepped.idle_driver.process, stepped.root / UNRELEASED_DRIVER_FILE, []
@@ -1652,7 +1652,7 @@ def test_an_idle_driver_that_ended_before_its_next_job_leaves_no_record(stepped,
     assert len(synced) == 1 and not record.exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_no_driver_starts_before_the_failure_of_a_launch_is_recorded(stepped, monkeypatch):
     taken = []
 
@@ -1671,7 +1671,7 @@ def test_no_driver_starts_before_the_failure_of_a_launch_is_recorded(stepped, mo
     assert ran(stepped, sft_job(stepped, "job-1")).state == "finished"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("moment", ["while the driver starts", "while the job trains", "while the driver is idle"])
 def test_an_archive_leaves_the_driver_of_another_scenario_to_its_service(reusing, monkeypatch, moment):
     # The other service trained the scenario once. Its driver then trains a scenario that stays.
@@ -1721,7 +1721,7 @@ def test_an_archive_leaves_the_driver_of_another_scenario_to_its_service(reusing
     assert [event for _, event in driver_events(reusing)] == events
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("moment", ["while the job trains", "while the driver is idle"])
 def test_an_archive_moves_a_scenario_once_another_service_stopped_its_idle_driver(reusing, monkeypatch, moment):
     monkeypatch.setattr(slime_component, "ARCHIVE_WAIT_S", 60)
@@ -1763,7 +1763,7 @@ def test_an_archive_moves_a_scenario_once_another_service_stopped_its_idle_drive
     archiving.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("ending", ["the archive ends", "the job is cancelled"])
 def test_a_job_writes_nothing_while_another_service_archives_its_scenario(stepped, monkeypatch, ending):
     assert ran(stepped, sft_job(stepped)).state == "finished"
@@ -1797,7 +1797,7 @@ def test_a_job_writes_nothing_while_another_service_archives_its_scenario(steppe
         assert status.state == "finished" and is_waiting_over and save_root.is_dir(), status.error
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("record", ["missing", "unreadable", "of an unknown job"])
 def test_an_archive_moves_nothing_while_a_driver_of_an_unknown_scenario_runs(stepped, monkeypatch, record):
     monkeypatch.setattr(slime_component, "ARCHIVE_WAIT_S", 0)
@@ -1817,7 +1817,7 @@ def test_an_archive_moves_nothing_while_a_driver_of_an_unknown_scenario_runs(ste
     assert not is_lock_taken(slime_component.scenario_lock_file(stepped.root, "s"))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_service_lost", [False, True])
 def test_no_archive_moves_files_that_the_workers_of_a_killed_driver_can_write(stepped, monkeypatch, is_service_lost):
     monkeypatch.setattr(slime_component, "ARCHIVE_WAIT_S", 60)
@@ -1837,7 +1837,7 @@ def test_no_archive_moves_files_that_the_workers_of_a_killed_driver_can_write(st
     assert (stepped.release_failure is None) is is_service_lost
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_driver_that_does_not_release_its_workers_for_another_service_has_no_successor(reusing):
     reusing.job_directory("job-0").mkdir()
     (reusing.job_directory("job-0") / "failing-close").touch()
@@ -1858,7 +1858,7 @@ def test_a_driver_that_does_not_release_its_workers_for_another_service_has_no_s
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "close"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("mask", "mode"), [(0o000, 0o660), (0o002, 0o660), (0o022, 0o640), (0o077, 0o600)])
 def test_the_umask_decides_who_can_open_a_new_lock_file_and_an_existing_one_stays(stepped, mask, mode):
     paths = [stepped.root / name for name in (DRIVER_LOCK_FILE, DRIVER_REQUEST_FILE)]
@@ -1890,7 +1890,7 @@ def test_the_umask_decides_who_can_open_a_new_lock_file_and_an_existing_one_stay
         os.umask(previous)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.skipif(os.geteuid() == 0, reason="root opens every file")
 @pytest.mark.parametrize("name", [DRIVER_LOCK_FILE, DRIVER_REQUEST_FILE, "the lock of the scenario"])
 def test_a_service_that_cannot_open_a_lock_file_starts_no_driver_and_leaves_the_file(stepped, name):
@@ -1914,7 +1914,7 @@ def test_a_service_that_cannot_open_a_lock_file_starts_no_driver_and_leaves_the_
     assert save_root.is_dir() and not (stepped.root / "driver-events").exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
 def test_a_service_that_cannot_read_the_record_of_a_driver_starts_no_other_one(stepped):
     # Only its owner can read the record, so a service of another user knows no more than that a driver left it.
@@ -1941,7 +1941,7 @@ def test_a_service_that_cannot_read_the_record_of_a_driver_starts_no_other_one(s
         restarted.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_cancel_while_the_driver_starts_leaves_no_failure(stepped, monkeypatch):
     driver_metrics, killpg = stepped.driver_metrics, os.killpg
     held_start, starting = (stepped.job_directory("job-0") / name for name in ("held-start", "starting"))
@@ -2018,7 +2018,7 @@ driver.main()
 """
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_no_driver_starts_after_repeated_signals_prevented_the_release(stepped, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(stepped, "script", TWICE_INTERRUPTED_DRIVER)
@@ -2031,7 +2031,7 @@ def test_no_driver_starts_after_repeated_signals_prevented_the_release(stepped, 
     assert not (stepped.root / "driver-events").exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("moment", "logged"),
     [("during training", "the workers did not end"), ("after the driver is kept", "did not confirm the release")],
@@ -2070,7 +2070,7 @@ def test_a_cancelled_job_stays_cancelled_when_its_driver_does_not_release_its_wo
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "close"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("moment", ["before the driver is kept", "after the driver is kept"])
 def test_archiving_a_finishing_job_stops_its_driver_even_if_the_scenario_name_is_reused(stepped, monkeypatch, moment):
     # The scenario that the deletion worker archives while each job ends. No job of the scenario "other" runs.
@@ -2113,7 +2113,7 @@ def test_archiving_a_finishing_job_stops_its_driver_even_if_the_scenario_name_is
     assert stepped.idle_driver.job.job_id == "job-1"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("moment", ["before the driver is kept", "after the driver is kept"])
 def test_cancellation_releases_the_driver_only_if_it_wins_completion(stepped, monkeypatch, moment):
     idle_driver = slime_component.IdleDriver
@@ -2156,7 +2156,7 @@ def test_cancellation_releases_the_driver_only_if_it_wins_completion(stepped, mo
     assert new_id != driver_events(stepped)[0][0]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("released", [True, False])
 def test_a_job_whose_result_cannot_be_written_leaves_no_idle_driver(stepped, monkeypatch, released):
     directory = stepped.job_directory("job-0")
@@ -2192,7 +2192,7 @@ def test_a_job_whose_result_cannot_be_written_leaves_no_idle_driver(stepped, mon
         assert events == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("archived", [False, True])
 def test_a_job_that_fails_before_it_has_a_driver_keeps_the_idle_one(stepped, tmp_path, monkeypatch, archived):
     # Reef derives no layout of this model type, so a job of the model fails while the component prepares its driver.
@@ -2247,7 +2247,7 @@ def held_download(monkeypatch):
     held.can_finish.set()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("ending", ["bad layout", "failed download", "cancel", "close", "valid model"])
 def test_a_service_asks_for_the_driver_of_another_one_only_for_a_ready_job(reusing, held_download, tmp_path, ending):
     assert ended(reusing, sft_job(reusing)).state == "finished"
@@ -2300,7 +2300,7 @@ def test_a_service_asks_for_the_driver_of_another_one_only_for_a_ready_job(reusi
         other.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_ready_job_of_another_service_takes_the_idle_driver_during_a_preparation(reusing, held_download, tmp_path):
     assert ended(reusing, sft_job(reusing)).state == "finished"
     write_json(tmp_path / "model" / "config.json", {"model_type": "qwen3"})
@@ -2326,7 +2326,7 @@ def test_a_ready_job_of_another_service_takes_the_idle_driver_during_a_preparati
     assert [event for _, event in driver_events(reusing)] == trained[:-1]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("waiting", "scenario", "is_kept"),
     [
@@ -2363,7 +2363,7 @@ def test_a_job_that_is_not_ready_keeps_the_idle_driver_only_from_an_archive_of_i
     assert stepped.idle_driver.job.job_id == "job-1"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("content", "error"), [(None, "FileNotFoundError"), ("megatron: [", "ParserError")], ids=["missing", "malformed"]
 )
@@ -2396,7 +2396,7 @@ def test_a_job_with_a_broken_role_config_keeps_the_idle_driver(tmp_path, parsed,
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("record", "error"),
     [
@@ -2440,7 +2440,7 @@ def job_worker(
     return TrainingJobWorker(component, queue, data_store, backends, checks=checks, worker_id="training")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("moment", "state", "idle_job", "events"),
     [
@@ -2489,7 +2489,7 @@ def test_a_refused_checkpoint_stops_only_the_driver_that_its_job_left(
     assert [event for _, event in driver_events(stepped)] == events
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("failed_call", ["submit", "finish"])
 def test_the_release_of_a_failed_attempt_keeps_the_driver_of_a_retry_with_the_same_job_id(
     reusing, tmp_path, monkeypatch, failed_call
@@ -2565,7 +2565,7 @@ def test_continuation_requires_every_identity_field_and_compatible_optimizer_sta
     assert not component.continues_job(previous, replace(following, previous_job_id=None))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("job_id", "file", "value"),
     [
@@ -2621,7 +2621,7 @@ class ProvidedStartAlgorithm(PgAlgorithm):
     at_worker_start = f"{__name__}:keep_weights"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("objective", "algorithm_options", "keeps"),
     [
@@ -2644,7 +2644,7 @@ def test_only_the_worker_functions_that_reef_provides_fit_the_next_job(
     assert component.can_keep_workers(replace(sft_job(component), parameters=chosen)) is keeps
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_driver_that_holds_a_serving_session_can_train_the_next_job(tmp_path, parsed):
     component = Component(SETTINGS)
     write_json(component.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32})
@@ -2657,7 +2657,7 @@ def test_a_driver_that_holds_a_serving_session_can_train_the_next_job(tmp_path, 
         assert component.can_keep_workers(rollout_job)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("option", ["--keep-old-actor", "--ref-update-interval=4"])
 def test_a_driver_whose_workers_replace_a_second_copy_of_the_weights_trains_one_job(tmp_path, parsed, option):
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, option)))
@@ -2679,7 +2679,7 @@ def role_config(tmp_path, parsed) -> Path:
     return path
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_custom_config_can_replace_the_actor_overrides_after_flag_parsing(role_config, tmp_path):
     custom = tmp_path / "custom.yaml"
     custom.write_text(yaml.safe_dump({"megatron_config_path": str(role_config)}))
@@ -2725,7 +2725,7 @@ class ProvidedCriticAlgorithm(PgAlgorithm):
         critic_args.reef_load_optimizer_state = True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("objective", "use_critic", "hook", "can_reuse"),
     [
@@ -2827,7 +2827,7 @@ def test_actor_and_critic_reuse_follow_the_jobs_snapshot_of_stateful_overrides(r
     assert component.args.no_load_optim and component.args.no_load_rng and component.args.finetune
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_actors_override_that_changed_in_place_needs_new_workers(role_config):
     settings = replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}"))
     component = Component(settings)
@@ -2855,7 +2855,7 @@ def test_an_actors_override_that_changed_in_place_needs_new_workers(role_config)
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_driver_and_its_reuse_follow_the_overrides_that_its_job_was_prepared_with(role_config, monkeypatch):
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
     component.script = REUSABLE_DRIVER
@@ -2894,7 +2894,7 @@ def test_a_driver_and_its_reuse_follow_the_overrides_that_its_job_was_prepared_w
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_actor_and_the_critic_read_the_jobs_copy_of_the_overrides(role_config, tmp_path, monkeypatch):
     def write_rates(actor: float, critic: float) -> str:
         rates = {"actor": actor, "critic": critic}
@@ -2943,7 +2943,7 @@ class OldActorAlgorithm(PgAlgorithm):
         args.keep_old_actor = args.pg_old_actor
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("old_actor", [False, True])
 def test_a_driver_whose_algorithm_turns_on_slimes_old_actor_trains_one_job(parsed, monkeypatch, old_actor):
     def configure(args, family, arguments):
@@ -2985,7 +2985,7 @@ class SameRoleConfigAlgorithm(PgAlgorithm):
         pass
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("algorithm", "deployment_file", "selected"),
     [
@@ -3036,7 +3036,7 @@ def test_an_algorithm_that_can_choose_the_overrides_gets_the_deployments_path(
     assert args.megatron_config_path == (None if selected is None else str(tmp_path / selected))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("objective", ["sao", SLIME_ALGORITHMS["pg"]])
 def test_built_in_algorithms_and_those_without_backend_settings_train_with_the_jobs_copy(role_config, objective):
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
@@ -3047,7 +3047,7 @@ def test_built_in_algorithms_and_those_without_backend_settings_train_with_the_j
     assert component.can_keep_workers(job)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_closing_the_component_disposes_the_serving_session_that_a_driver_left(tmp_path, parsed):
     component = Component(SETTINGS)
     component.start_jobs()
@@ -3072,7 +3072,7 @@ def test_closing_the_component_disposes_the_serving_session_that_a_driver_left(t
     assert "disposed" in (root / SERVING_LOG).read_text()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_replaced", [False, True])
 def test_the_disposal_leaves_a_session_that_started_after_the_components_check(
     tmp_path, parsed, monkeypatch, is_replaced
@@ -3102,7 +3102,7 @@ def test_the_disposal_leaves_a_session_that_started_after_the_components_check(
     assert read_json(session) == (newer if is_replaced else None)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("has_earlier_lock", [False, True])
 def test_a_serving_session_starts_and_ends_with_only_the_lock_of_the_drivers(stepped, monkeypatch, has_earlier_lock):
     # An earlier version locked a file of its own for the session. A service of another user could leave it, without
@@ -3164,7 +3164,7 @@ def is_driver_lock_taken(root: Path) -> bool:
     return is_lock_taken(root / DRIVER_LOCK_FILE)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_no_driver_starts_until_the_disposal_of_a_killed_service_ended(tmp_path, parsed, caplog):
     session, held = tmp_path / SERVING_FILE, tmp_path / "held-disposal"
     write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
@@ -3189,7 +3189,7 @@ def test_no_driver_starts_until_the_disposal_of_a_killed_service_ended(tmp_path,
             component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("keeps_record", [False, True])
 def test_a_disposal_that_hangs_ends_and_the_next_close_disposes_the_session(stepped, monkeypatch, keeps_record):
     session, record = stepped.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32}
@@ -3215,7 +3215,7 @@ def test_a_disposal_that_hangs_ends_and_the_next_close_disposes_the_session(step
     assert not session.exists() and [event for _, event in driver_events(stepped)] == ["disposed"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_disposal_whose_import_of_ray_hangs_ends_after_its_service_was_killed(tmp_path, parsed):
     session, record = tmp_path / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32}
     write_json(session, record)
@@ -3238,7 +3238,7 @@ def test_a_disposal_whose_import_of_ray_hangs_ends_after_its_service_was_killed(
     assert not session.exists() and [event for _, event in driver_events(component)] == ["disposed"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_disposal_that_hangs_before_its_own_deadline_begins_ends_with_the_close(stepped, monkeypatch):
     session, record = stepped.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32}
     write_json(session, record)
@@ -3268,7 +3268,7 @@ if sys.argv[1] == "--dispose":
 """
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_process_that_a_disposal_left_does_not_keep_the_lock_of_the_drivers(stepped):
     write_json(stepped.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32})
     (stepped.root / "leaving-child").touch()
@@ -3283,7 +3283,7 @@ def test_a_process_that_a_disposal_left_does_not_keep_the_lock_of_the_drivers(st
     assert ended_last == "disposed" and not (stepped.root / SERVING_FILE).exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.skipif(os.geteuid() == 0, reason="root opens every file")
 def test_a_log_that_another_service_left_does_not_keep_the_serving_session(stepped, caplog):
     session, earlier_log = stepped.root / SERVING_FILE, stepped.root / SERVING_LOG
@@ -3347,7 +3347,7 @@ def prevent_stop(component: SlimeTrainingComponent, patch: pytest.MonkeyPatch) -
     refuse_signals(patch)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("failing", [("driver",), ("session",), ("driver", "session")])
 def test_a_failed_close_releases_what_it_can_and_the_next_close_releases_the_rest(stepped, monkeypatch, failing):
     assert ran(stepped, sft_job(stepped)).state == "finished"
@@ -3395,7 +3395,7 @@ def test_a_failed_close_releases_what_it_can_and_the_next_close_releases_the_res
     assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", last_event]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("has_session", "failing"),
     [
@@ -3442,7 +3442,7 @@ def test_a_later_close_leaves_the_session_of_another_component(stepped, monkeypa
     assert len(disposals.read_text().splitlines()) == (1 if has_session else 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("stopped_by", "is_replaced"),
     # A later close stops the driver, or the thread that hands the driver over to another service.
@@ -3498,7 +3498,7 @@ def test_the_record_of_a_disposed_session_stays_until_the_idle_driver_ended(
     assert [event for _, event in driver_events(stepped)].count("disposed") == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_close_leaves_the_session_while_the_driver_of_an_earlier_service_runs(stepped):
     assert ran(stepped, sft_job(stepped)).state == "finished"
     held_close, session = stepped.job_directory("job-0") / "held-close", stepped.root / SERVING_FILE
@@ -3523,7 +3523,7 @@ def test_a_close_leaves_the_session_while_the_driver_of_an_earlier_service_runs(
     assert not session.exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_replaced", [False, True])
 def test_a_close_disposes_the_session_of_its_own_driver_that_no_signal_stopped(stepped, monkeypatch, is_replaced):
     driver_metrics, events = stepped.driver_metrics, stepped.root / "driver-events"
@@ -3574,7 +3574,7 @@ def test_a_close_disposes_the_session_of_its_own_driver_that_no_signal_stopped(s
     assert [event for _, event in driver_events(stepped)][-2:] == ["disposed", "disposed"] and not session.exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("ending", [signal.SIGTERM, signal.SIGKILL])
 def test_a_driver_that_ends_just_before_the_stop_must_confirm_the_release(stepped, monkeypatch, ending):
     assert ran(stepped, sft_job(stepped)).state == "finished"
@@ -3598,7 +3598,7 @@ def test_a_driver_that_ends_just_before_the_stop_must_confirm_the_release(steppe
     assert stepped.idle_driver is None and idle.requests.closed
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_driver_whose_stop_failed_gets_no_other_job_and_no_successor(stepped, monkeypatch):
     assert ran(stepped, sft_job(stepped)).state == "finished"
     with monkeypatch.context() as patch:
@@ -3616,7 +3616,7 @@ def test_a_driver_whose_stop_failed_gets_no_other_job_and_no_successor(stepped, 
     assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "stuck"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("caller", "marker", "exit_status"),
     [
@@ -3684,7 +3684,7 @@ def test_the_caller_that_stops_the_idle_driver_and_each_later_one_get_its_releas
     assert [event for _, event in driver_events(stepped)].count("start") == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_close_while_a_job_ends_gets_the_release_failure_of_its_driver(stepped, monkeypatch):
     driver_metrics = stepped.driver_metrics
 
@@ -3821,7 +3821,7 @@ def test_only_documented_driver_exit_codes_release_persisted_ownership(stepped):
             assert record.exists() is not released, status
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("has_pipe", "has_result", "status", "is_released"),
     [
@@ -3870,7 +3870,7 @@ def test_a_driver_that_ended_by_itself_must_confirm_the_release(stepped, has_pip
     assert save_root.is_dir() and not (stepped.root / "driver-events").exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("status", [0, RELEASE_FAILED_EXIT_STATUS])
 def test_the_retry_of_a_refused_stop_reports_how_the_release_ended_since(stepped, monkeypatch, status):
     process = FakeDriver("release", refused=("SIGTERM", "SIGKILL"), status=status)
@@ -3892,7 +3892,7 @@ def test_the_retry_of_a_refused_stop_reports_how_the_release_ended_since(stepped
     assert stepped.idle_driver is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("waiting", ["a job", "an archive of its scenario"])
 def test_an_idle_driver_stops_only_for_a_service_that_waits_and_a_refused_stop_is_tried_again(
     stepped, monkeypatch, waiting
@@ -3924,7 +3924,7 @@ def test_an_idle_driver_stops_only_for_a_service_that_waits_and_a_refused_stop_i
         os.close(request)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_no_driver_replaces_one_that_no_signal_stopped_after_its_job(stepped, monkeypatch):
     process = FakeDriver("nothing", refused=("SIGTERM", "SIGKILL"))
     monkeypatch.setattr(os, "killpg", process.signal_group)
@@ -3990,7 +3990,7 @@ def job_directory(root: Path, data: JobData, rollout: bool) -> Path:
     return directory
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("task_job", "session"), [(False, False), (True, False), (False, True)])
 def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
     tmp_path, monkeypatch, task_job, session
@@ -4019,7 +4019,7 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
     assert set(metrics) == {"train/loss", "driver_uptime_s"}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("saved_step", [0, 2])
 def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch, saved_step):
     calls: dict[str, Any] = {}
@@ -4040,7 +4040,7 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch, saved_step)
     assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": saved_step}}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("released_by", ["the failed start", "the end of the driver", "an interrupted close"])
 def test_a_failed_release_has_an_exit_status_of_its_own(tmp_path, monkeypatch, capsys, released_by):
     class Unreleased(Runner):
@@ -4065,7 +4065,7 @@ def test_a_failed_release_has_an_exit_status_of_its_own(tmp_path, monkeypatch, c
     assert "the workers did not end" in capsys.readouterr().err
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("ending", ["release", "failed release", "failed sync"])
 def test_the_removal_of_the_marker_is_durable_before_the_driver_reports_the_release(
     tmp_path, monkeypatch, exit_calls, ending
@@ -4101,7 +4101,7 @@ def test_the_removal_of_the_marker_is_durable_before_the_driver_reports_the_rele
     assert marker.exists() is (ending == "failed release")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("step", "cause", "status"),
     [
@@ -4150,7 +4150,7 @@ def test_a_reservation_that_did_not_return_its_placement_group_is_a_failed_relea
     assert ("an actor on the reserved GPUs died" in log) is (cause == "error")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("owner", ["Reef", "Ray"])
 @pytest.mark.parametrize("moment", ["before the handler changes", "while the error is logged"])
 def test_a_signal_after_a_failed_start_keeps_the_exit_status_of_the_failed_release(
@@ -4195,7 +4195,7 @@ def test_a_signal_after_a_failed_start_keeps_the_exit_status_of_the_failed_relea
     assert events == (["signal", "release"] if moment == "before the handler changes" else ["release", "signal"])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 # The exit status of the handler that Ray installs while the runner starts. None: ``driver.main`` keeps its own.
 @pytest.mark.parametrize("ray_status", [None, signal.SIGTERM, 1])
 @pytest.mark.parametrize(
@@ -4316,7 +4316,7 @@ def test_a_signal_at_any_line_claims_no_release_that_did_not_run(
     assert line > 5 and exited == status
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_compatible_continuation_reuses_warm_driver_and_stops_on_incompatible_or_archive(
     tmp_path, parsed, monkeypatch
 ):
@@ -4379,7 +4379,7 @@ def test_stop_driver_handles_missing_process_group_and_closes_stdin(monkeypatch)
         assert child.returncode == 0 and stream.closed
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_runner_that_does_not_start_records_no_trained_steps(tmp_path, monkeypatch) -> None:
     def fail_to_start(workers, settings, job, directory, *, serving):
         raise RuntimeError("no GPUs")
@@ -4391,7 +4391,7 @@ def test_a_runner_that_does_not_start_records_no_trained_steps(tmp_path, monkeyp
     assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 0}}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_metrics_failure_is_written_by_the_driver_and_restored_by_the_component(tmp_path, parsed, monkeypatch):
     metrics = {
         "rollout_rewards": {"task-0": [1.0], "task-1": []},
@@ -4443,7 +4443,7 @@ def test_a_metrics_failure_is_written_by_the_driver_and_restored_by_the_componen
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_ordinary_driver_failure_preserves_metrics_and_driver_log_tail(tmp_path, parsed, monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
@@ -4489,7 +4489,7 @@ def test_ordinary_driver_failure_preserves_metrics_and_driver_log_tail(tmp_path,
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_driver_cleanup_failure_after_result_preserves_metrics_and_log_tail(parsed, monkeypatch) -> None:
     component = Component(SETTINGS)
     monkeypatch.setattr(component, "can_keep_workers", lambda job: False)
@@ -4513,7 +4513,7 @@ def test_driver_cleanup_failure_after_result_preserves_metrics_and_log_tail(pars
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_close_that_fails_after_a_recorded_error_joins_that_error(tmp_path, monkeypatch) -> None:
     metrics = {"failed_rollouts": 1, "trained_steps": 0}
     calls: dict[str, Any] = {}
@@ -4538,7 +4538,7 @@ def test_a_close_that_fails_after_a_recorded_error_joins_that_error(tmp_path, mo
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_restart_keeps_the_refusal_that_the_driver_wrote_and_runs_no_driver(tmp_path, parsed, monkeypatch) -> None:
     metrics = {"rollout_rewards": {"task-0": [1.0]}, "failed_rollouts": 3, "trained_steps": 1}
     component = Component(SETTINGS)
@@ -4572,7 +4572,7 @@ def test_a_restart_keeps_the_refusal_that_the_driver_wrote_and_runs_no_driver(tm
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_refusal_of_the_driver_that_a_job_waits_for_is_the_result_of_the_job(tmp_path, parsed, caplog) -> None:
     metrics = {"failed_rollouts": 3, "trained_steps": 1}
     component = Component(SETTINGS)
@@ -4596,7 +4596,7 @@ def test_a_refusal_of_the_driver_that_a_job_waits_for_is_the_result_of_the_job(t
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_warm_driver_error_result_waits_for_exit_without_parking(tmp_path, parsed, monkeypatch):
     metrics = {"failed_rollouts": 1, "trained_steps": 0}
     real_read_json = slime_component.read_json
@@ -4702,7 +4702,7 @@ write_json(directory / "driver-result.json", {"metrics": {"pid": os.getpid(), "r
 """
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_continued_idle_driver_metrics_only_failure_before_rollout_retries_fresh_driver(parsed, monkeypatch) -> None:
     component = Component(SETTINGS)
     component.script = (
@@ -4731,7 +4731,7 @@ def test_continued_idle_driver_metrics_only_failure_before_rollout_retries_fresh
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("error_payload", "write_rollout", "expected_error_prefix", "expected_metrics"),
     [
@@ -4792,7 +4792,7 @@ def test_continued_idle_driver_does_not_retry_with_refusal_error_or_rollout(
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_refusal_during_a_failed_preparation_is_the_result_of_the_job(stepped, monkeypatch) -> None:
     refusal = {"error": "3 of 4", "metrics": {"failed_rollouts": 3, "trained_steps": 1}}
 
@@ -5092,7 +5092,7 @@ def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(tmp_path
         ray.shutdown()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("hf_complete", [False, True])
 def test_submit_defers_stale_tracker_only_for_terminal_pending_intent_and_cleans_on_launch(
     tmp_path: Path, parsed, monkeypatch: pytest.MonkeyPatch, hf_complete: bool
@@ -5182,7 +5182,7 @@ def test_submit_defers_stale_tracker_only_for_terminal_pending_intent_and_cleans
     assert latest_megatron_iteration(storage.megatron_root) is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("reason", ["no_intent", "prior_complete", "published_tracked"])
 def test_submit_does_not_defer_stale_tracker_when_intent_will_not_clear_tracker(
     tmp_path: Path, parsed, reason: str
@@ -5249,7 +5249,7 @@ def test_submit_does_not_defer_stale_tracker_when_intent_will_not_clear_tracker(
     assert not (component.job_directory(job1.job_id) / JOB_FILE).exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("case", ["case1", "case3_terminal"])
 def test_restarted_component_preflight_preserves_pending_save_until_worker_release_confirmed(
     tmp_path: Path, parsed, monkeypatch: pytest.MonkeyPatch, case: str

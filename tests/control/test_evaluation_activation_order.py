@@ -297,7 +297,7 @@ def test_reconcile_chooses_newest_commit_independently_of_store_and_finish_order
             assert not activations.due_activations
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -374,7 +374,7 @@ def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
         storage.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_rollback_allows_intermediate_commit_activation() -> None:
     evaluations = FakeEvaluations()
     scenario = FakeScenario(
@@ -403,7 +403,7 @@ def test_rollback_allows_intermediate_commit_activation() -> None:
     assert "ev2" not in evaluations.pending
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_known_commit_activation_suppresses_older_unknown_commit_retry() -> None:
     evaluations = FakeEvaluations()
     scenario = FakeScenario(
@@ -438,7 +438,7 @@ def test_known_commit_activation_suppresses_older_unknown_commit_retry() -> None
     assert evaluations.pending == {}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_reconcile_preserves_finish_time_order_for_mixed_known_and_unknown_commits() -> None:
     evaluations = FakeEvaluations()
     scenario = FakeScenario(
@@ -463,7 +463,7 @@ def test_reconcile_preserves_finish_time_order_for_mixed_known_and_unknown_commi
     assert "ev0" not in evaluations.pending
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_activate_due_requeues_newer_commit_on_marker_read_failure() -> None:
     evaluations = FakeEvaluations()
     scenario = FakeScenario(
@@ -500,7 +500,7 @@ def test_activate_due_requeues_newer_commit_on_marker_read_failure() -> None:
     assert ("s", "weights", "a2") in activations.due_activations
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_detached_retry_after_later_promotion_and_restore_is_dropped() -> None:
     evaluations = FakeEvaluations()
     scenario = FakeScenario(
@@ -534,7 +534,7 @@ def test_detached_retry_after_later_promotion_and_restore_is_dropped() -> None:
     assert target.activated == before
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_activate_checks_active_commit_under_scenario_lock() -> None:
     evaluations = FakeEvaluations()
     scenario = FakeScenario(

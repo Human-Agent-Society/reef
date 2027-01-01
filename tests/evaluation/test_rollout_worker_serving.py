@@ -101,7 +101,7 @@ def quick_handoffs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("reef.evaluation.service.worker.HANDOFF_STOP_FIRST_PAUSE_S", 0.01)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("requires", [True, False])
 def test_the_trial_of_a_rollout_that_requires_prepared_templates_builds_no_template(tmp_path, requires):
     queue = memory_coordination().work_queue
@@ -126,7 +126,7 @@ def test_the_trial_of_a_rollout_that_requires_prepared_templates_builds_no_templ
     assert "prepared_images" not in environment.get("kwargs", {})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("requires", [False, True])
 def test_a_trial_starts_the_prepared_images_that_its_template_item_made_for_its_task_files(tmp_path, requires):
     queue = memory_coordination().work_queue
@@ -154,7 +154,7 @@ def test_a_trial_starts_the_prepared_images_that_its_template_item_made_for_its_
     assert environment["kwargs"]["task_directory"] == str(endpoints.task_directory(value))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("result", "resolved"),
     [
@@ -180,7 +180,7 @@ def test_a_trial_starts_no_prepared_image_of_other_or_unknown_task_files(tmp_pat
     assert "prepared_images" not in environment.get("kwargs", {})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("images", "error"),
     [
@@ -204,7 +204,7 @@ def test_a_template_item_whose_builder_gives_invalid_images_fails_as_retryable(t
     assert item.state == "queued" and error in str(item.error)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_only_a_rollout_on_e2b_requires_prepared_templates():
     with pytest.raises(ValueError, match="only a rollout on e2b requires prepared templates"):
         replace(rollout(), requires_prepared_templates=True)
@@ -217,7 +217,7 @@ def test_only_a_rollout_on_e2b_requires_prepared_templates():
     assert rollout_of(item) == value
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_before_them():
     tree = tree_rollout()
     assert type(tree.tree) is TreeHarnessSpec
@@ -357,7 +357,7 @@ def test_an_invalid_rollout_exhausts_the_worker_retry_budget_without_reaching_th
     assert not worker.run_once()
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_a_missing_key_of_a_rollout_or_a_bad_result_raises_message_error_and_not_key_error():
     payload = rollout().to_json()
     for key in ("agent", "tree", "selection"):
@@ -382,7 +382,7 @@ def test_the_id_of_a_rollout_or_template_item_names_its_evaluation_task_and_repe
         item_position("serve_artifact:e1:00003")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("on_stop", "finish_timeout_s", "state", "error"),
     [
@@ -493,7 +493,7 @@ def test_a_stopping_worker_keeps_the_rollout_that_finishes_in_time_and_gives_bac
         assert queue.read(EVALUATIONS_QUEUE, fresh.item_id()).attempt_count == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_that_the_worker_takes_as_its_stop_begins_goes_back_with_no_trial(tmp_path, monkeypatch):
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 1})
     value = held_rollout(2, "add")
@@ -523,7 +523,7 @@ def test_a_rollout_that_the_worker_takes_as_its_stop_begins_goes_back_with_no_tr
     assert worker.cancel_timer is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_cutoff_of_the_rollouts_does_not_wait_for_the_stop_of_the_template_worker(tmp_path, monkeypatch):
     monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
     queue = memory_coordination().work_queue
@@ -595,7 +595,7 @@ def test_the_longest_finish_timeout_is_a_wait_that_the_timer_can_keep():
         )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_tree_harness_agent_timeout_env_caps_agent_and_sandbox_timeouts(tmp_path: Path) -> None:
     """When ``REEF_AGENT_TIMEOUT_SECONDS`` is unset, ``TreeHarness.agent`` preserves ``TREE_AGENT_TIMEOUT_S`` and sets
     no ``override_timeout_sec``. When set, it overrides unbounded tasks, caps longer task timeouts, preserves shorter
@@ -655,7 +655,7 @@ def test_agent_and_harness_agree_on_invalid_timeout_settings() -> None:
                 TreeHarness("opencode", "openai-chat", {}, env=env)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_tree_harness_agent_timeout_multiplier_scales_task_timeout(tmp_path: Path) -> None:
     """``REEF_AGENT_TIMEOUT_MULTIPLIER`` multiplies the task's ``[agent].timeout_sec`` into ``override_timeout_sec``,
     the command timeout and a longer E2B sandbox lifetime; it leaves a task without a limit unbounded, and
@@ -698,7 +698,7 @@ def test_tree_harness_agent_timeout_multiplier_scales_task_timeout(tmp_path: Pat
     assert loose_cap.agent(tmp_path / "loose", task_directory=task)["override_timeout_sec"] == 3000.0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_rollout_worker_applies_agent_timeout_cap_with_task_directory(tmp_path: Path) -> None:
     """``EvaluationRolloutWorker.score`` passes ``task_directory`` into ``TreeHarness.agent`` so
     ``REEF_AGENT_TIMEOUT_SECONDS`` caps the task's timeout and bounds E2B ``sandbox_timeout_secs``."""
@@ -729,7 +729,7 @@ def test_rollout_worker_applies_agent_timeout_cap_with_task_directory(tmp_path: 
     assert expected_timeout < uncapped_timeout
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_worker_without_a_handoff_opens_no_attempt_and_moves_no_sandbox(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
@@ -750,7 +750,7 @@ def test_a_worker_without_a_handoff_opens_no_attempt_and_moves_no_sandbox(
     assert not {SANDBOX_REQUEUE_COUNT_METADATA, SANDBOX_STOP_RECORD_METADATA} & set(item.metadata)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_requested_move_hands_the_attempt_back_unused_and_the_next_attempt_gets_the_count(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
@@ -779,7 +779,7 @@ def test_a_requested_move_hands_the_attempt_back_unused_and_the_next_attempt_get
     assert case.service.handoffs == [0, 1] and (item.attempt_count, item.stopped_attempt_count) == (2, 1)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_preparation_of_a_moved_attempt_closes_once_its_sandboxes_are_gone(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
@@ -812,7 +812,7 @@ def test_the_preparation_of_a_moved_attempt_closes_once_its_sandboxes_are_gone(
     assert running_at_close == [(1, set()), (2, {"sandbox-2"})]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("confirmed", [True, False], ids=["sandboxes-gone", "worker-stops-first"])
 @pytest.mark.parametrize("close_error", [RuntimeError("the cleanup failed"), asyncio.CancelledError()])
 def test_an_error_of_a_closing_preparation_keeps_the_hand_back_of_a_moved_attempt(
@@ -842,7 +842,7 @@ def test_an_error_of_a_closing_preparation_keeps_the_hand_back_of_a_moved_attemp
         assert record == {"service": "service", "sandboxes": ["sandbox-1"]}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
@@ -879,7 +879,7 @@ def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
     assert (case.lab.started, case.service.handoffs) == (2, [0, 1])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_cancelled_while_its_stop_is_unknown_is_not_handed_back(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
@@ -904,7 +904,7 @@ def test_a_rollout_cancelled_while_its_stop_is_unknown_is_not_handed_back(
     assert item.metadata[SANDBOX_STOP_RECORD_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("has_handoff", [False, True])
 def test_a_record_that_the_worker_cannot_stop_fails_the_attempt_and_runs_no_trial(
     tmp_path: Path, has_handoff: bool
@@ -922,7 +922,7 @@ def test_a_record_that_the_worker_cannot_stop_fails_the_attempt_and_runs_no_tria
     assert (item.metadata[SANDBOX_STOP_RECORD_METADATA], case.lab.started, case.service.stops) == (record, 0, 0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_trial_that_ends_first_keeps_its_result_and_an_attempt_that_cannot_move_runs_on(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
@@ -953,7 +953,7 @@ def test_a_trial_that_ends_first_keeps_its_result_and_an_attempt_that_cannot_mov
     assert SANDBOX_STOP_RECORD_METADATA not in case.item().metadata and service.stops == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("event", "error", "stops"),
     # A stale owner leaves the sandboxes to the lease holder; a stopping worker tries once and claims nothing.
@@ -971,7 +971,7 @@ def test_a_stop_whose_outcome_stays_unknown_ends_with_the_lease_or_the_worker(
     assert service.stops == stops
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

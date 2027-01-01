@@ -390,7 +390,7 @@ def test_allocator_refusals_report_only_active_worker_settings_after_overrides()
             validate_training_worker_environment(trainer, environment)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_critic_refuses_expandable_segments_only_when_slime_turns_off_the_cpu_copy() -> None:
     from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 
@@ -439,7 +439,7 @@ def test_optimizer_recovery_requires_a_save_directory_and_refuses_only_explicit_
                 finalize_reef_slime_args(args, flags)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("interval", [0, -1])
 def test_checkpoint_preflight_preserves_invalid_interval_for_validation(tmp_path, interval: int) -> None:
     from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
@@ -459,7 +459,7 @@ def test_checkpoint_preflight_preserves_invalid_interval_for_validation(tmp_path
     assert not (tmp_path / "megatron").exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variable(monkeypatch) -> None:
     """Megatron's check wants CUDA_DEVICE_MAX_CONNECTIONS=1 in the parsing process: the Reef server and each driver."""
     from reef.train.slime_backend.reef_adapters import slime_arguments, startup
@@ -483,7 +483,7 @@ def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variabl
     assert seen == ["1"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_slimes_logger_and_faulthandler_keep_the_process_stderr_after_the_parse(monkeypatch, capfd) -> None:
     """Slime configures its logger in the parse, and Megatron enables faulthandler on import: both outlive it."""
     from reef.train.slime_backend.reef_adapters import slime_arguments, startup
@@ -523,7 +523,7 @@ def test_fixed_batching_requires_a_positive_microbatch_size() -> None:
                 SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=size)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_slimes_refusal_of_the_arguments_is_a_value_error_with_its_message(monkeypatch, capsys) -> None:
     from reef.train.slime_backend.reef_adapters import slime_arguments, startup
     from reef.train.slime_backend.reef_adapters.megatron import hf_arguments

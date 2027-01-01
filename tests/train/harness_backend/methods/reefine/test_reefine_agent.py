@@ -227,7 +227,7 @@ def agent_step(tmp_path: Path, models: ModelBindings) -> tuple[Workspace, Servic
     return workspace, job_services(workspace, models)
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_reviewed(tmp_path, upstream) -> None:
     # The method takes the agent and the multimodal gateway from its job's services.
     agent = AgentSettings("pi", LocalExecutor(), 60.0, str(fake_pi(tmp_path)))
@@ -269,7 +269,7 @@ def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_rev
     assert kinds[-2:] == ["model", "model"] and activity[-1]["text"].startswith("served-model answered in")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_without_a_gateway_the_trials_speech_call_answers_501(tmp_path, upstream) -> None:
     agent = AgentSettings("pi", LocalExecutor(), 60.0, str(fake_pi(tmp_path)))
     data = JobData("demo:1", (), request=ASK)
@@ -279,7 +279,7 @@ def test_without_a_gateway_the_trials_speech_call_answers_501(tmp_path, upstream
     assert [request["path"] for request in upstream.requests if "audio" in request["path"]] == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("mode", "failure"),
     [
@@ -302,7 +302,7 @@ def test_an_agent_that_changes_nothing_or_fails_its_model_call_hands_back_no_cha
     assert answered.notes["agent"]["exit_code"] == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_off_pi_the_agent_stays_idle_and_the_served_model_answers(tmp_path) -> None:
     """The agent's rules and trials are pi's: on another adapter a job whose services hold an agent answers in
     text."""
@@ -315,7 +315,7 @@ def test_off_pi_the_agent_stays_idle_and_the_served_model_answers(tmp_path) -> N
     assert workspace.read_output().notes["review"] == REVIEW and "This harness is" in served.prompts[1]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_run_past_its_limit_keeps_its_tree_and_progress_without_publishing(tmp_path, monkeypatch) -> None:
     def launch(*args, root, workspace, **kwargs):
         reference = (root / "scratch" / "reference" / "pi-extension-api.md").read_text()
@@ -332,7 +332,7 @@ def test_a_run_past_its_limit_keeps_its_tree_and_progress_without_publishing(tmp
     assert "remains unchecked" in (workspace.output / "progress.md").read_text()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_tree_reads_back_only_the_changes_a_request_may_make(tmp_path) -> None:
     workspace, services = agent_step(tmp_path, ModelBindings(served=ModelBinding(base_url="http://m", model="m")))
     run = AgentRun(workspace, services, TREE, agent_of(tmp_path / "pi"))
@@ -365,7 +365,7 @@ def test_the_tree_reads_back_only_the_changes_a_request_may_make(tmp_path) -> No
     assert checked["valid"] is False and checked["problems"] == ["harness/commands/linked.md is a symbolic link"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_binary_scratch_file_and_the_links_of_an_install_leave_the_change_readable(tmp_path) -> None:
     """One stray file does not cost the request: a binary off the layout and the node_modules/ of an npm install,
     its .bin links included, are left out and named, the directory once. A file a request may write must be text."""
@@ -389,7 +389,7 @@ def test_a_binary_scratch_file_and_the_links_of_an_install_leave_the_change_read
     assert run.check()["problems"][0].startswith("harness/extensions/speak.ts is not UTF-8 text")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_agent_run_read_prunes_excluded_directories(tmp_path, monkeypatch) -> None:
     import os
 
@@ -419,7 +419,7 @@ def test_agent_run_read_prunes_excluded_directories(tmp_path, monkeypatch) -> No
     assert not any(path.startswith(("node_modules", ".git", "empty_excluded")) for path in visited)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_concurrent_tool_calls_pull_the_sandbox_tree_one_at_a_time(tmp_path) -> None:
     """pi runs the tool calls of one turn at once, and each pull replaces the tree's directory: they take turns, and
     every one answers from a whole copy."""
@@ -481,7 +481,7 @@ def gateway_run(tmp_path: Path, *, timeout_s: float = 60.0) -> tuple[AgentRun, R
     return run, gateway
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_trial_reserves_finish_time_and_records_the_exact_candidate(tmp_path, monkeypatch) -> None:
     timeouts = []
 
@@ -509,7 +509,7 @@ def test_a_trial_reserves_finish_time_and_records_the_exact_candidate(tmp_path, 
         gateway.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_agent_can_try_the_head_tree_before_it_changes_a_file(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(reefine_agent, "launch_pi", lambda *args, **kwargs: (ProcessOutcome(0, "", ""), []))
     run, gateway = gateway_run(tmp_path)
@@ -520,7 +520,7 @@ def test_the_agent_can_try_the_head_tree_before_it_changes_a_file(tmp_path, monk
         gateway.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_scripted_driver_failure_is_returned_to_the_agent(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(
         reefine_agent, "launch_pi", lambda *args, **kwargs: (ProcessOutcome(1, "", "node could not load pi"), [])
@@ -547,7 +547,7 @@ class ThreeCalls(JobCalls):
         self.left -= 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(upstream) -> None:
     record: list[dict] = []
     calls = ThreeCalls(record)
@@ -588,7 +588,7 @@ def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(u
         gateway.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_without_a_provider_a_provider_call_is_501(upstream) -> None:
     gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
     gateway.start()
@@ -598,7 +598,7 @@ def test_without_a_provider_a_provider_call_is_501(upstream) -> None:
         gateway.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_gateway_notes_each_tool_the_agent_calls_and_what_it_says(upstream) -> None:
     calls = JobCalls([])
     gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), calls, no_tools(), None)
@@ -669,7 +669,7 @@ def test_gateway_validates_scripted_trials_and_preserves_online_tasks(upstream) 
         gateway.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_first_entry_in_directory_skips_unreadable_subdirectory(tmp_path: Path) -> None:
     import os
 
@@ -688,7 +688,7 @@ def test_first_entry_in_directory_skips_unreadable_subdirectory(tmp_path: Path) 
         blocked.chmod(0o755)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_agent_run_trial_rechecks_budget_after_workspace_lock(tmp_path: Path, upstream) -> None:
     workspace, services = agent_step(tmp_path, served_of(upstream))
     agent = agent_of(fake_pi(tmp_path), timeout_s=60.0)
@@ -771,7 +771,7 @@ def run_agent_tools_script(tmp_path: Path, base_url: str, script: str, *, timeou
     return json.loads(proc.stdout)
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_agent_tools_returns_trial_result_past_undici_idle_timeout(tmp_path: Path) -> None:
     pi = tmp_path / "pi"
     pi.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(3600)\n", encoding="utf-8")
@@ -814,7 +814,7 @@ def test_agent_tools_returns_trial_result_past_undici_idle_timeout(tmp_path: Pat
     assert details["candidate"] == run.checks[0]["candidate"]
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_agent_tools_sends_utf8_byte_length(tmp_path: Path, upstream) -> None:
     task = "héllo 🌍 日本語"
     assert len(task.encode("utf-8")) > len(task.encode("utf-16-le")) // 2
@@ -838,7 +838,7 @@ console.log(JSON.stringify(result));
     assert json.loads(output["content"][0]["text"]) == {"task": task}
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_agent_tools_propagates_http_400_error(tmp_path: Path, upstream) -> None:
     gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
     gateway.start()
@@ -866,7 +866,7 @@ def test_agent_tools_propagates_http_400_error(tmp_path: Path, upstream) -> None
     assert output["message"].startswith("/trial answered 400:")
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_agent_tools_aborts_in_flight_request_with_signal(tmp_path: Path, upstream) -> None:
     started = threading.Event()
     release = threading.Event()

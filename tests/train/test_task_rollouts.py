@@ -200,7 +200,7 @@ def training_runner(tmp_path: Path, endpoint: ChatEndpoint, lab: TaskLab) -> tup
     return TrainingRolloutRunner(settings, endpoint, model="m", work_dir=tmp_path / "work", lab=lab), task_path
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_training_runner_takes_each_setting_of_its_job_and_reports_nothing(tmp_path: Path) -> None:
     agent = {"name": "own-agent"}
     settings = HarborSettings(agent, sandbox="modal", agent_host="host", concurrency=3, verifier_timeout_reward=0.5)
@@ -216,7 +216,7 @@ def test_a_training_runner_takes_each_setting_of_its_job_and_reports_nothing(tmp
     assert (runner.is_reporting, runner.is_unrecorded, runner.keeps_turns) == (False, True, True)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("streams", [False, True])
 def test_each_turn_gets_the_capture_of_its_own_call_and_the_agent_gets_no_capture(
     tmp_path: Path, streams: bool
@@ -239,7 +239,7 @@ def test_each_turn_gets_the_capture_of_its_own_call_and_the_agent_gets_no_captur
     assert endpoint.captures.rollouts == {}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("content", ["hidden abort", "unfinished abort"])
 def test_an_engine_abort_that_only_the_capture_reports_counts_and_trains_nothing(tmp_path: Path, content: str) -> None:
     chat = NumberedChat()
@@ -254,7 +254,7 @@ def test_an_engine_abort_that_only_the_capture_reports_counts_and_trains_nothing
     assert training_rollout(rollout).reward is None, "a rollout with an engine abort trains"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_call_that_is_answered_after_its_rollout_ended_leaves_no_capture(tmp_path: Path) -> None:
     chat = NumberedChat()
     lab = CallingLab(("first", "wait"), chat)
@@ -270,7 +270,7 @@ def test_a_call_that_is_answered_after_its_rollout_ended_leaves_no_capture(tmp_p
     assert endpoint.captures.rollouts == {}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "ending", [RuntimeError("the agent failed"), asyncio.CancelledError()], ids=["fails", "cancelled"]
 )
@@ -286,7 +286,7 @@ def test_a_rollout_that_fails_or_is_cancelled_leaves_no_capture(tmp_path: Path, 
     assert endpoint.captures.rollouts == {}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_answered_call_without_a_capture_fails_its_rollout(tmp_path: Path) -> None:
     chat = NumberedChat()
     with ChatEndpoint(chat) as endpoint, ChatEndpoint(chat) as other_captures:
@@ -297,7 +297,7 @@ def test_an_answered_call_without_a_capture_fails_its_rollout(tmp_path: Path) ->
     assert endpoint.captures.rollouts == {}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "header_lines",
     [b"Content-Length: abc\r\n", b"Content-Length: -1\r\n"],
@@ -366,7 +366,7 @@ def test_a_step_deadline_is_a_positive_finite_number_of_seconds(repeats: int, de
             task_rollouts.task_rollout_settings({"rollout": fields}, "rollout", RolloutSettings)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("step_deadline_seconds", "tasks_run"), [(None, 3), (15.0, 2), (5.0, 1)])
 def test_no_new_task_starts_after_the_step_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step_deadline_seconds: float | None, tasks_run: int

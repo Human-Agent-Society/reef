@@ -98,7 +98,7 @@ def test_the_written_out_loss_is_the_library_loss(
     assert torch.equal(batch["loss_masks"][0], torch.tensor([1.0, 0.0, 1.0]))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("update_rate", [0.0, 0.05, 1.0])
 @pytest.mark.parametrize("top_k", [1, 3])
 def test_the_written_out_teacher_pass_is_the_library_pass(

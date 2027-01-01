@@ -231,7 +231,7 @@ def test_control_checks_and_data_shows_the_schema_when_they_run_apart(record_dis
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("recipe", ["sao", "sdpo", "tttd", "minimal", "beta/coral"])
 def test_the_recipes_that_train_on_a_score_require_it(tmp_path: Path, recipe: str) -> None:
     directory = REPO_ROOT / "recipes" / recipe / "recipe"

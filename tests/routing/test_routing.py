@@ -297,7 +297,7 @@ def test_the_router_image_may_be_named_by_digest_or_local_id_or_omitted_and_is_h
     assert RoutingSnapshot.load(manifest_path) == snapshot
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_snapshot_and_handlers_are_immutable_and_do_not_reload(adapter: RoutingAdapter, manifest_path: Path) -> None:
     decision = automatic_decision(adapter, "code-opd", "default", "code-student")
     with pytest.raises(FrozenInstanceError):
@@ -867,7 +867,7 @@ def native_domain_reply(scenario: str, rule: str, target: str, label: str) -> di
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_native_domain_preview_passes_the_unchanged_selection_check(manifest: dict[str, object]) -> None:
     snapshot = RoutingSnapshot.from_mapping(with_rules(manifest, [MATH_RULE]))
     adapter = RoutingAdapter(snapshot, ROUTER_HASH, {})

@@ -23,7 +23,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     is_optimizer_state_loaded,
 )
 
-pytestmark = pytest.mark.property
+pytestmark = pytest.mark.unit
 
 
 # Fixes: b7a37410f, 63bac1e31

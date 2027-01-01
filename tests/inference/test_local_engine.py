@@ -58,7 +58,7 @@ def engine_runtime(tmp_path: Path, script: str = ENGINE) -> tuple[LocalEngineRun
     return runtime, arguments
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_engine_starts_with_the_first_scenarios_model_and_refuses_another(tmp_path: Path) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -108,7 +108,7 @@ def health_ok(runtime: LocalEngineRuntime) -> bool:
         return False
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_dead_local_engine_starts_again_and_redeploy_replaces_it(tmp_path: Path) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -147,7 +147,7 @@ def test_a_dead_local_engine_starts_again_and_redeploy_replaces_it(tmp_path: Pat
         runtime.shutdown()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_redeploy_of_a_dead_local_engine_clears_process_and_raises(tmp_path: Path) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -169,7 +169,7 @@ def test_a_failed_redeploy_of_a_dead_local_engine_clears_process_and_raises(tmp_
         runtime.shutdown()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_failed_startup_stops_orphaned_child_before_raising(tmp_path: Path) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -284,7 +284,7 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
                 child.kill()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_local_engine_works_without_psutil(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -324,7 +324,7 @@ def fake_stat_line(pid: int, comm: str, state: str, ppid: int, start_time: int) 
     return f"{pid} ({comm}) {state} {ppid} {middle} {start_time}\n"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_proc_fallback_helpers_parse_stat_and_stop_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     proc_root = tmp_path / "proc"
     token = "tok-1"
@@ -410,7 +410,7 @@ def test_proc_fallback_helpers_parse_stat_and_stop_targets(tmp_path: Path, monke
     assert not shared_process.has_live_processes(dead_launcher, token=token)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_proc_fallback_skips_reused_pid_with_different_start_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -480,7 +480,7 @@ def test_proc_fallback_skips_reused_pid_with_different_start_time(
     assert (106, signal.SIGKILL) in sent
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_stop_process_tree_raises_timeout_error_for_surviving_targets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

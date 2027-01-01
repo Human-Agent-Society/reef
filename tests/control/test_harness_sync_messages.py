@@ -98,7 +98,7 @@ def test_a_sync_result_is_an_answer_or_a_refusal_as_the_worker_stored_it() -> No
         HarnessSyncResult.from_json({})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_import_answer_gives_the_answer_or_raises_the_error_of_the_refusal() -> None:
     assert import_answer(final({"answer": ANSWER})).to_json() == ANSWER
     for kind, error in (

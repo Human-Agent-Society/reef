@@ -201,7 +201,7 @@ def fake_modal(monkeypatch, sandboxes: list[Any]) -> list[dict[str, Any]]:
     return created
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_session_starts_a_tagged_sandbox_with_a_tunnel_for_each_forwarded_port(monkeypatch) -> None:
     sandbox = Sandbox()
     created = fake_modal(monkeypatch, [sandbox])
@@ -258,7 +258,7 @@ class TaggedSandbox(Sandbox):
         return self.tags
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_restart_stops_only_the_sandboxes_its_deployment_left(monkeypatch) -> None:
     # Each call for a sandbox waits for the others: Reef sends them at the same time.
     answering = threading.Barrier(4)
@@ -296,7 +296,7 @@ def test_a_listing_that_fails_later_still_stops_the_leftovers_it_gave(monkeypatc
         ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_process_runs_in_the_jail_under_its_limit_with_the_deployments_environment(tmp_path, monkeypatch) -> None:
     root = tmp_path / "run"
     (root / "workspace").mkdir(parents=True)
@@ -348,7 +348,7 @@ def test_modal_timeout_requires_both_an_expired_budget_and_a_timeout_status(tmp_
         ModalSession(Sandbox(Process(2, stderr="no such file"))).run("false")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_root_is_copied_in_and_back_through_the_sandboxs_files(tmp_path) -> None:
     class LocalSandbox(Sandbox):
         """Runs each shell command on this host with the sandbox's paths under ``base``."""
@@ -384,7 +384,7 @@ def test_a_root_is_copied_in_and_back_through_the_sandboxs_files(tmp_path) -> No
     assert (root / "workspace" / "answer.md").read_text() == "42"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_long_modal_session_propagates_answer_seconds_to_relay_and_pump(monkeypatch) -> None:
     sandbox = Sandbox()
     fake_modal(monkeypatch, [sandbox])

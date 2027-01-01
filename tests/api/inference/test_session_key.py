@@ -139,7 +139,7 @@ class TenantHeaders(UpstreamRequestHeaders):
         return {"x-tenant": TENANT.get() or "none"}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_upstream_headers_read_what_the_authorizer_set_for_their_own_request(tmp_path: Path) -> None:
     tenants = {"tenant-0": False, "tenant-1": True, "tenant-2": False, "tenant-3": True}
 

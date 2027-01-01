@@ -109,7 +109,7 @@ def test_a_catalog_recipe_has_a_runnable_manifest_and_documented_examples(recipe
         assert link in (REPO_ROOT / catalog).read_text(encoding="utf-8"), f"add the recipe to {catalog}"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_checkout", [True, False])
 def test_what_a_run_of_an_example_leaves_is_no_part_of_a_recipe(tmp_path: Path, is_checkout: bool) -> None:
     for name in ("recipes/README.md", "recipes/one/README.md", "recipes/beta/two/recipe/recipe.yml"):
@@ -128,7 +128,7 @@ def test_what_a_run_of_an_example_leaves_is_no_part_of_a_recipe(tmp_path: Path, 
     assert recipe_children(tmp_path)[recipes / "one"] == {"README.md", "notes.txt"}
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("harness", HARNESSES, ids=lambda path: path.parent.name)
 def test_an_example_harness_is_a_package_of_its_own_that_loads_harbor_late(harness: Path) -> None:
     example = harness.parent

@@ -47,7 +47,7 @@ def test_the_output_of_a_trial_without_a_result_reads_without_its_tokens(tmp_pat
     assert output is not None and output.tests == ScriptOutput("")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_long_output_keeps_its_end_and_says_that_its_start_is_missing(tmp_path: Path) -> None:
     path = write(tmp_path, SRC_OUTPUT_FILE, b"x" * MAX_OUTPUT_BYTES)
     assert read_output_end(path, HIDDEN) == ScriptOutput("x" * MAX_OUTPUT_BYTES, False)
@@ -91,7 +91,7 @@ def test_replacement_bytes_keep_the_longest_utf8_suffix_that_fits(tmp_path: Path
         assert ScriptOutput.from_document(output.src.document()) == output.src
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_only_a_regular_file_is_an_output(tmp_path: Path) -> None:
     secret = tmp_path / "secret"
     secret.write_text("a file of the host")

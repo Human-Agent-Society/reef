@@ -124,7 +124,7 @@ def test_disconnected_process_resumes_only_within_both_retry_and_time_budgets(
     assert events == [*expected, ("pull", tmp_path)]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_command_timeout_kills_the_process_before_copying_its_files(tmp_path, monkeypatch):
     e2b = pytest.importorskip("e2b")
     sandbox = Mock()
@@ -307,7 +307,7 @@ def connected(
 TRAFFIC_TOKEN = "traffic-token"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_request_inside_the_sandbox_reaches_the_reef_port_and_its_answer_streams_back(tunnel) -> None:
     gateway, local_port, _ = tunnel
     request = post(f"http://127.0.0.1:{local_port}/echo", {"x": 1}, {"Authorization": "Bearer inside"})
@@ -335,7 +335,7 @@ def test_a_request_inside_the_sandbox_reaches_the_reef_port_and_its_answer_strea
     assert waited == [b"waited"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("target_form", ["@127.0.0.1:{port}/collect", "http://127.0.0.1:{port}/collect", "*"])
 def test_a_request_target_that_is_not_a_path_never_leaves_the_reef_port(tunnel, target_form: str) -> None:
     """The sandbox chooses the request target. ``@host/`` after the Reef port's address would name another host, so
@@ -380,7 +380,7 @@ def test_tunnel_authenticates_each_operation_before_dispatch(tunnel) -> None:
         assert response.status == 200
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_interrupted_upstream_stream_is_not_reported_as_complete(tunnel) -> None:
     _, local_port, _ = tunnel
     with (
@@ -390,7 +390,7 @@ def test_an_interrupted_upstream_stream_is_not_reported_as_complete(tunnel) -> N
         response.read()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_request_that_expires_before_polling_releases_its_body(monkeypatch) -> None:
     monkeypatch.setattr(relay_module, "ANSWER_SECONDS", 0.05)
     monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.05)
@@ -416,7 +416,7 @@ def test_a_request_that_expires_before_polling_releases_its_body(monkeypatch) ->
             server.server_close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_poller_that_leaves_before_its_answer_ends_the_poll_without_a_traceback(monkeypatch, capfd) -> None:
     # A pump that stops leaves its long polls open. A traceback for each of them would reach the relay's log, or
     # the error output of another test in the process that served this relay.
@@ -447,7 +447,7 @@ def test_a_poller_that_leaves_before_its_answer_ends_the_poll_without_a_tracebac
     assert "Traceback" not in capfd.readouterr().err
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("drop_at", ["after_eof", "mid_stream"])
 def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(drop_at: str) -> None:
     relay = Relay("test-secret")
@@ -490,7 +490,7 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(drop_at:
         wait_until(lambda: dropped == [drop_at])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_reply_that_a_proxy_sends_on_with_its_length_reaches_the_process(monkeypatch) -> None:
     # Let the last idle GET finish during teardown, before another test captures stderr.
     monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.2)
@@ -551,7 +551,7 @@ def test_a_reply_that_a_proxy_sends_on_with_its_length_reaches_the_process(monke
         relay_server.server_close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_json_piece_of_the_harbor_bridge_client_reaches_the_process(tmp_path: Path) -> None:
     relay = Relay("test-secret")
     local_server, tunnel_server = serve(relay.local_handler()), serve(relay.tunnel_handler())
@@ -587,7 +587,7 @@ def test_a_json_piece_of_the_harbor_bridge_client_reaches_the_process(tmp_path: 
             server.server_close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_tunnel_pump_streams_each_reply_in_one_post_and_bounds_completed_ids() -> None:
     reply_posts: list[str] = []
 
@@ -661,7 +661,7 @@ def test_tunnel_pump_streams_each_reply_in_one_post_and_bounds_completed_ids() -
             server.server_close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_request_whose_handout_was_lost_goes_out_again_and_reaches_the_gateway_once(monkeypatch) -> None:
     # The pump's first poll loses the answer that carried the request, as a failed sandbox exchange does.
     monkeypatch.setattr(relay_module, "REOFFER_SECONDS", 0.3)
@@ -684,7 +684,7 @@ def test_a_request_whose_handout_was_lost_goes_out_again_and_reaches_the_gateway
         assert len(gateway.received) == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_slow_answer_goes_out_again_but_reaches_the_gateway_once(monkeypatch) -> None:
     monkeypatch.setattr(relay_module, "REOFFER_SECONDS", 0.1)
     relay = Relay("test-secret")
@@ -704,7 +704,7 @@ def test_a_slow_answer_goes_out_again_but_reaches_the_gateway_once(monkeypatch) 
         assert not relay.given and not relay.waiting
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_relay_that_answers_after_a_refused_poll_starts_the_pump() -> None:
     # The sandbox is reachable a moment before its relay listens, and E2B answers that first poll with 502.
     relay = Relay("test-secret")
@@ -721,7 +721,7 @@ def test_a_relay_that_answers_after_a_refused_poll_starts_the_pump() -> None:
         assert refused == ["/ready"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_private_port_gets_the_token_on_each_relay_request_and_the_reef_port_never_does() -> None:
     # The relay behind a private E2B port: the provider refuses a request without the sandbox's token.
     relay = Relay("test-secret")
@@ -749,7 +749,7 @@ def test_a_private_port_gets_the_token_on_each_relay_request_and_the_reef_port_n
     assert TRAFFIC_ACCESS_TOKEN_HEADER not in received and "x-relay-secret" not in received
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("redirected_path", ["ready", "next", "reply"])
 def test_a_relay_request_never_follows_a_redirect(redirected_path: str) -> None:
     """A redirect from the relay's address fails the one request it answers. Neither the provider's token nor the
@@ -837,7 +837,7 @@ def test_a_tunnel_header_cannot_replace_the_relay_secret_or_break_a_request(
         assert not any(value and value in str(refused.value) for value in headers.values())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_root_crosses_as_it_is_and_the_command_names_its_sandbox_path(tmp_path: Path) -> None:
     root = tmp_path / "reef-agent-abc"
     (root / "workspace" / "harness" / "skills").mkdir(parents=True)
@@ -898,7 +898,7 @@ def test_an_e2b_executor_needs_its_key() -> None:
         assert executor.api_key == "sk-e2b" and "sk-e2b" not in repr(executor)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_first_sandbox_stops_only_the_ones_its_own_deployment_left(tmp_path: Path, monkeypatch) -> None:
     e2b = pytest.importorskip("e2b")  # the e2b extra; the reap is the SDK's list and kill
 
@@ -1056,7 +1056,7 @@ class CreatedSandbox:
         return True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("traffic_access_token", [TRAFFIC_TOKEN, None])
 def test_an_e2b_relay_gets_the_sandboxs_traffic_token_when_the_service_returns_one(
     monkeypatch, traffic_access_token: str | None
@@ -1163,7 +1163,7 @@ def test_a_request_whose_reply_never_reaches_the_relay_reaches_the_gateway_once(
     check_delivery(60.0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_reply_that_the_relay_stops_reading_fails_and_frees_its_poller(monkeypatch) -> None:
     monkeypatch.setattr(TunnelPump, "UPLOAD_STALL_S", 0.5)
     relay = Relay("test-secret")
@@ -1223,7 +1223,7 @@ def test_a_reply_that_the_relay_stops_reading_fails_and_frees_its_poller(monkeyp
             server.server_close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_relay_and_pump_cover_configured_answer_seconds_past_default(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(relay_module, "ANSWER_SECONDS", 0.05)
     monkeypatch.setattr(remote_module, "ANSWER_SECONDS", 0.05)

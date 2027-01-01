@@ -8,7 +8,7 @@ from reef.train.slime_backend.objectives.distill.objective import restricted_div
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, native_topk_ids
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("divergence", ["forward", "reverse", "jsd"])
 @pytest.mark.parametrize("k", [1, 4, 11])
 def test_student_selected_topk_tail_value_and_gradient(divergence, k):
@@ -67,7 +67,7 @@ def test_token_importance_weights_are_detached_and_clipped_independently():
         torch.testing.assert_close(token_importance_weights(student - 2, rollout - 2, cap), weights)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkeypatch):
     """The teacher scores each student's chosen ids, through packing and for identical teacher prompts."""
     import sys

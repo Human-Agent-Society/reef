@@ -84,7 +84,7 @@ def test_scenario_settings_expose_defaults_for_both_job_kinds(tmp_path, defaults
         assert value.settings.scenario_settings("math")["job_parameters"] == expected
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_status_names_each_components_active_artifact_and_training_start(tmp_path) -> None:
     """Both start at the root snapshot; training moves both, activation moves only the active one, and train-from
     moves only the training start."""
@@ -107,7 +107,7 @@ def test_the_status_names_each_components_active_artifact_and_training_start(tmp
         assert artifacts() == {"active": base, "training_start": base}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_activate_serves_an_existing_artifact_and_writes_no_new_one(tmp_path) -> None:
     value, runtime, _ = dispatcher(tmp_path)
     with value:
@@ -166,7 +166,7 @@ def test_activate_serves_an_existing_artifact_and_writes_no_new_one(tmp_path) ->
         assert len(scenario.store.history()) == 10
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -> None:
     value, runtime, _ = dispatcher(tmp_path)
     with value:
@@ -204,7 +204,7 @@ def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -
         assert value.artifacts.list_artifacts("math")[0]["parent_artifact_id"] == target["artifact_id"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_refused_train_from_record_leaves_the_training_start(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     with value:
@@ -233,7 +233,7 @@ def test_a_refused_train_from_record_leaves_the_training_start(tmp_path, monkeyp
         assert scenario.trainer.state != state
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_restart_takes_the_start_of_a_train_from_record_that_the_trainer_did_not_take(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     with value:
@@ -264,7 +264,7 @@ def test_a_restart_takes_the_start_of_a_train_from_record_that_the_trainer_did_n
         assert named is not None and named.revision == record.snapshot.revision
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_train_from_whose_stop_raises_keeps_its_record_and_its_start(tmp_path, monkeypatch) -> None:
     """The order of the record, the start and the stop. The cancel of a job that runs is a test of the job loop."""
     value, _, _ = dispatcher(tmp_path)
@@ -294,7 +294,7 @@ def test_a_train_from_whose_stop_raises_keeps_its_record_and_its_start(tmp_path,
         assert named is not None and named.revision == record.snapshot.revision
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_poll_that_starts_while_the_train_from_record_is_stored_reads_the_new_start(tmp_path, monkeypatch) -> None:
     """A job result that became pending after the trainer's check would make the call raise with its record stored,
     and the job's end would then commit the start before."""
@@ -360,7 +360,7 @@ def test_a_poll_that_starts_while_the_train_from_record_is_stored_reads_the_new_
         assert scenario.store.history()[-1].operation == "train_from"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_restore_and_operation_history_use_artifact_identities(tmp_path) -> None:
     async def run() -> None:
         value, _, _ = dispatcher(tmp_path)
@@ -407,7 +407,7 @@ def test_restore_and_operation_history_use_artifact_identities(tmp_path) -> None
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
     value, _, backend_factory = dispatcher(tmp_path)
     with value:
@@ -435,7 +435,7 @@ def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
         assert component.submitted[-1].start == str(component.imported[-1])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_lost_activation_record_leaves_the_artifact_the_log_names(tmp_path) -> None:
     value, _, backend_factory = dispatcher(tmp_path)
     train(value, 1)
@@ -459,7 +459,7 @@ def test_a_lost_activation_record_leaves_the_artifact_the_log_names(tmp_path) ->
     restarted.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tmp_path) -> None:
     tracker = RecordingExperimentTracker()
     value, _, _ = dispatcher(tmp_path, experiment_tracker=tracker)
@@ -494,7 +494,7 @@ def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tm
         ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_request_records_the_artifact_id_captured_before_inference(tmp_path) -> None:
     """A request keeps the served artifact it read first: a commit during the call changes neither the snapshot
     the engine got nor the snapshot its record names."""
@@ -531,7 +531,7 @@ def test_request_records_the_artifact_id_captured_before_inference(tmp_path) -> 
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_served_and_train_from_http_api(tmp_path, monkeypatch) -> None:
     async def run() -> None:
         value, runtime, _ = dispatcher(tmp_path)
@@ -640,7 +640,7 @@ def test_a_failed_start_preserves_training_and_reports_inference_failure(tmp_pat
         value.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("tracker_fails", [False, True])
 def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker_fails: bool
@@ -692,7 +692,7 @@ def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
 
 
 # Fixes: f30a5b3d8
-@pytest.mark.property
+@pytest.mark.unit
 @settings(max_examples=6, deadline=None)
 @given(st.booleans(), st.integers(1, 3))
 @example(False, 1)
@@ -762,7 +762,7 @@ def check_event_order(tmp_path, monkeypatch, lose_ack, wait_at):
         value.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -809,7 +809,7 @@ def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
         value.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_slow_training_tracker_does_not_block_scenario_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -844,7 +844,7 @@ def test_slow_training_tracker_does_not_block_scenario_resolution(
         value.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("checkpoints", [0, 2])
 def test_each_saved_checkpoint_becomes_an_artifact_version(tmp_path, monkeypatch, checkpoints: int) -> None:
     value, runtime, _ = dispatcher(tmp_path)

@@ -119,7 +119,7 @@ def refusal_of(files: Mapping[str, str]) -> str:
     return ""
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_the_dockerfile_reads_as_in_the_recipe_directory_of_spade(spade: ModuleType) -> None:
     for name, dockerfile in DOCKERFILES.items():
         assert reading(admission, dockerfile) == reading(spade, dockerfile), name
@@ -132,7 +132,7 @@ def test_the_dockerfile_reads_as_in_the_recipe_directory_of_spade(spade: ModuleT
     assert seen == {"lines", "errors", "sources", "missing", "escape"}
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_a_random_dockerfile_is_a_task_or_a_refusal() -> None:
     refusals = [
         refusal_of({"Dockerfile": dockerfile, "a.conf": "x"}) for dockerfile in random_dockerfiles(5000, seed=2)
@@ -182,7 +182,7 @@ def test_a_dockerfile_is_a_task_or_is_refused_with_the_reason(name: str, refusal
         assert refusal in found and bool(refusal) == bool(found)
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "files",
     [
@@ -200,7 +200,7 @@ def test_the_reading_of_a_long_dockerfile_takes_little_time(files: dict[str, str
     assert time.process_time() - began < 20
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_the_readers_have_the_same_limits(spade: ModuleType) -> None:
     for name in ("MAX_WILDCARD_SOURCES", "MAX_WILDCARD_CHARS", "COPY_FLAGS", "ESCAPE_DIRECTIVE", "HEREDOC_PATTERN"):
         assert getattr(admission, name) == getattr(spade, name), name

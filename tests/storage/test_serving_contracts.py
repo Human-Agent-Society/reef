@@ -115,7 +115,7 @@ def test_startup_reports_and_final_routes_survive_the_serving_queue_in_order() -
             assert SERVE_KIND_CONTRACT.progress_of(finished) == tuple(reports)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_stop_and_a_candidate_keep_their_json() -> None:
     stop = ScheduledStop(SERVED, 30.0)
     old_stop = {"served": dict(SERVED.to_json()), "stop_after": 30.0}

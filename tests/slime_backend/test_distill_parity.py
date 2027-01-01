@@ -104,7 +104,7 @@ def test_jsd_beta_weights_the_teacher_in_the_mixture() -> None:
         token_divergence(student, teacher, divergence="hellinger", tp_group=None, tp_world=1)
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
 def test_float16_teacher_rows_with_the_storage_floor_keep_the_divergence_finite(divergence: str) -> None:
     # The teacher pass stores float16 rows clamped at -1e4; exp of the floor
@@ -408,7 +408,7 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> N
         dist.destroy_process_group()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(tmp_path) -> None:
     # Every rank sees one vocab shard and the all-reduced totals, the way
     # tensor-parallel Megatron hands the loss its logits; the gradient on a
@@ -504,7 +504,7 @@ def test_the_current_weights_need_no_switch() -> None:
     assert actor.active == ACTOR_TAG
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
 def test_shard_normalization_keeps_the_log_denominator_under_large_offsets(divergence: str) -> None:
     from reef.train.slime_backend.objectives.distill.objective import ChunkedTokenDivergence
@@ -522,7 +522,7 @@ def test_shard_normalization_keeps_the_log_denominator_under_large_offsets(diver
     torch.testing.assert_close(student.grad, _reference_gradient(centered, teacher, divergence))
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
 def test_a_divergence_keeps_its_precision_in_float32_when_the_logits_have_a_large_offset(divergence: str) -> None:
     """A model's logits can all be far from zero. The divergence does not depend on the offset, and near the end of a
@@ -535,7 +535,7 @@ def test_a_divergence_keeps_its_precision_in_float32_when_the_logits_have_a_larg
     assert torch.allclose(value.double(), exact, rtol=0, atol=2e-6)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_batched_full_vocab_and_topk_divergences_use_constant_collectives(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from types import SimpleNamespace
@@ -646,7 +646,7 @@ def test_full_vocabulary_divergences_cut_rows_across_samples_and_keep_values_and
     _check_batch_divergence(lengths, chunk_size, divergence, 17, with_sampled=False)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_unlimited_chunk_size_reads_at_most_the_longest_sample_rows_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from types import SimpleNamespace
@@ -704,7 +704,7 @@ def test_full_vocabulary_divergences_with_sampled_matches_values_and_gradients(
     _check_batch_divergence(lengths, chunk_size, divergence, 23, with_sampled=True)
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_chunked_token_divergence_zero_rows_keeps_gradient_path(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from types import SimpleNamespace
@@ -745,7 +745,7 @@ def test_chunked_token_divergence_zero_rows_keeps_gradient_path(monkeypatch: pyt
     assert zero_student.grad is not None
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_full_vocabulary_chunking_never_concatenates_past_chunk_size(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from types import SimpleNamespace
@@ -993,7 +993,7 @@ def test_common_offsets_preserve_full_vocabulary_divergence_and_gradients(
     )
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("mode", ["full", "native", "selected"])
 @pytest.mark.parametrize("chunk", [0, 1])
 def test_teacher_and_old_policy_preserve_shifted_probabilities(monkeypatch, mode, chunk):

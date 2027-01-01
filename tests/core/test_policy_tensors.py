@@ -40,7 +40,7 @@ def _turn(
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_policy_sample_does_not_reconstruct_ids_from_chat_logprobs() -> None:
     item = _inference(
         {
@@ -72,7 +72,7 @@ SCAFFOLD_DROPPING_ROLLOUT = [
 ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("turns", "limits", "tokens", "loss_mask", "log_probs", "topk"),
     [
@@ -214,7 +214,7 @@ def test_a_rollout_that_forks_or_trains_nothing_gives_no_sample(turns, limits) -
         assert make_multi_turn_policy_trajectory(turns, reward, source_agent_record_id="report-1", **limits) is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_multi_turn_rollout_encodes_its_messages_once_and_only_when_it_trains(monkeypatch) -> None:
     encoded: list[list[str]] = []
     make_trajectory = recorded.make_trajectory
@@ -241,7 +241,7 @@ def test_a_multi_turn_rollout_encodes_its_messages_once_and_only_when_it_trains(
     assert encoded == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_multi_turn_sample_holds_plain_numbers_and_shares_no_list_with_its_calls() -> None:
     """A backend can record a token as a float or a bool: the sample holds the int, and a later call that records the
     same token as an int still repeats the history."""

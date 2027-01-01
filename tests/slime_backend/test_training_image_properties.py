@@ -15,7 +15,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from tests.support.slime_image_patches import DOCKER
 
-pytestmark = pytest.mark.property
+pytestmark = pytest.mark.unit
 
 
 @lru_cache(maxsize=2)

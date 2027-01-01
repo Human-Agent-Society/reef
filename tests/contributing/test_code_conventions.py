@@ -119,7 +119,7 @@ def test_correct_code_has_no_finding(policy: ModuleType, source: str) -> None:
         assert policy.inspect_source(padding + source, "reef/example.py") == []
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_a_rule_applies_only_under_its_roots(policy: ModuleType) -> None:
     for helper in (
         "from tests.api.test_routes import client",
@@ -159,7 +159,7 @@ def test_findings_may_move_with_the_file_but_cannot_exceed_the_baseline(policy: 
     ) == ["broad-except"]
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_a_missing_baseline_fails(policy: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(policy, "BASELINE", policy.ROOT / "no-baseline.txt")
     monkeypatch.setattr("sys.argv", ["check_code_conventions.py"])

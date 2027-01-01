@@ -98,7 +98,7 @@ def test_the_written_out_loss_is_the_library_loss(
     assert torch.equal(batch["loss_masks"][0], torch.tensor([1.0, 0.0, 1.0]))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("top_k", [1, 3])
 def test_the_written_out_pass_of_a_teacher_checkpoint_is_the_library_pass(
     monkeypatch: pytest.MonkeyPatch, top_k: int
@@ -139,7 +139,7 @@ def engine_actor() -> SimpleNamespace:
     return SimpleNamespace(args=args)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("hook_name", ["library", "recipe"])
 def test_a_batch_that_a_teacher_engine_scored_needs_no_pass_on_the_workers(
     monkeypatch: pytest.MonkeyPatch, hook_name: str

@@ -65,7 +65,7 @@ def test_rollout_scores_hold_the_same_number_of_rollouts_for_every_task() -> Non
         RolloutScores.by_task(["t0", "t1"], (RolloutScore.scored(1.0),))
 
 
-@pytest.mark.property
+@pytest.mark.unit
 @pytest.mark.parametrize("large", [float_info.max, -float_info.max])
 def test_finite_rollouts_have_a_mean_in_every_order(large: float) -> None:
     for values in ((large, large), (large, large, -large, -large), (large, large, -large, -large, 0.5)):
@@ -77,7 +77,7 @@ def test_finite_rollouts_have_a_mean_in_every_order(large: float) -> None:
             assert mean_benchmark_score((*order, None)) is None
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_cancelling_scores_keep_the_rounding_of_an_ordinary_total() -> None:
     limit = 1e308
     alternating = (limit, -limit, limit, -limit, 0.1, 0.2)

@@ -203,7 +203,7 @@ def test_uncertain_weight_update_synchronously_retires_engine_handles(killed) ->
     assert len(killed) == len(engines)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_recovered_engine_is_paused_before_an_in_place_update_continues(killed) -> None:
     lifecycle: list[str] = []
 
@@ -229,7 +229,7 @@ def test_recovered_engine_is_paused_before_an_in_place_update_continues(killed) 
     assert lifecycle == ["pause:in_place"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("pause_mode", ["retract", "in_place"])
 def test_a_pause_before_a_publication_reaches_each_live_engine_in_the_configured_mode(killed, pause_mode: str) -> None:
     """Each engine actor clears its own cache in a retracting pause (``tests/inference/engines/sglang/test_sglang_engine.py``)."""
@@ -298,7 +298,7 @@ def _manager_for_schedule(monkeypatch: pytest.MonkeyPatch, *, global_batch_size:
     return batches.TrainingBatchProcessor(args, {"dp_size": 2})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_dp_packaging_splices_reef_step_sizes_with_a_partial_tail(monkeypatch: pytest.MonkeyPatch) -> None:
     manager = _manager_for_schedule(monkeypatch, global_batch_size=99)
 
@@ -324,7 +324,7 @@ def test_dp_packaging_splices_reef_step_sizes_with_a_partial_tail(monkeypatch: p
     assert [rank["partition"] for rank in partial] == [[0, 2, 3], [1, 4]]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_packing_many_steps_visits_each_rollout_row_a_bounded_number_of_times(monkeypatch: pytest.MonkeyPatch) -> None:
     class RolloutIds(list[int]):
         """An ordered list of integer rollout IDs, with repeats allowed.

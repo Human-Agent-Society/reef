@@ -244,7 +244,7 @@ def finish_rollouts(queue: WorkQueue, evaluation_id: str, count: int, score: Rol
         queue.finish(EVALUATIONS_QUEUE, claimed.id, "worker-1", RolloutResult(score).to_json())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
     evaluations, queue, store, evaluation_id = make_harness_eval(min_scored_share=0.75)
     # Fail first 2 of 4 rollouts => max scored share is 2/4 = 0.5 < 0.75 regardless of score bounds.
@@ -269,7 +269,7 @@ def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
     assert store.read(evaluation_id).state == "running"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("finished_count", "options"),
     [
@@ -299,7 +299,7 @@ def test_settle_keeps_an_evaluation_running_that_no_scored_share_decides(finishe
     assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 3, 0)).state == "queued"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_resume_bypasses_decided_stop() -> None:
     evaluations, queue, store, evaluation_id = make_harness_eval(min_scored_share=0.75)
     finish_rollouts(queue, evaluation_id, 2, RolloutScore.failed())
@@ -315,7 +315,7 @@ def test_resume_bypasses_decided_stop() -> None:
         assert remaining.state == "queued" and remaining.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> None:
     evaluations, queue, store, evaluation_id = make_harness_eval(
         min_mean_score=0.5, min_scored_share=1.0, queued_count=1, max_concurrent_rollouts=1
@@ -349,7 +349,7 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
     assert queue.read(EVALUATIONS_QUEUE, second_id) is not None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_worker_metadata_rejects_control_decided_stop_keys() -> None:
     _, queue, _, evaluation_id = make_harness_eval(queued_count=1)
     item = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
@@ -361,7 +361,7 @@ def test_worker_metadata_rejects_control_decided_stop_keys() -> None:
         checked_metadata(EVALUATIONS_CONTRACT, item, {DECIDED_STOP_BYPASS_METADATA: "yes"}, allow_control_keys=True)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row(monkeypatch: pytest.MonkeyPatch) -> None:
     evaluations, queue, store, evaluation_id = make_harness_eval(min_scored_share=1.0)
     item_ids = [rollout_item_id(evaluation_id, index, 0) for index in range(4)]
@@ -381,7 +381,7 @@ def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row(monkeypatch: p
     assert store.read(evaluation_id).state == "failed"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_resume_pending_start_appends_valid_newwork_and_sets_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
     def cancelled_before_its_first_work() -> tuple[ArtifactEvaluations, WorkQueue, SQLEvaluationStore, str, str]:
         work = first_rollout_work("eval-decided-1", 0)

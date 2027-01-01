@@ -260,7 +260,7 @@ def checkpoint_metrics(status: JobStatus):
     return checkpoint.metrics
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("setting", "critic_steps"),
     # Without an explicit --critic-steps-per-actor the component trains the paper's K=2.
@@ -279,7 +279,7 @@ def test_a_sao_job_runs_k_critic_steps_then_the_actor(tmp_path, sao_stacks, sett
     assert metrics["sao/effective_token_rate"] == 1.0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("interval", "warmup"), [(1, 1), (2, 2)])
 def test_fresh_sao_workers_continue_critic_warmup(tmp_path, sao_stacks, monkeypatch, interval, warmup):
     from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
@@ -332,7 +332,7 @@ def test_fresh_sao_workers_continue_critic_warmup(tmp_path, sao_stacks, monkeypa
     assert resumed == end
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_ten_valid_batches_warm_up_critic_before_first_actor_update(tmp_path, sao_stacks) -> None:
     stack = sao_stacks(tmp_path, critic_only_steps=10)
     for step in range(11):
@@ -341,7 +341,7 @@ def test_ten_valid_batches_warm_up_critic_before_first_actor_update(tmp_path, sa
     assert [rollout_id for rollout_id, _ in stack.actor.train_calls] == [10]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_sao_checkpoint_carries_the_backend_and_worker_metrics(tmp_path, sao_stacks) -> None:
     # Slime is only a producer here: Reef records the checkpoint's metrics and decides who sees them.
     stack = sao_stacks(tmp_path, rank_metrics=[{"slime/lr": 1e-6}])
@@ -361,7 +361,7 @@ def test_a_sao_checkpoint_carries_the_backend_and_worker_metrics(tmp_path, sao_s
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("critic_only_steps", [0, 1])
 def test_a_sao_rollout_saves_the_critic_alongside_the_actor(tmp_path, sao_stacks, critic_only_steps) -> None:
     # The warmup steps are exactly the ones whose lost progress the paper's
@@ -375,7 +375,7 @@ def test_a_sao_rollout_saves_the_critic_alongside_the_actor(tmp_path, sao_stacks
     assert stack.critic.saved == [(0, True)]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_sao_critic_save_interval_skips_the_rollouts_in_between(tmp_path, sao_stacks) -> None:
     stack = sao_stacks(tmp_path, critic_save_interval=2)
 
@@ -389,7 +389,7 @@ def test_the_sao_critic_save_interval_skips_the_rollouts_in_between(tmp_path, sa
         SaoStack(tmp_path / "again", critic_save_interval=0)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_sao_requires_a_value_model(tmp_path, sao_stacks) -> None:
     stack = sao_stacks(tmp_path, critic=False)
 
@@ -456,7 +456,7 @@ def test_preparing_a_critic_separates_actor_and_critic_lambda():
         assert (args.sao_length_adaptive_lambda, args.sao_lambda_alpha) == (False, 1.5)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_prepare_critic_args_starts_the_critic_from_an_init_checkpoint_until_it_has_its_own(tmp_path) -> None:
     from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
     from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
@@ -488,7 +488,7 @@ def test_prepare_critic_args_starts_the_critic_from_an_init_checkpoint_until_it_
         prepare_critic_args(critic_prep_args(critic_save=str(tmp_path / "fresh"), critic_init=str(empty)))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("source", "has_optimizer", "load_optimizer_state", "use_checkpoint_scheduler", "disabled", "expected_override"),
     [
@@ -637,7 +637,7 @@ def test_critic_uses_the_requested_adapter_or_unwraps_the_original_provider():
             assert args.custom_model_provider_path == original
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_prepare_critic_args_first_boot_keeps_the_inherited_load_fallback(tmp_path) -> None:
     from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
 
@@ -652,7 +652,7 @@ def test_prepare_critic_args_first_boot_keeps_the_inherited_load_fallback(tmp_pa
     assert critic_args.no_load_optim is True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_megatron_config_critic_role_pins_lambda(tmp_path) -> None:
     # The --megatron-config-path role surgery must still apply SAO's
     # critic-role lambda policy even with a megatron config.

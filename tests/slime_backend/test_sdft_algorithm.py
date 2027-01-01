@@ -50,7 +50,7 @@ def demonstrated_batch() -> JobData:
     return JobData("science:data:1", (make_trajectory((call,), 0.0).with_metadata(teacher=teacher.as_json()),))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> None:
     batch = demonstrated_batch()
     teacher = TeacherRequest.of_sample(batch.samples[0])
