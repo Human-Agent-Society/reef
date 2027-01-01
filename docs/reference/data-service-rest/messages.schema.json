@@ -756,7 +756,7 @@
         "selection_digest": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
-          "description": "Control records the admitted sample identities, repeats and trainer route in this digest. Older queued requests omit it."
+          "description": "This digest covers the admitted sample identities, repeats and trainer route. Editing a selected item’s set, benchmark or scenario membership invalidates the queued request. Older requests omit the digest."
         },
         "extra_positions": {
           "type": "array",

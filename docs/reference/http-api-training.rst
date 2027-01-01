@@ -146,8 +146,10 @@ Each entry of ``requires`` has:
 **When the data changed before the job.** Control saves a fingerprint of the accepted sample listing
 with the resolved IDs, repeats and trainer. Admission reads no sample content. Before submitting a new job,
 control requires all selected samples in the original training order with their original content digests, splits
-and metadata. Adding unrelated members to a set cannot expand an accepted request. Replaying the same request
-ID and selectors retains the original selection.
+and metadata. The identity check includes all metadata of each selected item. Adding that item to another
+trajectory set or benchmark, or marking it for another scenario, changes its identity and fails the queued
+request. Adding an unrelated item to a selected set leaves the original selection unchanged. Replaying the
+same request ID and selectors retains the original selection.
 
 A missing or changed sample, incompatible group repeats or missing task files fail the request with
 ``RequestDataError``. No partial job is submitted. The next request can then run. A sample change during a

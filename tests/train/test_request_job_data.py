@@ -277,6 +277,20 @@ def test_dispatch_rejects_drift_in_the_original_listing_without_writing_a_subset
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("change", [{"trajectory_sets": ["another"]}, {"scenarios": {"other": "train"}}])
+def test_editing_a_selected_samples_memberships_changes_its_admitted_identity(change):
+    data = request_job_data()
+    samples = data.samples.store
+    upload(samples, "a")
+    selected = data.check_request(training_request("a"))
+    samples.data.update(samples.owner, ["a"], change)
+    with pytest.raises(RequestDataError, match="changed after admission"):
+        data.write(selected)
+    assert data.written is None
+    assert data.write(data.check_request(training_request("a"))).sample_ids == ("a",)
+
+
+@pytest.mark.unit
 def test_only_a_stored_request_can_supply_its_selection_digest():
     body = {"text": "train", "session": "s", "artifact_id": "a", "selection_digest": "0" * 64}
     with pytest.raises(ValueError, match="select training data"):
