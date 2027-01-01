@@ -8,9 +8,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
@@ -119,22 +121,29 @@ def grade(artifact):
         program = Path(tmp) / "solution.py"
         program.write_text(source)
         try:
-            run = subprocess.run(
+            with subprocess.Popen(
                 [sys.executable, "-c", _RUNNER, tmp],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
                 text=True,
-                timeout=TIMEOUT_SEC,
                 cwd=tmp,
                 env=_program_environment(),
-            )
+            ) as process:
+                try:
+                    stdout, stderr = process.communicate(timeout=TIMEOUT_SEC)
+                finally:
+                    # A submitted program may leave workers behind even on a normal exit.
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
         except subprocess.TimeoutExpired:
             return {"reward": 0.0, "reason": f"program exceeded {TIMEOUT_SEC}s", "valid": False}
 
-    if run.returncode != 0:
-        return {"reward": 0.0, "reason": f"program failed: {run.stderr[-200:]}", "valid": False}
+    if process.returncode != 0:
+        return {"reward": 0.0, "reason": f"program failed: {stderr[-200:]}", "valid": False}
 
     try:
-        centers_data, radii_data = json.loads(run.stdout.strip().splitlines()[-1])
+        centers_data, radii_data = json.loads(stdout.strip().splitlines()[-1])
         centers = np.asarray(centers_data, dtype=np.float64)
         radii = np.asarray(radii_data, dtype=np.float64)
     except Exception as exc:
