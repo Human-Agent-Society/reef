@@ -950,3 +950,35 @@ def test_a_returned_closure_reads_bindings_after_cleanup(policy, cleanup, direct
 factory()()
 """
     assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == ([] if cleanup != "pass" else [4])
+
+
+@pytest.mark.unit
+@given(enable=st.booleans(), declared=st.booleans())
+def test_explicit_class_globals_are_published_at_class_exit(policy, enable, declared):
+    source = f'''from contextlib import suppress as ignore
+class Holder:
+    """A holder."""
+    {"global ignore" if declared else "pass"}
+    {"from contextlib import suppress as ignore" if enable else "ignore = print"}
+def run():
+    ignore(Exception)
+run()
+ignore = print
+'''
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(enable or not declared)
+
+
+@pytest.mark.unit
+@given(reset=st.booleans(), alias=st.sampled_from(["quiet", "ignore"]))
+def test_suppressed_exceptions_reach_the_following_statement_after_cleanup(policy, reset, alias):
+    source = f"""import contextlib
+{alias} = print
+with contextlib.suppress(OSError):
+    try:
+        from contextlib import suppress as {alias}
+        raise OSError
+    finally:
+        {"pass" if not reset else alias + " = print"}
+{alias}(Exception)
+"""
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(not reset)

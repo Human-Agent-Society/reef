@@ -274,7 +274,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     functions: dict[str, dict[str, set[str]]] = {}
     effects: dict[str, dict[str, str | None]] = {}
     # A nested class or comprehension body sees the enclosing function or module.
-    class_parents: list[set[str]] = []
+    class_globals: list[set[str]] = []
     cleanup_scopes: list[tuple[int, set[str], set[str]]] = []
     headers: dict[ast.stmt, set[str]] = {}
     # A shadowed print can itself be an alias. Treat uncertain assignments conservatively.
@@ -291,13 +291,13 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     returns: list[set[str]] = [set()]
 
     def enclosing(names: set[str]) -> set[str]:
-        if not class_parents:
+        if not class_globals:
             return names
         return {key.removeprefix("@outer:") for key in names if key.startswith("@outer:")}
 
     def publish_outer(names: set[str], outer: set[str]) -> None:
         """Carry module changes along class control-flow paths without publishing class locals."""
-        if not class_parents:
+        if not class_globals:
             names.clear()
             names.update(outer)
             return
@@ -313,7 +313,12 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 names.discard(key)
 
     def bind(names: set[str], name: str, *, module: bool = False) -> None:
-        if class_parents and not module:
+        if class_globals and not module and name in class_globals[-1]:
+            outer = enclosing(names)
+            bind(outer, name, module=True)
+            publish_outer(names, outer)
+            return
+        if class_globals and not module:
             names.difference_update((f"@fallback:{name}", f"@local:{name}", f"@local:{name}.suppress"))
         names.difference_update((name, f"{name}.suppress"))
         names.difference_update(functions.get(name, {}))
@@ -322,6 +327,11 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
 
     def replace_binding(names: set[str], name: str, binding: str | None, depth: int) -> None:
         """Apply imports and call effects in the namespace that owns the write."""
+        if depth and name in class_globals[-1]:
+            outer = enclosing(names)
+            replace_binding(outer, name, binding, 0)
+            publish_outer(names, outer)
+            return
         bind(names, name, module=depth == 0)
         if binding is None:
             return
@@ -361,7 +371,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
         statements: list[ast.stmt], names: set[str], imports: set[str] | None, escaping: set[str]
     ) -> Iterator[ast.Call]:
         """A failure in else or a handler goes through cleanup, bypassing sibling handlers."""
-        exception_scopes.append((len(class_parents), escaping))
+        exception_scopes.append((len(class_globals), escaping))
         for statement in statements:
             if isinstance(statement, (ast.Raise, ast.Assert, ast.Expr, ast.Import, ast.ImportFrom)):
                 escaping.update(names)
@@ -378,7 +388,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
             # Expression evaluation may fail before any successful call effects or target bindings.
             if (
                 exception_scopes
-                and exception_scopes[-1][0] == len(class_parents)
+                and exception_scopes[-1][0] == len(class_globals)
                 and isinstance(node, ast.expr)
                 and not isinstance(node, (ast.Constant, ast.Name))
             ):
@@ -400,6 +410,15 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     yield from scan([value], names, local_imports)
                     exits.update(names)
                 names.update(exits)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                # Exit methods can suppress exceptions from the body. Keep both
+                # the continuation and propagation paths for unknown managers.
+                yield from scan(node.items, names, local_imports)
+                suppressed: set[str] = set()
+                yield from scan_exit_suite(node.body, names, local_imports, suppressed)
+                names.update(suppressed)
+                if exception_scopes and exception_scopes[-1][0] == len(class_globals):
+                    exception_scopes[-1][1].update(suppressed)
             elif isinstance(node, (ast.Try, ast.TryStar)):
                 # An exception can leave the try suite after any prefix. Only success enters else.
                 # A break or continue in this try must pass through its finally
@@ -409,7 +428,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 if node.finalbody and loop_exits:
                     loop_exits.append({})
                 interrupted: set[str] = set()
-                exception_scopes.append((len(class_parents), interrupted))
+                exception_scopes.append((len(class_globals), interrupted))
                 for statement in node.body:
                     # Nested try statements publish their own exceptional exits after
                     # cleanup. Their entry bindings cannot bypass that cleanup.
@@ -467,7 +486,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     temporary = exceptional_only.copy()
                     names.update(temporary)
                     restored: set[str] = set()
-                    cleanup_scopes.append((len(class_parents), temporary, restored))
+                    cleanup_scopes.append((len(class_globals), temporary, restored))
                     yield from scan(node.finalbody, names, local_imports)
                     cleanup_scopes.pop()
                     # Cleanup may introduce a new alias as well as remove an old one.
@@ -482,7 +501,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                             loop_exits[-1].setdefault(kind, set()).update(bindings & names, introduced)
                     names.difference_update(temporary)
                 # Exceptional exits reach the enclosing handlers, not the following statement.
-                if exception_scopes and exception_scopes[-1][0] == len(class_parents):
+                if exception_scopes and exception_scopes[-1][0] == len(class_globals):
                     exception_scopes[-1][1].update(escaping)
             elif isinstance(node, ast.Match):
                 yield from scan([node.subject], names, local_imports)
@@ -525,7 +544,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 if (
                     isinstance(node, ast.FunctionDef)
                     and not node.decorator_list
-                    and not class_parents
+                    and not class_globals
                     and not any(map(yields_in_body, node.body))
                 ):
                     key = f"{node.name}@{node.lineno}:{node.col_offset}"
@@ -541,10 +560,20 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 body = outer | {f"@outer:{key}" for key in outer}
                 # An unbound entry can still fall back to globals after a conditional shadow.
                 body.update(f"@fallback:{part.id}" for part in ast.walk(node) if isinstance(part, ast.Name))
-                class_parents.append(outer)
+                # Global declarations apply to the whole class, excluding nested scopes.
+                declared: set[str] = set()
+                pending_nodes: list[ast.AST] = list(node.body)
+                while pending_nodes:
+                    part = pending_nodes.pop()
+                    if isinstance(part, ast.Global):
+                        declared.update(part.names)
+                    elif not isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        pending_nodes.extend(ast.iter_child_nodes(part))
+                body.update(f"@fallback:{name}" for name in declared)
+                class_globals.append(declared)
                 yield from scan(node.body, body, None)
                 updated = enclosing(body)
-                class_parents.pop()
+                class_globals.pop()
                 publish_outer(names, updated)
                 bind(names, node.name)
             elif isinstance(node, ast.GeneratorExp):
@@ -620,13 +649,13 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 )
             elif isinstance(node, (ast.ImportFrom, ast.Import)):
                 for name, binding in suppression_imports(node):
-                    replace_binding(names, name, binding, len(class_parents))
+                    replace_binding(names, name, binding, len(class_globals))
                     if local_imports is not None:
                         local_imports.add(name)
             else:
                 if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
                     bind(names, node.id)
-                    if class_parents and isinstance(node.ctx, ast.Del):
+                    if class_globals and isinstance(node.ctx, ast.Del):
                         names.add(f"@fallback:{node.id}")
                         names.discard(f"{node.id}@other")
                         outer = enclosing(names)
@@ -639,7 +668,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                         targets = {key: live for key, live in functions.get(node.func.id, {}).items() if key in names}
                         definite = len(targets) == 1 and f"{node.func.id}@other" not in names
                         yield from scan([*node.args, *node.keywords], names, local_imports)
-                        if exception_scopes and exception_scopes[-1][0] == len(class_parents):
+                        if exception_scopes and exception_scopes[-1][0] == len(class_globals):
                             exception_scopes[-1][1].update(names)
                         for live in targets.values():
                             live.update(enclosing(names))
@@ -652,7 +681,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                         yield from scan(ast.iter_child_nodes(node), names, local_imports)
                     # Calls can fail inside conditions and assignment expressions,
                     # after argument side effects but before the target is bound.
-                    if exception_scopes and exception_scopes[-1][0] == len(class_parents):
+                    if exception_scopes and exception_scopes[-1][0] == len(class_globals):
                         exception_scopes[-1][1].update(names)
                     continue
                 yield from scan(ast.iter_child_nodes(node), names, local_imports)
