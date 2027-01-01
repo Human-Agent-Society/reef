@@ -289,9 +289,30 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     loop_exits: list[dict[str, set[str]]] = []
 
     def enclosing(names: set[str]) -> set[str]:
-        return class_parents[-1] if class_parents else names
+        if not class_parents:
+            return names
+        return {key.removeprefix("@outer:") for key in names if key.startswith("@outer:")}
 
-    def bind(names: set[str], name: str) -> None:
+    def publish_outer(names: set[str], outer: set[str]) -> None:
+        """Carry module changes along class control-flow paths without publishing class locals."""
+        if not class_parents:
+            names.clear()
+            names.update(outer)
+            return
+        previous = enclosing(names)
+        names.difference_update(f"@outer:{key}" for key in previous)
+        names.update(f"@outer:{key}" for key in outer)
+        for key in previous ^ outer:
+            name = key.partition("@")[0].partition(".")[0]
+            if f"@local:{name}" not in names:
+                if key in outer:
+                    names.add(key)
+                else:
+                    names.discard(key)
+
+    def bind(names: set[str], name: str, *, module: bool = False) -> None:
+        if class_parents and not module:
+            names.add(f"@local:{name}")
         names.difference_update((name, f"{name}.suppress"))
         names.difference_update(functions.get(name, {}))
         # Keep a possible untracked callee across joins, independently of known definitions.
@@ -299,7 +320,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
 
     def replace_binding(names: set[str], name: str, binding: str | None, depth: int) -> None:
         """Apply imports and call effects in the namespace that owns the write."""
-        bind(names, name)
+        bind(names, name, module=depth == 0)
         if binding is None:
             return
         names.add(binding)
@@ -493,9 +514,13 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
             elif isinstance(node, ast.ClassDef):
                 yield from scan([*node.decorator_list, *node.bases, *node.keywords], names, local_imports)
                 # Methods close over the enclosing function or module, outside this class namespace.
-                class_parents.append(enclosing(names))
-                yield from scan(node.body, class_parents[-1].copy(), None)
+                outer = enclosing(names)
+                body = outer | {f"@outer:{key}" for key in outer}
+                class_parents.append(outer)
+                yield from scan(node.body, body, None)
+                updated = enclosing(body)
                 class_parents.pop()
+                publish_outer(names, updated)
                 bind(names, node.name)
             elif isinstance(node, ast.GeneratorExp):
                 # Only the outermost iterable is evaluated when a generator expression is created.
@@ -588,9 +613,11 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                             exception_scopes[-1][1].update(names)
                         for live in targets.values():
                             live.update(enclosing(names))
-                        if definite:
-                            for name, binding in effects.get(next(iter(targets)), {}).items():
-                                replace_binding(enclosing(names), name, binding, 0)
+                        if definite and (writes := effects.get(next(iter(targets)))):
+                            outer = enclosing(names).copy()
+                            for name, binding in writes.items():
+                                replace_binding(outer, name, binding, 0)
+                            publish_outer(names, outer)
                     else:
                         yield from scan(ast.iter_child_nodes(node), names, local_imports)
                     # Calls can fail inside conditions and assignment expressions,

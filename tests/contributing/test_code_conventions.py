@@ -864,3 +864,25 @@ ignore = print
     assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == (
         [9] if action == "enable()" else []
     )
+
+
+@pytest.mark.unit
+@given(condition=st.sampled_from(["", "if flag: "]), local=st.booleans())
+def test_a_class_body_can_change_globals_without_overwriting_class_locals(policy, condition, local):
+    source = f'''from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+def run():
+    ignore(Exception)
+class Holder:
+    """A holder."""
+    {"from contextlib import suppress as ignore" if local else "pass"}
+    {condition}disable()
+    ignore(Exception)
+run()
+ignore = print
+'''
+    assert sorted(f.line for f in policy.inspect_source(source, "reef/example.py")) == (
+        [6, 11] if condition else [11] if local else []
+    )
