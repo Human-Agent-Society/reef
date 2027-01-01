@@ -357,3 +357,46 @@ def test_wait_ready_polls_through_one_session_and_closes_it(monkeypatch):
     shared_process.wait_ready("http://10.0.0.5:18901", SimpleNamespace(is_alive=lambda: True), 10)
     assert len(closed) == 1
     assert polls == [(closed[0], "http://10.0.0.5:18901/health_generate")] * 2
+
+
+@pytest.mark.parametrize(
+    ("event", "elapsed", "failure", "delay"),
+    [
+        ("exit", 0.1, "exited", 0),
+        ("exit on close", 0.1, "exited", 0),
+        ("ready", 0.25, "timed out", 0),
+        ("ready", 0.3, "timed out", 0),
+        ("unavailable", 0.125, "timed out", 0.125),
+        ("request timeout", 0.25, "timed out", 0),
+    ],
+)
+def test_wait_ready_rechecks_child_and_budget_after_poll(monkeypatch, event, elapsed, failure, delay):
+    clock = SimpleNamespace(now=0.0)
+    child = SimpleNamespace(alive=True)
+    timeouts, sleeps, closed = [], [], []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock.now += seconds
+
+    def get(self, url, timeout):
+        timeouts.append(timeout)
+        clock.now += elapsed
+        child.alive = event != "exit"
+        if event == "request timeout":
+            raise shared_process.requests.Timeout
+        return SimpleNamespace(status_code=503 if event == "unavailable" else 200)
+
+    def close(session):
+        closed.append(session)
+        if event == "exit on close":
+            child.alive = False
+
+    monkeypatch.setattr(shared_process, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    monkeypatch.setattr(shared_process.requests.Session, "get", get)
+    monkeypatch.setattr(shared_process.requests.Session, "close", close)
+    with pytest.raises(RuntimeError, match=failure):
+        shared_process.wait_ready("http://localhost", SimpleNamespace(is_alive=lambda: child.alive), 0.25)
+    assert timeouts == [0.25]
+    assert sleeps == ([delay] if delay else [])
+    assert len(closed) == 1
