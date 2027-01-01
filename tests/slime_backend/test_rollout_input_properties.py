@@ -201,3 +201,18 @@ def test_failed_builds_are_shared_within_a_group_and_retried_between_groups(outc
         assert builds == [task] * attempts
 
     asyncio.run(scenario())
+
+
+@given(st.sampled_from(["sglang-config", "eval-config"]), st.booleans())
+def test_worker_paths_follow_links_before_parent_components(option, absolute):
+    with TemporaryDirectory(dir=Path.cwd()) as scratch:
+        root = Path(scratch)
+        (root / "real/sub").mkdir(parents=True)
+        (root / "alias").symlink_to("real/sub")
+        expected = root / "real/options"
+        expected.touch()
+        path = root / "alias/../options"
+        value = path if absolute else path.relative_to(Path.cwd())
+        resolved = slime_options({"training_backend_options": {option: str(value)}})
+        assert Path(resolved[option]).is_absolute()
+        assert Path(resolved[option]).samefile(expected)

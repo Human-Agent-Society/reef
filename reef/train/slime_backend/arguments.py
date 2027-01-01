@@ -91,7 +91,9 @@ SLIME_NAMED_PATHS_OPTION = "eval-prompt-data"
 
 def absolute_path(path: str) -> str:
     """``path`` with ``~`` expanded and, when relative, joined to this process's working directory."""
-    return os.path.abspath(os.path.expanduser(path))
+    expanded = os.path.expanduser(path)
+    # The kernel must follow symlinks before interpreting any subsequent parent component.
+    return expanded if os.path.isabs(expanded) else os.path.join(os.getcwd(), expanded)
 
 
 def slime_options(settings: Mapping[str, Any]) -> dict[str, OptionValue]:
