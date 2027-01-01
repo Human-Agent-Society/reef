@@ -3377,24 +3377,45 @@ def test_training_stop_redelivery_survives_job_reuse_and_replacement_success(ope
     check()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_only_the_current_import_claim_can_install_a_snapshot_once(open_coordination):
     from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, IMPORT_SNAPSHOT
 
     queue = open_coordination(lease_seconds=120).queue
     payload = {"owner": "acme", "uri": "file:///example", "metadata": {"kind": "trajectory"}}
-    queue.append(NewWork(DATA_QUEUE, "transfer", "acme", DATA_IMPORT_KIND, payload))
-    first = queue.take(DATA_QUEUE, "worker", [DATA_IMPORT_KIND])
-    queue.write_metadata(DATA_QUEUE, first.id, IMPORT_SNAPSHOT, {}, lease=first)
-    queue.give_back(DATA_QUEUE, first.id, "worker")
-    second = queue.take(DATA_QUEUE, "worker", [DATA_IMPORT_KIND])
-    candidate = {"digest": "a" * 64}
-    for stale in (None, first, ("worker", second.attempt_count)):
-        with pytest.raises(WorkLeaseLostError):
-            queue.write_metadata(DATA_QUEUE, first.id, IMPORT_SNAPSHOT, candidate, lease=stale)
-    winner = queue.write_metadata(DATA_QUEUE, second.id, IMPORT_SNAPSHOT, candidate, lease=second)
-    other = {"digest": "b" * 64}
-    assert queue.write_metadata(DATA_QUEUE, second.id, IMPORT_SNAPSHOT, other, lease=second) == winner
-    with pytest.raises(ValueError):
-        queue.give_back(DATA_QUEUE, second.id, "worker", metadata={IMPORT_SNAPSHOT: other})
-    assert queue.read(DATA_QUEUE, first.id).metadata[IMPORT_SNAPSHOT] == candidate
+    cases = count()
+
+    @settings(max_examples=8, deadline=None)
+    @given(st.lists(st.sampled_from(("one", "two")), min_size=2, max_size=5), st.binary(min_size=1, max_size=16))
+    @example(["one", "one"], b"same worker")
+    @example(["one", "two", "one"], b"returning worker")
+    def history(workers, data):
+        name = f"transfer-{next(cases)}"
+        queue.append(NewWork(DATA_QUEUE, name, "acme", DATA_IMPORT_KIND, payload))
+        previous = []
+        for worker in workers[:-1]:
+            claim = queue.take(DATA_QUEUE, worker, [DATA_IMPORT_KIND])
+            assert claim.id == name
+            queue.write_metadata(DATA_QUEUE, name, IMPORT_SNAPSHOT, {}, lease=claim)
+            queue.give_back(DATA_QUEUE, name, worker)
+            previous.append(claim)
+
+        worker = workers[-1]
+        current = queue.take(DATA_QUEUE, worker, [DATA_IMPORT_KIND])
+        assert current.id == name
+        candidate = {"digest": hashlib.sha256(data).hexdigest()}
+        for stale in (None, *previous, (worker, current.attempt_count)):
+            with pytest.raises(WorkLeaseLostError):
+                queue.write_metadata(DATA_QUEUE, name, IMPORT_SNAPSHOT, candidate, lease=stale)
+        winner = queue.write_metadata(DATA_QUEUE, name, IMPORT_SNAPSHOT, candidate, lease=current)
+        other = {"digest": hashlib.sha256(data + b"!").hexdigest()}
+        assert queue.write_metadata(DATA_QUEUE, name, IMPORT_SNAPSHOT, other, lease=current) == winner
+        with pytest.raises(ValueError):
+            queue.give_back(DATA_QUEUE, name, worker, metadata={IMPORT_SNAPSHOT: other})
+        assert queue.read(DATA_QUEUE, name).metadata[IMPORT_SNAPSHOT] == candidate
+        queue.give_back(DATA_QUEUE, name, worker)
+        successor = queue.take(DATA_QUEUE, "last", [DATA_IMPORT_KIND])
+        assert successor.id == name and successor.metadata[IMPORT_SNAPSHOT] == candidate
+        queue.finish(DATA_QUEUE, name, "last", {})
+
+    history()
