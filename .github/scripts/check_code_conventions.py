@@ -287,7 +287,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     )
     exception_scopes: list[tuple[int, set[str]]] = []
     loop_exits: list[dict[str, set[str]]] = []
-    returns: list[set[str]] = []
+    # The root collects bindings seen by escaping closures after any cleanup.
+    returns: list[set[str]] = [set()]
 
     def enclosing(names: set[str]) -> set[str]:
         if not class_parents:
@@ -385,8 +386,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
             if isinstance(node, ast.Return):
                 if node.value is not None:
                     yield from scan([node.value], names, local_imports)
-                if returns:
-                    returns[-1].update(names)
+                returns[-1].update(names)
                 names.clear()
                 break
             if isinstance(node, (ast.If, ast.IfExp)):
@@ -419,9 +419,11 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     yield from scan([statement], names, local_imports)
                     if not nested:
                         interrupted.update(names)
+                    if isinstance(statement, (ast.Return, ast.Raise)):
+                        break
                 exception_scopes.pop()
                 reraised: set[str] = set()
-                if always_raises(node.body):
+                if always_raises(node.body) or any(isinstance(stmt, ast.Return) for stmt in node.body):
                     names.clear()
                 else:
                     yield from scan_exit_suite(node.orelse, names, local_imports, reraised)
@@ -474,7 +476,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if not always_raises(node.finalbody) and not isinstance(
                         node.finalbody[-1], (ast.Break, ast.Continue, ast.Return)
                     ):
-                        if returns and returning:
+                        if returning:
                             returns[-1].update(returning & names, introduced)
                         for kind, bindings in pending.items():
                             loop_exits[-1].setdefault(kind, set()).update(bindings & names, introduced)
@@ -671,7 +673,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     else:
         yield from scan(ast.iter_child_nodes(scope), names, None)
     for child, live in delayed.items():
-        yield from broad_suppressions(child, names | live)
+        yield from broad_suppressions(child, names | live | returns[0])
 
 
 def inspect_source(source: str, path: str) -> list[Finding]:

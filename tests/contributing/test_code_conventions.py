@@ -934,3 +934,19 @@ def test_returning_handlers_only_contribute_bindings_to_cleanup(policy, exit_kin
     if exit_kind in ["if flag: return", "pass"]:
         expected.append(12)
     assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == expected
+
+
+@pytest.mark.unit
+@given(cleanup=st.sampled_from(["pass", "ignore = print"]), direct=st.booleans())
+def test_a_returned_closure_reads_bindings_after_cleanup(policy, cleanup, direct):
+    source = f"""def factory():
+    from contextlib import suppress as ignore
+    def run():
+        ignore(Exception)
+    try:
+        return {"run" if direct else "lambda: run()"}
+    finally:
+        {cleanup}
+factory()()
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == ([] if cleanup != "pass" else [4])
