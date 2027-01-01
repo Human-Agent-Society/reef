@@ -1080,3 +1080,24 @@ with ignore(Exception):
     raise ValueError
 """
     assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == [15]
+
+
+@pytest.mark.unit
+@given(
+    after=st.sampled_from(["obj.value", "obj[0]", "obj()", "if obj: pass"]),
+    module=st.booleans(),
+    reset=st.booleans(),
+)
+def test_uncertain_effects_keep_possible_global_imports(policy, after, module, reset):
+    binding = "import contextlib as ignore" if module else "from contextlib import suppress as ignore"
+    source = f"""ignore = print
+def configure(obj):
+    global ignore
+    {binding}
+    {"ignore = print" if reset else "pass"}
+    {after}
+configure(obj)
+ignore{".suppress" if module else ""}(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [f.line for f in findings if f.rule == "broad-except"] == ([] if reset else [8])

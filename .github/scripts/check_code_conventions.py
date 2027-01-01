@@ -229,44 +229,53 @@ def suppression_imports(node: ast.Import | ast.ImportFrom) -> Iterator[tuple[str
             yield name, None
 
 
-def global_writes(function: ast.FunctionDef, builtin_print: bool) -> dict[str, str | None]:
-    """Return definite writes to module names along a plain function's straight-line prefix."""
+def global_writes(function: ast.FunctionDef, builtin_print: bool) -> tuple[set[str], set[str]]:
+    """Track definite overwrites separately from possible suppression imports."""
     declared = {name for statement in function.body if isinstance(statement, ast.Global) for name in statement.names}
-    writes: dict[str, str | None] = {}
+    overwritten: set[str] = set()
+    aliases: set[str] = set()
+
+    def write(name: str, binding: str | None) -> None:
+        if name in declared:
+            overwritten.add(name)
+            aliases.difference_update((name, f"{name}.suppress"))
+            if binding:
+                aliases.add(binding)
+
     for statement in function.body:
         # Descriptors, indexing and operators can invoke user code without an explicit call.
-        if writes and any(
+        # An unknown effect can undo a write, but it can also leave an imported alias intact.
+        if overwritten and any(
             isinstance(part, ast.expr) and not isinstance(part, (ast.Name, ast.Constant))
             for part in ast.walk(statement)
         ):
-            writes.clear()
+            overwritten.clear()
         if isinstance(statement, (ast.Global, ast.Pass, ast.Expr)):
             continue
         if isinstance(statement, (ast.Assign, ast.AnnAssign)):
-            if statement.value is None:
+            value = statement.value
+            if value is None:
                 continue
             for target in statement.targets if isinstance(statement, ast.Assign) else [statement.target]:
                 if not isinstance(target, ast.Name):
-                    for part in ast.walk(target):
-                        if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store):
-                            writes.pop(part.id, None)
-                elif target.id in declared:
-                    value = statement.value
-                    if isinstance(value, ast.Constant) or (
-                        builtin_print and isinstance(value, ast.Name) and value.id == "print"
-                    ):
-                        writes[target.id] = None
-                    else:
-                        # A parameter, self-assignment or call can preserve the old alias.
-                        writes.pop(target.id, None)
+                    # Destructuring and setters can run user code after an earlier target.
+                    overwritten.clear()
+                elif isinstance(value, ast.Constant) or (
+                    builtin_print and isinstance(value, ast.Name) and value.id == "print"
+                ):
+                    write(target.id, None)
+                else:
+                    overwritten.discard(target.id)
         elif isinstance(statement, (ast.Import, ast.ImportFrom)):
-            writes.update((name, binding) for name, binding in suppression_imports(statement) if name in declared)
+            for name, binding in suppression_imports(statement):
+                write(name, binding)
         elif isinstance(statement, (ast.Return, ast.Raise)):
             break
         else:
             # A write before a control split is not necessarily the last write.
-            return {}
-    return writes
+            overwritten.clear()
+            break
+    return overwritten, aliases
 
 
 def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
@@ -283,7 +292,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     # Definition keys travel with aliases through branch copies and joins.
     # A key cannot be a Python identifier and belongs to one lexical scope.
     functions: dict[str, dict[str, set[str]]] = {}
-    effects: dict[str, dict[str, str | None]] = {}
+    effects: dict[str, tuple[set[str], set[str]]] = {}
     # A nested class or comprehension body sees the enclosing function or module.
     class_globals: list[set[str]] = []
     cleanup_scopes: list[tuple[int, set[str], set[str]]] = []
@@ -346,6 +355,10 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
         bind(names, name, module=depth == 0)
         if binding is None:
             return
+        record_alias(names, binding, depth)
+
+    def record_alias(names: set[str], binding: str, depth: int) -> None:
+        """Publish a possible alias without discarding other reachable bindings."""
         names.add(binding)
         if depth:
             names.add(f"@local:{binding}")
@@ -732,10 +745,14 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                             exception_scopes[-1][1].update(names)
                         for live in targets.values():
                             live.update(enclosing(names))
-                        if definite and (writes := effects.get(next(iter(targets)))):
+                        if definite and (summary := effects.get(next(iter(targets)))):
+                            overwritten, aliases = summary
                             outer = enclosing(names).copy()
-                            for name, binding in writes.items():
-                                replace_binding(outer, name, binding, 0)
+                            for name in overwritten:
+                                bind(outer, name, module=True)
+                            for binding in aliases:
+                                outer.add(f"{binding.partition('.')[0]}@other")
+                                record_alias(outer, binding, 0)
                             publish_outer(names, outer)
                     else:
                         yield from scan(ast.iter_child_nodes(node), names, local_imports)
