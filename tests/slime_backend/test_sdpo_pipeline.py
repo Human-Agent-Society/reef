@@ -68,6 +68,8 @@ def test_sdpo_settings_roundtrip_and_training_requirements() -> None:
     assert family.rollout_data_keys == (
         "teacher_tokens",
         "distill_sample_weights",
+        "distill_sampler_present",
+        "distill_sampler_log_probs",
         "distill_teacher_topk_ids",
         "distill_teacher_topk_log_probs",
         "distill_teacher_sampled_log_probs",

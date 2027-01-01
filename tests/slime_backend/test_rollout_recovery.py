@@ -17,6 +17,8 @@ pytest.importorskip("slime")
 from slime.utils import dp_schedule, misc
 
 from reef.inference.engines.sglang import worker as sglang_worker
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
+from reef.train.slime_backend.preparation import to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters import batches
 
 
@@ -295,6 +297,28 @@ def _manager_for_schedule(monkeypatch: pytest.MonkeyPatch, *, global_batch_size:
         reef_rollout_tensor_dtypes={},
     )
     return batches.TrainingBatchProcessor(args, {"dp_size": 2})
+
+
+@pytest.mark.unit
+def test_distillation_sampler_rows_follow_noncontiguous_rank_partitions(monkeypatch):
+    family = SdftAlgorithm()
+    manager = _manager_for_schedule(monkeypatch, global_batch_size=4, keys=family.rollout_data_keys)
+    manager.tensor_dtypes = dict(family.rollout_tensor_dtypes)
+    rows = []
+    for number, recorded in enumerate((True, False, False, True), 1):
+        tokens = [0, *range(number)]
+        probabilities = [-float(number)] * number if recorded else []
+        rows.append([f"s{number}", tokens, [1] * number, probabilities, 1.0, tokens, 1.0])
+    payload = {"loss": "sdft", "samples": rows, "rollout_ids": list(range(4)), "external_step_sizes": [4]}
+    packed = manager.prepare_external_train_data(to_slime_rollout_data(payload, family))
+    for rank, fields in enumerate(packed):
+        assert fields["partition"] == [rank, rank + 2]
+        assert "rollout_log_probs" not in fields
+        for local, index in enumerate(fields["partition"]):
+            values = fields["distill_sampler_log_probs"][local]
+            assert values.dtype == torch.float32
+            assert fields["distill_sampler_present"][local] == bool(rows[index][3])
+            assert values.tolist() == (rows[index][3] or [0.0] * (index + 1))
 
 
 @pytest.mark.unit
