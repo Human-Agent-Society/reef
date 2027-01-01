@@ -193,11 +193,25 @@ def inspect_source(source: str, path: str) -> list[Finding]:
             found.append((line, "underscore-name", name))
         if name not in TECHNICAL_NAMES and UNCOMMON_WORDS & {word.lower() for word in WORD_BOUNDARY.split(name)}:
             found.append((line, "uncommon-word", name))
+    suppressors = {"suppress", "contextlib.suppress"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "contextlib":
+            suppressors.update(alias.asname for alias in node.names if alias.name == "suppress" and alias.asname)
+        elif isinstance(node, ast.Import):
+            suppressors.update(
+                f"{alias.asname}.suppress" for alias in node.names if alias.name == "contextlib" and alias.asname
+            )
     for node in ast.walk(tree):
         if isinstance(node, (ast.arg, ast.AnnAssign)) and is_bare_any(node.annotation):
             found.append((node.lineno, "any-annotation", ast.unparse(node)))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_bare_any(node.returns):
             found.append((node.lineno, "any-annotation", f"{node.name} -> Any"))
+        elif (
+            isinstance(node, ast.Call)
+            and any(isinstance(arg, ast.Name) and arg.id in {"Exception", "BaseException"} for arg in node.args)
+            and ast.unparse(node.func) in suppressors
+        ):
+            found.append((node.lineno, "broad-except", ast.unparse(node)))
         elif isinstance(node, ast.ExceptHandler) and is_broad(node):
             found.append((node.lineno, "broad-except", ast.unparse(node.type) if node.type else "bare except"))
         elif isinstance(node, ast.ClassDef) and not ast.get_docstring(node):

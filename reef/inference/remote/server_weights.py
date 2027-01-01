@@ -297,8 +297,8 @@ class RemoteInferenceWeights:
                     except asyncio.CancelledError:
                         reader.abort()
                         await wait_ended(extract_task)
-                        with suppress(Exception):
-                            extract_task.result()
+                        if not extract_task.cancelled():
+                            extract_task.exception()
                         raise
                 extract_task.result()
             except BaseException:

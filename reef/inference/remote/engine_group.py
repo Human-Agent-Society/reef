@@ -9,7 +9,6 @@ import asyncio
 import logging
 import shutil
 from collections.abc import Mapping
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +16,7 @@ from typing import Any
 from aiohttp import web
 
 from reef.core.http.remote import ENGINE_GROUP_NAME
+from reef.execution.lifecycle import release_after_failure
 from reef.inference.deployment import InferenceResources, InferenceService, inference_service_for
 from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.remote.pins import RequestPins
@@ -92,12 +92,9 @@ class EngineGroup:
             # The engines start paused; the control plane decides when they serve.
             backend.pause()
             inference_url = backend.inference_url().rstrip("/")
-        except BaseException:
-            if service is not None:
-                with suppress(Exception):
-                    service.close()
-            with suppress(Exception):
-                resources.close()
+        except BaseException as failure:
+            actions = [resources.close] if service is None else [service.close, resources.close]
+            release_after_failure(failure, *actions)
             raise
         self.resources, self.service, self.backend, self.inference_url = resources, service, backend, inference_url
         logger.info(

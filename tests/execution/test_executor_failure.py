@@ -3,6 +3,8 @@ import threading
 from concurrent.futures import Future
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.failure import ExecutorFailedError, ExecutorFailure, ExecutorFailureListener, FailureState
@@ -106,3 +108,28 @@ def test_local_failure_unblocks_pending_and_rejects_queued_work():
         release.set()
         executor.shutdown()
     assert executor.workers[0].calls == 1
+
+
+@given(st.lists(st.booleans(), min_size=1, max_size=10))
+def test_rollback_attempts_every_release_and_keeps_the_launch_failure(failures):
+    from functools import partial
+
+    from reef.execution.lifecycle import release_after_failure
+
+    seen = []
+
+    def release(number):
+        seen.append(number)
+        if failures[number]:
+            raise OSError(str(number))
+
+    launch = ValueError("worker failed")
+    with pytest.raises(ValueError) as raised:
+        try:
+            raise launch
+        except ValueError as failure:
+            release_after_failure(failure, *(partial(release, i) for i in range(len(failures))))
+            raise
+    assert seen == list(range(len(failures)))
+    assert raised.value is launch
+    assert isinstance(launch.__cause__, OSError) == any(failures)

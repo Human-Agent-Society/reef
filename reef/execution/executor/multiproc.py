@@ -96,13 +96,14 @@ def _worker_main(connection: Connection, spec_data: bytes, cuda_visible_devices:
     except (EOFError, BrokenPipeError):
         pass
     except Exception as exc:
-        with suppress(Exception):
+        with suppress(OSError, ValueError):
             _reply(connection, False, exc)
     finally:
-        if worker is not None:
-            with suppress(Exception):
+        try:
+            if worker is not None:
                 shutdown_worker(worker)
-        connection.close()
+        finally:
+            connection.close()
 
 
 # -- Owner side ------------------------------------------------------------
