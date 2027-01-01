@@ -1085,16 +1085,23 @@ def test_invalid_inspect_responses_have_typed_sanitized_errors(
 def test_corrupt_private_state_fails_closed_with_ownership_error(tmp_path: Path, encoded: bytes) -> None:
     with DeploymentRegistry("state", root=tmp_path) as registry:
         ownership = registry.prepare("generation", tmp_path)
-        (registry.directory / "owner.json").write_bytes(encoded)
+        owner = registry.directory / "owner.json"
+        original = owner.read_bytes()
+        owner.write_bytes(encoded)
         with pytest.raises(RoutingOwnershipError) as caught:
             registry.read_owner()
         assert "secret-marker" not in str(caught.value)
+        owner.write_bytes(original)
+        assert registry.read_owner() == ownership
     mutation = tmp_path / "docker-mutation.json"
     mutation.write_bytes(encoded)
     mutation.chmod(0o600)
     with pytest.raises(RoutingOwnershipError) as caught:
         DockerComposeRuntime().pending_operation_id(ownership)
     assert "secret-marker" not in str(caught.value)
+
+    mutation.unlink()
+    assert DockerComposeRuntime().pending_operation_id(ownership) is None
 
 
 @pytest.mark.integration

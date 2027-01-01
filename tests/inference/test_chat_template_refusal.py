@@ -97,6 +97,21 @@ def test_a_refusing_chat_template_answers_400_with_the_reason_of_the_template(
                 )
                 assert f"refuses these messages: {reason}" in await response.text()
 
+                alternate = (
+                    {"messages": [SYSTEM], "max_tokens": 5}
+                    if reason.startswith("System")
+                    else {"messages": [USER, SYSTEM], "max_tokens": 5}
+                )
+                follow = await client.post(
+                    "/v1/chat/completions", json={"model": "m", **alternate}, headers={"x-reef-scenario": SCENARIO}
+                )
+                expected = (
+                    "No user query found in messages."
+                    if reason.startswith("System")
+                    else "System message must be at the beginning."
+                )
+                assert follow.status == 400 and expected in await follow.text()
+
     asyncio.run(run())
 
 

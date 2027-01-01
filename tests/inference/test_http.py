@@ -510,6 +510,8 @@ def test_a_provider_refusal_keeps_its_status_wait_and_limit_and_is_sent_once(
 
         async def answer(request: web.Request) -> web.Response:
             requests.append(await request.read())
+            if len(requests) == 2:
+                return web.json_response({"choices": []})
             headers = {} if retry_after is None else {"Retry-After": retry_after}
             return web.Response(body=body, status=status, headers=headers, content_type="application/json")
 
@@ -520,11 +522,14 @@ def test_a_provider_refusal_keeps_its_status_wait_and_limit_and_is_sent_once(
                     await handler.inference_stream(ARTIFACT, CHAT_PATH, {"stream": True})
                 else:
                     await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"})
+            assert len(requests) == 1
+            assert await handler.inference(ARTIFACT, CHAT_PATH, {"model": "teacher"}) == {"choices": []}
         refusal = error.value
         # An error body that is not UTF-8 keeps the status too.
         assert (refusal.status, refusal.limit, refusal.retry_after_seconds) == (status, limit, wait_seconds)
         assert str(refusal).startswith(f"inference provider returned {status}: ")
-        assert len(requests) == 1, "the handler sends each request once"
+        assert len(requests) == 2
+        assert json.loads(requests[1])["model"] == "teacher"
 
     asyncio.run(run())
 

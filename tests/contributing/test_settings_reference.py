@@ -101,6 +101,14 @@ def test_invalid_field_overrides_are_refused(reference: ModuleType) -> None:
     with pytest.raises(reference.SettingsReferenceError, match=r"example\.delays has no help text"):
         reference.table_rows(table)
 
+    for field in ("name", "workers", "retry_seconds", "delays"):
+        corrected = reference.Table(
+            "example", ExampleSettings, omitted={field: "managed"}, undeclared={"delays": "Delay."}
+        )
+        lines = reference.table_rows(corrected)
+        assert len(lines) == 9
+        assert not any(f"``example.{field.replace('_', '-')}``" in row for row in lines)
+
 
 @pytest.mark.integration
 def test_an_unknown_omission_fails_both_documentation_commands_without_overwriting_the_page(

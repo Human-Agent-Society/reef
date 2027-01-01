@@ -23,6 +23,8 @@ import openai
 import pytest
 import yaml
 from aiohttp import web
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from tests.support.example_entrypoints import EXAMPLE_DIRS, load_harness
 from tests.support.served_app import Served
@@ -821,15 +823,19 @@ def test_week_start_run_rate_uses_the_engine_mrr_else_the_listed_price_estimate(
 
 
 @pytest.mark.property
-def test_weekly_credit_tracks_the_value_horizon_and_the_end_of_the_rollout(monkeypatch) -> None:
-    report = load_modules(monkeypatch).report
-    # The horizon shrinks from 2 weeks to 1 to 0. A final settlement closes even the shortest window.
+@settings(max_examples=24, deadline=None)
+@given(rate=st.integers(0, 9000), horizon=st.integers(0, 6), discount=st.integers(0, 100).map(lambda x: x / 100))
+@example(rate=3000, horizon=2, discount=0.8)
+def test_weekly_credit_tracks_the_value_horizon_and_the_end_of_the_rollout(rate, horizon, discount) -> None:
+    with pytest.MonkeyPatch.context() as changes:
+        report = load_modules(changes).report
+    # Limit future revenue to the number of weeks left before settlement.
     cash = [1_000_000, 980_000, 985_000, 990_000, 995_000]
-    values = [1_001_400, 981_400, 986_400, 990_700, 995_000]
+    values = [amount + rate * 7 * min(4 - i, horizon) / 30 for i, amount in enumerate(cash)]
     for width in range(1, 6):
-        records = report.WeekRecords(total_weeks=4, horizon_weeks=2, credit_weeks=width, discount=0.8)
+        records = report.WeekRecords(total_weeks=4, horizon_weeks=horizon, credit_weeks=width, discount=discount)
         for week, opening in enumerate(cash):
-            records.open_week(start(report, week, 7 * week, opening, mrr=3_000))
+            records.open_week(start(report, week, 7 * week, opening, mrr=rate))
             assert [row[0] for row in records.finished_weeks()] == list(range(week - width + 1))
 
         closed = records.finished_weeks(final_cash=1_000_000)
@@ -837,10 +843,10 @@ def test_weekly_credit_tracks_the_value_horizon_and_the_end_of_the_rollout(monke
         for week, cash_end, value_end, credit in closed:
             assert cash_end == [*cash, 1_000_000][week + 1]
             window = [*values, 1_000_000][week : week + width + 1]
-            assert value_end == window[1]
+            assert value_end == pytest.approx(window[1])
             discounted = 0.0
             for before, after in reversed(list(pairwise(window))):
-                discounted = after - before + 0.8 * discounted
+                discounted = after - before + discount * discounted
             assert credit == pytest.approx(discounted / 1_000_000)
     assert report.valuation(100_000, 3_000, -1, 26) == 100_000
 
