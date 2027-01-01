@@ -439,8 +439,12 @@ class LocalTaskFileStore(TaskFileStore):
             root.mkdir(parents=True, exist_ok=True)
             temporary = root / f".partition-{uuid.uuid4().hex}"
             try:
-                temporary.write_text(json.dumps(partition), encoding="utf-8")
+                with temporary.open("w", encoding="utf-8") as stream:
+                    json.dump(partition, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 temporary.replace(marker)
+                sync_directory(root)
             finally:
                 temporary.unlink(missing_ok=True)
         (root / ".unused" / digest).unlink(missing_ok=True)
@@ -566,12 +570,17 @@ def directory_lock(path: Path, *, exclusive: bool = False, wait: bool = True) ->
         yield False
         return
     mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(descriptor, mode if wait else mode | fcntl.LOCK_NB)
-        yield True
-    finally:
-        os.close(descriptor)
+    while True:
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(descriptor, mode if wait else mode | fcntl.LOCK_NB)
+            # A sweep may have retired this inode between open and flock. If the same digest was
+            # published again, acquire the replacement's lock before letting a reader use its path.
+            if os.path.samestat(os.fstat(descriptor), path.lstat()):
+                yield True
+                return
+        finally:
+            os.close(descriptor)
 
 
 def remove_task_tree(root: Path) -> None:

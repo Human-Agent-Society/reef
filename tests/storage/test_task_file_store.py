@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import tracemalloc
 from contextlib import closing
 from dataclasses import dataclass
@@ -410,3 +411,58 @@ def test_an_invalid_partition_is_retained_without_stopping_valid_sweeps(damaged)
         assert files.write("data/acme", source) == digest
         assert set(files.partitions()) == {"data/acme", "data/other"}
         assert files.digests() == (("data/acme", digest),)
+
+
+@pytest.mark.unit
+@settings(deadline=None)
+@given(replacements=st.integers(1, 3))
+@example(replacements=1)
+def test_a_reader_holds_the_published_directory_even_when_it_changes_before_locking(replacements):
+    with TemporaryDirectory() as folder, closing(LocalTaskFileStore(Path(folder) / "files")) as files:
+        source = Path(folder) / "task"
+        source.mkdir()
+        partition = "data/acme"
+        digest = files.write(partition, source)
+        path = files.path(partition, digest)
+        original_open = os.open
+        remaining = replacements
+
+        def replace_before_lock(directory, flags, *args, **kwargs):
+            nonlocal remaining
+            descriptor = original_open(directory, flags, *args, **kwargs)
+            if directory == path.parent and remaining:
+                remaining -= 1
+                # Retire the open inode before the reader acquires its shared lock.
+                with pytest.MonkeyPatch.context() as restore:
+                    restore.setattr(os, "open", original_open)
+                    assert files.reclaim_unused(lambda _: set(), now=100, ttl=0) == 1
+                    assert files.write(partition, source) == digest
+            return descriptor
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, "open", replace_before_lock)
+            with files.hold(path):
+                assert remaining == 0
+                assert files.reclaim_unused(lambda _: set(), now=101, ttl=0) == 0
+                assert path.is_dir()
+        assert files.reclaim_unused(lambda _: set(), now=102, ttl=0) == 1
+
+
+def test_registering_preexisting_files_flushes_the_marker_and_partition(tmp_path, monkeypatch):
+    source = tmp_path / "task"
+    source.mkdir()
+    with closing(LocalTaskFileStore(tmp_path / "files")) as files:
+        digest = files.write("data/acme", source)
+        root = files.partition_directory("data/acme")
+        marker = root / ".partition"
+        marker.unlink()
+        flushed = []
+        sync = os.fsync
+
+        def observe(descriptor):
+            sync(descriptor)
+            flushed.append(os.fstat(descriptor).st_ino)
+
+        monkeypatch.setattr(os, "fsync", observe)
+        assert files.write("data/acme", source) == digest
+        assert flushed.index(marker.stat().st_ino) < flushed.index(root.stat().st_ino)

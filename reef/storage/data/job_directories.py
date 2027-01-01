@@ -11,9 +11,10 @@ import logging
 import tempfile
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +92,7 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
         self.uses = uses
         self.ttl_seconds = ttl_seconds
         self.writers = writers
+        self.open_job_keys: ContextVar[frozenset[str]] = ContextVar("open_job_keys", default=frozenset())
 
     def write(self, data: JobData) -> JobDataRef:
         """The reference of the job data directory of ``data``. The directory is written only when the store does
@@ -161,6 +163,16 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
             model=payload.model,
         )
 
+    @contextmanager
+    def hold_open_jobs(self, references: Iterable[Mapping[str, Any]]) -> Iterator[None]:
+        """Renew open jobs and keep their keys for this sweep, even if renewal takes longer than the TTL."""
+        keys = frozenset(self.open(reference).key for reference in references)
+        token = self.open_job_keys.set(self.open_job_keys.get() | keys)
+        try:
+            yield
+        finally:
+            self.open_job_keys.reset(token)
+
     def delete_unused(self, time: float) -> int:
         """Delete each directory whose last use is before ``time``, with its use record. Return how many went.
 
@@ -168,7 +180,10 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
         does not stop the deletes of the other directories, nor the other work of ``DataStore.maintain``.
         """
         deleted = 0
+        protected = self.open_job_keys.get()
         for key in self.uses.unused_since(time):
+            if key in protected:
+                continue
             try:
                 deleted += self.uses.delete_expired(key, time, self.directories)
             except OSError:

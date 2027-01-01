@@ -1810,6 +1810,43 @@ def test_open_jobs_survive_a_sweep_after_the_directory_ttl(state, age):
 
 
 @pytest.mark.unit
+@settings(max_examples=6, deadline=None)
+@given(delay=st.integers(2, 10000))
+@example(delay=2)
+def test_an_open_job_cannot_expire_while_renewing_another_job(delay):
+    with (
+        TemporaryDirectory() as root,
+        closing(memory_coordination()) as coordination,
+        closing(LocalTaskFileStore()) as files,
+        closing(SQLiteDataStore(Path(root), files, job_directory_ttl_seconds=1)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        clock = time.time()
+        patch.setattr(time, "time", lambda: clock)
+        queue = coordination.work_queue
+        sample = policy_trajectory("s-j", (1, 2, 3), (1, 1), (-0.1, -0.2), 1.0, artifact_id="v1")
+        directories = []
+        for count, name in enumerate(("a", "b"), 1):
+            data = store.job_directories.write(JobData(name, (sample,) * count))
+            payload = JobPayload.of(replace(job(name), data=data))
+            queue.append(NewWork(JOBS_QUEUE, name, "s", job_kind("steps"), payload.to_json()))
+            directories.append(data.path)
+        stale = store.job_directories.write(JobData("stale", (sample,) * 3)).path
+        clock += delay
+        renew = store.job_directories.open
+
+        def slow_renewal(reference):
+            nonlocal clock
+            clock += delay
+            return renew(reference)
+
+        patch.setattr(store.job_directories, "open", slow_renewal)
+        maintain_training_data(store, queue)
+        assert all(directory.is_dir() for directory in directories)
+        assert not stale.exists()
+
+
+@pytest.mark.unit
 def test_the_unended_jobs_of_a_scenario_are_read_without_its_ended_jobs_and_cancelled_together(monkeypatch):
     queue = memory_coordination().work_queue
     payloads = {job_id: JobPayload.of(job(job_id)) for job_id in ("ended", "running", "queued", "elsewhere")}

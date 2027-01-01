@@ -52,6 +52,6 @@ def maintain_training_data(store: DataStore, queue: WorkQueue) -> None:
     """
     jobs = queue.items(JOBS_QUEUE, states=OPEN_STATES)
     references = [JOB_KIND_CONTRACT.payload_of(item).data for item in jobs]
-    for reference in {str(data["key"]): data for data in references}.values():
-        store.job_directories.open(reference)
-    store.maintain()
+    unique = {str(data["key"]): data for data in references}
+    with store.job_directories.hold_open_jobs(unique.values()):
+        store.maintain()
