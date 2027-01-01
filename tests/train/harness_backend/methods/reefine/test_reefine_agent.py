@@ -976,11 +976,11 @@ def read_long_trace(tmp_path, upstream, monkeypatch, trace):
             'assert "../scratch/reference/request.md" in sys.argv[-1]\n'
             "    import subprocess, shlex\n"
             '    command = shlex.split(sys.argv[-1].split("empty: ")[-1])[:-1]\n'
-            '    expected = pathlib.Path("../scratch/reference/request.md").read_text()\n'
+            '    expected = pathlib.Path("../scratch/reference/request.md").read_bytes().decode("utf-8")\n'
             "    chunks = [subprocess.check_output([*command, str(i)]) for i in range(len(expected)//8192+2)]\n"
             "    assert not chunks[-1] and max(map(len, chunks)) < 51200\n"
             '    assert b"".join(chunks).decode() == expected\n'
-            f"    assert {trace[0]!r} * {len(trace)} in expected\n"
+            f"    assert {trace[:2]!r} * {len(trace)//2} in expected\n"
             '    if mode == "sleep":',
         )
     )
@@ -1013,3 +1013,10 @@ console.log(JSON.stringify(messageTexts(JSON.parse(readFileSync(0, 'utf8')))));
         timeout=10,
     )
     assert json.loads(result.stdout) == ["alpha", "beta", "lookup", value]
+
+
+@settings(max_examples=2, deadline=None)
+@given(st.sampled_from(["\r\n", "\rX"]))
+def test_trace_chunks_preserve_carriage_returns(pair):
+    with TemporaryDirectory() as root, closing(Upstream()) as server, pytest.MonkeyPatch.context() as patch:
+        assert read_long_trace(Path(root), server, patch, pair * 40000) == 0

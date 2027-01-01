@@ -646,7 +646,7 @@ def answer_with_agent(
                 "For long lines use bash to read successive chunks with this command, starting at N=0 and "
                 "increasing N by 1 until the output is empty: "
                 "python3 -c 'import pathlib,sys; i=int(sys.argv[1])*8192; "
-                'print(pathlib.Path("../scratch/reference/request.md").read_text(encoding="utf-8")[i:i+8192],end="")'
+                'print(pathlib.Path("../scratch/reference/request.md").read_bytes().decode("utf-8")[i:i+8192],end="")'
                 "' N"
             )
         env = {"REEF_AGENT_URL": gateway.base_url, **trial_env(gateway.base_url)}
