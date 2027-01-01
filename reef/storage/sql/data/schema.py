@@ -13,7 +13,7 @@ import json
 import logging
 import time
 import uuid
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import (
     BigInteger,
@@ -156,13 +156,33 @@ def item_columns() -> list[Column[Any]]:
     ]
 
 
-def data_tables(
-    metadata: MetaData, *, sqlite: bool
-) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
+class DataTables(NamedTuple):
+    """The SQL data tables in the order that the store opens them."""
+
+    items: Table
+    uses: Table
+    nodes: Table
+    segments: Table
+    job_directories: Table
+    generations: Table
+    losses: Table
+    collections: Table
+    holds: Table
+    item_sets: Table
+    deleted: Table
+    call_totals: Table
+    call_total_fill: Table
+    stored_sets: Table
+    segment_reclaims: Table
+    sync_revisions: Table
+
+
+def data_tables(metadata: MetaData, *, sqlite: bool) -> DataTables:
     """Define ``data_item``, ``data_item_use``, ``data_record_node``, ``data_segment``, ``data_job_directory``,
     ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
-    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill``, ``data_set`` and
-    ``data_segment_reclaim`` in ``metadata``. ``data_set`` has one row for each stored set of an owner (``StoredSet``): its kind and name, its
+    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill``, ``data_set``,
+    ``data_segment_reclaim`` and ``data_sync_revision`` in ``metadata``.
+    ``data_set`` has one row for each stored set of an owner (``StoredSet``): its kind and name, its
     source key or null, its attributes as JSON, the time of its create, its revision starting at 1, and its
     incarnation ``instance_id``. An owner has at most one set of a kind
     with a given source key.
@@ -385,7 +405,16 @@ def data_tables(
         Column("end_sequence", BigInteger, nullable=False),
         Column("through_sequence", BigInteger, nullable=False),
     )
-    return (
+    sync_revisions = Table(
+        "data_sync_revision",
+        metadata,
+        Column("owner", Text, nullable=False),
+        Column("scenario", Text, nullable=False),
+        Column("revision", String(32), nullable=False),
+        Column("changed_at", Float, nullable=False),
+        PrimaryKeyConstraint("owner", "scenario"),
+    )
+    return DataTables(
         items,
         uses,
         nodes,
@@ -401,6 +430,7 @@ def data_tables(
         call_total_fill,
         stored_sets,
         segment_reclaims,
+        sync_revisions,
     )
 
 

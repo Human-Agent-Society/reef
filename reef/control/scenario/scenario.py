@@ -74,6 +74,7 @@ class Scenario:
         experiment_observer: CommitExperimentObserver | None = None,
         training_requests: ScenarioTrainingRequests | None = None,
         trainer_stores: TrainerStores | None = None,
+        data_owner: str | None = None,
     ) -> None:
         #: The scenario's training requests; None for a scenario built without a training request queue, which takes
         #: no request.
@@ -89,6 +90,8 @@ class Scenario:
             ),
         )
         self._name = name
+        #: The namespace whose items the trainers read in this loaded instance.
+        self.data_owner = data_owner or name
         self._binding = binding
         self._components = binding.components
         self.stored_serving_config = ServingConfig()

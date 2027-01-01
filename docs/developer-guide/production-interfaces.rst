@@ -1755,6 +1755,21 @@ hosts must all reach the same ones.
 Reef keeps the records, commits and settings of the scenarios (``storage.record-backend``) and the data items
 (``storage.data-store``) in its own SQLite or PostgreSQL storage; no class of a deployment takes their place.
 
+A use change in SQLite or PostgreSQL also replaces one opaque token per affected owner and scenario in
+``data_sync_revision``. The transaction writes these rows last in sorted order, after taking its ordinary
+scenario and item locks. Each row holds only the scope, token and change time. Archiving the scenario removes
+the row. The existing sync queue remains the fast path.
+
+Each control checks up to 64 loaded scopes per watcher round. A sweep starts every five seconds or on
+the next round after a longer sweep finishes. A successful local wake advances only that control's in-memory
+cursor to the token it read. Failure leaves the token eligible next sweep. Debug logs report delivery age and
+retries separately from write outcomes. Reloading reads current data and restarting can repeat the wake.
+
+The new table is created on open and needs no backfill. Upgrade all writers and controls before relying on
+recovery. An older binary leaves the rows intact but does not update them. After a mixed rollout or rollback,
+use `Request a data sync <../reference/http-api-data-items.rst#post-reef-namespaces-owner-data-sync>`__
+for affected loaded scenarios once every writer and control has upgraded.
+
 The artifact backend is the store that an object store such as S3 or GCS replaces. Its members:
 
 .. list-table::
