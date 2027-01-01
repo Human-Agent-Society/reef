@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 #: How long a data store keeps a deleted item before ``maintain`` purges it: 30 days.
 DELETED_ITEM_TTL_SECONDS = 30 * 24 * 3600.0
+#: Grace period after a digest is first observed without a reference.
+TASK_FILES_TTL_SECONDS = 30 * 24 * 3600.0
 
 
 def listed_sets(
@@ -71,6 +73,14 @@ def listed_sets(
                 )
             )
     return tuple(found)
+
+
+class EvaluationTaskPins(ABC):
+    """References held outside the data store by the deployment's scenario databases."""
+
+    @abstractmethod
+    def pinned_task_digests(self) -> set[str]:
+        """All files pinned by queued or running evaluations, including deferred rollouts."""
 
 
 class DataStore(ABC):
@@ -188,6 +198,9 @@ class DataStore(ABC):
     Purpose: Reef keeps the data in SQLite or PostgreSQL (``storage.data_store``). The service builds the store at
     startup and closes it at shutdown.
     """
+
+    #: The deployment's scenario storage supplies the digests of active evaluations, including deferred work.
+    evaluation_task_pins: EvaluationTaskPins | None = None
 
     @abstractmethod
     def create(
@@ -544,6 +557,11 @@ class DataStore(ABC):
         self.job_directories.delete_unused(now - self.job_directories.ttl_seconds)
         if self.deleted_items.lifecycle is None:
             self.deleted_items.purge_before(now - DELETED_ITEM_TTL_SECONDS)
+        self.task_files.reclaim_unused(self.referenced_task_files, now=now, ttl=TASK_FILES_TTL_SECONDS)
+
+    def referenced_task_files(self, candidates: set[TaskFiles]) -> set[TaskFiles]:
+        """Which files are still used. A data plugin without a reference scan retains every candidate."""
+        return candidates
 
     #: The job data directories of the store.
     job_directories: JobDirectories

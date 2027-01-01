@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any, Literal
 
@@ -39,6 +40,7 @@ from reef.core.errors import ServiceUnavailableError
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.protocol.base import JsonValue, failure_text
+from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStart,
@@ -49,6 +51,15 @@ from reef.storage.scenario.evaluations import (
 )
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.tables import ScopedTable, batches
+
+
+def active_task_digests(table: Table, digests: Table) -> Select[Any]:
+    """All pinned tasks of open evaluations, including work not yet queued."""
+    return (
+        select(digests.c.task_digests_json)
+        .join(table, table.c.sequence == digests.c.sequence)
+        .where(table.c.state.in_(("queued", "running")))
+    )
 
 
 def evaluation_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:
@@ -247,7 +258,9 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         pending_activations: Table,
         models: Table,
         labels: Table,
+        task_files: TaskFileStore | None = None,
     ) -> None:
+        self.task_files = task_files
         self.database = database
         self.table = table
         self.starts = starts
@@ -316,7 +329,8 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             labels={} if labels is None else labels,
         )
         table = self.table.table
-        with self.database._transaction(write=True) as connection:
+        pin = self.task_files.publication() if self.task_files is not None and request.task_digests else nullcontext()
+        with pin, self.database._transaction(write=True) as connection:
             held = connection.execute(
                 select(table.c.sequence).where(self.table.condition(), table.c.evaluation_id == evaluation_id)
             ).scalar_one_or_none()
@@ -471,9 +485,10 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         )
 
     def reopen(self, evaluation_id: str) -> StoredEvaluation:
-        return self.move(
-            evaluation_id, ("finished", "failed"), state="running", finished_at=None, result_json=None, error=None
-        )
+        with self.task_files.publication() if self.task_files is not None else nullcontext():
+            return self.move(
+                evaluation_id, ("finished", "failed"), state="running", finished_at=None, result_json=None, error=None
+            )
 
     def limit_rollouts(self, evaluation_id: str, max_concurrent_rollouts: int | None) -> StoredEvaluation:
         table = self.table.table

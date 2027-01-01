@@ -8,6 +8,7 @@ alone holds a scenario's state; the local directory holds no scenario state.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import time
 import uuid
@@ -27,7 +28,7 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.data.store import DataStore
+from reef.storage.data.store import DataStore, EvaluationTaskPins
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
@@ -41,6 +42,7 @@ from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
+    active_task_digests,
     evaluation_digest_table,
     evaluation_labels_table,
     evaluation_model_table,
@@ -382,7 +384,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             ScopedTable(self._database.stage_record_table, scope=scope),
         )
 
-    def evaluation_store(self) -> SQLEvaluationStore:
+    def evaluation_store(self, task_files: TaskFileStore | None = None) -> SQLEvaluationStore:
         """Open the artifact evaluations of this store generation."""
         scope = {"storage_id": self.storage_id}
         return SQLEvaluationStore(
@@ -396,6 +398,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             self._database.evaluation_pending_activation_table,
             self._database.evaluation_model_table,
             self._database.evaluation_labels_table,
+            task_files,
         )
 
     def commit_history(self) -> SQLCommitHistory:
@@ -443,7 +446,7 @@ class PostgresScenarioSnapshot(SQLScenarioDatabase):
         """The owner of the transaction ends it, so closing changes nothing."""
 
 
-class PostgresScenarioStorage(ItemScenarioStorage):
+class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
     """Keep every scenario's commits, settings and tasks in one PostgreSQL schema, and its records as record items in
     ``data`` (``ItemRecordStore``).
 
@@ -492,9 +495,22 @@ class PostgresScenarioStorage(ItemScenarioStorage):
                     advisory_lock_namespace=f"{self._database.advisory_lock_namespace}_data",
                 )
             super().__init__(data, observers, task_import)
+            self.data.evaluation_task_pins = self
         except BaseException:
             self._database.close()
             raise
+
+    def pinned_task_digests(self) -> set[str]:
+        """The queued and running evaluations of every current generation."""
+        database = self._database
+        stores = database._stores
+        query = (
+            active_task_digests(database.evaluation_table, database.evaluation_digest_table)
+            .join(stores, stores.c.storage_id == database.evaluation_table.c.storage_id)
+            .where(stores.c.active_key.is_not(None))
+        )
+        with database.transaction(read_only=True, single_read=True) as connection:
+            return {digest for text in connection.scalars(query) for digest in json.loads(text)}
 
     @property
     def durable(self) -> bool:
@@ -535,7 +551,7 @@ class PostgresScenarioStorage(ItemScenarioStorage):
                     database.commit_history(),
                     states=database.state_storage(),
                     training_state=database.training_state(),
-                    evaluations=database.evaluation_store(),
+                    evaluations=database.evaluation_store(self.data.task_files),
                     database=database,
                     observers=self.observers,
                 )

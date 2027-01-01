@@ -52,6 +52,8 @@ from reef.observability.base import ExperimentTracker, TrainingExperimentContext
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.data import store as data_module
+from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -1771,13 +1773,20 @@ def test_open_jobs_survive_a_sweep_after_the_directory_ttl(state, age):
     with (
         TemporaryDirectory() as root,
         closing(memory_coordination()) as coordination,
-        closing(SQLiteDataStore(Path(root), LocalTaskFileStore(), job_directory_ttl_seconds=1)) as store,
+        closing(LocalTaskFileStore()) as files,
+        closing(SQLiteDataStore(Path(root), files, job_directory_ttl_seconds=1)) as store,
         pytest.MonkeyPatch.context() as patch,
     ):
         clock = time.time()
         patch.setattr(time, "time", lambda: clock)
         queue = coordination.work_queue
-        data = store.job_directories.write(JobData("data"))
+        patch.setattr(data_module, "TASK_FILES_TTL_SECONDS", 0.0)
+        task = Path(root) / "sample"
+        task.mkdir()
+        (item,) = store.create("owner", [NewItem("sample", task, {"kind": "task"})])
+        task_path = store.task_path(item)
+        sample = TaskSample(task_path, files=store.item_task_files(item))
+        data = store.job_directories.write(JobData("data", (sample,)))
         payload = JobPayload.of(replace(job("j"), data=data))
         queue.append(NewWork(JOBS_QUEUE, "j", "s", job_kind("steps"), payload.to_json()))
         if state != "queued":
@@ -1785,15 +1794,19 @@ def test_open_jobs_survive_a_sweep_after_the_directory_ttl(state, age):
         if state == "running":
             queue.start(JOBS_QUEUE, "j", "w")
         directory = data.path
+        assert store.delete("owner", "sample")
+        assert store.deleted_items.purge("owner", "sample")
         clock += age
         maintain_training_data(store, queue)
         assert data.read().data_id == "data"
+        assert task_path.is_dir()
         queue.cancel(JOBS_QUEUE, "j", "stopped")
         if not queue.read(JOBS_QUEUE, "j").final:
             queue.finish(JOBS_QUEUE, "j", "w", {"metrics": {}})
         clock += age
         maintain_training_data(store, queue)
         assert not directory.exists()
+        assert not task_path.exists()
 
 
 @pytest.mark.unit

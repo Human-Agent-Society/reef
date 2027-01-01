@@ -53,6 +53,7 @@ from reef.core.work.data import INSTANCE_ID_PATTERN, ITEM_KINDS, MAX_QUERY_LIMIT
 from reef.deploy.server.startup import build_dispatcher
 from reef.protocol.base import ReefError, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data import store as data_module
 from reef.storage.data.item_kinds import TaskFilesReference, json_digest, record_digest, run_call_id, task_partition
@@ -1631,6 +1632,57 @@ def test_deleted_items_page_newest_first_by_kind(store):
     for arguments in ({"kind": "note"}, {"before": 0}, {"limit": 0}, {"limit": 1001}):
         with pytest.raises(ValueError):
             store.deleted_items.page("acme", **arguments)
+
+
+def test_maintain_deletes_the_files_of_a_purged_task(store, tmp_path, monkeypatch):
+    """A purged task's files go with it, once no live or deleted item names the digest."""
+    monkeypatch.setattr(data_module, "TASK_FILES_TTL_SECONDS", -1.0)
+    task = tmp_path / "fix-bug"
+    task.mkdir()
+    (task / "instruction.md").write_text("Fix the bug.\n")
+    (item,) = store.create("acme", [NewItem("fix-bug", task, {"kind": "task"})])
+    assert store.task_files.contains(task_partition("acme"), item.digest, "fix-bug")
+    store.delete("acme", "fix-bug")
+    # A deleted item can come back, so its files stay until the purge.
+    store.maintain()
+    assert store.task_files.contains(task_partition("acme"), item.digest, "fix-bug")
+    assert store.deleted_items.purge("acme", "fix-bug")
+    store.maintain()
+    assert not store.task_files.contains(task_partition("acme"), item.digest, "fix-bug")
+
+
+def test_maintain_keeps_the_files_of_a_digest_a_live_item_still_uses(store, tmp_path, monkeypatch):
+    """A deleted item and a live item with the same ID and files share one digest; purging the deleted one
+    keeps the files for the live item."""
+    monkeypatch.setattr(data_module, "TASK_FILES_TTL_SECONDS", -1.0)
+    task = tmp_path / "fix-bug"
+    task.mkdir()
+    (task / "instruction.md").write_text("Fix the bug.\n")
+    (first,) = store.create("acme", [NewItem("fix-bug", task, {"kind": "task"})])
+    store.delete("acme", "fix-bug")
+    (second,) = store.create("acme", [NewItem("fix-bug", task, {"kind": "task"})])
+    assert second.digest == first.digest
+    assert store.deleted_items.purge("acme", "fix-bug")
+    store.maintain()
+    assert store.task_files.contains(task_partition("acme"), second.digest, "fix-bug")
+    assert store.task_path(store.read("acme", "fix-bug")).is_dir()
+
+
+def test_maintain_deletes_the_files_of_a_replaced_task(store, tmp_path, monkeypatch):
+    """A replacement leaves the old digest unused; maintain removes it, and keeps the new one."""
+    monkeypatch.setattr(data_module, "TASK_FILES_TTL_SECONDS", -1.0)
+    first = tmp_path / "fix-bug"
+    first.mkdir()
+    (first / "instruction.md").write_text("Fix the bug.\n")
+    (item,) = store.create("acme", [NewItem("fix-bug", first, {"kind": "task"})])
+    second = tmp_path / "other" / "fix-bug"
+    second.mkdir(parents=True)
+    (second / "instruction.md").write_text("Fix the bug, properly.\n")
+    replaced = store.replace_task("acme", "fix-bug", second)
+    assert replaced.digest != item.digest
+    store.maintain()
+    assert not store.task_files.contains(task_partition("acme"), item.digest, "fix-bug")
+    assert store.task_files.contains(task_partition("acme"), replaced.digest, "fix-bug")
 
 
 def test_a_purge_ends_a_deleted_item_and_maintain_purges_the_old_ones(store, monkeypatch):
@@ -6734,3 +6786,86 @@ def test_pruning_charges_a_shared_parent_only_when_its_last_child_leaves(first, 
             assert node_counts(store) == (len(survivors) + bool(survivors), 2 * len(survivors))
             for child in children[dropped:]:
                 assert store.read("acme", child.item_id).content == child.content
+
+
+def test_task_reclamation_waits_for_an_existing_digest_to_be_published(open_durable_store, tmp_path, monkeypatch):
+    monkeypatch.setattr(data_module, "TASK_FILES_TTL_SECONDS", -1.0)
+    source = tmp_path / "task"
+    source.mkdir()
+    began = threading.Event()
+    admitted = threading.Event()
+    release = threading.Event()
+    with closing(open_durable_store()) as writer, closing(open_durable_store()) as collector:
+        digest = writer.task_files.write(task_partition("owner"), source)
+        original = writer.item_writes.prepare_create
+
+        def pause_after_resolution(*args, **kwargs):
+            create = original(*args, **kwargs)
+            admitted.set()
+            assert release.wait(timeout=10)
+            return create
+
+        def collect():
+            began.set()
+            collector.maintain()
+
+        monkeypatch.setattr(writer.item_writes, "prepare_create", pause_after_resolution)
+        new = NewItem("task", TaskFilesReference(digest), {"kind": "task"})
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            publish = threads.submit(writer.create, "owner", [new])
+            try:
+                assert admitted.wait(timeout=10)
+                sweep = threads.submit(collect)
+                assert began.wait(timeout=10)
+                with pytest.raises(FutureTimeoutError):
+                    sweep.result(timeout=0.2)
+            finally:
+                release.set()
+            (stored,) = publish.result(timeout=10)
+            sweep.result(timeout=10)
+        assert collector.task_path(stored).is_dir()
+
+
+def test_a_retained_job_keeps_its_task_after_purge(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(data_module, "TASK_FILES_TTL_SECONDS", -1.0)
+    source = tmp_path / "task"
+    source.mkdir()
+    (item,) = store.create("owner", [NewItem("task", source, {"kind": "task"})])
+    sample = TaskSample(store.task_path(item), files=store.item_task_files(item))
+    ref = store.job_directories.write(JobData("job-1", (sample,)))
+    assert store.delete("owner", "task")
+    assert store.deleted_items.purge("owner", "task")
+    store.maintain()
+    assert ref.read().samples[0].task_path.is_dir()
+    assert store.job_directories.delete_unused(time.time() + 1) == 1
+    store.maintain()
+    assert not store.task_files.contains(task_partition("owner"), item.digest, "task")
+
+
+@given(owner=st.text(min_size=1, max_size=16), age=st.integers(1, 2000), ttl=st.integers(1, 50))
+@example(owner="acme\nwest", age=360, ttl=30)
+@settings(max_examples=20, deadline=None)
+def test_task_reclamation_dates_inactivity_from_the_last_reference(owner, age, ttl):
+    with TemporaryDirectory() as temp, closing(LocalTaskFileStore()) as files:
+        source = Path(temp) / "task"
+        source.mkdir()
+        partition = task_partition(owner)
+        digest = files.write(partition, source)
+        (files.partition_directory(partition) / ".partition").unlink()
+        # A write of already stored files registers even a partition from before this feature.
+        assert files.write(partition, source) == digest
+        assert files.digests() == ((partition, digest),)
+
+        def collect(now):
+            return files.reclaim_unused(lambda candidates: set(), now=now, ttl=ttl)
+
+        assert collect(100) == 0
+        assert files.reclaim_unused(lambda candidates: candidates, now=100 + age, ttl=ttl) == 0
+        assert collect(100 + age) == 0
+        assert collect(100 + age + ttl - 1) == 0
+        with files.hold(files.path(partition, digest)):
+            assert collect(100 + age + ttl) == 0
+            assert files.contains(partition, digest, "task")
+        assert collect(100 + age + ttl) == 0
+        assert collect(100 + age + 2 * ttl) == 1
+        assert not files.contains(partition, digest, "task")

@@ -7,6 +7,7 @@ records are record items in the storage's data store (RFC #1219).
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import time
 import uuid
@@ -26,7 +27,7 @@ from reef.core.closing import CloseErrors
 from reef.core.errors import ScenarioDeletedError
 from reef.core.trainer_stores import TrainerStores
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.data.store import DataStore
+from reef.storage.data.store import DataStore, EvaluationTaskPins
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
@@ -40,6 +41,7 @@ from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
+    active_task_digests,
     evaluation_digest_table,
     evaluation_labels_table,
     evaluation_model_table,
@@ -324,7 +326,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         """Open the training state of the scenario in this database."""
         return SQLTrainingState(self, COMMIT_TABLE, STAGE_RECORD_TABLE)
 
-    def evaluation_store(self) -> SQLEvaluationStore:
+    def evaluation_store(self, task_files: TaskFileStore | None = None) -> SQLEvaluationStore:
         """Open the artifact evaluations in this database."""
         return SQLEvaluationStore(
             self,
@@ -337,6 +339,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             EVALUATION_PENDING_ACTIVATION_TABLE,
             EVALUATION_MODEL_TABLE,
             EVALUATION_LABELS_TABLE,
+            task_files,
         )
 
     def commit_history(self) -> SQLCommitHistory:
@@ -365,7 +368,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
 MAX_CACHED_SETTINGS_DATABASES = 64
 
 
-class SQLiteScenarioStorage(ItemScenarioStorage):
+class SQLiteScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
     """Open hashed SQLite database paths and manage their lifecycle.
 
     Each scenario has one database file for its commits, settings, state documents, training state and evaluations.
@@ -421,6 +424,28 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             observers,
             task_import,
         )
+
+        self.data.evaluation_task_pins = self
+
+    def pinned_task_digests(self) -> set[str]:
+        """Include unloaded scenarios. Only the current generation can start deferred rollouts."""
+        pins: set[str] = set()
+        query = active_task_digests(EVALUATION_TABLE.table, EVALUATION_DIGEST_TABLE)
+        with self._lock:
+            self._ensure_open()
+            if self._directory is None:
+                databases = (db for _, db in self._memory_anchors.values())
+            else:
+                databases = (
+                    db
+                    for path in self._directory.glob("*.sqlite3")
+                    if len(path.stem) == 64 and (db := self.cached_settings_database(path.stem, path)) is not None
+                )
+            for database in databases:
+                with database._transaction(write=False) as connection:
+                    for text in connection.scalars(query):
+                        pins.update(json.loads(text))
+        return pins
 
     @property
     def durable(self) -> bool:
@@ -616,7 +641,7 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                     database.commit_history(),
                     states=database.state_storage(),
                     training_state=database.training_state(),
-                    evaluations=database.evaluation_store(),
+                    evaluations=database.evaluation_store(self.data.task_files),
                     database=database,
                     observers=self.observers,
                 )

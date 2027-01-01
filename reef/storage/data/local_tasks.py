@@ -5,20 +5,25 @@ Split out from ``reef.storage.data.tasks`` with zero back-references.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import json
+import logging
 import os
 import shutil
 import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
 from reef.core.plugins import NoSettings
-from reef.protocol.samples import FILES_DIGEST_PATTERN
+from reef.protocol.samples import FILES_DIGEST_PATTERN, TaskFiles
+from reef.storage.data.item_kinds import TASK_PARTITION_PREFIX
 from reef.storage.data.tasks import (
     DIGEST_CHUNK_BYTES,
     MAX_TASK_DIRECTORY_ENTRIES,
@@ -29,6 +34,9 @@ from reef.storage.data.tasks import (
     TaskLimitCode,
     TaskStoreError,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def task_file_order(relative_path: str) -> tuple[str, ...]:
@@ -359,8 +367,26 @@ class LocalTaskFileStore(TaskFileStore):
         NoSettings.parse(config, plugin_class=cls)
         return cls(directory)
 
+    @contextmanager
+    def publication(self) -> Iterator[None]:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with directory_lock(self.directory, fcntl.LOCK_SH):
+            yield
+
+    @contextmanager
+    def hold(self, path: Path) -> Iterator[None]:
+        with directory_lock(path.parent, fcntl.LOCK_SH):
+            if not path.is_dir():
+                raise TaskStoreError(f"the task file store no longer holds {path}")
+            yield
+
     def write(self, partition: str, source: Path) -> str:
         digest = files_digest(source)
+        with self.publication():
+            self.reused(partition, digest)
+            return self.publish(partition, source, digest)
+
+    def publish(self, partition: str, source: Path, digest: str) -> str:
         target = self.partition_directory(partition) / digest
         if target.exists():
             return digest
@@ -404,6 +430,106 @@ class LocalTaskFileStore(TaskFileStore):
         shutil.move(str(source), str(destination))
         return (str(destination),)
 
+    def reused(self, partition: str, digest: str) -> None:
+        if not FILES_DIGEST_PATTERN.fullmatch(digest):
+            raise ValueError(f"{digest!r} is not a files digest")
+        root = self.partition_directory(partition)
+        marker = root / ".partition"
+        # Record even a digest already present before this feature or uploaded directly by a client.
+        if not marker.is_file():
+            root.mkdir(parents=True, exist_ok=True)
+            temporary = root / f".partition-{uuid.uuid4().hex}"
+            try:
+                temporary.write_text(json.dumps(partition), encoding="utf-8")
+                temporary.replace(marker)
+            finally:
+                temporary.unlink(missing_ok=True)
+        (root / ".unused" / digest).unlink(missing_ok=True)
+
+    def partitions(self) -> tuple[str, ...]:
+        """Only consider partitions whose recorded name matches the hashed directory."""
+        names = []
+        for root in self.directory.glob("*"):
+            if not root.is_dir() or root.is_symlink() or not FILES_DIGEST_PATTERN.fullmatch(root.name):
+                continue
+            with suppress(FileNotFoundError):
+                partition = json.loads((root / ".partition").read_text(encoding="utf-8"))
+                if self.partition_directory(partition) == root:
+                    names.append(partition)
+        return tuple(names)
+
+    def digests(self, *, before: float | None = None) -> tuple[tuple[str, str], ...]:
+        found = []
+        for partition in self.partitions():
+            with suppress(FileNotFoundError):
+                for entry in self.partition_directory(partition).iterdir():
+                    if not FILES_DIGEST_PATTERN.fullmatch(entry.name):
+                        continue
+                    with suppress(FileNotFoundError):
+                        info = entry.lstat()
+                        if stat.S_ISDIR(info.st_mode) and (before is None or info.st_mtime < before):
+                            found.append((partition, entry.name))
+        return tuple(found)
+
+    def delete(self, partition: str, digest: str) -> bool:
+        """Retire a digest atomically so a partial removal never appears to be a reusable task."""
+        if not isinstance(digest, str) or not FILES_DIGEST_PATTERN.fullmatch(digest):
+            raise ValueError(f"{digest!r} is not a files digest")
+        target = self.partition_directory(partition) / digest
+        trash = self.directory / ".trash" / uuid.uuid4().hex
+        trash.parent.mkdir(exist_ok=True)
+        try:
+            with directory_lock(target, fcntl.LOCK_EX | fcntl.LOCK_NB):
+                target.rename(trash)
+        except FileNotFoundError:
+            return False
+        except BlockingIOError:
+            # A reader still holds this version. Start a new grace period after it releases the hold.
+            (target.parent / ".unused" / digest).unlink(missing_ok=True)
+            return False
+        (target.parent / ".unused" / digest).unlink(missing_ok=True)
+        remove_task_tree(trash)
+        return True
+
+    def reclaim_unused(self, referenced: Callable[[set[TaskFiles]], set[TaskFiles]], *, now: float, ttl: float) -> int:
+        if not self.directory.is_dir():
+            return 0
+        deleted = 0
+        # A shared publisher lock spans both resolution and SQL commit. An exclusive sweep takes its
+        # snapshot only after those commits, even across processes using the same task store.
+        with directory_lock(self.directory, fcntl.LOCK_EX):
+            for retired in (self.directory / ".trash").glob("*"):
+                try:
+                    remove_task_tree(retired)
+                except OSError:
+                    logger.warning("could not remove retired task directory %s", retired, exc_info=True)
+            candidates = {
+                TaskFiles(partition, digest)
+                for partition, digest in self.digests()
+                if partition.startswith(TASK_PARTITION_PREFIX)
+            }
+            if not candidates:
+                return 0
+            used = referenced(candidates)
+            for files in candidates:
+                marker = self.partition_directory(files.partition) / ".unused" / files.digest
+                try:
+                    if files in used:
+                        marker.unlink(missing_ok=True)
+                        continue
+                    # Age starts at the first observation without a reference, never at file creation.
+                    if not marker.exists():
+                        marker.parent.mkdir(exist_ok=True)
+                        marker.touch()
+                        os.utime(marker, (now, now))
+                    if marker.stat().st_mtime <= now - ttl:
+                        deleted += self.delete(files.partition, files.digest)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    logger.warning("could not reclaim task files %s", files, exc_info=True)
+        return deleted
+
     def close(self) -> None:
         if self.temporary is not None:
             self.temporary.cleanup()
@@ -413,6 +539,23 @@ class LocalTaskFileStore(TaskFileStore):
         if not isinstance(partition, str) or not partition:
             raise ValueError("partition must be a non-empty string")
         return self.directory / hashlib.sha256(partition.encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def directory_lock(path: Path, mode: int) -> Iterator[None]:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, mode)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def remove_task_tree(root: Path) -> None:
+    """A task may contain read-only subdirectories. Only change permissions inside the retired copy."""
+    for directory, _, _ in os.walk(root):
+        os.chmod(directory, stat.S_IRWXU)
+    shutil.rmtree(root)
 
 
 def sync_tree(root: Path) -> None:

@@ -402,6 +402,7 @@ class TaskRules(ItemKindRules):
                     f"the task file store holds no task directory {item_id!r} with digest {content.digest} for"
                     f" {owner!r}"
                 )
+            task_files.reused(task_partition(owner), content.digest)
             return content.digest
         if not isinstance(content, Path) or not content.is_dir():
             raise ValueError(f"task item {item_id!r} needs a task directory or a reference as its content")

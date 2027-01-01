@@ -30,7 +30,7 @@ connections, the locks and the SQL of their dialect.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from queue import LifoQueue
 from threading import Lock, RLock
@@ -49,8 +49,10 @@ from sqlalchemy.sql.elements import ColumnElement
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind
 from reef.protocol.base import ReefError
-from reef.storage.data.item_kinds import TaskFilesReference
+from reef.protocol.samples import TaskFiles
+from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.items import ItemGroup, NewItem, StoredItem
+from reef.storage.data.job_data import JOB_DATA_PREFIX, job_task_files
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
 from reef.storage.data.metadata import ListChange
 from reef.storage.data.queries import ItemFilter, check_sets
@@ -216,9 +218,11 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         generation: str | None = None,
         expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
     ) -> tuple[StoredItem, ...]:
-        return self.item_writes.create(
-            owner, items, generation=generation, expected_instance_ids=expected_instance_ids
-        )
+        tasks = any(isinstance(item.content, (Path, TaskFilesReference)) for item in items)
+        with self.task_files.publication() if tasks else nullcontext():
+            return self.item_writes.create(
+                owner, items, generation=generation, expected_instance_ids=expected_instance_ids
+            )
 
     def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
         return self.item_writes.replace_trajectories(owner, items, previous_ids)
@@ -286,7 +290,8 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         return self.deleted_items.delete_scenario(owner, scenario)
 
     def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem:
-        return self.item_writes.replace_task(owner, item_id, files)
+        with self.task_files.publication():
+            return self.item_writes.replace_task(owner, item_id, files)
 
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         return self.item_writes.replace_trajectory(owner, item_id, content)
@@ -310,6 +315,30 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         super().maintain()
         self.call_totals.fill_call_totals(CALL_TOTAL_FILL_SECONDS)
         self.segment_compaction.maintain()
+
+    def referenced_task_files(self, candidates: set[TaskFiles]) -> set[TaskFiles]:
+        """Read live and restorable tasks in one snapshot. Jobs and deferred evaluations can pin older versions."""
+        items, deleted = self.items_table, self.deleted_table
+        query = (
+            select(items.c.owner, items.c.digest)
+            .where(items.c.kind == "task")
+            .union_all(select(deleted.c.owner, deleted.c.digest).where(deleted.c.kind == "task"))
+        )
+        with self.transaction(read_only=True) as connection:
+            used = {TaskFiles(task_partition(owner), digest) for owner, digest in connection.execute(query)}
+            if candidates <= used:
+                return used
+            keys = tuple(connection.scalars(select(self.job_directory_table.c.key)))
+        directories = self.job_directories.directories
+        for key in keys:
+            uri = directories.read_directory_uri(f"{JOB_DATA_PREFIX}/{key}")
+            if uri is not None:
+                used.update(job_task_files(directories.open_directory(uri)))
+        if self.evaluation_task_pins is not None and not candidates <= used:
+            # The evaluation owner identifies a service. Protect matching digests across all data owners.
+            pinned = self.evaluation_task_pins.pinned_task_digests()
+            used.update(files for files in candidates if files.digest in pinned)
+        return used
 
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]:
         return self.item_reads.record_links(owner, item_ids)
