@@ -11,11 +11,14 @@ import copy
 import json
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from reef_client.provider_protocol import StreamFold, stream_events
 from tests.support.chat_backend import ChatBackend
 from tests.support.chat_backend import chunk as chat_chunk
@@ -39,7 +42,7 @@ from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
-from reef.protocol.records import RequestType
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 COMPLETION = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
@@ -84,16 +87,20 @@ class FixedSamplingHandler(EchoHandler):
         return {**payload, "temperature": 0.6}
 
 
-def recorded_requests(storage: SQLiteScenarioStorage) -> list[dict[str, Any]]:
+def recorded_inferences(storage: SQLiteScenarioStorage) -> list[AgentRecord]:
     store = storage.open(SCENARIO)
     try:
-        return [
-            {key: value for key, value in item.payload.items() if key != "response"}
-            for item in store.records.replay(SCENARIO)
-            if item.request_type is RequestType.INFERENCE
-        ]
+        return [item for item in store.records.replay(SCENARIO) if item.request_type is RequestType.INFERENCE]
     finally:
         store.close()
+
+
+def streamed_reply(content: bytes) -> tuple[dict[str, Any], str | None]:
+    fold = StreamFold()
+    for event in stream_events([content]):
+        fold.add(event)
+    assert fold.response is not None
+    return fold.response, fold.agent_record_id
 
 
 def post(client: TestClient, body: dict[str, Any]) -> Any:
@@ -107,57 +114,73 @@ def test_the_engine_receives_and_the_record_holds_the_body_that_the_handler_give
 ) -> None:
     handler = FixedSamplingHandler()
     body = {"model": "client-model", "messages": [{"role": "user", "content": "hi"}], "temperature": 1.0}
-    body = {**body, "stream": True} if stream else body
+    if stream:
+        body["stream"] = True
 
     async def run() -> None:
         client, storage = replica_client(tmp_path, handler)
         async with client:
+            refused = await post(client, {**body, "messages": [], "reasoning_effort": "high"})
+            assert refused.status == 400 and "reasoning_effort 'high' is not served" in await refused.text()
+            assert not handler.received and not recorded_inferences(storage)
+
             response = await post(client, body)
             assert response.status == 200
-            await response.read()
-        # The engine samples at the handler's temperature, under its own model name.
-        (received,) = handler.received
-        assert (received["temperature"], received["model"]) == (0.6, "engine-model")
-        # The record keeps the client's model and the temperature that the engine used.
-        assert recorded_requests(storage) == [{**body, "temperature": 0.6, "artifact_id": "artifact-1"}]
+            if stream:
+                reply, receipt = streamed_reply(await response.read())
+                assert reply["choices"][0]["message"] == COMPLETION["choices"][0]["message"]
+            else:
+                assert await response.json() == COMPLETION
+                receipt = response.headers[RECORD_HEADER]
 
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_a_body_that_the_handler_refuses_answers_400_without_a_record(tmp_path: Path) -> None:
-    handler = FixedSamplingHandler()
-
-    async def run() -> None:
-        client, storage = replica_client(tmp_path, handler)
-        async with client:
-            response = await post(client, {"model": "m", "messages": [], "reasoning_effort": "high"})
-            assert response.status == 400
-            assert "reasoning_effort 'high' is not served" in await response.text()
-        assert handler.received == [] and recorded_requests(storage) == []
+        assert handler.received == [{**body, "temperature": 0.6, "model": "engine-model"}]
+        (record,) = recorded_inferences(storage)
+        assert record.agent_record_id == receipt
+        stored = {k: v for k, v in record.payload.items() if k != "response"}
+        assert stored == {**body, "temperature": 0.6, "artifact_id": "artifact-1"}
 
     asyncio.run(run())
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("input_value", ["Look up Paris", [{"role": "user", "content": "Look up Paris"}]])
-def test_a_recorded_responses_tool_call_trains(tmp_path: Path, input_value: str | list[dict[str, str]]) -> None:
+@settings(max_examples=6, deadline=None)
+@given(
+    st.dictionaries(
+        st.text("abc", min_size=1, max_size=4),
+        st.one_of(st.text(max_size=24), st.integers(-10, 10), st.booleans()),
+        max_size=4,
+    ),
+    st.integers(1, 4096),
+    st.integers(1, 1024),
+)
+@example({"city": "Paris"}, 12, 8)
+@example({"city": "Montréal", "aliases": ['a "quote"', "two\nlines"]}, 5, 13)
+def test_a_recorded_responses_tool_call_trains(
+    input_value: str | list[dict[str, str]], arguments: dict[str, Any], prompt: int, generated: int
+) -> None:
     completion = {
         "id": "resp_1",
         "object": "response",
         "output": [
             {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Find the city."}]},
-            {"type": "function_call", "name": "lookup", "call_id": "call_1", "arguments": '{"city":"Paris"}'},
+            {
+                "type": "function_call",
+                "name": "lookup",
+                "call_id": "call_1",
+                "arguments": json.dumps(arguments, ensure_ascii=False),
+            },
         ],
-        "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20},
+        "usage": {"input_tokens": prompt, "output_tokens": generated, "total_tokens": prompt + generated},
     }
     body = {"model": "client-model", "input": input_value}
 
-    async def run() -> None:
+    async def run(tmp_path: Path) -> None:
         client, storage = replica_client(tmp_path, EchoHandler(completion))
         async with client:
             response = await client.post("/v1/responses", json=body, headers={"x-reef-scenario": SCENARIO})
             assert response.status == 200
+            assert await response.json() == completion
             record_id = response.headers[RECORD_HEADER]
 
         store = storage.open(SCENARIO)
@@ -176,10 +199,11 @@ def test_a_recorded_responses_tool_call_trains(tmp_path: Path, input_value: str 
         assert conversation[1]["reasoning_content"] == "Find the city."
         (call,) = conversation[1]["tool_calls"]
         assert call["id"] == "call_1"
-        assert call["function"] == {"name": "lookup", "arguments": {"city": "Paris"}}
-        assert trajectory["steps"][1]["metrics"] == {"prompt_tokens": 12, "completion_tokens": 8}
+        assert call["function"] == {"name": "lookup", "arguments": arguments}
+        assert trajectory["steps"][1]["metrics"] == {"prompt_tokens": prompt, "completion_tokens": generated}
 
-    asyncio.run(run())
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(Path(directory)))
 
 
 class ConfigRecordingHandler(EchoHandler):
@@ -247,8 +271,11 @@ def test_the_call_gets_the_serving_config_that_request_payload_received(tmp_path
                 target = await (
                     await client.get(f"/reef/scenarios/{SCENARIO}/inference/target?model=artifact-1")
                 ).json()
+                path = f"/reef/scenarios/{SCENARIO}/artifacts/artifact-1/v1/chat/completions/attempt"
+                stale = await client.post(path, json=body, headers={BINDING_HEADER: "0" * 64, ATTEMPT_HEADER: "stale"})
+                assert stale.status == 409 and not handler.configs and not handler.received
                 response = await client.post(
-                    f"/reef/scenarios/{SCENARIO}/artifacts/artifact-1/v1/chat/completions/attempt",
+                    path,
                     json=body,
                     headers={BINDING_HEADER: target["binding_id"], ATTEMPT_HEADER: "attempt-1"},
                 )
@@ -258,6 +285,8 @@ def test_the_call_gets_the_serving_config_that_request_payload_received(tmp_path
             await response.read()
         call = "inference_stream" if route == "stream" else "inference"
         assert handler.configs == [("request_payload", SERVING_CONFIG), (call, SERVING_CONFIG)]
+        (received,) = handler.received
+        assert received["model"] == "engine-model" and received["messages"] == body["messages"]
 
     asyncio.run(run())
 
@@ -276,10 +305,17 @@ def resent_by_pi(content: list[dict[str, Any]]) -> dict[str, Any]:
 @pytest.mark.parametrize("stream", [False, True])
 def test_pi_thinking_blocks_round_trip_as_reasoning_not_text(tmp_path: Path, stream: bool) -> None:
     """Three-turn regression for #3307: thinking blocks carry a non-empty signature so pi keeps them as thinking."""
-    turns = 3
     engine = ChatBackend()
+    expected = [
+        message
+        for turn in range(1, 4)
+        for message in [("user", f"q{turn}", None), ("assistant", f"answer {turn}", f"<secret {turn}>")]
+    ]
 
-    async def run() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    def transcript(messages: list[dict[str, Any]]) -> list[tuple[str, str, str | None]]:
+        return [(m["role"], m["content"], m.get("reasoning_content")) for m in messages]
+
+    async def run() -> None:
         body: dict[str, Any] = {
             "model": "active",
             "max_tokens": 100,
@@ -288,7 +324,8 @@ def test_pi_thinking_blocks_round_trip_as_reasoning_not_text(tmp_path: Path, str
         }
         client, storage = replica_client(tmp_path, engine)
         async with client:
-            for turn in range(1, turns + 1):
+            receipts = []
+            for turn in range(1, 4):
                 reply = {"role": "assistant", "reasoning_content": f"<secret {turn}>", "content": f"answer {turn}"}
                 engine.choice = {"index": 0, "finish_reason": "stop", "message": reply}
                 deltas = [{"reasoning_content": reply["reasoning_content"]}, {"content": reply["content"]}]
@@ -296,40 +333,23 @@ def test_pi_thinking_blocks_round_trip_as_reasoning_not_text(tmp_path: Path, str
                 answer = await client.post("/v1/messages", json=body, headers={"x-reef-scenario": SCENARIO})
                 raw = await answer.read()
                 assert answer.status == 200, raw
+                assert transcript(engine.bodies[-1]["messages"]) == expected[: 2 * turn - 1]
                 if stream:
-                    fold = StreamFold()
-                    for event in stream_events([raw]):
-                        fold.add(event)
-                    assert fold.response is not None
-                    content = fold.response["content"]
+                    reply, receipt = streamed_reply(raw)
+                    receipts.append(receipt)
+                    content = reply["content"]
                 else:
+                    receipts.append(answer.headers[RECORD_HEADER])
                     content = json.loads(raw)["content"]
                 thinking = [block for block in content if block["type"] == "thinking"]
                 assert len(thinking) == 1 and (thinking[0].get("signature") or "").strip()
                 body = copy.deepcopy(body)
                 body["messages"] += [resent_by_pi(content), {"role": "user", "content": f"q{turn + 1}"}]
-        store = storage.open(SCENARIO)
-        try:
-            records = [item for item in store.records.replay(SCENARIO) if item.request_type is RequestType.INFERENCE]
-        finally:
-            store.close()
-        return content, engine.bodies[-1]["messages"], trained_turns(make_trajectory(records).trajectory)[0]
+        records = recorded_inferences(storage)
+        assert [record.agent_record_id for record in records] == receipts
+        assert len(set(receipts)) == 3
+        assert content[0]["type"] == "thinking"
+        trained, _ = trained_turns(make_trajectory(records).trajectory)
+        assert transcript(trained) == expected
 
-    content, served, trained = asyncio.run(run())
-    assert content[0]["type"] == "thinking" and (content[0].get("signature") or "").strip()
-    assert not any("<secret" in (message.get("content") or "") for message in served)
-    assert [(m["role"], m["content"], m.get("reasoning_content")) for m in served] == [
-        ("user", "q1", None),
-        ("assistant", "answer 1", "<secret 1>"),
-        ("user", "q2", None),
-        ("assistant", "answer 2", "<secret 2>"),
-        ("user", "q3", None),
-    ]
-    assert [(m["role"], m["content"], m.get("reasoning_content")) for m in trained] == [
-        ("user", "q1", None),
-        ("assistant", "answer 1", "<secret 1>"),
-        ("user", "q2", None),
-        ("assistant", "answer 2", "<secret 2>"),
-        ("user", "q3", None),
-        ("assistant", "answer 3", "<secret 3>"),
-    ]
+    asyncio.run(run())

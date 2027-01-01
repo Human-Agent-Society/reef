@@ -17,6 +17,7 @@ import re
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import closing, nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import aiohttp
@@ -95,6 +96,10 @@ OPENROUTER_SSE = "".join(
         },
     )
 )
+OPENROUTER_WIRE = OPENROUTER_SSE.encode()
+FRAME_BOUNDARIES = tuple(
+    match.end() for match in re.finditer(rb"\n\n", OPENROUTER_WIRE) if match.end() < len(OPENROUTER_WIRE)
+)
 
 
 def _frames(body: str) -> list[dict[str, Any]]:
@@ -109,31 +114,37 @@ def _frames(body: str) -> list[dict[str, Any]]:
     return parsed
 
 
-def test_frame_for_codex_leaves_every_other_frame_untouched() -> None:
-    def rewrite(raw: bytes) -> bytes:
-        return frame_for_codex_from_payload(raw, parse_sse_payload(frame_data(raw)))
-
-    delta = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
-    terminal = b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1"}}\n\n'
-    message = b'data: {"type":"response.output_item.done","item":{"type":"message","content":[]}}\n\n'
+@given(st.text(max_size=100))
+@example("hi")
+@example("openrouter:web_search")
+def test_frame_for_codex_leaves_every_other_frame_untouched(text: str) -> None:
+    # Even the literal tool name in text or a malformed frame cannot trigger the rewrite.
+    for payload in (
+        {"type": "response.output_text.delta", "delta": text},
+        {"type": "response.completed", "response": {"id": "r1"}},
+        {"type": "response.output_item.done", "item": {**MESSAGE_ITEM, "id": text}},
+    ):
+        raw = _frame(payload).encode()
+        assert frame_for_codex_from_payload(raw, parse_sse_payload(frame_data(raw))) == raw
     broken = b"data: {broken json openrouter:web_search}\n\n"
-    assert rewrite(delta) == delta
-    assert rewrite(terminal) == terminal
-    assert rewrite(message) == message
-    assert rewrite(broken) == broken
+    assert frame_for_codex_from_payload(broken, parse_sse_payload(frame_data(broken))) == broken
 
 
 class ScriptedStreamHandler(InferenceHandler):
     """An engine handler that answers every stream with ``OPENROUTER_SSE``."""
+
+    def __init__(self, cuts: tuple[int, ...] = FRAME_BOUNDARIES) -> None:
+        self.cuts = cuts
 
     async def inference(self, artifact: Artifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise AssertionError("the relay tests only stream")
 
     async def inference_stream(self, artifact: Artifact, path: str, payload: dict[str, Any]) -> InferenceStream:
         async def chunks() -> AsyncIterator[bytes]:
-            for frame in OPENROUTER_SSE.split("\n\n"):
-                if frame:
-                    yield f"{frame}\n\n".encode()
+            start = 0
+            for stop in (*self.cuts, len(OPENROUTER_WIRE)):
+                yield OPENROUTER_WIRE[start:stop]
+                start = stop
 
         return InferenceStream(status=200, headers={"content-type": "text/event-stream"}, chunks=chunks())
 
@@ -187,60 +198,38 @@ def _post_codex_stream(client: TestClient) -> Any:
 
 
 @pytest.mark.unit
-def test_codex_deployment_reads_web_search_call_and_reef_keeps_the_raw_item(
-    relay_stores: tuple[Coordination, SQLiteScenarioStorage]
-) -> None:
-    async def run() -> None:
-        coordination, storage = relay_stores
-        client = relay_client(
-            coordination, storage, ScriptedStreamHandler(), stream_rewrites=get_adapter("codex").stream_rewrites
-        )
-        async with client:
-            response = await _post_codex_stream(client)
-            assert response.status == 200
-            body = await response.text()
+@settings(max_examples=12, deadline=None)
+@given(st.sets(st.integers(1, len(OPENROUTER_WIRE) - 1), max_size=24))
+@example(set())
+@example(set(FRAME_BOUNDARIES))
+@example({OPENROUTER_WIRE.index(b"openrouter:") + 3, len(OPENROUTER_WIRE) - 1})
+def test_only_the_codex_wire_view_rewrites_web_search_across_chunk_boundaries(cuts: set[int]) -> None:
+    async def run(codex: bool) -> None:
+        with (
+            TemporaryDirectory() as folder,
+            closing(memory_coordination()) as coordination,
+            closing(SQLiteScenarioStorage(Path(folder) / "records")) as storage,
+        ):
+            handler = ScriptedStreamHandler(tuple(sorted(cuts)))
+            rewrites = get_adapter("codex").stream_rewrites if codex else ()
+            async with relay_client(coordination, storage, handler, stream_rewrites=rewrites) as client:
+                response = await _post_codex_stream(client)
+                assert response.status == 200
+                received = _frames(await response.text())
 
-        payloads = _frames(body)
-        # No frame of the client stream still names OpenRouter's item type.
-        assert "openrouter:web_search" not in body
-        # The search item reads as web_search_call on each of the three event points Codex reads.
-        added = [payload["item"] for payload in payloads if payload.get("type") == "response.output_item.added"]
-        done = [payload["item"] for payload in payloads if payload.get("type") == "response.output_item.done"]
-        assert [item["type"] for item in added + done] == ["web_search_call", "web_search_call", "message"]
-        assert done[0] == {**WEB_SEARCH_ITEM, "type": "web_search_call"}
-        completed = next(payload for payload in payloads if payload.get("type") == "response.completed")
-        assert completed["response"]["output"][0] == {**WEB_SEARCH_ITEM, "type": "web_search_call"}
-        # The receipt rides the terminal event as before.
-        assert completed["reef"]["agent_record_id"]
+            assert received[-1].pop("reef")["agent_record_id"]
+            expected = _frames(OPENROUTER_SSE)
+            if codex:
+                # The added item, finished item and terminal output are the only differences.
+                expected[1]["item"]["type"] = "web_search_call"
+                expected[3]["item"]["type"] = "web_search_call"
+                expected[-1]["response"]["output"][0]["type"] = "web_search_call"
+            assert received == expected
+            (recorded,) = recorded_responses(storage)
+            assert recorded["body"] == OPENROUTER_SSE
 
-        # Reef's own record keeps the raw upstream item, never the rewrite.
-        (recorded,) = recorded_responses(storage)
-        assert "openrouter:web_search" in recorded["body"]
-        assert "web_search_call" not in recorded["body"]
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_non_codex_deployment_reads_the_raw_item(relay_stores: tuple[Coordination, SQLiteScenarioStorage]) -> None:
-    async def run() -> None:
-        coordination, storage = relay_stores
-        client = relay_client(coordination, storage, ScriptedStreamHandler(), stream_rewrites=())
-        async with client:
-            response = await _post_codex_stream(client)
-            assert response.status == 200
-            body = await response.text()
-
-        assert "web_search_call" not in body
-        completed = next(payload for payload in _frames(body) if payload.get("type") == "response.completed")
-        assert completed["response"]["output"][0] == WEB_SEARCH_ITEM
-        # The receipt rides the terminal event here too.
-        assert completed["reef"]["agent_record_id"]
-        # Reef's record and the client both see the raw stream.
-        (recorded,) = recorded_responses(storage)
-        assert "openrouter:web_search" in recorded["body"]
-
-    asyncio.run(run())
+    for codex in (False, True):
+        asyncio.run(run(codex))
 
 
 async def relay(

@@ -230,35 +230,54 @@ def run_step(
 
 
 @pytest.mark.property
+@pytest.mark.usefixtures("without_torch_compile")
 @pytest.mark.parametrize("loss_type", ["sft_loss", "policy_loss"])
-@pytest.mark.parametrize(
-    # Cover each pair of model kind, head ownership and temperature for both loss types.
-    ("vlm", "tied_weight", "temperature"),
-    [(False, False, 1.0), (False, True, 0.7), (True, False, 0.7), (True, True, 1.0)],
+@given(
+    mode=st.tuples(st.booleans(), st.booleans(), st.sampled_from([0.7, 1.0, 1.25])),
+    prompt=st.integers(2, 16),
+    mask=st.lists(st.booleans(), min_size=1, max_size=12),
+    padding=st.integers(0, 8),
 )
+@example(mode=(False, False, 1.0), prompt=9, mask=[True, False, True], padding=5)
+@example(mode=(False, True, 0.7), prompt=2, mask=[False], padding=0)
+@example(mode=(True, False, 0.7), prompt=4, mask=[True, False, False], padding=2)
+@example(mode=(True, True, 1.0), prompt=3, mask=[False, True, False], padding=1)
+@settings(max_examples=10, deadline=None)
 def test_cp1_response_only_logits_match_full_values_and_gradients(
+    loss_type: str,
+    mode: tuple[bool, bool, float],
+    prompt: int,
+    mask: list[bool],
+    padding: int,
+) -> None:
+    with pytest.MonkeyPatch.context() as patch, torch.random.fork_rng(devices=[]):
+        _check_cp1_step(patch, loss_type, mode, prompt, mask, padding)
+
+
+def _check_cp1_step(
     monkeypatch: pytest.MonkeyPatch,
     loss_type: str,
-    vlm: bool,
-    tied_weight: bool,
-    temperature: float,
+    mode: tuple[bool, bool, float],
+    prompt: int,
+    mask: list[bool],
+    padding: int,
 ) -> None:
+    vlm, tied_weight, temperature = mode
     torch.manual_seed(7)
     mpu = FakeMpu(cp_size=1, cp_rank=0)
     _, loss_mod = load_real_slime_loss(monkeypatch, mpu)
     monkeypatch.setattr(response_logits, "STATE", response_logits.ResponseLogitState())
     hidden_size, vocab_size = 16, 23
     tokens_list = [
-        torch.randint(0, vocab_size, (12,)),
+        torch.randint(0, vocab_size, (prompt + len(mask),)),
         torch.randint(0, vocab_size, (4,)),  # prompt_length == 1
         torch.randint(0, vocab_size, (9,)),  # response_length == 0
     ]
-    response_lengths = [3, 3, 0]
-    pad_tokens = 5
-    raw_batch = pack_cp1(tokens_list, response_lengths, pad_tokens=pad_tokens)
+    response_lengths = [len(mask), 3, 0]
+    raw_batch = pack_cp1(tokens_list, response_lengths, pad_tokens=padding)
     raw_batch["advantages"] = [torch.randn(r) for r in response_lengths]
     raw_batch["log_probs"] = [torch.randn(r) for r in response_lengths]
-    raw_batch["loss_masks"][0][1] = 0
+    raw_batch["loss_masks"][0] = torch.tensor(mask, dtype=torch.int)
     packed_len = raw_batch["tokens"].size(1)
 
     args = base_args(loss_type=loss_type, rollout_temperature=temperature)
@@ -292,9 +311,9 @@ def test_cp1_response_only_logits_match_full_values_and_gradients(
         head_opt, hidden_opt, model_mod, loss_mod, raw_batch, args, weight=shared_opt
     )
 
-    # Kept rows: (2+1) + (3+1) + (0+1) = 8, vs full packed_len = 12 + 4 + 9 + 5 = 30.
-    assert head_ref.seen_rows == [30]
-    assert head_opt.seen_rows == [8]
+    # Every sample contributes its final hidden row, even when no response target is trained.
+    assert head_ref.seen_rows == [packed_len]
+    assert head_opt.seen_rows == [sum(mask) + 3 + len(tokens_list)]
     torch.testing.assert_close(loss_opt, loss_ref, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(logs_opt["values"], logs_ref["values"], rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(d_hidden_opt, d_hidden_ref, rtol=1e-5, atol=1e-6)
@@ -322,7 +341,7 @@ def test_cp1_response_only_logits_match_full_values_and_gradients(
     _, _, logs_bad = loss_mod.loss_function(
         args, bad_batch, 1, len(bad_batch["total_lengths"]), logits_bad.transpose(0, 1).contiguous().float()
     )
-    assert head_bad.seen_rows == [9]
+    assert head_bad.seen_rows == [sum(response_lengths) + len(tokens_list)]
     assert not torch.allclose(logs_bad["values"], logs_ref["values"], rtol=1e-4, atol=1e-5)
 
 
@@ -564,6 +583,13 @@ def test_sequence_parallel_head_gathers_without_double_reduction_and_restores_fl
     assert seen_flags == [(False, True)]
     assert head.sequence_parallel is True
 
+    # Gather repeats the hidden states, so selected rows 1 and 5 both contribute to input 1.
+    expected = torch.nn.functional.linear(hidden[[1, 1, 3]], head.weight)
+    torch.testing.assert_close(logits, expected)
+    logits.sum().backward()
+    counts = torch.tensor([0, 2, 0, 1])[:, None, None]
+    torch.testing.assert_close(hidden.grad, counts * head.weight.detach().sum(0))
+
     # Flag is still restored if the underlying head raises.
     response_logits.STATE.pending = (torch.arange(99, dtype=torch.long) % 8, None)
     with pytest.raises(RuntimeError, match="boom"):
@@ -643,13 +669,20 @@ def test_response_only_logits_disables_unsupported_modes(
     assert response_logits.install_response_only_logits([chunk], args) == 0
     assert not response_logits.STATE.wrapped_head_ids
 
-    # get_batch must also leave the batch untouched if args flip after install.
-    raw_batch = pack_cp1([torch.arange(10)], [3])
-    model_mod = types.SimpleNamespace(get_batch=lambda _it, _keys: dict(raw_batch))
-    response_logits.install_get_batch_hook(model_mod, args)
-    result = model_mod.get_batch(None, ["tokens"])
-    assert result["total_lengths"] == [10]
-    assert result["unconcat_tokens"] == raw_batch["unconcat_tokens"]
+    if args_overrides:
+        # Enable a real head first so a subsequent flag change cannot pass via an empty registry.
+        monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=FakeMpu()))
+        live_args = base_args()
+        assert response_logits.install_response_only_logits([chunk], live_args) == 1
+        raw_batch = pack_cp1([torch.arange(10)], [3])
+        model_mod = types.SimpleNamespace(get_batch=lambda _it, _keys: dict(raw_batch))
+        response_logits.install_get_batch_hook(model_mod, live_args)
+        assert model_mod.get_batch(None, ["tokens"])["total_lengths"] == [4]
+        vars(live_args).update(args_overrides)
+        result = model_mod.get_batch(None, ["tokens"])
+        assert result["total_lengths"] == [10]
+        assert result["unconcat_tokens"] == raw_batch["unconcat_tokens"]
+        assert response_logits.STATE.pending is None
 
 
 @pytest.mark.integration
@@ -814,6 +847,13 @@ def test_compaction_keeps_every_trained_target_on_its_original_chunk(
     assert sum(mask) == sum(mask[i] for i in kept)
     chunks = 1 if cp_size == 1 else 2 * cp_size
     old_width = (prompt + len(mask) + chunks - 1) // chunks
+    # A no-op keeps every target on its original chunk too. Count how many prompt or
+    # masked predictors each chunk can actually discard without moving its final row.
+    removable = [0] * chunks
+    for index, trained in enumerate([False] * (prompt - 1) + mask):
+        if not trained:
+            removable[index // old_width] += 1
+    assert new_prompt + len(kept) == prompt + len(mask) - chunks * min(removable)
     new_width = (new_prompt + len(kept) + chunks - 1) // chunks
     for new, old in enumerate(kept):
         assert (prompt + old - 1) // old_width == (new_prompt + new - 1) // new_width
@@ -829,8 +869,37 @@ def test_compaction_keeps_every_trained_target_on_its_original_chunk(
         {"skip_response_tokens": 1},
         {"custom_tis_function_path": "tis"},
         {"score_centering": True},
+        {"use_score_centering": True},
+        {"reef_external_batch_keys": ["aux"]},
+        {"custom_pg_loss_function_path": "custom_pg"},
     ],
 )
-def test_mask_compaction_excludes_position_sensitive_losses_and_scoring(options: dict[str, object]) -> None:
-    assert not response_logits.trained_rows_enabled(base_args(**options), {}, ["rollout_mask_sums"])
-    assert not response_logits.trained_rows_enabled(base_args(), {}, ["tokens", "loss_masks"])
+def test_mask_compaction_excludes_position_sensitive_losses_and_scoring(
+    options: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=FakeMpu()))
+    monkeypatch.setattr(response_logits, "STATE", response_logits.ResponseLogitState())
+    raw = pack_cp1([torch.arange(8)], [5])
+    raw["loss_masks"] = [torch.tensor([1, 0, 1, 0, 1])]
+    raw["advantages"] = [torch.arange(5)]
+    model = SimpleNamespace(get_batch=lambda _it, _keys: dict(raw))
+    args = base_args()
+    head = LinearHead(2, 3)
+    hidden = torch.arange(16, dtype=torch.float32).reshape(8, 1, 2)
+    response_logits.install_response_only_logits([WrappedChunk(head)], args)
+    response_logits.install_get_batch_hook(model, args)
+
+    def projected(keys: list[str], positions: list[int]) -> None:
+        batch = model.get_batch(None, keys)
+        logits, _ = head(hidden)
+        rows = [2 + i for i in positions] + [7]
+        torch.testing.assert_close(logits, torch.nn.functional.linear(hidden[rows], head.weight))
+        assert batch["advantages"][0].tolist() == positions
+        assert batch["unconcat_tokens"][0].tolist() == [2, *(3 + i for i in positions)]
+        assert batch["response_lengths"] == [len(positions)]
+
+    training = ["tokens", "rollout_mask_sums"]
+    projected(training, [0, 2, 4])
+    projected(["tokens", "loss_masks"], list(range(5)))
+    vars(args).update(options)
+    projected(training, list(range(5)))

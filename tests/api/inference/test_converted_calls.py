@@ -13,16 +13,16 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
-from tests.api.inference.test_inference_request_payload import SCENARIO, recorded_requests, replica_client
+from tests.api.inference.test_inference_request_payload import recorded_inferences, streamed_reply
 from tests.evaluation.test_artifact_endpoint import StartedElsewhereRuntime, call
-from tests.support.chat_backend import BODIES, USAGE, ChatBackend, answer_chunks, chunk
+from tests.support.chat_backend import BODIES, PATCH, USAGE, ChatBackend, answer_chunks, chunk
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
+from tests.support.replica import SCENARIO, replica_client
 from tests.support.tokenizers import FakeTokenizer
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamStatusError
-from reef.core.http.errors import translate_errors
 from reef.core.http.wire import RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
@@ -33,6 +33,7 @@ from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
+from reef.protocol.records import AgentRecord
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 BOTH = pytest.mark.parametrize("path", [MESSAGES_PATH, RESPONSES_PATH])
@@ -44,6 +45,28 @@ def endpoint_for(backend: ChatBackend) -> ArtifactEndpoint:
     runtime.engine = backend
     artifact = Artifact(SnapshotRef(revision="storage:r7", parent_revision=None), None, artifact_id="artifact:r7")
     return ArtifactEndpoint(runtime, artifact, ServedArtifact("artifact:r7", "https://engine.invalid", "engine-model"))
+
+
+def checked_stream(path: str, content: bytes, record: AgentRecord) -> dict[str, Any]:
+    """The caller gets a receipt in its terminal event and can reconstruct the same answer from storage."""
+    final = json.loads(frame_data(SSEFrameDecoder().feed(content)[-1]))
+    assert final["type"] == ("message_stop" if path == MESSAGES_PATH else "response.completed")
+    reply, receipt = streamed_reply(content)
+    assert final["reef"]["agent_record_id"] == receipt == record.agent_record_id
+    saved = record.payload["response"]
+    assert saved["complete"] is True
+    assert streamed_reply(saved["body"].encode())[0] == reply
+    return reply
+
+
+def check_tools(path: str, reply: dict[str, Any]) -> None:
+    if path == MESSAGES_PATH:
+        tools = [(block["name"], block["input"]) for block in reply["content"] if block["type"] == "tool_use"]
+        assert tools == [("shell", {"cmd": "ls"}), ("apply_patch", {"content": PATCH})]
+    else:
+        shell, patch = [block for block in reply["output"] if block["type"] in {"function_call", "custom_tool_call"}]
+        assert (shell["name"], json.loads(shell["arguments"])) == ("shell", {"cmd": "ls"})
+        assert (patch["name"], patch["input"]) == ("apply_patch", PATCH)
 
 
 @pytest.mark.unit
@@ -58,20 +81,25 @@ def test_the_inference_service_answers_and_records_in_the_callers_dialect(
     async def run() -> None:
         client, storage = replica_client(tmp_path, backend)
         async with client:
+            refusal = await client.post(path, json={**body, "tools": [{"type": "web_search"}]}, headers=HEADERS)
+            assert refusal.status == 400 and "web_search" in await refusal.text()
+            assert not backend.bodies and not recorded_inferences(storage)
+
             response = await client.post(path, json=body, headers=HEADERS)
             assert response.status == 200, await response.text()
             content = await response.read()
-        assert backend.bodies[0]["model"] == "engine-model"
-        (recorded,) = recorded_requests(storage)
+        (sent,) = backend.bodies
+        assert sent["model"] == "engine-model"
+        (record,) = recorded_inferences(storage)
+        recorded = {k: v for k, v in record.payload.items() if k != "response"}
         assert recorded == {**body, "temperature": 0.2, "artifact_id": "artifact-1"}
-        if not streams:
-            assert response.headers[RECORD_HEADER]
+        if streams:
+            reply = checked_stream(path, content, record)
+        else:
+            assert response.headers[RECORD_HEADER] == record.agent_record_id
             reply = json.loads(content)
-            assert reply["content" if path == MESSAGES_PATH else "output"]
-            return
-        # The receipt is in the terminal event of the caller's dialect.
-        final = json.loads(frame_data(SSEFrameDecoder().feed(content)[-1]))
-        assert final["type"] in ("message_stop", "response.completed") and final["reef"]["agent_record_id"]
+            assert record.payload["response"] == reply
+        check_tools(path, reply)
 
     asyncio.run(run())
 
@@ -87,25 +115,28 @@ def test_a_stream_that_the_backend_cuts_is_cut_for_the_client_too(tmp_path: Path
             response = await client.post(path, json={**BODIES[path], "stream": True}, headers=HEADERS)
             with pytest.raises(aiohttp.ClientError):
                 await response.read()
-        assert backend.closed == 1
-        store = storage.open(SCENARIO)
-        try:
-            (record,) = store.records.replay(SCENARIO)
-        finally:
-            store.close()
-        assert record.payload["response"]["complete"] is False
+            assert backend.closed == 1
+            backend.frames = answer_chunks()
+            retry = await client.post(path, json={**BODIES[path], "stream": True}, headers=HEADERS)
+            assert retry.status == 200
+            content = await retry.read()
+        assert backend.closed == 2
+        cut, recovered = recorded_inferences(storage)
+        assert cut.payload["response"]["complete"] is False
+        assert recovered.agent_record_id != cut.agent_record_id
+        check_tools(path, checked_stream(path, content, recovered))
 
     asyncio.run(run())
 
 
-def cut_tool_call(finish_reason: str, streamed: bool) -> ChatBackend:
-    """A backend whose answer holds one tool call that the token limit cut, ending at ``finish_reason``."""
+def cut_tool_call(streamed: bool) -> ChatBackend:
+    """A backend whose answer holds one tool call that the token limit cut."""
     arguments = '{"cmd": "l'
     call_ = {"id": "call_a", "type": "function", "function": {"name": "shell", "arguments": arguments}}
     backend = ChatBackend()
     backend.choice = {
         "index": 0,
-        "finish_reason": finish_reason,
+        "finish_reason": "length",
         "message": {"role": "assistant", "content": "I will write.", "tool_calls": [call_]},
     }
     if streamed:
@@ -114,7 +145,7 @@ def cut_tool_call(finish_reason: str, streamed: bool) -> ChatBackend:
             chunk({"role": "assistant", "content": "I will write."}),
             chunk({"tool_calls": [{**named, "function": {"name": "shell", "arguments": ""}}]}),
             chunk({"tool_calls": [{"index": 0, "function": {"arguments": arguments}}]}),
-            chunk({}, finish_reason),
+            chunk({}, "length"),
             chunk(usage=USAGE),
             b"data: [DONE]\n\n",
         ]
@@ -127,7 +158,7 @@ def test_a_messages_call_cut_inside_a_tool_call_answers_its_reply(tmp_path: Path
     """The token limit cut the arguments of the tool call: the client still gets its text, usage and stop reason.
 
     LiteLLM parses the arguments of each tool call of a buffered Messages reply, so a cut call would answer 502."""
-    backend = cut_tool_call("length", streamed=streams)
+    backend = cut_tool_call(streamed=streams)
 
     async def run() -> None:
         client, storage = replica_client(tmp_path, backend)
@@ -136,72 +167,30 @@ def test_a_messages_call_cut_inside_a_tool_call_answers_its_reply(tmp_path: Path
             response = await client.post(MESSAGES_PATH, json=body, headers=HEADERS)
             assert response.status == 200, await response.text()
             content = await response.read()
+            if not streams:
+                # The same incomplete arguments must be rejected if the model claims its call is done.
+                backend.choice["finish_reason"] = "tool_calls"
+                rejected = await client.post(MESSAGES_PATH, json=body, headers=HEADERS)
+                assert rejected.status == 502 and "could not be converted" in await rejected.text()
+        (record,) = recorded_inferences(storage)
         if streams:
-            text = content.decode()
-            assert '"max_tokens"' in text and "I will write." in text
-            return
-        reply = json.loads(content)
+            reply = checked_stream(MESSAGES_PATH, content, record)
+            text, tool = reply["content"]
+            assert tool["name"] == "shell" and tool["partial_json"] == '{"cmd": "l'
+        else:
+            reply = json.loads(content)
+            assert record.payload["response"] == reply
+            (text,) = reply["content"]
+        assert text == {"type": "text", "text": "I will write."}
         assert reply["stop_reason"] == "max_tokens"
-        assert [block.get("text") for block in reply["content"]] == ["I will write."]
         assert reply["usage"]["output_tokens"] == USAGE["completion_tokens"]
-        store = storage.open(SCENARIO)
-        try:
-            (record,) = store.records.replay(SCENARIO)
-        finally:
-            store.close()
-        assert record.payload["response"]["stop_reason"] == "max_tokens"
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_a_messages_call_that_ended_with_arguments_that_are_not_json_still_answers_502(tmp_path: Path) -> None:
-    """A reply that ended normally keeps its calls, so arguments that are not JSON stay an unusable answer."""
-    backend = cut_tool_call("tool_calls", streamed=False)
-
-    async def run() -> None:
-        client, _ = replica_client(tmp_path, backend)
-        async with client:
-            response = await client.post(MESSAGES_PATH, json=BODIES[MESSAGES_PATH], headers=HEADERS)
-            text = await response.text()
-        assert response.status == 502 and "could not be converted" in text
 
     asyncio.run(run())
 
 
 @pytest.mark.unit
 @BOTH
-def test_a_request_that_cannot_be_converted_answers_400_without_a_record(tmp_path: Path, path: str) -> None:
-    backend = ChatBackend()
-
-    async def run() -> None:
-        client, storage = replica_client(tmp_path, backend)
-        client.app.middlewares.append(translate_errors)
-        async with client:
-            response = await client.post(
-                path, json={**BODIES[path], "tools": [{"type": "web_search"}]}, headers=HEADERS
-            )
-            assert response.status == 400 and "web_search" in await response.text()
-        assert backend.bodies == [] and recorded_requests(storage) == []
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@BOTH
-def test_an_evaluation_endpoint_answers_in_the_agents_dialect(path: str) -> None:
-    backend = ChatBackend()
-    with endpoint_for(backend) as endpoint:
-        status, reply = call(endpoint.url, path, BODIES[path])
-        assert status == 200 and reply["content" if path == MESSAGES_PATH else "output"]
-        status, refusal = call(endpoint.url, path, {**BODIES[path], "tools": [{"type": "web_search"}]})
-        assert status == 400 and "web_search" in refusal["error"]["message"]
-    assert [body["model"] for body in backend.bodies] == ["engine-model"]
-
-
-@pytest.mark.unit
-@BOTH
-def test_an_evaluation_endpoint_sends_a_converted_call_again(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_evaluation_endpoint_answers_in_the_agents_dialect(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
 
     class RecoveringBackend(ChatBackend):
@@ -211,14 +200,28 @@ def test_an_evaluation_endpoint_sends_a_converted_call_again(path: str, monkeypa
 
     backend = RecoveringBackend()
     with endpoint_for(backend) as endpoint:
-        assert call(endpoint.url, path, BODIES[path])[0] == 200
-    assert len(backend.bodies) == 2
+        status, refusal = call(endpoint.url, path, {**BODIES[path], "tools": [{"type": "web_search"}]})
+        assert status == 400 and "web_search" in refusal["error"]["message"]
+        assert not backend.bodies
+        status, reply = call(endpoint.url, path, BODIES[path])
+        assert status == 200
+        check_tools(path, reply)
+    first, retried = backend.bodies
+    assert first == retried and first["model"] == "engine-model"
 
 
 @pytest.mark.unit
 def test_the_service_loads_the_converter_when_it_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     loaded = threading.Event()
-    monkeypatch.setattr(app_module, "load_litellm", loaded.set)
+    load_converter = app_module.load_litellm
+    workers = []
+
+    def load() -> None:
+        workers.append(threading.current_thread())
+        loaded.set()
+        load_converter()
+
+    monkeypatch.setattr(app_module, "load_litellm", load)
 
     class ConvertedEngines(FixedEngineClients):
         converts_calls = True
@@ -230,6 +233,8 @@ def test_the_service_loads_the_converter_when_it_starts(tmp_path: Path, monkeypa
         )
         async with TestClient(TestServer(app)):
             assert await asyncio.to_thread(loaded.wait, 30)
+        (worker,) = workers
+        assert worker is not threading.current_thread()
 
     asyncio.run(run())
 
@@ -278,19 +283,28 @@ def test_unbounded_chat_and_responses_calls_are_not_capped_at_512(
             handler = handler_type(str(engine.make_url("")).rstrip("/"), model_path="m", tokenizer=FakeTokenizer())
             client, _ = replica_client(tmp_path, handler)
             async with client:
+                key = "max_output_tokens" if path == RESPONSES_PATH else "max_completion_tokens"
+                limited = await client.post(path, json={"model": "active", **body, key: 513}, headers=HEADERS)
+                assert limited.status == 200, await limited.text()
+                partial = await limited.json()
                 response = await client.post(path, json={"model": "active", **body}, headers=HEADERS)
                 assert response.status == 200, await response.text()
                 reply = await response.json()
-        (sampling,) = received_sampling
+        bounded, sampling = received_sampling
+        assert bounded[limit_key] == 513
         if sends_null:
             assert limit_key in sampling and sampling[limit_key] is None
         else:
             assert limit_key not in sampling
         usage = reply["usage"]
         if "choices" in reply:
+            assert partial["usage"]["completion_tokens"] == 513
+            assert partial["choices"][0]["finish_reason"] == "length"
             assert usage["completion_tokens"] == reply_tokens
             assert reply["choices"][0]["finish_reason"] == "stop"
         else:
+            assert partial["usage"]["output_tokens"] == 513
+            assert partial["status"] == "incomplete"
             assert usage["output_tokens"] == reply_tokens
             assert reply["status"] == "completed"
 

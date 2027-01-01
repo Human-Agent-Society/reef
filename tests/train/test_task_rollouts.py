@@ -341,10 +341,25 @@ def test_both_rollout_settings_agree_at_the_failure_fraction_boundaries() -> Non
 
 
 @pytest.mark.property
-@pytest.mark.parametrize("deadline", [0, -1, float("inf"), float("nan"), True])
-def test_a_step_deadline_is_a_positive_finite_number_of_seconds(deadline: float) -> None:
-    for repeats in (2, 3, 4):
-        fields = {"rollouts_per_task": repeats, "step_deadline_seconds": deadline}
+@given(
+    repeats=st.integers(2, 128),
+    deadline=st.none() | st.floats() | st.integers(-(2**63), 2**63) | st.booleans() | st.text(max_size=10),
+)
+@example(repeats=2, deadline=0)
+@example(repeats=3, deadline=-1)
+@example(repeats=4, deadline=math.inf)
+@example(repeats=2, deadline=math.nan)
+@example(repeats=3, deadline=True)
+@example(repeats=4, deadline=math.nextafter(0.0, 1.0))
+def test_a_step_deadline_is_a_positive_finite_number_of_seconds(repeats: int, deadline: Any) -> None:
+    fields = {"rollouts_per_task": repeats, "step_deadline_seconds": deadline}
+    if deadline is None or (type(deadline) in (float, int) and deadline > 0 and math.isfinite(deadline)):
+        direct = RolloutSettings(rollouts_per_task=repeats, step_deadline_seconds=deadline)
+        queued = task_rollouts.task_rollout_settings({"rollout": fields}, "rollout", RolloutSettings)
+        assert queued == direct
+        assert queued.step_deadline_seconds == deadline
+        assert queued.rollouts_per_task == repeats
+    else:
         with pytest.raises(ValueError, match="step_deadline_seconds"):
             RolloutSettings(rollouts_per_task=repeats, step_deadline_seconds=deadline)
         with pytest.raises(ValueError, match="step_deadline_seconds"):
