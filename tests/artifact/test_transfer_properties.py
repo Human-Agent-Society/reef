@@ -37,22 +37,41 @@ def test_git_blob_round_trips_across_timed_and_untimed_commands(payload):
         assert ids[0] == ids[1]
 
 
-@pytest.mark.unit
-def test_staging_s3_files_requires_the_etag_listed_for_each_key(tmp_path):
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.binary(max_size=512), st.binary(max_size=512), st.booleans())
+@example(b"", b"second", False)
+def test_staging_s3_files_requires_the_etag_listed_for_each_key(first, second, reverse):
+    from hashlib import sha256
+    from io import BytesIO
+
     from botocore.exceptions import ClientError
 
     from reef.artifact.sources import SourceChangedError
 
     client = Mock()
+    listed = {"a.jsonl": ("set/./a.jsonl", '"old"', first), "b.jsonl": ("set/b.jsonl", '"new"', second)}
     client.get_paginator.return_value.paginate.return_value = [
-        {"Contents": [{"Key": "set/./a.jsonl", "ETag": '"old"'}]}
+        {"Contents": [{"Key": key, "ETag": tag}]} for key, tag, _ in listed.values()
     ]
     source = S3PrefixFiles("s3://bucket/set", client, (ClientError,))
-    client.get_object.side_effect = ClientError({"Error": {"Code": "PreconditionFailed"}}, "GetObject")
-    with pytest.raises(SourceChangedError):
-        source.stage_files(tmp_path, ["a.jsonl"])
-    client.get_object.assert_called_once_with(Bucket="bucket", Key="set/./a.jsonl", IfMatch='"old"')
-    assert not list(tmp_path.iterdir())
-    client.get_object.side_effect = ClientError({"Error": {"Code": "SlowDown"}}, "GetObject")
-    with pytest.raises(ArtifactSourceError):
-        source.stage_files(tmp_path, ["a.jsonl"])
+    paths = list(reversed(listed)) if reverse else list(listed)
+    with TemporaryDirectory() as root:
+        folder = Path(root)
+        for code in ("404", "412", "NoSuchKey", "PreconditionFailed", "SlowDown"):
+            client.get_object.side_effect = ClientError({"Error": {"Code": code}}, "GetObject")
+            with pytest.raises(ArtifactSourceError if code == "SlowDown" else SourceChangedError):
+                source.stage_files(folder, paths)
+            key, tag, _ = listed[paths[0]]
+            client.get_object.assert_called_once_with(Bucket="bucket", Key=key, IfMatch=tag)
+            assert not list(folder.iterdir())
+            client.get_object.reset_mock()
+
+        bodies = [BytesIO(listed[path][2]) for path in paths]
+        client.get_object.side_effect = [{"Body": body} for body in bodies]
+        digests = source.stage_files(folder, paths)
+        assert digests == {name: sha256(data).hexdigest() for name, (_, _, data) in listed.items()}
+        for request, path, body in zip(client.get_object.call_args_list, paths, bodies, strict=True):
+            key, tag, data = listed[path]
+            assert request.kwargs == {"Bucket": "bucket", "Key": key, "IfMatch": tag}
+            assert body.closed and (folder / path).read_bytes() == data
