@@ -7,9 +7,9 @@ from itertools import product
 from pathlib import Path
 
 import pytest
-from tests.support.task_split import write_split_manifest
 
 from reef.core.tasks.split import TaskSplit, TaskSplitError, manifest_task_paths, read_split_manifest
+from tests.support.task_split import write_split_manifest
 
 
 def test_a_split_normalizes_and_checks_itself() -> None:

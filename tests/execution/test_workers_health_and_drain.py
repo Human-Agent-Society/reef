@@ -10,7 +10,6 @@ from contextlib import contextmanager
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.polling import wait_until
 
 from reef.core.http.web import service_application
 from reef.core.work.queue import NewWork, WorkItem
@@ -18,6 +17,7 @@ from reef.execution.workers import IntervalWorker, QueueWorker, ServiceWorker, S
 from reef.protocol.base import JsonValue
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from tests.support.polling import wait_until
 
 
 class _NoopQueueWorker(QueueWorker):

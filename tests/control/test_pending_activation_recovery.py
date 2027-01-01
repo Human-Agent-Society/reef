@@ -11,9 +11,6 @@ from unittest.mock import patch
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.polling import wait_until
-from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations
 from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
@@ -26,6 +23,9 @@ from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
+from tests.support.polling import wait_until
+from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 def _request(artifact_id: str, component: str = "weights") -> ArtifactEvaluationRequest:

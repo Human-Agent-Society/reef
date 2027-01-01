@@ -10,10 +10,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from tests.support.distill_cpu import install_cpu_batch_adapters
-
 from reef.train.slime_backend.objectives.importance_sampling.objective import importance_sampling_loss
 from reef.train.slime_backend.objectives.tttd.worker import tttd_loss
+from tests.support.distill_cpu import install_cpu_batch_adapters
 
 
 def empty_responses(logits, **kwargs):

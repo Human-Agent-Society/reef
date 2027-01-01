@@ -10,12 +10,12 @@ from itertools import product
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
+from tests.support.trajectories import policy_trajectory
 
 #: The built-in name of the TTT-Discover algorithm on Slime: each job's objective, and the workers' loss family.
 TTTD = "tttd"

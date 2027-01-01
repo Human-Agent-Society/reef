@@ -8,10 +8,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tests.support.runtime_stubs import StubTrainingComponent
-
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import BASE_FILE, BaseRoot
+from tests.support.runtime_stubs import StubTrainingComponent
 
 
 class SeededWeights(StubTrainingComponent):

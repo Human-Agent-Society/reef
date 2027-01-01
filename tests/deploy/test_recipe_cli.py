@@ -15,8 +15,6 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
-from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.cli import main as cli_main
@@ -26,6 +24,8 @@ from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import DeployConfigError
 from reef.core.work.recipe_rounds import RoundOutput, ScriptOutput
 from reef.deploy.recipe_cli import ReefServer, pack_recipe_directory, run_recipe
+from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
+from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 TOKEN = "service-token"
 MANIFEST = """\

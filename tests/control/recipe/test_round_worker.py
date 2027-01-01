@@ -16,11 +16,6 @@ from typing import Any
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.queue_transport import queue_server, remote
-from tests.support.recipe_sources import tar_gz
-from tests.support.round_machines import Machine, MachineExecutor
-from tests.support.serving import serve_payload
 
 from reef.control.recipe.rounds import worker as round_worker
 from reef.control.recipe.rounds.loop import TOKEN_GRACE_SECONDS
@@ -46,6 +41,11 @@ from reef.execution.sandbox.round_machine import HostTrials, MachineTrials, Roun
 from reef.execution.sandbox.round_output import SRC_OUTPUT_FILE, TESTS_OUTPUT_FILE, TOKEN_MARK
 from reef.execution.sandbox.round_trial import RoundTrial, RoundTrialError
 from reef.storage.coordination.work_queue import WorkLeaseLostError
+from tests.support.coordination import memory_coordination
+from tests.support.queue_transport import queue_server, remote
+from tests.support.recipe_sources import tar_gz
+from tests.support.round_machines import Machine, MachineExecutor
+from tests.support.serving import serve_payload
 
 TOKEN = "service-token"
 MANIFEST = b"""\

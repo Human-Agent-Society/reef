@@ -13,11 +13,11 @@ from pathlib import Path
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.cookbook import cookbook_files
 
 from reef.control.recipe.directory import check_config_keys
 from reef.control.recipe.errors import RecipeConfigError
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from tests.support.cookbook import cookbook_files
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COOKBOOK = cookbook_files(REPO_ROOT)
@@ -97,9 +97,9 @@ def test_each_recipe_loads_its_declared_entrypoints_from_the_directory_layout():
         for path in COOKBOOK
         if path.name in ("stages.py", "method.py") or path.match("slime/objective.py")
     ]
-    assert (
-        not older
-    ), f"name each file by the service that runs it (samples.py, jobs.py, algorithm.py, worker.py): {older}"
+    assert not older, (
+        f"name each file by the service that runs it (samples.py, jobs.py, algorithm.py, worker.py): {older}"
+    )
     assert RECIPE_DIRECTORIES
     for root in RECIPE_DIRECTORIES:
         manifest = read_recipe_manifest(root)

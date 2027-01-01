@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import math
-from fractions import Fraction
 from itertools import permutations, product
 from sys import float_info
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
 from reef.protocol.evaluation.scores import PairedMeans, RolloutScore, RolloutScores, mean_benchmark_score, mean_score
@@ -32,9 +33,9 @@ def test_a_rollout_score_is_a_finite_number_or_failed() -> None:
     for score in (FAILED, *map(RolloutScore.scored, (-float_info.max, -1, 0, float_info.min, 0.5, float_info.max))):
         assert RolloutScore.from_json(score.to_json()) == score
     assert FAILED.to_json() == "failed"
-    for value in (None, "no_answer", "not_run"):
+    for invalid in (None, "no_answer", "not_run"):
         with pytest.raises(ValueError, match="a number or 'failed'"):
-            RolloutScore.from_json(value)
+            RolloutScore.from_json(invalid)
 
 
 @pytest.mark.property
@@ -65,28 +66,24 @@ def test_rollout_scores_hold_the_same_number_of_rollouts_for_every_task() -> Non
         RolloutScores.by_task(["t0", "t1"], (RolloutScore.scored(1.0),))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("large", [float_info.max, -float_info.max])
-def test_finite_rollouts_have_a_mean_in_every_order(large: float) -> None:
-    for values in ((large, large), (large, large, -large, -large), (large, large, -large, -large, 0.5)):
-        expected = float(sum(map(Fraction, values), Fraction()) / len(values))
-        for order in set(permutations(values)):
-            rollouts = tuple(map(RolloutScore.scored, order))
-            assert mean_score(iter((*rollouts, FAILED))) == expected
-            assert mean_benchmark_score(iter(order)) == expected
-            assert mean_benchmark_score((*order, None)) is None
-
-
-@pytest.mark.unit
-def test_cancelling_scores_keep_the_rounding_of_an_ordinary_total() -> None:
-    limit = 1e308
-    alternating = (limit, -limit, limit, -limit, 0.1, 0.2)
-    grouped = (limit, limit, -limit, -limit, 0.1, 0.2)
-    # Dividing the exact sum before rounding would put just one order below this threshold.
-    expected = math.fsum(alternating) / len(alternating)
-    for values in (alternating, grouped):
-        assert mean_score(map(RolloutScore.scored, values)) == expected
-        assert mean_benchmark_score(values) == expected
+@pytest.mark.property
+@settings(max_examples=24)
+@given(st.floats(1e308, float_info.max), st.lists(st.floats(-1, 1), max_size=2))
+@example(float_info.max, [])
+@example(float_info.max, [0.5])
+@example(1e308, [0.1, 0.2])
+def test_means_preserve_the_rounded_total_in_every_order_after_large_scores_cancel(magnitude, residuals):
+    for large in (magnitude, -magnitude):
+        pair = (large, large)
+        rollouts = tuple(map(RolloutScore.scored, pair))
+        assert mean_score((*rollouts, FAILED)) == mean_benchmark_score(pair) == large
+    # Compute the small total without relying on a summation order that might overflow.
+    values = (magnitude, magnitude, -magnitude, -magnitude, *residuals)
+    expected = math.fsum(residuals) / len(values)
+    for order in set(permutations(values)):
+        runs = tuple(map(RolloutScore.scored, order))
+        assert mean_score((*runs, FAILED)) == mean_benchmark_score(iter(order)) == expected
+        assert mean_benchmark_score((*order, None)) is None
 
 
 @pytest.mark.property

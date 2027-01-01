@@ -2,8 +2,6 @@
 
 from concurrent.futures import wait
 
-from tests.support.polling import wait_until
-
 from reef.control.dispatcher import Dispatcher
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.artifact_selection import ArtifactSelection
@@ -18,6 +16,7 @@ from reef.core.work.inference import (
 from reef.core.work.queue import WorkItem
 from reef.inference.engine_contracts import InferenceBackend
 from reef.storage.coordination.work_queue import WorkQueue
+from tests.support.polling import wait_until
 
 
 class Engines(InferenceBackend):
