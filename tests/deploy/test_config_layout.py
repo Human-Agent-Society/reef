@@ -636,3 +636,18 @@ def test_the_evaluation_section_names_a_task_template_builder_plugin() -> None:
         match=r"evaluation\.task-template-builder .* must name a class that inherits TaskTemplateBuilder",
     ):
         service_config_from_mapping(resolved)
+
+
+@pytest.mark.parametrize("old_pin", [True, False])
+@pytest.mark.parametrize("strict", [True, False, 1, 0, "yes"])
+def test_strict_evaluation_input_policy_is_a_separate_boolean(old_pin, strict):
+    evaluation = {"pin_task_files": old_pin, "require_pinned_inputs": strict}
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": evaluation})
+    # The public config parser accepts CLI spellings. The typed settings only accept booleans.
+    settings = service_config_from_mapping(resolved)
+    assert settings.evaluation_pin_task_files is old_pin
+    assert settings.evaluation_require_pinned_inputs is (strict in (True, "yes"))
+    assert settings.evaluation.evaluation_require_pinned_inputs is settings.evaluation_require_pinned_inputs
+    if not isinstance(strict, bool):
+        with pytest.raises(ValueError, match="require-pinned-inputs"):
+            ServiceSettings(evaluation_require_pinned_inputs=strict)

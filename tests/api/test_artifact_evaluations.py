@@ -111,6 +111,7 @@ def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_requ
             assert capability.status == 200 and await capability.json() == {
                 "evaluation_start_id": True,
                 "expected_inputs_digest": True,
+                "automatic_inputs_digest": True,
             }
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "start_id": "request-1"}
             responses = await asyncio.gather(
@@ -248,6 +249,7 @@ def test_a_store_without_keyed_starts_keeps_unkeyed_evaluations(
             assert capability.status == 200 and await capability.json() == {
                 "evaluation_start_id": False,
                 "expected_inputs_digest": True,
+                "automatic_inputs_digest": True,
             }
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             unsupported = await client.post(route, headers=AUTH, json={**body, "start_id": "request-1"})

@@ -8,13 +8,14 @@ import logging
 import queue
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
 from reef.control.evaluations.admission import EvaluationAdmission, MissingEvaluationTasksError, ModelNotReadyError
-from reef.core.errors import ServiceUnavailableError
+from reef.core.errors import RequestStatusError, ServiceUnavailableError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
 from reef.core.work.inference import SERVING_QUEUE
@@ -220,7 +221,13 @@ class AutomaticEvaluations:
             raise ValueError("the queued publication differs from its durable record")
         fingerprint = hashlib.sha256(document.encode()).hexdigest()
         start = (AUTOMATIC_START_PREFIX + fingerprint, fingerprint)
-        self.evaluate_with_settings(new, ArtifactEvaluationSettings.from_json(saved["settings"]), start)
+        try:
+            self.evaluate_with_settings(new, ArtifactEvaluationSettings.from_json(saved["settings"]), start)
+        except RequestStatusError as exc:
+            if exc.code not in ("evaluation_inputs_required", "evaluation_inputs_changed"):
+                raise
+            # The publication cannot be retargeted. Leaving it pending would start stale work after a later edit.
+            logger.warning("Skipped automatic evaluation of %s in %s: %s", new.artifact_id, new.scenario, exc)
         with self.access.locked(new.scenario) as current:
             current.store.states.open(PENDING_EVALUATIONS).delete_state_document(key=new.key)
 
@@ -255,7 +262,8 @@ class AutomaticEvaluations:
         if new.revision not in revisions:
             return None
         if start is None:
-            accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued")
+            with self.access.locked(new.scenario) if self.admission.pins(settings) else nullcontext():
+                accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued")
         else:
             with self.access.locked(new.scenario) as current:
                 evaluations = current.store.evaluations
@@ -268,8 +276,10 @@ class AutomaticEvaluations:
                     # Skip work publication in that case, but still supersede the older evaluations.
                     if accepted.state in ("queued", "running") and work is not None:
                         accepted = self.admission.results.publish_start(evaluations, accepted, work)
-            if previous is None:
-                accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued", start=start)
+                else:
+                    accepted = self.admission.accept(
+                        new.scenario, new.artifact_id, settings, state="queued", start=start
+                    )
             if accepted.state in ("queued", "running"):
                 self.admission.results.settle(new.scenario, accepted.evaluation_id)
         if accepted is None:
