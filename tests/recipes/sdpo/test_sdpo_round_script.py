@@ -6,12 +6,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.records import inference, report
-from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
-from tests.support.stale_samples import StaleSampleTests
 
 from reef.control.operations import recipe_actions
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from tests.support.records import inference, report
+from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
+from tests.support.stale_samples import StaleSampleTests
 
 
 def accept_grid(

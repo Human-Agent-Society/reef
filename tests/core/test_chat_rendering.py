@@ -6,7 +6,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
-from tests.support.chat_templates import CharTemplate
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.atif_calls import matched_stop_string, response_finish_reason
@@ -22,6 +21,7 @@ from reef.plugins import training_backend
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
+from tests.support.chat_templates import CharTemplate
 
 
 def step(source: str, message: str, **fields: Any) -> dict[str, Any]:

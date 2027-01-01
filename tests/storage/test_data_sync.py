@@ -7,7 +7,6 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 
 import pytest
-from tests.support.samples import sample_store
 
 from reef.core.errors import ScenarioDeletedError
 from reef.core.work.data import DATA_SYNC_KIND, DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE, DataSyncRequest
@@ -18,6 +17,7 @@ from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.samples import sample_store
 
 
 def trajectory(item_id: str, **scenarios: str) -> NewItem:

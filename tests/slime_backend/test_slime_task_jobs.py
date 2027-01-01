@@ -18,11 +18,6 @@ from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.support import slime_stack
-from tests.support.job_data import job_data_ref
-from tests.support.slime_component import finished
-from tests.support.slime_stack import Stack, batch_for, parameters
-
 from reef.execution.executor.placement import GpuBundles
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
@@ -45,6 +40,10 @@ from reef.train.slime_backend.rollout_state import (
     read_task_rollout_results_since,
 )
 from reef.train.task_rollouts import TooManyRolloutsFailedError
+from tests.support import slime_stack
+from tests.support.job_data import job_data_ref
+from tests.support.slime_component import finished
+from tests.support.slime_stack import Stack, batch_for, parameters
 
 OBJECTIVE = "slime_dataset"
 FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"

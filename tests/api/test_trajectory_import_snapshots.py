@@ -10,8 +10,6 @@ import pytest
 from huggingface_hub.errors import LocalEntryNotFoundError, RemoteEntryNotFoundError
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.hugging_face_hub import COMMIT, MemoryHub
-from tests.support.trajectory_uploads import trajectory_lines
 
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import ArtifactSources, SourceChangedError
@@ -25,6 +23,8 @@ from reef.storage.data.queries import ItemFilter
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
+from tests.support.hugging_face_hub import COMMIT, MemoryHub
+from tests.support.trajectory_uploads import trajectory_lines
 
 
 @settings(max_examples=12, deadline=None)

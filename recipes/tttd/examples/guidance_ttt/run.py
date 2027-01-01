@@ -6,9 +6,8 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 
-from reef_eval import Lab
-
 from harness.config import TASKS, RunConfig
+from reef_eval import Lab
 
 VAR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 BRACED_EXPR_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:(:-|:\+|-|\+)(.*))?", re.DOTALL)

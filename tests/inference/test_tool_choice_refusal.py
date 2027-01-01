@@ -13,8 +13,6 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.tokenizers import FakeTokenizer
 
 from reef.core.http.errors import translate_errors
 from reef.core.serving import ServedArtifact
@@ -28,6 +26,8 @@ from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMGenerateClient, VLLMInferenceHandler
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.tokenizers import FakeTokenizer
 
 SCENARIO = "reef-tool-choice"
 CHAT, MESSAGES = "/v1/chat/completions", "/v1/messages"

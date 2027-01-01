@@ -13,9 +13,6 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import PI_SEED, HarnessJobs, harness_jobs
-from tests.support.harness_service import create_harness_scenario, file_request, harness_repository
-from tests.support.polling import wait_until
 
 import reef.control.operations.harness_imports as harness_imports
 from reef.control.api.app import create_harness_app
@@ -27,6 +24,9 @@ from reef.core.work.harness import HARNESS_SYNC_QUEUE
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.harness_jobs import PI_SEED, HarnessJobs, harness_jobs
+from tests.support.harness_service import create_harness_scenario, file_request, harness_repository
+from tests.support.polling import wait_until
 
 HEADERS = {"x-reef-scenario": "demo"}
 SKILL = "---\nname: fix\ndescription: Fix the failing test first.\n---\n\nRun the tests, then fix.\n"
@@ -190,8 +190,9 @@ def test_an_import_waits_for_a_free_load_slot_and_then_commits(tmp_path: Path, m
                 assert (refused.status, error["code"], error["retryable"]) == (503, "harness_import_pending", True)
                 (item,) = control.coordination.work_queue.items(HARNESS_SYNC_QUEUE)
                 wait_until(
-                    lambda: control.coordination.work_queue.read(HARNESS_SYNC_QUEUE, item.id).deferred_attempt_count
-                    > 0,
+                    lambda: (
+                        control.coordination.work_queue.read(HARNESS_SYNC_QUEUE, item.id).deferred_attempt_count > 0
+                    ),
                     message="the import did not wait for capacity",
                 )
 

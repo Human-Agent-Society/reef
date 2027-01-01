@@ -8,8 +8,6 @@ import threading
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
-from tests.support.trajectory_uploads import TOKEN, UploadComponent, dispatcher_for, served, upload_trajectories
 
 from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -17,6 +15,8 @@ from reef.control.api.app import create_app
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.work.training_requests import request_failure
 from reef.protocol.base import ReefError
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
+from tests.support.trajectory_uploads import TOKEN, UploadComponent, dispatcher_for, served, upload_trajectories
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 

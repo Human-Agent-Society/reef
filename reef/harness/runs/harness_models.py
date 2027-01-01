@@ -59,8 +59,7 @@ class HarnessModels:
         """
         if self.runtime is None:
             raise ConfigError(
-                "harness evolution requires an inference runtime: set inference.upstream-url "
-                "in the deployment config"
+                "harness evolution requires an inference runtime: set inference.upstream-url in the deployment config"
             )
         descriptor = get_adapter(self.adapter)
         through_reef = self.service_url is not None and scenario is not None

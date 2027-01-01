@@ -5,12 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from tests.support.harbor_tasks import task_for
-
 from recipes.beta.continual_envs.recipe.src.service import Publication, RefusedError, Run
 from reef.core.tasks.harbor import write_harbor_task
 from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
+from tests.support.harbor_tasks import task_for
 
 SCENARIO = "traffic"
 

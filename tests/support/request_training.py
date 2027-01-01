@@ -10,10 +10,6 @@ import uuid
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from tests.support.polling import wait_until
-from tests.support.records import memory_records
-from tests.support.runtime_stubs import STUB_ROOT
-
 from reef.control import ingest
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.scenario import Scenario
@@ -28,6 +24,9 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore
 from reef.train.component import ScenarioRoot, TrainingComponent
+from tests.support.polling import wait_until
+from tests.support.records import memory_records
+from tests.support.runtime_stubs import STUB_ROOT
 
 
 def atif(text: str) -> dict[str, Any]:

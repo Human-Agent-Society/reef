@@ -7,11 +7,6 @@ from threading import Event
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.polling import became_true, wait_for_value
-from tests.support.request_training import file_request, trained_sessions
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import Artifact, ArtifactPublicationError
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -28,6 +23,11 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.types.results import TrainingCommit
+from tests.support.coordination import memory_coordination
+from tests.support.polling import became_true, wait_for_value
+from tests.support.request_training import file_request, trained_sessions
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.serving import wait_for_serving
 
 _ASYNC_WAIT_TIMEOUT_S = 30.0
 _ASYNC_WAIT_POLL_S = 0.01

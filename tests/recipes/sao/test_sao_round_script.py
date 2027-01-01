@@ -9,10 +9,10 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.records import inference, report
-from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 
 from reef.core.trajectory.atif import trajectory_reward
+from tests.support.records import inference, report
+from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SAO = REPO_ROOT / "recipes" / "sao"

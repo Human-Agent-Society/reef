@@ -15,8 +15,6 @@ import pytest
 import sqlalchemy
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.polling import wait_until
-from tests.support.serving import serve_payload, take_inference_owner
 
 from reef.core.errors import RuntimeConfigError
 from reef.core.plugins import PluginConfigError
@@ -52,8 +50,6 @@ from reef.protocol.base import ReefError
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_leases import LeaseExtender
-
-
 from reef.storage.coordination.work_queue import (
     PrefixChanges,
     WorkBacklog,
@@ -71,6 +67,8 @@ from reef.storage.sql.coordination.request_receipts import WorkRequestConflictEr
 from reef.storage.sql.coordination.served_models import SQLServedModels
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.tables import IN_LIST_SIZE
+from tests.support.polling import wait_until
+from tests.support.serving import serve_payload, take_inference_owner
 
 
 @dataclass

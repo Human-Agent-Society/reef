@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
-from tests.routing.routing_fakes import ControllerCase, FakeControl, FakeRuntime, opened, routing_dispatcher
 
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
@@ -26,6 +25,7 @@ from reef.routing.managed.deployment_controller_policy import RoutingDeploymentE
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError
 from reef.routing.managed.registry import DeploymentOwnership
 from reef.routing.managed.settings import RoutingDeploymentSettings
+from tests.routing.routing_fakes import ControllerCase, FakeControl, FakeRuntime, opened, routing_dispatcher
 
 pytestmark = pytest.mark.unit
 

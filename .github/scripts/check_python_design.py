@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / ".github" / "python-design-baseline.txt"
 DESIGN_ROOTS = (ROOT / "reef", ROOT / "recipes", ROOT / "tests")

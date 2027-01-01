@@ -9,11 +9,11 @@ from typing import Any
 
 import pytest
 from aiohttp import web
-from tests.support.served_app import Served
 
 from recipes.beta.continual_envs.recipe.src import service as service_module
 from recipes.beta.continual_envs.recipe.src.service import GenerationService, Publication, RefusedError, ServiceError
 from reef.storage.data.local_tasks import TaskDirectoryDigest
+from tests.support.served_app import Served
 
 RUN = {"id": "run-1", "state": "queued", "error": None}
 SIGNED = "/downloads/task"

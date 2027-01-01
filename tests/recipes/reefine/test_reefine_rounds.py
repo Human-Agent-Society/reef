@@ -24,13 +24,6 @@ from typing import Any
 from urllib.parse import quote
 
 import pytest
-from tests.support.harness_jobs import IdleMethod, harness_jobs
-from tests.support.harness_service import harness_dispatcher
-from tests.support.polling import became_true, wait_until
-from tests.support.records import inference
-from tests.support.script_process import run_script
-from tests.support.served_app import Served
-from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.recipe.rounds.loop import RoundLoop
@@ -53,6 +46,13 @@ from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.train.harness_backend.contract import HarnessJob
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
+from tests.support.harness_jobs import IdleMethod, harness_jobs
+from tests.support.harness_service import harness_dispatcher
+from tests.support.polling import became_true, wait_until
+from tests.support.records import inference
+from tests.support.script_process import run_script
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
 
 RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "beta" / "reefine" / "recipe"
 EXAMPLES = RECIPE.parent / "examples"
