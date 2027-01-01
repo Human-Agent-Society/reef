@@ -812,7 +812,9 @@ if (folder / "fast").exists():
     (session_dir / "session.jsonl").write_text(json.dumps(event) + "\\n")
     raise SystemExit(0)
 (session_dir / "session.jsonl").write_text(json.dumps({"type": "agent_end", "partial": True}) + "\\n")
-(folder / "wrote-session").write_text(str(os.getpid()))
+pid_tmp = folder / "wrote-session.tmp"
+pid_tmp.write_text(str(os.getpid()))
+os.replace(pid_tmp, folder / "wrote-session")
 record = folder / f"run-{time.time():.6f}-{os.getpid()}"
 for _ in range(300):
     record.write_text(str(time.time()))
@@ -833,13 +835,20 @@ for _ in range(300):
     try:
         start = seed_start(component, tmp_path)
         component.submit(job(component, "one", start=start))
-        wait_for_value(
-            lambda: wrote_session.is_file() or None,
+
+        def read_session_pid() -> int | None:
+            try:
+                text = wrote_session.read_text(encoding="utf-8").strip()
+            except OSError:
+                return None
+            return int(text) if text.isdigit() else None
+
+        first_pid = wait_for_value(
+            read_session_pid,
             timeout_seconds=10.0,
             interval_seconds=0.02,
             message="evaluated agent process of job one never wrote session.jsonl",
         )
-        first_pid = int(wrote_session.read_text(encoding="utf-8"))
         component.cancel("one")
         fast.write_text("go\n", encoding="utf-8")
         component.submit(job(component, "two", start=start, previous="one"))
