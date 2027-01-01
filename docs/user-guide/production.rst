@@ -389,6 +389,10 @@ Stop all writers, then copy:
 - the directory of ``reef.recipe-sources``: a run reads its recipe from it in each round.
 
 Working copies and caches can be built again. A Tinker artifact also needs its remote checkpoint and service.
+On systems with file locking, the Git LFS cache keeps the two most recent snapshot checkouts and
+any still in use. Reading or publishing another snapshot removes older unused checkouts.
+Keep the materialized artifact or its local path while using the files, including during engine recovery.
+A later read can fetch the snapshot again from the repository. Windows keeps the checkouts.
 
 Upgrade from a Reef that wrote older formats
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

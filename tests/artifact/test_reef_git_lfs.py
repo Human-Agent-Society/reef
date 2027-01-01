@@ -4261,3 +4261,53 @@ def test_all_factory_ref_reads_bound_the_wait_for_a_silent_remote(tmp_path, monk
     assert not factory.has_archived_registration("demo")
     assert factory.persisted_registrations() == ()
     assert limits == [git_lfs.REGISTRATION_CHECK_TIMEOUT_SECONDS] * 3
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+def test_git_cache_reclaims_cold_weights_but_retains_live_adapter_paths(tmp_path):
+    remote = tmp_path / "artifacts.git"
+    cache = tmp_path / "reader-cache"
+    writer = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "writer", cache_dir=tmp_path / "published")
+    reader = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "reader", cache_dir=cache)
+    first = writer.register(root_tree(tmp_path / "first", {"adapter/model.bin": "weights"}), metadata={})
+    saved = reader.materialize(first).local_path / "adapter"
+    latest = first
+    records = []
+    for step in range(5):
+        latest = writer.publish(root_tree(tmp_path / str(step), {"model.bin": str(step)}), expected_parent=latest)
+        records.append(latest)
+        assert (reader.materialize(latest).local_path / "model.bin").read_text() == str(step)
+    # Serving retains the adapter subdirectory after the temporary Artifact goes out of scope.
+    assert (saved / "model.bin").read_text() == "weights"
+    assert not (cache / records[0].revision).exists()
+    assert not (tmp_path / "published" / records[0].revision).exists()
+    del saved
+    assert (reader.materialize(records[0]).local_path / "model.bin").read_text() == "0"
+    assert not (cache / first.revision).exists()
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+@settings(max_examples=24, deadline=None)
+@given(retain=st.lists(st.booleans(), min_size=3, max_size=12))
+def test_cache_reclamation_never_removes_a_live_view_or_stored_content(retain):
+    from reef.artifact.git_lfs_cache import pin_checkout, trim_checkouts
+
+    with TemporaryDirectory() as root:
+        cache = Path(root)
+        content = cache / ("b" * 40)
+        content.mkdir()
+        live = []
+        for index, keep in enumerate(retain):
+            entry = cache / (f"{index:040x}" + (".component" if index % 2 else ""))
+            entry.mkdir()
+            view = pin_checkout(entry)
+            assert view is not None
+            if keep:
+                live.append(view / "adapter")
+        del view
+        trim_checkouts(cache / ".checkouts")
+        assert content.is_dir()
+        assert all(path.parent.is_dir() for path in live)
+        assert sum(path.is_dir() for path in cache.iterdir()) <= 2 + len(live) + git_lfs_workspace.KEPT_UPLOADS

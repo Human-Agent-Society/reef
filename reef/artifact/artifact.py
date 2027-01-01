@@ -164,7 +164,8 @@ class Artifact:
             raise ValueError("content is the non-empty name of stored content, on an artifact with no local_path")
         self._ref = ref
         self._repository = repository
-        self._local_path = None if local_path is None else Path(local_path)
+        # A cache path can carry a checkout lease through component views.
+        self._local_path = local_path if local_path is None or isinstance(local_path, Path) else Path(local_path)
         self._content = content
         self._metadata = dict(metadata or {})
         stored_identity = self._metadata.pop(ARTIFACT_ID_METADATA_KEY, None)

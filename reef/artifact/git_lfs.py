@@ -19,6 +19,7 @@ from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
     ArtifactError,
+    ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactSourceError,
@@ -28,6 +29,7 @@ from reef.artifact.artifact import (
 from reef.artifact.backend import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles, StoredTree
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_client import GitClient
+from reef.artifact.git_lfs_cache import pin_checkout
 from reef.artifact.git_lfs_contents import (
     CONTENT_DIRECTORY,
     DISCARDED_SUFFIX,
@@ -347,9 +349,27 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             raise ArtifactNotFoundError(f"a snapshot's revision is a full commit ID, not {revision!r}")
         return self._workspace.cache_dir / f"{revision}{suffix}"
 
+    def checkout(
+        self,
+        destination: Path,
+        revision: str,
+        *,
+        component: str | None = None,
+        paths: tuple[str, ...] | None = None,
+    ) -> Path:
+        """Pin the installed checkout before exposing any file to a reader."""
+        while True:
+            self._workspace.cache_checkout(destination, revision, component=component, paths=paths)
+            try:
+                pinned = pin_checkout(destination)
+            except OSError as exc:
+                raise ArtifactMaterializationError(f"could not keep checkout of {revision}: {exc}") from exc
+            if pinned is not None:
+                return pinned
+
     def materialize(self, ref: SnapshotRef) -> Artifact:
         destination = self.checkout_path(ref.revision)
-        self._workspace.cache_checkout(destination, ref.revision)
+        destination = self.checkout(destination, ref.revision)
         return Artifact(ref, None, local_path=destination, metadata=materialized_metadata(destination))
 
     def materialize_component(self, ref: SnapshotRef, name: str) -> Artifact:
@@ -367,7 +387,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         if name not in manifest.entries:
             raise ArtifactNotFoundError(f"snapshot {ref.revision!r} binds no component {name!r}")
         destination = self.checkout_path(ref.revision, f".{name}")
-        self._workspace.cache_checkout(destination, ref.revision, component=name)
+        destination = self.checkout(destination, ref.revision, component=name)
         return Artifact(
             snapshot.ref,
             None,
@@ -400,7 +420,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         prefix = "" if component is None else f"{component}/"
         digest = hashlib.sha256("\0".join((prefix, *paths)).encode()).hexdigest()[:16]
         destination = self.checkout_path(ref.revision, f".files-{digest}")
-        self._workspace.cache_checkout(destination, ref.revision, component=component, paths=paths)
+        destination = self.checkout(destination, ref.revision, component=component, paths=paths)
         if manifest is None or component is None:
             return Artifact(snapshot.ref, None, local_path=destination, metadata=snapshot.storage_metadata)
         return Artifact(
@@ -610,6 +630,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 fsync_tree(tree, skip_files=linked_unreadable)
                 tree.rename(destination)
                 durable_files.fsync_dir(destination.parent)
+            pin_checkout(destination)
         except OSError:
             # Publication already succeeded. Materialization can fetch the snapshot later.
             return
