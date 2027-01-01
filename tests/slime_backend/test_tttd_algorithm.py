@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import math
 import sys
+from argparse import Namespace
 from dataclasses import replace
 from itertools import product
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -27,7 +30,7 @@ def test_tttd_requires_advantages_and_a_finite_positive_kl_coefficient() -> None
     # Include the smallest positive float and large finite coefficients as well as the paper default.
     coefficients = [None, True, -math.inf, -0.1, 0.0, math.nextafter(0.0, 1.0), 0.1, 0.2, 1e100, math.inf, math.nan]
     for coefficient in coefficients:
-        args = SimpleNamespace(compute_advantages_and_returns=True, kl_coef=coefficient)
+        args = Namespace(compute_advantages_and_returns=True, kl_coef=coefficient)
         if type(coefficient) is float and 0 < coefficient < math.inf:
             tttd.validate_specific_args(args, "reef.recipe=tttd")
             args.compute_advantages_and_returns = False
@@ -44,7 +47,7 @@ def test_tttd_custom_loss_uses_rollout_log_probs_without_clipping(monkeypatch) -
     from reef.train.slime_backend.objectives.tttd.worker import tttd_loss
 
     module_name = "slime.backends.megatron_utils.loss"
-    fake_loss_module = ModuleType(module_name)
+    fake_loss_module = SimpleNamespace()
     fake_loss_module.get_log_probs_and_entropy = lambda logits, **_: (
         torch.empty(0),
         {"log_probs": [logits.reshape(-1)]},
@@ -67,7 +70,7 @@ def test_tttd_custom_loss_uses_rollout_log_probs_without_clipping(monkeypatch) -
             "loss_masks": [torch.tensor(mask)],
             "step_global_batch_size": denominator,
         }
-        loss, metrics = tttd_loss(SimpleNamespace(use_rollout_logprobs=False), batch, logits, torch.mean)
+        loss, metrics = tttd_loss(Namespace(use_rollout_logprobs=False), batch, logits, torch.mean)
         assert loss.item() / denominator == pytest.approx(sum(expected))
         assert metrics["importance_ratio"].item() == pytest.approx(sum(ratios) / len(ratios))
         loss.backward()
@@ -79,14 +82,13 @@ def test_tttd_frozen_base_kl_executes_and_centers_masked_tokens(monkeypatch) -> 
     torch = pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.tttd.worker import tttd_advantages
 
-    core = ModuleType("megatron.core")
+    core = SimpleNamespace()
     core.mpu = SimpleNamespace(
         get_context_parallel_world_size=lambda: 1,
         is_pipeline_last_stage=lambda: True,
         get_data_parallel_group=lambda: None,
     )
-    megatron = ModuleType("megatron")
-    megatron.core = core
+    megatron = SimpleNamespace(core=core)
     monkeypatch.setitem(sys.modules, "megatron", megatron)
     monkeypatch.setitem(sys.modules, "megatron.core", core)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 1)
@@ -98,7 +100,7 @@ def test_tttd_frozen_base_kl_executes_and_centers_masked_tokens(monkeypatch) -> 
             "ref_log_probs": [torch.tensor([-0.4, -0.1]), torch.tensor([-0.2])],
             "loss_masks": [torch.tensor(mask[:2]), torch.tensor(mask[2:])],
         }
-        args = SimpleNamespace(kl_coef=0.1)
+        args = Namespace(kl_coef=0.1)
         if not any(mask):
             with pytest.raises(ValueError, match="empty loss mask"):
                 tttd_advantages(args, data)
@@ -114,19 +116,30 @@ def test_tttd_frozen_base_kl_executes_and_centers_masked_tokens(monkeypatch) -> 
         assert torch.cat(data["advantages"]).tolist() == pytest.approx(expected)
 
 
-@pytest.mark.unit
-def test_slime_tttd_rejects_malformed_segments_and_mismatched_rewards() -> None:
-    seg0 = replace(policy_trajectory("a", (5, 1), (1,), (-0.1,), 1.0), group_id="g").with_training(
-        segment={"index": 0, "count": 2}
-    )
-    seg1_wrong_reward = replace(policy_trajectory("a", (5, 1), (1,), (-0.1,), 0.0), group_id="g").with_training(
-        segment={"index": 1, "count": 2}
-    )
-    other = replace(policy_trajectory("b", (5, 1), (1,), (-0.1,), 0.0), group_id="g")
-    third = replace(policy_trajectory("c", (5, 1), (1,), (-0.1,), 0.0), group_id="g")
-    with pytest.raises(ValueError, match="share the same reward"):
-        prepare_slime_job(
-            JobData("bad-reward", (seg0, seg1_wrong_reward, other, third)), TTTD, {}, StepScheduling(), step_size=8
+@pytest.mark.property
+@settings(deadline=None, max_examples=20)
+@given(st.integers(2, 8), st.integers(1, 99), st.integers(1, 40))
+@example(2, 1, 1)
+def test_segmented_tttd_preserves_advantages_or_rejects_the_first_invalid_row(count, offset, reward):
+    def row(name, score):
+        return replace(policy_trajectory(name, (5, 1), (1,), (-0.1,), float(score)), group_id="g")
+
+    def prepare(rows):
+        return prepare_slime_job(
+            JobData("segments", (*rows, row("b", 0), row("c", 0))), TTTD, {}, StepScheduling(), step_size=8
         )
-    with pytest.raises(ValueError, match="expected segment 1 of 2"):
-        prepare_slime_job(JobData("bad-run", (seg0, other, third)), TTTD, {}, StepScheduling(), step_size=8)
+
+    winner = row("a", reward)
+    parts = [winner.with_training(segment={"index": i, "count": count}) for i in range(count)]
+    uncut = prepare([winner]).payload
+    split = prepare(parts).payload
+    assert uncut is not None and split is not None
+    first, *others = uncut["advantages"]
+    assert split["advantages"] == [first] * count + others
+    index = 1 + (offset - 1) % (count - 1)
+    altered = parts.copy()
+    altered[index] = row("a", 0).with_training(segment={"index": index, "count": count})
+    with pytest.raises(ValueError, match="share the same reward"):
+        prepare(altered)
+    with pytest.raises(ValueError, match=f"expected segment {index} of {count}"):
+        prepare(parts[:index] + parts[index + 1 :])

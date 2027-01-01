@@ -136,22 +136,27 @@ def test_distill_importance_weights_select_the_reference_per_row(recorded, level
     assert metrics["distill_is_weight"].item() == pytest.approx(sum(expected))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("level", ["token", "sequence"])
-def test_mixed_sampler_gradients_match_an_explicit_per_row_reference(monkeypatch, level):
+@pytest.mark.property
+def test_mixed_sampler_gradients_match_an_explicit_per_row_reference(monkeypatch):
     install_cpu_batch_adapters(monkeypatch)
-    config = SdftSettings(importance_sampling_cap=2.0, importance_sampling_level=level)
-    args, batch = loss_inputs(config, rollout_log_probs=True)
-    recorded = batch["log_probs"][0] - 1.0
-    mixed = {
-        **batch,
-        "distill_sampler_present": [True, False],
-        "distill_sampler_log_probs": [recorded, torch.zeros_like(batch["log_probs"][1])],
-    }
-    complete = {**batch, "rollout_log_probs": [recorded, batch["log_probs"][1]]}
-    assert_same_loss(
-        loss_and_gradient(worker.sdft_loss, args, mixed), loss_and_gradient(worker.sdft_loss, args, complete)
-    )
+    for level in ("token", "sequence"):
+        config = SdftSettings(importance_sampling_cap=2.0, importance_sampling_level=level)
+        args, batch = loss_inputs(config, rollout_log_probs=True)
+        for index in (0, 1):
+            for offset in (-1.0, 0.25, 1.0):
+                reference = list(batch["log_probs"])
+                reference[index] = reference[index] - offset
+                expected = loss_and_gradient(worker.sdft_loss, args, {**batch, "rollout_log_probs": reference})
+                # The placeholder in an unrecorded row must have no influence on loss or gradient.
+                for fill in (0.0, -90.0):
+                    mixed = {
+                        **batch,
+                        "distill_sampler_present": [index == 0, index == 1],
+                        "distill_sampler_log_probs": [
+                            row if i == index else torch.full_like(row, fill) for i, row in enumerate(reference)
+                        ],
+                    }
+                    assert_same_loss(loss_and_gradient(worker.sdft_loss, args, mixed), expected)
 
 
 @pytest.mark.integration

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from argparse import Namespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
+from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftSettings
@@ -34,7 +37,7 @@ TOOLS = [
 ]
 
 
-def demonstrated_batch() -> JobData:
+def demonstrated_batch(reply: str) -> JobData:
     """A job of one recorded call with the teacher request that holds a demonstration, as the round script of the
     ``sdft`` recipe directory writes it."""
     question = {"role": "user", "content": QUESTION}
@@ -42,16 +45,20 @@ def demonstrated_batch() -> JobData:
         "i1",
         messages=[question],
         tools=TOOLS,
-        response={"choices": [{"message": {"role": "assistant", "content": REPLY}}]},
+        response={"choices": [{"message": {"role": "assistant", "content": reply}}]},
     )
     demonstrated = {"role": "user", "content": f"{QUESTION}\n\nAn example: 100 degrees Celsius."}
     teacher = TeacherRequest([demonstrated], tools=TOOLS)
     return JobData("science:data:1", (make_trajectory((call,), 0.0).with_metadata(teacher=teacher.as_json()),))
 
 
-@pytest.mark.unit
-def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> None:
-    batch = demonstrated_batch()
+@pytest.mark.property
+@settings(deadline=None, max_examples=20)
+@given(st.text(alphabet="aé⭐9 ?.!\n", min_size=1, max_size=32))
+@example(REPLY)
+def test_sdft_demonstrations_retain_the_exact_policy_reply_after_worker_unpacking(reply: str) -> None:
+    batch = demonstrated_batch(reply)
+    assert isinstance(batch.samples[0], TrajectorySample)
     teacher = TeacherRequest.of_sample(batch.samples[0])
     assert teacher is not None and teacher.messages is not None
 
@@ -59,9 +66,13 @@ def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> N
     rendered, left_out = rendered_job_data(batch, template)
     assert left_out == ()
     (sample,) = rendered.samples
+    assert isinstance(sample, TrajectorySample)
     tokens, loss_mask, teacher_tokens = (sample.training[key] for key in ("tokens", "loss_mask", "teacher_tokens"))
+    reply_ids = [100 + ord(character) for character in reply]
+    assert tokens == [8, 2, *(100 + ord(character) for character in QUESTION), 9, *reply_ids]
+    assert loss_mask == [1] * len(reply)
     # The teacher reads the demonstration prompt, then the student's reply tokens verbatim.
-    assert teacher_tokens == [*template.render(teacher.messages, TOOLS, prompt=True), *tokens[-len(loss_mask) :]]
+    assert teacher_tokens == [*template.render(teacher.messages, TOOLS, prompt=True), *reply_ids]
 
     prepared = prepare_slime_job(rendered, SDFT, {}, StepScheduling(), step_size=1)
     payload = prepared.payload
@@ -74,7 +85,7 @@ def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> N
     data = to_slime_rollout_data(payload, resolve_loss_family(SDFT))
     assert data["loss"] == "sdft"
     assert data["tokens"] == [tokens]
-    assert data["response_lengths"] == [len(REPLY)]
+    assert data["response_lengths"] == [len(reply)]
     assert "rollout_log_probs" not in data
     assert data["teacher_tokens"] == [teacher_tokens]
     # Every SDFT sample weighs the same in the step's mean.
@@ -100,7 +111,7 @@ def test_sdft_driver_options_travel_from_argv_onto_args() -> None:
         divergence="reverse", importance_sampling_cap=0.0, skip_response_tokens=3, teacher_update_rate=1.0
     )
     assert remaining == ["--lr=1"]
-    args = SimpleNamespace()
+    args = Namespace()
     family.apply_driver_options(args, settings)
     assert args.loss_family == "sdft"
     # The base stamps the settings under distill_* names, whatever the family's prefix.

@@ -183,23 +183,40 @@ def chat(endpoint, **sampling: object):
         return json.loads(response.read())
 
 
-@pytest.mark.unit
-def test_the_rollout_chat_records_the_sampler_head_at_temperature_one_only():
+@pytest.mark.integration
+def test_untruncated_sampler_heads_survive_http_capture_and_score_centering():
     sampler = TopkSampler()
     with ChatEndpoint(
         SamplerChat(sampler, None, model=MODEL, runtime_load_id="tinker:base", topk_logprobs=2)
     ) as endpoint:
         endpoint.captures.open("r1")
-        completion = chat(endpoint, temperature=1.0)
-        with pytest.raises(urllib.error.HTTPError) as refused:
-            chat(endpoint, temperature=0.7)
+        first = chat(endpoint, temperature=1.0, top_p=1.0, top_k=-1)
+        for options in ({"temperature": 0.7}, {"top_p": 0.9}, {"top_k": 2}):
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                chat(endpoint, **options)
+            assert refused.value.code == 400
+        retry = chat(endpoint)
+        captures = endpoint.captures.close("r1")
 
-    captures = endpoint.captures.close("r1")
-    assert list(captures) == [completion["id"]] and "training" not in completion
-    training = captures[completion["id"]]
-    assert sampler.widths == [2]
-    assert (training["topk_indices"], training["topk_log_probs"]) == ([[7, 3]], [[-0.1, -2.5]])
-    assert refused.value.code == 400
+    assert list(captures) == [first["id"], retry["id"]]
+    assert sampler.widths == [2, 2]
+    for response in (first, retry):
+        assert "training" not in response
+        training = captures[response["id"]]
+        assert (training["topk_indices"], training["topk_log_probs"]) == ([[7, 3]], [[-0.1, -2.5]])
+        assert training["runtime_load_id"] == "tinker:base"
+        assert training["response_message"] == response["choices"][0]["message"]
+    batch = prepare(
+        "group_mean_baseline",
+        trajectory(reward=1.0, **captures[first["id"]]),
+        trajectory(reward=0.0, **captures[retry["id"]]),
+    )
+    (winner, loser) = batch.steps[0]
+    a, b = batch.loss.inputs([winner, loser], [], kl_coef=0.0)
+    assert a["advantages"][-1] == -b["advantages"][-1] == 0.5
+    for row in (a, b):
+        assert row["sampler_topk_token_ids"].rows[-1] == (7, 3)
+        assert row["sampler_topk_logprobs"].rows[-1] == (-0.1, -2.5)
 
 
 @pytest.mark.property
