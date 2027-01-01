@@ -80,9 +80,11 @@ Before requesting review for Python changes, run:
    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
      .venv/bin/python -m pytest tests/ -n 8
 
-The full suite needs the training packages, but no GPU. CI installs a CPU build of torch, Ray, and Slime without its
-dependencies. For the same environment, follow the install steps of the job ``test-suites`` in the
-`CI workflow <https://github.com/Human-Agent-Society/reef/blob/main/.github/workflows/ci.yml>`__.
+The full suite runs on CPU. Install CPU Torch before PEFT and Tinker so they reuse it. The source suite also needs
+Ray, Slime without its GPU dependencies, and the SDKs used by the offline tests. Follow the install steps of
+``test-suites`` in the `CI workflow <https://github.com/Human-Agent-Society/reef/blob/main/.github/workflows/ci.yml>`__.
+Run the Qwen3.5 vision checks in the separate environment shown there. Their Transformers version needs older
+versions of Hugging Face Hub and Tokenizers.
 
 Generated pages
 ---------------
