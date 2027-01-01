@@ -1402,23 +1402,28 @@ def test_strict_control_rejects_legacy_work_before_it_changes_the_queue(dispatch
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@given(st.booleans(), st.one_of(st.none(), st.binary(min_size=32, max_size=32).map(bytes.hex)))
-def test_strict_workers_never_read_a_legacy_task_by_name(stored, digest):
+@pytest.mark.property
+@given(versions=st.lists(st.binary(min_size=32, max_size=32).map(bytes.hex), min_size=2, max_size=5, unique=True))
+def test_strict_template_and_trial_reads_keep_each_pin_across_missing_and_repeated_versions(versions):
     seen = []
 
     def lookup(scenario, name, version, *, stored=False):
         seen.append((scenario, name, version, stored))
-        return Path("task")
+        return Path("stored" if stored else "trial") / version
 
     candidates = SimpleNamespace(candidate_task_for_digest=lookup)
     worker = LocalCandidateEndpoints(candidates, require_pinned_inputs=True)
-    rollout = SimpleNamespace(scenario="s", task_name="task", task_digest=digest)
-    read = worker.stored_task_version if stored else worker.task_version
-    if digest is None:
-        with pytest.raises(ItemFailedError, match="new evaluation"):
-            read(rollout)
-        assert not seen
-    else:
-        assert read(rollout) == (Path("task"), digest)
-        assert seen == [("s", "task", digest, stored)]
+    expected = []
+    for digest in (None, *versions, None, versions[0]):
+        rollout = SimpleNamespace(scenario="s", task_name="task", task_digest=digest)
+        for stored, read, folder in (
+            (True, worker.stored_task_version, "stored"),
+            (False, worker.task_version, "trial"),
+        ):
+            if digest is None:
+                with pytest.raises(ItemFailedError, match="new evaluation"):
+                    read(rollout)
+            else:
+                assert read(rollout) == (Path(folder) / digest, digest)
+                expected.append(("s", "task", digest, stored))
+            assert seen == expected
