@@ -15,14 +15,10 @@ from hypothesis import strategies as st
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, ChatBackend, answer_chunks, chunk
 
+from reef.core.chat_requests import BILLING_HEADER, strip_billing_header_blocks
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.inference import dialects
-from reef.inference.anthropic import (
-    BILLING_HEADER,
-    LOCAL_THINKING_SIGNATURE,
-    anthropic_request,
-    strip_billing_header_blocks,
-)
+from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, anthropic_request
 from reef.inference.chat import response_json_schema
 from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import (
@@ -167,7 +163,11 @@ def test_the_items_of_a_streamed_response_go_back_as_the_next_turn():
     started = next(event["item"] for event in events if event["type"] == "response.output_item.added")
     assert (started["type"], started["summary"]) == ("reasoning", [])
     items = [event["item"] for event in events if event["type"] == "response.output_item.done"]
-    assert sorted(item["type"] for item in items) == ["custom_tool_call", "function_call", "message", "reasoning"]
+    assert [item["type"] for item in items] == ["reasoning", "message", "function_call", "custom_tool_call"]
+    assert [event["output_index"] for event in events if event["type"] == "response.output_item.done"] == list(
+        range(4)
+    )
+    assert [item["type"] for item in items] == [item["type"] for item in events[-1]["response"]["output"]]
     reasoning = events[-1]["response"]["output"][0]
     assert reasoning["type"] == "reasoning" and reasoning["summary"][0]["text"] == "let me think"
 
@@ -960,3 +960,19 @@ def test_buffered_and_streamed_thinking_have_the_same_single_signature_per_block
 
     last = {"type": "text", "text": "ok"}
     assert call.reply({"content": [*content, last]}, {})["content"] == [*expected, last]
+
+
+@given(st.permutations(range(4)))
+def test_output_completions_form_an_ordered_prefix_even_when_tools_finish_first(order):
+    call = dialects.ResponsesCall(ChatBackend(), RESPONSES_BODY, model_name=None)
+    done = []
+    for index in order:
+
+        class Finished:
+            def model_dump(self, index=index, **kwargs):
+                return {"type": "response.output_item.done", "item": {"type": "message"}, "output_index": index}
+
+        done.extend(json.loads(frame_data(frame)) for frame in call.event_frames(Finished(), {}))
+        assert [event["output_index"] for event in done] == list(range(len(done)))
+        assert [event["sequence_number"] for event in done] == list(range(len(done)))
+    assert len(done) == len(order)

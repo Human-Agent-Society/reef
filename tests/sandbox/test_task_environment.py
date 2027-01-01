@@ -31,6 +31,7 @@ from reef.execution.sandbox.process import (
     SandboxRequestError,
 )
 from reef.execution.sandbox.task_environment import (
+    HARBOR_DOCKER_ENVIRONMENT,
     HARBOR_E2B_ENVIRONMENT,
     HARBOR_MODAL_ENVIRONMENT,
     checked_task_environment,
@@ -115,7 +116,10 @@ def test_cloud_defaults_and_the_lifetime_cap_agree_for_numeric_and_text_override
         for agent in (limits, as_text):
             assert environment_config("modal", root, agent) == {**MODAL_CONFIG, **expected}
             assert environment_config("e2b", root, agent) == {**E2B_CONFIG, **expected}
-            assert environment_config("docker", root, agent) == {"type": "docker"}
+            assert environment_config("docker", root, agent) == {
+                "type": "docker",
+                "import_path": HARBOR_DOCKER_ENVIRONMENT,
+            }
         if not override and not setup:
             for kind in ("modal", "e2b"):
                 assert environment_config(kind, root) == environment_config(kind, root, limits)
@@ -1217,3 +1221,44 @@ def test_separate_verifier_sharing_environment_dir_with_different_resources_buil
     assert built[task_alias] == (2, 4096)
     other_aliases = [alias for alias in built if alias != task_alias]
     assert len(other_aliases) == 1 and built[other_aliases[0]] == (4, 8192)
+
+
+@pytest.mark.parametrize("compose", [None, "task", "run"])
+@pytest.mark.parametrize("prebuilt", [False, True])
+def test_only_default_docker_trials_get_an_init_process(
+    monkeypatch, tmp_path: Path, compose: str | None, prebuilt: bool
+) -> None:
+    import yaml
+    from harbor.environments.docker.docker import DockerEnvironment
+    from harbor.environments.factory import EnvironmentFactory
+    from harbor.models.environment_type import EnvironmentType
+    from harbor.models.task.config import EnvironmentConfig
+    from harbor.models.trial.paths import TrialPaths
+
+    project = tmp_path / "docker-compose.yaml"
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    extra = tmp_path / "extra.yaml"
+    if compose:
+        (project if compose == "task" else extra).write_text("services:\n  main: {}\n")
+    config = environment_config("docker", tmp_path)
+    provider = EnvironmentFactory.get_environment_class(EnvironmentType.DOCKER, config["import_path"])
+    env = provider(
+        environment_dir=tmp_path,
+        environment_name="test",
+        session_id="trial",
+        trial_paths=TrialPaths(tmp_path),
+        task_env_config=EnvironmentConfig(),
+        extra_docker_compose=[extra] if compose == "run" else [],
+    )
+    paths = []
+
+    async def start(self, force_build):
+        monkeypatch.setattr(self, "_use_prebuilt", not force_build)
+        paths.extend(self._docker_compose_paths)
+
+    monkeypatch.setattr(DockerEnvironment, "start", start)
+    asyncio.run(env.start(force_build=not prebuilt))
+    assert env._uses_compose == bool(compose)
+    assert [yaml.safe_load(path.read_text()) for path in paths if path.name == "docker-init.yaml"] == (
+        [] if compose else [{"services": {"main": {"init": True}}}]
+    )

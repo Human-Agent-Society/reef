@@ -1085,6 +1085,9 @@ def test_journal_write_failures_never_reopen(
         assert state["pending"]["phase"] == "publishing" and "control:activate" in case.actions
         assert case.controller.snapshot_version == case.control.snapshot_version != case.startup_version
         case.control.active_requests = 1
+        case.controller.policy = replace(
+            case.controller.policy, drain_timeout_seconds=0, finalization_timeout_seconds=5
+        )
         case.controller.drain(recovery=False)
         assert "control:close" in case.actions
         assert case.control.active_requests == 0 and case.control.forced_requests == 1

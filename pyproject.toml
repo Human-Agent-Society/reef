@@ -143,6 +143,7 @@ include = ["reef", "reef.*"]
 
 [tool.setuptools.package-data]
 reef = [
+    "execution/sandbox/docker-init.yaml",
     "harness/adapters/*/adapter.yaml",
     "harness/adapters/pi/mcp.ts",
     "harness/adapters/codex/default_instructions.md",

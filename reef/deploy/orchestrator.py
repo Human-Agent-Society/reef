@@ -16,6 +16,7 @@ import socket
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -340,18 +341,25 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     from aiohttp import web
 
     from reef.deploy.server.services import build_service_app
+    from reef.execution.sandbox.task_environment import service_trial_sandboxes
 
     log_status(f"service: {service}")
-    try:
-        app = build_service_app(service, settings)
-    except RuntimeConfigError:
-        raise
-    except ValueError as exc:
-        raise DeployConfigError(str(exc)) from exc
-    if loaded.listener is not None:
-        web.run_app(app, sock=loaded.listener, handler_cancellation=True)
-    else:
-        web.run_app(app, host=settings.host, port=settings.port, handler_cancellation=True)
+    trials = (
+        service_trial_sandboxes(settings.task_sandbox_provider, Path(settings.artifact_work_dir))
+        if service == "evaluation"
+        else nullcontext()
+    )
+    with trials:
+        try:
+            app = build_service_app(service, settings)
+        except RuntimeConfigError:
+            raise
+        except ValueError as exc:
+            raise DeployConfigError(str(exc)) from exc
+        if loaded.listener is not None:
+            web.run_app(app, sock=loaded.listener, handler_cancellation=True)
+        else:
+            web.run_app(app, host=settings.host, port=settings.port, handler_cancellation=True)
     return 0
 
 
@@ -612,6 +620,7 @@ def run_service(config_path: str | Path | None = None) -> int:
     raise_open_file_limit()
     settings = service_config_from_mapping(load_config(selected_config))
     from reef.deploy.server.startup import build_app
+    from reef.execution.sandbox.task_environment import service_trial_sandboxes
     from reef.routing.lifecycle import LifecycleSettings
 
     control_file = os.environ.get("REEF_ROUTING_CONTROL_FILE")
@@ -620,30 +629,31 @@ def run_service(config_path: str | Path | None = None) -> int:
         raise ValueError("a managed Reef server requires its orchestrator control file")
     # Inherited when reef serve bound the port for reef.port 0; reef.port in REEF_CONFIG names the bound port.
     listener = inherited_listener(os.environ)
-    app = build_app(settings, lifecycle=lifecycle)
-    from aiohttp import web
+    with service_trial_sandboxes(settings.task_sandbox_provider, Path(settings.artifact_work_dir)):
+        app = build_app(settings, lifecycle=lifecycle)
+        from aiohttp import web
 
-    if lifecycle is None:
-        if listener is not None:
-            web.run_app(app, sock=listener, handler_cancellation=True)
-        else:
-            web.run_app(app, host=settings.host, port=settings.port, handler_cancellation=True)
-        return 0
-    import asyncio
+        if lifecycle is None:
+            if listener is not None:
+                web.run_app(app, sock=listener, handler_cancellation=True)
+            else:
+                web.run_app(app, host=settings.host, port=settings.port, handler_cancellation=True)
+            return 0
+        import asyncio
 
-    from reef.control.api.app import CONTROL_APPLICATION
-    from reef.routing.lifecycle_app import serve_managed
+        from reef.control.api.app import CONTROL_APPLICATION
+        from reef.routing.lifecycle_app import serve_managed
 
-    # Private control on its Unix socket first, then the public listener; requests cancel on disconnect.
-    asyncio.run(
-        serve_managed(
-            app,
-            app[CONTROL_APPLICATION],
-            host=settings.host,
-            port=settings.port,
-            listener=listener,
-            control_socket=Path(lifecycle.control_socket),
-            shutdown_timeout_seconds=settings.routing_deployment.finalization_timeout_seconds,
+        # Private control on its Unix socket first, then the public listener; requests cancel on disconnect.
+        asyncio.run(
+            serve_managed(
+                app,
+                app[CONTROL_APPLICATION],
+                host=settings.host,
+                port=settings.port,
+                listener=listener,
+                control_socket=Path(lifecycle.control_socket),
+                shutdown_timeout_seconds=settings.routing_deployment.finalization_timeout_seconds,
+            )
         )
-    )
     return 0

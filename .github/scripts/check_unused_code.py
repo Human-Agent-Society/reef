@@ -66,9 +66,6 @@ ALLOWED = {
     "reef/storage/sql/coordination/served_models.py:SQLServedModels.schedule_stop": (
         "the SQL implementation of ServedModelsWriter.schedule_stop"
     ),
-    "reef/execution/sandbox/e2b/trial.py:reap_trial_sandboxes": (
-        "issue #2165: a service start stops the trial sandboxes that its previous process left"
-    ),
     "reef/control/artifacts.py:ArtifactOperations.serving_artifacts": (
         "a service that embeds the control application reads it (#2617); no route of Reef does"
     ),

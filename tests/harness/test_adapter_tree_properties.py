@@ -212,3 +212,25 @@ def test_native_loader_reads_the_last_module_level_declaration_without_import(na
         declaration = tool_from_source(path).declaration()
     assert declaration["function"]["name"] == name
     assert declaration["function"]["description"] == description
+
+
+@settings(deadline=None)
+@given(st.sampled_from(["input", "tools", "output"]), st.sampled_from([None, 1, "bad"]))
+def test_one_non_object_responses_item_keeps_independent_python_session_documents(field, item):
+    """Imported JSONL bypasses serving validation. Preserve the native projection of malformed calls."""
+
+    def call(name):
+        answer = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": name}]}
+        return {"input": [{"role": "user", "content": f"Read {name}"}], "response": {"output": [answer]}}
+
+    names = ("first", "middle", "last")
+    calls = [call(name) for name in names]
+    middle = calls[1]["response"] if field == "output" else calls[1]
+    middle.setdefault(field, []).append(item)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "session.jsonl").write_text("".join(json.dumps(c) + "\n" for c in calls))
+        documents = reader_for("python-jsonl").to_atif(root)
+    assert [[step["message"] for step in document["steps"]] for document in documents] == [
+        [f"Read {name}", name] for name in names
+    ]

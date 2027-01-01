@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.trajectory.payloads import (
     ANTHROPIC,
     OPENAI_CHAT,
@@ -279,7 +280,12 @@ def atif_entries(payload: Mapping[str, Any], shape: CallShape, start: int = 0) -
     entries: list[list[dict[str, Any]]] = []
     for index in range(start, len(values)):
         if index == 0 and shape.system_field is not None:
-            entries.append(system_entry(values[0]))
+            # Only the stable prompt belongs to the prefix shared by descendants. A changing billing
+            # header belongs to its own call, even when the next call has no header.
+            system = values[0]
+            if shape.provider == ANTHROPIC and isinstance(system, list):
+                system = strip_billing_header_blocks(system)
+            entries.append(system_entry(system))
         else:
             entries.append(message_entry(values[index], shape.provider, copied=True))
     return entries
@@ -297,6 +303,10 @@ def atif_reply(
             if key not in (shape.message_field, shape.system_field, "tools", "response")
         }
     }
+    # The prefix index treats "ab" and separate "a", "b" blocks as equal. Either
+    # spelling can follow a billing header, and the engine renders them differently.
+    if shape.provider == ANTHROPIC and shape.system_field is not None:
+        call["request"][shape.system_field] = payload[shape.system_field]
     if "response" in payload:
         response = payload["response"]
         messages = reply_messages(response) or []
@@ -332,7 +342,8 @@ def provider_payload(call: AtifCall) -> dict[str, Any]:
     payload: dict[str, Any] = dict(call.call.get("request", {}))
     if shape.system_field is not None:
         first = entries.pop(0)
-        payload[shape.system_field] = patched(system_value(without_patch(first[0])), element_patch(first[0]))
+        if shape.system_field not in payload:
+            payload[shape.system_field] = patched(system_value(without_patch(first[0])), element_patch(first[0]))
     payload[shape.message_field] = [provider_message(entry, shape.provider) for entry in entries]
     if shape.has_tools:
         payload["tools"] = provider_tools(call.agent or {}, shape.provider)
