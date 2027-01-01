@@ -17,7 +17,11 @@ from reef.core.training_jobs import JobStatus
 from reef.train.component import TrainingComponent
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor
-from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
+from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    CheckpointStorage,
+    RetentionSettings,
+    write_hf_export_marker,
+)
 
 
 class FakeTrainGroup:
@@ -47,6 +51,7 @@ class FakeTrainGroup:
         self.release_error = release_error
         self.train_calls: list[tuple[int, Any]] = []
         self.saved: list[tuple[int, bool]] = []
+        self.hf_exports: list[int] = []
         self.train_result: list[Any] = [{"train/loss": 0.5}]
         self.events: list[str] = []
         self.train_parallel_config = {"dp_size": 1}
@@ -70,13 +75,23 @@ class FakeTrainGroup:
             (self.megatron_root / "latest_checkpointed_iteration.txt").write_text(str(rollout_id))
         if self.hf_template is None:
             return
+        self.write_hf_export(rollout_id)
+
+    def export_hf(self, rollout_id: int) -> None:
+        self.hf_exports.append(rollout_id)
+        if self.hf_template is None:
+            return
+        self.write_hf_export(rollout_id)
+
+    def write_hf_export(self, rollout_id: int) -> None:
         checkpoint = Path(self.hf_template.format(rollout_id=rollout_id))
-        checkpoint.mkdir(parents=True)
+        checkpoint.mkdir(parents=True, exist_ok=True)
         if self.lora:
             (checkpoint / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8}))
             (checkpoint / "adapter_model.safetensors").write_text(f"adapter-{rollout_id}")
         else:
             (checkpoint / "model.safetensors").write_text(f"weights-{rollout_id}")
+        write_hf_export_marker(checkpoint, rollout_id)
 
     def release(self) -> None:
         self.events.append("release")

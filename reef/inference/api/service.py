@@ -94,6 +94,7 @@ from reef.core.http.wire import (
     RECORD_HEADER,
     SESSION_KEY_HEADER,
     HeaderError,
+    decode_header_value,
     parse_request_headers,
 )
 from reef.core.serving import ServedArtifact
@@ -266,7 +267,8 @@ class InferenceReplica:
             raise ValueError(str(exc)) from exc
         payload = await read_object(request)
         # A request without the header, or with an empty one, has no session key.
-        session_key = request.headers.get(SESSION_KEY_HEADER) or None
+        raw_session_key = request.headers.get(SESSION_KEY_HEADER)
+        session_key = decode_header_value(raw_session_key) if raw_session_key else None
         binding_id = request.headers.get(BINDING_HEADER)
         attempt_id = request.headers.get(ATTEMPT_HEADER)
         strict = single_attempt

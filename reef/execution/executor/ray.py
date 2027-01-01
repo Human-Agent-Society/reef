@@ -102,8 +102,14 @@ class RayExecutor(SubmittingExecutor):
         try:
             self._runtime_lease = acquire_ray_runtime()
             for spec in self.config.workers:
-                actor_class = ray.remote(resolve_class(spec.worker_cls))
                 options = actor_options(self.config, spec)
+                concurrency_groups = options.pop("concurrency_groups", None)
+                worker_cls = resolve_class(spec.worker_cls)
+                actor_class = (
+                    ray.remote(worker_cls)
+                    if concurrency_groups is None
+                    else ray.remote(concurrency_groups=concurrency_groups)(worker_cls)
+                )
                 workers.append(actor_class.options(**options).remote(*spec.args, **dict(spec.kwargs)))
             self._workers = tuple(workers)
             # Actor constructors run asynchronously. Readiness makes constructor
@@ -200,13 +206,35 @@ class RayExecutor(SubmittingExecutor):
         return RayExecutorFuture(reference, timeout=timeout, failure_state=self._failure_state, rank=rank)
 
     def _submit_all(
-        self, method: str, args: tuple[Any, ...], kwargs: dict[str, Any], timeout: float | None
+        self,
+        method: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        timeout: float | None,
+        *,
+        concurrency_group: str | None = None,
     ) -> ExecutorFuture:
-        references = [getattr(worker, method).remote(*args, **kwargs) for worker in self._workers]
+        references = []
+        for worker in self._workers:
+            actor_method = getattr(worker, method)
+            if concurrency_group is not None:
+                actor_method = actor_method.options(concurrency_group=concurrency_group)
+            references.append(actor_method.remote(*args, **kwargs))
         return RayExecutorFuture(references, timeout=timeout, failure_state=self._failure_state)
 
     def check_health(self, timeout: float | None = None) -> None:
         self.collective_rpc("__ray_ready__", timeout=timeout)
+
+    def collective_rpc_in_group(
+        self,
+        method: str,
+        concurrency_group: str,
+        *,
+        timeout: float | None = None,
+    ) -> list[Any]:
+        """Invoke ``method`` on all workers inside ``concurrency_group`` and wait for results."""
+        self._ensure_open()
+        return self._submit_all(method, (), {}, timeout, concurrency_group=concurrency_group).result()
 
     def shutdown(self) -> None:
         with self._monitor_lock:

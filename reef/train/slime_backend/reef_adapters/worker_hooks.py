@@ -116,6 +116,7 @@ def initialize_megatron_objective(args) -> None:
     resolve_objective_paths(args)
     _install_external_batch_keys(args)
     _install_step_batch_size()
+    install_response_only_logits_hooks(args)
     _install_metric_capture()
     _install_rollout_logging()
     _install_critic_metrics(args)
@@ -143,6 +144,15 @@ def _install_external_batch_keys(args) -> None:
     marked_get_batch: Any = get_batch
     marked_get_batch._reef_external_keys = True
     model.get_batch = get_batch
+
+
+def install_response_only_logits_hooks(args) -> None:
+    """Install Slime wrappers that select response-only logits before the LM head."""
+    from reef.train.slime_backend.reef_adapters.megatron.response_logits import (
+        install_response_only_logits_hooks as install_hooks,
+    )
+
+    install_hooks(args)
 
 
 def _install_step_batch_size() -> None:

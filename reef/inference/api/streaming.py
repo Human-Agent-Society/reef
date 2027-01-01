@@ -11,6 +11,7 @@ from aiohttp import web
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
+from reef.core.http.wire import decode_header_value
 from reef.inference.chat_streaming import (
     CHECKED_FRAME_BYTES,
     is_error_event,
@@ -133,12 +134,13 @@ def stream_record(
     error: str | None = None,
     aggregated_text: str | object | None = UNSET_AGGREGATED_TEXT,
 ) -> dict[str, Any]:
+    decoded_headers = {decode_header_value(name): decode_header_value(value) for name, value in stream.headers.items()}
     record_response = stream.record_response
     if record_response is not None:
         captured_response = dict(record_response)
         captured_response["stream_delivery"] = {
             "status": stream.status,
-            "headers": stream.headers,
+            "headers": decoded_headers,
             "complete": complete,
             **({"error": error} if error is not None else {}),
         }
@@ -146,7 +148,7 @@ def stream_record(
     response: dict[str, Any] = {
         "stream": True,
         "status": stream.status,
-        "headers": stream.headers,
+        "headers": decoded_headers,
         "complete": complete,
     }
     try:

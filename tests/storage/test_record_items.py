@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import closing
 from dataclasses import asdict, replace
 from tempfile import TemporaryDirectory
@@ -259,6 +260,67 @@ def test_the_calls_of_a_runs_session_are_record_items_that_the_scenario_never_re
         RunCallStore(data, "acme", "math", "generation", "r:1", "s1").append(
             CallSummary(0, "/v1/chat/completions", 200, 10.0, 0.5), {"response": None}
         )
+
+
+def test_run_call_store_falls_back_for_unencodable_bodies(item_records):
+    data = item_records.data
+    session = RunCallStore(data, "acme", "math", "generation", "r2", "s1", artifact_id="a1")
+    payload = {
+        "messages": [{"role": "user", "content": "hi\ud83d"}],
+        "response": {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok\ud83d"}}]},
+    }
+    session.append(CallSummary(0, "/v1/chat/completions", 200, 10.0, 0.5), payload)
+    stored = data.read("acme", session.item_id(0))
+    assert stored is not None and stored.content is not None
+    raw_record = stored.content["payload"]["raw_record"]
+    assert raw_record["encoding"] == "ascii_json"
+    assert r"\ud83d" in raw_record["request_json"]
+    assert r"\ud83d" in raw_record["response_json"]
+    assert stored.content["payload"]["response"] == {}
+
+
+def test_run_call_store_sanitizes_surrogate_finish_reason_in_fallback_metadata(tmp_path):
+    task_files = LocalTaskFileStore(tmp_path / "tasks")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as data:
+        session = RunCallStore(data, "acme", "math", "generation", "r3", "s1", artifact_id="a1")
+        payload = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "response": {
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop\ud83d"}
+                ]
+            },
+        }
+        summary = CallSummary(0, "/v1/chat/completions", 200, 10.0, 0.5, finish_reason="stop\ud83d")
+        session.append(summary, payload)
+        stored = data.read("acme", session.item_id(0))
+        assert stored is not None and stored.content is not None
+        assert stored.metadata["origin"]["call"]["finish_reason"] is None
+        raw_record = stored.content["payload"]["raw_record"]
+        assert raw_record["encoding"] == "ascii_json"
+        assert r"stop\ud83d" in raw_record["response_json"]
+        assert stored.content["payload"]["response"] == {}
+
+
+def test_run_call_store_sanitizes_nul_finish_reason_in_fallback_metadata(tmp_path):
+    task_files = LocalTaskFileStore(tmp_path / "tasks")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as data:
+        session = RunCallStore(data, "acme", "math", "generation", "r4", "s1", artifact_id="a1")
+        payload = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "response": {
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "st\0op"}]
+            },
+        }
+        summary = CallSummary(0, "/v1/chat/completions", 200, 10.0, 0.5, finish_reason="st\0op")
+        session.append(summary, payload)
+        stored = data.read("acme", session.item_id(0))
+        assert stored is not None and stored.content is not None
+        assert stored.metadata["origin"]["call"]["finish_reason"] is None
+        raw_record = stored.content["payload"]["raw_record"]
+        assert raw_record["encoding"] == "ascii_json"
+        assert json.loads(raw_record["response_json"])["choices"][0]["finish_reason"] == "st\0op"
+        assert stored.content["payload"]["response"] == {}
 
 
 def test_a_session_of_a_run_reads_as_one_trajectory_for_each_conversation(item_records):

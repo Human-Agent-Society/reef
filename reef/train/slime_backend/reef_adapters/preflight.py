@@ -9,6 +9,7 @@ again before it builds the model.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
@@ -184,7 +185,12 @@ def validate_advantage_computation(args: SlimeArguments, spec: SlimeAlgorithm | 
 
 
 def prepare_checkpoint_storage(
-    args: SlimeArguments, retention: RetentionSettings, *, check_capacity: bool = True
+    args: SlimeArguments,
+    retention: RetentionSettings,
+    *,
+    check_capacity: bool = True,
+    jobs_root: str | Path | None = None,
+    reconcile: bool = False,
 ) -> CheckpointStorage:
     """Build the checkpoint store, refuse a storage that cannot hold the next checkpoint, and pin paths.
 
@@ -197,6 +203,14 @@ def prepare_checkpoint_storage(
     Without ``check_capacity`` the storage is not checked: a deployment that
     names no model has no checkpoint to estimate, and the driver of each job,
     whose arguments name the scenario's model, checks the storage.
+
+    By default ``reconcile`` is false so preflight inspects capacity without
+    publishing or deleting pending saves, staging directories, receipts, or
+    tombstones while prior workers may still write. Callers that hold the
+    driver lock after confirming prior worker release pass ``reconcile=True``
+    (and ``jobs_root`` so reconciliation can discard an abandoned Case-2 or
+    Case-3 save intent belonging to a terminal job instead of wedging later
+    jobs).
     """
     critic_root = (args.critic_save or f"{args.save}-critic") if args.use_critic else None
     storage = CheckpointStorage(
@@ -209,9 +223,10 @@ def prepare_checkpoint_storage(
         lora=bool(args.megatron_lora_rank),
         critic_save_interval=args.critic_save_interval,
         saves_optimizer=not args.no_save_optim,
+        jobs_root=jobs_root,
     )
     if check_capacity:
-        storage_plan = storage.validate_capacity(active_rollouts=set())
+        storage_plan = storage.validate_capacity(active_rollouts=set(), reconcile=reconcile)
         if storage_plan["blocked"]:
             reasons = "; ".join(storage_plan["reasons"])
             raise RuntimeError(f"checkpoint storage preflight blocked Slime's start: {reasons}")

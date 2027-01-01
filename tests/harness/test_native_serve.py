@@ -1483,3 +1483,63 @@ def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path,
     after_stop = server._enqueue(serve._Pending("r2", "release"))
     assert after_stop.wait(1.0) == {"mounted": False, "artifact_id": "r2", "error": "server stopped"}
     assert server.queued_mount is None
+
+
+def test_serve_session_and_outputs_replace_lone_surrogates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+    import io
+
+    echoed: list[str] = []
+
+    class Sink(serve_types.EventSink):
+        def send(self, line: str) -> None:
+            echoed.append(line)
+
+    path = tmp_path / "session.jsonl"
+    session = serve_types.ServeSession(path, Sink())
+    try:
+        session.write("tool/result", {"content": "caf\udce9.txt", "arguments": {"text": "\ud83d"}})
+    finally:
+        session.close()
+    raw = path.read_bytes().decode("utf-8")
+    assert json.loads(raw)["data"] == {"content": "caf\ufffd.txt", "arguments": {"text": "\ufffd"}}
+    assert len(echoed) == 1 and json.loads(echoed[0].encode("utf-8").decode("utf-8"))["data"] == {
+        "content": "caf\ufffd.txt",
+        "arguments": {"text": "\ufffd"},
+    }
+
+    # Socket handler reply containing a lone surrogate encodes cleanly as valid UTF-8 JSON.
+    class FakeReef:
+        def handle(self, req: Any, sink: serve_types.EventSink) -> dict[str, Any]:
+            return {"type": "turn/result", "data": {"exit": 0, "text": "bad\ud83d"}}
+
+    class FakeServer:
+        reef = FakeReef()
+
+    handler = object.__new__(serve._Handler)
+    handler.server = FakeServer()
+    handler.rfile = io.BytesIO(b'{"turn": {"prompt": "hi"}}\n')
+    handler.wfile = io.BytesIO()
+    handler.handle()
+    assert json.loads(handler.wfile.getvalue().decode("utf-8")) == {
+        "type": "turn/result",
+        "data": {"exit": 0, "text": "bad\ufffd"},
+    }
+
+    # CLI turn_command sanitizes both JSON and --quiet stdout output.
+    (tmp_path / "native").mkdir()
+    (tmp_path / "native" / "models.json").write_text("{}")
+    monkeypatch.setattr(
+        serve,
+        "request",
+        lambda *args, **kwargs: {"type": "turn/result", "data": {"exit": 0, "text": "hi\udce9"}},
+    )
+    for quiet, expected in (
+        (False, '{"type": "turn/result", "data": {"exit": 0, "text": "hi\ufffd"}}\n'),
+        (True, "hi\ufffd\n"),
+    ):
+        args = argparse.Namespace(tree=tmp_path, socket=None, prompt="hi", session=None, workdir=".", quiet=quiet)
+        assert serve.turn_command(args) == 0
+        assert capsys.readouterr().out == expected

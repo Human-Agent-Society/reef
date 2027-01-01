@@ -428,3 +428,29 @@ def test_rebase_at_max_log_lines_writes_cut_marker(queue, item, flusher, monkeyp
         (2, "the log was cut after 2 lines"),
     ]
     assert log.count == 3
+
+
+@pytest.mark.unit
+def test_attempt_log_sanitizes_messages_and_keeps_length_bound(queue, item, flusher):
+    log = work_logs.AttemptLog(queue, item)
+    messages = [
+        "",
+        "   \n\t",
+        "line. ",
+        "bad\x00record",
+        "caf\udce9",
+        "x" * (work_logs.MAX_LOG_MESSAGE - 2) + "\x00\udce9",
+    ]
+    for message in messages:
+        log.add(make_log_record(message))
+    log.flush(force=True)
+    stored = queue.logs.read("jobs", item.id, item.attempt_count, after=-1, limit=10)
+    assert [line.message for line in stored[:5]] == [
+        "no message",
+        "no message",
+        "line.",
+        "bad\\x00record",
+        "caf\\udce9",
+    ]
+    assert len(stored[5].message) == work_logs.MAX_LOG_MESSAGE
+    assert "\x00" not in stored[5].message and stored[5].message.endswith("\\x")

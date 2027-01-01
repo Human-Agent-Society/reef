@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
@@ -193,7 +194,8 @@ def _split(messages: list[dict[str, Any]], keep_tokens: float) -> tuple[list, li
     """Head (the system prompt and the task), the older span to summarize, and the tail that stays verbatim.
 
     The tail is the last messages that fit ``keep_tokens``, grown backwards so
-    it never opens on a tool result whose call was dropped."""
+    it never drops the latest assistant message's unanswered pending tool calls
+    and never opens on a tool result whose call was dropped."""
     head, rest = messages[:2], messages[2:]
     cut = len(rest)
     used = 0
@@ -203,6 +205,21 @@ def _split(messages: list[dict[str, Any]], keep_tokens: float) -> tuple[list, li
             break
         used += size
         cut -= 1
+    for idx in range(len(rest) - 1, -1, -1):
+        message = rest[idx]
+        if message.get("role") != "assistant":
+            continue
+        calls = message.get("tool_calls") or []
+        if calls:
+            pending_ids = Counter(
+                str(call.get("id") or (call.get("function") or {}).get("name", "")) for call in calls
+            )
+            answered_ids = Counter(
+                str(later.get("tool_call_id") or "") for later in rest[idx + 1 :] if later.get("role") == "tool"
+            )
+            if pending_ids - answered_ids:
+                cut = min(cut, idx)
+        break
     while cut > 0 and cut < len(rest) and rest[cut].get("role") == "tool":
         cut -= 1
     return head, rest[:cut], rest[cut:]
@@ -296,6 +313,9 @@ class Run:
         return self.host.context_window
 
     def say(self, content: str, source: Mapping[str, Any]) -> None:
+        from reef.harness.runners.native import clean_utf8  # late: __init__.py imports graph via loader
+
+        content = clean_utf8(content)
         self.session.write("user/message", {"step": self.step, "source": dict(source), "content": content})
         self.messages.append({"role": "user", "content": content})
 
@@ -349,6 +369,27 @@ class Run:
         message, usage = loop._request(self.session, self.binding, self.hooks["request_error"], body, step)
         if message is None:
             raise _Stop(1)
+        from reef.harness.runners.native import clean_utf8  # late: __init__.py imports graph via loader
+
+        for key in ("content", "reasoning", "reasoning_content", "thinking"):
+            if isinstance(message.get(key), str):
+                message[key] = clean_utf8(message[key])
+        if isinstance(message.get("tool_calls"), list):
+            cleaned_calls: list[Any] = []
+            for call in message["tool_calls"]:
+                if isinstance(call, dict):
+                    call = dict(call)
+                    if isinstance(call.get("id"), str):
+                        call["id"] = clean_utf8(call["id"])
+                    function = call.get("function")
+                    if isinstance(function, dict):
+                        function = dict(function)
+                        for fkey in ("name", "arguments"):
+                            if isinstance(function.get(fkey), str):
+                                function[fkey] = clean_utf8(function[fkey])
+                        call["function"] = function
+                cleaned_calls.append(call)
+            message["tool_calls"] = cleaned_calls
         calls = list(message.get("tool_calls") or [])
         self.messages.append(message)
         self.last = message
@@ -505,7 +546,9 @@ class Run:
             # The span stays as it was: a summary that did not arrive drops nothing the model saw.
             self.session.write("context/compacted", {**record, "fired": False, "error": failure})
             return "done", {"fired": False, "tokens": before, "error": str((failure or {}).get("code", ""))}
-        summary = str(message.get("content") or "").strip()
+        from reef.harness.runners.native import clean_utf8  # late: __init__.py imports graph via loader
+
+        summary = clean_utf8(str(message.get("content") or "")).strip()
         note = {"role": "user", "content": f"Summary of the earlier steps:\n{summary}"}
         self.messages = [*head, note, *tail]
         after = _tokens(self.messages)

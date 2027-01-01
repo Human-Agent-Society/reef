@@ -42,6 +42,7 @@ from reef.execution.sandbox.process import (
     SandboxUnavailableError,
     parse_env_from,
 )
+from reef.execution.sandbox.relay import ANSWER_SECONDS
 from reef.execution.sandbox.remote import (
     PROVIDER_CALL_THREADS,
     SANDBOX_MARGIN_S,
@@ -412,6 +413,9 @@ class E2BExecutor(RemoteExecutor):
                 logger.exception("failed to kill E2B sandbox")
             raise
         try:
+            floor = ANSWER_SECONDS if session.answer_seconds is None else session.answer_seconds
+            if self.timeout_s > floor:
+                session.answer_seconds = float(self.timeout_s)
             session.forward_all(self.forward_ports)
         except BaseException:
             session.close()

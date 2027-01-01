@@ -78,7 +78,9 @@ def answers_equal(gold: str, predicted: str | None) -> bool:
     predicted_value = _latex_to_float(predicted_text)
     if gold_value is None or predicted_value is None:
         return False
-    return abs(predicted_value - gold_value) <= 1e-6 * max(1.0, abs(gold_value))
+    if gold_value == 0:
+        return abs(predicted_value) <= 1e-6
+    return abs(predicted_value - gold_value) <= 1e-6 * abs(gold_value)
 
 
 def extract_answer(text: str) -> str | None:

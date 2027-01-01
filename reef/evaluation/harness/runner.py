@@ -14,12 +14,15 @@ import logging
 import math
 import tarfile
 import tempfile
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
 
+from reef.core.closing import CloseErrors
 from reef.evaluation.harness.scoring import FailureObservation, ScoredRun, TaskScorer, VerifierFailedError
 from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.config import (
@@ -29,8 +32,11 @@ from reef.execution.executor.config import (
     select_executor,
     worker_requirements,
 )
+from reef.execution.executor.failure import ExecutorFailedError
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
+from reef.execution.executor.uniproc import UniProcExecutor
+from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.process import RUN_OWNER_LEASE, ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBindings
@@ -48,6 +54,11 @@ from reef.protocol.evaluation.scores import RolloutScore
 
 #: The record file beside one evaluation run's kept trajectory.
 RECORD_RUN_FILE = "run.json"
+#: Bounded wait for a worker's active local/remote executions to stop when cancelled
+#: (above E2B's 30 s sandbox deletion timeout plus local process-stop time).
+WORKER_CANCEL_TIMEOUT_SECONDS = 40.0
+#: Slight buffer above ``WORKER_CANCEL_TIMEOUT_SECONDS`` for the Ray cancel RPC round-trip.
+RAY_CANCEL_TIMEOUT_SECONDS = 45.0
 
 
 @dataclass(frozen=True)
@@ -93,19 +104,73 @@ class TaskEvaluationWorker:
 
     def __post_init__(self) -> None:
         self.executor.preflight()
+        self.init_cancel_state()
+
+    def init_cancel_state(self) -> None:
+        self.cancel_lock = Lock()
+        self.active_scopes: set[ProcessScope] = set()
+        self.cancelled = False
+
+    def __getstate__(self) -> dict[str, object]:
+        return {
+            key: value
+            for key, value in self.__dict__.items()
+            if key not in ("cancel_lock", "active_scopes", "cancelled")
+        }
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self.init_cancel_state()
+
+    def cancel(self, *, timeout_seconds: float = WORKER_CANCEL_TIMEOUT_SECONDS) -> None:
+        """Stop every active run on this worker and wait for its local or remote cleanup."""
+        with self.cancel_lock:
+            self.cancelled = True
+            scopes = tuple(self.active_scopes)
+        deadline = time.monotonic() + timeout_seconds
+        for scope in scopes:
+            scope.request_stop()
+
+        def wait_scope(scope: ProcessScope, remaining: float) -> None:
+            if not scope.wait_closed(remaining):
+                raise TimeoutError(f"evaluation worker scope did not close within {timeout_seconds}s")
+
+        errors = CloseErrors()
+        for scope in scopes:
+            remaining = max(0.0, deadline - time.monotonic())
+            errors.attempt(wait_scope, scope, remaining)
+        errors.raise_first()
 
     def run(self, task_run: TaskRun, models: ModelBindings) -> ScoredRun:
         """The scored run; a remote worker keeps the record on its side and returns it as an archive."""
-        if not self.transfer_records or task_run.record_dir is None:
-            return self.run_and_score(task_run.files, task_run.task, task_run.record_dir, models)
-        # A remote worker must not read the driver's path as a local path.
-        with tempfile.TemporaryDirectory(prefix="reef-worker-record-") as temporary:
-            record_dir = Path(temporary) / "run"
-            scored = self.run_and_score(task_run.files, task_run.task, record_dir, models)
-            buffer = BytesIO()
-            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-                archive.add(record_dir, arcname=".")
-            return replace(scored, record_archive=buffer.getvalue())
+        scope = ProcessScope()
+        parent_scope = CURRENT_PROCESS_SCOPE.get()
+        if parent_scope is not None:
+            try:
+                parent_scope.attach(scope)
+            except ProcessScopeClosedError as exc:
+                raise RuntimeError("evaluation worker was cancelled") from exc
+        with self.cancel_lock:
+            if self.cancelled:
+                scope.request_stop()
+                raise RuntimeError("evaluation worker was cancelled")
+            self.active_scopes.add(scope)
+        scope_token = CURRENT_PROCESS_SCOPE.set(scope)
+        try:
+            if not self.transfer_records or task_run.record_dir is None:
+                return self.run_and_score(task_run.files, task_run.task, task_run.record_dir, models)
+            # A remote worker must not read the driver's path as a local path.
+            with tempfile.TemporaryDirectory(prefix="reef-worker-record-") as temporary:
+                record_dir = Path(temporary) / "run"
+                scored = self.run_and_score(task_run.files, task_run.task, record_dir, models)
+                buffer = BytesIO()
+                with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                    archive.add(record_dir, arcname=".")
+                return replace(scored, record_archive=buffer.getvalue())
+        finally:
+            CURRENT_PROCESS_SCOPE.reset(scope_token)
+            with self.cancel_lock:
+                self.active_scopes.discard(scope)
 
     def run_and_score(
         self, files: Mapping[str, str], task: str, record_dir: Path | None, models: ModelBindings
@@ -120,6 +185,7 @@ class TaskEvaluationWorker:
         not a run failure and propagates, so the job stops instead of
         scoring a result that a disk error shaped.
         """
+        scope = CURRENT_PROCESS_SCOPE.get()
         token = RUN_OWNER_LEASE.set(self.owner_lease)
         try:
             result = run_task(
@@ -132,10 +198,14 @@ class TaskEvaluationWorker:
                 keep_dir=record_dir,
             )
         except TaskRunError as error:
+            if scope is not None and scope.closed:
+                raise RuntimeError("evaluation worker was cancelled") from error
             scored = ScoredRun(RolloutScore.failed(), FailureObservation(task=task, stage="launch", cause=str(error)))
             write_run_record(record_dir, task, None, scored)
             return scored
         except TrajectoryError as error:
+            if scope is not None and scope.closed:
+                raise RuntimeError("evaluation worker was cancelled") from error
             scored = ScoredRun(
                 RolloutScore.failed(), FailureObservation(task=task, stage="trajectory", cause=str(error))
             )
@@ -143,6 +213,8 @@ class TaskEvaluationWorker:
             return scored
         finally:
             RUN_OWNER_LEASE.reset(token)
+        if scope is not None and scope.closed:
+            raise RuntimeError("evaluation worker was cancelled")
         scored = self.score_result(result, task, models)
         write_run_record(record_dir, task, result, scored)
         return scored
@@ -291,7 +363,12 @@ class EvaluationWorkerPool:
         self.worker = worker
         self.executor: Executor | None = None
         self.lock = Lock()
+        #: Guards ``closed``, ``executor``, ``active_scope`` and ``shutdown_started`` without blocking on an active batch holding ``lock``.
+        self.state_lock = Lock()
+        self.active_scope: ProcessScope | None = None
         self.closed = False
+        self.shutdown_started = False
+        self.shutdown_done = threading.Event()
 
     def run(self, task_runs: Sequence[TaskRun], models: ModelBindings) -> list[ScoredRun]:
         """Run every run and return the scored runs in submission order.
@@ -309,50 +386,99 @@ class EvaluationWorkerPool:
         raised: a closed pool, an executor that does not start, and a submission that fails.
         """
         with self.lock:
-            if self.closed:
-                if self.executor is not None and self.executor.failure is not None:
-                    self.executor.check_health()
+            with self.state_lock:
+                closed = self.closed
+                executor = self.executor
+            if closed:
+                if executor is not None and executor.failure is not None:
+                    executor.check_health()
                 raise RuntimeError("evolution worker pool is closed")
             if not task_runs:
                 return BatchRuns(0, {}, None)
-            if self.executor is None:
-                config = evaluation_executor_config(self.selection, self.requirements, self.worker)
+            batch_scope = ProcessScope()
+            parent_scope = CURRENT_PROCESS_SCOPE.get()
+            if parent_scope is not None:
                 try:
-                    self.executor = Executor.create(config)
-                except BaseException:
-                    self.closed = True
-                    raise
-            pending = []
+                    parent_scope.attach(batch_scope)
+                except ProcessScopeClosedError as exc:
+                    with self.state_lock:
+                        self.closed = True
+                    raise RuntimeError("evolution worker pool is closed") from exc
+            with self.state_lock:
+                if self.closed:
+                    batch_scope.request_stop()
+                    raise RuntimeError("evolution worker pool is closed")
+                self.active_scope = batch_scope
+
+            def stop_batch(active_executor: Executor) -> None:
+                batch_scope.request_stop()
+                try:
+                    self.finish_shutdown(active_executor)
+                finally:
+                    batch_scope.wait_closed()
+
+            scope_token = CURRENT_PROCESS_SCOPE.set(batch_scope)
             try:
-                for index, task_run in enumerate(task_runs):
-                    pending.append(
-                        self.executor.rpc(
-                            index % self.requirements.workers,
-                            "run",
-                            args=(task_run, models),
-                            non_block=True,
-                        )
-                    )
-            except BaseException:
-                # A partial submission cannot be run again safely, so the pool retires.
-                self.closed = True
-                self.executor.shutdown()
-                raise
-            finished: dict[int, ScoredRun] = {}
-            first_error: Exception | None = None
-            try:
-                for position, future in enumerate(pending):
+                if executor is None:
+                    config = evaluation_executor_config(self.selection, self.requirements, self.worker)
                     try:
-                        finished[position] = future.result()
-                    except Exception as exc:
-                        if first_error is None:
-                            first_error = exc
-            except BaseException:
-                # An error that is no ``Exception``, such as an interrupt, retires the pool.
-                self.closed = True
-                self.executor.shutdown()
-                raise
-            return BatchRuns(len(pending), finished, first_error)
+                        executor = Executor.create(config)
+                    except BaseException:
+                        with self.state_lock:
+                            self.closed = True
+                        batch_scope.request_stop()
+                        batch_scope.wait_closed()
+                        raise
+                    with self.state_lock:
+                        aborted = self.closed
+                        if not aborted:
+                            self.executor = executor
+                    if aborted:
+                        stop_batch(executor)
+                        raise RuntimeError("evolution worker pool is closed")
+                pending = []
+                try:
+                    for index, task_run in enumerate(task_runs):
+                        pending.append(
+                            executor.rpc(
+                                index % self.requirements.workers,
+                                "run",
+                                args=(task_run, models),
+                                non_block=True,
+                            )
+                        )
+                except BaseException:
+                    # A partial submission cannot be run again safely, so the pool retires.
+                    with self.state_lock:
+                        self.closed = True
+                    stop_batch(executor)
+                    raise
+                finished: dict[int, ScoredRun] = {}
+                first_error: Exception | None = None
+                try:
+                    for position, future in enumerate(pending):
+                        try:
+                            finished[position] = future.result()
+                        except Exception as exc:
+                            if first_error is None:
+                                first_error = exc
+                except BaseException:
+                    # An error that is no ``Exception``, such as an interrupt, retires the pool.
+                    with self.state_lock:
+                        self.closed = True
+                    stop_batch(executor)
+                    raise
+                with self.state_lock:
+                    closed = self.closed
+                if closed:
+                    stop_batch(executor)
+                    raise RuntimeError("evolution worker pool is closed")
+                return BatchRuns(len(pending), finished, first_error)
+            finally:
+                CURRENT_PROCESS_SCOPE.reset(scope_token)
+                with self.state_lock:
+                    if self.active_scope is batch_scope:
+                        self.active_scope = None
 
     def can_run(self) -> bool:
         """Whether the pool can still run work: it is not closed, and its executor has no failure.
@@ -360,19 +486,72 @@ class EvaluationWorkerPool:
         The pool never restarts a failed worker, so its owner replaces it: ``HarnessTrainingComponent.backend_for``
         builds a new backend, with a new pool, for the next job.
         """
-        with self.lock:
+        with self.state_lock:
             if self.closed:
                 return False
             executor = self.executor
             return executor is None or executor.failure is None
 
-    def close(self) -> None:
-        with self.lock:
+    def shutdown_executor(self, executor: Executor) -> None:
+        try:
+            try:
+                if isinstance(executor, RayExecutor) and executor.failure is None:
+                    try:
+                        executor.collective_rpc_in_group("cancel", "cancel", timeout=RAY_CANCEL_TIMEOUT_SECONDS)
+                    except (TimeoutError, ExecutorFailedError, RuntimeError, OSError):
+                        logging.getLogger(__name__).warning(
+                            "failed to cancel Ray evaluation workers before shutdown",
+                            exc_info=True,
+                        )
+            finally:
+                executor.shutdown()
+        finally:
+            self.shutdown_done.set()
+
+    def finish_shutdown(self, executor: Executor) -> None:
+        with self.state_lock:
+            if self.shutdown_started:
+                start = False
+            else:
+                self.shutdown_started = True
+                start = True
+        if start:
+            self.shutdown_executor(executor)
+        elif not isinstance(executor, UniProcExecutor):
+            # Keep in-process pure-Python cancellations non-blocking; their scope wait already reaps subprocesses.
+            self.shutdown_done.wait()
+
+    def cancel(self) -> None:
+        """Retire the pool without waiting for an active batch holding ``self.lock``.
+
+        Stops the active batch scope first so an in-process worker's local or remote
+        execution is cancelled before shutting down the executor on a daemon thread.
+        """
+        with self.state_lock:
             if self.closed:
                 return
             self.closed = True
-            if self.executor is not None:
-                self.executor.shutdown()
+            executor = self.executor
+            scope = self.active_scope
+            start_shutdown = executor is not None and not self.shutdown_started
+            if start_shutdown:
+                self.shutdown_started = True
+        if scope is not None:
+            scope.request_stop()
+        if start_shutdown and executor is not None:
+            threading.Thread(
+                target=self.shutdown_executor,
+                args=(executor,),
+                name="reef-eval-pool-cancel",
+                daemon=True,
+            ).start()
+
+    def close(self) -> None:
+        with self.state_lock:
+            self.closed = True
+            executor = self.executor
+        if executor is not None:
+            self.finish_shutdown(executor)
 
 
 def evaluation_selection(
@@ -416,6 +595,14 @@ def evaluation_executor_config(
         and (requirements.gpus_per_worker or selection.settings.resources.cpus_per_worker is not None)
     ):
         options = {**options, "num_cpus": requirements.cpus_per_worker, "num_gpus": requirements.gpus_per_worker}
+    if issubclass(backend, RayExecutor):
+        existing_groups = options.get("concurrency_groups", {})
+        if not isinstance(existing_groups, Mapping):
+            raise ValueError("evolution executor concurrency_groups must be an object")
+        options = {
+            **options,
+            "concurrency_groups": {**existing_groups, "cancel": existing_groups.get("cancel", 1)},
+        }
     logging.getLogger(__name__).info(
         "evolution: executor=%s workers=%s gpus_per_worker=%s (%s)",
         selection.settings.backend,

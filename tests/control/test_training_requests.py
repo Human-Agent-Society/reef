@@ -14,7 +14,7 @@ from tests.support.samples import open_sample_store
 from reef.control.trainers.trainer_requests import TrainerRequests
 from reef.control.training_requests import ScenarioTrainingRequests, TrainingRequestQueue
 from reef.core.training_request import TrainingRequest
-from reef.core.work.queue import NewWork
+from reef.core.work.queue import OPEN_STATES, NewWork
 from reef.core.work.training_requests import (
     REQUEST_CANCELLED_ERROR,
     TRAINING_REQUEST_KIND_CONTRACT,
@@ -216,3 +216,25 @@ def test_two_settles_of_one_request_leave_the_next_request_alone(monkeypatch) ->
     training_requests.settle({"one"})
     waiting = training_requests.get("two")
     assert (waiting.state, waiting.attempt_count) == ("queued", 0)
+
+
+def test_queued_items_requests_only_open_states_and_skips_unparseable_final_rows(monkeypatch) -> None:
+    queue = memory_coordination().work_queue
+    training_requests = TrainingRequestQueue(queue).of("s")
+    training_requests.file(request("done"))
+    training_requests.settle({"done"})
+    training_requests.file(request("open"))
+    queue.append(NewWork(TRAINING_REQUESTS_QUEUE, "bad-final", "s", training_request_kind("s"), {"text": "broken"}))
+    queue.cancel(TRAINING_REQUESTS_QUEUE, "bad-final", "cancelled")
+
+    requested_states: list[frozenset[str] | None] = []
+    original_items = queue.items
+
+    def recorded_items(*args, **kwargs):
+        requested_states.append(kwargs.get("states"))
+        return original_items(*args, **kwargs)
+
+    monkeypatch.setattr(queue, "items", recorded_items)
+    assert [item.id for item in training_requests.queued_items()] == ["open"]
+    assert [item.id for item in training_requests.queued()] == ["open"]
+    assert requested_states == [OPEN_STATES, OPEN_STATES]

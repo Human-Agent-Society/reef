@@ -86,7 +86,8 @@ class RunCalls(CaptureObserver):
         if self.tags:
             metadata = payload.get("metadata")
             metadata = dict(metadata) if isinstance(metadata, Mapping) else {}
-            metadata["tags"] = {**(metadata.get("tags") or {}), **self.tags}
+            existing_tags = metadata.get("tags")
+            metadata["tags"] = {**(existing_tags if isinstance(existing_tags, Mapping) else {}), **self.tags}
             payload["metadata"] = metadata
         with self.lock:
             index = self.next_index

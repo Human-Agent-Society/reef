@@ -349,3 +349,40 @@ def test_a_root_is_copied_in_and_back_through_the_sandboxs_files(tmp_path) -> No
     (remote_copy / "workspace" / "answer.md").write_text("42")
     session.pull(root, "workspace")
     assert (root / "workspace" / "answer.md").read_text() == "42"
+
+
+@pytest.mark.unit
+def test_a_long_modal_session_propagates_answer_seconds_to_relay_and_pump(monkeypatch) -> None:
+    sandbox = Sandbox()
+    fake_modal(monkeypatch, [sandbox])
+    seen: list[float | None] = []
+
+    class AnswerPump:
+        def __init__(
+            self,
+            url: str,
+            secret: str,
+            destination: remote.LoopbackPort,
+            *,
+            tunnel_headers: dict[str, str],
+            answer_seconds: float | None = None,
+        ) -> None:
+            seen.append(answer_seconds)
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(remote, "TunnelPump", AnswerPump)
+    session = ModalExecutor(npm_package="pi@1.0.0", timeout_s=7200.0, owner="team").open_session(
+        forward_ports=(8900,), timeout_s=7200.0
+    )
+    try:
+        assert seen == [7200.0]
+        relays = [args[-1] for args, _ in sandbox.commands if "reef-relay.py --port" in args[-1]]
+        assert len(relays) == 1
+        assert "--answer-seconds 7200.0" in relays[0]
+    finally:
+        session.close()

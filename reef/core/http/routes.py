@@ -5,7 +5,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal, get_args
 
-from reef.core.http.wire import SCENARIO_HEADER
+from reef.core.http.wire import SCENARIO_HEADER, decode_header_value
 
 
 PARAMETER = re.compile(r"\{(\w+)(?::((?:[^{}]|\{[^{}]*\})+))?\}")
@@ -183,9 +183,9 @@ class PublicRoute(Route):
         if "scenario" in names:
             scenario: str | None = path_parameters["scenario"]
         elif self.scenario_header:
-            normalized = {name.lower(): value for name, value in headers.items()}
+            normalized = {decode_header_value(name).lower(): value for name, value in headers.items()}
             if SCENARIO_HEADER in normalized:
-                scenario = normalized[SCENARIO_HEADER].strip()
+                scenario = decode_header_value(normalized[SCENARIO_HEADER]).strip()
             elif "page_key" in self.credentials:
                 scenario = query.get("scenario", "").strip()
             else:

@@ -378,3 +378,74 @@ def test_repeated_cancellation_cannot_short_circuit_resource_release(held, count
         asyncio.run(run())
         assert program.wait_closed(0)
         assert session.close_calls == int(held != "preflight")
+
+
+def test_current_process_scope_stops_an_in_flight_remote_program_execution(tmp_path: Path) -> None:
+    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+    from reef.execution.sandbox.environment import ProgramExecution
+
+    session = HeldSession("launch")
+    environment = ExecutorEnvironment(HeldExecutor(session=session), root=tmp_path, workspace=tmp_path)
+    program = ProgramExecution(environment, ["true"])
+    scope = ProcessScope()
+
+    async def _run() -> None:
+        token = CURRENT_PROCESS_SCOPE.set(scope)
+        try:
+            running = asyncio.create_task(program.run_async())
+            try:
+                assert await asyncio.to_thread(session.entered.wait, 5)
+                await asyncio.to_thread(scope.request_stop)
+            finally:
+                session.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        finally:
+            CURRENT_PROCESS_SCOPE.reset(token)
+
+    asyncio.run(_run())
+    assert session.close_calls == 1
+    assert program.wait_closed(1)
+    assert scope.wait_closed(1)
+
+
+def test_execute_under_current_process_scope_handles_prestopped_and_inflight_remote_stop(tmp_path: Path) -> None:
+    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+    from reef.execution.sandbox.environment import execute
+
+    stopped = ProcessScope()
+    stopped.request_stop()
+    prestopped_executor = RecordingExecutor()
+    token = CURRENT_PROCESS_SCOPE.set(stopped)
+    try:
+        with pytest.raises(ProgramLaunchError, match="stopped"):
+            execute(prestopped_executor, ["true"], root=tmp_path, workspace=tmp_path, env={}, timeout=5.0)
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+    assert prestopped_executor.session.close_calls == 0
+
+    session = HeldSession("launch")
+    executor = HeldExecutor(session=session)
+    active = ProcessScope()
+    errors: list[BaseException] = []
+
+    def _launch() -> None:
+        inner_token = CURRENT_PROCESS_SCOPE.set(active)
+        try:
+            execute(executor, ["true"], root=tmp_path, workspace=tmp_path, env={}, timeout=5.0)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            CURRENT_PROCESS_SCOPE.reset(inner_token)
+
+    worker = threading.Thread(target=_launch, daemon=True)
+    worker.start()
+    try:
+        assert session.entered.wait(5)
+        active.request_stop()
+    finally:
+        session.release.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], ProgramLaunchError)
+    assert session.close_calls == 1

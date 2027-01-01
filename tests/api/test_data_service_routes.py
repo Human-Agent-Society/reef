@@ -176,8 +176,8 @@ def test_an_import_stores_its_items_only_while_each_expected_set_instance_is_cur
 def test_an_export_by_set_writes_only_the_owners_benchmark_or_trajectory_set_items(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Force pagination so set exports page with ``after`` and ``MAX_QUERY_LIMIT``.
-    monkeypatch.setattr(data_transfer, "MAX_QUERY_LIMIT", 1)
+    # Force pagination so set exports page with ``after`` and ``EXPORT_READ_ITEMS``.
+    monkeypatch.setattr(data_transfer, "EXPORT_READ_ITEMS", 1)
 
     def task_archive(*names: str) -> bytes:
         buffer = io.BytesIO()

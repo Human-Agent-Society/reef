@@ -846,3 +846,72 @@ def test_round_loop_unpacks_manifest_without_holding_scenario_lock(tmp_path: Pat
         assert rounds_of(dispatcher, run).current() is not None
     finally:
         dispatcher.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "raw_error",
+    [
+        "src failed: RuntimeError: Docker compose command failed. Stderr: None. ",
+        "src failed: bad\x00record",
+    ],
+)
+def test_failed_round_with_unsanitized_error_closes_and_lets_next_run_start(tmp_path: Path, raw_error: str) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        for _ in range(MAX_ATTEMPTS):
+            loop.step_scenario("s")
+            finish_trial(dispatcher, RoundTrialResult(raw_error))
+        loop.step_scenario("s")
+        scenario = dispatcher.lifecycle.registry.require("s")
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            runs = scenario_recipe_runs(scenario)
+            assert runs.read(run.run_id).state == "failed"
+            assert rounds_of(dispatcher, run).current().stage == "decided"
+            assert run.run_id not in {item.run_id for item in runs.open_runs()}
+            following = runs.start(run.source, "weights", {"lr": 1e-5})
+        loop.step_scenario("s")
+        queued = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+        assert following.state == "running" and queued is not None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "raw_reason",
+    [
+        "round 0 failed 3 times: Stderr: None. ",
+        "",
+        "   \t\n",
+        "bad\x00record",
+        "caf\udce9",
+    ],
+)
+def test_close_unwedges_stored_ended_run_with_bad_reason_without_cancelling_final_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_reason: str
+) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.step_scenario("s")
+        finish_trial(dispatcher, RoundTrialResult("src failed: Stderr: None. "))
+        scenario = dispatcher.lifecycle.registry.require("s")
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            runs = scenario_recipe_runs(scenario)
+            runs.end(run, "failed", raw_reason, commit_number=scenario.commit_number)
+        monkeypatch.setattr(
+            loop.queue,
+            "cancel",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("cancel called on final item")),
+        )
+        loop.step_scenario("s")
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            runs = scenario_recipe_runs(scenario)
+            assert rounds_of(dispatcher, run).current().stage == "decided"
+            assert run.run_id not in {item.run_id for item in runs.open_runs()}
+            following = runs.start(run.source, "weights", {"lr": 1e-5})
+        loop.step_scenario("s")
+        queued = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+        assert following.state == "running" and queued is not None
+    finally:
+        dispatcher.close()

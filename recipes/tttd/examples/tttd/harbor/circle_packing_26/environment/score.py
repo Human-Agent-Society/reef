@@ -109,11 +109,11 @@ def check_packing_correctness(centers, radii, num_circles: int) -> bool:
 def grade(artifact):
     """Run ``run_packing()``, verify its geometry, and reward sum of radii."""
     if artifact is None or not Path(artifact).exists():
-        return {"reward": 0.0, "reason": "no solution file"}
+        return {"reward": 0.0, "reason": "no solution file", "valid": False}
 
     source = Path(artifact).read_text()
     if not source.strip():
-        return {"reward": 0.0, "reason": "empty solution"}
+        return {"reward": 0.0, "reason": "empty solution", "valid": False}
 
     with tempfile.TemporaryDirectory() as tmp:
         program = Path(tmp) / "solution.py"
@@ -128,26 +128,26 @@ def grade(artifact):
                 env=_program_environment(),
             )
         except subprocess.TimeoutExpired:
-            return {"reward": 0.0, "reason": f"program exceeded {TIMEOUT_SEC}s"}
+            return {"reward": 0.0, "reason": f"program exceeded {TIMEOUT_SEC}s", "valid": False}
 
     if run.returncode != 0:
-        return {"reward": 0.0, "reason": f"program failed: {run.stderr[-200:]}"}
+        return {"reward": 0.0, "reason": f"program failed: {run.stderr[-200:]}", "valid": False}
 
     try:
         centers_data, radii_data = json.loads(run.stdout.strip().splitlines()[-1])
         centers = np.asarray(centers_data, dtype=np.float64)
         radii = np.asarray(radii_data, dtype=np.float64)
     except Exception as exc:
-        return {"reward": 0.0, "reason": f"cannot parse result: {exc}"}
+        return {"reward": 0.0, "reason": f"cannot parse result: {exc}", "valid": False}
 
     try:
         valid = check_packing_correctness(centers, radii, NUM_CIRCLES)
     except Exception as exc:
-        return {"reward": 0.0, "reason": f"verification failed: {exc}"}
+        return {"reward": 0.0, "reason": f"verification failed: {exc}", "valid": False}
     if not valid:
-        return {"reward": 0.0, "reason": "packing is not valid"}
+        return {"reward": 0.0, "reason": "packing is not valid", "valid": False}
 
     reward = float(np.sum(radii))
     if not math.isfinite(reward):
-        return {"reward": 0.0, "reason": "sum of radii must be finite"}
-    return {"reward": reward, "reason": f"sum of radii = {reward:.12f}"}
+        return {"reward": 0.0, "reason": "sum of radii must be finite", "valid": False}
+    return {"reward": reward, "reason": f"sum of radii = {reward:.12f}", "valid": True}
