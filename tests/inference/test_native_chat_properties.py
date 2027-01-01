@@ -12,6 +12,7 @@ from tests.support.chat_templates import CharTemplate
 from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 from tokenizers import AddedToken, Tokenizer, models
 
+from reef.core.chat_requests import LATER_SYSTEM_MESSAGE, chat_messages
 from reef.core.errors import inference_aborted
 from reef.core.prompt_encoding import pipeline_encoder
 from reef.core.trajectory.atif import prompt_of, recorded_payloads
@@ -19,7 +20,7 @@ from reef.core.trajectory.rendering import normalize_messages_for_template, rend
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat import CapturedGeneration, TokenNativeChatHandler
 from reef.inference.chat_streaming import _AnthropicEventWriter, _OpenAIChunkWriter, stored_stream_events
-from reef.inference.dialects import LATER_SYSTEM_MESSAGE, MessagesCall, chat_messages
+from reef.inference.dialects import MessagesCall
 from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient
 from reef.inference.engines.vllm.chat import VLLMGenerateClient, VLLMStreamCapture
 from reef.inference.types import EngineAnswerError

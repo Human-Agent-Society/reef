@@ -16,11 +16,11 @@ from typing import Any
 from aiohttp import web
 from sqlalchemy.exc import SQLAlchemyError
 
+from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.errors import ServiceUnavailableError
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS
-from reef.inference.anthropic import strip_billing_header_blocks
 from reef.inference.types import RuntimeLoadMismatchError
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.served_models import ServedModels

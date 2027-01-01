@@ -31,8 +31,9 @@ from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.trajectory.atif_calls import CallShape, call_shape, plain_message
-from reef.core.trajectory.payloads import ELEMENTS, atif_message, reply_messages, step
+from reef.core.trajectory.payloads import ANTHROPIC, ELEMENTS, atif_message, reply_messages, step
 from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 
@@ -48,6 +49,8 @@ def atif_form(value: Any, provider: str, *, system: bool = False, separator: str
     one text part, or a part with ``cache_control``, have one form. A value that is no message stays as it is.
     ``separator`` joins the text parts. The hashes of the store use none, so another one is for comparisons alone."""
     if system:
+        if provider == ANTHROPIC and isinstance(value, list):
+            value = strip_billing_header_blocks(value)
         elements = [step("system", atif_message(value))]
     elif isinstance(value, Mapping):
         elements = ELEMENTS[provider](value, copied=False)

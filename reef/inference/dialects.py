@@ -28,10 +28,17 @@ from typing import Any
 import httpx
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
+from reef.core.chat_requests import (
+    RESPONSES_CONVERTED,
+    anthropic_prompt,
+    chat_messages,
+    responses_fields,
+    responses_prompt,
+    strip_billing_header_blocks,
+)
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
-from reef.core.trajectory.atif import prompt_text_parts
 from reef.core.trajectory.streams import without_partial_tool_calls
-from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, strip_billing_header_blocks, thinking_signature
+from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, thinking_signature
 from reef.inference.chat_streaming import sse_failure, sse_frame
 from reef.inference.contracts import InferenceHandler
 from reef.inference.types import InferenceArtifact, InferenceStream
@@ -66,20 +73,6 @@ MESSAGES_BLOCKS = {
     "system": frozenset({"text"}),
 }
 
-#: The request fields of the Responses API that LiteLLM converts.
-RESPONSES_CONVERTED = frozenset(
-    {
-        "input",
-        "instructions",
-        "max_output_tokens",
-        "parallel_tool_calls",
-        "temperature",
-        "text",
-        "tool_choice",
-        "tools",
-        "top_p",
-    }
-)
 #: The fields of the Responses API that ask a provider for a service, as ``MESSAGES_SERVICE_FIELDS``.
 RESPONSES_SERVICE_FIELDS = frozenset(
     {
@@ -113,9 +106,6 @@ RESPONSES_ITEMS = frozenset(
 #: ``namespace`` groups tools of the other two types. LiteLLM gives the model ``<namespace>__<name>`` for each.
 RESPONSES_TOOLS = frozenset({"custom", "function", "namespace"})
 RESPONSES_LOG_PROBS = "message.output_text.logprobs"
-
-#: The first line of a user message that was a system message in the middle of the conversation.
-LATER_SYSTEM_MESSAGE = "[System message, not from the user]"
 
 #: More equal stream chunks in a row than a reply can have. LiteLLM ends a stream with an error after 100 of them, but
 #: a model may repeat a token.
@@ -274,7 +264,15 @@ class ConvertedCall(ModelCall):
         body = {
             key: value for key, value in converted.items() if key not in ("reasoning_effort", "web_search_options")
         }
-        body = {**body, "messages": chat_messages(body["messages"]), **self.extensions()}
+        if isinstance(self, MessagesCall):
+            try:
+                body.update(anthropic_prompt(self.payload))
+            except ValueError:
+                # Only LiteLLM handles rich content such as images.
+                body["messages"] = chat_messages(body["messages"])
+        else:
+            body.update(responses_prompt(self.payload, converted))
+        body.update(self.extensions())
         if not with_effort:
             body = {key: value for key, value in body.items() if key != "reasoning_effort"}
         try:
@@ -364,31 +362,6 @@ class ConvertedCall(ModelCall):
             chunks=frames(),
             close=exchange.close,
         )
-
-
-def chat_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """``messages`` of LiteLLM as every chat template takes them, without the fields that only LiteLLM reads.
-
-    Content of text parts alone becomes one string. Some templates, such as Qwen's, refuse a system message that is
-    not the first message. Codex sends two of them, its instructions and a developer message. So the system messages at
-    the start become one, and a later one becomes a user message that says where it comes from."""
-    cleaned: list[dict[str, Any]] = []
-    for message in messages:
-        kept = {key: value for key, value in message.items() if key != "thinking_blocks"}
-        text = prompt_text_parts(kept.get("content"))
-        if text is not None:
-            kept["content"] = text
-        if kept.get("tool_calls"):
-            kept["tool_calls"] = [
-                {key: value for key, value in call.items() if key != "index"} for call in kept["tool_calls"]
-            ]
-        if kept["role"] == "system" and cleaned:
-            if len(cleaned) == 1 and cleaned[0]["role"] == "system":
-                cleaned[0]["content"] = f"{cleaned[0]['content']}\n\n{kept['content']}"
-                continue
-            kept = {"role": "user", "content": f"{LATER_SYSTEM_MESSAGE}\n{kept['content']}"}
-        cleaned.append(kept)
-    return cleaned
 
 
 # -- The backend behind LiteLLM ------------------------------------------------
@@ -793,11 +766,14 @@ class MessagesCall(ConvertedCall):
 
 
 class ResponsesCall(ConvertedCall):
-    """A call to the OpenAI Responses API. ``event_count`` numbers the events of its stream."""
+    """A call to the OpenAI Responses API. ``event_count`` numbers emitted events. ``finished`` holds
+    completed items waiting for an earlier output index. ``next_output`` is the first index not yet emitted."""
 
     def __init__(self, handler: InferenceHandler, payload: Mapping[str, Any], *, model_name: str | None) -> None:
         super().__init__(handler, payload, model_name=model_name)
         self.event_count = 0
+        self.next_output = 0
+        self.finished: dict[int, dict[str, Any]] = {}
         if named := sorted(key for key in RESPONSES_REFUSED if payload.get(key)):
             raise refused(f"it cannot take the field {named[0]!r}")
         items = payload.get("input")
@@ -840,9 +816,9 @@ class ResponsesCall(ConvertedCall):
 
     async def convert(self, litellm: ModuleType, exchange: ChatExchange, *, stream: bool) -> Any:
         self.event_count = 0
-        fields = {
-            key: value for key, value in self.payload.items() if key in RESPONSES_CONVERTED and value is not None
-        }
+        self.next_output = 0
+        self.finished.clear()
+        fields = responses_fields(self.payload)
         return await litellm.aresponses(
             **fields, stream=stream, use_chat_completions_api=True, **litellm_settings(self.payload, exchange)
         )
@@ -875,9 +851,26 @@ class ResponsesCall(ConvertedCall):
         if fields.get("item", {}).get("type") == "reasoning":
             # Codex does not read an item without its summary, which LiteLLM leaves out while it is empty.
             fields["item"].setdefault("summary", [])
+        if fields["type"] == "response.output_item.done":
+            # LiteLLM finishes tools before the message. Clients such as Codex append each item as it arrives.
+            index = fields["output_index"]
+            if type(index) is not int or index < self.next_output or index in self.finished:
+                raise ValueError("a finished output item needs a unique non-negative output index")
+            self.finished[index] = fields
+            frames = []
+            while self.next_output in self.finished:
+                frames.append(self.numbered_frame(self.finished.pop(self.next_output)))
+                self.next_output += 1
+            return tuple(frames)
+        if fields["type"] == "response.completed" and self.finished:
+            raise ValueError("a Responses stream completed with a missing output item")
+        return (self.numbered_frame(fields),)
+
+    def numbered_frame(self, fields: dict[str, Any]) -> bytes:
+        """Number in emission order, including events held by ``event_frames``."""
         fields["sequence_number"] = self.event_count
         self.event_count += 1
-        return (event_bytes(fields),)
+        return event_bytes(fields)
 
     def error_frame(self, message: str) -> bytes:
         return event_bytes(

@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 from harbor.models.trajectories import Trajectory
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.conversations import conversation
 
 from reef.core.records_types import safe_ascii_json
@@ -800,7 +802,7 @@ def test_a_trajectory_keeps_a_different_resend_of_a_reply_as_copied_context() ->
     Trajectory.model_validate(trajectory)
 
 
-def test_a_responses_call_with_a_string_input_gives_its_output_items_as_agent_steps() -> None:
+def test_a_responses_call_with_a_string_input_gives_its_output_items_as_one_agent_step() -> None:
     # The Responses API takes one user message as a string ``input``, so the payload has no message list.
     payload = {
         "model": "m",
@@ -821,10 +823,9 @@ def test_a_responses_call_with_a_string_input_gives_its_output_items_as_agent_st
         ("system", "Be brief"),
         ("user", "List the files"),
         ("agent", ""),
-        ("agent", ""),
     ]
     assert steps[2]["reasoning_content"] == "Run ls"
-    assert steps[3]["tool_calls"] == [{"tool_call_id": "c1", "function_name": "ls", "arguments": {}}]
+    assert steps[2]["tool_calls"] == [{"tool_call_id": "c1", "function_name": "ls", "arguments": {}}]
     assert [tool["function"]["name"] for tool in trajectory["agent"]["tool_definitions"]] == ["ls"]
     Trajectory.model_validate(trajectory)
 
@@ -1010,3 +1011,21 @@ def test_a_trajectory_checks_the_shape_of_each_message_once(monkeypatch: pytest.
     # The system message, the turns 0 to 9 and the last reply; a resent reply comes without its null field, once more.
     assert len(trajectory["steps"]) == 12
     assert len(checked) == 12 + 4
+
+
+@pytest.mark.unit
+@given(
+    names=st.sampled_from([("instructions",), ("system",), ("system", "instructions")]),
+    parts=st.lists(st.text(max_size=10), max_size=3),
+)
+@example(names=("instructions",), parts=["Stable"])
+def test_billing_normalization_preserves_the_raw_provider_fields(names, parts):
+    blocks = [{"type": "text", "text": text} for text in ("x-anthropic-billing-header: one", *parts)]
+    payload = {
+        "messages": [{"role": "user", "content": "Read"}],
+        "response": {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "OK"}]},
+        **{name: blocks if i == 0 else "other" for i, name in enumerate(names)},
+    }
+    call = atif_call(payload)
+    assert call is not None
+    assert provider_payload(call) == payload
