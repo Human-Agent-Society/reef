@@ -62,6 +62,16 @@ class MissingEvaluationTasksError(ReefError, ValueError):
     """An import can supply the missing tasks. A manual request still gets a validation error."""
 
 
+def inputs_changed(scenario: str) -> RequestStatusError:
+    """A previously selected task set no longer matches the caller's precondition."""
+    return RequestStatusError(
+        f"The tasks or collection of {scenario!r} differ from expected_inputs_digest.",
+        status=409,
+        code="evaluation_inputs_changed",
+        retryable=False,
+    )
+
+
 def inputs_digest(tasks: Mapping[str, str], collection: EvaluationCollection | None) -> str:
     """Fingerprint all eligible tasks before sampling. Preserve benchmark order and overlaps.
 
@@ -392,7 +402,7 @@ class EvaluationAdmission:
             raise ValueError(str(exc)) from exc
         digests = {item.item_id: item.digest for item in benchmark_task_items(store, owner, benchmark)}
         if not digests:
-            raise ValueError(f"{owner!r} stores no task of the benchmark {benchmark!r}")
+            raise MissingEvaluationTasksError(f"{owner!r} stores no task of the benchmark {benchmark!r}")
         return digests
 
     def held_collection(self, scenario: str, name: str, held: frozenset[str]) -> EvaluationCollection:
@@ -509,7 +519,12 @@ class EvaluationAdmission:
         store as they are (``EvaluationStore.create``).
         """
         # The tasks that the evaluation can run: those of the named benchmark, else those of the eval split.
-        held = {} if settings.benchmark is None else self.benchmark_digests(scenario, settings.benchmark)
+        try:
+            held = {} if settings.benchmark is None else self.benchmark_digests(scenario, settings.benchmark)
+        except MissingEvaluationTasksError as exc:
+            if expected_inputs_digest is not None:
+                raise inputs_changed(scenario) from exc
+            raise
         pending_materialization: (
             tuple[ScenarioComponents, Artifact, str, InferenceRuntime, dict[str, JsonValue]] | None
         ) = None
@@ -681,27 +696,27 @@ class EvaluationAdmission:
             if settings.benchmark is None
             else f"the benchmark {settings.benchmark!r}"
         )
-        unknown = sorted(set(requested) - held.keys())
-        if unknown:
-            raise MissingEvaluationTasksError(f"{source} holds no tasks {unknown}")
-        if settings.collection is None:
-            collection = None
-            names = requested or tuple(held)
-        else:
-            collection = self.held_collection(scenario, settings.collection, frozenset(held))
-            collection_names = collection.task_names()
-            names = tuple(name for name in held if name in collection_names)
-        if not names:
-            raise MissingEvaluationTasksError(f"{source} holds no task to evaluate on")
+        try:
+            unknown = sorted(set(requested) - held.keys())
+            if unknown:
+                raise MissingEvaluationTasksError(f"{source} holds no tasks {unknown}")
+            if settings.collection is None:
+                collection = None
+                names = requested or tuple(held)
+            else:
+                collection = self.held_collection(scenario, settings.collection, frozenset(held))
+                collection_names = collection.task_names()
+                names = tuple(name for name in held if name in collection_names)
+            if not names:
+                raise MissingEvaluationTasksError(f"{source} holds no task to evaluate on")
+        except MissingEvaluationTasksError as exc:
+            if expected_inputs_digest is not None and not isinstance(exc.__cause__, DataStoreUnavailableError):
+                raise inputs_changed(scenario) from exc
+            raise
         if expected_inputs_digest is not None:
             actual = inputs_digest({name: held[name] for name in names}, collection)
             if actual != expected_inputs_digest:
-                raise RequestStatusError(
-                    f"The tasks or collection of {scenario!r} differ from expected_inputs_digest.",
-                    status=409,
-                    code="evaluation_inputs_changed",
-                    retryable=False,
-                )
+                raise inputs_changed(scenario)
         sampled = settings.sampled_task_names(names, collection)
         if collection is not None and len(sampled) < len(names):
             # A stored benchmark contains only the tasks that run.

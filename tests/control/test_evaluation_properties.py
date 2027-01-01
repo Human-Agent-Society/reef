@@ -334,3 +334,21 @@ def test_retry_keeps_cancelled_template_positions_for_resume(size, width):
     pending = plan_settlement(req, None, None, resumed, templates)
     assert isinstance(pending, PendingRollouts)
     assert pending.missing == tuple(range(width, size * width))
+
+
+@pytest.mark.unit
+@given(st.text(alphabet="abc", min_size=1, max_size=8), st.booleans())
+def test_a_disappearing_task_conflicts_only_when_the_caller_supplied_a_digest(name, explicit):
+    settings = SimpleNamespace(benchmark=None, collection=None)
+    requested = (name,) if explicit else ()
+    expected = inputs_digest({name: "abc"}, None)
+    args = (SimpleNamespace(), "s", requested, settings, {})
+    with pytest.raises(RequestStatusError) as raised:
+        EvaluationAdmission.evaluated_tasks(*args, expected)
+    assert (raised.value.status, raised.value.code, raised.value.retryable) == (
+        409,
+        "evaluation_inputs_changed",
+        False,
+    )
+    with pytest.raises(ValueError, match="holds no task"):
+        EvaluationAdmission.evaluated_tasks(*args)
