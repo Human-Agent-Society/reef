@@ -141,46 +141,75 @@ def skip_retry_pause(environment: object, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(environment._create_sandbox.retry, "sleep", no_pause)
 
 
-@pytest.mark.unit
-def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits(tmp_path: Path) -> None:
-    pytest.importorskip("e2b")
+@pytest.mark.property
+@settings(deadline=None, max_examples=10)
+@given(st.one_of(st.none(), st.integers(1, 60000)))
+@example(None)
+@example(7200)
+def test_harbor_and_reef_create_the_same_task_with_one_fixed_lease_across_retries(override) -> None:
+    e2b = pytest.importorskip("e2b")
     from harbor.environments.e2b import E2BEnvironment
     from harbor.environments.factory import EnvironmentFactory
     from harbor.models.trial.config import EnvironmentConfig
+    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment, sandbox_create_key, template_spec_hash
 
-    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment, template_spec_hash
+    agent = {"override_timeout_sec": override} if override else None
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.delenv("REEF_TRIAL_SANDBOX_OWNER", raising=False)
+        root = Path(directory)
+        environments = harbor_e2b_environments(root, agent)
+        reef, harbor = environments["reef"], environments["harbor"]
+        assert type(reef) is E2BTrialEnvironment and type(harbor) is E2BEnvironment
+        assert reef.type() == harbor.type() == "e2b" and reef.environment_id == harbor.environment_id
+        identity = template_spec_hash(reef.environment_id, None, 2, 4096)
+        assert reef._template_name == f"task__{identity}" and re.fullmatch(r"[A-Za-z0-9_-]+", reef._template_name)
+        assert (reef.task_env_config.cpus, reef.task_env_config.memory_mb) == (2, 4096)
+        lifetime = 120 + (override or 900) + 300 + 3600
+        assert reef._renew_interval_sec == 0 and reef._sandbox_timeout_sec == harbor._sandbox_timeout_sec == lifetime
+        config = EnvironmentConfig.model_validate(environment_config("e2b", root / "task", agent))
+        assert (
+            EnvironmentFactory.resource_capabilities(config.type, config.import_path)
+            == E2BEnvironment.resource_capabilities()
+        )
+        EnvironmentFactory.validate_resource_policies(config)
+        calls = []
+        created = object()
 
-    environments = harbor_e2b_environments(tmp_path)
-    reef, harbor = environments["reef"], environments["harbor"]
-    assert type(reef) is E2BTrialEnvironment and type(harbor) is E2BEnvironment
-    assert reef.type() == harbor.type() == "e2b"
-    # Template preparation must find the untagged spec-scoped alias.
-    assert reef.environment_id == harbor.environment_id
-    expected_hash = template_spec_hash(
-        reef.environment_id,
-        reef.task_env_config.docker_image,
-        reef._effective_cpus,
-        reef._effective_memory_mb,
-    )
-    assert reef._template_name == f"task__{expected_hash}"
-    assert re.fullmatch(r"[A-Za-z0-9_-]+", reef._template_name)
-    assert reef._renew_interval_sec == 0
-    # The lifetime is the task's build, agent and verifier limits plus an hour. The task's resources stay its own.
-    assert reef._sandbox_timeout_sec == harbor._sandbox_timeout_sec == 120 + 900 + 300 + 3600
-    assert (reef.task_env_config.cpus, reef.task_env_config.memory_mb) == (2, 4096)
-    # A time limit of the trial's own agent config replaces the task's 900 s in the lifetime that the class gets.
-    longer = harbor_e2b_environments(tmp_path / "longer", {"override_timeout_sec": 7200})["reef"]
-    assert type(longer) is E2BTrialEnvironment and longer._sandbox_timeout_sec == 120 + 7200 + 300 + 3600
-    # Harbor's job checks read the class's resource capabilities through the import path: E2B's.
-    config = EnvironmentConfig.model_validate(environment_config("e2b", tmp_path / "task"))
-    resources = EnvironmentFactory.resource_capabilities(config.type, config.import_path)
-    assert resources == E2BEnvironment.resource_capabilities()
-    EnvironmentFactory.validate_resource_policies(config)
+        async def create(**options):
+            calls.append(options)
+            if len(calls) == 2:
+                raise RuntimeError("the service did not answer")
+            return created
+
+        patch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
+        for environment in (harbor, reef):
+            skip_retry_pause(environment, patch)
+            asyncio.run(environment._create_sandbox())
+            assert environment._sandbox is created
+        original, first, retry = calls
+        assert original["envs"] == {"TASK_SETTING": "from-the-task", "TRIAL_SETTING": "from-the-trial"}
+        assert original["network"] == {"allow_out": ["pypi.org"], "deny_out": [e2b.ALL_TRAFFIC]}
+        assert original["timeout"] == lifetime
+        key = sandbox_create_key("t__env")
+        assert re.fullmatch(r"[a-z0-9-]{1,255}", key)
+        assert (
+            first
+            == retry
+            == {
+                **{k: original[k] for k in ("envs", "network", "timeout", "allow_internet_access")},
+                "template": reef._template_name,
+                "metadata": {"environment_name": "task", "session_id": "t__env", "reef": "trial"},
+                "lifecycle": {"on_timeout": "kill"},
+                "idempotency_key": key,
+            }
+        )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("environment", ["e2b", "modal"])
-def test_harbors_job_accepts_each_environment_config_that_reef_makes(environment: str, tmp_path: Path) -> None:
+def test_harbor_validates_the_saved_options_and_resource_policy_for_each_job_configuration(
+    environment: str, tmp_path: Path
+) -> None:
     """A ``harbor run`` child and a Harbor job check the config's kwargs against the class's ``options_model`` before
     the first trial. Each kwarg that ``environment_config`` can give must be an option of Reef's class."""
     pytest.importorskip(environment)
@@ -205,7 +234,16 @@ def test_harbors_job_accepts_each_environment_config_that_reef_makes(environment
     for agent in (None, {"override_timeout_sec": 7200}):
         for options in variants:
             config = environment_config(environment, task_path, agent, **options)
-            EnvironmentFactory.validate_options(EnvironmentConfig.model_validate(config))
+            original = EnvironmentConfig.model_validate(config)
+            saved = EnvironmentConfig.model_validate_json(original.model_dump_json())
+            assert saved == original
+            EnvironmentFactory.validate_options(saved)
+            EnvironmentFactory.validate_resource_policies(saved)
+            assert saved.import_path == (HARBOR_E2B_ENVIRONMENT if environment == "e2b" else HARBOR_MODAL_ENVIRONMENT)
+            assert saved.kwargs["sandbox_timeout_secs"] == 120 + (7200 if agent else 900) + 300 + 3600
+            for key, value in options.items():
+                expected = [image.to_json() for image in images] if key == "prepared_images" else value
+                assert saved.kwargs[key] == expected
 
 
 @pytest.mark.integration
@@ -233,287 +271,183 @@ def test_saved_e2b_trial_paths_still_load_in_harbor() -> None:
         )
 
 
-@pytest.mark.unit
-def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    e2b = pytest.importorskip("e2b")
-    monkeypatch.delenv("REEF_TRIAL_SANDBOX_OWNER", raising=False)
-    environments = harbor_e2b_environments(tmp_path)
-    calls: dict[str, list[dict[str, object]]] = {name: [] for name in environments}
-    created = object()
-
-    def recording(made: list[dict[str, object]]) -> staticmethod:
-        async def create(**options: object) -> object:
-            made.append(options)
-            # The first try fails, as a create can for a moment, and the retry policy tries once more.
-            if made is calls["reef"] and len(made) == 1:
-                raise RuntimeError("the service did not answer")
-            return created
-
-        return staticmethod(create)
-
-    for name, environment in environments.items():
-        monkeypatch.setattr(e2b.AsyncSandbox, "create", recording(calls[name]))
-        skip_retry_pause(environment, monkeypatch)
-        # The private Harbor method that Reef's class overrides; ``start`` calls it.
-        asyncio.run(environment._create_sandbox())
-        assert environment._sandbox is created
-    assert len(calls["reef"]) == 2
-    harbor_call = calls["harbor"][-1]
-    assert harbor_call["envs"] == {"TASK_SETTING": "from-the-task", "TRIAL_SETTING": "from-the-trial"}
-    assert harbor_call["network"] == {"allow_out": ["pypi.org"], "deny_out": [e2b.ALL_TRAFFIC]}
-    assert harbor_call["timeout"] == 120 + 900 + 300 + 3600
-    from reef.execution.sandbox.e2b.trial import sandbox_create_key
-
-    key = sandbox_create_key("t__env")
-    assert calls["reef"][0]["idempotency_key"] == key and re.fullmatch(r"[a-z0-9-]{1,255}", key)
-    assert calls["reef"][-1] == {
-        **{k: harbor_call[k] for k in ("envs", "network", "timeout", "allow_internet_access")},
-        "template": environments["reef"]._template_name,
-        "metadata": {"environment_name": "task", "session_id": "t__env", "reef": "trial"},
-        "lifecycle": {"on_timeout": "kill"},
-        "idempotency_key": key,
-    }
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("refusal", ["busy", "rate", "gateway", "client"])
-def test_reefs_e2b_sandbox_that_the_service_refuses_for_want_of_capacity_raises_sandbox_capacity_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str
-) -> None:
-    e2b = pytest.importorskip("e2b")
-    environment = harbor_e2b_environments(tmp_path)["reef"]
-    errors = {
-        # A generic "no nodes available" says nothing of the sandbox's size: it is a refusal for want of capacity.
-        "busy": e2b.ServiceBusyException("503: Service temporarily unavailable, please retry. - no nodes available"),
-        "rate": e2b.RateLimitException("429: too many requests"),
-        # A gateway's 504 answer has an HTML body, which the SDK cannot read as JSON.
-        "gateway": json.JSONDecodeError("Expecting value", "<html>504 Gateway Time-out</html>", 0),
-        "client": httpx.ReadTimeout("timed out"),
-    }
-    calls: list[dict[str, object]] = []
-
-    async def create(**options: object) -> object:
-        calls.append(options)
-        raise errors[refusal]
-
-    monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
-    with pytest.raises(SandboxCapacityError) as raised:
-        asyncio.run(environment._create_sandbox())
-    assert raised.value.__cause__ is errors[refusal] and len(calls) == 1
-    # Harbor keeps the class name of the error that ended a trial, and an evaluation reads it.
-    assert type(raised.value).__name__ in SANDBOX_CAPACITY_ERRORS
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("status", "raised", "creates"),
-    [
-        # A bad request fails at once, with the service's reason, and is not sent again.
-        (400, SandboxRequestError, 1),
-        # A credential error stays the SDK's, with Harbor's one more try.
-        (401, None, 2),
-    ],
-    ids=["bad-request", "credentials"],
-)
-def test_reefs_e2b_create_reads_the_status_of_the_services_answer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, raised: type[Exception] | None, creates: int
-) -> None:
+@pytest.mark.integration
+def test_e2b_create_failures_keep_the_sdk_cause_and_allow_a_clean_retry(tmp_path, monkeypatch) -> None:
     e2b = pytest.importorskip("e2b")
     from e2b.api import handle_api_exception
     from e2b.api.client.types import Response
+    from reef.execution.sandbox.e2b.trial import sandbox_create_key
+
+    def refusal(status):
+        body = json.dumps({"code": status, "message": "the template needs 64 vCPUs"}).encode()
+        return handle_api_exception(Response(status_code=HTTPStatus(status), content=body, headers={}, parsed=None))
+
+    errors = [
+        (
+            e2b.ServiceBusyException("503: Service temporarily unavailable, please retry. - no nodes available"),
+            SandboxCapacityError,
+        ),
+        (e2b.RateLimitException("429: too many requests"), SandboxCapacityError),
+        (json.JSONDecodeError("Expecting value", "<html>504 Gateway Time-out</html>", 0), SandboxCapacityError),
+        (httpx.ReadTimeout("timed out"), SandboxCapacityError),
+        (refusal(400), SandboxRequestError),
+        (refusal(401), None),
+    ]
+    calls = []
+    sandbox = object()
+
+    async def create(**options):
+        calls.append(options)
+        if current is not None:
+            raise current
+        return sandbox
 
     environment = harbor_e2b_environments(tmp_path)["reef"]
-    # The SDK's own error of the create call's answer.
-    body = json.dumps({"code": status, "message": "the template needs 64 vCPUs"}).encode()
-    error = handle_api_exception(Response(status_code=HTTPStatus(status), content=body, headers={}, parsed=None))
-    calls: list[dict[str, object]] = []
-
-    async def create(**options: object) -> object:
-        calls.append(options)
-        raise error
-
-    monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
     skip_retry_pause(environment, monkeypatch)
-    with pytest.raises(type(error) if raised is None else raised) as created:
+    monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
+    for index, (error, wrapped) in enumerate(errors):
+        current = error
+        environment._sandbox = None
+        calls.clear()
+        environment.session_id = f"agent-{index}__env"
+        with pytest.raises(wrapped or type(error)) as raised:
+            asyncio.run(environment._create_sandbox())
+        if wrapped is None:
+            assert raised.value is error and len(calls) == 2
+        else:
+            assert raised.value.__cause__ is error and len(calls) == 1
+            if wrapped is SandboxRequestError:
+                assert isinstance(error, e2b.SandboxException) and error.status_code == 400
+                assert type(raised.value).__name__ in SANDBOX_REQUEST_ERRORS and "the template needs 64 vCPUs" in str(
+                    raised.value
+                )
+            else:
+                assert type(raised.value).__name__ in SANDBOX_CAPACITY_ERRORS
+        assert environment._sandbox is None
+        current = None
         asyncio.run(environment._create_sandbox())
-    assert len(calls) == creates
-    if raised is None:
-        assert created.value is error
-    else:
-        assert isinstance(error, e2b.SandboxException) and error.status_code == 400
-        assert created.value.__cause__ is error and "the template needs 64 vCPUs" in str(created.value)
-        assert type(created.value).__name__ in SANDBOX_REQUEST_ERRORS
+        assert environment._sandbox is sandbox and all(call == calls[0] for call in calls)
+        assert calls[-1]["idempotency_key"] == sandbox_create_key(environment.session_id)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("session", "refusals", "pauses", "created"),
-    [
-        # A separate verifier waits for capacity, so the agent's work is kept.
-        ("t__verifier__tests", 2, [15, 30], True),
-        # Its wait ends before 80% of its start time limit (96 of 120 s), without repeating the wait loop.
-        ("t__verifier__tests", 99, [15, 30], False),
-        # The agent's environment does not wait: its rollout goes back to the queue (EvaluationRolloutWorker).
-        ("t__env", 99, [], False),
-    ],
-    ids=["verifier-gets-capacity", "verifier-gives-up", "agent-environment"],
-)
-def test_reefs_e2b_verifier_sandbox_waits_for_capacity_within_its_start_time_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session: str, refusals: int, pauses: list[int], created: bool
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.booleans(), st.integers(0, 100), st.integers(0, 10), st.sampled_from([120, 600]))
+@example(True, 0, 2, 120)
+@example(True, 0, 99, 120)
+@example(False, 0, 99, 120)
+@example(True, 81, 1, 120)
+@example(True, 82, 1, 120)
+@example(True, 0, 99, 600)
+def test_only_verifiers_wait_for_capacity_within_the_remaining_startup_budget(
+    verifier, elapsed, refusals, build
 ) -> None:
     e2b = pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b import trial as reef_e2b
+    from reef.execution.sandbox.e2b import trial
 
-    environment = harbor_e2b_environments(tmp_path)["reef"]
-    environment.session_id = session
-    clock = {"seconds": 1000.0}
-    environment.started_at = clock["seconds"]
-    slept: list[float] = []
-    calls: list[int] = []
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        environment = harbor_e2b_environments(Path(directory))["reef"]
+        environment.session_id = "t__verifier__tests" if verifier else "t__env"
+        environment.task_env_config = environment.task_env_config.model_copy(update={"build_timeout_sec": build})
+        now = elapsed
+        environment.started_at = 0.0
+        calls = []
 
-    async def sleep(seconds: float) -> None:
-        slept.append(seconds)
-        clock["seconds"] += seconds
+        async def sleep(seconds):
+            nonlocal now
+            now += seconds
 
-    async def create(**options: object) -> object:
-        calls.append(1)
-        if len(calls) <= refusals:
-            raise e2b.ServiceBusyException("503: Service temporarily unavailable, please retry. - no nodes available")
-        return "sandbox"
+        async def create(**options):
+            calls.append((now, options["idempotency_key"]))
+            if len(calls) <= refusals:
+                raise e2b.ServiceBusyException("no nodes available")
+            return "sandbox"
 
-    monkeypatch.setattr(reef_e2b, "asyncio", SimpleNamespace(sleep=sleep))
-    monkeypatch.setattr(reef_e2b, "time", SimpleNamespace(monotonic=lambda: clock["seconds"]))
-    monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
-    if created:
-        asyncio.run(environment._create_sandbox())
-        assert environment._sandbox == "sandbox"
-    else:
-        with pytest.raises(SandboxCapacityError):
+        patch.setattr(trial, "asyncio", SimpleNamespace(sleep=sleep))
+        patch.setattr(trial, "time", SimpleNamespace(monotonic=lambda: now))
+        patch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
+        # Scheduled attempts after initial placement, including the 120-second backoff cap.
+        attempts = [elapsed] + [
+            elapsed + t for t in (15, 45, 105, 225, 345, 465) if verifier and elapsed + t <= build * 4 // 5
+        ]
+        if len(attempts) > refusals:
             asyncio.run(environment._create_sandbox())
-    assert slept == pauses
+            assert environment._sandbox == "sandbox"
+        else:
+            with pytest.raises(SandboxCapacityError):
+                asyncio.run(environment._create_sandbox())
+        assert calls == [(at, trial.sandbox_create_key(environment.session_id)) for at in attempts[: refusals + 1]]
 
 
-def created_on_e2b(environment: object, api: FakeE2BApi, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run ``_create_sandbox()``, the method that Harbor's ``start`` calls, of ``environment`` against ``api``, which
-    ``E2B_API_URL`` names on a free local port."""
-
-    async def run() -> None:
-        async with serving_e2b(api) as api_url:
-            monkeypatch.setenv("E2B_API_URL", api_url)
-            monkeypatch.setenv("E2B_API_KEY", E2B_API_KEY)
-            await environment._create_sandbox()
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("run", ["lost-reply", "dropped-reply"])
-def test_a_reefs_e2b_create_whose_reply_is_lost_gets_the_sandbox_of_the_first_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
+@pytest.mark.integration
+def test_one_local_e2b_service_keeps_sandbox_ownership_across_retries_and_unknown_outcomes(
+    tmp_path, monkeypatch
 ) -> None:
     pytest.importorskip("e2b")
-    environment = harbor_e2b_environments(tmp_path)["reef"]
-    skip_retry_pause(environment, monkeypatch)
-    api = FakeE2BApi([run, "create"])
-    # The SDK sends the call again after a 502; Reef's own retry sends it again after a lost connection.
-    created_on_e2b(environment, api, monkeypatch)
-    assert list(api.sandboxes) == ["sandbox-1"] and environment._sandbox.sandbox_id == "sandbox-1"
-    assert len(api.keys) == 2 and api.keys[0] is not None and api.keys[0] == api.keys[1]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "runs",
-    [
-        # The SDK sends a refused call 3 more times; then the verifier waits for capacity and sends it again.
-        ["capacity"] * 4 + ["create"],
-        # The first call made the sandbox, but a gateway lost its reply; E2B's idempotency store then fails for each
-        # retry of the SDK. The call after the verifier's wait gets the sandbox of the first call.
-        ["lost-reply"] + ["unavailable"] * 3 + ["create"],
-    ],
-    ids=["capacity", "lost-reply-then-store-unavailable"],
-)
-def test_a_reefs_e2b_verifier_refused_with_a_retryable_answer_keeps_its_key_and_makes_one_sandbox(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runs: list[CreateRun]
-) -> None:
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b import trial as reef_e2b
-
-    environment = harbor_e2b_environments(tmp_path)["reef"]
-    environment.session_id = "t__verifier__tests"
-    environment.started_at = 1000.0
-    slept: list[float] = []
-
-    async def sleep(seconds: float) -> None:
-        slept.append(seconds)
-
-    monkeypatch.setattr(reef_e2b, "asyncio", SimpleNamespace(sleep=sleep))
-    monkeypatch.setattr(reef_e2b, "time", SimpleNamespace(monotonic=lambda: 1000.0))
-    api = FakeE2BApi(runs)
-    created_on_e2b(environment, api, monkeypatch)
-    assert list(api.sandboxes) == ["sandbox-1"] and environment._sandbox.sandbox_id == "sandbox-1"
-    assert slept == [reef_e2b.VERIFIER_CAPACITY_FIRST_PAUSE_SECONDS]
-    # E2B keeps no outcome for a retryable refusal, so each call has the session's key.
-    assert api.keys == [reef_e2b.sandbox_create_key("t__verifier__tests")] * 5
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    # The second environment started 80 s ago, so 16 s of its wait for a sandbox remain.
-    ("in_progress_calls", "seconds_since_start"),
-    [(6, 0.0), (10**6, 80.0)],
-    ids=["ends-in-time", "outlasts-the-wait"],
-)
-def test_a_reefs_e2b_create_whose_first_call_still_runs_waits_and_gets_its_sandbox(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_progress_calls: int, seconds_since_start: float
-) -> None:
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b import trial as reef_e2b
-
-    environment = harbor_e2b_environments(tmp_path)["reef"]
-    clock = {"seconds": 1000.0}
-    environment.started_at = clock["seconds"] - seconds_since_start
-    slept: list[float] = []
-
-    async def sleep(seconds: float) -> None:
-        slept.append(seconds)
-        clock["seconds"] += seconds
-
-    monkeypatch.setattr(reef_e2b, "asyncio", SimpleNamespace(sleep=sleep))
-    monkeypatch.setattr(reef_e2b, "time", SimpleNamespace(monotonic=lambda: clock["seconds"]))
-    # The gateway timed out (504) while E2B still placed the sandbox; the SDK's retries get 409 in progress.
-    api = FakeE2BApi(["in-progress"], in_progress_calls=in_progress_calls)
-    created_on_e2b(environment, api, monkeypatch)
-    # One sandbox, and every call with one key. A wait that outlasts the start time limit takes the session's
-    # running sandbox.
-    assert list(api.sandboxes) == ["sandbox-1"] and environment._sandbox.sandbox_id == "sandbox-1"
-    assert len(set(api.keys)) == 1 and slept[0] == reef_e2b.IN_PROGRESS_FIRST_PAUSE_SECONDS
-    assert api.listed == ([] if in_progress_calls < 10 else [{"session_id": "t__env"}])
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("run", ["unknown", "unknown-nothing"])
-def test_a_reefs_e2b_create_with_an_unknown_outcome_takes_the_sessions_sandbox(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
-) -> None:
-    pytest.importorskip("e2b")
+    from reef.execution.sandbox.e2b import trial
     from reef.execution.sandbox.process import SandboxCreateError
 
-    environment = harbor_e2b_environments(tmp_path)["reef"]
-    api = FakeE2BApi([run, "create"])
-    if run == "unknown":
-        created_on_e2b(environment, api, monkeypatch)
-        assert list(api.sandboxes) == ["sandbox-1"] and environment._sandbox.sandbox_id == "sandbox-1"
-    else:
-        # The first call can still make a sandbox, so no call is sent after the 422.
-        with pytest.raises(SandboxCreateError):
-            created_on_e2b(environment, api, monkeypatch)
-        assert api.sandboxes == {}
-    # The SDK's retry of the 502 gets E2B's 422, and E2B runs it not; the environment looks the session's sandbox up.
-    assert len(api.keys) == 2 and api.keys[0] == api.keys[1]
-    assert api.listed == [{"session_id": "t__env"}]
+    api = FakeE2BApi([])
+    now = 1000.0
+    pauses = []
+
+    async def sleep(seconds):
+        nonlocal now
+        pauses.append(seconds)
+        now += seconds
+
+    monkeypatch.setattr(trial, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(trial, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.delenv("REEF_TRIAL_SANDBOX_OWNER", raising=False)
+
+    async def create(session: str, runs: list[CreateRun], *, progress=0, elapsed=0, lookup=False):
+        environment = harbor_e2b_environments(tmp_path / session)["reef"]
+        environment.session_id = session
+        environment.started_at = now - elapsed
+        skip_retry_pause(environment, monkeypatch)
+        api.runs = [*runs, "create"]
+        api.in_progress_calls = progress
+        pauses.clear()
+        previous = dict(api.sandboxes)
+        before = len(api.keys)
+        listings = len(api.listed)
+        if runs == ["unknown-nothing"]:
+            with pytest.raises(SandboxCreateError):
+                await environment._create_sandbox()
+            assert api.sandboxes == previous
+        else:
+            await environment._create_sandbox()
+            sandbox = f"sandbox-{len(previous)+1}"
+            assert environment._sandbox.sandbox_id == sandbox
+            assert api.sandboxes == {
+                **previous,
+                sandbox: {"environment_name": "task", "session_id": session, "reef": "trial"},
+            }
+        key = trial.sandbox_create_key(session)
+        assert key not in api.keys[:before]
+        assert api.keys[before:] and set(api.keys[before:]) == {key}
+        assert api.listed[listings:] == ([{"session_id": session}] if lookup else [])
+        if progress:
+            assert pauses[0] == 1 and sum(pauses) < 96 - elapsed
+        elif "verifier" in session:
+            assert pauses == [15] and len(api.keys) - before == 5
+        else:
+            assert not pauses and len(api.keys) - before == 2
+
+    async def exercise():
+        async with serving_e2b(api) as url:
+            monkeypatch.setenv("E2B_API_URL", url)
+            monkeypatch.setenv("E2B_API_KEY", E2B_API_KEY)
+            await create("one__env", ["lost-reply"])
+            await create("two__env", ["dropped-reply"])
+            await create("one__verifier__tests", ["capacity"] * 4)
+            await create("two__verifier__tests", ["lost-reply", *(["unavailable"] * 3)])
+            await create("fast__env", ["in-progress"], progress=6)
+            await create("slow__env", ["in-progress"], progress=10**6, elapsed=80, lookup=True)
+            await create("uncertain__env", ["unknown"], lookup=True)
+            await create("empty__env", ["unknown-nothing"], lookup=True)
+
+    asyncio.run(exercise())
 
 
 def harbor_modal_environment(
@@ -589,170 +523,144 @@ def modal_errors() -> dict[str, Exception]:
     }
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("refusal", "raised", "names"),
-    [
-        ("no-resources", SandboxCapacityError, SANDBOX_CAPACITY_ERRORS),
-        ("invalid-request", SandboxRequestError, SANDBOX_REQUEST_ERRORS),
-        # Any other error of the creation stays Modal's, and an evaluation counts it as an ordinary failed attempt.
-        ("credentials", None, frozenset()),
-    ],
-    ids=["no-resources", "invalid-request", "credentials"],
-)
-def test_reefs_modal_sandbox_creation_raises_reefs_error_for_modals_refusal(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    refusal: str,
-    raised: type[Exception] | None,
-    names: frozenset[str],
+@pytest.mark.integration
+def test_modal_classifies_only_creation_errors_and_preserves_later_failures_of_the_same_type(
+    tmp_path, monkeypatch
 ) -> None:
     modal = pytest.importorskip("modal")
+    from harbor.environments.modal import ModalEnvironment
 
-    error = modal_errors()[refusal]
+    monkeypatch.setenv("MODAL_SANDBOX_V2", "1")
+    skip_retry_pause(ModalEnvironment, monkeypatch)
+    environment = harbor_modal_environment(tmp_path)
     created = object()
-    calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
+    calls = []
 
-    async def create_sandbox(*entrypoint: str, **options: object) -> object:
+    async def create(*entrypoint, **options):
         calls.append((entrypoint, options))
-        if len(calls) > 1:
+        if refused:
             raise error
         return created
 
-    monkeypatch.setattr(modal.Sandbox, "create", SimpleNamespace(aio=create_sandbox))
-    environment = harbor_modal_environment(tmp_path)
-    creation = environment._create_sandbox(entrypoint=["sleep", "60"], experimental_options={"probe": 1})
-    assert asyncio.run(creation) is created
-    entrypoint, options = calls[0]
-    assert entrypoint == ("sleep", "60")
-    assert options["block_network"] is True and options["experimental_options"] == {"probe": 1}
-    with pytest.raises(type(error) if raised is None else raised) as refused:
-        asyncio.run(environment._create_sandbox())
-    assert len(calls) == 3  # Harbor retries the failed create once.
-    if raised is None:
-        assert refused.value is error
-        assert type(error).__name__ not in SANDBOX_CAPACITY_ERRORS | SANDBOX_REQUEST_ERRORS
-    else:
-        # Harbor keeps the class name of the error that ended a trial, and an evaluation reads it; the message keeps
-        # Modal's reason.
-        assert type(refused.value).__name__ in names
-        assert refused.value.__cause__ is error and str(error) in str(refused.value)
+    async def start_strategy(force_build):
+        assert (
+            await environment._create_sandbox(entrypoint=["sleep", "60"], experimental_options={"probe": 1}) is created
+        )
+        if setup_failed:
+            raise error
 
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "refusal",
-    ["invalid-request", "no-resources"],
-)
-def test_reefs_modal_start_keeps_modals_error_of_a_step_after_the_sandbox_creation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str
-) -> None:
-    """A step such as the image's stream or the setup fails with Modal's error: a rollout whose sandbox exists does not
-    fail for good or wait for capacity."""
-    pytest.importorskip("modal")
-    from harbor.environments.modal import ModalEnvironment
-
-    error = modal_errors()[refusal]
-
-    async def create_sandbox(environment: ModalEnvironment, **options: object) -> object:
-        return object()
-
-    environment = harbor_modal_environment(tmp_path)
-
-    async def start_strategy(*arguments: object, **options: object) -> None:
-        # Harbor's start strategy creates the sandbox, then runs its later steps.
-        await environment._create_sandbox()
-        raise error
-
-    monkeypatch.setattr(ModalEnvironment, "_create_sandbox", create_sandbox)
-    # Harbor's own start runs, and calls its strategy.
+    monkeypatch.setattr(modal.Sandbox, "create", SimpleNamespace(aio=create))
     monkeypatch.setattr(environment._strategy, "start", start_strategy)
-    with pytest.raises(type(error)) as started:
+    for reason, error in modal_errors().items():
+        calls.clear()
+        refused, setup_failed = True, False
+        wrapper = {"no-resources": SandboxCapacityError, "invalid-request": SandboxRequestError}.get(reason)
+        with pytest.raises(wrapper or type(error)) as result:
+            asyncio.run(environment.start(force_build=False))
+        assert len(calls) == 2
+        if wrapper is None:
+            assert (
+                result.value is error and type(error).__name__ not in SANDBOX_CAPACITY_ERRORS | SANDBOX_REQUEST_ERRORS
+            )
+        else:
+            names = SANDBOX_CAPACITY_ERRORS if wrapper is SandboxCapacityError else SANDBOX_REQUEST_ERRORS
+            assert (
+                type(result.value).__name__ in names
+                and result.value.__cause__ is error
+                and str(error) in str(result.value)
+            )
+        refused, setup_failed = False, True
+        with pytest.raises(type(error)) as later:
+            asyncio.run(environment.start(force_build=False))
+        assert later.value is error
+        setup_failed = False
         asyncio.run(environment.start(force_build=False))
-    assert started.value is error
+        assert len(calls) == 4
+        for entrypoint, options in calls:
+            assert entrypoint == ("sleep", "60")
+            assert options["block_network"] is True and options["experimental_options"] == {"probe": 1}
 
 
-@pytest.mark.unit
-def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_upload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("e2b")
-    from harbor.environments.base import ExecResult
-    from harbor.environments.e2b import E2BEnvironment
-
-    from reef.execution.sandbox.e2b import trial as reef_e2b
-
-    steps: list[tuple[object, ...]] = []
-
-    async def create() -> None:
-        steps.append(("create",))
-        environment._sandbox = object()
-
-    async def ensure_dirs(paths: object) -> None:
-        steps.append(("directories",))
-
-    async def upload() -> None:
-        steps.append(("upload",))
-
-    async def run(environment: E2BEnvironment, command: str, **options: object) -> ExecResult:
-        steps.append((command, options))
-        return ExecResult(stdout="", stderr="", return_code=0)
-
-    from unittest.mock import AsyncMock
-
-    environment = harbor_e2b_environments(tmp_path)["reef"]
-    monkeypatch.setattr(environment, "_does_template_exist", AsyncMock(return_value=True))
-    monkeypatch.setattr(environment, "_create_sandbox", create)
-    monkeypatch.setattr(environment, "ensure_dirs", ensure_dirs)
-    monkeypatch.setattr(environment, "_upload_environment_dir_after_start", upload)
-    monkeypatch.setattr(reef_e2b.E2BTrialEnvironment, "exec", run)
-    asyncio.run(environment.start(force_build=False))
-    assert steps == [
-        ("create",),
-        ("directories",),
-        ("upload",),
-        (
-            reef_e2b.SYSTEMD_TMP_CLEANUP_WAIT,
-            {"timeout_sec": reef_e2b.SYSTEMD_TMP_CLEANUP_WAIT_SECONDS, "user": "root"},
-        ),
-    ]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("first_process", "systemctl_answers", "questions"),
-    [
-        ("systemd", True, ["is-active", "is-system-running", "is-active"]),
-        # systemctl hangs, so timeout stops it after the first question, and the wait ends.
-        ("systemd", False, ["is-active"]),
-        ("bash", True, []),
-    ],
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(
+    st.sampled_from(["systemd", "bash"]),
+    st.integers(1, 5),
+    st.sampled_from(["starting", "timeout", "running", "degraded"]),
 )
-def test_the_systemd_tmp_cleanup_wait_waits_only_for_a_systemd_that_answers(
-    tmp_path: Path, first_process: str, systemctl_answers: bool, questions: list[str]
-) -> None:
+@example("systemd", 2, "starting")
+@example("systemd", 2, "timeout")
+@example("bash", 2, "starting")
+@example("systemd", 5, "degraded")
+@example("systemd", 4, "running")
+def test_boot_wait_runs_after_upload_and_stops_at_the_first_terminal_answer(first_process, active_at, state):
+    pytest.importorskip("e2b")
+    from unittest.mock import AsyncMock
+    from harbor.environments.base import ExecResult
+    from reef.execution.sandbox.e2b import trial
 
-    from reef.execution.sandbox.e2b.trial import SYSTEMD_TMP_CLEANUP_WAIT
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        asked = root / "questions"
+        # Substitute only the remote host's tools. Run the actual command dispatched by start().
+        tools = {
+            "cat": f'[ "$1" = /proc/1/comm ] && echo {first_process}',
+            "systemctl": (
+                'echo "$1" >> "$ASKED"\n'
+                f'if [ "$1" = is-active ]; then [ "$(grep -c is-active "$ASKED")" -ge {active_at} ]; '
+                f"else echo {state}; fi"
+            ),
+            "timeout": 'echo "$3" >> "$ASKED"; exit 124' if state == "timeout" else 'shift; exec "$@"',
+            "sleep": "true",
+        }
+        for name, body in tools.items():
+            (root / name).write_text("#!/bin/sh\n" + body + "\n")
+            (root / name).chmod(0o755)
 
-    tools = tmp_path / "bin"
-    tools.mkdir()
-    asked = tmp_path / "systemctl-questions"
-    hang = "" if systemctl_answers else f'[ "$2" = systemctl ] && echo "$3" >> {asked} && exit 124\n'
-    stand_ins = {
-        # The first process of the image.
-        "cat": f'[ "$1" = /proc/1/comm ] && echo {first_process}\n',
-        # The cleanup step is active at the second is-active; the boot does not end.
-        "systemctl": f'echo "$1" >> {asked}\n[ "$1" = is-active ] && [ "$(grep -c is-active {asked})" -ge 2 ]\n',
-        # coreutils timeout exits with 124 when it stops the command.
-        "timeout": f'{hang}shift\nexec "$@"\n',
-        "sleep": "true\n",
-    }
-    for name, body in stand_ins.items():
-        (tools / name).write_text("#!/bin/sh\n" + body)
-        (tools / name).chmod(0o755)
-    path = f"{tools}:{os.environ['PATH']}"
-    subprocess.run(["sh", "-c", SYSTEMD_TMP_CLEANUP_WAIT], check=True, env={**os.environ, "PATH": path}, timeout=30)
-    assert (asked.read_text().split() if asked.exists() else []) == questions
+        steps = []
+        environment = harbor_e2b_environments(root)["reef"]
+
+        async def create():
+            steps.append("create")
+            environment._sandbox = object()
+
+        async def ensure_dirs(paths):
+            steps.append("directories")
+
+        async def upload():
+            steps.append("upload")
+
+        async def run(command, **options):
+            steps.append((command, options))
+            subprocess.run(
+                ["sh", "-c", command],
+                check=True,
+                timeout=10,
+                env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "ASKED": str(asked)},
+            )
+            return ExecResult(stdout="", stderr="", return_code=0)
+
+        patch.setattr(environment, "_does_template_exist", AsyncMock(return_value=True))
+        patch.setattr(environment, "_create_sandbox", create)
+        patch.setattr(environment, "ensure_dirs", ensure_dirs)
+        patch.setattr(environment, "_upload_environment_dir_after_start", upload)
+        patch.setattr(environment, "exec", run)
+        asyncio.run(environment.start(force_build=False))
+        assert steps == [
+            "create",
+            "directories",
+            "upload",
+            (trial.SYSTEMD_TMP_CLEANUP_WAIT, {"timeout_sec": 150, "user": "root"}),
+        ]
+        expected = []
+        if first_process == "systemd":
+            if state == "timeout" or active_at == 1:
+                expected = ["is-active"]
+            elif state == "starting":
+                expected = ["is-active", "is-system-running"] * (active_at - 1) + ["is-active"]
+            else:
+                expected = ["is-active", "is-system-running"]
+        assert (asked.read_text().split() if asked.exists() else []) == expected
 
 
 @pytest.mark.integration
@@ -800,44 +708,38 @@ def test_a_dockerfile_for_e2b_sets_the_modes_of_copy_chmod_with_chmod(tmp_path: 
         assert dockerfile_with_copy_modes(rewritten, tmp_path) == rewritten
 
 
-@pytest.mark.unit
-def test_reefs_e2b_template_keeps_task_resources_and_the_modes_of_copy_chmod(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    e2b = pytest.importorskip("e2b")
+class TemplateCache:
+    """Retain the real SDK's serialized build requests. A start must use a currently resident alias."""
 
-    def recording(builds: dict[str, dict[str, object]], name: str) -> staticmethod:
-        async def build(**options: object) -> None:
-            template = options.pop("template")
-            builds[name] = {**options, "steps": json.loads(e2b.Template.to_json(template))["steps"]}
+    def __init__(self, patch):
+        e2b = pytest.importorskip("e2b")
+        from harbor.environments.base import ExecResult
+        from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment
 
-        return staticmethod(build)
+        self.templates = {}
+        self.built = []
+        self.started = []
 
-    def built(environments: dict[str, object]) -> dict[str, dict[str, object]]:
-        builds: dict[str, dict[str, object]] = {}
-        monkeypatch.setattr(e2b.AsyncTemplate, "build", recording(builds, "reef"))
-        asyncio.run(environments["reef"]._create_template())
-        return builds
+        async def exists(alias):
+            return alias in self.templates
 
-    plain = built(harbor_e2b_environments(tmp_path / "plain"))
-    assert ("WORKDIR", ["/app"]) in [(step["type"], step["args"]) for step in plain["reef"]["steps"]]
-    assert (plain["reef"]["cpu_count"], plain["reef"]["memory_mb"]) == (2, 4096)
+        async def build(*, alias, template, cpu_count, memory_mb):
+            self.built.append(alias)
+            self.templates[alias] = (cpu_count, memory_mb, json.loads(e2b.Template.to_json(template)))
 
-    dockerfile = "FROM python:3.12-slim\nUSER solver\nCOPY --chmod=0500 tool /opt/tool\n"
-    environments = harbor_e2b_environments(tmp_path / "modes", dockerfile=dockerfile)
-    modes = built(environments)
-    # A template with corrected COPY modes must use its own alias.
-    assert modes["reef"]["alias"].endswith("__copy-modes")
-    assert environments["reef"]._template_name == modes["reef"]["alias"]
-    steps = [(step["type"], step["args"]) for step in modes["reef"]["steps"]]
-    assert steps[steps.index(("USER", ["solver"])) + 1 :] == [
-        ("COPY", ["tool", "/opt/tool", "", ""]),
-        ("USER", ["root"]),
-        ("RUN", ["chmod 0500 /opt/tool"]),
-        ("USER", ["solver"]),
-        # E2B's default directory for a Dockerfile without WORKDIR.
-        ("WORKDIR", ["/home/user"]),
-    ]
+        async def create(*, template, **options):
+            assert template in self.templates
+            self.started.append(template)
+            return object()
+
+        async def noop(*args, **kwargs):
+            return ExecResult(stdout="", stderr="", return_code=0)
+
+        patch.setattr(e2b.AsyncTemplate, "alias_exists", staticmethod(exists))
+        patch.setattr(e2b.AsyncTemplate, "build", staticmethod(build))
+        patch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
+        for name in ("ensure_dirs", "_upload_environment_dir_after_start", "exec"):
+            patch.setattr(E2BTrialEnvironment, name, noop)
 
 
 @pytest.mark.integration
@@ -891,10 +793,6 @@ def test_only_an_e2b_trial_can_be_told_to_build_no_template(tmp_path: Path) -> N
     assert (task_path / "task.toml").read_text() == E2B_TASK_TOML
 
 
-class SandboxCreatedError(Exception):
-    """A stand-in ``_create_sandbox`` raises it: the template part of ``start`` passed, and the sandbox starts."""
-
-
 def trial_environments(
     tmp_path: Path, *, builds_templates: bool, prepared_images: Sequence[PreparedImage] = ()
 ) -> list[object]:
@@ -940,56 +838,37 @@ def write_separate_verifier_task(tmp_path: Path) -> None:
     (task_path / "tests" / "Dockerfile").write_text("FROM python:3.12-slim\nCOPY test.sh /tests/test.sh\n")
 
 
-@pytest.mark.unit
-def test_a_trial_that_builds_no_template_starts_only_from_the_prepared_task_and_verifier_templates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    e2b = pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b import trial as reef_e2b
+@pytest.mark.integration
+def test_only_build_enabled_trials_restore_either_evicted_template(tmp_path, monkeypatch):
+    cache = TemplateCache(monkeypatch)
+    from reef.execution.sandbox.e2b.trial import TemplateNotPreparedError, build_task_template
 
     write_separate_verifier_task(tmp_path)
-    aliases: set[str] = set()
-    built: list[str] = []
-    started: list[str] = []
+    prepared = asyncio.run(build_task_template(tmp_path / "task"))
+    trials = trial_environments(tmp_path, builds_templates=False)
+    aliases = [env._template_name for env in trials]
+    assert cache.built == aliases and aliases[0] == prepared != aliases[1]
+    for env in trials:
+        asyncio.run(env.start(force_build=False))
+    assert cache.started == aliases
 
-    async def alias_exists(alias: str, **options: object) -> bool:
-        return alias in aliases
-
-    async def build(**options: object) -> None:
-        built.append(str(options["alias"]))
-        aliases.add(str(options["alias"]))
-
-    async def create_sandbox(environment: reef_e2b.E2BTrialEnvironment) -> None:
-        started.append(environment._template_name)
-        raise SandboxCreatedError
-
-    monkeypatch.setattr(e2b.AsyncTemplate, "alias_exists", staticmethod(alias_exists))
-    monkeypatch.setattr(e2b.AsyncTemplate, "build", staticmethod(build))
-    monkeypatch.setattr(reef_e2b.E2BTrialEnvironment, "_create_sandbox", create_sandbox)
-
-    # The preparation builds both templates, as before; a trial that builds no template starts from each one.
-    prepared = asyncio.run(reef_e2b.build_task_template(tmp_path / "task"))
-    environment, verifier_environment = trial_environments(tmp_path, builds_templates=False)
-    assert built == [prepared, verifier_environment._template_name]
-    assert prepared == environment._template_name != verifier_environment._template_name
-    for trial_environment in (environment, verifier_environment):
-        with pytest.raises(SandboxCreatedError):
-            asyncio.run(trial_environment.start(force_build=False))
-    assert started == built
-
-    # A template that went away after the preparation fails the start: nothing builds it and no sandbox starts.
-    aliases.remove(verifier_environment._template_name)
-    with pytest.raises(reef_e2b.TemplateNotPreparedError, match="this trial builds no template"):
-        asyncio.run(trial_environments(tmp_path, builds_templates=False)[1].start(force_build=False))
-    assert (len(built), len(started)) == (2, 2)
-    # A trial that builds templates, the default, builds the missing one as before.
-    with pytest.raises(SandboxCreatedError):
-        asyncio.run(trial_environments(tmp_path, builds_templates=True)[1].start(force_build=False))
-    assert built[2:] == [verifier_environment._template_name]
+    for missing, alias in enumerate(aliases):
+        before = list(cache.started)
+        removed = cache.templates.pop(alias)
+        trials = trial_environments(tmp_path, builds_templates=False)
+        with pytest.raises(TemplateNotPreparedError, match="this trial builds no template"):
+            asyncio.run(trials[missing].start(force_build=False))
+        assert cache.started == before and alias not in cache.templates
+        asyncio.run(trials[1 - missing].start(force_build=False))
+        asyncio.run(trial_environments(tmp_path, builds_templates=True)[missing].start(force_build=False))
+        asyncio.run(trial_environments(tmp_path, builds_templates=False)[missing].start(force_build=False))
+        assert cache.built == aliases + aliases[: missing + 1]
+        assert cache.templates[alias] == removed
+        assert cache.started == [*before, aliases[1 - missing], alias, alias]
 
 
-@pytest.mark.unit
-def test_only_an_e2b_config_carries_prepared_images(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_image_selection_follows_the_directory_and_never_falls_back_to_a_build(tmp_path, monkeypatch) -> None:
     pytest.importorskip("e2b")
     from harbor.models.task.task import Task
     from harbor.models.trial.paths import TrialPaths
@@ -1024,6 +903,19 @@ def test_only_an_e2b_config_carries_prepared_images(tmp_path: Path) -> None:
     other = prepared_image("tests", VERIFIER_IMAGE).to_json()
     with pytest.raises(TemplateNotPreparedError, match=r"have no image of .*environment \(source image None\)"):
         E2BTrialEnvironment(**options, prepared_images=[other], task_directory=str(task_path))
+
+    cache = TemplateCache(monkeypatch)
+    pair = tmp_path / "paired"
+    write_separate_verifier_task(pair)
+    images = (image, prepared_image("tests", VERIFIER_IMAGE))
+    for order in (images, images[::-1]):
+        trials = trial_environments(pair, builds_templates=False, prepared_images=order)
+        assert [env.prepared_image for env in trials] == list(images)
+        for env in trials:
+            skip_retry_pause(env, monkeypatch)
+            with pytest.raises(TemplateNotPreparedError, match="only from a template"):
+                asyncio.run(env.start(force_build=True))
+    assert cache.built == cache.started == []
 
 
 def test_a_process_names_the_e2b_trial_environment_of_its_deployment(tmp_path: Path, monkeypatch) -> None:
@@ -1083,79 +975,66 @@ def create_e2b_trial_environment(task_path: Path, trial_dir: Path, session_id: s
     )
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"memory_mb": 8192},
-        {"cpus": 4},
-        {"image": "registry.example/app:2"},
-    ],
-    ids=["memory", "cpus", "image"],
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from([1, 2, 4]),
+            st.sampled_from([1024, 4096, 8192]),
+            st.one_of(
+                st.none(), st.sampled_from(["app:1", "app:2"]), st.integers(0, 0o777).map(lambda mode: f"{mode:04o}")
+            ),
+        ),
+        min_size=1,
+        max_size=5,
+    )
 )
-def test_an_e2b_trial_rebuilds_and_starts_with_updated_memory_cpus_and_image(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, object]
-) -> None:
-    e2b = pytest.importorskip("e2b")
-    from harbor.environments.base import ExecResult
-
+@example([(2, 4096, None), (2, 4096, "0500")])
+@example([(1, 1024, "app:1"), (4, 1024, "app:1"), (1, 1024, "app:1"), (1, 8192, "app:1"), (1, 1024, "app:2")])
+def test_prebuild_and_trial_reuse_exactly_the_templates_matching_each_task_revision(revisions):
     from reef.evaluation.service.task_templates import DockerfileTemplateBuilder
-    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment
 
-    harbor_e2b_environments(tmp_path)
-    task_path = tmp_path / "task"
-    first: dict[str, object] = {"image": "registry.example/app:1", "cpus": 1, "memory_mb": 1024}
-    updated = {**first, **change}
-
-    built: dict[str, dict[str, object]] = {}
-    started: list[str] = []
-
-    async def alias_exists(alias: str, **options: object) -> bool:
-        return alias in built
-
-    async def build(**options: object) -> None:
-        template = options["template"]
-        alias = str(options["alias"])
-        built[alias] = {
-            "image": json.loads(e2b.Template.to_json(template))["fromImage"],
-            "cpus": options["cpu_count"],
-            "memory_mb": options["memory_mb"],
-        }
-
-    async def create_sandbox(**options: object) -> object:
-        started.append(str(options["template"]))
-        return object()
-
-    async def noop(*args: object, **kwargs: object) -> None:
-        return None
-
-    async def noop_exec(*args: object, **kwargs: object) -> ExecResult:
-        return ExecResult(stdout="", stderr="", return_code=0)
-
-    monkeypatch.setattr(e2b.AsyncTemplate, "alias_exists", staticmethod(alias_exists))
-    monkeypatch.setattr(e2b.AsyncTemplate, "build", staticmethod(build))
-    monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create_sandbox))
-    monkeypatch.setattr(E2BTrialEnvironment, "ensure_dirs", noop)
-    monkeypatch.setattr(E2BTrialEnvironment, "_upload_environment_dir_after_start", noop)
-    monkeypatch.setattr(E2BTrialEnvironment, "exec", noop_exec)
-
-    builder = DockerfileTemplateBuilder()
-    for step, spec in enumerate((first, updated)):
-        write_e2b_task_toml(
-            task_path,
-            cpus=int(spec["cpus"]),
-            memory_mb=int(spec["memory_mb"]),
-            docker_image=str(spec["image"]),
-        )
-        asyncio.run(builder.build_for_version(None, "scenario", "task", task_path, task_digest=None))
-        environment = create_e2b_trial_environment(task_path, tmp_path / f"trial-{step}")
-        asyncio.run(environment.start(force_build=False))
-
-    assert len(built) == 2 and len(started) == 2
-    assert started[0] != started[1]
-    assert all(re.fullmatch(r"[A-Za-z0-9_-]+", alias) for alias in started)
-    assert built[started[0]] == first
-    assert built[started[1]] == updated
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        cache = TemplateCache(patch)
+        root = Path(directory)
+        harbor_e2b_environments(root)
+        task = root / "task"
+        builder = DockerfileTemplateBuilder()
+        aliases = {}
+        for step, revision in enumerate([*revisions, revisions[0]]):
+            cpus, memory, source = revision
+            mode = source if source and source.isdigit() else None
+            image = f"registry.example/{source}" if source and not mode else None
+            body = f"USER solver\nCOPY --chmod={mode} tool /opt/tool" if mode else "WORKDIR /app"
+            (task / "environment" / "Dockerfile").write_text(f"FROM python:3.12-slim\n{body}\n")
+            write_e2b_task_toml(task, cpus=cpus, memory_mb=memory, docker_image=image)
+            asyncio.run(builder.build_for_version(None, "scenario", "task", task, task_digest=None))
+            environment = create_e2b_trial_environment(task, root / f"trial-{step}")
+            alias = environment._template_name
+            assert re.fullmatch(r"[A-Za-z0-9_-]+", alias)
+            assert alias == aliases.setdefault(revision, alias)
+            assert cache.built == list(aliases.values()) and len(cache.templates) == len(aliases)
+            asyncio.run(environment.start(force_build=False))
+            assert cache.started == [aliases[rev] for rev in revisions[:step]] + [alias]
+            assert cache.built == list(aliases.values())
+            cores, mb, template = cache.templates[alias]
+            assert (cores, mb) == (cpus, memory)
+            assert alias.endswith("__copy-modes") == bool(mode)
+            if image:
+                assert template["fromImage"] == image
+                continue
+            steps = [(s["type"], s["args"]) for s in template["steps"]]
+            if not mode:
+                assert ("WORKDIR", ["/app"]) in steps
+            else:
+                assert steps[steps.index(("USER", ["solver"])) + 1 :] == [
+                    ("COPY", ["tool", "/opt/tool", "", ""]),
+                    ("USER", ["root"]),
+                    ("RUN", [f"chmod {mode} /opt/tool"]),
+                    ("USER", ["solver"]),
+                    ("WORKDIR", ["/home/user"]),
+                ]
 
 
 @pytest.mark.property
@@ -1189,45 +1068,36 @@ def test_template_aliases_partition_resources_but_ignore_numeric_representation(
             aliases.add(alias)
 
 
-@pytest.mark.unit
-def test_separate_verifier_sharing_environment_dir_with_different_resources_builds_both_templates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    e2b = pytest.importorskip("e2b")
+@pytest.mark.integration
+def test_a_shared_directory_reuses_a_task_template_only_for_identical_verifier_resources(tmp_path, monkeypatch):
+    cache = TemplateCache(monkeypatch)
     from harbor.models.task.task import Task
-
     from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment, build_task_templates, task_environments
 
     harbor_e2b_environments(tmp_path)
-    task_path = tmp_path / "task"
-    write_e2b_task_toml(
-        task_path,
-        cpus=2,
-        memory_mb=4096,
-        verifier=(
-            '[verifier]\ntimeout_sec = 300\nenvironment_mode = "separate"\n\n'
-            "[verifier.environment]\ncpus = 4\nmemory_mb = 8192\n"
-        ),
-    )
-    environments = task_environments(Task(task_path))
-    assert len(environments) == 2 and environments[0][0] == environments[1][0]
-
-    built: dict[str, tuple[object, object]] = {}
-
-    async def alias_exists(alias: str, **options: object) -> bool:
-        return alias in built
-
-    async def build(**options: object) -> None:
-        built[str(options["alias"])] = (options["cpu_count"], options["memory_mb"])
-
-    monkeypatch.setattr(e2b.AsyncTemplate, "alias_exists", staticmethod(alias_exists))
-    monkeypatch.setattr(e2b.AsyncTemplate, "build", staticmethod(build))
-
-    task_alias = asyncio.run(build_task_templates(E2BTrialEnvironment, task_path))
-    assert len(built) == 2
-    assert built[task_alias] == (2, 4096)
-    other_aliases = [alias for alias in built if alias != task_alias]
-    assert len(other_aliases) == 1 and built[other_aliases[0]] == (4, 8192)
+    task = tmp_path / "task"
+    aliases = {}
+    for cpus, memory in [(4, 8192), (2, 4096), (4, 4096), (2, 8192), (4, 8192)]:
+        write_e2b_task_toml(
+            task,
+            cpus=2,
+            memory_mb=4096,
+            verifier=(
+                '[verifier]\ntimeout_sec = 300\nenvironment_mode = "separate"\n\n'
+                f"[verifier.environment]\ncpus = {cpus}\nmemory_mb = {memory}\n"
+            ),
+        )
+        task_env, verifier = task_environments(Task(task))
+        assert task_env[0] == verifier[0]
+        prepared = asyncio.run(build_task_templates(E2BTrialEnvironment, task))
+        envs = trial_environments(tmp_path, builds_templates=False)
+        assert envs[0]._template_name == prepared
+        for env, resources in zip(envs, [(2, 4096), (cpus, memory)], strict=True):
+            alias = env._template_name
+            assert alias == aliases.setdefault(resources, alias)
+            asyncio.run(env.start(force_build=False))
+            assert cache.started[-1] == alias and cache.templates[alias][:2] == resources
+        assert cache.built == list(aliases.values())
 
 
 @pytest.mark.parametrize("compose", [None, "task", "run"])

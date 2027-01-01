@@ -9,14 +9,16 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.polling import wait_until
 
 from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
@@ -24,7 +26,7 @@ from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, P
 
 e2b = pytest.importorskip("e2b")
 commands = pytest.importorskip("reef.execution.sandbox.e2b.commands")
-pytestmark = pytest.mark.unit
+
 
 #: ``setsid`` of util-linux, which macOS does not have.
 SETSID = f"""#!{sys.executable}
@@ -104,7 +106,7 @@ class Commands:
         self.connects += 1
         if self.unreachable:
             raise e2b.SandboxUnreachableException("no route")
-        (process,) = self.started
+        (process,) = [running for running in self.started if running.pid == pid]
         assert pid == process.pid and timeout > 0
         if process.poll() is not None:
             raise e2b.NotFoundException(f"process {pid} not found")
@@ -125,6 +127,7 @@ class Files:
     def __init__(self, home: Path) -> None:
         self.home = home
         self.closed = 0
+        self.consumed = 0
 
     def read(self, path: str, *, format: str, user: str) -> Reader:
         assert (format, user) == ("stream", "root")
@@ -137,7 +140,9 @@ class Reader:
         self.pieces = iter([data[start : start + 4096] for start in range(0, len(data), 4096)])
 
     def __iter__(self) -> Iterator[bytes]:
-        return self.pieces
+        for part in self.pieces:
+            self.files.consumed += 1
+            yield part
 
     def __enter__(self) -> Reader:
         return self
@@ -186,34 +191,54 @@ def records(home: Path) -> list[str]:
     return sorted(path.name.split(".", 1)[1] for path in home.glob("reef-command-*"))
 
 
-def test_a_command_ends_with_its_status_output_and_environment(
-    session: E2BSession, sandbox: Sandbox, tmp_path
+@pytest.mark.integration
+def test_recovery_after_a_failed_launch_preserves_command_identity_across_lost_exit_events(
+    session: E2BSession, sandbox: Sandbox, tmp_path: Path
 ) -> None:
-    sandbox.commands.unreachable = True
+    runner = sandbox.commands
+    runner.unreachable = True
     with pytest.raises(ProgramLaunchError, match="could not run the command: no route"):
         session.execute("true", env={}, timeout=60)
-    assert not sandbox.commands.started and not records(tmp_path)
-    sandbox.commands.unreachable = False
-    command = 'echo "it\'s $NAME $DEPLOYMENT_KEY"; echo wrong >&2; exit 7'
-    outcome = session.execute(command, env={"NAME": "here"}, timeout=60)
-    # The deployment's own environment stays out of a command that is not its own.
-    assert outcome == ProcessOutcome(7, "it's here \n", "wrong\n")
+    assert not runner.started and not records(tmp_path)
+    runner.unreachable = False
+    expected = []
+    for exit_code in (7, 0, 5, 125):
+        runner.after_exit = exit_code != 7
+        runner.failures = drops()[: int(runner.after_exit)]
+        name = "here" if exit_code == 7 else f"trial {exit_code}"
+        command = f'echo "it\'s $NAME $DEPLOYMENT_KEY"; echo wrong >&2; exit {exit_code}'
+        outcome = session.execute(command, env={"NAME": name}, timeout=60)
+        assert outcome == ProcessOutcome(exit_code, f"it's {name} \n", "wrong\n")
+        expected.append((exit_code, outcome.stdout, outcome.stderr))
+        assert runner.connects == len(expected) - 1 and len(runner.started) == len(expected)
     assert session.execute("true", env={}, timeout=60) == ProcessOutcome(0, "", "")
-    assert sandbox.commands.options == [{"user": "root", "timeout": 60}] * 2
-    assert records(tmp_path) == ["err", "err", "out", "out", "status", "status"]
-    assert sandbox.commands.connects == 0
+    expected.append((0, "", ""))
+    assert runner.connects == 3
+    assert runner.options == [{"user": "root", "timeout": 60}] * len(expected)
+    assert records(tmp_path) == sorted(["err", "out", "status"] * len(expected))
+    saved = [
+        (int(file.read_text()), file.with_suffix(".out").read_text(), file.with_suffix(".err").read_text())
+        for file in tmp_path.glob("*.status")
+    ]
+    assert sorted(saved) == sorted(expected)
 
 
-def test_only_the_end_of_the_output_comes_back(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
-    monkeypatch.setattr(commands, "MAX_OUTPUT_BYTES", 5000)
-    outcome = session.execute("printf 'é%.0s' $(seq 3000); echo end", env={}, timeout=60)
-    # The cut falls inside a character: 5000 bytes hold 2498 whole ones, half of another and the last line.
-    assert outcome.stdout == "é" * 2498 + "end\n" and outcome.stderr == ""
-    # A record that grew after its command wrote it is read no further than the limit.
+@pytest.mark.property
+def test_both_output_streams_keep_the_last_bytes_and_a_growing_record_is_read_only_to_its_limit(
+    session: E2BSession, sandbox: Sandbox, monkeypatch
+) -> None:
+    text = "é" * 3000 + "end\n"
+    for limit in (1, 4095, 4096, 4097, 4999, 5000, 6004, 6005):
+        monkeypatch.setattr(commands, "MAX_OUTPUT_BYTES", limit)
+        outcome = session.execute(
+            'printf "%s" "$OUT"; printf "%s" "$ERR" >&2', env={"OUT": text, "ERR": "ok"}, timeout=60
+        )
+        assert outcome == ProcessOutcome(0, text.encode()[-limit:].decode(errors="replace"), "ok"[-limit:])
+    assert sandbox.files.closed == 16
     record = next(sandbox.commands.home.glob("reef-command-*.out"))
-    record.write_bytes(b"x" * 50_000)
+    record.write_bytes(b"x" * 50000)
     assert session.read_start(f"/root/{record.name}", 5000) == b"x" * 5000
-    assert sandbox.files.closed == 3
+    assert sandbox.files.closed == 17
 
 
 def drops() -> list[Exception]:
@@ -229,27 +254,37 @@ def drops() -> list[Exception]:
     ]
 
 
-def test_a_command_outlives_its_streams(session: E2BSession, sandbox: Sandbox) -> None:
-    sandbox.commands.failures = list(drops())
-    outcome = session.execute("echo before; sleep 0.5; echo after; exit 3", env={}, timeout=60)
-    assert outcome == ProcessOutcome(3, "before\nafter\n", "")
-    assert sandbox.commands.connects == len(drops()) and len(sandbox.commands.started) == 1
-
-
-@pytest.mark.parametrize("exit_code", [0, 5])
-def test_a_command_that_ends_while_no_stream_is_open_keeps_its_status_and_output(
-    session: E2BSession, sandbox: Sandbox, exit_code: int
+@pytest.mark.integration
+def test_stream_drops_reconnect_to_the_original_process_without_repeating_its_side_effects(
+    session: E2BSession, sandbox: Sandbox, monkeypatch, tmp_path: Path
 ) -> None:
-    sandbox.commands.failures, sandbox.commands.after_exit = drops()[:1], True
-    outcome = session.execute(f"echo done; exit {exit_code}", env={}, timeout=60)
-    assert outcome == ProcessOutcome(exit_code, "done\n", "") and sandbox.commands.connects == 1
+    runner = sandbox.commands
+    connect = runner.connect
+    finished = tmp_path / "finish"
+    effects = tmp_path / "effects"
 
+    def reconnect(pid, timeout):
+        stream = connect(pid, timeout)
+        if not runner.failures and stream.failure is None:
+            finished.touch()
+        return stream
 
-def test_a_process_that_left_no_status_is_a_lost_command(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
-    monkeypatch.setattr(commands, "recorded_command", lambda command, record: "exit 0")
-    sandbox.commands.failures, sandbox.commands.after_exit = drops()[:1], True
-    with pytest.raises(ProgramLaunchError, match="lost the command"):
-        session.execute("true", env={}, timeout=60)
+    monkeypatch.setattr(runner, "connect", reconnect)
+    command = 'echo once >>"$EFFECTS"; echo before; while [ ! -f "$GO" ]; do sleep 0.01; done; echo after; exit 3'
+    for attempt in (1, 2):
+        if attempt == 2:
+            # A steady reconnect starts a fresh outage window, even with a budget of zero.
+            monkeypatch.setattr(commands, "STEADY_STREAM_S", 0.0)
+            monkeypatch.setattr(commands, "RECORDED_RETRIES", replace(commands.RECORDED_RETRIES, outage_s=0.0))
+        runner.failures = drops()
+        try:
+            outcome = session.execute(command, env={"GO": str(finished), "EFFECTS": str(effects)}, timeout=60)
+        finally:
+            finished.touch()
+        assert outcome == ProcessOutcome(3, "before\nafter\n", "")
+        assert runner.connects == attempt * len(drops()) and len(runner.started) == attempt
+        assert effects.read_text().splitlines() == ["once"] * attempt
+        finished.unlink()
 
 
 def alive(pid: int) -> bool:
@@ -273,106 +308,165 @@ def children(tmp_path: Path) -> Iterator[Path]:
 BUSY = 'trap \'\' TERM HUP INT; sleep 600 & echo $! >"$CHILD.new"; mv "$CHILD.new" "$CHILD"; wait'
 
 
-def test_a_command_past_its_limit_is_killed(session: E2BSession, sandbox: Sandbox, children) -> None:
+@pytest.mark.integration
+def test_timeout_stops_the_process_group_and_a_failed_group_stop_still_stops_its_process(
+    session: E2BSession, sandbox: Sandbox, children, monkeypatch
+) -> None:
     with pytest.raises(ProgramTimeoutError, match="ran past its 2 s limit"):
         session.execute(BUSY, env={"CHILD": str(children)}, timeout=2)
     wait_until(lambda: not alive(int(children.read_text())))
     wait_until(lambda: sandbox.commands.started[0].poll() is not None)
-
-
-def test_a_status_that_comes_after_the_limit_does_not_count(
-    session: E2BSession, sandbox: Sandbox, monkeypatch
-) -> None:
-    """The command ends while no stream is open, and the read of its status takes longer than the command had."""
-    sandbox.commands.failures, sandbox.commands.after_exit = drops()[:1], True
-    read = session.read_start
-
-    def read_late(path: str, max_bytes: int) -> bytes:
-        time.sleep(1.5)
-        return read(path, max_bytes)
-
-    monkeypatch.setattr(session, "read_start", read_late)
-    with pytest.raises(ProgramTimeoutError, match="ran past its 1 s limit"):
-        session.execute("true", env={}, timeout=1)
-
-
-def test_a_process_is_killed_also_when_its_group_cannot_be(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
     process = sandbox.commands.run("exec sleep 30", background=True, user="root", timeout=0).process
+    refused = []
 
-    def refused(command: str, **options) -> None:
+    def refuse_group(command, **options):
+        refused.append(command)
         raise e2b.SandboxUnreachableException("no route")
 
-    monkeypatch.setattr(sandbox.commands, "run", refused)
-    session.kill_command(process.pid, "/root/reef-command-1")
-    assert process.wait(10) == -signal.SIGKILL
+    with monkeypatch.context() as patch:
+        patch.setattr(sandbox.commands, "run", refuse_group)
+        session.kill_command(process.pid, "/root/reef-command-1")
+        assert len(refused) == 1 and process.wait(10) == -signal.SIGKILL
+    assert session.execute("echo recovered", env={}, timeout=60) == ProcessOutcome(0, "recovered\n", "")
+    assert all(running.poll() is not None for running in sandbox.commands.started)
 
 
-def test_a_lost_sandbox_ends_the_command_with_an_error(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
-    sandbox.commands.failures = [e2b.SandboxNotRunningException("the sandbox was killed")]
-    with pytest.raises(ProgramLaunchError, match="the sandbox was killed"):
-        session.execute("sleep 30", env={}, timeout=600)
-    assert sandbox.commands.connects == 0
+@pytest.mark.integration
+def test_lost_exit_events_require_a_valid_status_strictly_before_the_deadline(
+    session: E2BSession, sandbox: Sandbox, monkeypatch
+) -> None:
+    read = session.read_start
+    runner = sandbox.commands
+    runner.after_exit = True
+    clock = 0.0
+    monkeypatch.setattr(commands, "time", SimpleNamespace(monotonic=lambda: clock))
+
+    def status(path, max_bytes):
+        nonlocal clock
+        if path.endswith(".status"):
+            clock = arrival
+        return read(path, max_bytes)
+
+    monkeypatch.setattr(session, "read_start", status)
+    for arrival in (0.999, 1.0, 1.5):
+        runner.failures = drops()[:1]
+        clock = 0.0
+        if arrival < 1:
+            assert session.execute("echo kept; exit 5", env={}, timeout=1) == ProcessOutcome(5, "kept\n", "")
+        else:
+            with pytest.raises(ProgramTimeoutError, match="ran past its 1 s limit"):
+                session.execute("true", env={}, timeout=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(commands, "recorded_command", lambda command, record: "exit 0")
+        runner.failures = drops()[:1]
+        with pytest.raises(ProgramLaunchError, match="lost the command"):
+            session.execute("true", env={}, timeout=60)
+    assert runner.connects == len(runner.started) == 4
 
 
-def test_an_outage_that_does_not_end_is_a_lost_sandbox(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
-    monkeypatch.setattr(commands, "RECORDED_RETRIES", replace(commands.RECORDED_RETRIES, outage_s=0.3))
-    ran = sandbox.commands.run
-
-    def run_then_vanish(command: str, **options) -> Stream:
-        stream = ran(command, **options)
-        sandbox.commands.unreachable = True
-        return stream
-
-    monkeypatch.setattr(sandbox.commands, "run", run_then_vanish)
-    sandbox.commands.failures = drops()[:1]
-    with pytest.raises(ProgramLaunchError, match="lost the command: no route"):
-        session.execute("sleep 30", env={}, timeout=600)
-    assert sandbox.commands.connects > 2
+@pytest.mark.integration
+def test_a_terminal_sandbox_error_never_reconnects_even_after_successful_commands(
+    session: E2BSession, sandbox: Sandbox
+) -> None:
+    assert session.execute("true", env={}, timeout=60).exit_code == 0
+    failure = e2b.SandboxNotRunningException("the sandbox was killed")
+    sandbox.commands.failures = [failure]
+    with pytest.raises(ProgramLaunchError, match="the sandbox was killed") as raised:
+        session.execute("true", env={}, timeout=600)
+    assert raised.value.__cause__ is failure
+    assert sandbox.commands.connects == 0 and len(sandbox.commands.started) == 2
 
 
-def test_a_steady_stream_ends_an_outage(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
-    # Each stream counts as steady, so an old drop does not shorten the time that Reef has for the next one.
-    monkeypatch.setattr(commands, "STEADY_STREAM_S", 0.0)
-    monkeypatch.setattr(commands, "RECORDED_RETRIES", replace(commands.RECORDED_RETRIES, outage_s=0.0))
-    sandbox.commands.failures = list(drops())
-    assert session.execute("sleep 0.5", env={}, timeout=60).exit_code == 0
-    assert sandbox.commands.connects == len(drops())
+@pytest.mark.property
+def test_reconnection_stops_at_the_first_expired_outage_budget(
+    session: E2BSession, sandbox: Sandbox, monkeypatch
+) -> None:
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def unreachable(pid, timeout):
+        sandbox.commands.connects += 1
+        raise e2b.SandboxUnreachableException("no route")
+
+    monkeypatch.setattr(commands, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr(sandbox.commands, "connect", unreachable)
+    for budget in (0, 1, 3, 5):
+        before = sandbox.commands.connects
+        now = 0.0
+        monkeypatch.setattr(
+            commands, "RECORDED_RETRIES", replace(commands.RECORDED_RETRIES, outage_s=budget, pause_s=1)
+        )
+        sandbox.commands.failures = drops()[:1]
+        with pytest.raises(ProgramLaunchError, match="lost the command: no route"):
+            session.execute("true", env={}, timeout=600)
+        assert now == budget + 1 and sandbox.commands.connects - before == budget + 2
 
 
-def test_the_network_is_limited_to_the_hosts_or_closed(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(
+    st.lists(
+        st.lists(st.sampled_from(["pypi.org", "10.1.0.0/16", "example.org"]), unique=True), min_size=1, max_size=5
+    )
+)
+@example([["pypi.org", "10.1.0.0/16"], []])
+def test_network_updates_replace_the_previous_policy_and_recover_after_a_refusal(updates) -> None:
     from pathlib import PurePosixPath
+
     from reef.core.recipe_rounds.manifest import SrcLimits
 
     assert E2BExecutor.limits_network
-    script = SrcLimits(PurePosixPath("src/run.sh"), 60, egress=("pypi.org", "10.1.0.0/16"))
-    session.limit_network(script.egress)
-    session.limit_network(replace(script, egress=()).egress)
-    assert sandbox.networks == [
-        {"allow_out": ["pypi.org", "10.1.0.0/16"], "deny_out": ["0.0.0.0/0"]},
-        {"allow_internet_access": False},
-    ]
 
-    def refuse(network: dict[str, object]) -> None:
+    def refuse(network):
         raise e2b.InvalidArgumentException("invalid denied CIDR")
 
-    monkeypatch.setattr(sandbox, "update_network", refuse)
-    with pytest.raises(ProgramLaunchError, match="could not limit the network of the E2B sandbox: invalid denied"):
-        session.limit_network([])
+    with TemporaryDirectory() as directory:
+        provider = Sandbox(Path(directory))
+        with closing(E2BSession(provider)) as session:
+            expected = []
+            for hosts in updates:
+                script = SrcLimits(PurePosixPath("src/run.sh"), 60, egress=tuple(hosts))
+                session.limit_network(script.egress)
+                expected.append(
+                    {"allow_out": hosts, "deny_out": ["0.0.0.0/0"]} if hosts else {"allow_internet_access": False}
+                )
+                assert provider.networks == expected
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(provider, "update_network", refuse)
+                with pytest.raises(
+                    ProgramLaunchError, match="could not limit the network of the E2B sandbox: invalid denied"
+                ):
+                    session.limit_network([])
+            session.limit_network([])
+            assert provider.networks == [*expected, {"allow_internet_access": False}]
 
 
-def test_file_stream_and_bounded_read_agree_across_chunk_boundaries(
-    session: E2BSession, sandbox: Sandbox, tmp_path
-) -> None:
-    data = bytes(range(256)) * 39 + b"complete payload"
-    (tmp_path / "big").write_bytes(data)
-    chunks = list(session.read_stream("/root/big"))
-    assert list(map(len, chunks)) == [4096, 4096, 1808]
-    assert b"".join(chunks) == data
-    with closing(session.read_stream("/root/big")) as pieces:
-        assert next(pieces) == data[:4096]
-    assert sandbox.files.closed == 2
-    for boundary in (4096, 8192, len(data)):
-        for limit in range(boundary - 1, boundary + 2):
-            before = sandbox.files.closed
-            assert session.read_start("/root/big", limit) == data[:limit]
-            assert sandbox.files.closed == before + 1
+@pytest.mark.property
+@settings(max_examples=22, deadline=None)
+@given(st.binary(min_size=1, max_size=512), st.integers(0, 16400), st.integers(1, 16401))
+@example(bytes(range(256)), 10000, 8192)
+def test_bounded_reads_stop_at_the_first_covering_chunk_and_always_release_the_reader(pattern, size, bound) -> None:
+    data = (pattern * (size // len(pattern) + 1))[:size]
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "big").write_bytes(data)
+        provider = Sandbox(root)
+        with closing(E2BSession(provider)) as session:
+            chunks = list(session.read_stream("/root/big"))
+            assert chunks == [data[i : i + 4096] for i in range(0, size, 4096)]
+            with closing(session.read_stream("/root/big")) as pieces:
+                assert next(pieces, b"") == data[:4096]
+            files = provider.files
+            assert files.closed == 2
+            limits = {
+                bound,
+                *[base + offset for base in (4096, 8192, size) for offset in (-1, 0, 1) if base + offset > 0],
+            }
+            for limit in limits:
+                before = files.consumed
+                assert session.read_start("/root/big", limit) == data[:limit]
+                assert files.consumed - before == (min(limit, size) + 4095) // 4096
+            assert files.closed == 2 + len(limits)
