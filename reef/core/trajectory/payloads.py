@@ -26,7 +26,7 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.protocol.base import canonical_json
+from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.training.images import image_path
 
 #: The providers whose payload shapes this module knows.
@@ -184,12 +184,24 @@ def atif_tool_call(call_id: Any, name: Any, arguments: Any) -> dict[str, Any]:
     """The ATIF tool call of a provider call; a JSON-string ``arguments`` is parsed into an object."""
     if isinstance(arguments, str):
         try:
-            arguments = json.loads(arguments)
-        except json.JSONDecodeError:
+            arguments = arguments_value(arguments)
+        except ValueError:
             arguments = {"raw_arguments": arguments}
     if not isinstance(arguments, Mapping):
         arguments = {"raw_arguments": arguments}
     return {"tool_call_id": str(call_id), "function_name": str(name), "arguments": dict(arguments)}
+
+
+def arguments_value(text: str) -> JsonValue:
+    """The JSON value of a tool call's ``arguments`` string. ``ValueError`` for text that is not JSON, that has a
+    number too long or brackets too deep for Python to read, or whose value has no UTF-8 form, such as half of an
+    escaped emoji."""
+    try:
+        value: JsonValue = json.loads(text)
+        json.dumps(value, ensure_ascii=False).encode()
+    except RecursionError as error:
+        raise ValueError("the tool arguments are nested too deep") from error
+    return value
 
 
 def arguments_json(arguments: Mapping[str, Any]) -> str:
@@ -240,13 +252,13 @@ def openai_chat_elements(message: Mapping[str, Any], *, copied: bool) -> list[di
     role = message.get("role")
     if role == "tool":
         return [{"source_call_id": str(message.get("tool_call_id")), "content": atif_message(message.get("content"))}]
-    calls = [
-        atif_tool_call(
-            call.get("id"), (call.get("function") or {}).get("name"), (call.get("function") or {}).get("arguments")
-        )
-        for call in message.get("tool_calls") or []
-        if isinstance(call, Mapping)
-    ]
+    raw_calls = message.get("tool_calls")
+    calls: list[dict[str, Any]] = []
+    for call in raw_calls if isinstance(raw_calls, list) else ():
+        if isinstance(call, Mapping):
+            raw_function = call.get("function")
+            function = raw_function if isinstance(raw_function, Mapping) else {}
+            calls.append(atif_tool_call(call.get("id"), function.get("name"), function.get("arguments")))
     source = source_of(role)
     return [
         step(
@@ -450,6 +462,8 @@ def atif_agent(tools: Any, provider: str) -> dict[str, Any]:
         function = tool_function(tool, provider) if isinstance(tool, Mapping) else None
         if function is None:
             others.append({"index": index, "tool": tool})
+        elif provider == OPENAI_CHAT:
+            definitions.append(dict(tool))
         else:
             definitions.append({"type": "function", "function": function})
     agent: dict[str, Any] = {"tool_definitions": definitions}
@@ -474,8 +488,7 @@ def tool_function(tool: Mapping[str, Any], provider: str) -> dict[str, Any] | No
         inner = tool.get("function")
         if not isinstance(inner, Mapping):
             return None
-        function = {"name": inner.get("name"), "parameters": inner.get("parameters")}
-        tool = inner
+        return dict(inner)
     if function["parameters"] is None:
         # A tool without parameters has none in its schema either, as a chat template expects.
         function.pop("parameters")
@@ -494,7 +507,7 @@ def provider_tools(agent: Mapping[str, Any], provider: str) -> Any:
         elif provider == OPENAI_RESPONSES:
             tool = {"type": "function", "name": function.get("name"), "parameters": function.get("parameters")}
         else:
-            tool = {"type": "function", "function": dict(function)}
+            tool = dict(definition)
         if provider != OPENAI_CHAT and "description" in function:
             tool["description"] = function["description"]
         tools.append(tool)
@@ -542,6 +555,7 @@ __all__ = [
     "ANTHROPIC",
     "OPENAI_CHAT",
     "OPENAI_RESPONSES",
+    "arguments_value",
     "atif_agent",
     "atif_message",
     "message_entry",

@@ -20,6 +20,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from aiohttp import ClientSession, web
+from hypothesis import given
+from hypothesis import strategies as st
 from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
 from tests.support.polling import wait_until
 
@@ -33,7 +35,7 @@ from reef.inference.deployment import InferenceConnection, InferenceService
 from reef.inference.engine_contracts import FixedEngineClients, InferenceBackend
 from reef.inference.engine_groups import AdapterGroupsRuntime, EngineGroupsRuntime, engine_group_name
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
-from reef.inference.engines.vllm.chat import VLLMInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMInferenceHandler, VLLMStreamCapture
 from reef.inference.http import ProviderRequestHeaders
 from reef.inference.registry import RuntimeRegistry
 from reef.inference.remote import engine_group as engine_group_module
@@ -41,7 +43,7 @@ from reef.inference.remote import server_weights
 from reef.inference.remote import service as service_module
 from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
 from reef.inference.remote.engine_group import EngineGroup
-from reef.inference.remote.pins import RequestPins, StreamCompletionVerifier, generation_stopped
+from reef.inference.remote.pins import RequestPins, StreamCompletionVerifier, generation_stopped, is_vllm_usage_chunk
 from reef.inference.remote.runtime import ComponentEngines
 from reef.inference.remote.server import RemoteInferenceServer
 from reef.inference.remote.server_control import control_call
@@ -1212,6 +1214,28 @@ def test_health_reports_the_component_process_and_whether_engines_run(component,
     control.call("DELETE", "engines")
     # The component stopped the engines: the service has lost them although the process is the same.
     assert service.engines_lost()
+
+
+def test_pinned_health_distinguishes_quarantine_from_unhealthy_engine_poll(component, server):
+    service, _ = pinned_service(component, server)
+    group = default_group(server)
+    group.pins.quarantine()
+    report = service.control.call("GET", "health")
+    assert report["binding_uncertain"] is True
+    assert report["engines_healthy"] is True
+    service.check_engines_health()
+    with pytest.raises(RuntimeError, match="binding recovery"):
+        service.check_health()
+
+    def failing_poll() -> None:
+        raise RuntimeError("engine poll failed")
+
+    group.service.poll = failing_poll
+    unhealthy = service.control.call("GET", "health")
+    assert unhealthy["binding_uncertain"] is True
+    assert unhealthy["engines_healthy"] is False
+    with pytest.raises(RuntimeError, match="engines are unhealthy"):
+        service.check_engines_health()
 
 
 def test_engine_groups_share_the_components_gpus(component, server):
@@ -3223,6 +3247,92 @@ def test_pinned_server_streams_sse_incrementally_and_quarantines_invalid_sse(
                     service.check_health()
 
 
+def test_vllm_usage_chunk_preserves_prior_finish_reason_without_proving_completion():
+    usage = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    done = b"data: [DONE]\n\n"
+    finish = b"data: " + final_frame_bytes("vllm", finish_reason="stop") + b"\n\n"
+    partial = b"data: " + final_frame_bytes("vllm", finish_reason=None) + b"\n\n"
+    usage_frame = b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\n"
+    error_usage = b"data: " + json.dumps({"choices": [], "usage": usage, "error": "boom"}).encode() + b"\n\n"
+    empty_error_usage = b"data: " + json.dumps({"choices": [], "usage": usage, "error": ""}).encode() + b"\n\n"
+    empty_choices = b'data: {"choices": []}\n\n'
+
+    assert is_vllm_usage_chunk({"choices": [], "usage": usage}) is True
+    assert is_vllm_usage_chunk({"choices": [], "usage": usage, "error": None}) is True
+    assert is_vllm_usage_chunk({"choices": [], "usage": usage, "error": ""}) is False
+    assert is_vllm_usage_chunk({"choices": [], "usage": usage, "error": "boom"}) is False
+    assert is_vllm_usage_chunk({"choices": []}) is False
+    assert is_vllm_usage_chunk({"choices": [{"finish_reason": "stop"}], "usage": usage}) is False
+
+    cases = [
+        ("vllm", finish + usage_frame + done, True),
+        ("vllm", partial + finish + usage_frame + done, True),
+        ("vllm", usage_frame + done, False),
+        ("vllm", partial + usage_frame + done, False),
+        ("vllm", finish + error_usage + done, False),
+        ("vllm", finish + empty_error_usage + done, False),
+        ("vllm", finish + usage_frame + partial + done, False),
+        ("vllm", finish + empty_choices + done, False),
+        ("sglang", b"data: " + final_frame_bytes("sglang") + b"\n\n" + usage_frame + done, False),
+    ]
+    for engine_name, body, expected in cases:
+        verifier = StreamCompletionVerifier(engine_name)
+        verifier.feed(body)
+        assert verifier.finish() is expected, (engine_name, body)
+
+
+@pytest.mark.parametrize("engine_name", ["vllm"])
+def test_a_final_usage_chunk_keeps_the_engines_trusted(server, tmp_path, monkeypatch, engine_name):
+    usage = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    choice = {
+        "index": 0,
+        "token_ids": [7],
+        "logprobs": {"content": [{"token_id": 7, "logprob": -0.1}]},
+        "finish_reason": "stop",
+    }
+    events = [
+        {"request_id": "r", "output_mode": "tokens", "choices": [choice], "usage": usage},
+        {"request_id": "r", "output_mode": "tokens", "choices": [], "usage": usage},
+    ]
+    body = b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events) + b"data: [DONE]\n\n"
+
+    capture = VLLMStreamCapture()
+    for event in events:
+        capture.accept(event)
+    assert capture.response()["choices"][0]["finish_reason"] == "stop"
+
+    async def generate(request: web.Request) -> web.Response:
+        return web.Response(body=body, content_type="text/event-stream")
+
+    app = web.Application()
+    app.router.add_post("/inference/v1/generate", generate)
+    recorded, services = [], []
+
+    def service_for(name, config):
+        services.append(FakeService({"backend": name, **config}, recorded, engine_url))
+        return services[-1]
+
+    with serving(app) as engine_url, serving(server.application()) as url:
+        monkeypatch.setattr(engine_group_module, "inference_service_for", service_for)
+        monkeypatch.setattr(deployment_module, "reserve_model_gpus", lambda layout: FakeReservation(layout, recorded))
+        service, backend = pinned_service((url, recorded, tmp_path / "work", services), server)
+        load_marker(backend, tmp_path, "A", "owner:6")
+        backend.resume()
+        request = urllib.request.Request(
+            group_url(url) + "/inference/v1/generate",
+            data=json.dumps({"stream": True}).encode(),
+            headers={
+                "Authorization": f"Bearer {INFERENCE_TOKEN}",
+                "Content-Type": "application/json",
+                "x-reef-served-model": full_weight_name("toy", "owner:6"),
+            },
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            assert response.read() == body
+        assert default_group(server).pins.uncertain is False
+        service.check_health()
+
+
 def test_a_closed_remote_control_keeps_no_exit_hook_for_its_pool(monkeypatch):
     from reef.inference.remote import service as service_module
 
@@ -3336,3 +3446,70 @@ def test_streaming_weight_upload_accepts_trailing_tar_padding_across_chunks(comp
     assert list(work_dir.glob("*.tar")) == []
     loaded_events = [event for event in events if isinstance(event, tuple) and event[0] == "load"]
     assert len(loaded_events) == 1
+
+
+def test_stream_queue_reader_slices_large_chunks_without_copying_remainders(tmp_path):
+    from reef.inference.remote.server_weights import UPLOAD_CHUNK_BYTES, StreamQueueReader, unpack_archive
+
+    payload = bytes(range(251)) * 5000  # > 1.2 MiB, not aligned to tar blocks or read sizes
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w|") as tar:
+        info = tarfile.TarInfo("model.safetensors")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    blob = archive.getvalue()
+
+    loop = asyncio.new_event_loop()
+    try:
+        reader = StreamQueueReader(loop, asyncio.Event())
+        chunks = [blob[offset : offset + UPLOAD_CHUNK_BYTES] for offset in range(0, len(blob), UPLOAD_CHUNK_BYTES)]
+        for chunk in (*chunks, None):
+            reader.chunks.put_nowait(chunk)
+
+        # Verify direct partial reads keep remainder backed by a zero-copy memoryview over the same buffer.
+        probe_reader = StreamQueueReader(loop, asyncio.Event())
+        first_chunk = chunks[0]
+        probe_reader.chunks.put_nowait(first_chunk)
+        probe_reader.chunks.put_nowait(None)
+        part_a = probe_reader.read(10240)
+        assert part_a == first_chunk[:10240]
+        assert isinstance(probe_reader.remainder, memoryview)
+        assert probe_reader.remainder.obj is first_chunk
+        remainder_obj = probe_reader.remainder.obj
+        part_b = probe_reader.read(10240)
+        assert part_b == first_chunk[10240:20480]
+        assert isinstance(probe_reader.remainder, memoryview)
+        assert probe_reader.remainder.obj is remainder_obj
+
+        # Also verify unpack_archive keeps archive.remainder as a memoryview across the initial block probe
+        # and extracts the exact bytes across varying chunk sizes and compressions.
+        unpack_archive(reader, tmp_path / "plain")
+        assert (tmp_path / "plain" / "model.safetensors").read_bytes() == payload
+
+        gz_buf = io.BytesIO()
+        with tarfile.open(fileobj=gz_buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo("adapter_model.safetensors")
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+        gz_blob = gz_buf.getvalue()
+        gz_reader = StreamQueueReader(loop, asyncio.Event())
+        for offset in range(0, len(gz_blob), 65536):
+            gz_reader.chunks.put_nowait(gz_blob[offset : offset + 65536])
+        gz_reader.chunks.put_nowait(None)
+        unpack_archive(gz_reader, tmp_path / "gz")
+        assert (tmp_path / "gz" / "adapter_model.safetensors").read_bytes() == payload
+    finally:
+        loop.close()
+
+
+# Fixes: 83f77f4a8
+@given(st.booleans(), st.integers(0, 100000), st.integers(0, 100000), st.integers(1, 64))
+def test_vllm_usage_trailer_preserves_completion_across_transport_boundaries(finished, prompt, generated, width):
+    usage = {"prompt_tokens": prompt, "completion_tokens": generated, "total_tokens": prompt + generated}
+    frame = final_frame_bytes("vllm", finish_reason="stop" if finished else None)
+    trailer = json.dumps({"choices": [], "usage": usage}).encode()
+    body = b"data: " + frame + b"\n\ndata: " + trailer + b"\n\ndata: [DONE]\n\n"
+    verifier = StreamCompletionVerifier("vllm")
+    for offset in range(0, len(body), width):
+        verifier.feed(body[offset : offset + width])
+    assert verifier.finish() is finished

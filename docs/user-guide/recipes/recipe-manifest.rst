@@ -99,7 +99,8 @@ Reef refuses a key that this page does not list, and a file that the manifest na
    * - ``src.secrets``
      - List
      - ``[]``
-     - Variables of the evaluation service's environment that ``src`` gets (`Network and secrets <recipe-scripts.rst#network-and-secrets>`__)
+     - Variables of the evaluation service's environment that ``src`` gets (`Network and secrets <recipe-scripts.rst#network-and-secrets>`__).
+       A deployment with ``sandbox.recipe-rounds`` refuses a recipe that names one
    * - ``tests``
      - Object
      - No tests
@@ -126,7 +127,8 @@ Reef refuses a key that this page does not list, and a file that the manifest na
    * - ``budget.deadline``
      - String
      - No deadline
-     - An ISO 8601 time with a time zone. The run ends then
+     - An ISO 8601 time with a time zone. The run ends then. ``reef recipe run --deadline`` sets an earlier one for
+       one run
    * - ``report``
      - String
      - Every report passes

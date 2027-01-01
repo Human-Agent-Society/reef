@@ -57,6 +57,8 @@ def test_from_sections_round_trips_with_flat_service_settings() -> None:
 
 
 def test_sections_validate_invariants_standalone() -> None:
+    assert InferenceSection().inference_max_loaded_adapters is None
+    assert ServiceSettings().inference_max_loaded_adapters is None
     with pytest.raises(ValueError, match=r"reef\.routing-manifest"):
         ServerSection(routing_manifest="")
     with pytest.raises(ValueError, match="max-loaded-adapters"):
@@ -69,3 +71,5 @@ def test_sections_validate_invariants_standalone() -> None:
         DataSection(task_import_manifest="manifest.json")
     with pytest.raises(ValueError, match=r"evaluation\.max-sandboxes"):
         EvaluationSection(evaluation_max_sandboxes=0)
+    with pytest.raises(ValueError, match=r"sandbox\.recipe-rounds must be an object"):
+        EvaluationSection(recipe_round_sandbox="e2b")

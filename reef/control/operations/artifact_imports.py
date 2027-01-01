@@ -21,6 +21,7 @@ from typing import Any
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.live_objects import scenario_components
 from reef.control.scenario.registration import ItemStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
@@ -110,9 +111,12 @@ class ArtifactImports:
         """The start of a new scenario from the artifact item ``item_id`` of ``owner`` in ``component``, with the item's
         identity (``item_identity``). ``DispatcherLifecycle.create_scenario`` checks it and writes it as the root.
 
-        It reads the item and opens its files, so an item that cannot be read registers nothing. Raise as
-        ``artifact_item_of``, ``source_uri_of`` and ``ArtifactSources.open`` do.
+        It checks the component first, so a scenario that cannot take the item reads neither the item nor its source.
+        Then it reads the item and opens its files, so an item that cannot be read registers nothing. Raise
+        ``ValueError`` for a component that cannot take the item, and as ``artifact_item_of``, ``source_uri_of`` and
+        ``ArtifactSources.open`` do.
         """
+        component = scenario_components(dispatcher.live).import_target(component)[0]
         item = artifact_item_of(dispatcher, owner, item_id)
         uri = source_uri_of(item)
         return ItemStart(item_identity(dispatcher, item), uri, self.sources.open(uri), component)

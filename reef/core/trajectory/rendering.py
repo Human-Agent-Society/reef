@@ -11,7 +11,6 @@ tokenizer. The message helpers bring provider messages into the form that chat t
 
 from __future__ import annotations
 
-import json
 import logging
 from abc import ABC, abstractmethod
 from collections import Counter
@@ -19,8 +18,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from reef.core.chat_requests import prompt_text_parts
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
-from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, TRUNCATED_FINISH_REASONS
+from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
+from reef.core.trajectory.payloads import arguments_value
 from reef.protocol.base import ReefError
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.images import IMAGE_TYPES, check_training_image
@@ -46,11 +47,43 @@ def flatten_content(content: Any) -> str:
     return str(content) if content is not None else ""
 
 
-def normalize_messages_for_template(
-    messages: Sequence[Mapping[str, Any]], *, keep_images: bool = False
-) -> list[dict[str, Any]]:
-    """Messages as a chat template expects them: text content, chat roles, tool arguments as objects.
+def merge_leading_system(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The messages with their consecutive leading system messages folded into the first one.
 
+    A client may send both a system and a developer message, and a chat template reads the developer message as
+    system. Some templates, such as Qwen's, refuse a system message that is not the first one, so the leading ones
+    become one, their texts joined by a blank line. Only a message whose content is None or a string folds, so a
+    template's own content parts stay as they are; the first message keeps its other fields.
+
+    Purpose: ``normalize_messages_for_template`` applies this to training's messages, and the serving handler
+    (``reef.inference.chat``) to a request's, so a served prompt and the prompt its sample trains on agree.
+    """
+    merged: list[dict[str, Any]] = []
+    for message in messages:
+        entry = dict(message)
+        first = merged[0] if len(merged) == 1 else None
+        if (
+            first is not None
+            and first.get("role") == "system"
+            and entry.get("role") == "system"
+            and isinstance(first.get("content"), str | None)
+            and isinstance(entry.get("content"), str | None)
+        ):
+            first["content"] = f"{first.get('content') or ''}\n\n{entry.get('content') or ''}"
+            continue
+        merged.append(entry)
+    return merged
+
+
+def normalize_messages_for_template(
+    messages: Sequence[Mapping[str, Any]], *, keep_images: bool = False, strict_arguments: bool = False
+) -> list[dict[str, Any]]:
+    """Messages as a chat template expects them: text content, chat roles, tool arguments as objects, one leading
+    system message (``merge_leading_system``).
+
+    Text parts of a request use the line breaks of ``prompt_text_parts``. A trajectory's generated replies
+    must already be joined as they were sampled (``atif_messages`` with ``fold_replies``).
+    With ``strict_arguments``, reject malformed tool arguments in an incoming request.
     With ``keep_images``, the content of a message with an image stays a list of its text and ``image_url`` parts.
     ``ValueError``: a message holds an image without ``keep_images``, so its text alone would train; or, with it, an
     image that cannot train (``check_training_image``), or one in a message that is not a user or tool message.
@@ -74,14 +107,17 @@ def normalize_messages_for_template(
                 check_training_image(part)
             entry["content"] = [part for part in parts if part.get("type") in ("text", *IMAGE_TYPES)]
         elif content is not None and not isinstance(content, str):
-            entry["content"] = flatten_content(content)
+            text = prompt_text_parts(content)
+            entry["content"] = text if text is not None else flatten_content(content)
         if entry.get("tool_calls"):
-            entry["tool_calls"] = [normalize_tool_call(call) for call in entry["tool_calls"]]
+            entry["tool_calls"] = [
+                normalize_tool_call(call, strict_arguments=strict_arguments) for call in entry["tool_calls"]
+            ]
         normalized.append(entry)
-    return normalized
+    return merge_leading_system(normalized)
 
 
-def normalize_tool_call(call: Mapping[str, Any]) -> dict[str, Any]:
+def normalize_tool_call(call: Mapping[str, Any], *, strict_arguments: bool = False) -> dict[str, Any]:
     """A tool call with its function arguments as an object, as chat templates render them."""
     normalized = dict(call)
     function = normalized.get("function")
@@ -90,8 +126,10 @@ def normalize_tool_call(call: Mapping[str, Any]) -> dict[str, Any]:
         arguments = function.get("arguments")
         if isinstance(arguments, str):
             try:
-                function["arguments"] = json.loads(arguments)
-            except json.JSONDecodeError:
+                function["arguments"] = arguments_value(arguments)
+            except ValueError as error:
+                if strict_arguments:
+                    raise ValueError("assistant tool-call arguments must be valid JSON") from error
                 function["arguments"] = {}
         normalized["function"] = function
     return normalized
@@ -183,8 +221,8 @@ def trained_turns(
     turns: the agent steps that are not copied context and whose call did not end abnormally (``render_trajectory``).
 
     A call ended abnormally when its step's ``metrics.extra.finish_reason`` is in ``ABNORMAL_FINISH_REASONS``: a
-    truncated reply, for example, would train as a complete turn with the template's end of turn after it. A step
-    without a finish reason trains, as in an uploaded trajectory.
+    truncated or stop-string-ended reply, for example, would train as a complete turn with the template's end of turn
+    after it. A step without a finish reason trains, as in an uploaded trajectory.
 
     A caller that trains on images sets ``keep_images``, and gets a message with an image as a list of parts
     (``normalize_messages_for_template``).
@@ -194,7 +232,9 @@ def trained_turns(
     does not render a trained turn after its own generation prompt.
     """
     steps = trajectory.get("steps") or []
-    conversation = normalize_messages_for_template(atif_messages(trajectory), keep_images=keep_images)
+    conversation = normalize_messages_for_template(
+        atif_messages(trajectory, fold_replies=True), keep_images=keep_images
+    )
     # atif_messages turns each agent step into exactly one assistant message, in step order.
     agent_steps = [step for step in steps if step["source"] == "agent"]
     copied = [step.get("is_copied_context", False) for step in agent_steps]
@@ -447,8 +487,8 @@ def render_job_data(data: JobData, template: ChatTemplate) -> RenderedJobData:
 def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajectory:
     """One recorded call's prompt and reply, by the token IDs that the engine returned.
 
-    A token limit leaves a genuine sampled prefix. Using its IDs avoids adding a closing tag or a stop token.
-    ``SampleLeftOutError``: the call failed, or its record is ambiguous or incomplete.
+    A token limit or stop string leaves a genuine sampled prefix. Using its IDs avoids adding a closing tag or a stop
+    token. ``SampleLeftOutError``: the call failed, or its record is ambiguous or incomplete.
     """
     steps = trajectory.get("steps")
     if (
@@ -462,7 +502,7 @@ def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajector
         raise SampleLeftOutError("the call asked for token IDs, and its trajectory does not end in its one reply")
     reply = steps[-1]
     reason = step_finish_reason(reply)
-    if reason in ABNORMAL_FINISH_REASONS and reason not in TRUNCATED_FINISH_REASONS:
+    if reason in ABNORMAL_FINISH_REASONS and reason not in SAMPLED_PREFIX_FINISH_REASONS:
         raise SampleLeftOutError(f"the sampled reply ended abnormally (finish reason: {reason})")
     metrics = reply.get("metrics")
     prompt, completion = (
@@ -563,6 +603,7 @@ __all__ = [
     "TeacherRequest",
     "TokenizerChatTemplate",
     "flatten_content",
+    "merge_leading_system",
     "needs_rendering",
     "normalize_messages_for_template",
     "normalize_tool_call",

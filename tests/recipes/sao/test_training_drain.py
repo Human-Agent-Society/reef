@@ -11,6 +11,8 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes/sao/examples/imo_answerbench"
 #: The operation of each kind of artifact row, and whether it served.
@@ -222,3 +224,16 @@ def test_the_config_of_the_run_takes_the_batch_of_the_shell(tmp_path, monkeypatc
         expected["job_parameters"]["options"].update({"rollout-batch-size": "16", "global-batch-size": "16"})
     assert json.loads((tmp_path / "config.json").read_text()) == expected
     assert capsys.readouterr().out == f"{batch or 8}\n"
+
+
+# Fixes: fb4951bc9
+@pytest.mark.unit
+@given(st.lists(st.sampled_from(["trained", "waits", "created"]), max_size=20), st.integers(0, 10))
+def test_progress_counts_training_that_served_since_start(kinds: list[str], prior: int) -> None:
+    history = ["trained"] * prior + ["created"]
+    before = artifacts(*history)
+    after = artifacts("trained", *kinds, *history)
+    with pytest.MonkeyPatch.context() as patch:
+        driver = progress(patch, {"artifacts": [before, after], "inference/status": [ready("a0")]})
+        assert driver.base == prior
+        assert driver.check() == 1 + kinds.count("trained")

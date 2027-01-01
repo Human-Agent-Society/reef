@@ -39,6 +39,7 @@ from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, d
 from reef.control.workers.serving import ServingWorker
 from reef.core.closing import CloseErrors, close_after_failure
 from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
+from reef.core.http.cors import configure_browser_access
 from reef.core.http.web import service_application
 from reef.data.app import create_data_app
 from reef.data.transport import configure_queue_transport, data_queue_settings
@@ -59,8 +60,10 @@ from reef.deploy.server.startup_objects import (
     harness_components,
 )
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
+from reef.harness.adapters import adapter_stream_rewrites
 from reef.inference.api.app import add_inference_routes, deployment_replica
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing
+from reef.inference.api.row_selection import StartingScenarioListener
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.startup_status import KnownScenarios, RegisteredScenarios
 from reef.inference.contracts import InferenceHandler
@@ -126,6 +129,16 @@ class LazyRegisteredScenarios(KnownScenarios):
         return backend.has_registration(scenario, fresh=True)
 
 
+class ServingPriorityListener(StartingScenarioListener):
+    """Forward starting model requests to the standalone inference process's serving worker."""
+
+    def __init__(self, worker: ServingWorker) -> None:
+        self.worker = worker
+
+    def scenario_starting(self, scenario: str) -> None:
+        self.worker.prioritize_scenario(scenario)
+
+
 class InferenceApp(ServiceApp):
     """The inference service owns runtime startup and serves requests from published routes.
 
@@ -169,6 +182,20 @@ class InferenceApp(ServiceApp):
                 evaluation_tokens=evaluation_token_for(settings.tokens),
                 authorizer=authorizer,
             )
+            configure_browser_access(
+                app, settings.console_origins, allowed_hosts=settings.allowed_hosts, bind_host=settings.host
+            )
+            worker = (
+                ServingWorker(
+                    live,
+                    backends,
+                    coordination,
+                    worker_id=instance_id("inference-startup"),
+                    local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
+                )
+                if runtime is not None and runtime.serves_requests and backends is not None
+                else None
+            )
             add_inference_routes(
                 app,
                 deployment_replica(
@@ -177,12 +204,13 @@ class InferenceApp(ServiceApp):
                     runtime,
                     upstream_api_key=settings.upstream_api_key,
                     inference_timeout_s=settings.inference_timeout_s,
-                    for_codex=deployment_adapter(settings) == "codex",
+                    stream_rewrites=adapter_stream_rewrites(deployment_adapter(settings)),
                     connection_limit=settings.inference_connection_limit,
                     scenarios=scenarios,
                     named_models=NamedModels.from_config(
                         settings.inference_models, environ, is_routed=settings.routing_manifest is not None
                     ),
+                    on_starting=None if worker is None else ServingPriorityListener(worker),
                 ),
             )
             if settings.routing_manifest is not None:
@@ -194,17 +222,10 @@ class InferenceApp(ServiceApp):
                     app,
                     settings,
                     ReplicaRecords(ServedModelsCache(coordination.served_models), storage, scenarios),
-                    for_codex=harness_adapter(live) == "codex",
+                    stream_rewrites=adapter_stream_rewrites(harness_adapter(live)),
                     environ=environ,
                 )
-            if runtime is not None and runtime.serves_requests and backends is not None:
-                worker = ServingWorker(
-                    live,
-                    backends,
-                    coordination,
-                    worker_id=instance_id("inference-startup"),
-                    local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
-                )
+            if worker is not None:
                 worker.start()
                 resources.callback(worker.stop)
         except BaseException:
@@ -237,6 +258,8 @@ class DataServer(ServiceApp):
                 tokens=settings.tokens,
                 internal_api=internal_api,
                 console_origins=settings.console_origins,
+                allowed_hosts=settings.allowed_hosts,
+                bind_host=settings.host,
                 max_task_archive_bytes=settings.max_task_archive_bytes,
                 authorizer=authorizer,
             )
@@ -264,6 +287,8 @@ class HarnessApp(ServiceApp):
                 dispatcher,
                 tokens=settings.tokens,
                 console_origins=settings.console_origins,
+                allowed_hosts=settings.allowed_hosts,
+                bind_host=settings.host,
                 inference_url=settings.harness_inference_url,
                 authorizer=authorizer,
             )
@@ -367,6 +392,9 @@ class TrainingApp(ServiceApp):
             for worker in (*workers, *check_workers):
                 worker.start()
             app = service_application(settings.tokens, authorizer=authorizer)
+            configure_browser_access(
+                app, settings.console_origins, allowed_hosts=settings.allowed_hosts, bind_host=settings.host
+            )
         except BaseException:
             close_after_failure(close_training)
             raise
@@ -405,6 +433,9 @@ class QueueServiceApp(ServiceApp):
             return workers_ref[0].health()
 
         app = service_application(settings.tokens, health_check=health_check, authorizer=authorizer)
+        configure_browser_access(
+            app, settings.console_origins, allowed_hosts=settings.allowed_hosts, bind_host=settings.host
+        )
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({self.name}))
         workers_ref.append(dispatcher.workers)
 

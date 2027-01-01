@@ -60,6 +60,7 @@ from reef.evaluation.harness.policy import (
 from reef.evaluation.harness.runner import evaluation_selection
 from reef.evaluation.harness.scoring import TaskScorer
 from reef.execution.executor.config import ExecutorSettings
+from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.config import build_executor
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
@@ -187,6 +188,8 @@ class HarnessTrainingComponent(LocalJobComponent):
         self.backends: dict[tuple[str, str], tuple[str, HarnessBackend]] = {}
         #: The backend that runs each job now, by the job's ID.
         self.running_backends: dict[str, HarnessBackend] = {}
+        #: The process scope that owns each running job's local and remote executions, by the job's ID.
+        self.running_scopes: dict[str, ProcessScope] = {}
 
     @classmethod
     def from_settings(
@@ -361,12 +364,13 @@ class HarnessTrainingComponent(LocalJobComponent):
         self, scenario: str, component: str, objects: JobObjects, model: str | None = None
     ) -> HarnessBackend:
         """The backend of ``component``'s jobs in ``scenario`` with ``objects``: made at the first job, then kept
-        while the jobs name the same settings. A job with other settings closes the kept backend and makes a new one
-        on the same history and job records. ``model`` is the model that the scenario names, or None; it is set
-        when the scenario is created, so a kept backend keeps it."""
+        while the jobs name the same settings and the kept backend can still run (``HarnessBackend.can_run``).
+        A job with other settings, or whose kept backend has a retired run pool, closes the kept backend and makes a
+        new one on the same history and job records. ``model`` is the model that the scenario names, or None; it is
+        set when the scenario is created, so a kept backend keeps it."""
         key = (scenario, component)
         kept = self.backends.get(key)
-        if kept is not None and kept[0] == objects.settings.key():
+        if kept is not None and kept[0] == objects.settings.key() and kept[1].can_run():
             return kept[1]
         if kept is not None:
             kept[1].close()
@@ -500,8 +504,24 @@ class HarnessTrainingComponent(LocalJobComponent):
         """
         outcome = read_json(directory / OUTCOME_FILE)
         if outcome is None:
-            outcome = self.run_harness_job(job, directory)
-            write_json(directory / OUTCOME_FILE, outcome)
+            with self.jobs_lock:
+                if self.stopping(directory):
+                    return {}
+                scope = ProcessScope()
+                self.running_scopes[job.job_id] = scope
+            token = CURRENT_PROCESS_SCOPE.set(scope)
+            try:
+                outcome = self.run_harness_job(job, directory)
+            finally:
+                CURRENT_PROCESS_SCOPE.reset(token)
+                with self.jobs_lock:
+                    self.running_scopes.pop(job.job_id, None)
+            if outcome is None:
+                return {}
+            with self.jobs_lock:
+                if self.stopping(directory):
+                    return {}
+                write_json(directory / OUTCOME_FILE, outcome)
         if outcome["error"] is not None:
             raise RuntimeError(outcome["error"])
         checkpoint = outcome["checkpoint"]
@@ -514,11 +534,11 @@ class HarnessTrainingComponent(LocalJobComponent):
             )
         return {}
 
-    def run_harness_job(self, job: TrainingJob, directory: Path) -> dict[str, Any]:
-        """The outcome of ``job``: ``{steps, harness, metrics, checkpoint, error}``. ``steps`` and ``harness``
-        are the count of jobs that ended and the state after this one; ``checkpoint`` is ``None`` or ``{path}`` of
-        the tree it kept in ``directory/tree``; ``error`` is ``None`` or the error of a job that
-        raised, which counts as a job and keeps the state."""
+    def run_harness_job(self, job: TrainingJob, directory: Path) -> dict[str, Any] | None:
+        """The outcome of ``job``: ``{steps, harness, metrics, checkpoint, error}``, or ``None`` when stopped.
+        ``steps`` and ``harness`` are the count of jobs that ended and the state after this one; ``checkpoint`` is
+        ``None`` or ``{path}`` of the tree it kept in ``directory/tree``; ``error`` is ``None`` or the error of a
+        job that raised, which counts as a job and keeps the state."""
         parameters = job.parameters
         request = request_from_parameters(parameters)
         data = replace(job.data.read(), request=request)
@@ -532,12 +552,19 @@ class HarnessTrainingComponent(LocalJobComponent):
         # The tree's checksum names the head: a job needs no artifact ID of its start.
         head = ArtifactTextFiles(tree.checksum(), dict(tree.files))
         tasks = parameters.get("evaluation_tasks")
-        self.running_backends[job.job_id] = backend
         try:
+            with self.jobs_lock:
+                if self.stopping(directory):
+                    return None
+                self.running_backends[job.job_id] = backend
             try:
                 prepared = backend.prepare_job(
                     data, state.to_json(), ended_jobs, head=head, seed_tasks=None if tasks is None else tuple(tasks)
                 )
+                if self.stopping(directory):
+                    if prepared.outcome == "candidate":
+                        backend.abort_job(prepared)
+                    return None
                 if prepared.outcome == "skip":
                     return {
                         "steps": ended_jobs + 1,
@@ -550,15 +577,20 @@ class HarnessTrainingComponent(LocalJobComponent):
                 if not isinstance(candidate, UpdateCandidate):
                     raise TypeError("a harness job's candidate must be an UpdateCandidate")
                 try:
-                    result = backend.settle_job(
-                        prepared, self.build_policy(backend, objects).evaluate_and_decide(candidate)
-                    )
+                    decision = self.build_policy(backend, objects).evaluate_and_decide(candidate)
+                    if self.stopping(directory):
+                        backend.abort_job(prepared)
+                        return None
+                    result = backend.settle_job(prepared, decision)
                 except BaseException:
                     backend.abort_job(prepared)
                     raise
             finally:
-                self.running_backends.pop(job.job_id, None)
+                with self.jobs_lock:
+                    self.running_backends.pop(job.job_id, None)
         except Exception as exc:
+            if self.stopping(directory):
+                return None
             error = f"{type(exc).__name__}: {exc}"
             # The catalog row of a failed job reads as a skip with an error, which published nothing.
             reason = "step failed" if request is None else "request failed"
@@ -573,6 +605,9 @@ class HarnessTrainingComponent(LocalJobComponent):
             raise TypeError("a settled harness job carries the state after it")
         checkpoint = None
         if result.artifact is not None and result.artifact.local_path is not None:
+            if self.stopping(directory):
+                backend.discard_kept_tree()
+                return None
             kept = directory / TREE_DIR
             shutil.rmtree(kept, ignore_errors=True)
             shutil.copytree(result.artifact.local_path, kept)
@@ -585,6 +620,27 @@ class HarnessTrainingComponent(LocalJobComponent):
             "checkpoint": checkpoint,
             "error": None,
         }
+
+    def cancel(self, job_id: str) -> None:
+        """Stop a queued or running job immediately; a cancelled job writes no outcome."""
+        super().cancel(job_id)
+        with self.jobs_lock:
+            scope = self.running_scopes.get(job_id)
+            backend = self.running_backends.get(job_id)
+            if backend is not None:
+                backend.cancel_evaluation()
+        if scope is not None:
+            scope.request_stop()
+
+    def stop_running(self) -> None:
+        """Stop every running job's process scope and evaluator pool before joining the job thread."""
+        with self.jobs_lock:
+            scopes = tuple(self.running_scopes.values())
+            backends = tuple(self.running_backends.values())
+        for scope in scopes:
+            scope.request_stop()
+        for backend in backends:
+            backend.cancel_evaluation()
 
     def job_progress(self, job_id: str) -> Mapping[str, JsonValue] | None:
         """Where the running job stands, with the method's activity so far (``JobProgress.to_json``)."""

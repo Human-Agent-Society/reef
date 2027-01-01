@@ -6,10 +6,15 @@ from collections import namedtuple
 from functools import partial
 from multiprocessing.synchronize import Event
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from reef.storage import durable_files as durable_io
+from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
+from reef.train.slime_backend.checkpoints import START_STATE, SlimeStart, write_published_start
 from reef.train.slime_backend.reef_adapters import preflight
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
@@ -20,6 +25,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     RetentionSettings,
     critic_checkpoint_due,
 )
+from reef.train.slime_backend.single_job import SaveRoot, publish_saved_checkpoint
 
 Usage = namedtuple("Usage", "total used free")
 
@@ -46,6 +52,7 @@ def _storage(
     critic: bool = False,
     critic_save_interval: int = 1,
     saves_optimizer: bool = True,
+    jobs_root: Path | None = None,
 ) -> CheckpointStorage:
     root = tmp_path / "checkpoints"
     source_hf, source_megatron = tmp_path / "source-hf", tmp_path / "source-megatron"
@@ -64,6 +71,7 @@ def _storage(
         critic_root=root / "megatron-critic" if critic else None,
         critic_save_interval=critic_save_interval,
         saves_optimizer=saves_optimizer,
+        jobs_root=jobs_root,
     )
 
 
@@ -127,6 +135,9 @@ def test_a_record_says_whether_its_checkpoint_holds_the_optimizer_state(tmp_path
     storage = _storage(tmp_path, saves_optimizer=saves_optimizer)
     assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is None
     _complete(storage, 0)
+    # The driver died before recording the rollout. A new save policy only applies to future saves.
+    restarted = _storage(tmp_path, saves_optimizer=not saves_optimizer)
+    restarted.complete("job-0", 0, reward=None)
     assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is saves_optimizer
 
     # A record written before records kept the field stays valid and cannot say.
@@ -615,3 +626,1114 @@ def test_preflight_refuses_a_storage_that_cannot_hold_the_next_checkpoint(tmp_pa
     args = slime_args(tmp_path, save_hf=storage.hf_template, save=str(storage.megatron_root))
     with pytest.raises(RuntimeError, match=r"checkpoint storage preflight blocked Slime's start: .*operator-copy"):
         prepare_checkpoint_storage(args, RetentionSettings())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("corruption", ["missing", "other count", "other critic"])
+def test_a_published_schedule_cannot_fall_back_to_a_rollout_estimate(tmp_path, corruption):
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import restore_scheduler_progress
+
+    storage = _storage(tmp_path, critic=True, saves_optimizer=False)
+    hf, actor, critic = storage.required_assets(3)
+    for path in (hf, actor, critic):
+        _write_bytes(path, 10)
+    # The actor skipped an update. The critic trained a partial final batch.
+    (actor / "reef_scheduler_samples.txt").write_text("0\n")
+    (critic / "reef_scheduler_samples.txt").write_text("49\n")
+    storage.complete("job", 3, reward=None)
+    for path, count in [(actor, 0), (critic, 49)]:
+        args = SlimeArguments(
+            load=str(path.parent), no_load_optim=True, finetune=False, ckpt_step=3, rollout_batch_size=16
+        )
+        increments = []
+        scheduler = SimpleNamespace(num_steps=0, step=lambda increment, log=increments: log.append(increment))
+        assert restore_scheduler_progress(args, 4, scheduler) == count
+        assert increments == ([count] if count else [])
+
+    path = critic if corruption == "other critic" else actor
+    record = path / "reef_scheduler_samples.txt"
+    if corruption == "missing":
+        record.unlink()
+    else:
+        record.write_text("0\n" if path == critic else "49\n")
+    args.load = str(path.parent)
+    increments.clear()
+    with pytest.raises(ValueError, match="scheduler"):
+        restore_scheduler_progress(args, 4, scheduler)
+    assert not increments
+    with pytest.raises(ValueError, match="scheduler"):
+        storage.complete("job", 3, reward=None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("retry_samples", [None, 0])
+def test_staging_scheduler_progress_leaves_a_failed_native_save_retryable(tmp_path, retry_samples):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _completed_storage(tmp_path, [None], saves_optimizer=False)
+    root = storage.megatron_root
+    with storage.admit(rollout_id=1):
+        save_scheduler_progress(root, 1, 16)
+        # The writer stops before Megatron creates its iteration directory.
+    with storage.admit(rollout_id=1) as plan:
+        assert not plan["blocked"]
+        # Some writers, including stateless Adam, do not stage a scheduler count.
+        if retry_samples is not None:
+            save_scheduler_progress(root, 1, retry_samples)
+        hf, iteration = storage.pair_paths(1)
+        _write_bytes(hf, 10)
+        _write_bytes(iteration, 10)
+        if retry_samples is not None:
+            with pytest.raises(ValueError, match="tracker"):
+                storage.complete("job", 1, reward=None)
+            assert not storage.check_rollout_owner("job", 1)
+        (root / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        # A fresh worker can load the native save before the driver records its completion.
+        assert checkpoint_storage.saved_progress(root, 1) == (retry_samples, {})
+        storage.complete("job", 1, reward=None)
+        assert storage.check_rollout_owner("job", 1)
+        assert checkpoint_storage.saved_progress(root, 1)[0] == retry_samples
+    assert not storage.validate_capacity()["blocked"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("failure", "actor_samples", "critic_samples"),
+    [
+        ("tracker", 0, 17),
+        ("critic count", 0, 17),
+        ("lost acknowledgment", 0, 17),
+        ("lost acknowledgment", None, 17),
+        ("lost acknowledgment", 0, None),
+    ],
+)
+def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(
+    tmp_path, monkeypatch, failure, actor_samples, critic_samples
+):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, critic=True)
+    complete = storage.complete
+
+    def interrupt(*args, **kwargs):
+        if failure == "lost acknowledgment":
+            complete(*args, **kwargs)
+        raise OSError("interrupted publication")
+
+    with storage.admit(rollout_id=1):
+        hf, actor, critic = storage.required_assets(1)
+        _write_bytes(hf, 10)
+        for path, samples in ((actor, actor_samples), (critic, critic_samples)):
+            if samples is not None:
+                save_scheduler_progress(path.parent, 1, samples)
+            _write_bytes(path, 10)
+            (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        monkeypatch.setattr(storage, "complete", interrupt)
+        with pytest.raises(OSError, match="interrupted publication"):
+            storage.record_saved("job", 1, reward=0.75, schedule_state=None)
+
+    restarted = _storage(tmp_path, critic=True)
+    if failure == "lost acknowledgment":
+        record_path = storage._record_path(1)
+        record = durable_io.read_json(record_path)
+        for change in ({"has_optimizer_state": False}, {"schedule_state": {"completed_steps": 1}}):
+            durable_io.write_json(record_path, {**record, **change})
+            with pytest.raises(CheckpointStorageError, match="receipt"):
+                restarted.validate_capacity()
+        durable_io.write_json(record_path, record)
+    if failure == "tracker":
+        tracker = actor.parent / checkpoint_storage.MEGATRON_TRACKER
+        tracker.write_text("2")
+        with pytest.raises(CheckpointStorageError, match="tracker"):
+            restarted.validate_capacity()
+        tracker.write_text("1")
+    if failure == "critic count":
+        save_scheduler_progress(critic.parent, 1, 18)
+        with pytest.raises(CheckpointStorageError, match="receipt"):
+            restarted.validate_capacity()
+        save_scheduler_progress(critic.parent, 1, 17)
+    assert not restarted.validate_capacity()["blocked"]
+    assert restarted.check_rollout_owner("job", 1)
+    assert checkpoint_storage.saved_progress(actor.parent, 1)[0] == actor_samples
+    count, record = checkpoint_storage.saved_progress(critic.parent, 1)
+    assert count == critic_samples and record["reward"] == 0.75
+    assert not restarted.validate_capacity()["blocked"]
+
+    # A role that published no count cannot acquire one after the receipt was cleared.
+    if actor_samples is None or critic_samples is None:
+        missing = actor if actor_samples is None else critic
+        (missing / "reef_scheduler_samples.txt").write_text("0\n")
+        with pytest.raises(ValueError, match="scheduler"):
+            checkpoint_storage.saved_progress(missing.parent, 1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"saves_optimizer": True}, {"saves_optimizer": False}),
+        ({"saves_optimizer": False}, {"saves_optimizer": True}),
+        ({"critic": True}, {"critic": False}),
+        ({"critic": True}, {"critic": True, "critic_save_interval": 3}),
+        ({"critic": False}, {"critic": True}),
+    ],
+)
+def test_a_new_driver_finishes_an_interrupted_save_with_the_settings_that_wrote_it(
+    tmp_path, monkeypatch, before, after, published
+):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, **before)
+    complete = storage.complete
+
+    def interrupt(*args, **kwargs):
+        if published:
+            complete(*args, **kwargs)
+        raise OSError("interrupted publication")
+
+    with storage.admit(rollout_id=1):
+        hf, *iterations = storage.required_assets(1)
+        _write_bytes(hf, 10)
+        for path in iterations:
+            save_scheduler_progress(path.parent, 1, 16)
+            _write_bytes(path, 10)
+            (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        monkeypatch.setattr(storage, "complete", interrupt)
+        with pytest.raises(OSError, match="interrupted publication"):
+            storage.record_saved("job", 1, reward=0.75, schedule_state=None)
+
+    restarted = _storage(tmp_path, **after)
+    assert not restarted.validate_capacity()["blocked"]
+    assert not restarted.receipt_path.exists()
+    record = durable_io.read_json(storage._record_path(1))
+    assert record["has_optimizer_state"] is before.get("saves_optimizer", True)
+    # The record covers every role that the earlier driver saved, also one that this driver does not train.
+    assert record["scheduler_samples"] == {path.parent.name: 16 for path in iterations}
+    assert record["bytes"] == sum(_logical_bytes(path) for path in (hf, *iterations))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["other/iter_0000002", "../iter_0000001", "iter_0000001"])
+def test_a_save_receipt_cannot_name_an_asset_outside_the_rollout(tmp_path, name):
+    storage = _storage(tmp_path)
+    with storage.admit(rollout_id=1):
+        hf, actor = storage.pair_paths(1)
+        _write_bytes(hf, 10)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+    receipt = {
+        "job_id": "job",
+        "rollout_id": 1,
+        "has_optimizer_state": True,
+        "assets": {**storage.saved_assets(1, (hf, actor)), name: None},
+        "reward": None,
+        "schedule_state": None,
+    }
+    durable_io.write_json(storage.receipt_path, receipt)
+    with pytest.raises(CheckpointStorageError, match="receipt"):
+        storage.validate_capacity()
+    assert not storage.check_rollout_owner("job", 1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_critic", [False, True])
+def test_intent_case1_cleans_partial_save_before_megatron_tracker_updates(tmp_path: Path, with_critic: bool) -> None:
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, critic=with_critic)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        hf, actor, *critics = storage.required_assets(0)
+        _write_bytes(hf, 10)
+        _write_bytes(storage.hf_root / ".reef-staging-0", 5)
+        _write_bytes(storage.hf_root / f".{hf.name}.{'a' * 32}.tmp", 5)
+        _write_bytes(actor, 10)
+        save_scheduler_progress(actor.parent, 0, 8)
+        for critic in critics:
+            _write_bytes(critic, 10)
+            save_scheduler_progress(critic.parent, 0, 4)
+
+    restarted = _storage(tmp_path, critic=with_critic)
+    plan = restarted.validate_capacity()
+    assert not plan["blocked"], plan
+    assert not restarted.intent_path.exists()
+    for path in storage.required_assets(0):
+        assert not path.exists(), path
+    assert list(storage.hf_root.iterdir()) == []
+    assert not checkpoint_storage.pending_scheduler_path(storage.megatron_root, 0).exists()
+    if with_critic:
+        assert storage.critic_root is not None
+        assert not checkpoint_storage.pending_scheduler_path(storage.critic_root, 0).exists()
+    with restarted.admit(rollout_id=0) as retry_plan:
+        assert not retry_plan["blocked"], retry_plan
+
+
+@pytest.mark.unit
+def test_intent_case1_finishes_cleanup_when_tombstone_survived_crash(tmp_path: Path) -> None:
+    storage = _storage(tmp_path)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=None, schedule_state=None)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(hf, 10)
+        _write_bytes(actor, 10)
+        tombstone = storage._tombstone_path(hf, 0, "job-0")
+        os.replace(hf, tombstone)
+
+    restarted = _storage(tmp_path)
+    assert not restarted.validate_capacity()["blocked"]
+    assert not restarted.intent_path.exists()
+    assert not tombstone.exists()
+    assert not actor.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("saves_optimizer", [True, False])
+@pytest.mark.parametrize("with_critic", [False, True])
+def test_intent_case2_promotes_complete_save_before_saved_receipt(
+    tmp_path: Path, saves_optimizer: bool, with_critic: bool
+) -> None:
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, saves_optimizer=saves_optimizer, critic=with_critic)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.75, schedule_state={"completed_steps": 1})
+        hf, *iterations = storage.required_assets(0)
+        _write_bytes(hf, 10)
+        checkpoint_storage.write_hf_export_marker(hf, 0)
+        for path in iterations:
+            save_scheduler_progress(path.parent, 0, 12)
+            _write_bytes(path, 10)
+            (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+
+    # Restart with opposite optimizer and critic settings; the pre-save intent stays authoritative.
+    # Without jobs_root (constructor preflight), Case-2 stays pending rather than publishing prematurely.
+    preflight_storage = _storage(tmp_path, saves_optimizer=not saves_optimizer, critic=False)
+    preflight_plan = preflight_storage.validate_capacity()
+    assert not preflight_plan["blocked"], preflight_plan
+    assert preflight_storage.intent_path.exists()
+    assert not preflight_storage.check_rollout_owner("job-0", 0)
+
+    # With jobs_root and a resumable owner (no result.json), reconciliation publishes Case-2.
+    restarted = _storage(tmp_path, saves_optimizer=not saves_optimizer, critic=False, jobs_root=tmp_path / "jobs")
+    plan = restarted.validate_capacity()
+    assert not plan["blocked"], plan
+    assert not restarted.intent_path.exists()
+    assert restarted.check_rollout_owner("job-0", 0)
+    assert checkpoint_storage.checkpoint_has_optimizer_state(restarted.megatron_root, 0) is saves_optimizer
+    record = durable_io.read_json(restarted._record_path(0))
+    assert record["reward"] == 0.75
+    assert record["schedule_state"] == {"completed_steps": 1}
+    assert record["scheduler_samples"] == {path.parent.name: 12 for path in iterations}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("hf_state", ["missing", "unmarked", "corrupt_marker"])
+@pytest.mark.parametrize("saves_optimizer", [True, False])
+def test_intent_case3_keeps_committed_actor_and_cleans_incomplete_hf(
+    tmp_path: Path, hf_state: str, saves_optimizer: bool
+) -> None:
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, critic=True, saves_optimizer=saves_optimizer)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.25, schedule_state=None)
+        hf, actor, critic = storage.required_assets(0)
+        _write_bytes(actor, 10)
+        save_scheduler_progress(actor.parent, 0, 16)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        _write_bytes(critic, 10)
+        save_scheduler_progress(critic.parent, 0, 16)
+        _write_bytes(storage.hf_root / ".reef-staging-0", 5)
+        if hf_state != "missing":
+            _write_bytes(hf, 10)
+        if hf_state == "corrupt_marker":
+            (hf / checkpoint_storage.HF_COMPLETE_MARKER).write_text("{", encoding="utf-8")
+
+    restarted = _storage(tmp_path, critic=True, saves_optimizer=not saves_optimizer)
+    plan = restarted.validate_capacity()
+    assert not plan["blocked"], plan
+    assert restarted.intent_path.exists()
+    assert not hf.exists()
+    assert not (storage.hf_root / ".reef-staging-0").exists()
+    assert actor.is_dir()
+    assert not critic.exists()
+    assert not checkpoint_storage.pending_scheduler_path(critic.parent, 0).exists()
+    assert checkpoint_storage.checkpoint_has_optimizer_state(restarted.megatron_root, 0) is saves_optimizer
+    assert checkpoint_storage.is_optimizer_state_loaded(restarted.megatron_root, 0, saves_optimizer) is saves_optimizer
+    with (
+        pytest.raises(CheckpointStorageError, match=r"rollout 0 of job job-0.*incomplete"),
+        restarted.admit(rollout_id=1),
+    ):
+        pass
+    with pytest.raises(CheckpointStorageError, match="incomplete"):
+        restarted.finish_pending_save("job-0", 0)
+
+    _write_bytes(hf, 10)
+    checkpoint_storage.write_hf_export_marker(hf, 0)
+    restarted.finish_pending_save("job-0", 0)
+    assert not restarted.intent_path.exists()
+    assert restarted.check_rollout_owner("job-0", 0)
+    assert checkpoint_storage.checkpoint_has_optimizer_state(restarted.megatron_root, 0) is saves_optimizer
+    assert checkpoint_storage.saved_progress(actor.parent, 0)[0] == 16
+
+
+@pytest.mark.unit
+def test_intent_case2_omits_uncommitted_critic_without_blocking(tmp_path: Path) -> None:
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, critic=True)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        hf, actor, critic = storage.required_assets(0)
+        _write_bytes(hf, 10)
+        checkpoint_storage.write_hf_export_marker(hf, 0)
+        _write_bytes(actor, 10)
+        save_scheduler_progress(actor.parent, 0, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        # Critic save started but never updated its tracker.
+        _write_bytes(critic, 10)
+        save_scheduler_progress(critic.parent, 0, 10)
+
+    restarted = _storage(tmp_path, critic=True, jobs_root=tmp_path / "jobs")
+    assert not restarted.validate_capacity()["blocked"]
+    assert not restarted.intent_path.exists()
+    assert restarted.check_rollout_owner("job-0", 0)
+    assert not critic.exists()
+    assert not checkpoint_storage.pending_scheduler_path(critic.parent, 0).exists()
+    record = durable_io.read_json(restarted._record_path(0))
+    assert record["scheduler_samples"] == {actor.parent.name: 10}
+
+
+@pytest.mark.unit
+def test_record_saved_refuses_unmarked_hf_when_intent_is_active(tmp_path: Path) -> None:
+    storage = _storage(tmp_path)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=None, schedule_state=None)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(hf, 10)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        with pytest.raises(CheckpointStorageError, match="incomplete"):
+            storage.record_saved("job-0", 0, reward=None, schedule_state=None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recover", [False, True])
+def test_receipt_replay_also_clears_stale_save_intent(tmp_path: Path, monkeypatch, recover: bool) -> None:
+    schedule = {"completed_steps": 2}
+    publication = {"step": 2, "metrics": {"loss": 0.5}, "objective": "sft", "algorithm_state": {"steps": 1}}
+    storage = _storage(tmp_path)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=1.0, schedule_state=schedule, publication=publication)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(hf, 10)
+        checkpoint_storage.write_hf_export_marker(hf, 0)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        monkeypatch.setattr(storage, "complete", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("crash")))
+        with pytest.raises(OSError, match="crash"):
+            if recover:
+                storage.finish_pending_save("job-0", 0)
+            else:
+                storage.record_saved("job-0", 0, reward=1.0, schedule_state=schedule)
+
+    assert storage.receipt_path.exists() and storage.intent_path.exists()
+    restarted = _storage(tmp_path)
+    assert not restarted.validate_capacity()["blocked"]
+    assert not restarted.receipt_path.exists()
+    assert not restarted.intent_path.exists()
+    assert restarted.check_rollout_owner("job-0", 0)
+    record = restarted.completed_record("job-0", 0)
+    assert record["reward"] == 1.0
+    assert record["schedule_state"] == schedule
+    assert record["publication"] == publication
+    assert "publication_result" not in record
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_asset", ["../iter_0000000", "other/iter_0000001", "megatron/iter_0000000"])
+def test_save_intent_rejects_unsafe_or_duplicate_assets(tmp_path: Path, bad_asset: str) -> None:
+    storage = _storage(tmp_path)
+    durable_io.write_json(
+        storage.intent_path,
+        {
+            "version": 1,
+            "job_id": "job-0",
+            "rollout_id": 0,
+            "has_optimizer_state": True,
+            "assets": ["hf/0", "megatron/iter_0000000", bad_asset],
+            "reward": None,
+            "schedule_state": None,
+        },
+    )
+    with pytest.raises(CheckpointStorageError, match="save intent"):
+        storage.validate_capacity()
+
+
+@pytest.mark.unit
+def test_legacy_complete_record_without_hf_marker_remains_valid(tmp_path: Path) -> None:
+    storage = _storage(tmp_path)
+    _complete(storage, 0)
+    assert not (storage.pair_paths(0)[0] / checkpoint_storage.HF_COMPLETE_MARKER).exists()
+    assert not storage.validate_capacity()["blocked"]
+
+
+@pytest.mark.unit
+def test_symlinked_save_intent_and_hf_marker_fail_closed(tmp_path: Path) -> None:
+    storage = _storage(tmp_path)
+    durable_io.mkdir_durable(storage.meta_root)
+    storage.intent_path.symlink_to(tmp_path / "victim")
+    with pytest.raises(CheckpointStorageError, match="save intent"):
+        storage.validate_capacity()
+    storage.intent_path.unlink()
+
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=None, schedule_state=None)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(hf, 10)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        (hf / checkpoint_storage.HF_COMPLETE_MARKER).symlink_to(tmp_path / "victim")
+    with pytest.raises(CheckpointStorageError, match="missing or unsafe"):
+        storage.validate_capacity()
+
+
+@pytest.mark.unit
+def test_hf_export_complete_rejects_marker_copied_from_another_directory(tmp_path: Path) -> None:
+    storage = _storage(tmp_path)
+    # Keep the marker in a separate directory so _source_estimate stays unchanged.
+    origin_hf = tmp_path / "origin-hf"
+    _write_bytes(origin_hf, 10)
+    checkpoint_storage.write_hf_export_marker(origin_hf, 0)
+    assert checkpoint_storage.hf_export_complete(origin_hf, 0)
+
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        _write_bytes(hf, 10)
+        (hf / checkpoint_storage.HF_COMPLETE_MARKER).write_text(
+            (origin_hf / checkpoint_storage.HF_COMPLETE_MARKER).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+    assert not checkpoint_storage.hf_export_complete(hf, 0)
+    restarted = _storage(tmp_path)
+    assert not restarted.validate_capacity()["blocked"]
+    assert restarted.intent_path.exists()
+    assert not hf.exists()
+    assert actor.is_dir()
+
+    # A legacy marker with no directory field is also rejected rather than trusting a partial export.
+    _write_bytes(hf, 10)
+    durable_io.write_json(hf / checkpoint_storage.HF_COMPLETE_MARKER, {"version": 1, "rollout_id": 0})
+    assert not checkpoint_storage.hf_export_complete(hf, 0)
+
+
+@pytest.mark.unit
+def test_intent_case3_credits_committed_pending_assets_in_free_space(tmp_path: Path) -> None:
+    root = tmp_path / "checkpoints"
+    source_hf = tmp_path / "source-hf"
+    # Non-LoRA with optimizer state reserves 8 * source_hf = 1,000 bytes.
+    _write_bytes(source_hf, 125)
+
+    def make_storage(*, cap: int, free: int) -> CheckpointStorage:
+        return CheckpointStorage(
+            RetentionSettings(max_storage_bytes=cap, min_free_space_bytes=0),
+            hf_template=str(root / "hf" / "{rollout_id}"),
+            megatron_root=root / "megatron",
+            source_hf=source_hf,
+            measure=_logical_bytes,
+            disk_usage=lambda path: Usage(2000, 2000 - free, free),
+            saves_optimizer=True,
+        )
+
+    storage = make_storage(cap=1000, free=1000)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(actor, 800)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+
+    # Free-space floor still blocks when free space is below the remaining 200B reservation.
+    tight_short = make_storage(cap=1000, free=199).validate_capacity()
+    assert tight_short["blocked"]
+    assert "checkpoint reservation would violate the filesystem free-space floor" in tight_short["reasons"]
+
+    # Managed cap still enforces the full 1,000B reservation even with 800B already committed.
+    cap_short = make_storage(cap=999, free=200).validate_capacity()
+    assert cap_short["blocked"]
+    assert "protected checkpoints plus reservation exceed the managed storage cap" in cap_short["reasons"]
+
+    # 800B actor is already committed on disk, leaving 200B free to match the remaining 200B reservation.
+    restarted = make_storage(cap=1000, free=200)
+    plan = restarted.validate_capacity()
+    assert not plan["blocked"], plan
+    assert plan["reservation_bytes"] == 1000
+
+    # Writing the remaining 100B HF export and publishing succeeds.
+    _write_bytes(hf, 100)
+    checkpoint_storage.write_hf_export_marker(hf, 0)
+    restarted.finish_pending_save("job-0", 0)
+    assert not restarted.intent_path.exists()
+    assert restarted.check_rollout_owner("job-0", 0)
+
+    # Verify the eviction budget credits committed pending assets without weakening the managed cap.
+    root2 = tmp_path / "checkpoints-bounds"
+    source_hf2 = tmp_path / "source-hf-2"
+    _write_bytes(source_hf2, 125)
+
+    def make_storage2(*, cap: int, free: int) -> CheckpointStorage:
+        return CheckpointStorage(
+            RetentionSettings(max_storage_bytes=cap, min_free_space_bytes=0),
+            hf_template=str(root2 / "hf" / "{rollout_id}"),
+            megatron_root=root2 / "megatron",
+            source_hf=source_hf2,
+            measure=_logical_bytes,
+            disk_usage=lambda path: Usage(4000, 4000 - free, free),
+            saves_optimizer=True,
+        )
+
+    storage2 = make_storage2(cap=3000, free=3000)
+    for rollout_id, reward in ((0, 0.1), (1, 0.2)):
+        with storage2.admit(rollout_id=rollout_id):
+            hf_i, actor_i = storage2.pair_paths(rollout_id)
+            _write_bytes(hf_i, 100)
+            checkpoint_storage.write_hf_export_marker(hf_i, rollout_id)
+            _write_bytes(actor_i, 400)
+            (actor_i.parent / checkpoint_storage.MEGATRON_TRACKER).write_text(str(rollout_id), encoding="utf-8")
+            storage2.complete("job-0", rollout_id, reward=reward)
+    kept_size = int(durable_io.read_json(storage2._record_path(1))["bytes"])
+    with storage2.admit(rollout_id=2):
+        storage2.begin_save("job-0", 2, reward=0.3, schedule_state=None)
+        _hf2, actor2 = storage2.pair_paths(2)
+        _write_bytes(actor2, 800)
+        (actor2.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("2", encoding="utf-8")
+
+    cap_short2 = make_storage2(cap=kept_size + 1000 - 1, free=200).validate_capacity()
+    assert cap_short2["blocked"]
+    assert "protected checkpoints plus reservation exceed the managed storage cap" in cap_short2["reasons"]
+
+    # budget = min(3000 - 1000, 200 + live_bytes - 200 - 0) = live_bytes, so unprotected rollout 0 is kept.
+    budget_ok = make_storage2(cap=3000, free=200).validate_capacity()
+    assert not budget_ok["blocked"], budget_ok
+    assert budget_ok["delete"] == []
+
+
+@pytest.mark.unit
+def test_write_hf_export_marker_fsyncs_files_and_dirs_before_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX fsync test")
+    output = tmp_path / "hf" / "0"
+    nested = output / "nested"
+    nested.mkdir(parents=True)
+    shard = output / "model.safetensors"
+    index = output / "model.safetensors.index.json"
+    nested_file = nested / "config.json"
+    shard.write_bytes(b"weights")
+    index.write_text("{}", encoding="utf-8")
+    nested_file.write_text("{}", encoding="utf-8")
+    marker = output / checkpoint_storage.HF_COMPLETE_MARKER
+
+    fd_paths: dict[int, Path] = {}
+    synced_before_marker: list[Path] = []
+    real_open = os.open
+    real_fsync = os.fsync
+    real_close = os.close
+
+    def spy_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        fd_paths[fd] = Path(path)
+        return fd
+
+    def spy_fsync(fd: int) -> None:
+        path = fd_paths.get(fd)
+        if path is not None and not marker.exists():
+            synced_before_marker.append(path)
+        real_fsync(fd)
+
+    def spy_close(fd: int) -> None:
+        fd_paths.pop(fd, None)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    monkeypatch.setattr(os, "close", spy_close)
+
+    checkpoint_storage.write_hf_export_marker(output, 0)
+
+    assert checkpoint_storage.hf_export_complete(output, 0)
+    assert [path for path in synced_before_marker if not path.name.startswith(".reef-complete.")] == [
+        nested_file,
+        nested,
+        shard,
+        index,
+        output,
+        output.parent,
+    ]
+
+
+@pytest.mark.unit
+def test_intent_case3_charges_measured_pending_bytes_against_managed_cap(tmp_path: Path) -> None:
+    root = tmp_path / "checkpoints"
+    source_hf = tmp_path / "source-hf"
+    # Non-LoRA with optimizer state reserves 8 * source_hf = 1,000 bytes.
+    _write_bytes(source_hf, 125)
+
+    def make_storage(*, cap: int, free: int) -> CheckpointStorage:
+        return CheckpointStorage(
+            RetentionSettings(max_storage_bytes=cap, min_free_space_bytes=0),
+            hf_template=str(root / "hf" / "{rollout_id}"),
+            megatron_root=root / "megatron",
+            source_hf=source_hf,
+            measure=_logical_bytes,
+            disk_usage=lambda path: Usage(2000, 2000 - free, free),
+            saves_optimizer=True,
+        )
+
+    storage = make_storage(cap=2000, free=2000)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        _hf, actor = storage.pair_paths(0)
+        _write_bytes(actor, 1500)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+
+    # 1,500B already committed exceeds a 1,000B cap even with 0B remaining free-space reservation.
+    over_cap = make_storage(cap=1000, free=0).validate_capacity()
+    assert over_cap["blocked"]
+    assert "protected checkpoints plus reservation exceed the managed storage cap" in over_cap["reasons"]
+    assert "checkpoint reservation would violate the filesystem free-space floor" not in over_cap["reasons"]
+
+    at_cap = make_storage(cap=1500, free=0).validate_capacity()
+    assert not at_cap["blocked"], at_cap
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_prior_complete", [True, False])
+def test_intent_case3_terminal_owner_discards_assets_and_restores_trackers(
+    tmp_path: Path, with_prior_complete: bool
+) -> None:
+    from reef.train.local_jobs import RESULT_FILE
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    jobs_root = tmp_path / "jobs"
+    root = tmp_path / "checkpoints"
+    source_hf = tmp_path / "source-hf"
+    _write_bytes(source_hf, 125)
+
+    def make_storage() -> CheckpointStorage:
+        return CheckpointStorage(
+            RetentionSettings(max_storage_bytes=100_000, min_free_space_bytes=0),
+            hf_template=str(root / "hf" / "{rollout_id}"),
+            megatron_root=root / "megatron",
+            critic_root=root / "critic",
+            source_hf=source_hf,
+            measure=_logical_bytes,
+            disk_usage=lambda path: Usage(200_000, 0, 200_000),
+            critic_save_interval=2,
+            saves_optimizer=True,
+            jobs_root=jobs_root,
+        )
+
+    storage = make_storage()
+    if with_prior_complete:
+        # With critic_save_interval=2, rollouts 0 and 2 save actor only while rollout 1 also saves critic.
+        for rollout_id in (0, 1, 2):
+            with storage.admit(rollout_id=rollout_id):
+                assets = storage.required_assets(rollout_id)
+                _write_bytes(assets[0], 10)
+                checkpoint_storage.write_hf_export_marker(assets[0], rollout_id)
+                for iteration in assets[1:]:
+                    _write_bytes(iteration, 10)
+                    (iteration.parent / checkpoint_storage.MEGATRON_TRACKER).write_text(
+                        str(rollout_id), encoding="utf-8"
+                    )
+                storage.complete("job-0", rollout_id, reward=0.1 * (rollout_id + 1))
+        abandoned = 3
+    else:
+        abandoned = 0
+
+    # Force a critic asset on the abandoned rollout so both actor and critic trackers advance.
+    critic_storage = CheckpointStorage(
+        RetentionSettings(max_storage_bytes=100_000, min_free_space_bytes=0),
+        hf_template=str(root / "hf" / "{rollout_id}"),
+        megatron_root=root / "megatron",
+        critic_root=root / "critic",
+        source_hf=source_hf,
+        measure=_logical_bytes,
+        disk_usage=lambda path: Usage(200_000, 0, 200_000),
+        critic_save_interval=1,
+        saves_optimizer=True,
+        jobs_root=jobs_root,
+    )
+    with critic_storage.admit(rollout_id=abandoned):
+        critic_storage.begin_save("job-owner", abandoned, reward=0.9, schedule_state=None)
+        hf, actor, critic = critic_storage.required_assets(abandoned)
+        _write_bytes(hf, 10)
+        _write_bytes(actor, 10)
+        save_scheduler_progress(actor.parent, abandoned, 12)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text(str(abandoned), encoding="utf-8")
+        _write_bytes(critic, 10)
+        save_scheduler_progress(critic.parent, abandoned, 12)
+        (critic.parent / checkpoint_storage.MEGATRON_TRACKER).write_text(str(abandoned), encoding="utf-8")
+        _write_bytes(storage.hf_root / f".reef-staging-{abandoned}", 5)
+
+    # Non-terminal (resumable) owner keeps committed assets and intent protected.
+    resumable = make_storage()
+    assert not resumable.validate_capacity()["blocked"]
+    assert resumable.intent_path.exists()
+    assert not hf.exists()
+    assert actor.is_dir()
+    assert critic.is_dir()
+    assert checkpoint_storage.latest_megatron_iteration(actor.parent) == abandoned
+    assert checkpoint_storage.latest_megatron_iteration(critic.parent) == abandoned
+
+    # Once the owning job writes its terminal result file, reconciliation discards abandoned assets and restores trackers.
+    durable_io.write_json(
+        jobs_root / "job-owner" / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"}
+    )
+    reconciled = make_storage()
+    plan = reconciled.validate_capacity()
+    assert not plan["blocked"], plan
+    assert not reconciled.intent_path.exists()
+    assert not hf.exists()
+    assert not actor.exists()
+    assert not critic.exists()
+    assert not (storage.hf_root / f".reef-staging-{abandoned}").exists()
+    assert not checkpoint_storage.pending_scheduler_path(actor.parent, abandoned).exists()
+    assert not checkpoint_storage.pending_scheduler_path(critic.parent, abandoned).exists()
+
+    if with_prior_complete:
+        assert checkpoint_storage.latest_megatron_iteration(actor.parent) == 2
+        assert checkpoint_storage.latest_megatron_iteration(critic.parent) == 1
+        assert reconciled.check_rollout_owner("job-0", 0)
+        assert reconciled.check_rollout_owner("job-0", 1)
+        assert reconciled.check_rollout_owner("job-0", 2)
+    else:
+        assert checkpoint_storage.latest_megatron_iteration(actor.parent) is None
+        assert checkpoint_storage.latest_megatron_iteration(critic.parent) is None
+        assert not (actor.parent / checkpoint_storage.MEGATRON_TRACKER).exists()
+        assert not (critic.parent / checkpoint_storage.MEGATRON_TRACKER).exists()
+
+    with reconciled.admit(rollout_id=abandoned) as admit_plan:
+        assert not admit_plan["blocked"], admit_plan
+
+
+@pytest.mark.unit
+def test_intent_case2_terminal_owner_discards_assets_and_allows_base_start(tmp_path: Path) -> None:
+    from reef.train.local_jobs import RESULT_FILE
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+    from reef.train.slime_backend.reef_adapters.startup import check_start_in_save_root
+
+    jobs_root = tmp_path / "jobs"
+    storage = _storage(tmp_path, critic=True, saves_optimizer=True, jobs_root=jobs_root)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-owner", 0, reward=0.8, schedule_state=None)
+        hf, actor, critic = storage.required_assets(0)
+        _write_bytes(hf, 10)
+        checkpoint_storage.write_hf_export_marker(hf, 0)
+        _write_bytes(actor, 10)
+        save_scheduler_progress(actor.parent, 0, 8)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        _write_bytes(critic, 10)
+        save_scheduler_progress(critic.parent, 0, 8)
+        (critic.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+
+    durable_io.write_json(
+        jobs_root / "job-owner" / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"}
+    )
+
+    # Without jobs_root, ownership cannot be checked, so Case-2 stays pending and nothing is published or deleted.
+    preflight_storage = _storage(tmp_path, critic=True, saves_optimizer=True)
+    preflight_plan = preflight_storage.validate_capacity()
+    assert not preflight_plan["blocked"], preflight_plan
+    assert preflight_storage.intent_path.exists()
+    assert not preflight_storage.check_rollout_owner("job-owner", 0)
+    assert hf.is_dir()
+    assert actor.is_dir()
+    assert critic.is_dir()
+    assert checkpoint_storage.latest_megatron_iteration(actor.parent) == 0
+
+    # With jobs_root set and terminal owner, reconciliation discards the HF export, native checkpoints, and tracker.
+    reconciled = _storage(tmp_path, critic=True, saves_optimizer=True, jobs_root=jobs_root)
+    assert reconciled.terminal_intent_clears_tracker()
+    plan = reconciled.validate_capacity()
+    assert not plan["blocked"], plan
+    assert not reconciled.intent_path.exists()
+    assert not reconciled.check_rollout_owner("job-owner", 0)
+    assert not hf.exists()
+    assert not actor.exists()
+    assert not critic.exists()
+    assert not checkpoint_storage.pending_scheduler_path(actor.parent, 0).exists()
+    assert not checkpoint_storage.pending_scheduler_path(critic.parent, 0).exists()
+    assert checkpoint_storage.latest_megatron_iteration(actor.parent) is None
+    assert checkpoint_storage.latest_megatron_iteration(critic.parent) is None
+    assert not (actor.parent / checkpoint_storage.MEGATRON_TRACKER).exists()
+    assert not (critic.parent / checkpoint_storage.MEGATRON_TRACKER).exists()
+    assert check_start_in_save_root(actor.parent, None, None) is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("state", ["unpublished_case2", "unpublished_case3", "published_complete", "deleting_record"])
+def test_terminal_intent_clears_tracker_rejects_published_tracked_rollout(tmp_path: Path, state: str) -> None:
+    from reef.train.local_jobs import RESULT_FILE
+
+    jobs_root = tmp_path / "jobs"
+    storage = _storage(tmp_path, saves_optimizer=True, jobs_root=jobs_root)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-owner", 0, reward=0.5, schedule_state=None)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        if state != "unpublished_case3":
+            _write_bytes(hf, 10)
+            checkpoint_storage.write_hf_export_marker(hf, 0)
+        if state in {"published_complete", "deleting_record"}:
+            storage.complete("job-owner", 0, reward=0.5)
+        if state == "deleting_record":
+            record = durable_io.read_json(storage._record_path(0))
+            assert record is not None
+            durable_io.write_json(storage._record_path(0), {**record, "status": "DELETING"})
+
+    durable_io.write_json(
+        jobs_root / "job-owner" / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"}
+    )
+    expected = state in {"unpublished_case2", "unpublished_case3"}
+    assert storage.terminal_intent_clears_tracker() is expected
+
+    if state == "published_complete":
+        plan = storage.validate_capacity()
+        assert not plan["blocked"], plan
+        assert not storage.intent_path.exists()
+        assert actor.is_dir()
+        assert checkpoint_storage.latest_megatron_iteration(actor.parent) == 0
+
+
+@pytest.mark.unit
+def test_validate_capacity_without_reconcile_preserves_pending_and_defers_pending_space(tmp_path: Path) -> None:
+    import shutil
+
+    from reef.train.local_jobs import RESULT_FILE
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    jobs_root = tmp_path / "jobs"
+    source_hf = tmp_path / "source-hf"
+    _write_bytes(source_hf, 10)  # non-LoRA w/ critic & optimizer reserves 8 * 10 * 2 = 160 bytes
+    root = tmp_path / "checkpoints"
+
+    def make_storage(*, cap: int = 200, free: int = 100, min_free: int = 0) -> CheckpointStorage:
+        return CheckpointStorage(
+            RetentionSettings(max_storage_bytes=cap, min_free_space_bytes=min_free),
+            hf_template=str(root / "hf" / "{rollout_id}"),
+            megatron_root=root / "megatron",
+            critic_root=root / "critic",
+            source_hf=source_hf,
+            measure=_logical_bytes,
+            disk_usage=lambda _path: Usage(1000, 1000 - free, free),
+            critic_save_interval=1,
+            saves_optimizer=True,
+            jobs_root=jobs_root,
+        )
+
+    storage = make_storage()
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        hf, actor, critic = storage.required_assets(0)
+        _write_bytes(hf, 30)
+        _write_bytes(actor, 30)
+        _write_bytes(critic, 80)
+        staging = storage.hf_root / ".reef-staging-0"
+        _write_bytes(staging, 10)
+        tmp_export = storage.hf_root / f".0.{'a' * 32}.tmp"
+        _write_bytes(tmp_export, 10)
+        save_scheduler_progress(actor.parent, 0, 4)
+        pending_file = checkpoint_storage.pending_scheduler_path(actor.parent, 0)
+
+    # Free=0 would fail reservation=160, except 160 bytes belong to pending save files.
+    plan = make_storage(cap=160, free=0).validate_capacity(reconcile=False)
+    assert not plan["blocked"], plan
+    assert storage.intent_path.exists()
+    assert hf.is_dir() and actor.is_dir() and critic.is_dir()
+    assert staging.is_dir() and tmp_export.is_dir() and pending_file.is_file()
+
+    # Genuine free-space deficit beyond pending save bytes still blocks.
+    short = make_storage(cap=160, free=0, min_free=1).validate_capacity(reconcile=False)
+    assert short["blocked"]
+    assert "filesystem free-space floor" in "; ".join(short["reasons"])
+
+    # Unrelated unowned assets still block non-destructive preflight.
+    unknown = storage.hf_root / "operator-copy"
+    _write_bytes(unknown, 5)
+    with_unknown = make_storage(cap=200, free=100).validate_capacity(reconcile=False)
+    assert with_unknown["blocked"]
+    assert "operator-copy" in "; ".join(with_unknown["reasons"])
+    shutil.rmtree(unknown)
+
+    # Symlinked pending asset is not silently ignored.
+    real_hf = tmp_path / "external-hf"
+    _write_bytes(real_hf, 5)
+    shutil.rmtree(hf)
+    hf.symlink_to(real_hf)
+    symlink_plan = make_storage(cap=200, free=100).validate_capacity(reconcile=False)
+    assert symlink_plan["blocked"]
+    assert str(hf) in "; ".join(symlink_plan["reasons"])
+    hf.unlink()
+    _write_bytes(hf, 30)
+
+    # Safe reconciliation cleans up every Case-1 artifact once worker release is confirmed.
+    reconciled_plan = make_storage(cap=200, free=200).validate_capacity(reconcile=True)
+    assert not reconciled_plan["blocked"], reconciled_plan
+    assert not storage.intent_path.exists()
+    assert not hf.exists() and not actor.exists() and not critic.exists()
+    assert not staging.exists() and not tmp_export.exists() and not pending_file.exists()
+
+    # Pending DELETING tombstones are preserved and recognized without reconcile.
+    with make_storage(cap=220, free=200).admit(rollout_id=0):
+        hf0, actor0, critic0 = storage.required_assets(0)
+        for path in (hf0, actor0, critic0):
+            _write_bytes(path, 20)
+        (actor0.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        (critic0.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        storage.complete("job-0", 0, reward=0.5)
+    record0 = durable_io.read_json(storage._record_path(0))
+    assert record0 is not None
+    durable_io.write_json(storage._record_path(0), {**record0, "status": "DELETING"})
+    tombstones = []
+    for path in storage.asset_paths(0):
+        tombstone = storage._tombstone_path(path, 0, "job-0")
+        os.replace(path, tombstone)
+        tombstones.append(tombstone)
+    deleting_plan = make_storage(cap=200, free=200).validate_capacity(reconcile=False)
+    assert not deleting_plan["blocked"], deleting_plan
+    assert all(path.exists() for path in tombstones)
+    assert not make_storage(cap=200, free=200).validate_capacity(reconcile=True)["blocked"]
+    assert all(not path.exists() for path in tombstones)
+
+    # Pending saved.json receipt is preserved and recognized without reconcile.
+    with make_storage(cap=220, free=200).admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        hf0, actor0, critic0 = storage.required_assets(0)
+        for path in (hf0, actor0, critic0):
+            _write_bytes(path, 20)
+        (actor0.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        (critic0.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        durable_io.write_json(
+            storage.receipt_path,
+            {
+                "job_id": "job-0",
+                "rollout_id": 0,
+                "has_optimizer_state": True,
+                "assets": storage.saved_assets(0, (hf0, actor0, critic0)),
+                "reward": 0.5,
+                "schedule_state": None,
+            },
+        )
+    receipt_plan = make_storage(cap=160, free=100).validate_capacity(reconcile=False)
+    assert not receipt_plan["blocked"], receipt_plan
+    assert storage.receipt_path.exists() and storage.intent_path.exists()
+    assert not storage.check_rollout_owner("job-0", 0)
+    assert not make_storage(cap=220, free=200).validate_capacity(reconcile=True)["blocked"]
+    assert not storage.receipt_path.exists() and not storage.intent_path.exists()
+    assert storage.check_rollout_owner("job-0", 0)
+
+    # Case-3 terminal save exceeding capacity (60B kept + 190B actor > 220B cap) passes non-destructive
+    # preflight and cleans up on reconcile=True.
+    durable_io.write_json(
+        jobs_root / "job-owner" / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"}
+    )
+    with make_storage(cap=220, free=200).admit(rollout_id=1):
+        storage.begin_save("job-owner", 1, reward=0.9, schedule_state=None)
+        hf1, actor1, critic1 = storage.required_assets(1)
+        _write_bytes(hf1, 20)
+        _write_bytes(actor1, 190)
+        _write_bytes(critic1, 20)
+        (actor1.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1", encoding="utf-8")
+    case3_preflight = make_storage(cap=220, free=0).validate_capacity(reconcile=False)
+    assert not case3_preflight["blocked"], case3_preflight
+    assert storage.intent_path.exists() and hf1.is_dir() and actor1.is_dir() and critic1.is_dir()
+    case3_reconciled = make_storage(cap=220, free=160).validate_capacity(reconcile=True)
+    assert not case3_reconciled["blocked"], case3_reconciled
+    assert not storage.intent_path.exists() and not hf1.exists() and not actor1.exists() and not critic1.exists()
+    assert checkpoint_storage.latest_megatron_iteration(actor1.parent) == 0
+
+
+@pytest.mark.unit
+@settings(max_examples=20, deadline=None)
+@given(
+    steps=st.integers(0, 1),
+    objective=st.sampled_from(["sft", "grpo", "opd"]),
+    mutation=st.sampled_from(["type_bool", "steps", "objective", "schedule", "symlink"]),
+)
+def test_publish_saved_checkpoint_rejects_mutated_or_type_confused_start_before_acknowledging(
+    steps: int, objective: str, mutation: str
+) -> None:
+    """Retry publication refuses a mutated, type-confused, or symlinked start before acknowledging it."""
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        storage = _storage(root)
+        save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+        publication = {
+            "step": 2,
+            "metrics": {"loss": 0.5},
+            "objective": objective,
+            "algorithm_state": {"steps": steps},
+        }
+        with storage.admit(rollout_id=0):
+            storage.begin_save("job-0", 0, reward=1.0, schedule_state=None, publication=publication)
+            hf, actor = storage.pair_paths(0)
+            _write_bytes(hf, 10)
+            checkpoint_storage.write_hf_export_marker(hf, 0)
+            _write_bytes(actor, 90)
+            (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+            storage.record_saved("job-0", 0, reward=1.0, schedule_state=None)
+
+        start = save.rollout_start(0)
+        original = SlimeStart(0, objective, {"steps": steps}, None)
+        original.write(start)
+        write_published_start(hf, start)
+
+        if mutation == "symlink":
+            state = start / START_STATE
+            escaped = root / "escaped.json"
+            state.rename(escaped)
+            state.symlink_to(escaped)
+        elif mutation == "type_bool":
+            SlimeStart(0, objective, {"steps": bool(steps)}, None).write(start)
+        elif mutation == "steps":
+            SlimeStart(0, objective, {"steps": steps + 10}, None).write(start)
+        elif mutation == "objective":
+            SlimeStart(0, f"{objective}-other", {"steps": steps}, None).write(start)
+        else:
+            SlimeStart(
+                0,
+                objective,
+                {"steps": steps},
+                LearningRateScheduleState(LearningRateSchedule("other", 0.1)),
+            ).write(start)
+
+        offered: list[str] = []
+        with pytest.raises(ValueError, match=r"unsafe checkpoint start|saved start disagrees"):
+            publish_saved_checkpoint(
+                storage, "job-0", 0, 2, publish_checkpoint=lambda job_id, _checkpoint: offered.append(job_id) and None
+            )
+        assert offered == []
+        assert "publication_result" not in storage.completed_record("job-0", 0)
+
+        if mutation == "symlink":
+            (start / START_STATE).unlink()
+        original.write(start)
+        publish_saved_checkpoint(
+            storage,
+            "job-0",
+            0,
+            2,
+            publish_checkpoint=lambda job_id, _checkpoint: (offered.append(job_id), None)[1],
+        )
+        assert offered == ["job-0"]
+        assert storage.completed_record("job-0", 0)["publication_result"] == "acknowledged"

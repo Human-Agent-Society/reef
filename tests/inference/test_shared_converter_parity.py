@@ -5,13 +5,9 @@ with tools, reasoning, a later system message, a billing header, and multiple te
 Completions backend, then compares the messages and tools that the backend received against the ATIF trajectory
 that ``TrajectoryBuilder`` produces.
 
-Remaining known differences outside #3328:
-- #3206: a reply resent without reasoning is kept twice in history deduplication (separate fix).
-- #3207: multi-part text on native ``/v1/chat/completions`` is joined without a newline by ``atif_message`` (billing
-  header stripping and multi-part text joining on ``/v1/messages`` and ``/v1/responses`` are fixed by this converter).
-- #3255: JSON key order differences in tools and arguments.
-- #3305: ``strict`` on tool definitions is not preserved across all dialects.
-- #3306: tool arguments that are not JSON objects.
+A trajectory still carries one set of sampling and template settings (#1518, #3017). Context compaction
+(#825), key-order loss in persisted records (#3255), invalid tool arguments (#3306) and provider version changes
+between recording and training (#3328) are outside this comparison.
 """
 
 from __future__ import annotations
@@ -21,11 +17,15 @@ import json
 from typing import Any
 
 import pytest
-from reef_client.provider_protocol import SSEFrameDecoder, frame_data
-from tests.support.chat_backend import ChatBackend
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from tests.support.chat_backend import MESSAGE, RESPONSES_BODY, ChatBackend
 
-from reef.core.chat_requests import BILLING_HEADER, LATER_SYSTEM_MESSAGE
+from reef.core.chat_requests import BILLING_HEADER
 from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import normalize_messages_for_template, trained_turns, trajectory_tools
+from reef.core.trajectory.streams import recorded_response
+from reef.inference.anthropic import anthropic_request
 from reef.inference.dialects import CHAT_COMPLETIONS_PATH, MESSAGES_PATH, RESPONSES_PATH, model_call
 from reef.inference.types import InferenceArtifact
 from reef.protocol.records import AgentRecord, RequestType
@@ -36,6 +36,7 @@ TOOLS = {
             "type": "function",
             "function": {
                 "name": "shell",
+                "strict": False,
                 "description": "Run a shell command",
                 "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]},
             },
@@ -99,6 +100,7 @@ PAYLOADS = {
         "model": "test-model",
         "instructions": "Be concise.",
         "input": [
+            {"role": "developer", "content": "Short sentences."},
             {
                 "role": "user",
                 "content": [{"type": "input_text", "text": "Part one"}, {"type": "input_text", "text": "Part two"}],
@@ -109,76 +111,112 @@ PAYLOADS = {
             {"type": "function_call_output", "call_id": "c1", "output": "a.py"},
             {"role": "system", "content": "Late rule."},
         ],
-        "tools": TOOLS[RESPONSES_PATH],
+        "tools": [*TOOLS[RESPONSES_PATH], RESPONSES_BODY["tools"][1]],
     },
 }
 
 
-def _call_serving(path: str, *, streamed: bool) -> tuple[dict[str, Any], dict[str, Any]]:
-    backend = ChatBackend()
-    payload = {**PAYLOADS[path], **({"stream": True} if streamed else {})}
-    prepared = model_call(backend, path, payload, model_name="engine-name", serving_config={})
+async def serve(backend: ChatBackend, path: str, payload: dict[str, Any], streamed: bool) -> AgentRecord:
+    prepared = model_call(backend, path, {**payload, "stream": streamed}, model_name="engine-name", serving_config={})
     artifact = InferenceArtifact("r1", serving_config={})
-    if not streamed:
-        reply = asyncio.run(prepared.send(artifact))
-        return backend.bodies[0], reply
-
-    async def read() -> list[dict[str, Any]]:
+    if streamed:
         opened = await prepared.open_stream(artifact)
         try:
             raw = b"".join([part async for part in opened.chunks])
         finally:
             await opened.close()
-        return [
-            json.loads(data) for frame in SSEFrameDecoder().feed(raw) if (data := frame_data(frame)).startswith("{")
-        ]
-
-    events = asyncio.run(read())
-    return backend.bodies[0], {"stream_events": events}
-
-
-def _step_text(step: dict[str, Any]) -> str:
-    message = step["message"]
-    if isinstance(message, list):
-        return "\n".join(part["text"] for part in message if part.get("type") == "text")
-    return message
+        reply = {"stream": True, "body": raw.decode()}
+    else:
+        reply = await prepared.send(artifact)
+    number = len(backend.bodies)
+    return AgentRecord(
+        f"r{number}", "s", RequestType.INFERENCE, {**prepared.recorded, "response": reply}, float(number)
+    )
 
 
 @pytest.mark.parametrize("path", [CHAT_COMPLETIONS_PATH, MESSAGES_PATH, RESPONSES_PATH])
 @pytest.mark.parametrize("streamed", [False, True])
-def test_training_matches_serving_messages_and_tools(path: str, streamed: bool) -> None:
-    served_request, recorded_reply = _call_serving(path, streamed=streamed)
-    record_payload = {**PAYLOADS[path], "response": recorded_reply}
-    record = AgentRecord("r0", "session-1", RequestType.INFERENCE, record_payload, 0.0)
-    trajectory = make_trajectory([record]).trajectory
-
-    # Tool definitions match what the backend received.
-    served_tool_names = [tool["function"]["name"] for tool in served_request["tools"]]
-    trained_tool_names = [tool["function"]["name"] for tool in trajectory["agent"]["tool_definitions"]]
-    assert trained_tool_names == served_tool_names
-
-    # Request messages (system, joined multi-part user, reasoning/text/tool_calls, later system) match serving.
-    served_msgs = served_request["messages"]
-    steps = trajectory["steps"]
-    assert _step_text(steps[0]) == served_msgs[0]["content"]
-    assert BILLING_HEADER not in _step_text(steps[0])
-
-    if path == CHAT_COMPLETIONS_PATH:
-        # Native Chat Completions passes list content through unchanged; ATIF joins text parts without "\n" (#3207).
-        assert _step_text(steps[1]) == "Part onePart two"
-        return
-
-    # Both Messages and Responses must match the exact converted user, assistant, and later-system messages.
-    assert _step_text(steps[1]) == served_msgs[1]["content"] == "Part one\nPart two"
-    assistant = steps[2]
-    served_assistant = served_msgs[2]
-    assert assistant["source"] == "agent"
-    assert assistant["reasoning_content"] == served_assistant["reasoning_content"] == "Checking"
-    assert _step_text(assistant) == served_assistant["content"] == "Running shell"
-    assert [tc["function_name"] for tc in assistant["tool_calls"]] == [
-        tc["function"]["name"] for tc in served_assistant["tool_calls"]
-    ]
-    assert assistant["observation"]["results"][0]["content"] == "a.py"
-    assert _step_text(steps[3]) == served_msgs[4]["content"]
+def test_training_matches_serving_messages_and_tools(path, streamed):
+    backend = ChatBackend()
+    payload = PAYLOADS[path]
+    first = asyncio.run(serve(backend, path, payload, streamed))
+    reply = recorded_response(first.payload["response"])
     if path == RESPONSES_PATH:
-        assert _step_text(steps[3]) == f"{LATER_SYSTEM_MESSAGE}\nLate rule."
+        following = {
+            **payload,
+            "input": [
+                *payload["input"],
+                *reply["output"],
+                {"type": "function_call_output", "call_id": "call_a", "output": "first result"},
+                {"type": "custom_tool_call_output", "call_id": "call_b", "output": "second result"},
+            ],
+        }
+    elif path == MESSAGES_PATH:
+        following = {
+            **payload,
+            "messages": [
+                *payload["messages"],
+                {"role": "assistant", "content": reply["content"]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call_a", "content": "first result"},
+                        {"type": "tool_result", "tool_use_id": "call_b", "content": "second result"},
+                    ],
+                },
+            ],
+        }
+    else:
+        following = {
+            **payload,
+            "messages": [
+                *payload["messages"],
+                reply["choices"][0]["message"],
+                {"role": "tool", "tool_call_id": "call_a", "content": "first result"},
+                {"role": "tool", "tool_call_id": "call_b", "content": "second result"},
+            ],
+        }
+    second = asyncio.run(serve(backend, path, following, streamed))
+    recorded = json.dumps([first.payload, second.payload])
+    trajectory = make_trajectory([first, second]).trajectory
+    assert json.dumps([first.payload, second.payload]) == recorded
+    messages, trained = trained_turns(trajectory)
+    assert len(trained) == 2
+    for turn, body in zip(trained, backend.bodies, strict=True):
+        assert messages[:turn] == normalize_messages_for_template(body["messages"])
+        assert messages[turn : turn + 1] == normalize_messages_for_template([MESSAGE])
+        assert json.dumps(trajectory_tools(trajectory)) == json.dumps(body["tools"])
+    if path == MESSAGES_PATH:
+        for original, body in zip([payload, following], backend.bodies, strict=True):
+            native = anthropic_request(original)
+            assert normalize_messages_for_template(native["messages"]) == normalize_messages_for_template(
+                body["messages"]
+            )
+            assert native["tools"] == body["tools"]
+
+
+@settings(deadline=None, max_examples=12)
+@given(namespace=st.from_regex("[a-z]{2,7}", fullmatch=True), count=st.integers(1, 4), additional=st.booleans())
+def test_parallel_namespaced_tools_and_reply_items_form_one_turn(namespace, count, additional):
+    backend = ChatBackend()
+    function = {"name": "spawn", "type": "function", "parameters": {"type": "object", "properties": {}}}
+    tools = [{"type": "namespace", "name": namespace, "description": "helpers", "tools": [function]}]
+    payload = {"model": "m", "input": [{"role": "user", "content": "go"}]}
+    if additional:
+        payload["input"].insert(0, {"type": "additional_tools", "tools": tools})
+    else:
+        payload["tools"] = tools
+    reply = {
+        **MESSAGE,
+        "tool_calls": [
+            {"type": "function", "id": f"call_{i}", "function": {"name": namespace + "__spawn", "arguments": "{}"}}
+            for i in range(count)
+        ],
+    }
+    backend.choice["message"] = reply
+    record = asyncio.run(serve(backend, RESPONSES_PATH, payload, False))
+    trajectory = make_trajectory([record]).trajectory
+    messages, trained = trained_turns(trajectory)
+    assert trained == [1]
+    assert messages == normalize_messages_for_template([*backend.bodies[0]["messages"], reply])
+    assert json.dumps(trajectory_tools(trajectory)) == json.dumps(backend.bodies[0]["tools"])

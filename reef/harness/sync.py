@@ -140,7 +140,13 @@ def layer_install(
     binding = replace(served, base_url=scenario_url, api_key=TOKEN_PLACEHOLDER)
     rendered = render_tree(tree, descriptor, binding.config_overlays(descriptor), layer=True)
     files = descriptor.place_root(descriptor.renderer.layer_files(rendered), root)
-    values = {"{root}": root, "{model}": binding.model, "{base_url}": scenario_url, "{token}": TOKEN_PLACEHOLDER}
+    values = {
+        "{root}": root,
+        "{model}": binding.model,
+        "{base_url}": scenario_url,
+        "{context_window}": str(binding.context_window_tokens),
+        "{token}": TOKEN_PLACEHOLDER,
+    }
 
     def filled(template: str) -> str:
         for placeholder, value in values.items():
@@ -148,9 +154,10 @@ def layer_install(
         return template
 
     synced = tuple(part.renders for part in descriptor.layout.parts.values() if part.renders is not None)
+    arg_groups = (*layer.args, *layer.converted_args) if binding.converted else layer.args
     return LayerInstall(
         files,
-        tuple(filled(arg) for group in layer.args for arg in group),
+        tuple(filled(arg) for group in arg_groups for arg in group),
         {name: filled(value) for name, value in layer.env.items()},
         tuple(tuple(filled(arg) for arg in command) for command in layer.register),
         tuple(tuple(filled(arg) for arg in command) for command in layer.unregister),

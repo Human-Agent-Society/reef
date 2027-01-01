@@ -10,8 +10,9 @@ Let ``P`` be a payload with a message list (``call_shape``), and ``canonical(v)`
 keys and compact separators. The request values of ``P`` are its ``system`` or ``instructions`` value, when it has
 one, and then each message of its message list, each in its ATIF form (``atif_form``, RFC #1300), so that a
 provider's spelling of one message, such as ``cache_control``, cannot split a conversation. ``trajectory_sha256(P)`` is the SHA-256 of ``"trajectory:" +
-canonical(shape)``, where the shape holds the provider, the field names and ``P["tools"]``: two calls have one value
-if and only if they have the same API format and the same tools. ``prefix_sha256(P)[i]`` chains the first ``i + 1``
+canonical(shape)``, where the shape holds the provider, the field names, ``P["tools"]`` and any caller scope
+and session digest. A scoped call without a session requires a unique continuation unless it declares its parent.
+``prefix_sha256(P)[i]`` chains the first ``i + 1``
 request values onto it, so two calls of one trajectory have a common prefix of ``i + 1`` request values if and only
 if their ``i``-th prefix hashes are equal.
 """
@@ -27,8 +28,9 @@ from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.core.trajectory.atif_calls import call_shape, plain_message
-from reef.core.trajectory.payloads import ELEMENTS, atif_message, reply_messages, step
+from reef.core.chat_requests import strip_billing_header_blocks
+from reef.core.trajectory.atif_calls import CallShape, call_shape, plain_message
+from reef.core.trajectory.payloads import ANTHROPIC, ELEMENTS, atif_message, reply_messages, step
 from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 
@@ -38,18 +40,24 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def atif_form(value: Any, provider: str, *, system: bool = False) -> Any:
+def atif_form(value: Any, provider: str, *, system: bool = False, separator: str = "") -> Any:
     """The ATIF form of one request value or reply message (RFC #1300): its ATIF elements, without the patch that
     restores the raw value, with text-only content as one string. Two spellings of one message, such as a string and
-    one text part, or a part with ``cache_control``, have one form. A value that is no message stays as it is."""
+    one text part, or a part with ``cache_control``, have one form. A value that is no message stays as it is.
+    ``separator`` joins the text parts. The hashes of the store use none, so another one is for comparisons alone."""
     if system:
+        if provider == ANTHROPIC and isinstance(value, list):
+            value = strip_billing_header_blocks(value)
         elements = [step("system", atif_message(value))]
     elif isinstance(value, Mapping):
         elements = ELEMENTS[provider](value, copied=False)
     else:
         return value
     return [
-        {name: plain_message(item) if name in ("message", "content") else item for name, item in element.items()}
+        {
+            name: plain_message(item, separator) if name in ("message", "content") else item
+            for name, item in element.items()
+        }
         for element in elements
     ]
 
@@ -65,18 +73,31 @@ def value_bytes(value: Any) -> bytes:
     return pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
 
 
+#: How many identities a ``RequestValues`` keeps the trajectory hash of: the tool sets of the agents that a store
+#: serves at one time are few. Each entry holds two hashes, never the tool definitions themselves.
+MAX_KEPT_IDENTITIES = 256
+
+
+def identity_sha256(identity: Mapping[str, Any]) -> str:
+    """The hash that starts the prefix hashes of a call with the shape and tools ``identity``."""
+    return sha256_text("trajectory:" + canonical_json(identity))
+
+
 @dataclass(frozen=True)
 class RequestValue:
     """One request value of a call: its ATIF form and the hash of that form.
 
-    Values: ``form`` is the ATIF form of the request value (``atif_form``), a JSON value. ``sha256`` is the SHA-256
-    of ``canonical_json(form)``. The constructor computes it, so it always fits the form.
+    Values: ``form`` is the ATIF form of the request value (``atif_form``), a JSON value. ``provider_json`` is the
+    UTF-8 ``canonical_json`` of the provider value itself, or None when the maker did not keep it; it takes no part
+    in a comparison. ``sha256`` is the SHA-256 of ``canonical_json(form)``. The constructor computes it, so it always
+    fits the form.
 
     Purpose: ``call_key`` makes one for each request value of a payload, or takes it from a ``RequestValues``.
     ``CallKey`` chains the hashes into its prefix hashes, and ``best_parent`` compares the forms with a reply.
     """
 
     form: Any
+    provider_json: bytes | None = field(default=None, compare=False, repr=False)
     sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -97,6 +118,30 @@ class RequestValues:
     """
 
     made: dict[tuple[str, bool, bytes], RequestValue] = field(default_factory=dict)
+    trajectories: OrderedDict[bytes, str] = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
+    trajectories_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def trajectory(self, identity: Mapping[str, Any]) -> str:
+        """The trajectory hash of ``identity``, the shape and the tools of a call (``identity_sha256``): the kept
+        one for the same bytes, else a new one, which it keeps (at most ``MAX_KEPT_IDENTITIES``, oldest dropped).
+        Threads may call it at once. Raises ``TypeError`` or ``ValueError`` as ``canonical_json`` does."""
+        try:
+            # Key by SHA-256 of the pickle bytes so tool definitions are not retained in memory.
+            name = hashlib.sha256(value_bytes(identity)).digest()
+        except RecursionError:
+            return identity_sha256(identity)
+        with self.trajectories_lock:
+            found = self.trajectories.get(name)
+            if found is not None:
+                self.trajectories.move_to_end(name)
+                return found
+        made = identity_sha256(identity)
+        with self.trajectories_lock:
+            self.trajectories[name] = made
+            self.trajectories.move_to_end(name)
+            while len(self.trajectories) > MAX_KEPT_IDENTITIES:
+                self.trajectories.popitem(last=False)
+        return made
 
     def value(self, value: Any, provider: str, *, system: bool = False) -> RequestValue:
         """The ``RequestValue`` of the provider value ``value``: the one made before for the same bytes, else a new
@@ -117,12 +162,12 @@ class RequestValues:
 KEPT_VALUE_BYTES = 768
 
 
-def kept_bytes(provider_bytes: bytes, form: JsonValue) -> int:
-    """The memory in bytes of one value that ``RecentRequestValues`` keeps: the size of ``provider_bytes``, plus the
-    size of each object in ``form``, plus ``KEPT_VALUE_BYTES``. An object that ``form`` holds in two places counts
-    twice."""
-    size = sys.getsizeof(provider_bytes) + KEPT_VALUE_BYTES
-    pending: list[JsonValue] = [form]
+def kept_bytes(provider_bytes: bytes, kept: RequestValue) -> int:
+    """The memory in bytes of one value that ``RecentRequestValues`` keeps: the size of ``provider_bytes`` and of
+    ``kept.provider_json``, plus the size of each object in ``kept.form``, plus ``KEPT_VALUE_BYTES``. An object that
+    the form holds in two places counts twice."""
+    size = sys.getsizeof(provider_bytes) + sys.getsizeof(kept.provider_json) + KEPT_VALUE_BYTES
+    pending: list[JsonValue] = [kept.form]
     while pending:
         item = pending.pop()
         size += sys.getsizeof(item)
@@ -150,7 +195,7 @@ class RecentRequestValues(RequestValues):
     """
 
     made: OrderedDict[tuple[str, bool, bytes], RequestValue] = field(default_factory=OrderedDict)
-    max_bytes: int = 32 * 2**20
+    max_bytes: int = 64 * 2**20
     held_bytes: int = field(default=0, init=False)
     lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
@@ -177,8 +222,9 @@ class RecentRequestValues(RequestValues):
                 return found
         # The writer's caller can change ``value`` after the write. The kept form must not change with it, so it comes
         # from a copy. ``copy.deepcopy`` would raise ``RecursionError`` for a deep value that JSON can encode.
-        made = RequestValue(atif_form(pickle.loads(name[2]), provider, system=system))
-        size = kept_bytes(name[2], made.form)
+        copied = pickle.loads(name[2])
+        made = RequestValue(atif_form(copied, provider, system=system), canonical_json(copied).encode("utf-8"))
+        size = kept_bytes(name[2], made)
         if size > self.max_bytes:
             return made
         with self.lock:
@@ -187,8 +233,35 @@ class RecentRequestValues(RequestValues):
                 self.held_bytes += size
                 while self.held_bytes > self.max_bytes:
                     oldest, dropped = self.made.popitem(last=False)
-                    self.held_bytes -= kept_bytes(oldest[2], dropped.form)
+                    self.held_bytes -= kept_bytes(oldest[2], dropped)
         return made
+
+
+@dataclass
+class CreateValues(RequestValues):
+    """The request values of the calls that one write stores.
+
+    Values: ``recent`` is the ``RecentRequestValues`` of the store. ``by_object`` maps ``(id(value), provider,
+    system)`` to the ``RequestValue`` that ``recent`` gave for the provider value ``value``; ``made`` stays empty. The
+    write holds its records, and so each provider value, for as long as it uses this object, so no ID names two values.
+
+    Purpose: a write reads the values of a record for its digest and again for its key. The second read finds each
+    value by its object, without the bytes of the message.
+    """
+
+    recent: RecentRequestValues = field(kw_only=True)
+    by_object: dict[tuple[int, str, bool], RequestValue] = field(default_factory=dict)
+
+    def value(self, value: JsonValue, provider: str, *, system: bool = False) -> RequestValue:
+        name = (id(value), provider, system)
+        found = self.by_object.get(name)
+        if found is None:
+            found = self.by_object[name] = self.recent.value(value, provider, system=system)
+        return found
+
+    def trajectory(self, identity: Mapping[str, Any]) -> str:
+        """The trajectory hash that ``recent`` keeps, so that the next write of the store finds it."""
+        return self.recent.trajectory(identity)
 
 
 @dataclass(frozen=True)
@@ -209,6 +282,7 @@ class CallKey:
     prefix_sha256: tuple[str, ...]
     reply_count: int
     reply_sha256: str | None
+    require_unique_reply: bool = False
 
     def __post_init__(self) -> None:
         if len(self.request) != len(self.prefix_sha256):
@@ -239,13 +313,16 @@ class CallKey:
         return reply is not None and len(following) == reply_count and reply_sha256(following) == reply
 
 
-def call_key(payload: Mapping[str, Any], values: RequestValues | None = None) -> CallKey | None:
+def call_key(
+    payload: Mapping[str, Any], values: RequestValues | None = None, shape: CallShape | None = None
+) -> CallKey | None:
     """The key of ``payload``, or ``None`` when the payload has no message list. With ``values``, a request value
-    that ``values`` made before is not converted and hashed again; the key is the same either way.
+    that ``values`` made before is not converted and hashed again; the key is the same either way. ``shape`` is the
+    ``call_shape`` of ``payload`` when the caller has it.
 
     Raise ``TypeError`` when the payload holds a value that is not JSON.
     """
-    shape = call_shape(payload)
+    shape = call_shape(payload) if shape is None else shape
     if shape is None:
         return None
     provider, message_field, system_field = shape.provider, shape.message_field, shape.system_field
@@ -255,8 +332,17 @@ def call_key(payload: Mapping[str, Any], values: RequestValues | None = None) ->
     identity: dict[str, Any] = {"provider": provider, "message_field": message_field, "system_field": system_field}
     if "tools" in payload:
         identity["tools"] = payload["tools"]
+    metadata = payload.get("metadata")
+    if isinstance(metadata, Mapping):
+        tags = metadata.get("tags")
+        scope = tags.get("trajectory-scope") if isinstance(tags, Mapping) else None
+        session = metadata.get("session_key_sha256")
+        if isinstance(scope, str) and scope:
+            identity["scope"] = scope
+        if isinstance(session, str) and session:
+            identity["session"] = session
     try:
-        trajectory = sha256_text("trajectory:" + canonical_json(identity))
+        trajectory = identity_sha256(identity) if values is None else values.trajectory(identity)
         if values is None:
             request = [RequestValue(atif_form(value, provider, system=system)) for value, system in provider_values]
         else:
@@ -270,7 +356,12 @@ def call_key(payload: Mapping[str, Any], values: RequestValues | None = None) ->
         prefixes.append(previous)
     replies = [atif_form(message, provider) for message in reply_messages(payload.get("response")) or []]
     return CallKey(
-        trajectory, tuple(request), tuple(prefixes), len(replies), reply_sha256(replies) if replies else None
+        trajectory,
+        tuple(request),
+        tuple(prefixes),
+        len(replies),
+        reply_sha256(replies) if replies else None,
+        require_unique_reply="scope" in identity and "session" not in identity,
     )
 
 
@@ -297,7 +388,8 @@ def best_parent(
     """The parent of the call of ``key`` among ``candidates``: the candidate whose ``record_id`` is ``declared``, the
     call that the client named (``declared_parent``); else the longest prefix; among one length, a call whose reply
     the request resends; then the newest. ``None`` when there is no candidate. A declared call that is no candidate
-    is not the parent: its messages are not a prefix of the call's."""
+    is not the parent. A scoped request without a session or a valid declaration instead requires a unique
+    longest request followed by its recorded reply."""
     found = list(candidates)
     if not found:
         return None
@@ -305,6 +397,18 @@ def best_parent(
         named = [candidate for candidate in found if candidate.record_id == declared]
         if named:
             return named[0]
+    if key.require_unique_reply:
+        # Shared prompts and repeated requests do not establish a continuation. Never break a tie by time.
+        matching = [
+            candidate
+            for candidate in found
+            if key.continues(candidate.entry_count, candidate.reply_count, candidate.reply_sha256)
+        ]
+        if not matching:
+            return None
+        longest = max(candidate.entry_count for candidate in matching)
+        winners = [candidate for candidate in matching if candidate.entry_count == longest]
+        return winners[0] if len(winners) == 1 else None
     # Only the longest prefix can win, so only its candidates need the hash of the span that follows it, once per
     # reply length.
     longest = max(candidate.entry_count for candidate in found)
@@ -563,6 +667,7 @@ def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:
 
 __all__ = [
     "CallKey",
+    "CreateValues",
     "ParentCandidate",
     "RecentRequestValues",
     "RecordLink",

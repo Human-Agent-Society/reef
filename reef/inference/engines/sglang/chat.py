@@ -9,7 +9,8 @@ stream so clients see tokens as they are produced.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping, Sequence
+import json
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from typing import Any
 
 from reef.core.errors import UpstreamStatusError
@@ -26,6 +27,7 @@ from reef.inference.chat import (
     normalize_finish_reason,
     positive_max_tokens,
     requests_logprobs,
+    response_json_schema,
     stream_ids,
 )
 from reef.inference.chat_streaming import (
@@ -44,13 +46,14 @@ SGLANG_GENERATE_PATH = "/generate"
 PRIVATE_META_KEYS = frozenset({"input_token_logprobs", "output_token_logprobs"})
 
 
-def output_tensors(meta: Mapping[str, Any]) -> tuple[list[int], list[float]]:
-    """Split SGLang's ``output_token_logprobs`` pairs into sampled ids and their log-probs."""
+def output_tensors(
+    meta: Mapping[str, Any], raw_ids: object = None, *, incremental: bool = False
+) -> tuple[list[int], list[float]]:
+    """Read sampled IDs and log probabilities. When SGLang sends both views of the IDs they must agree."""
     pairs = meta.get("output_token_logprobs")
-    finish_type = normalize_finish_reason(meta.get("finish_reason"))
-    if finish_type == "abort" and not pairs:
-        return [], []
-    if not isinstance(pairs, list) or not pairs:
+    if not isinstance(pairs, list) or (
+        not pairs and not incremental and normalize_finish_reason(meta.get("finish_reason")) != "abort"
+    ):
         raise ValueError("SGLang response is missing non-empty meta_info.output_token_logprobs")
     output_ids: list[int] = []
     log_probs: list[float] = []
@@ -65,6 +68,13 @@ def output_tensors(meta: Mapping[str, Any]) -> tuple[list[int], list[float]]:
             raise ValueError(f"invalid SGLang output_token_logprobs entry at index {index}")
         log_probs.append(finite_log_prob(pair[0], f"SGLang output_token_logprobs entry {index}"))
         output_ids.append(pair[1])
+    # List equality alone accepts True and 1.0 as the integer token ID 1.
+    if raw_ids is not None and (
+        not isinstance(raw_ids, list)
+        or raw_ids != output_ids
+        or any(not isinstance(token, int) or isinstance(token, bool) for token in raw_ids)
+    ):
+        raise ValueError("SGLang response has inconsistent output ids and log-probs")
     return output_ids, log_probs
 
 
@@ -75,6 +85,12 @@ class SGLangGenerateClient(NativeGenerateClient):
     error_label = "SGLang /generate"
 
     def sampling_params(self, request: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
+        """Translate provider sampling fields to SGLang ``/generate`` names.
+
+        When neither the request nor ``defaults`` sets a token limit, sends ``"max_new_tokens": None`` (JSON
+        ``null``): omitting the field lets SGLang's ``SamplingParams`` default cap the reply at 128 tokens,
+        whereas ``null`` asks ``Scheduler.init_req_max_new_tokens`` for the rest of the context window.
+        """
         sampling: dict[str, Any] = {"max_new_tokens": positive_max_tokens(request, defaults, "max_new_tokens")}
         for key in (
             "temperature",
@@ -94,6 +110,9 @@ class SGLangGenerateClient(NativeGenerateClient):
                 sampling[key] = request[key]
         if "seed" in request:
             sampling["sampling_seed"] = request["seed"]
+        schema = response_json_schema(request)
+        if schema is not None:
+            sampling["json_schema"] = json.dumps(schema)
         for key, value in defaults.items():
             if key != "max_new_tokens":
                 sampling.setdefault(key, value)
@@ -141,7 +160,7 @@ class SGLangGenerateClient(NativeGenerateClient):
                 raise ValueError("SGLang response is missing generated text")
             finish_reason = normalize_finish_reason(meta.get("finish_reason"))
             if meta.get("output_token_logprobs") is not None:
-                output_ids, rollout_log_probs = output_tensors(meta)
+                output_ids, rollout_log_probs = output_tensors(meta, normalized.get("output_ids"))
                 parsed_log_probs: list[float] | None = rollout_log_probs
             else:
                 raw_ids = normalized.get("output_ids")
@@ -188,22 +207,119 @@ def normalize_native_response(response: dict[str, Any]) -> dict[str, Any]:
     return response
 
 
+COALESCED_SGLANG_DETECTORS = frozenset({"Qwen25Detector", "HermesDetector", "MistralDetector"})
+
+
+def json_call_start_offset(detector: object, buffer: str) -> int | None:
+    """Return the index of the active JSON tool-call object ``{`` in ``detector._buffer``, or ``None``."""
+    bot_token = getattr(detector, "bot_token", "")
+    separator = getattr(detector, "tool_call_separator", "")
+    current_tool_id = getattr(detector, "current_tool_id", -1)
+    start_index = -1
+    if (
+        isinstance(current_tool_id, int)
+        and current_tool_id > 0
+        and isinstance(separator, str)
+        and separator
+        and buffer.startswith(separator)
+    ):
+        after_sep = buffer[len(separator) :].lstrip()
+        if after_sep.startswith("{"):
+            start_index = len(buffer) - len(after_sep)
+    if start_index < 0:
+        if not isinstance(bot_token, str) or not bot_token:
+            return None
+        bot_pos = buffer.find(bot_token)
+        if bot_pos < 0:
+            return None
+        after_bot = buffer[bot_pos + len(bot_token) :].lstrip()
+        if not after_bot.startswith("{"):
+            return None
+        start_index = len(buffer) - len(after_bot)
+    return start_index
+
+
+def advance_json_brace_state(
+    text: str, brace_depth: int, in_string: bool, escaped: bool
+) -> tuple[int, bool, bool, int]:
+    """Advance JSON string/brace state across ``text`` and return ``(..., min_depth_after_char)``."""
+    min_depth = brace_depth
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            brace_depth += 1
+        elif char == "}":
+            brace_depth -= 1
+        if index == 0 or brace_depth < min_depth:
+            min_depth = brace_depth
+    return brace_depth, in_string, escaped, min_depth
+
+
 class SGLangStreamingToolParser(StreamingToolParser):
     """Adapt one SGLang tool parser to the chat relay.
 
     ``parser`` is the native parser for one request. Its incremental method may be absent on buffered parsers.
     Each native delta supplies argument text and may omit its name or index. Use its position in the returned
     list when the index is absent.
+
+    For SGLang's JSON ``BaseFormatDetector`` parsers (``Qwen25Detector``, ``HermesDetector``, ``MistralDetector``),
+    ``parse_streaming_increment`` reparses the active call from the start of ``_buffer`` on every call. Once the
+    native detector has announced the active call's tool name (``current_tool_name_sent``) and its JSON call object
+    is at brace depth >= 2 (strictly inside nested argument values), incoming pieces cannot end the call or emit
+    visible text, so holding them until waiting text reaches 1/16 of ``len(detector._buffer)`` keeps total work
+    linear in argument length while keeping call start, tool name, call end, and visible text token-by-token.
     """
 
     def __init__(self, parser: Any) -> None:
         self.parser = parser
+        detector = getattr(parser, "detector", None)
+        self.coalesce_detector = detector if type(detector).__name__ in COALESCED_SGLANG_DETECTORS else None
+        self.waiting: list[str] = []
+        self.waiting_len = 0
+        self.brace_depth = 0
+        self.in_string = False
+        self.escaped = False
+        self.synced_buffer_len = -1
+        self.synced_call_start = -1
 
-    def parse_stream_chunk(self, text: str) -> tuple[str, list[StreamedToolCall]]:
-        parse = getattr(self.parser, "parse_stream_chunk", None)
-        if parse is None:
-            return "", []
-        visible, deltas = parse(text)
+    def sync_from_detector(self, detector: object) -> bool:
+        buffer = getattr(detector, "_buffer", None)
+        if not isinstance(buffer, str):
+            self.synced_buffer_len = -1
+            return False
+        call_start = json_call_start_offset(detector, buffer)
+        if call_start is None:
+            self.synced_buffer_len = -1
+            self.synced_call_start = -1
+            self.brace_depth = 0
+            self.in_string = False
+            self.escaped = False
+            return False
+        if self.synced_call_start == call_start and 0 <= self.synced_buffer_len <= len(buffer):
+            tail = buffer[self.synced_buffer_len :]
+            if tail:
+                self.brace_depth, self.in_string, self.escaped, _ = advance_json_brace_state(
+                    tail, self.brace_depth, self.in_string, self.escaped
+                )
+            self.synced_buffer_len = len(buffer)
+            return True
+        self.brace_depth, self.in_string, self.escaped, _ = advance_json_brace_state(
+            buffer[call_start:], 0, False, False
+        )
+        self.synced_call_start = call_start
+        self.synced_buffer_len = len(buffer)
+        return True
+
+    @staticmethod
+    def convert_parse_output(visible: str, deltas: Iterable[object]) -> tuple[str, list[StreamedToolCall]]:
         calls = []
         for position, delta in enumerate(deltas):
             index = getattr(delta, "tool_index", None)
@@ -217,6 +333,51 @@ class SGLangStreamingToolParser(StreamingToolParser):
             )
         return visible, calls
 
+    def parse_stream_chunk(self, text: str) -> tuple[str, list[StreamedToolCall]]:
+        parse = getattr(self.parser, "parse_stream_chunk", None)
+        if parse is None:
+            return "", []
+        detector = self.coalesce_detector
+        if detector is None or not text:
+            if self.waiting and not text:
+                return "", []
+            visible, deltas = parse(text)
+            return self.convert_parse_output(visible, deltas)
+
+        in_call = True if self.waiting else self.sync_from_detector(detector)
+        name_sent = bool(getattr(detector, "current_tool_name_sent", False))
+        if in_call and name_sent and self.brace_depth >= 2:
+            next_depth, next_in_string, next_escaped, min_depth = advance_json_brace_state(
+                text, self.brace_depth, self.in_string, self.escaped
+            )
+            if min_depth >= 2:
+                self.brace_depth = next_depth
+                self.in_string = next_in_string
+                self.escaped = next_escaped
+                self.waiting.append(text)
+                self.waiting_len += len(text)
+                held = len(getattr(detector, "_buffer", ""))
+                if self.waiting_len * 16 < held:
+                    return "", []
+                payload = "".join(self.waiting)
+                self.waiting.clear()
+                self.waiting_len = 0
+                visible, deltas = parse(payload)
+                self.synced_buffer_len = len(getattr(detector, "_buffer", ""))
+                return self.convert_parse_output(visible, deltas)
+
+        if self.waiting:
+            self.waiting.append(text)
+            payload = "".join(self.waiting)
+            self.waiting.clear()
+            self.waiting_len = 0
+        else:
+            payload = text
+        self.synced_buffer_len = -1
+        visible, deltas = parse(payload)
+        self.sync_from_detector(detector)
+        return self.convert_parse_output(visible, deltas)
+
 
 class NativeStreamCapture:
     """Accumulate the disjoint incremental events of one SGLang stream into its complete native response.
@@ -224,8 +385,9 @@ class NativeStreamCapture:
     ``text_fragments`` starts empty. Each event appends its nonempty text delta.
     Reading ``text`` joins the fragments. ``output_ids`` joins the events' output token IDs.
     ``meta`` holds each list field of ``_LIST_META_KEYS`` joined over the events in order, and the newest value of
-    every other ``meta_info`` field. ``last_output_logprobs`` holds the newest event's own
-    ``output_token_logprobs``. ``seen`` is whether an event arrived.
+    every other ``meta_info`` field. ``last_output_logprobs`` holds the newest event's raw pairs and
+    ``last_output_tensors`` its validated IDs and log probabilities, or None when the event has no scored tokens.
+    ``seen`` is whether an event arrived.
 
     ``accept`` adds one event and returns its text delta. It raises ``ValueError`` for an event without
     ``meta_info``, for an event lacking ``output_token_logprobs`` when ``require_logprobs`` is True (or lacking both
@@ -250,6 +412,7 @@ class NativeStreamCapture:
         self.output_ids: list[int] = []
         self.meta: dict[str, Any] = {}
         self.last_output_logprobs: list[Any] = []
+        self.last_output_tensors: tuple[list[int], list[float]] | None = None
         self.seen = False
 
     @property
@@ -263,6 +426,7 @@ class NativeStreamCapture:
             raise ValueError("SGLang stream event lacks meta_info")
         self.seen = True
         self.last_output_logprobs = []
+        self.last_output_tensors = None
         total = meta.get("completion_tokens")
         pairs = meta.get("output_token_logprobs")
         raw_ids = event.get("output_ids")
@@ -275,11 +439,10 @@ class NativeStreamCapture:
                 raise ValueError(
                     "Reef requires SGLang --incremental-streaming-output; received a cumulative or malformed event"
                 )
-            if isinstance(raw_ids, list):
-                ids = [int(token_id) for token_id in raw_ids]
-                if len(ids) != len(pairs):
-                    raise ValueError("incremental SGLang stream event has inconsistent output ids and log-probs")
-                self.output_ids.extend(ids)
+            ids, log_probs = output_tensors(meta, raw_ids, incremental=True)
+            self.output_ids.extend(ids)
+            self.last_output_logprobs = list(pairs)
+            self.last_output_tensors = (ids, log_probs) if ids else None
         elif not self.require_logprobs and isinstance(raw_ids, list):
             if any(not isinstance(token_id, int) or isinstance(token_id, bool) for token_id in raw_ids):
                 raise ValueError("incremental SGLang stream event has invalid output ids")
@@ -303,8 +466,6 @@ class NativeStreamCapture:
                 if not isinstance(accumulated, list):
                     raise ValueError(f"incremental SGLang metadata {key} changed type")
                 accumulated.extend(value)
-                if key == "output_token_logprobs":
-                    self.last_output_logprobs = list(value)
             else:
                 self.meta[key] = value
 
@@ -425,10 +586,8 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
                         delta = capture.accept(native_event)
                         for kind, value in reasoning.feed(delta):
                             frames.extend(relay.piece(kind, value))
-                        if wants_logprobs and capture.last_output_logprobs:
-                            token_ids, log_probs = output_tensors(
-                                {"output_token_logprobs": capture.last_output_logprobs}
-                            )
+                        if wants_logprobs and capture.last_output_tensors is not None:
+                            token_ids, log_probs = capture.last_output_tensors
                             if self._token_logprob_cache_ready(token_ids):
                                 decoded_logprobs = self._openai_logprobs(token_ids, log_probs)
                             else:
@@ -451,7 +610,15 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
             # Streaming parsers are stateful. Parse the complete sample with a
             # fresh instance for the canonical response that the record keeps.
             response = await asyncio.to_thread(self.build_stream_response, call, captured)
-            provider_response, frames = self._finish_frames(call, relay, response, chat_id, message_id, created)
+            provider_response, frames = self._finish_frames(
+                call,
+                relay,
+                response,
+                chat_id,
+                message_id,
+                created,
+                engine_finish_reason=captured.finish_reason,
+            )
             stream.record_response = provider_response
             for frame in frames:
                 yield frame

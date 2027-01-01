@@ -1,72 +1,14 @@
-"""Shared conversion of Anthropic Messages and OpenAI Responses calls to Chat Completions.
-
-Both serving (``reef.inference.dialects``) and training (``reef.core.trajectory.atif``) import this module so a
-recorded call is converted once, with the same rules. ``reef.core`` must not import ``reef.inference``.
-
-LiteLLM takes seconds to import, so it is loaded lazily on the first call to ``load_litellm``.
-"""
+"""Prompt conversion shared by serving and recorded training calls."""
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
-import contextlib
-import importlib
 import json
-import threading
 from collections.abc import Mapping, Sequence
-from contextvars import ContextVar
-from types import ModuleType
-from typing import Any
-
-import httpx
+from typing import Any, cast
 
 #: Claude Code starts its system prompt with a block of this prefix. Its value changes with each request, so it would
 #: end the shared prefix of a conversation's turns, and with it the engine's prefix cache.
 BILLING_HEADER = "x-anthropic-billing-header:"
-
-#: The first line of a user message that was a system message in the middle of the conversation.
-LATER_SYSTEM_MESSAGE = "[System message, not from the user]"
-
-#: The request fields of the Messages API that LiteLLM converts.
-MESSAGES_CONVERTED = frozenset(
-    {
-        "max_tokens",
-        "messages",
-        "stop_sequences",
-        "system",
-        "temperature",
-        "tool_choice",
-        "tools",
-        "top_k",
-        "top_p",
-    }
-)
-#: The request fields of the Responses API that LiteLLM converts.
-RESPONSES_CONVERTED = frozenset(
-    {
-        "input",
-        "instructions",
-        "max_output_tokens",
-        "parallel_tool_calls",
-        "temperature",
-        "text",
-        "tool_choice",
-        "tools",
-        "top_p",
-    }
-)
-
-#: More equal stream chunks in a row than a reply can have. LiteLLM ends a stream with an error after 100 of them, but
-#: a model may repeat a token.
-UNLIMITED_REPEATED_CHUNKS = 2**62
-
-#: In place of a LiteLLM router, which only ``context_management`` uses, a field that Reef does not pass on. Without a
-#: value, LiteLLM tries to import its proxy server for one in each Messages call, which holds the event loop for 80 ms.
-NO_ROUTER = object()
-
-LOADED_LITELLM: list[tuple[ModuleType, ContextVar[bool]]] = []
-LITELLM_LOAD_LOCK = threading.Lock()
 
 
 def strip_billing_header_blocks[BlockT](blocks: Sequence[BlockT]) -> list[BlockT]:
@@ -83,30 +25,39 @@ def strip_billing_header_blocks[BlockT](blocks: Sequence[BlockT]) -> list[BlockT
     ]
 
 
-def load_litellm() -> tuple[ModuleType, ContextVar[bool]]:
-    """LiteLLM, set up to convert calls: quiet, without telemetry, and without its limit on equal stream chunks. The
-    second value is its mark of a call that it makes itself. Cached once loaded."""
-    if LOADED_LITELLM:
-        return LOADED_LITELLM[0]
-    with LITELLM_LOAD_LOCK:
-        if LOADED_LITELLM:
-            return LOADED_LITELLM[0]
-        import litellm
-        from litellm._internal_context import is_internal_call
+#: The first line of a user message that was a system message in the middle of the conversation.
+LATER_SYSTEM_MESSAGE = "[System message, not from the user]"
 
-        litellm.telemetry = False
-        litellm.suppress_debug_info = True
-        # LiteLLM reads the limit at each chunk. Its environment variable works only before the first import.
-        litellm.REPEATED_STREAMING_CHUNK_LIMIT = UNLIMITED_REPEATED_CHUNKS  # type: ignore[misc]
-        # Pre-import Anthropic modules off the event loop so the first /v1/messages call does not stall.
-        for module_name in (
-            "litellm.llms.anthropic.messages.deferred_tool_emulation",
-            "litellm.llms.anthropic.messages.native.streaming_iterator",
-        ):
-            with contextlib.suppress(ImportError):
-                importlib.import_module(module_name)
-        LOADED_LITELLM.append((litellm, is_internal_call))
-        return LOADED_LITELLM[0]
+#: The request fields of the Responses API that LiteLLM converts.
+RESPONSES_CONVERTED = frozenset(
+    {
+        "input",
+        "instructions",
+        "max_output_tokens",
+        "parallel_tool_calls",
+        "temperature",
+        "text",
+        "tool_choice",
+        "tools",
+        "top_p",
+    }
+)
+
+
+def prompt_text_parts(content: object) -> str | None:
+    """Join the parts of a prompt with line breaks, or return None unless all parts are text.
+
+    A message in a request can include a previous assistant turn. Its parts have the same boundaries as a
+    user's. Generated reply fragments can split a word and are joined before normalization.
+    """
+    if not isinstance(content, list) or not content:
+        return None
+    texts: list[str] = []
+    for part in content:
+        if not isinstance(part, Mapping) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+            return None
+        texts.append(part["text"])
+    return "\n".join(texts)
 
 
 def chat_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -118,9 +69,9 @@ def chat_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]
     cleaned: list[dict[str, Any]] = []
     for message in messages:
         kept = {key: value for key, value in message.items() if key != "thinking_blocks"}
-        content = kept.get("content")
-        if isinstance(content, list) and content and all(part.get("type") == "text" for part in content):
-            kept["content"] = "\n".join(part["text"] for part in content)
+        text = prompt_text_parts(kept.get("content"))
+        if text is not None:
+            kept["content"] = text
         if kept.get("tool_calls"):
             kept["tool_calls"] = [
                 {key: value for key, value in call.items() if key != "index"} for call in kept["tool_calls"]
@@ -134,125 +85,279 @@ def chat_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]
     return cleaned
 
 
-def _dummy_completion(model: str) -> dict[str, Any]:
-    return {
-        "id": "chatcmpl-reef-convert",
-        "object": "chat.completion",
-        "created": 0,
-        "model": model,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-    }
+def anthropic_prompt(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The messages and tools of a text Messages call, shared by both serving routes and training.
 
-
-async def _capture_litellm_chat_body(dialect: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Run ``payload`` through LiteLLM's local converter and return the normalized Chat Completions body."""
-    litellm, is_internal_call = LOADED_LITELLM[0] if LOADED_LITELLM else await asyncio.to_thread(load_litellm)
-    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-
-    captured: dict[str, Any] = {}
-    model = str(payload.get("model") or "active")
-
-    class _CaptureTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            captured["body"] = json.loads(await request.aread())
-            return httpx.Response(200, json=_dummy_completion(model), request=request)
-
-    transport = _CaptureTransport()
-    http_client = httpx.AsyncClient(transport=transport, follow_redirects=True)
-    settings: dict[str, Any] = {
-        "model": f"hosted_vllm/{model}",
-        "client": AsyncHTTPHandler(transport=transport, client=http_client),
-        "api_base": "http://reef.invalid/v1",
-        "api_key": "unused",
-        "num_retries": 0,
-        "max_retries": 0,
-    }
-    token = is_internal_call.set(True)
-    try:
-        if dialect == "anthropic":
-            fields = {key: value for key, value in payload.items() if key in MESSAGES_CONVERTED and value is not None}
-            system = fields.get("system")
-            if isinstance(system, list):
-                fields["system"] = strip_billing_header_blocks(system)
-            fields.setdefault("max_tokens", 1)
-            await litellm.anthropic.messages.acreate(**fields, stream=False, litellm_router=NO_ROUTER, **settings)
-        elif dialect == "openai-responses":
-            fields = {key: value for key, value in payload.items() if key in RESPONSES_CONVERTED and value is not None}
-            await litellm.aresponses(**fields, stream=False, use_chat_completions_api=True, **settings)
-        else:
-            raise ValueError(f"unsupported dialect for LiteLLM conversion: {dialect!r}")
-    finally:
-        is_internal_call.reset(token)
-        await http_client.aclose()
-
-    body = captured["body"]
-    return {**body, "messages": chat_messages(body["messages"])}
-
-
-def _run_coro_sync(coro: Any) -> Any:
-    """Run ``coro`` synchronously whether or not an event loop is already active on this thread."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
-
-
-def convert_call_to_chat(
-    dialect: str,
-    payload: Mapping[str, Any],
-    *,
-    reply_items: Sequence[Mapping[str, Any]] | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Any]:
-    """Convert a stored Anthropic Messages or OpenAI Responses call using serving's LiteLLM converter.
-
-    Returns ``(request_messages, reply_messages, tools)`` in Chat Completions shape. ``tools`` is ``None`` when the
-    request carries no tools or LiteLLM emits none.
+    A record does not distinguish a native route from a conversion through LiteLLM. Both therefore render
+    the same text prompt. A non-text content block raises ValueError for a native text engine.
     """
-    if dialect not in ("anthropic", "openai-responses"):
-        raise ValueError(f"unsupported dialect for LiteLLM conversion: {dialect!r}")
-    req_body = _run_coro_sync(_capture_litellm_chat_body(dialect, payload))
-    req_messages: list[dict[str, Any]] = req_body["messages"]
-    tools = req_body.get("tools")
+    messages: list[dict[str, Any]] = []
+    system = anthropic_text_content(
+        payload.get("system"),
+        "system",
+        allow_missing=True,
+        strip_billing_header=True,
+    )
+    if system:
+        messages.append({"role": "system", "content": system})
 
-    reply_messages: list[dict[str, Any]] = []
-    if reply_items:
-        # Convert the reply after a sentinel user message so it cannot merge with a trailing assistant prefill
-        # in the request, and include tools so tool-call schemas match.
-        sentinel: dict[str, Any] = (
-            {"role": "user", "content": [{"type": "input_text", "text": "."}]}
-            if dialect == "openai-responses"
-            else {"role": "user", "content": "."}
+    raw_messages = payload.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise ValueError("Anthropic messages requires a non-empty messages list")
+    for index, raw_message in enumerate(raw_messages):
+        if not isinstance(raw_message, Mapping):
+            raise ValueError(f"Anthropic message at index {index} must be an object")
+        role = raw_message.get("role")
+        if role == "user":
+            messages.extend(anthropic_user_messages(raw_message.get("content"), index))
+        elif role == "assistant":
+            messages.append(anthropic_assistant_message(raw_message.get("content"), index))
+        elif role == "system":
+            text = anthropic_text_content(raw_message.get("content"), f"message {index} system")
+            messages.append({"role": "system", "content": text})
+        else:
+            raise ValueError(f"Anthropic message at index {index} has unsupported role {role!r}")
+
+    result: dict[str, Any] = {"messages": chat_messages(messages)}
+    tools = anthropic_tools(payload.get("tools"))
+    if tools is not None:
+        result["tools"] = tools
+    return result
+
+
+def anthropic_user_messages(content: object, message_index: int) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"role": "user", "content": content}]
+    if not isinstance(content, list):
+        raise ValueError(f"Anthropic user message {message_index} content must be text or content blocks")
+
+    normalized: list[dict[str, Any]] = []
+    text_parts: list[str] = []
+
+    def flush_text() -> None:
+        if text_parts:
+            normalized.append({"role": "user", "content": "\n".join(text_parts)})
+            text_parts.clear()
+
+    for block_index, block in enumerate(content):
+        if not isinstance(block, Mapping):
+            raise ValueError(f"Anthropic user message {message_index} content block {block_index} must be an object")
+        kind = block.get("type")
+        if kind == "text":
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise ValueError("Anthropic text blocks require string text")
+            text_parts.append(text)
+            continue
+        if kind != "tool_result":
+            raise ValueError(f"Anthropic content block type {kind!r} is not supported by exact text-token training")
+        flush_text()
+        tool_call_id = block.get("tool_use_id", block.get("id"))
+        if not isinstance(tool_call_id, str) or not tool_call_id:
+            raise ValueError("Anthropic tool_result requires tool_use_id")
+        tool_content = anthropic_text_content(
+            block.get("content"),
+            f"tool_result {tool_call_id}",
+            allow_missing=True,
         )
-        reply_payload: dict[str, Any] = {
-            "model": payload.get("model") or "active",
-            ("input" if dialect == "openai-responses" else "messages"): [sentinel, *reply_items],
-        }
-        if dialect == "anthropic":
-            reply_payload["max_tokens"] = 1
-        if "tools" in payload and payload["tools"] is not None:
-            reply_payload["tools"] = payload["tools"]
-        reply_body = _run_coro_sync(_capture_litellm_chat_body(dialect, reply_payload))
-        converted_reply = reply_body["messages"]
-        # Drop the sentinel user message (index 0) so only the converted assistant turn remains.
-        reply_messages = converted_reply[1:]
-
-    return req_messages, reply_messages, tools
+        normalized.append(
+            {
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "content": tool_content or "",
+            }
+        )
+    flush_text()
+    if not normalized:
+        normalized.append({"role": "user", "content": ""})
+    return normalized
 
 
-__all__ = [
-    "BILLING_HEADER",
-    "LATER_SYSTEM_MESSAGE",
-    "LITELLM_LOAD_LOCK",
-    "LOADED_LITELLM",
-    "MESSAGES_CONVERTED",
-    "NO_ROUTER",
-    "RESPONSES_CONVERTED",
-    "UNLIMITED_REPEATED_CHUNKS",
-    "chat_messages",
-    "convert_call_to_chat",
-    "load_litellm",
-    "strip_billing_header_blocks",
-]
+def anthropic_assistant_message(content: object, message_index: int, *, separator: str = "\n") -> dict[str, Any]:
+    if isinstance(content, str):
+        return {"role": "assistant", "content": content}
+    if not isinstance(content, list):
+        raise ValueError(f"Anthropic assistant message {message_index} content must be text or content blocks")
+    text_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    for block_index, block in enumerate(content):
+        if not isinstance(block, Mapping):
+            raise ValueError(
+                f"Anthropic assistant message {message_index} content block {block_index} must be an object"
+            )
+        kind = block.get("type")
+        if kind == "text":
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise ValueError("Anthropic text blocks require string text")
+            text_parts.append(text)
+        elif kind == "thinking":
+            thinking = block.get("thinking")
+            if not isinstance(thinking, str):
+                raise ValueError("Anthropic thinking blocks require string thinking")
+            reasoning_parts.append(thinking)
+        elif kind == "redacted_thinking":
+            raise ValueError("Anthropic redacted_thinking history is not supported")
+        elif kind == "tool_use":
+            tool_id = block.get("id")
+            name = block.get("name")
+            arguments = block.get("input", {})
+            if not isinstance(tool_id, str) or not tool_id or not isinstance(name, str) or not name:
+                raise ValueError("Anthropic tool_use requires non-empty id and name")
+            if not isinstance(arguments, Mapping):
+                raise ValueError("Anthropic tool_use input must be an object")
+            tool_calls.append(
+                {
+                    "id": tool_id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": json.dumps(dict(arguments), ensure_ascii=False),
+                    },
+                }
+            )
+        else:
+            raise ValueError(f"Anthropic assistant content block type {kind!r} is not supported by exact training")
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": separator.join(text_parts) if text_parts else None,
+    }
+    if reasoning_parts:
+        message["reasoning_content"] = separator.join(reasoning_parts)
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return message
+
+
+def anthropic_text_content(
+    content: object,
+    label: str,
+    *,
+    allow_missing: bool = False,
+    strip_billing_header: bool = False,
+) -> str:
+    if content is None and allow_missing:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise ValueError(f"Anthropic {label} content must be text or text blocks")
+    for block in content:
+        if not isinstance(block, Mapping) or block.get("type") != "text" or not isinstance(block.get("text"), str):
+            raise ValueError(f"Anthropic {label} supports only text blocks")
+    blocks = strip_billing_header_blocks(content) if strip_billing_header else content
+    return "\n".join(block["text"] for block in blocks)
+
+
+def anthropic_tools(value: object) -> list[dict[str, Any]] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list) or not value:
+        raise ValueError("Anthropic tools must be a non-empty list of objects")
+    tools: list[dict[str, Any]] = []
+    for index, tool in enumerate(value):
+        if not isinstance(tool, Mapping):
+            raise ValueError(f"Anthropic tool at index {index} must be an object")
+        name = tool.get("name")
+        schema = tool.get("input_schema")
+        if not isinstance(name, str) or not name or not isinstance(schema, Mapping):
+            raise ValueError("Anthropic custom tools require non-empty name and input_schema")
+        function: dict[str, Any] = {"name": name, "parameters": dict(schema)}
+        description = tool.get("description")
+        if description is not None:
+            if not isinstance(description, str):
+                raise ValueError("Anthropic tool description must be a string")
+            function["description"] = description
+        tools.append({"type": "function", "function": function})
+    return tools
+
+
+def responses_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The fields LiteLLM converts, with no provider credentials or routing settings from the caller."""
+    return {key: value for key, value in payload.items() if key in RESPONSES_CONVERTED and value is not None}
+
+
+def responses_prompt(payload: Mapping[str, Any], converted: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The Chat Completions prompt and tools. Serving receives the converted request from its transport.
+    Training replays the same SDK transformations, locally, on the recorded Responses fields.
+    """
+    if converted is None:
+        converted = responses_chat_request(payload)
+    prompt: dict[str, Any] = {"messages": chat_messages(converted["messages"])}
+    if converted.get("tools"):
+        prompt["tools"] = converted["tools"]
+    return prompt
+
+
+def responses_chat_request(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Run the same synchronous request transformations as LiteLLM's aresponses to hosted_vllm.
+
+    The serving process already has their result at its transport boundary. A trajectory needs only
+    messages and tools, so replay just these transformations, without an HTTP client or event loop.
+    """
+    from litellm.exceptions import BadRequestError
+    from litellm.llms.hosted_vllm.chat.transformation import HostedVLLMChatConfig
+    from litellm.responses.additional_tools import hoist_additional_tools
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+    from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
+
+    fields = responses_fields(payload)
+    model = str(payload.get("model") or "active")
+    try:
+        hoisted = hoist_additional_tools(fields["input"], fields.get("tools"), drop_params=False)
+        if hoisted.tools:
+            fields["tools"] = list(hoisted.tools)
+        converted = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input=hoisted.input,
+            responses_api_request=cast(ResponsesAPIOptionalRequestParams, fields),
+            custom_llm_provider="hosted_vllm",
+        )
+        # The hosted provider removes unsupported schema fields such as strict, even when the Responses
+        # adapter has filled them by default.
+        tools = HostedVLLMChatConfig().map_openai_params({"tools": converted.get("tools")}, {}, model, False)
+    except BadRequestError as error:
+        raise ValueError("unsupported Responses request") from error
+    return {"messages": converted["messages"], **tools}
+
+
+def responses_reply(output: list[dict[str, Any]]) -> dict[str, Any]:
+    """Read every item of one reply as one assistant turn, including custom and namespaced tool calls.
+
+    Use the SDK's history conversion for the names and arguments a resend will produce. Keep text
+    fragments separate here so that ATIF can join them without the line breaks of prompt blocks.
+    """
+    from litellm.exceptions import BadRequestError
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+    from openai.types.responses.response_create_params import ResponseInputParam
+
+    try:
+        messages = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=cast(ResponseInputParam, output), responses_api_request={}, replay_reasoning=True
+        )
+    except BadRequestError as error:
+        raise ValueError("unsupported Responses reply") from error
+    content: list[dict[str, Any]] = []
+    reasoning: list[str] = []
+    calls: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("role") != "assistant":
+            raise ValueError("expected assistant output")
+        parts = message.get("content")
+        if isinstance(parts, str):
+            content.append({"type": "text", "text": parts})
+        elif isinstance(parts, list):
+            content.extend(parts)
+        text = message.get("reasoning_content")
+        if isinstance(text, str):
+            reasoning.append(text)
+        tools = message.get("tool_calls")
+        if isinstance(tools, list):
+            calls.extend(tools)
+    reply: dict[str, Any] = {"role": "assistant", "content": content}
+    if reasoning:
+        reply["reasoning_content"] = "".join(reasoning)
+    if calls:
+        reply["tool_calls"] = calls
+    return reply

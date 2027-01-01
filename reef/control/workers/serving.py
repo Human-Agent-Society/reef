@@ -7,6 +7,7 @@ import json
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
@@ -40,7 +41,7 @@ from reef.core.work.inference import (
     StartupReport,
 )
 from reef.core.work.queue import WorkItem
-from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.execution.workers import ItemDeferredError, ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.inference.contracts import InferenceRuntime
 from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.startup import (
@@ -275,6 +276,10 @@ class ServingWorker(QueueWorker):
         self.repositories: dict[str, Repository] = {}
         # One lock for each scenario, which its open holds while it fetches from the artifact store.
         self.repository_locks: dict[str, threading.Lock] = {}
+        # FIFO queue of scenarios whose pending serving work should be claimed ahead of recovery items.
+        self.priority_lock = threading.Lock()
+        self.priority_scenarios: deque[str] = deque()
+        self.priority_scenarios_set: set[str] = set()
 
     def begin_stop(self) -> None:
         """Prevent new work and stop extending a stalled startup before waiting for worker threads."""
@@ -289,6 +294,70 @@ class ServingWorker(QueueWorker):
             self.owner.release()
             self.owner = None
         self.repositories.clear()
+
+    def prioritize_scenario(self, scenario: str) -> None:
+        """Move queued serving work for ``scenario`` ahead of background queue items."""
+        with self.priority_lock:
+            if scenario not in self.priority_scenarios_set:
+                self.priority_scenarios.append(scenario)
+                self.priority_scenarios_set.add(scenario)
+        self.queue.announce(SERVING_QUEUE)
+
+    def take_next(self) -> WorkItem | None:
+        """Claim queued ``SERVING_KIND`` work for prioritized scenarios before falling back to queue order."""
+        attempted: set[str] = set()
+        deferred: list[str] = []
+        deferred_set: set[str] = set()
+        try:
+            while True:
+                with self.priority_lock:
+                    while self.priority_scenarios and self.priority_scenarios[0] in attempted:
+                        skipped = self.priority_scenarios.popleft()
+                        self.priority_scenarios_set.discard(skipped)
+                        if skipped not in deferred_set:
+                            deferred.append(skipped)
+                            deferred_set.add(skipped)
+                    if not self.priority_scenarios:
+                        break
+                    scenario = self.priority_scenarios.popleft()
+                    self.priority_scenarios_set.discard(scenario)
+                attempted.add(scenario)
+                queued = self.queue.items(
+                    SERVING_QUEUE,
+                    scenario=scenario,
+                    kind=SERVING_KIND,
+                    states=frozenset({"queued"}),
+                    payload=False,
+                )
+                if not queued:
+                    continue
+                item = self.queue.take(
+                    SERVING_QUEUE,
+                    self.worker_id,
+                    [SERVING_KIND],
+                    run_scope=self.run_scope,
+                    item_ids=[entry.id for entry in queued],
+                )
+                if item is not None:
+                    return item
+                still_queued = self.queue.items(
+                    SERVING_QUEUE,
+                    scenario=scenario,
+                    kind=SERVING_KIND,
+                    states=frozenset({"queued"}),
+                    payload=False,
+                )
+                if still_queued and scenario not in deferred_set:
+                    deferred.append(scenario)
+                    deferred_set.add(scenario)
+        finally:
+            if deferred:
+                with self.priority_lock:
+                    for scenario in reversed(deferred):
+                        if scenario not in self.priority_scenarios_set:
+                            self.priority_scenarios.appendleft(scenario)
+                            self.priority_scenarios_set.add(scenario)
+        return super().take_next()
 
     def run_once(self) -> bool:
         if self.stopped.is_set():
@@ -324,7 +393,20 @@ class ServingWorker(QueueWorker):
                 len(kept),
                 len(previous),
             )
-        due_stops = self.routes.due_stops(self.queue.current_time())
+        if (
+            self.owner is not None
+            and not self.owner.lease_lost.is_set()
+            and self.owner.lifecycle.running(self.owner.item.changed_sequence)
+            and not self.has_running_work()
+        ):
+            self.withdraw_dropped_scenarios(self.owner.lifecycle.runtime)
+        now = self.queue.current_time()
+        # A call can still begin after this read, so serve_item checks an early stop again.
+        due_stops = [
+            stop
+            for stop in self.routes.due_or_idle_stops(now)
+            if stop.stop_after <= now or self.can_stop_early(self.owner.lifecycle.runtime, stop.served)
+        ]
         if due_stops:
             candidates = [
                 (f"stop:{hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest()}", stop)
@@ -336,21 +418,100 @@ class ServingWorker(QueueWorker):
             }
             new_stops = [
                 STOP_SERVING_KIND_CONTRACT.new_work(
-                    SERVING_QUEUE, item_id, "serving", STOP_SERVING_KIND, stop, serial_key=SERVING_QUEUE
+                    SERVING_QUEUE,
+                    item_id,
+                    "serving",
+                    STOP_SERVING_KIND,
+                    stop,
+                    # A deferred early stop must not hold up unrelated deadlines. run_item serializes retirement.
+                    serial_key=SERVING_QUEUE if stop.stop_after <= now else None,
                 )
                 for item_id, stop in candidates
                 if item_id not in existing
             ]
             if new_stops:
                 self.queue.append_many(new_stops)
-        # With one serving slot, each work ran to its end in this thread, so none runs now.
+        # Release only when no serving work is in flight, so every completed route is committed first.
         if (
             self.release_due
             and self.owner.lifecycle.running(self.owner.item.changed_sequence)
-            and self.owner.lifecycle.runtime.serving_slots == 1
+            and not self.has_running_work()
         ):
             self.release_unreferenced(self.owner.lifecycle.runtime)
         return super().run_once()
+
+    def can_stop_early(self, runtime: InferenceRuntime, served: ServedArtifact) -> bool:
+        """Only a handler whose replicas register every call can retire before the stop deadline."""
+        if not runtime.retire_when_idle(served.url):
+            return False
+        handler = runtime.handler_for(served.url)
+        return handler is not None and handler.tracks_requests
+
+    def drained(self, runtime: InferenceRuntime, served: ServedArtifact) -> bool:
+        """Whether ``served`` can stop before its deadline now, from a fresh read of its active calls."""
+        return self.can_stop_early(runtime, served) and not self.routes.has_requests(served)
+
+    def fail(
+        self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
+    ) -> None:
+        """Defer retryable early stops without spending the deadline's attempts."""
+        if retryable and item.kind == STOP_SERVING_KIND:
+            # An early attempt can fail after the deadline. Its claim time determines which retries it uses.
+            started = item.attempt_started_at
+            deadline = STOP_SERVING_KIND_CONTRACT.payload_of(item).stop_after
+            if started is not None and max(item.created_at, started) < deadline:
+                self.defer(item, error)
+                return
+        super().fail(item, error, retryable=retryable, metadata=metadata)
+
+    def deferral_time(self, item: WorkItem, now: float) -> float:
+        """Cap early stops at the absolute deadline. An overdue stop is ready immediately."""
+        retry_at = super().deferral_time(item, now)
+        if item.kind != STOP_SERVING_KIND:
+            return retry_at
+        deadline = STOP_SERVING_KIND_CONTRACT.payload_of(item).stop_after
+        return min(retry_at, max(now, deadline))
+
+    def has_running_work(self) -> bool:
+        """Whether any multi-slot item thread is still running or committing its result."""
+        if self.slots == 1:
+            return False
+        with self._item_threads_lock:
+            self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
+            return bool(self.item_threads)
+
+    def withdraw_dropped_scenarios(self, runtime: InferenceRuntime) -> None:
+        """Withdraw published routes and clear cached activations for scenarios whose weights recovery dropped.
+
+        Only routes that the runtime no longer serves are withdrawn, so a scenario that already reactivated keeps its
+        live route. Drops are acknowledged only after ``recover_completed`` succeeds, so a failed coordination write
+        retries on the next round.
+        """
+        owner = self.owner
+        if owner is None or owner.lease_lost.is_set():
+            return
+        dropped = dict(runtime.dropped_scenarios())
+        if not dropped:
+            return
+        dropped_routes: set[ServedArtifact] = set()
+        for scenario in dropped:
+            for route in self.routes.read_scenario(scenario).values():
+                if runtime.served_artifact(route.artifact_id, scenario) is None:
+                    dropped_routes.add(route)
+        for scenario in dropped:
+            if runtime.serving_adapter_runtime_load_id(scenario) is None:
+                self.activated.pop(scenario, None)
+        if dropped_routes:
+            kept = tuple(served for served in self.routes.all_served() if served not in dropped_routes)
+            self.requests.recover_completed(
+                owner.item, self.worker_id, stop_delay_seconds=self.stop_delay_seconds, kept=kept
+            )
+            logger.info(
+                "withdrew %d route(s) for dropped scenario(s) %s",
+                len(dropped_routes),
+                sorted(dropped),
+            )
+        runtime.acknowledge_dropped_scenarios(dropped)
 
     def release_unreferenced(self, runtime: InferenceRuntime) -> None:
         """Make the owner's runtime release what a serving work loaded and did not publish, because the work failed
@@ -449,11 +610,16 @@ class ServingWorker(QueueWorker):
             # The payload is parsed before the comparison, so that a stop_after of another type fails the item.
             asked = STOP_SERVING_KIND_CONTRACT.payload_of(item)
             served = asked.served
-            # Its item exists because the stop was due. The queue's time can go back a little since, and an item that
-            # ends without a stop deletes the schedule, so only whether the same stop is still scheduled counts here.
+            # A newer publication can replace the schedule while the stop is queued.
             due = any(stop == asked for stop in self.routes.due_stops(float("inf")))
             refreshed = (served.url, served.model_name) in self.endpoints_served_during_retirement
             if due and not refreshed and not self.routes.is_referenced(served):
+                # Recheck both the new owner's policy and active calls. A stop already due at enqueue
+                # stays due even if the queue clock goes backwards.
+                if max(item.created_at, self.queue.current_time()) < asked.stop_after and not self.drained(
+                    runtime, served
+                ):
+                    raise ItemDeferredError("waiting for the endpoint to drain or its stop deadline")
                 # A scenario that this endpoint served must activate the same artifact again to serve it again.
                 stopped_scenarios = [
                     scenario

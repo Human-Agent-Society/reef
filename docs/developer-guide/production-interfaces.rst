@@ -396,6 +396,15 @@ of the serving itself.
      - Reef asks which model APIs it can accept
      - The APIs that a client can call: ``openai``, ``responses``, ``anthropic``. When the handler lists ``openai`` in
        its ``native_apis``, Reef converts the calls of the other APIs.
+   * - ``retire_when_idle(url)``
+     - No
+     - The last route to an endpoint was withdrawn
+     - Return true to release it after the last tracked call closes or at the stop deadline, whichever comes first.
+       The deadline applies even if calls remain registered. The default waits for the deadline.
+       Before enabling early release, upgrade every evaluation worker, deploy handlers with
+       ``tracks_requests = True`` on every replica and let all calls and entire rollouts started by older versions finish.
+       A rollout between calls can still issue another untracked request.
+       To roll back, disable early release first and drain queued stops before restoring older versions.
    * - ``open``, ``adopt``, ``handler_for``, ``stop_serving``, ``release_unreferenced_artifacts``, ``shutdown``
      - No
      - The engine owner starts, takes over after a restart, releases what no route uses, and stops
@@ -991,6 +1000,38 @@ one directory, ``mount``
    header = verify_job_data(copy)
    task_directories = [mount / task.files.digest / task.name for task in job_tasks(copy)]
 
+**Checkpoint files of a training image.** A backend and its image can opt into the version 1 checkpoint
+format in ``reef.plugins.training_backend``. Give each job its own root and each attempt a fresh directory
+``<root>/<step>/<attempt_id>/``. Sync the step directory and each parent in which you created a directory.
+Finish writing and syncing the shards and leave them immutable. For each shard
+record a ``CheckpointFile(relative_path, size_bytes, sha256)`` with the lowercase SHA-256 of its bytes.
+Use slash-separated relative names. The directory path and the files must be free of symlinks.
+
+In this example, ``attempt`` ends in ``7/run-a``, and ``files`` is the tuple of files the image wrote
+(`tests/storage/test_checkpoint_manifest.py <../../tests/storage/test_checkpoint_manifest.py>`__).
+
+.. code:: python
+
+   manifest = CheckpointManifest(1, "job-1", "run-a", 7, files, {"seed": 10})
+   marker = write_checkpoint_atomic(attempt, manifest)
+   verified = verify_checkpoint(attempt)
+   if verified.job_id != "job-1":
+       raise ValueError("wrong training job")
+
+The writer verifies the listed files, syncs their directories up to the attempt directory and publishes
+``manifest.json`` last. It needs a POSIX filesystem with
+hard links and directory sync. A second publication raises ``FileExistsError``. The JSON object holds
+``schema_version``, ``job_id``, ``attempt_id``, ``step``, a nonempty list of ``files``, and a ``metadata`` object.
+The manifest may use up to 16 MiB. Only the listed files belong to the checkpoint.
+
+Before reporting success or resuming, call ``verify_checkpoint`` on the destination and check its job ID.
+This checks the step and attempt against the directory, streams each file to check its size and digest, and
+checks that a ``.safetensors`` header fits in its file. It does not load tensors or validate their shapes.
+Treat a missing marker, any ``ValueError`` or any ``OSError`` as an unusable attempt.
+If the final directory sync fails, another reader may already see a valid marker. A retry at the same
+path then raises ``FileExistsError``. Keep the source files and use a fresh attempt directory.
+Seeing the marker alone cannot establish that it will survive a restart.
+
 **Setting.** In the deployment file, ``serve.yaml``, ``training.backend`` names the backend, and
 ``training.options`` holds its options (`tutorials/tinker/serve.yaml <../../tutorials/tinker/serve.yaml>`__):
 
@@ -1182,7 +1223,7 @@ Sandbox
 
 - The evaluation service runs each rollout of an evaluation, and each round of a `recipe directory
   <../user-guide/recipes/recipe-directory.rst>`__, in one Harbor environment: Docker, E2B or Modal
-  (``sandbox.tasks``).
+  (``sandbox.tasks``). With ``sandbox.recipe-rounds``, it runs the whole Harbor run of each round in one cloud sandbox.
 - The training service runs harness jobs on a program executor: the runs with which a method tries a harness
   (``sandbox.harness-runs``), and the coding agent of a method, such as ``reefine`` (``sandbox.harness-agent``).
 
@@ -1226,6 +1267,23 @@ Sandbox
      - Yes
      - Each process of a run
      - A ``ProcessOutcome``. The provider runs the process in a bubblewrap jail (``protected_command``).
+   * - ``RemoteExecutor.limits_network``
+     - For ``sandbox.recipe-rounds``
+     - Reef reads the section: True says that the next three methods work
+     - A class attribute, False by default
+   * - ``RemoteSession.limit_network(hosts)``
+     - With ``limits_network``
+     - The image of a recipe round is built, and before a script starts
+     - Nothing. From then on, the sandbox reaches only ``hosts``, or no internet without them; a raise ends the round
+   * - ``RemoteSession.execute(command, *, env, timeout)``
+     - With ``limits_network``
+     - Each command of a recipe round, such as the image's build and Harbor
+     - A ``ProcessOutcome`` with the last 1 MiB of each output stream. The command runs as root, outside the jail, with
+       the variables of ``env``. The provider kills it after ``timeout`` seconds.
+   * - ``RemoteSession.read_stream(path)``
+     - With ``limits_network``
+     - A recipe round ended: ``read_tree`` copies Harbor's jobs directory with it
+     - The bytes of a sandbox file, piece by piece
    * - ``RemoteSession.tunnel_headers()``
      - No
      - Reef opens the tunnel
@@ -1335,6 +1393,14 @@ Each subsection names a ``provider``:
 
 - ``sandbox.harness-agent`` selects the sandbox of the coding agent in the same way. It takes ``host``, ``none``,
   ``e2b``, ``modal`` or a class reference. Unset, it is the host's sandbox, where the host has one.
+
+- ``sandbox.recipe-rounds`` gives each recipe round a cloud sandbox of its own (`Run each round in a one-time sandbox
+  <../user-guide/production.rst#run-each-round-in-a-one-time-sandbox>`__). It takes ``e2b`` or a class reference. The
+  class sets ``limits_network`` to True, and its sessions implement the three methods that this needs. Its image holds
+  Docker and Harbor (`docker/Dockerfile.recipe-round <../../docker/Dockerfile.recipe-round>`__): the section must set
+  the option that ``image_option`` names. ``from_config`` gets the options of ``provider_options`` only: the section
+  refuses ``forward_ports`` and ``env_from``. A stop of the round, or its time limit, closes the session from another
+  thread while a call still waits, so ``stop`` must work then.
 
 One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 by default), in any environment.
 

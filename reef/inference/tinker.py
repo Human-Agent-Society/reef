@@ -15,6 +15,7 @@ serves.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import AsyncIterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -46,6 +47,50 @@ from reef.protocol.base import JsonValue
 
 #: The hosted Tinker service, which ``service=None`` names.
 TINKER_URL = "https://tinker.thinkingmachines.ai"
+
+#: The prefix of every name that ``tinker_route_name`` makes; a name without it is a sampler path or a base model.
+TINKER_ROUTE_PREFIX = "reef-tinker-"
+
+#: The scheme of every sampler path that a Tinker checkpoint manifest names (``TinkerArtifact``).
+TINKER_SAMPLER_SCHEME = "tinker://"
+
+
+def tinker_route_name(base_model: str, sampler_path: str | None) -> str:
+    """The route model name of one Tinker sampler: ``sampler_path`` of ``base_model``, or None for the base model's
+    own weights.
+
+    The name is ``TINKER_ROUTE_PREFIX``, the unpadded base64url form of ``base_model``, a ``.`` and the sampler path
+    (empty for the base model), so ``parse_tinker_route_name`` returns both values. The name carries the base model,
+    so every inference replica samples the route with that model's sampler, also one that never activated the
+    scenario. Raise ``ValueError`` for an empty ``base_model`` or an empty ``sampler_path``.
+    """
+    if not base_model:
+        raise ValueError("a Tinker route needs a base model")
+    if sampler_path is not None and not sampler_path:
+        raise ValueError("a Tinker route's sampler path is non-empty or None")
+    encoded = base64.urlsafe_b64encode(base_model.encode()).decode().rstrip("=")
+    return f"{TINKER_ROUTE_PREFIX}{encoded}.{sampler_path or ''}"
+
+
+def parse_tinker_route_name(name: str) -> tuple[str, str | None] | None:
+    """The ``(base_model, sampler_path)`` of a name that ``tinker_route_name`` made; ``sampler_path`` is None for the
+    base model's own weights.
+
+    None for a name without ``TINKER_ROUTE_PREFIX``, which is a sampler path or a base model. Raise ``ValueError``
+    for any other name that ``tinker_route_name`` does not make.
+    """
+    if not name.startswith(TINKER_ROUTE_PREFIX):
+        return None
+    encoded, separator, sampler_path = name[len(TINKER_ROUTE_PREFIX) :].partition(".")
+    if not separator or not encoded:
+        raise ValueError(f"invalid Tinker route name {name!r}")
+    try:
+        base_model = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True).decode()
+    except ValueError as exc:
+        raise ValueError(f"invalid Tinker route name {name!r}") from exc
+    if not base_model or tinker_route_name(base_model, sampler_path or None) != name:
+        raise ValueError(f"invalid Tinker route name {name!r}")
+    return base_model, sampler_path or None
 
 
 def checkpoint_sampler(
@@ -111,8 +156,8 @@ class ActiveSampler:
 
     @property
     def served_name(self) -> str:
-        """The name that a request gives to sample it: the sampler path, or the base model."""
-        return self.sampler_path or self.model
+        """The name that a route gives it (``tinker_route_name``): its base model and its sampler path."""
+        return tinker_route_name(self.model, self.sampler_path)
 
 
 class TinkerInferenceRuntime(InferenceRuntime):
@@ -121,8 +166,9 @@ class TinkerInferenceRuntime(InferenceRuntime):
     Values: ``samplers`` sample each base model. ``base_model`` is the deployment's model, or None when the
     deployment names none. ``models`` maps each scenario that names a model to that model (``set_scenario_model``);
     any other scenario's model is ``base_model`` (``model_of``). ``active`` maps each activated scenario, None for an
-    activation without a scenario, to its ``ActiveSampler``. ``names`` maps each served name, a sampler path or a
-    base model, to its base model. ``sample_threads`` waits for at most ``max_concurrent_samples`` samples at once.
+    activation without a scenario, to its ``ActiveSampler``. ``names`` maps each sampler path or base model that
+    this process served to its base model, for a request that names it without its route name.
+    ``sample_threads`` waits for at most ``max_concurrent_samples`` samples at once.
 
     ``served_weight_kind`` is ``model_adapter`` for a LoRA's snapshots, and ``model`` for the snapshots of
     Spindle's full-parameter training, whose base serves the base model (``checkpoint_sampler``). Each snapshot
@@ -133,7 +179,9 @@ class TinkerInferenceRuntime(InferenceRuntime):
     new one. A snapshot of another service is refused.
 
     ``served_artifact`` gives a route only for the artifact that the scenario activated last. A sampler is
-    immutable, so a route's name keeps its weights after a later activation.
+    immutable, so a route's name keeps its weights after a later activation. A route's name carries its base model
+    and its sampler (``tinker_route_name``), so every inference replica serves it, also one that never activated its
+    scenario.
     """
 
     def __init__(
@@ -213,9 +261,10 @@ class TinkerInferenceRuntime(InferenceRuntime):
         return self.active.get(scenario, self.active.get(None))
 
     def served_model_name(self, scenario: str) -> str:
-        """The name of the sampler that serves ``scenario`` now: its sampler path, or its base model before any
-        snapshot. A request under this name reaches that sampler on the service at ``base_url``. ``ValueError`` for
-        a scenario without a snapshot that names no model, on a deployment that names none."""
+        """The route name (``tinker_route_name``) of the sampler that serves ``scenario`` now, encoding its base
+        model and its sampler path (or None before any snapshot). A request under this name reaches that sampler on
+        the service at ``base_url``, from any inference replica. ``ValueError`` for a scenario without a snapshot
+        that names no model, on a deployment that names none."""
         with self.lock:
             active = self.active_of(scenario)
             if active is not None:
@@ -223,8 +272,7 @@ class TinkerInferenceRuntime(InferenceRuntime):
             model = self.model_of(scenario)
             if model is None:
                 raise ValueError(f"scenario {scenario!r} names no model and has no snapshot to serve")
-            self.names[model] = model
-            return model
+            return tinker_route_name(model, None)
 
     def served_artifact(self, artifact_id: str, scenario: str) -> ServedArtifact | None:
         """The activated artifact's sampler, never the active sampler relabelled with an arbitrary artifact ID.
@@ -244,13 +292,33 @@ class TinkerInferenceRuntime(InferenceRuntime):
 
     def sampler_load(self, model_name: str) -> tuple[str, str | None, str]:
         """The base model and the sampler that ``model_name`` names (None for the base model) and its runtime load
-        ID. A name that no route gave is a sampler path of the deployment's model. ``UpstreamStatusError`` (400) for
-        such a name on a deployment that names no model."""
+        ID.
+
+        A route name (``tinker_route_name``) names both, so any process reads them from it. Another name is a
+        sampler path or a base model: one that this process served has the base model that it served with; another
+        name without the ``tinker://`` scheme of a sampler path is a base model; and another sampler path is of the
+        deployment's model. ``UpstreamStatusError`` (400) for an empty name, a malformed route name, and an unknown
+        sampler path on a deployment that names no model.
+        """
+        if not model_name:
+            raise UpstreamStatusError(f"no Tinker model serves {model_name!r}", status=400)
+        try:
+            route = parse_tinker_route_name(model_name)
+        except ValueError as exc:
+            raise UpstreamStatusError(f"no Tinker model serves {model_name!r}", status=400) from exc
         with self.lock:
-            model = self.names.get(model_name, self._model)
-            if model is None:
-                raise UpstreamStatusError(f"no Tinker model serves {model_name!r}", status=400)
-            sampler_path = None if model_name == model else model_name
+            if route is not None:
+                model, sampler_path = route
+            else:
+                known = self.names.get(model_name)
+                if known is None and not model_name.startswith(TINKER_SAMPLER_SCHEME):
+                    known = model_name
+                if known is None:
+                    known = self._model
+                if known is None:
+                    raise UpstreamStatusError(f"no Tinker model serves {model_name!r}", status=400)
+                model = known
+                sampler_path = None if model_name == model else model_name
             for active in self.active.values():
                 if (active.model, active.sampler_path) == (model, sampler_path):
                     return model, sampler_path, active.runtime_load_id
@@ -269,7 +337,7 @@ class TinkerInferenceRuntime(InferenceRuntime):
         with self.lock:
             self.names[sampler_path or model] = model
         try:
-            return ServedArtifact(artifact.artifact_id, self.base_url, sampler_path or model)
+            return ServedArtifact(artifact.artifact_id, self.base_url, tinker_route_name(model, sampler_path))
         except ValueError:
             # The base URL is no HTTP(S) URL that another process can call.
             return None
@@ -360,6 +428,8 @@ class TinkerInferenceHandler(InferenceHandler):
         return await asyncio.get_running_loop().run_in_executor(self._runtime.sample_threads, self.sample, payload)
 
     def sample(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Answer ``payload`` from the sampler that its ``model`` names (``sampler_load``), else the deployment's
+        model. The response names the sampler path, or the base model, never the route name that carries them."""
         name = payload.get("model") or self._runtime.model_path
         if not name:
             raise UpstreamStatusError(
@@ -369,7 +439,7 @@ class TinkerInferenceHandler(InferenceHandler):
         return sample_chat(
             self._runtime.samplers.sampler(model),
             sampler_path,
-            payload,
+            {**payload, "model": sampler_path or model},
             model=model,
             runtime_load_id=version,
             closing_tag_warning=self.closing_tag_warning,

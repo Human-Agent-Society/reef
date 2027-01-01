@@ -24,7 +24,7 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import DeployConfigError
 from reef.core.work.recipe_rounds import RoundOutput, ScriptOutput
-from reef.deploy.recipe_cli import ReefServer, pack_recipe_directory, read_config, run_recipe
+from reef.deploy.recipe_cli import ReefServer, pack_recipe_directory, read_config, read_deadline, run_recipe
 
 TOKEN = "service-token"
 MANIFEST = """\
@@ -78,6 +78,14 @@ def test_a_config_is_a_json_object_or_a_file_of_one(tmp_path: Path) -> None:
             read_config(bad)
 
 
+@pytest.mark.unit
+def test_a_deadline_is_a_time_with_a_time_zone() -> None:
+    assert read_deadline("2027-01-31T01:00:00+01:00") == read_deadline("2027-01-31T00:00:00Z") == 1801353600.0
+    for bad in ("2027-01-31T00:00:00", "tomorrow", ""):
+        with pytest.raises(DeployConfigError, match="--deadline is an ISO 8601 time with a time zone"):
+            read_deadline(bad)
+
+
 @pytest.mark.integration
 def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_path: Path, capsys, monkeypatch) -> None:
     directory = recipe_directory(tmp_path)
@@ -95,12 +103,15 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
         try:
             url = str(server.make_url("")).rstrip("/")
             reef = ReefServer(url, TOKEN)
-            run = await asyncio.to_thread(run_recipe, reef, "s", directory, config={"min_score": 0.5})
+            base = ["--url", url, "--token", TOKEN]
+            start = ["recipe", "run", "s", str(directory), "--config", '{"min_score": 0.5}']
+            await asyncio.to_thread(cli_main, [*start, "--deadline", "2096-10-02T07:06:40Z", *base])
+            run = json.loads(capsys.readouterr().out)
             digest = source_digest(pack_recipe_directory(directory))
             assert sources.contains(digest)
             assert (run["source"], run["state"], run["config"]["min_score"]) == (digest, "running", 0.5)
+            assert (run["deadline"], run["labels"]) == (4e9, {})
             # The commands of the CLI read and stop it.
-            base = ["--url", url, "--token", TOKEN]
             await asyncio.to_thread(cli_main, ["recipe", "status", "s", *base])
             assert json.loads(capsys.readouterr().out)["runs"][0]["run_id"] == run["run_id"]
             # The output of a round prints as text; a refusal names why there is none.
@@ -275,3 +286,31 @@ def test_a_server_that_does_not_answer_in_time_is_an_error(answer: bytes | None,
         finally:
             done.set()
             thread.join()
+
+
+@pytest.mark.unit
+def test_recipe_commands_percent_encode_scenario_and_run_id(monkeypatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def record_call(self, method: str, path: str, body: bytes | None = None, content_type: str = "application/json"):
+        calls.append((method, path))
+        if path.endswith("/output"):
+            return {"round": 0, "attempt": 1, "src": None, "tests": None}
+        return {}
+
+    monkeypatch.setattr(ReefServer, "call", record_call)
+    scenario = "org/team#1?a=b%20c d"
+    run_id = "run/1#x?y=z%20w v"
+    quoted_scenario = "org%2Fteam%231%3Fa%3Db%2520c%20d"
+    quoted_run = "run%2F1%23x%3Fy%3Dz%2520w%20v"
+    base = ["--url", "http://127.0.0.1:9"]
+    cli_main(["recipe", "status", scenario, *base])
+    cli_main(["recipe", "status", scenario, run_id, *base])
+    cli_main(["recipe", "output", scenario, run_id, "0", *base])
+    cli_main(["recipe", "stop", scenario, run_id, *base])
+    assert calls == [
+        ("GET", f"/reef/scenarios/{quoted_scenario}/recipe-runs"),
+        ("GET", f"/reef/scenarios/{quoted_scenario}/recipe-runs/{quoted_run}"),
+        ("GET", f"/reef/scenarios/{quoted_scenario}/recipe-runs/{quoted_run}/rounds/0/output"),
+        ("POST", f"/reef/scenarios/{quoted_scenario}/recipe-runs/{quoted_run}/stop"),
+    ]

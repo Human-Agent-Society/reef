@@ -12,10 +12,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
 import pytest
 from harbor.utils.import_path import import_class
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from sqlalchemy.exc import OperationalError
 from tests.support.coordination import memory_coordination
 from tests.support.polling import wait_until
@@ -50,6 +53,7 @@ from tests.support.rollout_worker import (
     UnreachableEndpoints,
     add_rollout,
     candidate_artifacts,
+    judge_call,
     kept_codes,
     provider_rollouts,
     rollout,
@@ -73,7 +77,13 @@ from reef.core.work.evaluation import (
 from reef.core.work.inference import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.service import calls as service_calls
-from reef.evaluation.service.calls import ModelCallRefusal, PendingCalls, RolloutCalls, evaluation_call
+from reef.evaluation.service.calls import (
+    ModelCallRefusal,
+    PendingCalls,
+    RolloutCalls,
+    evaluation_call,
+    verifier_output,
+)
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness, agent_harness, artifact_agent, harbor_agent, terminus_agent
 from reef.evaluation.service.rollout_results import failed_attempt
@@ -576,29 +586,42 @@ def test_the_endpoints_hold_the_task_directory_until_the_trial_ends(tmp_path):
     assert not endpoints.holding
 
 
+# Fixes: 5178f3d43
 @pytest.mark.unit
-def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_other_rollouts(tmp_path):
-    queue = memory_coordination().work_queue
-    # A large task finds no capacity, and a small task after it can start.
-    large = replace(rollout(), task_index=0, task_name="large")
-    small = replace(rollout(), task_index=1, task_name="small")
-    for value in (large, small):
-        queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
-    lab = SandboxErrorLab(tmp_path / "t", "SandboxCapacityError", "no node has 12 vCPUs free", frozenset({"large"}))
-    worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
-    taken_at = time.time()
-    assert worker.run_once()
-    waiting = queue.read(EVALUATIONS_QUEUE, large.item_id())
-    # It waits outside the queue: final, marked to run again, and available at the end of its wait.
-    assert (waiting.state, waiting.error) == ("failed", CAPACITY_WAIT_ERROR)
-    assert waiting.metadata[RETRY_WAIT_METADATA] is True
-    assert waiting.available_at >= taken_at + worker.first_deferral_seconds
-    assert waiting.deferred_attempt_count == waiting.stopped_attempt_count == waiting.attempt_count == 1
-    # The same worker starts the small rollout at once: only the refused rollout waits.
-    assert worker.run_once()
-    other = queue.read(EVALUATIONS_QUEUE, small.item_id())
-    assert (other.attempt_count, other.stopped_attempt_count) == (1, 0)
-    assert other.error == "ReefError: the rollout reached no model: the sandbox did not start"
+@settings(max_examples=6, deadline=None)
+@given(st.integers(1, 7))
+@example(1)
+@example(3)
+def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_other_rollouts(blocked) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        queue = memory_coordination().work_queue
+        # A large task finds no capacity, and a small task after it can start.
+        large = [replace(rollout(), task_index=i, task_name=f"large-{i}") for i in range(blocked)]
+        small = replace(rollout(), task_index=blocked, task_name="small")
+        for value in (*large, small):
+            queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+        lab = SandboxErrorLab(
+            tmp_path / "t",
+            "SandboxCapacityError",
+            "no node has 12 vCPUs free",
+            frozenset(value.task_name for value in large),
+        )
+        worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
+        taken_at = time.time()
+        for value in large:
+            assert worker.run_once()
+            waiting = queue.read(EVALUATIONS_QUEUE, value.item_id())
+            # Each waits outside the queue until its own delay has elapsed.
+            assert (waiting.state, waiting.error) == ("failed", CAPACITY_WAIT_ERROR)
+            assert waiting.metadata[RETRY_WAIT_METADATA] is True
+            assert waiting.available_at >= taken_at + worker.first_deferral_seconds
+            assert waiting.deferred_attempt_count == waiting.stopped_attempt_count == waiting.attempt_count == 1
+        # The same worker starts the small rollout at once: only the refused rollout waits.
+        assert worker.run_once()
+        other = queue.read(EVALUATIONS_QUEUE, small.item_id())
+        assert (other.attempt_count, other.stopped_attempt_count) == (1, 0)
+        assert other.error == "ReefError: the rollout reached no model: the sandbox did not start"
 
 
 @pytest.mark.unit
@@ -908,25 +931,36 @@ def test_cleanup_after_a_failed_candidate_read(tmp_path, monkeypatch, cancel_err
         assert queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND]) is None
 
 
+# Fixes: 4ce043051
 @pytest.mark.unit
-@pytest.mark.parametrize("prepared", [False, True], ids=["queued-tree", "prepared-tree"])
-def test_a_tree_rollout_whose_task_needs_what_the_agent_lacks_fails_for_good_before_serving(tmp_path, prepared):
-    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 3})
-    harness = {"agent": None, "tree": TreeHarness("codex", "openai-responses", {})}
-    # The check is on the harness that runs, so a preparer that gives the tree does not skip it.
-    value = rollout() if prepared else replace(rollout(), **harness)
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
-    worker = ServingRefusedWorker(
-        queue,
-        ToolTaskEndpoints(tmp_path),
-        worker_id="evaluation-1",
-        rollout_preparer=RecordingPreparer(harness) if prepared else None,
-    )
+@settings(max_examples=8, deadline=None)
+@given(st.booleans(), st.text("abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=15))
+@example(False, "add")
+@example(True, "add")
+@example(False, "other-task")
+@example(True, "other-task")
+def test_a_tree_rollout_whose_task_needs_what_the_agent_lacks_fails_for_good_before_serving(
+    prepared, task_name
+) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 3})
+        harness = {"agent": None, "tree": TreeHarness("codex", "openai-responses", {})}
+        # The check is on the harness that runs, so a preparer that gives the tree does not skip it.
+        value = replace(rollout(), task_name=task_name, **({} if prepared else harness))
+        queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+        worker = ServingRefusedWorker(
+            queue,
+            ToolTaskEndpoints(tmp_path),
+            worker_id="evaluation-1",
+            rollout_preparer=RecordingPreparer(harness) if prepared else None,
+        )
 
-    assert worker.run_once() is True
-    failed = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert failed.state == "failed" and failed.attempt_count == 1
-    assert failed.error == "task 'add' needs mcp_servers, which adapter 'codex' does not give its agent"
+        assert worker.run_once() is True
+        failed = queue.read(EVALUATIONS_QUEUE, value.item_id())
+        assert failed.state == "failed" and failed.attempt_count == 1
+        assert failed.error == f"task '{task_name}' needs mcp_servers, which adapter 'codex' does not give its agent"
+        assert not worker.run_once()
 
 
 @pytest.mark.unit
@@ -1234,3 +1268,15 @@ def test_the_options_of_terminus_2_give_the_agent_that_a_training_job_runs() -> 
 def test_harbor_item_rejects_unbound_agents_and_unsupported_options(data: bytes) -> None:
     with pytest.raises(ValueError):
         artifact_agent(data)
+
+
+@pytest.mark.unit
+def test_the_verifier_output_keeps_a_call_whose_text_holds_a_line_separator(tmp_path):
+    """JSON leaves U+2028 and similar separators unescaped in a string: such a call is still one line."""
+    judge = tmp_path / "verifier" / "judge"
+    judge.mkdir(parents=True)
+    request = {"messages": [{"role": "user", "content": "first\u2028second\u2029third\x85fourth"}]}
+    line = json.dumps(json.loads(judge_call(request=request)), ensure_ascii=False)
+    (judge / "calls.jsonl").write_text(f"{judge_call()}\n{line}\n", encoding="utf-8")
+    calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 1)
+    assert (len(calls), trajectories, skipped) == (2, [], 0)

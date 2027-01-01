@@ -7,9 +7,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 import pytest
+from tests.support.chat_templates import CharTemplate
 from tests.support.trajectories import policy_trajectory
 
 from reef.core.plugins import PluginConfigError
+from reef.core.trajectory.rendering import rendered_job_data
+from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.train.entropic_advantages import adaptive_entropic_advantages
 from reef.train.objectives import TrainingSignal
@@ -223,3 +226,86 @@ def test_a_built_in_objective_resolves_in_a_process_without_the_sdk_and_torch():
         capture_output=True,
         text=True,
     )
+
+
+def rendered_attempt(name: str, reward: float, turns: int, group: str = "task") -> TrajectorySample:
+    """One scored ATIF attempt of ``turns`` user/agent exchanges for reasoning-dropping rendering."""
+    steps = []
+    for turn in range(turns):
+        steps.append({"step_id": 2 * turn + 1, "source": "user", "message": f"q{turn}"})
+        steps.append({"step_id": 2 * turn + 2, "source": "agent", "message": f"a{turn}"})
+    document = {
+        "schema_version": "ATIF-v1.7",
+        "agent": {"name": "a"},
+        "steps": steps,
+        "extra": {"reef": {"reward": reward, "source_agent_record_id": name}},
+    }
+    return TrajectorySample(document, group_id=group)
+
+
+def test_group_mean_baseline_counts_multi_segment_attempt_once():
+    # A 3-turn attempt (3 segments, reward 1.0) paired with a 1-turn attempt (1 segment, reward 0.0)
+    # must give 50/50 weighting (+0.5 / -0.5), matching two unsegmented attempts.
+    data, left_out = rendered_job_data(
+        JobData("job", (rendered_attempt("a", 1.0, 3), rendered_attempt("b", 0.0, 1))),
+        CharTemplate(drop_history=True),
+    )
+    assert left_out == ()
+    assert [sample.training["segment"] for sample in data.samples[:3]] == [
+        {"index": 0, "count": 3},
+        {"index": 1, "count": 3},
+        {"index": 2, "count": 3},
+    ]
+    prepared = prepare_tinker_job(
+        data, "group_mean_baseline", {}, StepScheduling(), batch_size=8, kl_coef=0.0, score_centering=None
+    )
+    assert prepared.metrics["advantages"] == pytest.approx((0.5, 0.5, 0.5, -0.5))
+    assert [row.advantage for row in prepared.steps[0]] == pytest.approx([0.5, 0.5, 0.5, -0.5])
+
+    # A single multi-segment attempt forms a constant group and is skipped when alone.
+    solo, left_out = rendered_job_data(
+        JobData("solo", (rendered_attempt("solo", 1.0, 3, group="solo"),)),
+        CharTemplate(drop_history=True),
+    )
+    assert left_out == ()
+    skipped = prepare_tinker_job(
+        solo, "group_mean_baseline", {"steps": 4}, StepScheduling(), batch_size=8, kl_coef=0.0, score_centering=None
+    )
+    assert (skipped.loss, skipped.next_algorithm_state) == (None, {"steps": 4})
+    assert skipped.metrics["constant_groups"] == 1
+
+    mixed = JobData("mixed", (*solo.samples, *data.samples))
+    prepared_mixed = prepare_tinker_job(
+        mixed, "group_mean_baseline", {}, StepScheduling(), batch_size=8, kl_coef=0.0, score_centering=None
+    )
+    assert prepared_mixed.metrics["constant_groups"] == 1
+    assert prepared_mixed.metrics["advantages"] == pytest.approx((0.0, 0.0, 0.0, 0.5, 0.5, 0.5, -0.5))
+
+
+def test_group_mean_baseline_rejects_mismatched_segment_reward():
+    first = replace(policy_trajectory("a", (10, 11), (1,), (-0.1,), 1.0), group_id="g").with_training(
+        segment={"index": 0, "count": 2}
+    )
+    second = replace(policy_trajectory("a", (10, 11), (1,), (-0.1,), 0.0), group_id="g").with_training(
+        segment={"index": 1, "count": 2}
+    )
+    with pytest.raises(ValueError, match="share the same reward"):
+        resolve_objective("group_mean_baseline").prepare_job(JobData("bad", (first, second)), {})
+
+
+def test_tinker_tttd_counts_multi_segment_attempts_once():
+    attempts = (
+        rendered_attempt("p0", 1.0, 1, group="pair"),
+        rendered_attempt("p1", 0.0, 2, group="pair"),
+        rendered_attempt("a", 1.0, 4, group="main"),
+        rendered_attempt("b", 0.5, 1, group="main"),
+        rendered_attempt("c", 0.0, 1, group="main"),
+        rendered_attempt("d", 0.0, 1, group="main"),
+    )
+    data, left_out = rendered_job_data(JobData("tttd", attempts), CharTemplate(drop_history=True))
+    assert left_out == ()
+    expected, beta = adaptive_entropic_advantages([1.0, 0.5, 0.0, 0.0])
+    prepared = prepare_tinker_job(data, "tttd", {}, StepScheduling(), batch_size=16, kl_coef=0.0, score_centering=None)
+    assert prepared.metrics["advantages"] == pytest.approx((0.0, 0.0, 0.0, *([expected[0]] * 4), *expected[1:]))
+    assert prepared.metrics["adaptive_betas"] == pytest.approx((0.0, beta))
+    assert prepared.metrics["small_groups"] == 1

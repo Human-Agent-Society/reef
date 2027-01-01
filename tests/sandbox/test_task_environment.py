@@ -151,15 +151,22 @@ def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits
     from harbor.environments.factory import EnvironmentFactory
     from harbor.models.trial.config import EnvironmentConfig
 
-    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment
+    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment, template_spec_hash
 
     environments = harbor_e2b_environments(tmp_path)
     reef, harbor = environments["reef"], environments["harbor"]
     assert type(reef) is E2BTrialEnvironment and type(harbor) is E2BEnvironment
     assert reef.type() == harbor.type() == "e2b"
-    # Template preparation must continue to find the untagged alias of existing jobs.
+    # Template preparation must find the untagged spec-scoped alias.
     assert reef.environment_id == harbor.environment_id
-    assert reef._template_name == f"task__{reef.environment_id[:12]}"
+    expected_hash = template_spec_hash(
+        reef.environment_id,
+        reef.task_env_config.docker_image,
+        reef._effective_cpus,
+        reef._effective_memory_mb,
+    )
+    assert reef._template_name == f"task__{expected_hash}"
+    assert re.fullmatch(r"[A-Za-z0-9_-]+", reef._template_name)
     assert reef._renew_interval_sec == 0
     # The lifetime is the task's build, agent and verifier limits plus an hour. The task's resources stay its own.
     assert reef._sandbox_timeout_sec == harbor._sandbox_timeout_sec == 120 + 900 + 300 + 3600
@@ -1029,3 +1036,198 @@ def test_a_process_names_the_e2b_trial_environment_of_its_deployment(tmp_path: P
     monkeypatch.setenv(E2B_TRIAL_ENVIRONMENT_VARIABLE, named)
     assert environment_config("e2b", task)["import_path"] == named
     assert environment_config("modal", task)["import_path"] != named
+
+
+def write_e2b_task_toml(
+    task_path: Path,
+    *,
+    cpus: int | float,
+    memory_mb: int,
+    docker_image: str | None = None,
+    verifier: str = "[verifier]\ntimeout_sec = 300\n",
+) -> None:
+    """Write ``task.toml`` under ``task_path`` with the given E2B environment settings."""
+    image_line = "" if docker_image is None else f'docker_image = "{docker_image}"\n'
+    (task_path / "task.toml").write_text(
+        "[agent]\ntimeout_sec = 900\n\n"
+        f"{verifier}\n"
+        "[environment]\nbuild_timeout_sec = 120\n"
+        f"{image_line}cpus = {cpus}\nmemory_mb = {memory_mb}\n"
+    )
+
+
+def create_e2b_trial_environment(task_path: Path, trial_dir: Path, session_id: str = "t__env") -> object:
+    """Build ``E2BTrialEnvironment`` for ``task_path`` through Harbor's factory."""
+    from harbor.environments.factory import EnvironmentFactory
+    from harbor.models.task.task import Task
+    from harbor.models.trial.config import EnvironmentConfig
+    from harbor.models.trial.paths import TrialPaths
+
+    task = Task(task_path)
+    return EnvironmentFactory.create_environment_from_config(
+        config=EnvironmentConfig.model_validate(environment_config("e2b", task_path)),
+        environment_dir=task.paths.environment_dir,
+        environment_name=task.short_name,
+        session_id=session_id,
+        trial_paths=TrialPaths(trial_dir),
+        task_env_config=task.config.environment.model_copy(deep=True),
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"memory_mb": 8192},
+        {"cpus": 4},
+        {"image": "registry.example/app:2"},
+    ],
+    ids=["memory", "cpus", "image"],
+)
+def test_an_e2b_trial_rebuilds_and_starts_with_updated_memory_cpus_and_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, object]
+) -> None:
+    e2b = pytest.importorskip("e2b")
+    from harbor.environments.base import ExecResult
+
+    from reef.evaluation.service.task_templates import DockerfileTemplateBuilder
+    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment
+
+    harbor_e2b_environments(tmp_path)
+    task_path = tmp_path / "task"
+    first: dict[str, object] = {"image": "registry.example/app:1", "cpus": 1, "memory_mb": 1024}
+    updated = {**first, **change}
+
+    built: dict[str, dict[str, object]] = {}
+    started: list[str] = []
+
+    async def alias_exists(alias: str, **options: object) -> bool:
+        return alias in built
+
+    async def build(**options: object) -> None:
+        template = options["template"]
+        alias = str(options["alias"])
+        built[alias] = {
+            "image": json.loads(e2b.Template.to_json(template))["fromImage"],
+            "cpus": options["cpu_count"],
+            "memory_mb": options["memory_mb"],
+        }
+
+    async def create_sandbox(**options: object) -> object:
+        started.append(str(options["template"]))
+        return object()
+
+    async def noop(*args: object, **kwargs: object) -> None:
+        return None
+
+    async def noop_exec(*args: object, **kwargs: object) -> ExecResult:
+        return ExecResult(stdout="", stderr="", return_code=0)
+
+    monkeypatch.setattr(e2b.AsyncTemplate, "alias_exists", staticmethod(alias_exists))
+    monkeypatch.setattr(e2b.AsyncTemplate, "build", staticmethod(build))
+    monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create_sandbox))
+    monkeypatch.setattr(E2BTrialEnvironment, "ensure_dirs", noop)
+    monkeypatch.setattr(E2BTrialEnvironment, "_upload_environment_dir_after_start", noop)
+    monkeypatch.setattr(E2BTrialEnvironment, "exec", noop_exec)
+
+    builder = DockerfileTemplateBuilder()
+    for step, spec in enumerate((first, updated)):
+        write_e2b_task_toml(
+            task_path,
+            cpus=int(spec["cpus"]),
+            memory_mb=int(spec["memory_mb"]),
+            docker_image=str(spec["image"]),
+        )
+        asyncio.run(builder.build_for_version(None, "scenario", "task", task_path, task_digest=None))
+        environment = create_e2b_trial_environment(task_path, tmp_path / f"trial-{step}")
+        asyncio.run(environment.start(force_build=False))
+
+    assert len(built) == 2 and len(started) == 2
+    assert started[0] != started[1]
+    assert all(re.fullmatch(r"[A-Za-z0-9_-]+", alias) for alias in started)
+    assert built[started[0]] == first
+    assert built[started[1]] == updated
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("copy_chmod", [False, True], ids=["plain", "copy-modes"])
+@pytest.mark.parametrize("change", [{"memory_mb": 8192}, {"cpus": 4}], ids=["memory", "cpus"])
+def test_dockerfile_only_e2b_alias_tracks_resources_and_preserves_copy_modes(
+    tmp_path: Path, copy_chmod: bool, change: dict[str, int]
+) -> None:
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox.e2b.trial import COPY_MODES_TEMPLATE_SUFFIX
+
+    dockerfile = "FROM python:3.12-slim\nWORKDIR /app\n"
+    if copy_chmod:
+        dockerfile += "COPY --chmod=0500 tool /opt/tool\n"
+    harbor_e2b_environments(tmp_path, dockerfile=dockerfile)
+    task_path = tmp_path / "task"
+
+    first_env = create_e2b_trial_environment(task_path, tmp_path / "trial-0")
+    write_e2b_task_toml(
+        task_path,
+        cpus=change.get("cpus", 2),
+        memory_mb=change.get("memory_mb", 4096),
+    )
+    second_env = create_e2b_trial_environment(task_path, tmp_path / "trial-1")
+
+    assert first_env._template_name != second_env._template_name
+    for alias in (first_env._template_name, second_env._template_name):
+        assert re.fullmatch(r"[A-Za-z0-9_-]+", alias)
+        assert alias.endswith(COPY_MODES_TEMPLATE_SUFFIX) is copy_chmod
+
+
+@pytest.mark.unit
+def test_equivalent_cpu_specs_and_empty_image_share_one_e2b_template_alias(tmp_path: Path) -> None:
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox.e2b.trial import template_spec_hash
+
+    assert template_spec_hash("env-id", None, 2, 4096) == template_spec_hash("env-id", "", 2.0, 4096)
+    harbor_e2b_environments(tmp_path)
+    task_path = tmp_path / "task"
+    int_env = create_e2b_trial_environment(task_path, tmp_path / "trial-int")
+    write_e2b_task_toml(task_path, cpus=2.0, memory_mb=4096)
+    float_env = create_e2b_trial_environment(task_path, tmp_path / "trial-float")
+    assert int_env._template_name == float_env._template_name
+
+
+@pytest.mark.unit
+def test_separate_verifier_sharing_environment_dir_with_different_resources_builds_both_templates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e2b = pytest.importorskip("e2b")
+    from harbor.models.task.task import Task
+
+    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment, build_task_templates, task_environments
+
+    harbor_e2b_environments(tmp_path)
+    task_path = tmp_path / "task"
+    write_e2b_task_toml(
+        task_path,
+        cpus=2,
+        memory_mb=4096,
+        verifier=(
+            '[verifier]\ntimeout_sec = 300\nenvironment_mode = "separate"\n\n'
+            "[verifier.environment]\ncpus = 4\nmemory_mb = 8192\n"
+        ),
+    )
+    environments = task_environments(Task(task_path))
+    assert len(environments) == 2 and environments[0][0] == environments[1][0]
+
+    built: dict[str, tuple[object, object]] = {}
+
+    async def alias_exists(alias: str, **options: object) -> bool:
+        return alias in built
+
+    async def build(**options: object) -> None:
+        built[str(options["alias"])] = (options["cpu_count"], options["memory_mb"])
+
+    monkeypatch.setattr(e2b.AsyncTemplate, "alias_exists", staticmethod(alias_exists))
+    monkeypatch.setattr(e2b.AsyncTemplate, "build", staticmethod(build))
+
+    task_alias = asyncio.run(build_task_templates(E2BTrialEnvironment, task_path))
+    assert len(built) == 2
+    assert built[task_alias] == (2, 4096)
+    other_aliases = [alias for alias in built if alias != task_alias]
+    assert len(other_aliases) == 1 and built[other_aliases[0]] == (4, 8192)

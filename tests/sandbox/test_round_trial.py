@@ -5,15 +5,13 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 
 import pytest
-from harbor.models.task.id import LocalTaskId
-from harbor.models.trial.config import TaskConfig as TrialTaskConfig
-from harbor.models.trial.config import TrialConfig
-from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
-from harbor.models.verifier.result import VerifierResult
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from tests.support.round_trials import trial_result
 
 from reef.core.recipe_rounds.manifest import RecipeManifest, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
@@ -39,29 +37,6 @@ for relative, text in script.get("files", {{}}).items():
     (trial / relative).parent.mkdir(parents=True, exist_ok=True)
     (trial / relative).write_text(text)
 '''
-
-
-def trial_result(*, rewards=None, error=None, error_type="AgentTimeoutError") -> str:
-    """A Harbor trial result as JSON, with ``rewards`` and an exception of the message ``error``."""
-    exception = None
-    if error is not None:
-        exception = ExceptionInfo(
-            exception_type=error_type,
-            exception_message=error,
-            exception_traceback="",
-            occurred_at=datetime(2026, 12, 20, tzinfo=UTC),
-        )
-    return TrialResult(
-        task_name="round",
-        trial_name="trial",
-        trial_uri="file:///trial",
-        task_id=LocalTaskId(path=Path("/round")),
-        task_checksum="0",
-        config=TrialConfig(task=TrialTaskConfig(path=Path("/round"))),
-        agent_info=AgentInfo(name="oracle", version="1"),
-        verifier_result=None if rewards is None else VerifierResult(rewards=rewards),
-        exception_info=exception,
-    ).model_dump_json()
 
 
 def fake_harbor(tmp_path: Path, **script: object) -> tuple[str, Path]:
@@ -190,6 +165,14 @@ def test_a_failed_harbor_run_names_the_end_of_both_streams():
 
 
 @pytest.mark.unit
+def test_harbor_run_telemetry_is_off_unless_the_operator_names_it(monkeypatch):
+    monkeypatch.delenv("HARBOR_TELEMETRY", raising=False)
+    assert harbor_environment()["HARBOR_TELEMETRY"] == "0"
+    monkeypatch.setenv("HARBOR_TELEMETRY", "1")
+    assert harbor_environment()["HARBOR_TELEMETRY"] == "1"
+
+
+@pytest.mark.unit
 def test_an_error_of_harbors_command_line_reads_as_a_plain_traceback():
     """Harbor's command line is a Typer application, which draws an error in a box unless its environment refuses."""
     program = "import typer\ndef run():\n    raise ModuleNotFoundError('no dockerfile_parse')\ntyper.run(run)"
@@ -230,3 +213,24 @@ def test_a_harbor_that_cannot_start_is_a_round_trial_error(tmp_path):
     task, manifest = round_task(tmp_path)
     with pytest.raises(RoundTrialError, match="Harbor did not start"):
         run_round(tmp_path, str(tmp_path / "no-harbor"), task, manifest)
+
+
+# Fixes: f4017b050
+@pytest.mark.unit
+@settings(max_examples=15, deadline=None)
+@given(st.integers(1, 125), st.lists(st.text("abc xyz", min_size=1, max_size=15), max_size=8))
+def test_exit_diagnostic_preserves_the_last_nonblank_script_line(code, lines):
+    from reef.execution.sandbox.round_trial import read_round_trial
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        _, manifest = round_task(root, tests=False)
+        trial = root / "jobs/job/trial"
+        (trial / "agent").mkdir(parents=True)
+        (trial / "agent/exit-code.txt").write_text(f"{code}\n")
+        (trial / "agent/oracle.txt").write_text("\n".join([*lines, "  ", ""]))
+        (trial / "result.json").write_text(
+            trial_result(error=f"Oracle solution exited with code {code}", error_type="NonZeroAgentExitCodeError")
+        )
+        last = next((line.strip() for line in reversed(lines) if line.strip()), "no output")
+        assert read_round_trial(root / "jobs", manifest, runs_tests=False).src_error == f"src exited {code}: {last}"

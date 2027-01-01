@@ -16,9 +16,8 @@ import statistics
 from collections.abc import Mapping
 from typing import Any
 
-from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.training.job_data import JobData, trajectory_groups
-from reef.train.objectives import TrainingSignal, next_steps
+from reef.train.objectives import TrainingSignal, attempt_reward, group_attempts, next_steps
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 
 
@@ -36,23 +35,27 @@ class GroupMeanBaselineAlgorithm(ImportanceSamplingLoss):
     name = "group_mean_baseline"
 
     def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
-        """The advantage of each trajectory of ``data``: its reward minus the mean reward of its group.
+        """The advantage of each sample of ``data``: its attempt's reward minus the mean reward of its group's attempts.
 
-        A group whose rewards are all equal gets 0. A job whose groups are all equal is skipped, and its state
-        stays as it is. Else the job trains, and the state counts it (``steps``). ``ValueError``: a trajectory has no
-        ``group_id`` or no finite reward, or the trajectories of a group are not contiguous.
+        Consecutive segments of one multi-segment attempt (``training["segment"]``) count once in the group mean and
+        each receives the attempt's advantage. A group whose attempts' rewards are all equal gets 0. A job whose
+        groups are all equal is skipped, and its state stays as it is. Else the job trains, and the state counts it
+        (``steps``). ``ValueError``: a trajectory has no ``group_id`` or no finite reward, the trajectories of a group
+        are not contiguous, or a group has malformed segments or segments of one attempt with different rewards.
         """
         advantages: list[float] = []
         constant_groups = 0
         groups = trajectory_groups(data)
         for group in groups:
-            rewards = [trajectory_reward(sample) for sample in group]
+            attempts = group_attempts(group)
+            rewards = [attempt_reward(attempt) for attempt in attempts]
             if len(set(rewards)) == 1:
                 constant_groups += 1
-                advantages.extend(0.0 for _ in rewards)
+                advantages.extend(0.0 for attempt in attempts for _ in attempt)
             else:
                 mean = statistics.fmean(rewards)
-                advantages.extend(reward - mean for reward in rewards)
+                for attempt, reward in zip(attempts, rewards, strict=True):
+                    advantages.extend(reward - mean for _ in attempt)
         if groups and constant_groups == len(groups):
             # Zero advantages everywhere train nothing: skip the step and keep the weights and the step count.
             return TrainingSignal(

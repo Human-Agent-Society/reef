@@ -146,6 +146,7 @@ def item_columns() -> list[Column[Any]]:
         Column("kind", String(16), nullable=False),
         Column("digest", String(64), nullable=False),
         Column("metadata_json", Text, nullable=False),
+        Column("metadata_revision", Integer, nullable=False, server_default="1"),
         Column("content_json", Text, nullable=True),
         Column("message_field", Text, nullable=True),
         Column("request_type", String(16), nullable=True),
@@ -246,6 +247,7 @@ def data_tables(
         Column("kind", String(16), nullable=False),
         Column("name", Text, nullable=False),
         Column("split", String(8), nullable=False),
+        Column("generation", String, nullable=False, server_default=""),
         PrimaryKeyConstraint("owner", "scenario", "kind", "name", "split"),
         Index("data_scenario_hold_by_set", "owner", "kind", "name"),
     )
@@ -869,6 +871,61 @@ class StoredSetRevisions(SchemaStep):
             )
 
 
+class DataPreconditions(SchemaStep):
+    """Version 12 to 13 of the data tables (RFC #3475): ``data_scenario_hold`` gets ``generation`` and ``data_item``
+    and ``data_deleted_item`` get ``metadata_revision``.
+
+    Each direct hold row gets a distinct UUID hex ``generation`` so conditional ``DELETE`` with ``If-Match`` rejects
+    stale or recreated holds. Each item row gets a positive integer ``metadata_revision`` starting at 1 and
+    incrementing by 1 on each metadata update.
+
+    The step idempotently adds missing columns and assigns every hold whose ``generation`` is empty a distinct UUID
+    hex string. The version changes so an earlier Reef refuses the tables."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        inspector = inspect(connection)
+        preparer = connection.dialect.identifier_preparer
+        hold_columns = {column["name"] for column in inspector.get_columns("data_scenario_hold", schema)}
+        holds = Table(
+            "data_scenario_hold",
+            MetaData(schema=schema),
+            Column("owner", Text),
+            Column("scenario", Text),
+            Column("kind", String(16)),
+            Column("name", Text),
+            Column("split", String(8)),
+            Column("generation", String),
+        )
+        if "generation" not in hold_columns:
+            connection.exec_driver_sql(
+                f"ALTER TABLE {preparer.format_table(holds)} ADD COLUMN generation TEXT NOT NULL DEFAULT ''"
+            )
+        rows = connection.execute(
+            select(holds.c.owner, holds.c.scenario, holds.c.kind, holds.c.name, holds.c.split).where(
+                holds.c.generation == ""
+            )
+        ).all()
+        for row in rows:
+            connection.execute(
+                update(holds)
+                .where(
+                    holds.c.owner == row.owner,
+                    holds.c.scenario == row.scenario,
+                    holds.c.kind == row.kind,
+                    holds.c.name == row.name,
+                    holds.c.split == row.split,
+                )
+                .values(generation=uuid.uuid4().hex)
+            )
+        for table_name in ("data_item", "data_deleted_item"):
+            columns = {column["name"] for column in inspector.get_columns(table_name, schema)}
+            if "metadata_revision" not in columns:
+                table = Table(table_name, MetaData(schema=schema))
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {preparer.format_table(table)} ADD COLUMN metadata_revision INTEGER NOT NULL DEFAULT 1"
+                )
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -882,6 +939,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     CurrentNames(),
     CollectionHolds(),
     StoredSetRevisions(),
+    DataPreconditions(),
 )
 
 

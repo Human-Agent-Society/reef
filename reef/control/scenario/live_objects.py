@@ -89,6 +89,8 @@ class LiveObjects:
       is None when the deployment keeps none.
     - ``recipe_api_url`` is the http or https URL at which the scripts of a round reach control
       (``reef.recipe-api-url``), or None when the deployment sets none.
+    - ``rounds_isolated`` says whether each round runs in a sandbox of its own (``sandbox.recipe-rounds``). Such a
+      round gets no secrets, and only a worker with these sandboxes takes it.
 
     The facts of a backend are ``training_facts`` and ``harness_facts``: a component's own ``facts``, or the facts
     that the field holds. They write the default start of a new scenario and check a root and an import
@@ -110,6 +112,7 @@ class LiveObjects:
     harness_models: HarnessModels | None = None
     recipe_sources: RecipeSources | None = None
     recipe_api_url: str | None = None
+    rounds_isolated: bool = False
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
@@ -309,8 +312,8 @@ def default_start(live: LiveObjects, model: str | None = None) -> DefaultStart:
     from that model (``TrainingBackendFacts.model_start``), and a deployment that trains no weights records it as
     the input ``MODEL_INPUT``. A model that equals the deployment's starts as a scenario without one does. Raise
     ``ReefError`` for another model on a deployment whose training backend trains only its own model
-    (``trains_scenario_models``) or whose runtime serves only its own model (``serves_scenario_models``), and for no
-    inference model on a provider proxy. A training backend without a model starts with no weights.
+    (``trains_scenario_models``) or whose runtime serves requests with only its own model
+    (``serves_scenario_models``), and for no inference model on a provider proxy. A training backend without a model starts with no weights.
 
     Each component that the deployment declares starts from what its backend's facts write from the configuration
     (``TrainingBackendFacts.default_start``): a base root or a reference to the base model for the weights, the
@@ -330,8 +333,12 @@ def default_start(live: LiveObjects, model: str | None = None) -> DefaultStart:
     if model is not None and model != facts.default_start_inputs.get(MODEL_INPUT):
         runtime = live.runtime
         # A fixed engine may serve an explicitly selected, matching model. It never supplies a training start.
+        # A runtime that serves no requests (``inference.backend: none``) has no model that another one could differ from.
         if not facts.trains_scenario_models or (
-            runtime is not None and not runtime.serves_scenario_models and model != runtime.model_path
+            runtime is not None
+            and runtime.serves_requests
+            and not runtime.serves_scenario_models
+            and model != runtime.model_path
         ):
             raise ReefError(
                 f"this deployment trains and serves weights of the model {facts.default_start_inputs.get(MODEL_INPUT)!r} "

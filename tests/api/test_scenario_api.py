@@ -33,6 +33,7 @@ from reef.core.work.queue import NewWork
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.inference.http import InferenceProxyRuntime
+from reef.inference.null import NullInferenceRuntime
 from reef.protocol.base import ReefError
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.store import ScenarioSettings
@@ -532,6 +533,26 @@ def test_a_deployment_that_trains_each_scenarios_model_starts_a_scenario_from_th
         physics, _ = dispatcher.lifecycle.create_scenario("physics")
         assert (code.model, code.named_model) == ("other-model", "other-model")
         assert [(scenario.model, scenario.named_model) for scenario in (math, physics)] == [("stub", None)] * 2
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_a_deployment_without_an_engine_starts_a_scenario_from_the_model_that_it_names(tmp_path) -> None:
+    # With ``inference.backend: none``, the trainer trains the scenario's model and no engine serves any model,
+    # so none can differ from the scenario's.
+    live = LiveObjects(
+        runtime=NullInferenceRuntime(), training=ModelFacts(StubTrainingComponent(shares_scenarios=True))
+    )
+    dispatcher = assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=live,
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+    ).start()
+    try:
+        code, _ = dispatcher.lifecycle.create_scenario("code", ModelStart("other-model"))
+        assert (code.model, code.named_model) == ("other-model", "other-model")
     finally:
         dispatcher.close()
 

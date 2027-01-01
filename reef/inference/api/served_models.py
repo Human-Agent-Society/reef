@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
 from aiohttp import web
 from sqlalchemy.exc import SQLAlchemyError
 
+from reef.core.chat_requests import strip_billing_header_blocks
+from reef.core.errors import ServiceUnavailableError
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS
-from reef.inference.anthropic import strip_billing_header_blocks
+from reef.inference.types import RuntimeLoadMismatchError
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.served_models import ServedModels
 
@@ -93,7 +97,12 @@ def conversation_bucket(scenario: str, payload: Mapping[str, object], session_ke
             raw_system = strip_billing_header_blocks(raw_system)
         system = message_text(raw_system) or first_text("system", "developer")
         head = [scenario, system, message_text(messages[0].get("content")), first_text("user")]
-    digest = hashlib.sha256(json.dumps(head, ensure_ascii=False).encode()).digest()
+    encoded = json.dumps(head, ensure_ascii=False)
+    try:
+        raw = encoded.encode("utf-8")
+    except UnicodeEncodeError:
+        raw = json.dumps(head, ensure_ascii=True).encode("ascii")
+    digest = hashlib.sha256(raw).digest()
     return int.from_bytes(digest[:8], "big") % BUCKET_COUNT
 
 
@@ -142,6 +151,34 @@ class ServedModelsCache:
     reads: dict[str, ScenarioServing] = field(default_factory=dict)
     locks_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     scenario_locks: dict[str, threading.Lock] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    @asynccontextmanager
+    async def hold(self, scenario: str, served: ServedArtifact, *, tracked: bool) -> AsyncIterator[None]:
+        """Hold the selected endpoint through the upstream call, even when another replica owns retirement."""
+        if not tracked:
+            yield
+            return
+        admission = asyncio.create_task(asyncio.to_thread(self.table.begin_request, scenario, served))
+
+        async def release() -> None:
+            # Cancellation can't stop the database thread. Wait for its commit before removing the call.
+            try:
+                registered = await admission
+            except (SQLAlchemyError, ReefError, OSError):
+                return  # The admission error is reported to the caller.
+            if registered is not None:
+                await asyncio.to_thread(self.table.end_request, registered)
+
+        try:
+            try:
+                request_id = await asyncio.shield(admission)
+            except (SQLAlchemyError, ReefError, OSError) as exc:
+                raise ServiceUnavailableError("Cannot register the inference request.") from exc
+            if request_id is None:
+                raise RuntimeLoadMismatchError("The selected route was withdrawn.")
+            yield
+        finally:
+            await asyncio.shield(release())
 
     def lock_for(self, scenario: str) -> threading.Lock:
         with self.locks_lock:
@@ -210,7 +247,7 @@ async def read_object(request: web.Request) -> dict[str, Any]:
     """The request's JSON object; 400 for a body that is not one."""
     try:
         payload = await request.json()
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, LookupError, RecursionError) as exc:
         raise ValueError("request body must be valid JSON") from exc
     if not isinstance(payload, dict):
         raise ValueError("request body must be a JSON object")

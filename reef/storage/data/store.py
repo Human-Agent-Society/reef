@@ -259,15 +259,39 @@ class DataStore(ABC):
     def last_sequence(self, owner: str, item_filter: ItemFilter) -> int: ...
 
     @abstractmethod
-    def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]: ...
+    def update(
+        self,
+        owner: str,
+        item_ids: Sequence[str],
+        patch: Mapping[str, Any],
+        *,
+        expected_revisions: Mapping[str, int] | None = None,
+    ) -> tuple[StoredItem, ...]:
+        """Apply ``patch`` to the metadata of ``item_ids`` in one transaction. Each item whose encoded metadata changes
+        has its ``metadata_revision`` incremented by 1; a no-op update preserves it.
+
+        ``expected_revisions`` is None, or a mapping from item IDs in ``item_ids`` to their expected positive integer
+        ``metadata_revision`` (RFC #3475), validated by ``check_expected_revisions``. With it, the store checks each
+        named item under its row lock: an absent item or a mismatched revision raises ``ItemRevisionConflictError``
+        and writes nothing. Control passes the keyword only when the caller sent ``expected_revisions``, so a store
+        whose ``update`` lacks it serves unconditional calls."""
 
     def update_lists(
-        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+        self,
+        owner: str,
+        item_ids: Sequence[str],
+        changes: Mapping[str, ListChange],
+        *,
+        expected_revisions: Mapping[str, int] | None = None,
     ) -> tuple[StoredItem, ...]:
         """Apply ``changes`` to the lists of the metadata of the items ``item_ids`` of ``owner``, in one transaction.
+        Each item whose encoded metadata changes has its ``metadata_revision`` incremented by 1; a no-op update
+        preserves it.
 
         An update with a patch replaces a whole list, so a caller that adds one value to it would lose a value that
         another caller adds meanwhile. This call reads each list and writes it in the transaction.
+        ``expected_revisions`` behaves as in ``update``: any absent checked item or mismatched revision raises
+        ``ItemRevisionConflictError`` and writes nothing.
 
         SQLite and PostgreSQL support this operation. Other storage plugins can implement it alongside ``update``.
         """
@@ -288,6 +312,14 @@ class DataStore(ABC):
 
     @abstractmethod
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem: ...
+
+    def deactivate_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        """Atomically withdraw items from every live index, retaining their original rows and sequences."""
+        raise NotImplementedError("this store cannot deactivate items")
+
+    def read_reference(self, owner: str, item_id: str) -> StoredItem | None:
+        """Resolve a historical reference. Never use for admission, enumeration or training."""
+        return self.read(owner, item_id)
 
     @abstractmethod
     def delete(self, owner: str, item_id: str) -> bool: ...
@@ -510,7 +542,8 @@ class DataStore(ABC):
         purge the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier."""
         now = time.time()
         self.job_directories.delete_unused(now - self.job_directories.ttl_seconds)
-        self.deleted_items.purge_before(now - DELETED_ITEM_TTL_SECONDS)
+        if self.deleted_items.lifecycle is None:
+            self.deleted_items.purge_before(now - DELETED_ITEM_TTL_SECONDS)
 
     #: The job data directories of the store.
     job_directories: JobDirectories

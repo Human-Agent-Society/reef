@@ -72,8 +72,11 @@ def harbor_command(
 def harbor_environment() -> dict[str, str]:
     """The environment variables of a ``harbor run`` child: those of this process, so that the credentials of the
     sandbox provider reach Harbor, and the switch of Harbor's command line to plain tracebacks. Without the switch,
-    an error is drawn in a box around each source line, and ``failure_output`` keeps mostly the box."""
-    return dict(os.environ) | {"TYPER_STANDARD_TRACEBACK": "1"}
+    an error is drawn in a box around each source line, and ``failure_output`` keeps mostly the box. Harbor's
+    telemetry is off unless the operator's environment already names ``HARBOR_TELEMETRY``."""
+    environment = dict(os.environ) | {"TYPER_STANDARD_TRACEBACK": "1"}
+    environment.setdefault("HARBOR_TELEMETRY", "0")
+    return environment
 
 
 #: The characters of each stream that ``failure_output`` keeps.
@@ -88,7 +91,9 @@ def failure_output(stdout: str, stderr: str) -> str:
     separator. Harbor 0.30 writes its own errors, such as an environment option that the class does not declare, to
     stdout and exits 1 with an empty stderr, so a caller captures both streams.
     """
-    parts = [stderr.strip()[-FAILURE_OUTPUT_CHARS:]] if stderr.strip() else []
-    if stdout.strip():
-        parts.append("stdout: " + stdout.strip()[-FAILURE_OUTPUT_CHARS:])
+    error = stderr.rstrip()[-FAILURE_OUTPUT_CHARS:].lstrip()
+    output = stdout.rstrip()[-FAILURE_OUTPUT_CHARS:].lstrip()
+    parts = [error] if error else []
+    if output:
+        parts.append("stdout: " + output)
     return " | ".join(parts)

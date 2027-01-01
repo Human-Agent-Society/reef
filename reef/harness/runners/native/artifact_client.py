@@ -8,6 +8,7 @@ logged and retried with backoff, and the process keeps serving.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import urllib.error
 import urllib.parse
@@ -17,6 +18,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.core.errors import InternalError
+
+logger = logging.getLogger(__name__)
 
 #: The poll backoff never waits longer than this between attempts.
 MAX_BACKOFF_S = 600.0
@@ -202,7 +205,11 @@ class HeadWatch:
             else:
                 delay = backoff
                 backoff = min(backoff * 2, MAX_BACKOFF_S)
-            self._log.write("artifact/poll-failed", {"error": self._failure, "retry_in_s": delay})
+            try:
+                self._log.write("artifact/poll-failed", {"error": self._failure, "retry_in_s": delay})
+            except OSError as exc:
+                # The session log can be full when a mount fails. Keep polling for a recoverable head.
+                logger.warning("Could not record the failed poll, retrying in %s seconds: %s", delay, exc)
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="reef-native-poll", daemon=True)

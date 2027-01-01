@@ -42,6 +42,7 @@ from reef.harness.runs.trajectory import sum_agents
 from reef.harness.tree.checks import clip_record_text
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.evaluation.selection import EVALUATION_SIDES
 from reef.storage.data.local_tasks import files_digest
@@ -87,7 +88,7 @@ class EvaluationContext:
         if names != sorted(set(names)):
             raise ValueError("EvaluationContext.named_models must be sorted by name, each name once")
         timeout = self.task_timeout_s
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout):
+        if finite_float(timeout) is None:
             raise ValueError("EvaluationContext.task_timeout_s must be a finite number")
         if timeout <= 0:
             raise ValueError("EvaluationContext.task_timeout_s must be above 0")
@@ -205,8 +206,20 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             ),
         )
 
+    def cancel(self) -> None:
+        """Retire the worker pool without waiting for an active batch."""
+        self.worker_pool.cancel()
+
     def close(self) -> None:
         self.worker_pool.close()
+
+    def can_run(self) -> bool:
+        """Whether this evaluator can still run: its worker pool can (``EvaluationWorkerPool.can_run``).
+
+        A pool that a run worker or a start failure retired never restarts itself, so the caller replaces the
+        evaluator, and the backend that owns it, for the next job.
+        """
+        return self.worker_pool.can_run()
 
     def context(self) -> EvaluationContext:
         """The evaluation context of the current models."""

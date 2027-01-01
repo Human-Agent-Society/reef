@@ -92,9 +92,19 @@ class FakeMethod:
     def __init__(self, actor, method):
         self.actor = actor
         self.method = method
+        self.options_used = None
+
+    def options(self, **options):
+        self.options_used = options
+        return self
 
     def remote(self, *args, **kwargs):
-        self.actor.ray.events.append(("submit", self.actor.worker.rank, self.method))
+        event = (
+            ("submit", self.actor.worker.rank, self.method)
+            if self.options_used is None
+            else ("submit", self.actor.worker.rank, self.method, self.options_used)
+        )
+        self.actor.ray.events.append(event)
         if self.method == "__ray_ready__":
             return FakeRef(error=self.actor.init_error)
         try:
@@ -118,12 +128,13 @@ class FakeActor:
 
 
 class FakeActorBuilder:
-    def __init__(self, ray, worker_cls):
+    def __init__(self, ray, worker_cls, remote_options=None):
         self.ray = ray
         self.worker_cls = worker_cls
+        self.remote_options = remote_options or {}
 
     def options(self, **options):
-        self.ray.options.append(options)
+        self.ray.options.append({**self.remote_options, **options})
         return self
 
     def remote(self, *args, **kwargs):
@@ -141,8 +152,10 @@ class FakeRay:
         self.killed = []
         self.options = []
 
-    def remote(self, worker_cls):
-        return FakeActorBuilder(self, worker_cls)
+    def remote(self, worker_cls=None, **options):
+        if worker_cls is None:
+            return lambda cls: FakeActorBuilder(self, cls, options)
+        return FakeActorBuilder(self, worker_cls, options)
 
     def is_initialized(self):
         return True
@@ -155,6 +168,11 @@ class FakeRay:
         if isinstance(refs, list):
             return [self._value(ref) for ref in refs]
         return self._value(refs)
+
+    def wait(self, refs, *, num_returns=1, timeout=None):
+        ready = [ref for ref in refs if not isinstance(ref.error, FakeTimeoutError)]
+        pending = [ref for ref in refs if isinstance(ref.error, FakeTimeoutError)]
+        return ready[:num_returns], pending + ready[num_returns:]
 
     @staticmethod
     def _value(ref):
@@ -210,7 +228,9 @@ def test_worker_spec_rejects_malformed_config(fields):
         WorkerSpec(**{"worker_cls": Worker, **fields})
 
 
-@pytest.mark.parametrize("fields", [{"options": None}, {"workers": "bad"}, {"workers": [{}]}])
+@pytest.mark.parametrize(
+    "fields", [{"options": None}, {"workers": "bad"}, {"workers": [{}]}, {"cancellation": "not-callable"}]
+)
 def test_executor_launch_rejects_malformed_fields(fields):
     with pytest.raises(ValueError):
         ExecutorLaunch(**fields)
@@ -258,6 +278,23 @@ executor.shutdown()
 def test_uni_rejects_multiple_attached_workers():
     with pytest.raises(ValueError, match="at most one worker"):
         UniProcExecutor.from_workers([Worker(), Worker()])
+
+
+def test_uni_propagates_context_into_rpc_thread():
+    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+
+    class ContextWorker:
+        def current_scope(self):
+            return CURRENT_PROCESS_SCOPE.get()
+
+    scope = ProcessScope()
+    executor = UniProcExecutor.from_workers([ContextWorker()])
+    token = CURRENT_PROCESS_SCOPE.set(scope)
+    try:
+        assert executor.rpc(0, "current_scope") is scope
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+        executor.shutdown()
 
 
 def test_local_timeout_does_not_retry_or_cancel_worker():
@@ -359,6 +396,37 @@ def test_ray_attachment_preserves_ownership_and_is_pickleable(fake_ray, owned):
     assert fake_ray.killed == (actors if owned else [])
     with pytest.raises(RuntimeError, match="shut down"):
         executor.collective_rpc("compute", args=(0,))
+
+
+def test_ray_concurrency_groups_and_group_collective_rpc(fake_ray):
+    class GroupWorker:
+        def __init__(self, rank=0):
+            self.rank = rank
+
+        def ping(self):
+            return self.rank
+
+    executor = Executor.create(
+        ExecutorLaunch(
+            backend="ray",
+            options={"concurrency_groups": {"cancel": 1}},
+            workers=(WorkerSpec(GroupWorker, args=(0,)), WorkerSpec(GroupWorker, args=(1,))),
+        )
+    )
+    try:
+        assert fake_ray.options == [
+            {"max_restarts": 0, "max_task_retries": 0, "concurrency_groups": {"cancel": 1}},
+            {"max_restarts": 0, "max_task_retries": 0, "concurrency_groups": {"cancel": 1}},
+        ]
+        fake_ray.events.clear()
+        assert executor.collective_rpc_in_group("ping", "cancel", timeout=5.0) == [0, 1]
+        assert fake_ray.events == [
+            ("submit", 0, "ping", {"concurrency_group": "cancel"}),
+            ("submit", 1, "ping", {"concurrency_group": "cancel"}),
+            ("wait", 0.1),
+        ]
+    finally:
+        executor.shutdown()
 
 
 def test_ray_launch_rolls_back_partial_allocation(fake_ray):
@@ -517,3 +585,198 @@ def test_ray_places_every_worker_on_the_requested_node(fake_ray, monkeypatch):
                 node_id="node-1",
             )
         )
+
+
+def flag_cancellation(cancelled: bool = False):
+    from reef.execution.executor.base import LaunchCancellation
+
+    class FlagCancellation(LaunchCancellation):
+        def __init__(self, initial: bool) -> None:
+            self.cancelled = initial
+
+        def is_cancelled(self) -> bool:
+            return self.cancelled
+
+    return FlagCancellation(cancelled)
+
+
+def test_executor_launch_excludes_cancellation_and_pickles_executor(fake_ray):
+    first = ExecutorLaunch(backend="ray", cancellation=flag_cancellation(False))
+    second = ExecutorLaunch(backend="ray", cancellation=flag_cancellation(True))
+    assert first == second
+    assert "cancellation" not in repr(first)
+    # Local subclass is unpickleable, verifying __getstate__ strips launch cancellation.
+    flag = flag_cancellation(False)
+    executor = Executor.create(ExecutorLaunch(backend="ray", workers=(WorkerSpec(Worker),), cancellation=flag))
+    try:
+        restored = pickle.loads(pickle.dumps(executor))
+        assert restored.config.cancellation is None
+        assert executor.config.cancellation is flag
+    finally:
+        executor.shutdown()
+
+
+def test_ray_launch_cancellation_before_runtime_and_between_actors(fake_ray, monkeypatch):
+    leases = []
+
+    class Lease:
+        def __init__(self):
+            self.closed = False
+            leases.append(self)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr("reef.execution.executor.ray.acquire_ray_runtime", Lease)
+    with pytest.raises(InterruptedError, match="executor launch cancelled"):
+        Executor.create(
+            ExecutorLaunch(backend="ray", workers=(WorkerSpec(Worker),), cancellation=flag_cancellation(True))
+        )
+    assert leases == []
+    assert fake_ray.created == []
+
+    flag = flag_cancellation(False)
+    original_remote = FakeActorBuilder.remote
+
+    def remote_then_cancel(self, *args, **kwargs):
+        actor = original_remote(self, *args, **kwargs)
+        flag.cancelled = True
+        return actor
+
+    monkeypatch.setattr(FakeActorBuilder, "remote", remote_then_cancel)
+    with pytest.raises(InterruptedError, match="executor launch cancelled"):
+        Executor.create(
+            ExecutorLaunch(
+                backend="ray",
+                workers=(WorkerSpec(Worker, (0,)), WorkerSpec(Worker, (1,))),
+                cancellation=flag,
+            )
+        )
+    assert len(fake_ray.created) == 1
+    assert fake_ray.killed == fake_ray.created
+    assert len(leases) == 1 and leases[0].closed
+
+
+def test_ray_launch_cancellation_during_health_wait_cleans_up_actors_and_lease(fake_ray, monkeypatch):
+    from reef.execution.executor.ray import FAILURE_POLL_S
+
+    leases = []
+
+    class Lease:
+        def __init__(self):
+            self.closed = False
+            leases.append(self)
+
+        def close(self):
+            self.closed = True
+
+    flag = flag_cancellation(False)
+    waits = []
+
+    def pending_get(refs, *, timeout):
+        waits.append(timeout)
+        flag.cancelled = True
+        raise FakeTimeoutError
+
+    monkeypatch.setattr("reef.execution.executor.ray.acquire_ray_runtime", Lease)
+    monkeypatch.setattr(fake_ray, "get", pending_get)
+    monkeypatch.setattr(fake_ray, "wait", lambda refs, *, num_returns=1, timeout=None: ([], list(refs)))
+    with pytest.raises(InterruptedError, match="executor launch cancelled"):
+        Executor.create(
+            ExecutorLaunch(
+                backend="ray",
+                workers=(WorkerSpec(Worker, (0,)), WorkerSpec(Worker, (1,))),
+                launch_timeout_s=3600.0,
+                cancellation=flag,
+            )
+        )
+    assert waits == [pytest.approx(FAILURE_POLL_S)]
+    assert len(fake_ray.created) == 2
+    assert fake_ray.killed == fake_ray.created
+    assert len(leases) == 1 and leases[0].closed
+
+
+def test_ray_future_cancellation_caps_wait_without_failure_state_and_wins_over_timeout(fake_ray, monkeypatch):
+    from reef.execution.executor.ray import FAILURE_POLL_S, RayExecutorFuture
+
+    now = [0.0]
+    waits = []
+    flag = flag_cancellation(False)
+
+    def get(refs, *, timeout):
+        waits.append(timeout)
+        if len(waits) == 1:
+            raise FakeTimeoutError
+        now[0] += timeout
+        flag.cancelled = True
+        raise FakeTimeoutError
+
+    monkeypatch.setattr("reef.execution.executor.ray.monotonic", lambda: now[0])
+    monkeypatch.setattr(fake_ray, "get", get)
+    monkeypatch.setattr(fake_ray, "wait", lambda refs, *, num_returns=1, timeout=None: ([], list(refs)))
+    future = RayExecutorFuture([FakeRef()], timeout=None, failure_state=None, cancellation=flag)
+    with pytest.raises(InterruptedError, match="executor launch cancelled"):
+        future.result()
+    assert waits == [pytest.approx(FAILURE_POLL_S), pytest.approx(FAILURE_POLL_S)]
+
+    waits.clear()
+    now[0] = 0.0
+    flag.cancelled = False
+    bounded = RayExecutorFuture([FakeRef()], timeout=0.05, failure_state=None, cancellation=flag)
+
+    def expire_and_cancel(refs, *, timeout):
+        waits.append(timeout)
+        now[0] += timeout
+        flag.cancelled = True
+        raise FakeTimeoutError
+
+    monkeypatch.setattr(fake_ray, "get", expire_and_cancel)
+    with pytest.raises(InterruptedError, match="executor launch cancelled"):
+        bounded.result()
+    assert waits == [pytest.approx(0.05)]
+
+
+def test_ray_launch_preserves_completed_constructor_error_when_cancelled(fake_ray, monkeypatch):
+    from reef.execution.executor.ray import RayExecutorFuture
+
+    leases = []
+
+    class Lease:
+        def __init__(self):
+            self.closed = False
+            leases.append(self)
+
+        def close(self):
+            self.closed = True
+
+    flag = flag_cancellation(False)
+    original_remote = FakeActorBuilder.remote
+
+    def fail_then_cancel(self, *args, **kwargs):
+        actor = original_remote(self, *args, **kwargs)
+        if len(fake_ray.created) == 1:
+            actor.init_error = ValueError("async constructor failed")
+            flag.cancelled = True
+        return actor
+
+    monkeypatch.setattr("reef.execution.executor.ray.acquire_ray_runtime", Lease)
+    monkeypatch.setattr(FakeActorBuilder, "remote", fail_then_cancel)
+    with pytest.raises(ValueError, match="async constructor failed"):
+        Executor.create(
+            ExecutorLaunch(
+                backend="ray",
+                workers=(WorkerSpec(Worker, (0,)), WorkerSpec(Worker, (1,))),
+                launch_timeout_s=3600.0,
+                cancellation=flag,
+            )
+        )
+    assert len(fake_ray.created) == 1
+    assert fake_ray.killed == fake_ray.created
+    assert len(leases) == 1 and leases[0].closed
+
+    # Direct RayExecutorFuture check: one failed ready ref beats cancellation while another is pending.
+    failed = FakeRef(error=ValueError("ready constructor failure"))
+    pending = FakeRef(error=FakeTimeoutError())
+    future = RayExecutorFuture([pending, failed], timeout=3600.0, failure_state=None, cancellation=flag)
+    with pytest.raises(ValueError, match="ready constructor failure"):
+        future.result()

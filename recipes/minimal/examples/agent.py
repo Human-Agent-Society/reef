@@ -19,7 +19,12 @@ client.post("/reef/scenarios", SCENARIO, {"name": SCENARIO})
 
 def call(messages: list[dict[str, str]]) -> tuple[str, str]:
     """One model call through Reef; return the reply and the call's receipt."""
-    request = {"model": "active", "messages": messages, "max_tokens": 64}
+    request = {
+        "model": "active",
+        "messages": messages,
+        "max_tokens": 64,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
     body, receipt = client.inference_with_record(SCENARIO, "/v1/chat/completions", request)
     return body["choices"][0]["message"]["content"], receipt
 

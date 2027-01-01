@@ -257,10 +257,10 @@ class SQLStoredSets(StoredSets):
                 reasons.append(f"{item_count} item(s)")
             if deleted_item_count:
                 reasons.append(f"{deleted_item_count} restorable deleted item(s) (purge them first)")
-            direct_holders = sorted({scenario for scenario, _, via in holds if via is None})
+            direct_holders = sorted({scenario for scenario, _, via, _ in holds if via is None})
             if direct_holders:
                 reasons.append(f"held by scenario(s) {', '.join(direct_holders)}")
-            indirect_holders = sorted({f"{scenario} (via {via})" for scenario, _, via in holds if via is not None})
+            indirect_holders = sorted({f"{scenario} (via {via})" for scenario, _, via, _ in holds if via is not None})
             if indirect_holders:
                 reasons.append(f"held via collection by scenario(s) {', '.join(indirect_holders)}")
             if referencing_collections:

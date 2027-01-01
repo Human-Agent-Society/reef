@@ -33,7 +33,7 @@ REEF_TOKEN="$(
         trap 'rm -f -- "$tmp_token"' EXIT
         openssl rand -hex 16 > "$tmp_token"
         # Publish the complete token without replacing one from a concurrent launch.
-        ln -T -- "$tmp_token" token 2>/dev/null || [[ -e token ]] \
+        link "$tmp_token" token 2>/dev/null || [[ -e token ]] \
             || { echo "run.sh: could not install RUN_DIR/token" >&2; exit 1; }
     fi
     [[ -f token && ! -L token && -O token && -s token ]] \

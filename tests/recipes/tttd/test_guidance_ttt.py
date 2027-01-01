@@ -760,7 +760,13 @@ def _one_job_controller(
             sampled.append(step)
             valid = SimpleNamespace(valid=True)
             return [
-                SimpleNamespace(reward=r, verification=valid, guidance_format_ok=True, agent_record_id=f"{step}-{r}")
+                SimpleNamespace(
+                    reward=r,
+                    verification=valid,
+                    guidance_format_ok=True,
+                    agent_record_id=f"{step}-{r}",
+                    guidance_finish_reason="stop",
+                )
                 for r in range(8)
             ]
 
@@ -957,3 +963,280 @@ def test_executor_outage_does_not_become_a_zero_reward(tmp_path: Path) -> None:
     # The first malformed guidance legitimately gets zero. The failed service
     # call for the second receipt must not complete the training batch.
     assert len(client.reports) == 1
+
+
+def test_openai_finish_reason_reports_normal_abnormal_and_stop_string_ends() -> None:
+    from recipes.tttd.examples.guidance_ttt.harness.search import openai_finish_reason
+
+    assert openai_finish_reason({"choices": [{"message": {"content": "x"}}]}) is None
+    assert openai_finish_reason({"choices": [{"message": {"content": "x"}, "finish_reason": "stop"}]}) == "stop"
+    assert openai_finish_reason({"choices": [{"message": {"content": "x"}, "finish_reason": "length"}]}) == "length"
+    assert (
+        openai_finish_reason({"choices": [{"message": {"content": "x"}, "finish_reason": "max_tokens"}]})
+        == "max_tokens"
+    )
+    assert (
+        openai_finish_reason(
+            {
+                "choices": [
+                    {
+                        "message": {"content": "x"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": "</guidance>"}},
+                    }
+                ]
+            }
+        )
+        == "stop_sequence"
+    )
+    assert (
+        openai_finish_reason(
+            {
+                "choices": [
+                    {
+                        "message": {"content": "x"},
+                        "finish_reason": "stop",
+                        "meta_info": {"stop_reason": "</guidance>"},
+                    }
+                ]
+            }
+        )
+        == "stop_sequence"
+    )
+    assert (
+        openai_finish_reason(
+            {"choices": [{"message": {"content": "x"}, "finish_reason": "tool_calls", "stop_reason": "</guidance>"}]}
+        )
+        == "stop_sequence"
+    )
+    assert (
+        openai_finish_reason(
+            {"choices": [{"message": {"content": "x"}, "finish_reason": "stop", "meta_info": {"stop_reason": 151645}}]}
+        )
+        == "stop"
+    )
+    assert openai_finish_reason({"choices": []}) is None
+    assert openai_finish_reason({"choices": "bad"}) is None
+
+
+@pytest.mark.parametrize(
+    ("groups", "rewards", "finish_reasons", "expected_batch", "grad_norm"),
+    [
+        (2, [1.0, 2.0, 3.0, 0.0, 5.0, 5.0, 5.0, 5.0], ["stop"] * 3 + ["length"] + ["stop"] * 4, 3, 0.5),
+        (1, [3.0, 3.0, 3.0, 0.0], ["stop", "stop", "stop", "max_tokens"], 3, 0.0),
+        (1, [2.0, 2.0, 2.0, 2.0], ["content_filter", "stop", "stop", "stop"], 3, 0.0),
+    ],
+    ids=["varied-group-drops-cut-reply", "only-divergent-reply-cut-allows-zero-grad", "constant-group-drops-filtered"],
+)
+def test_controller_excludes_abnormal_guidance_finish_reasons_from_retained_batch(
+    tmp_path: Path,
+    groups: int,
+    rewards: list[float],
+    finish_reasons: list[str],
+    expected_batch: int,
+    grad_norm: float,
+) -> None:
+    store = GuidanceRunStateStore(tmp_path / "state", _identity(groups_per_step=groups, rollouts_per_group=4))
+    write_json(store.working_library_path, {"nodes": {}})
+
+    class CutHarness(SearchHarness):
+        def run_step(self, step: int) -> list[SimpleNamespace]:
+            valid = SimpleNamespace(valid=True)
+            return [
+                SimpleNamespace(
+                    reward=reward,
+                    verification=valid,
+                    guidance_format_ok=reason not in {"length", "max_tokens"},
+                    agent_record_id=f"{step}-{index}",
+                    guidance_finish_reason=reason,
+                )
+                for index, (reward, reason) in enumerate(zip(rewards, finish_reasons, strict=True))
+            ]
+
+    class BatchProgress(_OneJobProgress):
+        def wait_for_step(self, *, after: TrainingPosition, expected_rollout_id: int) -> TrainingJobOutcome:
+            self.jobs += 1
+            metrics = {
+                **TRAIN_METRICS,
+                "train/global_batch_size": expected_batch,
+                "train/grad_norm": grad_norm,
+                "train/lora_b_nonzero": 0 if grad_norm == 0 else 128,
+                "train/lora_b_l1": 0.0 if grad_norm == 0 else 1.5,
+            }
+            ended = TrainingPosition(self.jobs, self.jobs, None, after.served_artifact_id)
+            return TrainingJobOutcome(f"job-{self.jobs}", expected_rollout_id, metrics, f"artifact-{self.jobs}", ended)
+
+    progress = BatchProgress()
+    progress.serves = True
+    controller = GuidanceRunController(
+        harness=CutHarness(),
+        library=SimpleNamespace(snapshot=lambda: {"nodes": {}}),
+        progress=progress,
+        state_store=store,
+        resume_extra={},
+        emit=lambda _event: None,
+    )
+
+    outcome = controller.run(1)
+
+    assert outcome.next_step == 1
+    assert outcome.step_summaries[0]["retained_trajectories"] == expected_batch
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("cut_reason", [None, "length", "max_tokens"])
+def test_a_step_with_a_cut_guidance_reply_commits_and_resumes(
+    tmp_path: Path, monkeypatch, cut_reason: str | None
+) -> None:
+    import itertools
+    from dataclasses import replace
+
+    from reef_client import ReefClient
+    from tests.recipes.tttd import served_training
+    from tests.support.chat_templates import CharTemplate
+    from tests.support.records import inference
+
+    from reef.core.trajectory.rendering import render_job_data
+    from reef.train.slime_backend.parameters import StepScheduling
+    from reef.train.slime_backend.preparation import prepare_slime_job
+
+    groups, rollouts = 1, 4
+    monkeypatch.setattr(served_training, "GRID", {"groups_per_step": groups, "rollouts_per_group": rollouts})
+    served = ServedTraining(tmp_path / "training")
+    try:
+        served.start_recipe()
+        store = GuidanceRunStateStore(
+            tmp_path / "run", _identity(model="m", executor="e", groups_per_step=groups, rollouts_per_group=rollouts)
+        )
+        library = prepare_library(
+            seed_path=SEED,
+            run_path=store.working_library_path,
+            groups_per_step=groups,
+            rollouts_per_group=rollouts,
+        )
+        store.commit_library()
+
+        class Client:
+            def __init__(self) -> None:
+                self.calls = itertools.count()
+                self.report = ReefClient(served.url, token=TOKEN).report
+
+            def inference_with_record(self, scenario, path, payload):
+                number = next(self.calls)
+                content, reason = f"<guidance>direction {number}</guidance>", "stop"
+                if cut_reason is not None and number == 3:
+                    content, reason = "<think>The parent program", cut_reason
+                reply = {"choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": reason}]}
+                artifact = served.dispatcher.lifecycle.registry.require(scenario).serving_artifact_id()
+                record = inference(f"call-{number}", scenario=scenario, messages=payload["messages"], response=reply)
+                served.dispatcher.records.accept_record(replace(record, artifact_id=artifact))
+                return reply, f"call-{number}"
+
+        class Judge(Scorer):
+            def __init__(self) -> None:
+                self.scores = itertools.count(30)
+
+            def __call__(self, code: str) -> VerificationResult:
+                score = float(next(self.scores))
+                return VerificationResult(score, score, True, "valid", "accepted", {})
+
+        def _train() -> None:
+            data = render_job_data(served.component.running_job().data.read(), CharTemplate()).data
+            job = prepare_slime_job(data, "tttd", {}, StepScheduling(), step_size=groups * rollouts)
+            (size,) = job.payload["external_step_sizes"]
+            served.component.finish({**TRAIN_METRICS, "train/global_batch_size": size}, {"rollout_id": 0})
+
+        harness = ReefGuidanceTTTHarness(
+            Client(),
+            _ExecutionClient(),
+            library,
+            scenario=SCENARIO,
+            model="m",
+            contract=_contract(),
+            scorer=Judge(),
+            groups_per_step=groups,
+            rollouts_per_group=rollouts,
+        )
+        progress = StatusTrainingProgress(served.url, SCENARIO, token=TOKEN, timeout_s=60, poll_interval_s=0.05)
+        controller = GuidanceRunController(harness, library, progress, store, {}, lambda _event: None)
+        trainer = threading.Thread(target=_train, daemon=True)
+        trainer.start()
+        outcome = controller.run(1)
+        trainer.join(timeout=10)
+        assert not trainer.is_alive()
+        assert outcome.next_step == 1
+        assert outcome.step_summaries[0]["retained_trajectories"] == (4 if cut_reason is None else 3)
+        assert controller.run(1).next_step == 1
+    finally:
+        served.close()
+
+
+@pytest.mark.parametrize(
+    ("task", "solution_name", "expect_chunked"),
+    [
+        ("trimul", "trimul_qwen3_14b.py", False),
+        ("ahc058", "ahc058_qwen3_14b.cpp", True),
+        ("polyomino_packing", "polyomino_qwen3_8b.cpp", True),
+    ],
+)
+def test_harbor_agent_submits_solutions_larger_than_arg_limit(
+    tmp_path: Path, monkeypatch, task: str, solution_name: str, expect_chunked: bool
+) -> None:
+    import subprocess
+    from dataclasses import replace
+
+    example_dir = REPO_ROOT / "recipes" / "tttd" / "examples" / "guidance_ttt"
+    program = (example_dir / "solutions" / solution_name).read_text(encoding="utf-8")
+    seed_file = tmp_path / "seed" / solution_name
+    seed_file.parent.mkdir()
+    seed_file.write_text(program, encoding="utf-8")
+    seed_file.with_suffix(".md").write_text("released solution", encoding="utf-8")
+    monkeypatch.setenv("GUIDANCE_SERVICE_URL", "http://127.0.0.1:8900")
+    monkeypatch.setenv("GUIDANCE_SERVICE_TOKEN", "reef-local")
+    monkeypatch.setenv("GUIDANCE_SEED", str(seed_file))
+
+    agent_module = _harbor_agent_module(monkeypatch)
+    task_dir = example_dir / "harbor" / task
+    config = replace(agent_module.CONFIG, task=task, state_dir=tmp_path / "state")
+    monkeypatch.setattr(agent_module, "CONFIG", config)
+    monkeypatch.setattr(agent_module, "TASK_CONTRACT", task_dir / "contract.json")
+    monkeypatch.setattr(agent_module, "RUN_DIR", tmp_path / "guidance-run")
+    monkeypatch.setattr(agent_module, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(agent_module, "STEPS", 1)
+    monkeypatch.setattr(
+        agent_module,
+        "JudgeScorer",
+        lambda *args, **kwargs: lambda _code: VerificationResult(1.0, 1.0, True, "valid", "accepted", {}),
+    )
+    monkeypatch.setattr(agent_module, "StatusTrainingProgress", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        agent_module,
+        "GuidanceRunController",
+        lambda **kwargs: SimpleNamespace(
+            run=lambda steps: SimpleNamespace(
+                results=(), start_step=0, next_step=steps, served_artifact_id="a", step_summaries=()
+            )
+        ),
+    )
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    commands: list[str] = []
+
+    class ArgLimitedEnvironment:
+        async def exec(self, command: str):
+            # Enforce Linux MAX_ARG_STRLEN (128 KiB) for one shell command argument.
+            assert len(command.encode("utf-8")) < 131_072
+            commands.append(command)
+            subprocess.run(["sh", "-c", command.replace("/workspace", str(workspace))], check=True)
+            return SimpleNamespace(return_code=0, stdout="", stderr="")
+
+    agent = agent_module.HarborAgent()
+    agent.model_name = "Qwen/Qwen3-8B"
+    agent.logger = logging.getLogger("guidance-submit-test")
+    context = SimpleNamespace(metadata=None)
+    asyncio.run(agent.run((task_dir / "instruction.md").read_text(), ArgLimitedEnvironment(), context))
+
+    written = workspace / f"solution{seed_file.suffix}"
+    assert written.read_bytes() == program.strip().encode("utf-8")
+    assert (len(commands) > 1) is expect_chunked

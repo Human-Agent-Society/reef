@@ -18,6 +18,10 @@ import tomli_w
 
 FILE_PATTERN = re.compile(r"^\.?[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(/\.?[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,3}$")
 REQUIRED_FILES = {"environment": "Dockerfile", "tests": "test.sh", "solution": "solve.sh"}
+#: The files that Harbor gives to Docker Compose on the machine that runs the trial, where they can mount any directory of
+#: it: for the agent's container, and for a verifier with a container of its own. Compare a path without its case, since
+#: a file system can fold it.
+COMPOSE_FILES = frozenset({"environment/docker-compose.yaml", "tests/docker-compose.yaml"})
 MIN_INSTRUCTION_CHARACTERS = 80
 REWARD_PATHS = ("/logs/verifier/reward.txt", "/logs/verifier/reward.json")
 DOCKER_INSTRUCTIONS = frozenset(
@@ -76,6 +80,8 @@ def task_files(document: object) -> dict[str, str]:
             files[f"{label}/{path}"] = text.replace("\r\n", "\n")
         if not files.get(f"{label}/{required}", "").strip():
             raise AdmissionError(f"the reply's {label} must hold a non-empty {required}")
+    if any(path.casefold() in COMPOSE_FILES for path in files):
+        raise AdmissionError("the reply must not hold a docker-compose.yaml; a task is one container")
     if "solution/hint.txt" in files:
         raise AdmissionError("the reply's solution must not name hint.txt; the hint has its own key")
     defects = task_defects(files)

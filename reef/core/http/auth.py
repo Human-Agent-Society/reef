@@ -23,7 +23,7 @@ from reef.core.errors import RequestStatusError
 from reef.core.http.errors import model_route, translate_error, translate_model_error
 from reef.core.http.public import ROUTES
 from reef.core.http.routes import PublicRoute, RouteTarget, ScopedCredential, routes_pattern
-from reef.core.http.wire import CLIENT_RECORDS_CUT_HEADER, ROLLOUT_HEADER, SCENARIO_HEADER
+from reef.core.http.wire import CLIENT_RECORDS_CUT_HEADER, ROLLOUT_HEADER, SCENARIO_HEADER, decode_header_value
 from reef.protocol.base import canonical_json
 
 #: The most seconds that a signed download URL stays valid.
@@ -56,6 +56,14 @@ def token_digest(token: str) -> bytes:
     return hashlib.sha256(token.encode("utf-8")).digest()
 
 
+def credential_digest(credential: str) -> bytes | None:
+    """The digest of an incoming request credential, or ``None`` when it is not valid UTF-8."""
+    try:
+        return token_digest(credential)
+    except UnicodeEncodeError:
+        return None
+
+
 #: What a page key's HMAC covers before the scenario name, so the key is good for nothing but a page link.
 PAGE_KEY_CONTEXT = b"reef-page\n"
 
@@ -68,6 +76,10 @@ SIGNING_DIGEST = web.RequestKey("reef_signing_digest", bytes)
 
 #: Where the middleware keeps whether authentication is enabled (service tokens or a custom ``RequestAuthorizer``).
 AUTH_ENABLED = web.RequestKey("reef_auth_enabled", bool)
+
+#: Where ``service_application`` records whether authentication is enabled so middleware running before
+#: ``authenticate`` (such as browser and Host header checks) can tell without inspecting request state.
+APP_AUTH_ENABLED = web.AppKey("reef_app_auth_enabled", bool)
 
 #: Set by the middleware before calling an explicit authorizer when deployment service tokens are configured,
 #: so ``BearerTokenAuthorizer`` and its subclasses do not treat their own bearer tokens as scoped signing roots.
@@ -269,10 +281,14 @@ def read_signed_claims(prefix: str, context: bytes, credential: str, accepted: t
         claims = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
     except (binascii.Error, ValueError):
         return None
+    try:
+        presented_signature = signature.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
     expected_signatures = (
         hmac.new(digest, context + claims, hashlib.sha256).hexdigest().encode("utf-8") for digest in accepted
     )
-    return claims if constant_time_match(signature.encode("utf-8"), expected_signatures) else None
+    return claims if constant_time_match(presented_signature, expected_signatures) else None
 
 
 #: What a round token's HMAC covers before its claims, so the token is good only for what ``round_token_opens`` allows.
@@ -483,7 +499,11 @@ def page_key_opens(request: web.Request, accepted: tuple[bytes, ...]) -> bool:
         return False
     # The page renders the header's scenario when present; refuse if any x-reef-scenario header names another
     # scenario, so repeated headers cannot bypass the page key's scenario check.
-    if any(value.strip() != scenario for key, value in request.headers.items() if key.lower() == "x-reef-scenario"):
+    if any(
+        decode_header_value(value).strip() != scenario
+        for key, value in request.headers.items()
+        if key.lower() == "x-reef-scenario"
+    ):
         return False
     expected_keys = (page_key_for_digest(digest, scenario).encode("utf-8") for digest in accepted)
     return constant_time_match(key.encode("utf-8"), expected_keys)
@@ -588,7 +608,7 @@ def client_refusal(request: web.Request, credential: ClientCredential) -> str | 
     method = "GET" if request.method == "HEAD" else request.method
     if (method, path) not in CLIENT_ROUTES:
         return f"a client token does not open {request.method} {request.path}"
-    named = [name.strip() for name in request.headers.getall(SCENARIO_HEADER, ())]
+    named = [decode_header_value(name).strip() for name in request.headers.getall(SCENARIO_HEADER, ())]
     if len(named) > 1:
         return f"a client token takes one {SCENARIO_HEADER} header"
     if "scenario" in request.match_info:
@@ -643,18 +663,17 @@ def scoped_credential_caller(
     so a custom authorizer can never bypass or widen a client token either.
     """
     presented = presented_credential(request)
-    if presented is not None and accepted and constant_time_match(token_digest(presented), accepted):
-        # A configured service token is no scoped credential, whatever its prefix: the authorizer judges it.
-        signed = None
-    else:
-        signed = presented
+    presented_digest = credential_digest(presented) if presented is not None and accepted else None
+    # A configured service token is no scoped credential, whatever its prefix: the authorizer judges it.
+    signed = None if presented_digest is not None and constant_time_match(presented_digest, accepted) else presented
     if (
         signed is not None
         and accepted
         and evaluation_accepted
         and request.method == "POST"
         and EVALUATION_ROUTES.match(request.rel_url.raw_path) is not None
-        and constant_time_match(token_digest(signed), evaluation_accepted)
+        and (signed_digest := credential_digest(signed)) is not None
+        and constant_time_match(signed_digest, evaluation_accepted)
     ):
         return Caller(principal="evaluation", admin=False)
     if signed is not None and signed.startswith(ROUND_TOKEN_PREFIX):
@@ -695,8 +714,8 @@ def request_authorized(
     """
     credential = presented_credential(request)
     if credential is not None and accepted:
-        presented = token_digest(credential)
-        if constant_time_match(presented, accepted):
+        presented = credential_digest(credential)
+        if presented is not None and constant_time_match(presented, accepted):
             if page_key_opens(request, accepted):
                 return Caller(principal="page", admin=False)
             if download_signature_opens(request, accepted):
@@ -754,8 +773,8 @@ class BearerTokenAuthorizer(RequestAuthorizer):
             # tokens, so an authorizer with none admits no request here instead of turning authentication off.
             credential = presented_credential(request)
             if credential is not None:
-                presented = token_digest(credential)
-                if constant_time_match(presented, self.accepted):
+                presented = credential_digest(credential)
+                if presented is not None and constant_time_match(presented, self.accepted):
                     request[TOKEN_DIGEST] = presented
                     return Caller(principal="service", admin=True)
             raise RequestStatusError("invalid service token", code="unauthenticated", status=401)
@@ -925,6 +944,7 @@ def create_authentication_middleware(
 
 
 __all__ = [
+    "APP_AUTH_ENABLED",
     "CALLER",
     "EVALUATION_ROUTES",
     "MAX_DOWNLOAD_URL_SECONDS",

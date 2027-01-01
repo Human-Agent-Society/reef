@@ -237,7 +237,7 @@ class TrainingCommits:
             # (``reef.train.service.worker.discard_ended_content``), so a failure here loses nothing.
             try:
                 repository.backend.contents.discard(content)
-            except ArtifactError:
+            except (ArtifactError, OSError):
                 logger.warning("scenario %s: could not discard the stored content %s", self.commits.name, content)
 
     def synchronize_checkpoint(self, *, read_head: bool = False) -> None:
@@ -249,7 +249,7 @@ class TrainingCommits:
         except ArtifactConflictError as exc:
             self.commits.record_head_sync(ArtifactHeadSync("conflict", str(exc)))
             raise
-        except ArtifactPublicationError as exc:
+        except (ArtifactPublicationError, OSError) as exc:
             self.commits.record_head_sync(ArtifactHeadSync("pending", str(exc)))
             raise
         else:
@@ -285,7 +285,7 @@ class TrainingCommits:
             if installed or self.commits.store.durable:
                 # The commit is on file. A failure to move the backend's head shows in commit_status, and the
                 # caller does not repeat a step that succeeded. The next commit synchronizes first and raises.
-                with suppress(ArtifactPublicationError, ArtifactConflictError):
+                with suppress(ArtifactPublicationError, ArtifactConflictError, OSError):
                     self.synchronize_checkpoint(read_head=read_head)
             elif record.activated:
                 # Publication moved the chain tip alone; the snapshot serves now that its record landed.

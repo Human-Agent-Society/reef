@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.control.data_access import DataAccess
+from reef.core.values import finite_json_number, reject_json_constant
 from reef.core.work.data import (
     DATA_SYNC_QUEUE,
     ITEM_KINDS,
@@ -27,7 +28,13 @@ from reef.core.work.data import (
 from reef.protocol.base import require_text
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.images import check_training_image, has_image_content, image_parts
-from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
+from reef.storage.data.items import (
+    ItemNotFoundError,
+    ItemRevisionConflictError,
+    NewItem,
+    StoredItem,
+    check_expected_revisions,
+)
 from reef.storage.data.metadata import ListChange, changed_lists, check_item_id, created_metadata, patched_metadata
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import SET_KEYS, check_expected_instances, held_sets
@@ -62,13 +69,15 @@ SYNC_POLL_SECONDS = 0.05
 
 
 def item_json(item: StoredItem, *, content: bool) -> dict[str, Any]:
-    """An item as JSON: ``{id, sequence, digest, metadata}``, and ``content`` when asked (null for a task)."""
+    """An item as JSON: ``{id, sequence, digest, metadata, metadata_revision}``, and ``content`` when asked (null for
+    a task)."""
     metadata = dict(item.metadata)
     value: dict[str, Any] = {
         "id": item.item_id,
         "sequence": item.sequence,
         "digest": item.digest,
         "metadata": metadata,
+        "metadata_revision": item.metadata_revision,
     }
     if content:
         value["content"] = None if item.content is None else dict(item.content)
@@ -186,7 +195,7 @@ def jsonl_trajectories(texts: Iterable[tuple[str, Iterable[str]]]) -> Iterator[t
             if not line.strip():
                 continue
             try:
-                document = json.loads(line)
+                document = json.loads(line, parse_float=finite_json_number, parse_constant=reject_json_constant)
                 TrajectorySample(document)
                 item_id = check_item_id(document.get("session_id"))
             except (ValueError, TypeError, AttributeError) as exc:
@@ -412,17 +421,20 @@ def group_items(
     }
 
 
-def read_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
+def read_item(data: DataAccess, owner: str, item_id: str, *, reference: bool = False) -> dict[str, Any]:
     """One item of ``owner`` with its content; ``ItemNotFoundError`` for an unknown ID."""
-    item = data.require_store().read(owner, item_id)
+    store = data.require_store()
+    item = store.read_reference(owner, item_id) if reference else store.read(owner, item_id)
     if item is None:
         raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
     return {"owner": owner, **item_json(item, content=True)}
 
 
 def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
-    """Apply ``{"ids": [...], "patch": {...}, "wait": bool}``, one JSON merge patch on each item's metadata; return
-    the items. ``wait`` is optional, true by default, and is as in ``sync_touched``.
+    """Apply ``{"ids": [...], "patch": {...}, "wait": bool, "expected_revisions": {...}}``, one JSON merge patch on
+    each item's metadata; return the items. ``wait`` is optional, true by default, and is as in ``sync_touched``.
+    ``expected_revisions`` is optional (RFC #3475): when present, each named item's current ``metadata_revision`` must
+    match or the whole batch fails with ``ItemRevisionConflictError`` (HTTP 412).
 
     The scenarios that the patch adds to an item, or moves to another split, are checked first. Each scenario named in
     ``patch["scenarios"]``, each scenario whose use of an item changes, and each scenario that holds a set named in
@@ -432,19 +444,27 @@ def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
     check_owner(owner)
     ids, patch, wait = body.get("ids"), body.get("patch"), body.get("wait", True)
     if (
-        body.keys() - {"wait"} != {"ids", "patch"}
+        body.keys() - {"wait", "expected_revisions"} != {"ids", "patch"}
         or not isinstance(ids, list)
         or not isinstance(patch, Mapping)
         or not isinstance(wait, bool)
     ):
         raise ValueError(
-            "the body holds only 'ids', an array of item IDs, 'patch', a JSON merge patch, and an optional 'wait', "
-            "a boolean"
+            "the body holds only 'ids', an array of item IDs, 'patch', a JSON merge patch, and optional 'wait' "
+            "and 'expected_revisions'"
         )
     if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
         raise ValueError(f"an update names 1 to {MAX_QUERY_LIMIT} items")
+    item_ids = validated_item_ids(ids)
+    expected_revisions = (
+        check_expected_revisions(item_ids, body["expected_revisions"]) if "expected_revisions" in body else None
+    )
     store = data.require_store()
-    current = touched_items(store, owner, ids)
+    current = (
+        touched_items(store, owner, item_ids, expected_revisions=expected_revisions)
+        if expected_revisions is not None
+        else touched_items(store, owner, item_ids)
+    )
     uses: dict[str, list[Use]] = {}
     preview: list[StoredItem] = []
     for item in current:
@@ -470,7 +490,11 @@ def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
     # Look up holders before writing so a lookup failure leaves the write unapplied, and union any extra transition
     # observed in the committed rows.
     touched = changed_use_scenarios(store, owner, current, preview, named_sets, named_scenarios)
-    updated = store.update(owner, ids, patch)
+    # A store plugin whose update lacks the keyword still serves an unconditional update.
+    if expected_revisions is not None:
+        updated = store.update(owner, item_ids, patch, expected_revisions=expected_revisions)
+    else:
+        updated = store.update(owner, item_ids, patch)
     written = {item.item_id: item for item in updated}
     if any(
         item.scenarios != written[item.item_id].scenarios
@@ -483,9 +507,10 @@ def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
 
 
 def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
-    """Apply ``{"ids": [...], "lists": {key: {add, remove}}, "wait": bool}``: add values to the list under each key
-    of each item's metadata, and remove values from it, in one transaction (``DataStore.update_lists``, RFC #1843);
-    return the items. ``wait`` is optional, true by default, and is as in ``sync_touched``.
+    """Apply ``{"ids": [...], "lists": {key: {add, remove}}, "wait": bool, "expected_revisions": {...}}``: add values
+    to the list under each key of each item's metadata, and remove values from it, in one transaction
+    (``DataStore.update_lists``, RFC #1843); return the items. ``wait`` is optional, true by default, and is as in
+    ``sync_touched``. ``expected_revisions`` is optional (RFC #3475), checked atomically as in ``update_items``.
 
     Each value of ``lists`` is a ``ListChange`` (``ListChange.from_json``). The other keys of the metadata stay. Only
     the scenarios whose uses the write changes sync (``changed_use_scenarios``), as after ``update_items``. Raise
@@ -495,7 +520,7 @@ def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> 
     check_owner(owner)
     ids, lists, wait = body.get("ids"), body.get("lists"), body.get("wait", True)
     if (
-        body.keys() - {"wait"} != {"ids", "lists"}
+        body.keys() - {"wait", "expected_revisions"} != {"ids", "lists"}
         or not isinstance(ids, list)
         or not isinstance(lists, Mapping)
         or not lists
@@ -503,13 +528,21 @@ def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> 
     ):
         raise ValueError(
             "the body holds only 'ids', an array of item IDs, 'lists', an object from metadata key to {add, remove}, "
-            "and an optional 'wait', a boolean"
+            "and optional 'wait' and 'expected_revisions'"
         )
     if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
         raise ValueError(f"an update names 1 to {MAX_QUERY_LIMIT} items")
+    item_ids = validated_item_ids(ids)
+    expected_revisions = (
+        check_expected_revisions(item_ids, body["expected_revisions"]) if "expected_revisions" in body else None
+    )
     changes = {key: ListChange.from_json(change) for key, change in lists.items()}
     store = data.require_store()
-    current = touched_items(store, owner, ids)
+    current = (
+        touched_items(store, owner, item_ids, expected_revisions=expected_revisions)
+        if expected_revisions is not None
+        else touched_items(store, owner, item_ids)
+    )
     for item in current:
         # Refuse a change that gives metadata that a change may not give before the write.
         patched_metadata(item.metadata, changed_lists(item.metadata, changes))
@@ -518,7 +551,11 @@ def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> 
     named = {
         set_kind: {*changes[key].added, *changes[key].removed} for set_kind, key in SET_KEYS.items() if key in changes
     }
-    updated = store.update_lists(owner, ids, changes)
+    # A store plugin whose update_lists lacks the keyword still serves an unconditional update.
+    if expected_revisions is not None:
+        updated = store.update_lists(owner, item_ids, changes, expected_revisions=expected_revisions)
+    else:
+        updated = store.update_lists(owner, item_ids, changes)
     touched = changed_use_scenarios(store, owner, current, updated, named)
     synced = sync_touched(data, owner, touched, wait=wait)
     return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
@@ -570,7 +607,8 @@ def delete_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
     items = touched_items(store, owner, [item_id])
     check_deletes(data, owner, items)
     touched = using_scenarios(store, owner, [item.metadata for item in items])
-    deleted = store.delete(owner, item_id)
+    policy = store.deleted_items.lifecycle
+    deleted = bool(policy.archive(owner, [item_id])) if policy else store.delete(owner, item_id)
     # A delete that another delete overlapped still syncs the scenarios that it read: the other one can end before its
     # sync.
     synced = sync_touched(data, owner, touched)
@@ -599,7 +637,9 @@ def delete_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
     # which another writer can have changed.
     touched = using_scenarios(store, owner, [item.metadata for item in items])
     try:
-        deleted = store.delete_many(owner, [item.item_id for item in items])
+        policy = store.deleted_items.lifecycle
+        remove = policy.archive if policy else store.delete_many
+        deleted = remove(owner, [item.item_id for item in items])
     except ItemNotFoundError:
         # Another write deleted or replaced an item since the read, and this one deleted nothing. That write can end
         # before its sync, so sync the scenarios that the read found.
@@ -622,15 +662,31 @@ def check_deletes(data: DataAccess, owner: str, items: Iterable[StoredItem]) -> 
             )
 
 
-def touched_items(store: DataStore, owner: str, ids: Sequence[object]) -> list[StoredItem]:
-    """The stored items of ``ids``, without content, each once, in the order given, from one read; ``ValueError``
-    for a bad ID, ``ItemNotFoundError`` if unknown."""
-    # The check comes before the removal of repeated IDs, which hashes each ID.
+def validated_item_ids(ids: Sequence[object]) -> list[str]:
+    """Return distinct non-empty item IDs in their first-seen order; raise ``ValueError`` for any other value."""
     item_ids = [item_id for item_id in ids if isinstance(item_id, str) and item_id]
     if len(item_ids) != len(ids):
         raise ValueError("an item ID is a non-empty string")
-    item_ids = list(dict.fromkeys(item_ids))
+    return list(dict.fromkeys(item_ids))
+
+
+def touched_items(
+    store: DataStore,
+    owner: str,
+    ids: Sequence[object],
+    *,
+    expected_revisions: Mapping[str, int] | None = None,
+) -> list[StoredItem]:
+    """The stored items of ``ids``, without content, each once, in the order given, from one read; ``ValueError``
+    for a bad ID, ``ItemRevisionConflictError`` if an item in ``expected_revisions`` is unknown, ``ItemNotFoundError``
+    for another unknown ID."""
+    # The check comes before the removal of repeated IDs, which hashes each ID.
+    item_ids = validated_item_ids(ids)
     found = {item.item_id: item for item in store.read_many(owner, item_ids, content=False)}
+    if expected_revisions is not None:
+        for item_id in expected_revisions:
+            if item_id not in found:
+                raise ItemRevisionConflictError(f"{owner!r} stores no item {item_id!r}")
     missing = [item_id for item_id in item_ids if item_id not in found]
     if missing:
         raise ItemNotFoundError(f"{owner!r} stores no item {missing[0]!r}")

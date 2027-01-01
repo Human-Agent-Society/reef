@@ -332,6 +332,12 @@ Changes the metadata of items with a JSON merge patch (RFC 7386), for all items 
    ``wait`` : boolean : true
        ``true`` waits up to 30 seconds for the syncs. ``false`` answers at once, and the syncs run later.
 
+   ``expected_revisions`` : object : none
+       Optional map from item IDs in ``ids`` to their expected positive integer ``metadata_revision``. Reef checks
+       every named item under its row lock and rejects the whole batch with 412 (``precondition_failed``) if any
+       checked item is absent or has a different revision. Without the key, Reef checks nothing; ``null`` or ``{}`` is
+       refused with 400.
+
 **Response:** 200:
 
 .. container:: config
@@ -340,7 +346,8 @@ Changes the metadata of items with a JSON merge patch (RFC 7386), for all items 
        The owner.
 
    ``items`` : list
-       The changed items, without content.
+       The changed items, without content. Each item whose metadata changed includes its incremented
+       ``metadata_revision``. A no-op update preserves it.
 
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
@@ -351,9 +358,12 @@ Changes the metadata of items with a JSON merge patch (RFC 7386), for all items 
 
    400
        A change of ``kind``, ``owner``, ``origin``, ``evaluation_id`` or a set ``artifact_id``, removal of the origin
-       scenario, or an assignment that the scenario cannot train on.
+       scenario, an assignment that the scenario cannot train on, or an invalid ``expected_revisions``.
    404
-       An unknown ID.
+       An unknown ID (when that ID is not checked by ``expected_revisions``).
+   412
+       An item named in ``expected_revisions`` is absent or has a different ``metadata_revision``
+       (``precondition_failed``). Reef writes nothing. Read the items again before sending another update.
 
 **Example:**
 
@@ -408,6 +418,10 @@ keep both changes.
    ``wait`` : boolean : true
        ``true`` waits up to 30 seconds for the syncs. ``false`` answers at once, and the syncs run later.
 
+   ``expected_revisions`` : object : none
+       Optional map from item IDs in ``ids`` to their expected positive integer ``metadata_revision``, checked
+       atomically as in `Change item metadata`_.
+
 **Response:** 200:
 
 .. container:: config
@@ -416,7 +430,8 @@ keep both changes.
        The owner.
 
    ``items`` : list
-       The items, without content.
+       The items, without content. Each item whose metadata changed includes its incremented ``metadata_revision``.
+       A no-op update preserves it.
 
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
@@ -426,10 +441,14 @@ keep both changes.
 .. container:: errors
 
    400
-       A key whose value is not a list, such as ``scenarios``, or a value in both ``add`` and ``remove``. Or a result
-       that a metadata change may not give, such as ``benchmarks`` on an item that is not a task.
+       A key whose value is not a list, such as ``scenarios``, a value in both ``add`` and ``remove``, an invalid
+       ``expected_revisions``, or a result that a metadata change may not give, such as ``benchmarks`` on an item that
+       is not a task.
    404
-       An unknown ID.
+       An unknown ID (when that ID is not checked by ``expected_revisions``).
+   412
+       An item named in ``expected_revisions`` is absent or has a different ``metadata_revision``
+       (``precondition_failed``). Reef writes nothing.
 
 The example puts a task in the benchmark ``math-hard`` and keeps its other benchmarks:
 
@@ -1449,6 +1468,11 @@ Makes a scenario use the tasks of a benchmark in one split.
    ``via`` : string or null
        Always null for a direct hold.
 
+   ``generation`` : string or null
+       Opaque incarnation token of the direct hold. Also returned in the ``ETag`` response header as
+       ``"<generation>"``. Re-holding an already held set keeps the existing generation; releasing and holding again
+       issues a new one.
+
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
 
@@ -1492,7 +1516,8 @@ End a benchmark hold
 
 Ends the hold of a benchmark in one split.
 
-**Request:** no body. Query parameter:
+**Request:** no body. Optional header ``If-Match`` carrying the strong quoted ``"<generation>"`` validator from
+``ETag`` or ``generation`` of the hold. Query parameter:
 
 .. container:: config
 
@@ -1507,7 +1532,7 @@ Ends the hold of a benchmark in one split.
        What names the hold.
 
    ``released`` : boolean
-       False when the scenario held no such set.
+       False when the scenario held no such set on an unconditional release.
 
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
@@ -1517,7 +1542,10 @@ Ends the hold of a benchmark in one split.
 .. container:: errors
 
    400
-       No ``split``, or another one.
+       No ``split``, another ``split``, or a malformed or duplicate ``If-Match`` header.
+   412
+       ``If-Match`` is supplied and the hold is absent or has a different ``generation`` (``precondition_failed``).
+       Reef leaves the hold unchanged.
 
 **Example:**
 
@@ -1598,6 +1626,10 @@ Makes a scenario train on the trajectories of a set. The deployment must train w
    ``via`` : string or null
        Always null.
 
+   ``generation`` : string or null
+       Opaque incarnation token of the direct hold. Also returned in the ``ETag`` response header as
+       ``"<generation>"``.
+
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
 
@@ -1636,7 +1668,8 @@ End a trajectory set hold
 
 Ends the hold of a trajectory set.
 
-**Request:** no body. Query parameter:
+**Request:** no body. Optional header ``If-Match`` carrying the strong quoted ``"<generation>"`` validator. Query
+parameter:
 
 .. container:: config
 
@@ -1651,7 +1684,7 @@ Ends the hold of a trajectory set.
        What names the hold.
 
    ``released`` : boolean
-       False when the scenario held no such set.
+       False when the scenario held no such set on an unconditional release.
 
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
@@ -1661,7 +1694,10 @@ Ends the hold of a trajectory set.
 .. container:: errors
 
    400
-       Another ``split``.
+       Another ``split``, or a malformed or duplicate ``If-Match`` header.
+   412
+       ``If-Match`` is supplied and the hold is absent or has a different ``generation`` (``precondition_failed``).
+       Reef leaves the hold unchanged.
 
 **Example:**
 
@@ -1740,6 +1776,10 @@ to the collection or to a collection that it contains.
    ``via`` : string or null
        Always null.
 
+   ``generation`` : string or null
+       Opaque incarnation token of the direct hold. Also returned in the ``ETag`` response header as
+       ``"<generation>"``.
+
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
 
@@ -1779,7 +1819,8 @@ End a collection hold
 Ends a collection's hold in one split. The scenario keeps a benchmark that it also holds directly or through another
 collection.
 
-**Request:** no body. Query parameter:
+**Request:** no body. Optional header ``If-Match`` carrying the strong quoted ``"<generation>"`` validator. Query
+parameter:
 
 .. container:: config
 
@@ -1794,7 +1835,7 @@ collection.
        What names the hold.
 
    ``released`` : boolean
-       False when the scenario held no such collection.
+       False when the scenario held no such collection on an unconditional release.
 
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
@@ -1804,7 +1845,10 @@ collection.
 .. container:: errors
 
    400
-       No ``split``, or another one.
+       No ``split``, another ``split``, or a malformed or duplicate ``If-Match`` header.
+   412
+       ``If-Match`` is supplied and the hold is absent or has a different ``generation`` (``precondition_failed``).
+       Reef leaves the hold unchanged.
 
 **Example:**
 
@@ -1857,6 +1901,9 @@ scenarios a change to the set reaches, or whether a scenario still uses it.
        Null for a direct hold. For a benchmark, each collection hold that gives the benchmark is one more hold with
        the held collection as ``via``, including a benchmark of a nested collection. A scenario that holds a benchmark
        in two ways has two holds. A collection lists only its own holds, not holds of a collection that contains it.
+
+   ``generation`` : string or null
+       Opaque incarnation token for a direct hold (``via`` is null), or null for a collection-derived hold.
 
 **Errors:**
 

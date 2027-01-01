@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from reef.core.http.data import task_incarnation, task_response, utc_time
+from reef.core.http.resources import RESOURCES
 from reef.core.work.queue import NewWork, WorkItem
 from reef.data import client_reads
 from reef.data.client import RemoteWorkQueue
@@ -656,6 +657,13 @@ def test_a_response_without_has_more_is_one_final_page():
         ("data_sync", ["data_sync"], "/data/syncs", "operations", ["sync"]),
         ("harness_sync", ["harness_sync"], "/harness/imports", "operations", ["import"]),
         ("recipe_rounds", ["recipe_round"], "/recipes/rounds", "operations", ["run"]),
+        (
+            "recipe_rounds",
+            ["recipe_round_isolated", "recipe_round"],
+            "/recipes/rounds",
+            "operations",
+            ["run_isolated", "run"],
+        ),
         ("scenario_deletes", ["scenario_delete"], "/scenarios/deletions", "operations", ["delete"]),
     ],
 )
@@ -682,6 +690,16 @@ def test_claims_name_domain_resources_and_business_operations(queue_name, kinds,
             },
         )
     ]
+
+
+def test_the_default_operation_of_a_collection_is_not_sent():
+    """A data service of a release that knew one operation refuses a body that names it."""
+    rounds = RESOURCES["recipe_rounds"]
+    fields = {"item_id": "item", "serial_key": None, "available_at": None, "max_attempts": 3}
+    ordinary = rounds.submission("recipe_round", "s", {"round": 0}, **fields)
+    assert ordinary == {"round": 0, "scenario": "s", "round_id": "item", "max_attempts": 3}
+    isolated = rounds.submission("recipe_round_isolated", "s", {"round": 0}, **fields)
+    assert isolated == {**ordinary, "operation": "run_isolated"}
 
 
 def test_remote_take_and_fail_forward_fair_group_and_retry_options():
@@ -1049,3 +1067,62 @@ def test_read_changes_falls_back_when_server_rejects_payload_field():
         {"after_sequence": 0, "limit": 200},
         {"after_sequence": 0, "limit": 200},
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw_error", "expected"),
+    [
+        ("", "no message"),
+        ("   \n\t", "no message"),
+        ("Stderr: None. ", "Stderr: None."),
+        ("bad\x00record", "bad\\x00record"),
+        ("caf\udce9", "caf\\udce9"),
+    ],
+)
+def test_remote_work_queue_sanitizes_failure_text_before_sending(raw_error, expected):
+    sent: dict[str, dict[str, object]] = {}
+    base = queued_item(1)
+    leased = replace(
+        base,
+        state="assigned",
+        worker_id="worker-1",
+        attempt_count=1,
+        lease_expires_at=time.time() + 60.0,
+    )
+    leased_response = {
+        **task_response(leased),
+        "lease": {"incarnation": task_incarnation(leased), "attempt": 1, "worker_id": "worker-1", "token": "tok-1"},
+    }
+    failed = replace(base, state="failed", error=expected, ended_at=10.0)
+    requeued = replace(base, state="queued", error=expected, attempt_count=1, stopped_attempt_count=1)
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=task_response(base))
+        body = json.loads(request.content)
+        action = request.url.path.rsplit("/", 1)[-1]
+        sent[action] = body
+        if action in ("fail", "cancel", "failure-annotation"):
+            return httpx.Response(200, json=task_response(failed))
+        if action == "release":
+            return httpx.Response(200, json=task_response(requeued))
+        if action == "cancel-batch":
+            return httpx.Response(200, json={"count": 1})
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    with remote_queue(respond) as queue:
+        claimed = queue.response_item(leased_response)
+        assert queue.fail(claimed.queue, claimed.id, "worker-1", raw_error, retryable=False, claim=claimed).error == (
+            expected
+        )
+        assert queue.give_back(claimed.queue, claimed.id, "worker-1", error=raw_error, claim=claimed).error == expected
+        assert queue.cancel(base.queue, base.id, raw_error).error == expected
+        assert queue.cancel_items(base.queue, [base.id], raw_error) == 1
+        assert queue.relabel_failed(base.queue, base.id, raw_error, {"note": "x"}).error == expected
+
+    assert sent["fail"]["error"]["message"] == expected
+    assert sent["release"]["error"] == expected
+    assert sent["cancel"]["reason"] == expected
+    assert sent["cancel-batch"]["reason"] == expected
+    assert sent["failure-annotation"]["error"] == expected

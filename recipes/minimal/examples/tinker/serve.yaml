@@ -21,6 +21,8 @@ training:
     state-dir: ${REEF_MINIMAL_STATE_DIR:?}/tinker
     # One optimizer step trains the four runs of a job.
     batch-size: 4
+    # Match the clients' request option so training re-renders without thinking on Qwen3 models.
+    chat-template-kwargs: {enable_thinking: false}
 storage:
   artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
   artifact-work-dir: ${REEF_MINIMAL_STATE_DIR:?}/artifact-work

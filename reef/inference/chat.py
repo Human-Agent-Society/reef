@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import threading
 import time
 import uuid
@@ -26,9 +25,13 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import jinja2
+
+from reef.core.chat_requests import prompt_text_parts
 from reef.core.errors import UpstreamStatusError
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
+from reef.core.trajectory.rendering import normalize_messages_for_template
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
@@ -39,7 +42,7 @@ from reef.inference.types import (
     InferenceStream,
     parse_full_weight_name,
 )
-from reef.protocol.base import JsonValue
+from reef.protocol.base import JsonValue, finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +94,33 @@ def requests_logprobs(request: Mapping[str, Any]) -> bool:
         return False
     top_logprobs = request.get("top_logprobs")
     return isinstance(top_logprobs, int) and not isinstance(top_logprobs, bool) and top_logprobs > 0
+
+
+def response_json_schema(request: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The JSON schema that ``request``'s ``response_format`` asks the engine to hold the reply to, or None.
+
+    Returns None when the request sets no response format or asks for plain text. ``json_object`` asks for any object. Raises ``ValueError`` naming
+    ``response_format`` for an unsupported or malformed format.
+    """
+    response_format = request.get("response_format")
+    if response_format is None:
+        return None
+    if not isinstance(response_format, Mapping):
+        raise ValueError("response_format must be an object")
+    kind = response_format.get("type")
+    if kind == "text":
+        return None
+    if kind == "json_object":
+        return {"type": "object"}
+    if kind != "json_schema":
+        raise ValueError(f"response_format type {kind!r} is not supported; json_object and json_schema are")
+    shape = response_format.get("json_schema")
+    if not isinstance(shape, Mapping):
+        raise ValueError("response_format.json_schema must be an object")
+    schema = shape.get("schema")
+    if not isinstance(schema, Mapping):
+        raise ValueError("response_format.json_schema.schema must be an object")
+    return schema
 
 
 def engine_request_id(meta: Mapping[str, Any]) -> str | None:
@@ -364,6 +394,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         request = anthropic_request(payload) if anthropic else dict(payload)
         if request.get("n", 1) != 1:
             raise ValueError("token-native chat requires n=1")
+        refused_choice = refused_tool_choice(request)
+        if refused_choice is not None:
+            raise ValueError(refused_choice)
         return ChatCall(
             anthropic=anthropic,
             payload=payload,
@@ -388,8 +421,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             self.closing_tag_warning.check(
                 text, pre_opened=pre_opened, request_id=engine_request_id(captured.public_meta) or response_id
             )
-        # Tool parsing must not hide an engine abort from the service's abort check.
-        if parsed_tool_calls and captured.finish_reason != "abort":
+        # ``tool_calls`` replaces ``stop`` only: a tool parser also reads a call that the token limit cut short,
+        # and the client must see ``length`` for that reply instead of running half of a call. As the serving
+        # engines do (SGLang's ``serving_chat``, vLLM's ``resolve_finish_reason``), an engine abort keeps its own
+        # reason too, so tool parsing does not hide it from the service's abort check.
+        if parsed_tool_calls and captured.finish_reason == "stop":
             finish_reason = "tool_calls"
         else:
             finish_reason = captured.finish_reason
@@ -461,6 +497,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         chat_id: str,
         message_id: str,
         created: int,
+        *,
+        engine_finish_reason: str | None = None,
     ) -> tuple[dict[str, Any], list[bytes]]:
         """Reconcile the canonical response with what streamed; return the record and closing frames.
 
@@ -468,8 +506,15 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         then raised: the stream ends without its terminal event."""
         response["id"] = chat_id
         response["created"] = created
+        choice = response["choices"][0]
         try:
-            frames = relay.reconcile(response["choices"][0]["message"])
+            # A reply the engine cut inside its output may have announced a tool call its whole-text parse
+            # keeps no closed call for, even after an earlier closed call rewrote the public finish_reason
+            # to ``tool_calls``. Prefer the engine's original finish reason when deciding whether that is an error.
+            frames = relay.reconcile(
+                choice["message"],
+                finish_reason=engine_finish_reason or choice.get("finish_reason") or "stop",
+            )
         except ValueError as exc:
             logger.warning(
                 "the stream %s (engine request %s) does not reconcile with its completed response: %s",
@@ -560,17 +605,14 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("chat training requests require a non-empty messages list")
-        if any(
-            not isinstance(message, Mapping)
-            or not isinstance(message.get("role"), str)
-            or (message.get("content") is not None and not isinstance(message.get("content"), str))
-            for message in messages
-        ):
-            raise ValueError("exact chat capture currently requires text-only message content")
         template_kwargs = template_kwargs_of(payload.get("chat_template_kwargs"), "chat_template_kwargs")
         template_messages = self._template_messages(messages)
         tools = self._request_tools(payload)
         render_kwargs = {**self._chat_template_kwargs, **template_kwargs}
+        if payload.get("reasoning_effort") == "none" and "enable_thinking" not in template_kwargs:
+            # Messages thinking disabled and Chat Completions/Responses reasoning effort none turn thinking off
+            # for a hybrid reasoning template that does not open an empty think block itself.
+            render_kwargs["enable_thinking"] = False
         if tools is not None and payload.get("tool_choice") != "none":
             render_kwargs["tools"] = tools
         self.load_tokenizers()
@@ -579,12 +621,19 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         if encoder is not None and not shapes_only_text(tokenizer.apply_chat_template, render_kwargs):
             encoder = None
         with self.tokenizer_lock:
-            rendered = tokenizer.apply_chat_template(
-                template_messages,
-                tokenize=encoder is None,
-                add_generation_prompt=True,
-                **render_kwargs,
-            )
+            try:
+                rendered = tokenizer.apply_chat_template(
+                    template_messages,
+                    tokenize=encoder is None,
+                    add_generation_prompt=True,
+                    **render_kwargs,
+                )
+            except jinja2.TemplateSyntaxError:
+                raise  # The deployed template is broken, which no change of the messages repairs.
+            except jinja2.TemplateError as exc:
+                # A template that refuses the messages raises, as the transformers one does: the caller's messages are
+                # the fault, so the reason of the template goes to the caller as a 400.
+                raise ValueError(f"the model's chat template refuses these messages: {exc}") from exc
         if encoder is not None:
             # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
             prompt_ids = encoder.encode(rendered)
@@ -623,28 +672,25 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     @staticmethod
     def _template_messages(messages: list[Any]) -> list[dict[str, Any]]:
+        """The request's messages as the chat template takes them: ``content`` of text parts as one string, and
+        tool-call arguments as objects. ``ValueError``: a message is not an object with a string role, or its
+        content holds anything but text."""
         normalized: list[dict[str, Any]] = []
         for message in messages:
+            if not isinstance(message, Mapping) or not isinstance(message.get("role"), str):
+                raise ValueError("each message must be an object with a string role")
             entry = dict(message)
+            if "content" in entry:
+                entry["content"] = text_only_content(entry["content"])
             tool_calls = entry.get("tool_calls")
             if isinstance(tool_calls, list):
-                normalized_calls = []
                 for call in tool_calls:
                     if not isinstance(call, Mapping) or not isinstance(call.get("function"), Mapping):
                         raise ValueError("assistant tool_calls must contain function objects")
-                    normalized_call = dict(call)
-                    function = dict(call["function"])
-                    arguments = function.get("arguments")
-                    if isinstance(arguments, str):
-                        try:
-                            function["arguments"] = json.loads(arguments)
-                        except json.JSONDecodeError as exc:
-                            raise ValueError("assistant tool-call arguments must be valid JSON") from exc
-                    normalized_call["function"] = function
-                    normalized_calls.append(normalized_call)
-                entry["tool_calls"] = normalized_calls
+            elif tool_calls:
+                raise ValueError("assistant tool_calls must contain function objects")
             normalized.append(entry)
-        return normalized
+        return normalize_messages_for_template(normalized, strict_arguments=True)
 
     def reasoning_is_pre_opened(self, prompt_ids: list[int]) -> bool:
         """Whether the reply to the rendered prompt ``prompt_ids`` starts in reasoning.
@@ -738,6 +784,37 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return values
 
 
+def refused_tool_choice(request: Mapping[str, Any]) -> str | None:
+    """Why a request's ``tool_choice`` cannot be served by a token-native engine, or None when it can.
+
+    The engine's own generate route takes no tool choice, so nothing holds its reply to the tool that ``tool_choice``
+    requires: a request would reach the engine as if the choice were ``auto`` and the client would get text with a
+    200. ``"auto"``, ``"none"`` and an absent choice leave the model free and are served; ``"required"``, a named
+    function and any other shape of the field are refused, with a message that names the field.
+    """
+    choice = request.get("tool_choice")
+    if choice is None or choice in ("auto", "none"):
+        return None
+    return (
+        "token-native chat serves tool_choice 'auto' or 'none' only: this engine's generate route takes no tool "
+        f"choice, so {choice!r} would be dropped. Send 'auto' and let the model choose, or omit tool_choice"
+    )
+
+
+def text_only_content(content: JsonValue) -> str | None:
+    """``content`` of a message as one string, when it is text alone.
+
+    A string stays as it is and None stays None. A non-empty list of text parts becomes one string, with the parts
+    joined by a line break as ``chat_messages`` joins them. Anything else, such as a part that holds an image, is
+    refused because the sample could not be captured exactly."""
+    if content is None or isinstance(content, str):
+        return content
+    text = prompt_text_parts(content)
+    if text is not None:
+        return text
+    raise ValueError("exact chat capture currently requires text-only message content")
+
+
 def integer_tokens(value: Any, label: str) -> list[int]:
     """Validate a non-empty list of token ids."""
     if (
@@ -752,9 +829,10 @@ def integer_tokens(value: Any, label: str) -> list[int]:
 
 def finite_log_prob(value: Any, label: str) -> float:
     """Validate one rollout log probability."""
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(float(value)):
+    number = finite_float(value)
+    if number is None:
         raise ValueError(f"{label} must be a finite number")
-    return float(value)
+    return number
 
 
 def normalize_finish_reason(value: Any) -> str:
@@ -767,12 +845,27 @@ def normalize_finish_reason(value: Any) -> str:
     return "stop"
 
 
-def positive_max_tokens(request: Mapping[str, Any], defaults: Mapping[str, Any], default_key: str) -> int:
-    """The completion budget from the OpenAI fields, else the handler defaults, else 512."""
-    value = request.get(
-        "max_completion_tokens",
-        request.get("max_tokens", request.get("max_new_tokens", defaults.get(default_key, 512))),
+def positive_max_tokens(request: Mapping[str, Any], defaults: Mapping[str, Any], default_key: str) -> int | None:
+    """The completion budget from the OpenAI fields or the handler defaults, or None when none is set.
+
+    Checks ``max_completion_tokens``, ``max_tokens``, ``max_new_tokens``, and ``defaults[default_key]`` in
+    order, treating ``None`` as unset. Raises ``ValueError`` when the chosen value is not a positive integer.
+    """
+    value = next(
+        (
+            candidate
+            for candidate in (
+                request.get("max_completion_tokens"),
+                request.get("max_tokens"),
+                request.get("max_new_tokens"),
+                defaults.get(default_key),
+            )
+            if candidate is not None
+        ),
+        None,
     )
+    if value is None:
+        return None
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValueError("max_completion_tokens must be a positive integer")
     return value
@@ -790,6 +883,9 @@ __all__ = [
     "integer_tokens",
     "normalize_finish_reason",
     "positive_max_tokens",
+    "refused_tool_choice",
     "requests_logprobs",
+    "response_json_schema",
     "stream_ids",
+    "text_only_content",
 ]

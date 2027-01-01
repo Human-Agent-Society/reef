@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.recipe_sources import tar_gz
 
 from reef.config.parsing import service_config_from_mapping
@@ -60,10 +64,11 @@ def deployment(tmp_path: Path) -> ServiceSettings:
     )
 
 
-def directory_source(manifest: bytes = MANIFEST) -> bytes:
-    """A recipe directory with ``manifest`` as ``recipe.yml``, as the tar.gz of a recipe source."""
+def directory_source(manifest: bytes = MANIFEST, files: Mapping[str, bytes] | None = None) -> bytes:
+    """A recipe directory with ``manifest`` as ``recipe.yml`` and also ``files``, as the tar.gz of a recipe source."""
+    dockerfile, script = b"FROM python:3.12-slim\n", b"#!/bin/bash\n"
     return tar_gz(
-        {"recipe.yml": manifest, "environment/Dockerfile": b"FROM python:3.12-slim\n", "src/run.sh": b"#!/bin/bash\n"}
+        {"recipe.yml": manifest, "environment/Dockerfile": dockerfile, "src/run.sh": script, **(files or {})}
     )
 
 
@@ -76,7 +81,12 @@ def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
     source = directory_source()
     digest = source_digest(source)
     # A nested object is open: agent has no key "effort" in the manifest.
-    start = {"source": digest, "config": {"agent": {"model": "glm6", "effort": "low"}}}
+    start = {
+        "source": digest,
+        "config": {"agent": {"model": "glm6", "effort": "low"}},
+        "deadline": 4_000_000_000,
+        "labels": {"started_by": "user-1"},
+    }
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
@@ -91,6 +101,7 @@ def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
             assert first["state"] == "running" and first["source"] == digest
             assert (first["name"], first["version"]) == ("demo", "1")
             assert first["started_at"] > 0 and first["ended_at"] is None
+            assert (first["deadline"], first["labels"]) == (4_000_000_000, {"started_by": "user-1"})
             # The run's config replaces the manifest's config key by key.
             assert first["config"] == {"agent": {"model": "glm6", "effort": "low"}, "lr": 1e-5}
             # One run at a time.
@@ -102,6 +113,7 @@ def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
             assert ended["state"] == "stopped" and ended["ended_at"] >= first["started_at"]
             assert (await client.post(f"{RUNS}/{first['run_id']}/stop", headers=AUTH)).status == 409
             second = await (await client.post(RUNS, headers=AUTH, json={"source": digest})).json()
+            assert (second["deadline"], second["labels"]) == (None, {})
             assert second["run_id"] != first["run_id"] and second["config"] == {
                 "agent": {"model": "glm5.3"},
                 "lr": 1e-5,
@@ -128,8 +140,14 @@ def test_a_recipe_run_that_fails_a_check_is_refused(tmp_path: Path) -> None:
             for files, start, message in (
                 ({"recipe.yml": b"schema: reef.recipe/1\nname: demo\n"}, {}, "src is a mapping"),
                 ({"README.md": b"no manifest"}, {}, "has no recipe.yml"),
-                (None, {"implementation": "recipe"}, "takes source and config"),
+                (None, {"implementation": "recipe"}, "takes source, config, deadline and labels"),
                 (None, {"config": []}, "config of a recipe run is an object"),
+                (None, {"deadline": 1.0}, "deadline of a recipe run is a Unix time in seconds that is still to come"),
+                (None, {"deadline": True}, "deadline of a recipe run is a Unix time"),
+                (None, {"deadline": "2027-01-31T00:00:00Z"}, "deadline of a recipe run is a Unix time"),
+                (None, {"deadline": 1e300}, "deadline of a recipe run is a Unix time"),
+                (None, {"labels": {"Title": "x"}}, "the label name 'Title' is not"),
+                (None, {"labels": ["x"]}, "labels must be an object of strings"),
                 (None, {"source": "not-a-digest"}, "SHA-256"),
                 (None, {"config": {"LR": 1}}, "the recipe takes no config key 'LR'; it takes agent, lr"),
                 (None, {"config": {"b": 1, "a": 2}}, "the recipe takes no config keys 'a', 'b'; it takes agent, lr"),
@@ -181,8 +199,8 @@ def test_one_request_creates_a_scenario_and_starts_a_run_and_a_refused_run_creat
                 ({"source": source_digest(undeclared)}, "does not declare"),
                 ({**start, "config": []}, "config of a recipe run is an object"),
                 ({**start, "config": {"learning_rate": 1}}, "takes no config key 'learning_rate'"),
-                ({**start, "implementation": "recipe"}, "takes source and config"),
-                (None, "is an object with source and config"),
+                ({**start, "implementation": "recipe"}, "takes source, config, deadline and labels"),
+                (None, "is an object with source, config, deadline and labels"),
             ):
                 answer = await client.post("/reef/scenarios", headers=AUTH, json={"name": "a", "recipe_run": refused})
                 assert answer.status == 400 and message in await answer.text()
@@ -288,6 +306,49 @@ def test_a_deployment_that_cannot_run_a_round_refuses_the_start_of_a_run(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("sandbox", [None, {"provider": "e2b", "e2b_template": "reef-recipe-round"}])
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        (
+            directory_source(MANIFEST.replace(b"timeout_sec: 600", b"timeout_sec: 600, secrets: [HF_TOKEN]")),
+            "src.secrets names ['HF_TOKEN']",
+        ),
+        (
+            directory_source(files={"environment/docker-compose.yaml": b"services: {}\n"}),
+            "remove environment/docker-compose.yaml",
+        ),
+    ],
+    ids=["secrets", "compose"],
+)
+def test_a_recipe_that_a_sandbox_of_its_own_cannot_run_does_not_start(
+    tmp_path: Path, sandbox: dict[str, str] | None, source: bytes, reason: str
+) -> None:
+    """Control reads the setting alone: only the evaluation service needs the provider's credentials."""
+    settings = replace(deployment(tmp_path), recipe_round_sandbox=sandbox)
+    app = assembly.build_app(settings, environ={}, components=frozenset({"control", "data"}))
+    # Control queues the rounds of such a deployment for the workers that have these sandboxes.
+    kind = "recipe_round" if sandbox is None else "recipe_round_isolated"
+    assert app[REQUEST_HANDLING_KEY].dispatcher.lifecycle.round_loop.round_kind == kind
+    start = {"source": source_digest(source)}
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "a"})).status == 201
+            await client.put(f"/reef/recipe-sources/{start['source']}", headers=AUTH, data=source)
+            answer = await client.post(RUNS, headers=AUTH, json=start)
+            text = await answer.text()
+            runs = (await (await client.get(RUNS, headers=AUTH)).json())["runs"]
+            if sandbox is None:
+                assert answer.status == 201 and len(runs) == 1, text
+            else:
+                assert answer.status == 400 and runs == [], text
+                assert "sandbox.recipe-rounds" in text and reason in text
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 def test_a_run_start_names_a_source_and_holds_a_directory() -> None:
     directory = RecipeDirectory(RecipeManifest.parse(yaml.safe_load(MANIFEST)), None)
     assert RecipeRunStart("a" * 64, directory).directory is directory
@@ -348,3 +409,29 @@ def test_a_recipe_names_only_objectives_of_the_backend_that_trains_its_target(tm
         read_recipe_directory(source_digest(data), {}, sources, {**components, "harness": frozenset({"another"})})
     # A backend that lists no names checks each job's objective itself.
     assert read_recipe_directory(source_digest(data), {}, sources, {"harness": None}).manifest.target == "harness"
+
+
+# Fixes: 5cd2b1311, 4a3e2c936
+@settings(max_examples=5, deadline=None)
+@given(st.from_regex("demo-[a-z]{1,8}", fullmatch=True), st.integers(1, 4))
+def test_rejected_starts_leave_the_name_free_but_deletion_retires_it(name, retries):
+    with TemporaryDirectory() as temporary:
+        app = assembly.build_app(deployment(Path(temporary)), environ={})
+
+        async def run():
+            async with TestClient(TestServer(app)) as client:
+                for i in range(retries):
+                    rejected = await client.post(
+                        "/reef/scenarios", headers=AUTH, json={"name": name, "recipe_run": {"source": f"{i:064x}"}}
+                    )
+                    assert rejected.status == 400 and "keeps no recipe source" in await rejected.text()
+                    assert (await (await client.get("/reef/scenarios", headers=AUTH)).json())["scenarios"] == []
+                created = await client.post("/reef/scenarios", headers=AUTH, json={"name": name})
+                assert created.status == 201
+                removed = await client.delete(f"/reef/scenarios/{name}", headers=AUTH)
+                assert removed.status == 200
+                for _ in range(retries):
+                    again = await client.post("/reef/scenarios", headers=AUTH, json={"name": name})
+                    assert again.status == 409 and "was deleted" in await again.text()
+
+        asyncio.run(run())

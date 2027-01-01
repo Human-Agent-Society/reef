@@ -33,7 +33,7 @@ def student_call(sample: TrajectorySample) -> StudentCall:
 
     ``ValueError``: the trajectory does not end with an agent reply.
     """
-    conversation = normalize_messages_for_template(atif_messages(sample.trajectory))
+    conversation = normalize_messages_for_template(atif_messages(sample.trajectory, fold_replies=True))
     if not conversation or conversation[-1]["role"] != "assistant":
         raise ValueError("a distillation sample ends with the student's reply")
     return StudentCall(

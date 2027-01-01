@@ -10,13 +10,15 @@ from typing import Any
 
 import aiohttp
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.api.inference.test_inference_request_payload import SCENARIO, recorded_requests, replica_client
 from tests.evaluation.test_artifact_endpoint import StartedElsewhereRuntime, call
-from tests.support.chat_backend import BODIES, ChatBackend, answer_chunks
+from tests.support.chat_backend import BODIES, USAGE, ChatBackend, answer_chunks, chunk
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
+from tests.support.tokenizers import FakeTokenizer
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamStatusError
@@ -29,6 +31,8 @@ from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
 from reef.inference.api import app as app_module
 from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH
 from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 BOTH = pytest.mark.parametrize("path", [MESSAGES_PATH, RESPONSES_PATH])
@@ -94,6 +98,77 @@ def test_a_stream_that_the_backend_cuts_is_cut_for_the_client_too(tmp_path: Path
     asyncio.run(run())
 
 
+def cut_tool_call(finish_reason: str, streamed: bool) -> ChatBackend:
+    """A backend whose answer holds one tool call that the token limit cut, ending at ``finish_reason``."""
+    arguments = '{"cmd": "l'
+    call_ = {"id": "call_a", "type": "function", "function": {"name": "shell", "arguments": arguments}}
+    backend = ChatBackend()
+    backend.choice = {
+        "index": 0,
+        "finish_reason": finish_reason,
+        "message": {"role": "assistant", "content": "I will write.", "tool_calls": [call_]},
+    }
+    if streamed:
+        named = {"index": 0, "id": "call_a", "type": "function", **call_["function"]}
+        backend.frames = [
+            chunk({"role": "assistant", "content": "I will write."}),
+            chunk({"tool_calls": [{**named, "function": {"name": "shell", "arguments": ""}}]}),
+            chunk({"tool_calls": [{"index": 0, "function": {"arguments": arguments}}]}),
+            chunk({}, finish_reason),
+            chunk(usage=USAGE),
+            b"data: [DONE]\n\n",
+        ]
+    return backend
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("streams", [False, True])
+def test_a_messages_call_cut_inside_a_tool_call_answers_its_reply(tmp_path: Path, streams: bool) -> None:
+    """The token limit cut the arguments of the tool call: the client still gets its text, usage and stop reason.
+
+    LiteLLM parses the arguments of each tool call of a buffered Messages reply, so a cut call would answer 502."""
+    backend = cut_tool_call("length", streamed=streams)
+
+    async def run() -> None:
+        client, storage = replica_client(tmp_path, backend)
+        async with client:
+            body = {**BODIES[MESSAGES_PATH], "stream": streams}
+            response = await client.post(MESSAGES_PATH, json=body, headers=HEADERS)
+            assert response.status == 200, await response.text()
+            content = await response.read()
+        if streams:
+            text = content.decode()
+            assert '"max_tokens"' in text and "I will write." in text
+            return
+        reply = json.loads(content)
+        assert reply["stop_reason"] == "max_tokens"
+        assert [block.get("text") for block in reply["content"]] == ["I will write."]
+        assert reply["usage"]["output_tokens"] == USAGE["completion_tokens"]
+        store = storage.open(SCENARIO)
+        try:
+            (record,) = store.records.replay(SCENARIO)
+        finally:
+            store.close()
+        assert record.payload["response"]["stop_reason"] == "max_tokens"
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_messages_call_that_ended_with_arguments_that_are_not_json_still_answers_502(tmp_path: Path) -> None:
+    """A reply that ended normally keeps its calls, so arguments that are not JSON stay an unusable answer."""
+    backend = cut_tool_call("tool_calls", streamed=False)
+
+    async def run() -> None:
+        client, _ = replica_client(tmp_path, backend)
+        async with client:
+            response = await client.post(MESSAGES_PATH, json=BODIES[MESSAGES_PATH], headers=HEADERS)
+            text = await response.text()
+        assert response.status == 502 and "could not be converted" in text
+
+    asyncio.run(run())
+
+
 @pytest.mark.unit
 @BOTH
 def test_a_request_that_cannot_be_converted_answers_400_without_a_record(tmp_path: Path, path: str) -> None:
@@ -155,5 +230,68 @@ def test_the_service_loads_the_converter_when_it_starts(tmp_path: Path, monkeypa
         )
         async with TestClient(TestServer(app)):
             assert await asyncio.to_thread(loaded.wait, 30)
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("handler_type", "limit_key", "sends_null"),
+    [
+        (SGLangInferenceHandler, "max_new_tokens", True),
+        (VLLMInferenceHandler, "max_tokens", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Write the file."}]}),
+        (RESPONSES_PATH, {"input": [{"role": "user", "content": "Write the file."}]}),
+    ],
+)
+def test_unbounded_chat_and_responses_calls_are_not_capped_at_512(
+    tmp_path: Path, handler_type: type[Any], limit_key: str, sends_null: bool, path: str, body: dict[str, Any]
+) -> None:
+    """Neither SGLang nor vLLM caps an unlimited Chat Completions or Responses reply at 512 tokens."""
+    reply_tokens, window = 3000, 32768
+    received_sampling: list[dict[str, Any]] = []
+
+    async def generate(request: web.Request) -> web.Response:
+        sampling = (await request.json())["sampling_params"]
+        received_sampling.append(sampling)
+        limit = sampling.get(limit_key)
+        count = min(reply_tokens, limit or window)
+        reason = "stop" if count == reply_tokens else "length"
+        ids = [20] * count
+        if request.path == "/generate":
+            meta = {"id": "r", "finish_reason": {"type": reason}, "completion_tokens": count}
+            return web.json_response({"text": "x" * count, "output_ids": ids, "meta_info": meta})
+        entries = [{"token": "", "logprob": -0.1}] * count
+        choice = {"index": 0, "token_ids": ids, "logprobs": {"content": entries}, "finish_reason": reason}
+        return web.json_response({"request_id": "r", "choices": [choice]})
+
+    async def run() -> None:
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        app.router.add_post("/inference/v1/generate", generate)
+        async with TestServer(app) as engine:
+            handler = handler_type(str(engine.make_url("")).rstrip("/"), model_path="m", tokenizer=FakeTokenizer())
+            client, _ = replica_client(tmp_path, handler)
+            async with client:
+                response = await client.post(path, json={"model": "active", **body}, headers=HEADERS)
+                assert response.status == 200, await response.text()
+                reply = await response.json()
+        (sampling,) = received_sampling
+        if sends_null:
+            assert limit_key in sampling and sampling[limit_key] is None
+        else:
+            assert limit_key not in sampling
+        usage = reply["usage"]
+        if "choices" in reply:
+            assert usage["completion_tokens"] == reply_tokens
+            assert reply["choices"][0]["finish_reason"] == "stop"
+        else:
+            assert usage["output_tokens"] == reply_tokens
+            assert reply["status"] == "completed"
 
     asyncio.run(run())

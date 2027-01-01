@@ -9,9 +9,11 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 
 from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.atif_calls import matched_stop_string, response_finish_reason
 from reef.core.trajectory.rendering import (
     RenderedTrajectory,
     TeacherRequest,
+    normalize_messages_for_template,
     render_job_data,
     render_trajectory,
     rendered_job_data,
@@ -137,6 +139,39 @@ def test_a_template_that_drops_earlier_turns_trains_each_turn_as_its_call_render
     assert (first.tokens, first.loss_mask) == ([2, 213, 9, 197], [1])
     assert second.tokens == [2, 213, 2, 214, 9, 198, 9, 199]
     assert second.loss_mask == [1, 0, 1]
+
+
+def test_leading_system_and_developer_messages_train_as_the_one_system_message_that_was_served() -> None:
+    # A client may send both a system and a developer message, and the served prompt folds them into one, so a
+    # template that refuses a later system message still renders the sample.
+    (folded,) = render_trajectory(
+        CharTemplate(),
+        trajectory(
+            step("system", "Be brief."),
+            step("developer", "Answer in French."),
+            step("user", "q"),
+            step("agent", "a"),
+        ),
+    )
+    (served,) = render_trajectory(
+        CharTemplate(),
+        trajectory(step("system", "Be brief.\n\nAnswer in French."), step("user", "q"), step("agent", "a")),
+    )
+    assert folded.tokens == served.tokens
+    assert folded.loss_mask == served.loss_mask
+
+
+def test_normalize_messages_for_template_folds_the_leading_system_messages() -> None:
+    assert normalize_messages_for_template(
+        [
+            {"role": "system", "content": "Be brief."},
+            {"role": "developer", "content": "Answer in French."},
+            {"role": "user", "content": "hello"},
+        ]
+    ) == [
+        {"role": "system", "content": "Be brief.\n\nAnswer in French."},
+        {"role": "user", "content": "hello"},
+    ]
 
 
 def test_a_template_that_rewrites_a_turns_own_prompt_is_refused() -> None:
@@ -395,3 +430,413 @@ def test_the_times_that_one_trajectory_trains_render_once() -> None:
         sample.source_agent_record_ids for sample in copies
     ]
     assert data.samples[0].training["tokens"] == data.samples[2].training["tokens"]
+
+
+class EndOfTurnTemplate(CharTemplate):
+    """A ``CharTemplate`` that closes every assistant message with an explicit end-of-turn token (``99``)."""
+
+    EOT = 99
+
+    def render(
+        self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None, *, prompt: bool
+    ) -> list[int]:
+        self.tools.append(tools)
+        tokens = [8] if tools else []
+        for message in messages:
+            role_id = {"system": 1, "user": 2, "assistant": 9, "tool": 4}[message["role"]]
+            tokens += [role_id, *(100 + ord(char) for char in message["content"])]
+            if message["role"] == "assistant":
+                tokens.append(self.EOT)
+        return tokens + ([9] if prompt else [])
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_reason", "expected_stop"),
+    [
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": 151645}},
+                    }
+                ]
+            },
+            "stop",
+            None,
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": "stop", "stop_reason": None},
+                    }
+                ]
+            },
+            "stop",
+            None,
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": "stop", "stop_reason": 151645},
+                    }
+                ]
+            },
+            "stop",
+            None,
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": "\nObservation:"}},
+                    }
+                ]
+            },
+            "stop_sequence",
+            "\nObservation:",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": "stop", "stop_reason": "\nObservation:"},
+                    }
+                ]
+            },
+            "stop_sequence",
+            "\nObservation:",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "stop_reason": "\nObservation:",
+                    }
+                ]
+            },
+            "stop_sequence",
+            "\nObservation:",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "stop_reason": "",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": ""}},
+                    }
+                ]
+            },
+            "stop",
+            None,
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "tool_calls",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": "END"}},
+                    }
+                ]
+            },
+            "stop_sequence",
+            "END",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "tool_calls",
+                        "stop_reason": "\nObservation:",
+                    }
+                ]
+            },
+            "stop_sequence",
+            "\nObservation:",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "tool_calls",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": 151645}},
+                    }
+                ]
+            },
+            "tool_calls",
+            None,
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": {"type": "abort", "matched": "END"}},
+                        "stop_reason": "END",
+                    }
+                ]
+            },
+            "stop",
+            None,
+        ),
+    ],
+    ids=[
+        "sglang-eos-id",
+        "vllm-eos-none",
+        "vllm-stop-token-id",
+        "sglang-stop-string",
+        "vllm-meta-stop-string",
+        "vllm-direct-stop-string",
+        "empty-stop-string",
+        "sglang-tool-calls-stop-string",
+        "vllm-direct-tool-calls-stop-string",
+        "tool-calls-eos-id",
+        "meta-abort-blocks-stop-reason",
+    ],
+)
+def test_matched_stop_string_and_response_finish_reason(
+    response: dict[str, Any], expected_reason: str, expected_stop: str | None
+) -> None:
+    assert matched_stop_string(response["choices"][0]) == expected_stop
+    assert response_finish_reason(response) == expected_reason
+
+
+@pytest.mark.parametrize(
+    ("response", "trains"),
+    [
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": 151645}},
+                    }
+                ]
+            },
+            True,
+        ),
+        (
+            {"choices": [{"message": {"role": "assistant", "content": "a"}, "finish_reason": "length"}]},
+            False,
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": "\nObservation:"}},
+                    }
+                ]
+            },
+            False,
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": "stop", "stop_reason": "\nObservation:"},
+                    }
+                ]
+            },
+            False,
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "stop_reason": "\nObservation:",
+                    }
+                ]
+            },
+            False,
+        ),
+        (
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "a"}],
+                "stop_reason": "stop_sequence",
+                "stop_sequence": "\nObservation:",
+            },
+            False,
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "tool_calls",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": "\nObservation:"}},
+                    }
+                ]
+            },
+            False,
+        ),
+        (
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "a"}],
+                "stop_reason": "tool_use",
+                "stop_sequence": "\nObservation:",
+            },
+            False,
+        ),
+        (
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "a"}],
+                "stop_reason": "max_tokens",
+                "stop_sequence": "\nObservation:",
+            },
+            False,
+        ),
+    ],
+    ids=[
+        "eos-stop-trains",
+        "length-excluded",
+        "sglang-stop-string-excluded",
+        "vllm-meta-stop-string-excluded",
+        "vllm-direct-stop-string-excluded",
+        "anthropic-stop-sequence-excluded",
+        "tool-calls-stop-string-excluded",
+        "anthropic-tool-use-stop-sequence-excluded",
+        "anthropic-max-tokens-with-stop-sequence",
+    ],
+)
+def test_stop_string_reply_does_not_train_unsampled_eot(response: dict[str, Any], trains: bool) -> None:
+    record = AgentRecord.create(
+        agent_record_id="call",
+        scenario="s",
+        request_type=RequestType.INFERENCE,
+        payload={"messages": [{"role": "user", "content": "q"}], "response": response},
+    )
+    sample = make_trajectory((record,), 1.0)
+    result = render_job_data(JobData("d", (sample,)), EndOfTurnTemplate())
+    if trains:
+        assert result.left_out == {}
+        (rendered,) = result.data.samples
+        assert rendered.training["tokens"] == [2, 213, 9, 197, EndOfTurnTemplate.EOT]
+        assert rendered.training["loss_mask"] == [1, 1]
+    else:
+        if response.get("choices", [{}])[0].get("finish_reason") == "length":
+            expected = "length"
+        elif response.get("stop_reason") == "max_tokens":
+            expected = "max_tokens"
+        else:
+            expected = "stop_sequence"
+        assert sample.trajectory["steps"][-1]["metrics"] == {"extra": {"finish_reason": expected}}
+        assert result.data.samples == ()
+        assert f"finish reasons of the abnormal ends: {expected}" in result.reasons()
+
+
+def test_stop_string_turn_stays_context_only_while_later_normal_turn_trains() -> None:
+    stop_response = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": "b"},
+                "finish_reason": "stop",
+                "meta_info": {"finish_reason": {"type": "stop", "matched": "\nObservation:"}},
+            }
+        ]
+    }
+    normal_response = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": "c"},
+                "finish_reason": "stop",
+                "meta_info": {"finish_reason": {"type": "stop", "matched": 151645}},
+            }
+        ]
+    }
+    first = AgentRecord.create(
+        agent_record_id="call-1",
+        scenario="s",
+        request_type=RequestType.INFERENCE,
+        payload={
+            "messages": [{"role": "user", "content": "q"}],
+            "response": {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": 151645}},
+                    }
+                ]
+            },
+        },
+    )
+    second = AgentRecord.create(
+        agent_record_id="call-2",
+        scenario="s",
+        request_type=RequestType.INFERENCE,
+        payload={
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "r"},
+            ],
+            "response": stop_response,
+        },
+    )
+    third = AgentRecord.create(
+        agent_record_id="call-3",
+        scenario="s",
+        request_type=RequestType.INFERENCE,
+        payload={
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "r"},
+                {"role": "assistant", "content": "b"},
+                {"role": "user", "content": "t"},
+            ],
+            "response": normal_response,
+        },
+    )
+    (rendered,) = render_trajectory(EndOfTurnTemplate(), make_trajectory((first, second, third), 1.0).trajectory)
+    eot = EndOfTurnTemplate.EOT
+    # Turn 1 ("a", EOT) trains; turn 2 ("b", EOT) is stop_sequence context (mask 0); turn 3 ("c", EOT) trains.
+    assert rendered.tokens == [2, 213, 9, 197, eot, 2, 214, 9, 198, eot, 2, 216, 9, 199, eot]
+    assert rendered.loss_mask == [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
+
+
+def test_sampled_student_sequence_accepts_stop_sequence_without_appending_eot() -> None:
+    metrics = {
+        "prompt_token_ids": [31, 32],
+        "completion_token_ids": [41, 42],
+        "extra": {"finish_reason": "stop_sequence"},
+    }
+    sample = teacher_sample(TeacherRequest(), step("user", "q"), step("agent", "a", metrics=metrics))
+    sample = sample.with_metadata(records=[{"payload": {"return_token_ids": True}}])
+    result = render_job_data(JobData("d", (sample,)), EndOfTurnTemplate())
+    assert result.left_out == {}
+    (rendered,) = result.data.samples
+    assert rendered.training["tokens"] == rendered.training["teacher_tokens"] == [31, 32, 41, 42]
+    assert rendered.training["loss_mask"] == [1, 1]

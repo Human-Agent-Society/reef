@@ -6,15 +6,21 @@ import json
 import re
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
+from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
 from reef.protocol.base import JsonValue, require_integer
 
+
+#: Finish reasons of an engine reply that stopped inside its output: the token limit, or an abort. A tool
+#: parser announces a call once it reads the name, so a reply cut this way can have a streamed tool call that
+#: the parse of the whole text keeps no closed call for.
+UNFINISHED_FINISH_REASONS = frozenset({"length", "abort"})
 
 #: Responses events that end a stream the model finished; ``incomplete`` is a normal stop at a token limit.
 RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete"})
@@ -125,6 +131,25 @@ def sse_payloads(frame: bytes) -> list[str]:
     except RecursionError:
         return [data]
     return [data]
+
+
+def stored_stream_events(body: bytes) -> Iterator[dict[str, Any]]:
+    """The JSON objects that the payloads (``sse_payloads``) of one stored SSE ``body`` hold, in order, up to
+    ``[DONE]``.
+
+    A stored body is read as ``SSERelay`` and ``frame_ends_stream`` read a frame. ``stream_events`` of the client
+    reads the data of a frame line by line whenever ``json.loads`` raises, also when the data is one JSON value, so a
+    line inside such a value would be an event of its own here. A payload that is not JSON, and a value that is not an
+    object, is skipped: a faulty frame costs its own content, never the body.
+    """
+    decoder = SSEFrameDecoder()
+    for frame in (*decoder.feed(body), decoder.finish()):
+        for data in sse_payloads(frame):
+            if data == SSE_DONE:
+                return
+            payload = parse_sse_payload(data)
+            if payload is not None:
+                yield payload
 
 
 def frame_ends_stream(path: str, frame: bytes) -> bool:
@@ -419,7 +444,8 @@ class _AnthropicEventWriter(_StreamWriter):
     ``text``, ``thinking``, or ``tool``. Only a tool has a call index, its nonnegative position among the reply's calls.
 
     ``start`` emits the header. ``thinking`` and ``text`` use the current block when its kind matches. Otherwise
-    they close it and open a block for the new kind. ``tool_call`` opens a block for a new call. An argument
+    they close it and open a block for the new kind. Closing a thinking block emits a ``signature_delta`` with
+    ``LOCAL_THINKING_SIGNATURE`` before ``content_block_stop``. ``tool_call`` opens a block for a new call. An argument
     fragment for an announced call requires its block to remain open. ``finish`` closes the block and emits the
     stop reason, stop sequence, output token count, and the ``meta_info`` of an aborted message before
     ``message_stop``.
@@ -465,7 +491,10 @@ class _AnthropicEventWriter(_StreamWriter):
     def _close(self) -> list[bytes]:
         if self._open_block is None:
             return []
-        output = [_sse_event({"type": "content_block_stop", "index": self._block_index})]
+        output: list[bytes] = []
+        if self._open_block[0] == "thinking":
+            output.append(self._delta({"type": "signature_delta", "signature": LOCAL_THINKING_SIGNATURE}))
+        output.append(_sse_event({"type": "content_block_stop", "index": self._block_index}))
         self._block_index += 1
         self._open_block = None
         return output
@@ -522,9 +551,9 @@ class ChatStreamRelay:
 
     ``reconcile`` takes the completed assistant message. It emits missing suffixes and assigns the streamed IDs
     to matching completed calls. It raises ``ValueError`` if any emitted field and its completed value disagree
-    or the protocol cannot append to an earlier block. When the completed message has tool calls, its text may
-    lack the leading and trailing whitespace of the streamed text: a tool parser can strip the text before a call.
-    The caller sends a terminal event only on success.
+    or the protocol cannot append to an earlier block. When the completed message has tool calls, streamed and
+    completed text may differ in leading and trailing whitespace: a tool parser can strip the text before a call,
+    and a stream can emit whitespace between calls. The caller sends a terminal event only on success.
     """
 
     def __init__(self, writer: _StreamWriter, stream_tool_parser: StreamingToolParser | None) -> None:
@@ -573,16 +602,18 @@ class ChatStreamRelay:
             )
         return output
 
-    def reconcile(self, message: dict[str, Any]) -> list[bytes]:
+    def reconcile(self, message: dict[str, Any], *, finish_reason: str = "stop") -> list[bytes]:
         """Send what the canonical parse of the full sample holds beyond what streamed.
 
         The message's tool calls are also given the ids the stream already
         announced, so the recorded response and the streamed one agree.
+
+        ``finish_reason`` is the engine's own reason. A streamed call can be absent from the completed message in two
+        cases, and then stays as sent: the engine ended the reply inside the call (``UNFINISHED_FINISH_REASONS``), or
+        the arguments are no JSON object, which the parse of the whole text skips.
         """
-        tool_calls = message.get("tool_calls") or []
-        if any(index >= len(tool_calls) for index in self._tools.ids):
-            raise ValueError("a streamed tool call is missing from the completed response")
         output: list[bytes] = []
+        tool_calls = message.get("tool_calls") or []
         for name, field, fragments, write in (
             ("reasoning", "reasoning_content", self.reasoning_fragments, self.writer.thinking),
             ("text", "content", self.text_fragments, self.writer.text),
@@ -590,33 +621,128 @@ class ChatStreamRelay:
             final = message.get(field) or ""
             emitted = "".join(fragments)
             if field == "content" and tool_calls and not final.startswith(emitted):
-                # A tool parser can strip the text before a call in the completed parse (SGLang's ``detect_and_parse``
-                # does), after the stream sent that text's whitespace. Only that whitespace may differ.
+                # A tool parser can strip the text before a call in the completed parse, after the stream sent that
+                # text's whitespace. A stream can also emit whitespace between calls that the completed parse drops.
+                # Only that outer whitespace may differ; compare both texts without it.
                 emitted = emitted.lstrip()
-                if emitted.rstrip() == final:
+                if emitted.rstrip() == final.strip():
                     emitted = final
             if not final.startswith(emitted):
                 raise ValueError(f"streamed {name} differs from the completed response")
             if len(final) > len(emitted):
                 output.extend(write(final[len(emitted) :]))
-        for index, call in enumerate(tool_calls):
-            function = call["function"]
-            name = function["name"]
-            announced = index in self._tools.ids
-            if announced:
-                if self._tools.names[index] != name:
-                    raise ValueError("the streamed tool-call name differs from the completed response")
+        # Both lists are in the order of the text, so a completed call belongs to a streamed one after the last match.
+        streamed = sorted(self._tools.ids)
+        next_index = max(streamed, default=-1) + 1
+        if finish_reason not in UNFINISHED_FINISH_REASONS:
+            streamed = self.ordered_announcements(streamed, tool_calls)
+        for call in tool_calls:
+            name, arguments = call["function"]["name"], argument_text(call["function"]["arguments"])
+            match = self.match_streamed_call(streamed, name, arguments)
+            if match is None:
+                # A new index is after every announced one. Reusing any of them later would reverse call order.
+                self.check_absent(streamed, finish_reason)
+                streamed.clear()
+                index, announced = next_index, True
+                next_index += 1
+                missing = remaining_tool_arguments("", arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
+            else:
+                skipped, missing = match
+                self.check_absent(streamed[:skipped], finish_reason)
+                index, announced = streamed[skipped], False
+                streamed = streamed[skipped + 1 :]
                 call["id"] = self._tools.ids[index]
-            arguments = argument_text(function["arguments"])
-            emitted = "".join(self._tools.arguments.get(index, ()))
-            missing = remaining_tool_arguments(emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
-            if missing or not announced:
-                output.extend(self.writer.tool_call(index, call["id"], name, missing, announced=not announced))
+            if missing or announced:
+                output.extend(self.writer.tool_call(index, call["id"], name, missing, announced=announced))
+        self.check_absent(streamed, finish_reason)
         return output
+
+    def ordered_announcements(self, indexes: list[int], calls: Sequence[Mapping[str, Any]]) -> list[int]:
+        """Keep every whole announcement and complete as many compatible fragments as possible.
+
+        A fragment before a whole call may match the same final object. Committing to it immediately
+        can strand the whole call. Each prefix length has the same remaining choices regardless of
+        how it was reached, so keep only the earliest sequence of indices for that length.
+        """
+        whole = {index for index in indexes if self.has_whole_arguments(index)}
+        if not whole or len(whole) == len(indexes):
+            return indexes
+        final = [(call["function"]["name"], argument_text(call["function"]["arguments"])) for call in calls]
+        if not all(is_json_object(arguments) for _, arguments in final):
+            # A raw, unfinished value must match the literal prefix already sent.
+            return indexes
+        prefixes: dict[int, tuple[int, ...]] = {0: ()}
+        for index in indexes:
+            # Dropping an incomplete announcement leaves every previous prefix available.
+            extended: dict[int, tuple[int, ...]] = {} if index in whole else prefixes.copy()
+            emitted = "".join(self._tools.arguments.get(index, ()))
+            for position, path in prefixes.items():
+                if position == len(final):
+                    continue
+                name, arguments = final[position]
+                if self._tools.names[index] != name:
+                    continue
+                try:
+                    remaining_tool_arguments(emitted, arguments)
+                except ValueError:
+                    continue
+                candidate = (*path, index)
+                previous = extended.get(position + 1)
+                if previous is None or candidate < previous:
+                    extended[position + 1] = candidate
+            if not extended:
+                raise ValueError(
+                    "a streamed tool call is missing from the completed response or its tool-call arguments differ"
+                )
+            prefixes = extended
+        return list(prefixes[max(prefixes)])
+
+    def match_streamed_call(self, indexes: Sequence[int], name: str, arguments: str) -> tuple[int, str] | None:
+        """Return the number of skipped calls and the suffix of the first compatible announcement.
+
+        Counts cannot establish identity. The whole-text parser can drop a malformed call and add an unsent
+        call of the same name. Give a new ID to a complete object when only incompatible fragments remain.
+        A conflicting streamed object or a divergent raw completion is still an error.
+        """
+        mismatch = None
+        for skipped, index in enumerate(indexes):
+            if self._tools.names[index] != name:
+                continue
+            emitted = "".join(self._tools.arguments.get(index, ()))
+            try:
+                suffix = remaining_tool_arguments(
+                    emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments
+                )
+            except ValueError as exc:
+                if is_json_object(emitted) or not is_json_object(arguments):
+                    mismatch = exc
+            else:
+                return skipped, suffix
+        if mismatch is not None:
+            raise mismatch
+        return None
+
+    def has_whole_arguments(self, index: int) -> bool:
+        """Whether the stream already sent a JSON object for this call."""
+        return is_json_object("".join(self._tools.arguments.get(index, ())))
+
+    def check_absent(self, indexes: Sequence[int], finish_reason: str) -> None:
+        """Raise ``ValueError`` when the completed message must hold a streamed call of ``indexes``."""
+        if finish_reason in UNFINISHED_FINISH_REASONS:
+            return
+        if any(self.has_whole_arguments(index) for index in indexes):
+            raise ValueError("a streamed tool call is missing from the completed response")
 
 
 def argument_text(arguments: Any) -> str:
     return arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
+
+
+def is_json_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except JSON_READ_ERRORS:
+        return False
 
 
 def without_json_whitespace(value: str) -> str:
@@ -669,6 +795,7 @@ def remaining_tool_arguments(emitted: str, arguments: str, *, allow_raw_prefix: 
 
 __all__ = [
     "ANTHROPIC_TOKEN_FIELDS",
+    "UNFINISHED_FINISH_REASONS",
     "ChatStreamRelay",
     "StreamedToolCall",
     "StreamingToolParser",
@@ -683,6 +810,7 @@ __all__ = [
     "sse_frame",
     "sse_json_event_batches",
     "sse_payloads",
+    "stored_stream_events",
     "stream_error_frame",
     "without_json_whitespace",
 ]

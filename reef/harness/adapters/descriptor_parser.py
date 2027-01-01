@@ -20,6 +20,7 @@ from reef.harness.adapters.descriptor import (
     ADAPTER_KEYS,
     ENTRY_POINT_GROUP,
     INSTALL_KINDS,
+    INSTALL_OVERRIDE_PATTERN,
     WHOLE_FILE_KEY,
     AdapterDescriptor,
     AdapterLayer,
@@ -34,6 +35,10 @@ from reef.harness.adapters.descriptor import (
 from reef.harness.adapters.matchers import KeyDefault, parse_matcher, select
 from reef.harness.adapters.parts import TreeLayoutError, layout_from_evolve
 from reef.harness.deps import dependency_names
+
+
+#: The changes to a relayed model stream that ``run.stream_rewrites`` can name (``reef.inference.api.streaming``).
+STREAM_REWRITES = frozenset({"openrouter_web_search"})
 
 
 def require_str(data: Mapping[str, Any], key: str, where: str) -> str:
@@ -101,8 +106,10 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         raise DescriptorError(f"{where} 'dirs' must map directories to the variable that moves each, or null")
     state = relative_paths([str(directory) for directory in dirs], f"{where} 'dirs'")
     run = data.get("run")
-    if not isinstance(run, Mapping) or not set(run) <= {"task", "layer"}:
-        raise DescriptorError(f"{where} requires 'run': its task command, and optionally its layer")
+    if not isinstance(run, Mapping) or not set(run) <= {"task", "layer", "stream_rewrites"}:
+        raise DescriptorError(
+            f"{where} requires 'run': its task command, and optionally its layer and stream_rewrites"
+        )
     task_run = run.get("task")
     task_keys = {"argv", "resume_argv", "container_argv", "env", "container_env", "stdin", "skills", "mcp"}
     if not isinstance(task_run, Mapping) or not set(task_run) <= task_keys:
@@ -137,6 +144,7 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         execution_validator = validator_class()
     model_binding = parse_model_binding(data.get("model"), config_targets, where)
     layer = parse_layer(run.get("layer"), where)
+    stream_rewrites = parse_stream_rewrites(run.get("stream_rewrites"), where)
     try:
         deps = dependency_names(data.get("deps", []))
     except ValueError as exc:
@@ -168,6 +176,7 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         model_binding=model_binding,
         execution_validator=execution_validator,
         layer=layer,
+        stream_rewrites=stream_rewrites,
     )
 
 
@@ -226,10 +235,12 @@ def parse_layer(raw: Any, where: str) -> AdapterLayer | None:
     """``run.layer``, or ``None`` without one; DescriptorError names the first malformed field."""
     if raw is None:
         return None
-    if not isinstance(raw, Mapping) or not set(raw) <= {"args", "env", "register", "unregister"}:
-        raise DescriptorError(f"{where} run 'layer' must be an object of args, env, register and unregister")
+    if not isinstance(raw, Mapping) or not set(raw) <= {"args", "converted_args", "env", "register", "unregister"}:
+        raise DescriptorError(
+            f"{where} run 'layer' must be an object of args, converted_args, env, register and unregister"
+        )
     groups: dict[str, tuple[tuple[str, ...], ...]] = {}
-    for name in ("args", "register", "unregister"):
+    for name in ("args", "converted_args", "register", "unregister"):
         value = raw.get(name, [])
         if not isinstance(value, list) or not all(isinstance(group, list) for group in value):
             raise DescriptorError(f"{where} run layer {name!r} must be a list of argument groups")
@@ -239,10 +250,26 @@ def parse_layer(raw: Any, where: str) -> AdapterLayer | None:
         raise DescriptorError(f"{where} run layer 'env' must map strings to strings")
     try:
         return AdapterLayer(
-            args=groups["args"], env=dict(env), register=groups["register"], unregister=groups["unregister"]
+            args=groups["args"],
+            converted_args=groups["converted_args"],
+            env=dict(env),
+            register=groups["register"],
+            unregister=groups["unregister"],
         )
     except DescriptorError as exc:
         raise DescriptorError(f"{where}: {exc}") from exc
+
+
+def parse_stream_rewrites(raw: object, where: str) -> tuple[str, ...]:
+    """``run.stream_rewrites`` without repeats, or none without one; DescriptorError for a name that Reef does not
+    know."""
+    if raw is None:
+        return ()
+    names = str_list(raw, f"{where} run 'stream_rewrites'")
+    unknown = [name for name in names if name not in STREAM_REWRITES]
+    if unknown:
+        raise DescriptorError(f"{where} run 'stream_rewrites' has unknown rewrites: {', '.join(unknown)}")
+    return tuple(dict.fromkeys(names))
 
 
 def parse_config_targets(raw: Any, where: str) -> dict[str, ConfigTarget]:
@@ -365,6 +392,13 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         isinstance(extra, str) and _INSTALL_EXTRA_PATTERN.fullmatch(extra) for extra in extras
     ):
         raise DescriptorError(f"{where} install 'extras' must be a list of names of optional dependency groups")
+    overrides = raw.get("overrides", [])
+    if overrides and kind != "git":
+        raise DescriptorError(f"{where} install 'overrides' is only for the git kind")
+    if not isinstance(overrides, list) or not all(
+        isinstance(spec, str) and INSTALL_OVERRIDE_PATTERN.fullmatch(spec) for spec in overrides
+    ):
+        raise DescriptorError(f"{where} install 'overrides' must be a list of versioned package requirements")
     packages = raw.get("packages", [])
     commands = raw.get("commands", {})
     if (packages or commands) and kind != "npm":
@@ -394,6 +428,7 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         packages=tuple(packages),
         commands=dict(commands),
         extras=tuple(extras),
+        overrides=tuple(overrides),
     )
 
 

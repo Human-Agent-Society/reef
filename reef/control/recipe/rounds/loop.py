@@ -2,7 +2,7 @@
 
 For each loaded scenario with a running recipe run, one step of the loop does the next thing that the run needs:
 
-- No round is open, or the current round is decided: open the next round and queue its trial (``recipe_round``),
+- No round is open, or the current round is decided: open the next round and queue its trial (``RoundWork``),
   with the history of the decided rounds and the files that the last one carried. A decided round whose script
   finished the run ends it as ``finished`` instead; one whose script set a resume condition (``RoundResume``) waits
   until it holds.
@@ -27,7 +27,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from datetime import UTC, datetime
+from dataclasses import replace
 from pathlib import Path
 
 from reef.control.recipe.rounds.models import RecipeRun, RoundRecord, RoundResume
@@ -45,8 +45,9 @@ from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.round_values import RoundSummary
-from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.evaluation import RECIPE_ROUNDS_CONTRACT, round_result_of
 from reef.core.work.recipe_rounds import (
+    ISOLATED_RECIPE_ROUND_KIND,
     RECIPE_ROUND_KIND,
     RECIPE_ROUNDS_QUEUE,
     RoundTrialResult,
@@ -54,7 +55,7 @@ from reef.core.work.recipe_rounds import (
     round_item_id,
 )
 from reef.execution.workers import IntervalWorker
-from reef.protocol.base import ReefError
+from reef.protocol.base import ReefError, failure_text
 from reef.protocol.records import RequestType
 from reef.storage.coordination.work_queue import WorkQueue
 
@@ -108,7 +109,8 @@ class RoundLoop(IntervalWorker):
     """The loop of a control process that runs the recipe runs of the loaded scenarios (module docstring).
 
     Values: ``registry`` holds the loaded scenarios; ``queue`` holds the round trials; ``sources`` holds the recipe
-    directories, or is None in a deployment that keeps none; ``activation`` serves the candidates. One step of every
+    directories, or is None in a deployment that keeps none; ``activation`` serves the candidates. With ``isolated``,
+    only a worker that gives each round a sandbox of its own takes the trials that the loop queues. One step of every
     loaded scenario runs each ``step_seconds``, a positive number, and at once after a decision and when the watcher
     of the shared store sees a trial that ran to its end (``wake``). ``manifests`` keeps the manifest of each recipe
     source that a step read, by digest: the bytes of a digest never change. ``ended`` is set by the first
@@ -127,6 +129,7 @@ class RoundLoop(IntervalWorker):
         sources: RecipeSources | None,
         activation: RoundActivation,
         *,
+        isolated: bool = False,
         step_seconds: float = STEP_SECONDS,
     ) -> None:
         super().__init__(
@@ -138,6 +141,7 @@ class RoundLoop(IntervalWorker):
         self.queue = queue
         self.sources = sources
         self.activation = activation
+        self.round_kind = ISOLATED_RECIPE_ROUND_KIND if isolated else RECIPE_ROUND_KIND
         #: The manifest of each recipe source that the loop read, by its digest: a source never changes.
         self.manifests: dict[str, RecipeManifest] = {}
         self.manifests_lock = threading.Lock()
@@ -231,18 +235,22 @@ class RoundLoop(IntervalWorker):
         runs: ScenarioRecipeRuns,
     ) -> None:
         if isinstance(manifest, str):
-            runs.end(run, "failed", manifest)
+            runs.end(run, "failed", manifest, commit_number=current.commit_number)
             return
-        deadline = manifest.budget.deadline
-        if deadline is not None and datetime.now(UTC) > deadline:
+        limit = manifest.budget.deadline
+        if run.deadline is None and limit is not None:
+            # A run of a release that kept no deadline: keep it now, so that the round's tokens end with it too
+            # (``current_round``).
+            run = runs.write(replace(run, deadline=limit.timestamp()))
+        if run.deadline is not None and time.time() > run.deadline:
             # The run ends first; the next step closes its open round (``close``).
-            runs.end(run, "finished", "the budget's deadline passed")
+            runs.end(run, "finished", "the run's deadline passed", commit_number=current.commit_number)
             return
         rounds = scenario_recipe_rounds(current, run.run_id)
         record = rounds.current()
         if record is not None and record.stage == "decided":
             if record.finish_reason is not None:
-                runs.end(run, "finished", record.finish_reason)
+                runs.end(run, "finished", record.finish_reason, commit_number=current.commit_number)
                 return
             if record.resume is not None and not self.resumes(current, rounds, record.resume):
                 return
@@ -256,7 +264,7 @@ class RoundLoop(IntervalWorker):
             return
         if not item.final:
             return
-        result = RECIPE_ROUND_KIND_CONTRACT.result_of(item)
+        result = round_result_of(item)
         if result is not None and result.output is not None:
             # First of all, so that no later step that stops leaves the attempt without its output.
             rounds.write_output(record, result.output)
@@ -292,21 +300,56 @@ class RoundLoop(IntervalWorker):
 
     def close(self, current: Scenario, run: RecipeRun, *, runs: ScenarioRecipeRuns | None = None) -> None:
         """Close the open round of ``run``, which ended: cancel its trial, whose worker then stops it, and decide the
-        round as failed with the run's reason. A trial that finished before the cancel keeps its output. A round that
-        is decided, or none, needs nothing. Marks ``run`` closed in the open-run index once decided."""
+        round as failed with the run's reason. A trial that finished before the cancel keeps its output. When a
+        decision began before the run ended, and its choice went live, the round is ``served``: the choice stays
+        active. A round that is decided, or none, needs nothing. Marks ``run`` closed in the open-run index once
+        decided."""
         rounds = scenario_recipe_rounds(current, run.run_id)
         record = rounds.current()
         if record is None or record.stage == "decided":
             (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)
             return
-        reason = run.reason or f"the run {run.state}"
-        item = self.queue.cancel(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt), reason)
-        result = None if item is None else RECIPE_ROUND_KIND_CONTRACT.result_of(item)
+        reason = failure_text(run.reason or "", default=f"the run {run.state}")
+        item_id = round_item_id(run.run_id, record.round, record.attempt)
+        item = self.queue.read(RECIPE_ROUNDS_QUEUE, item_id)
+        if item is not None and not item.final:
+            item = self.queue.cancel(RECIPE_ROUNDS_QUEUE, item_id, reason)
+        result = None if item is None else round_result_of(item)
         if result is not None and result.output is not None:
             rounds.write_output(record, result.output)
-        rounds.write_summary(RoundSummary(record.round, "failed", record.candidates, reason=reason))
-        rounds.advance(record, "decided", error=reason)
+        summary = None if result is None else self.live_summary(current, run, record, result, reason)
+        if summary is not None:
+            rounds.write_summary(summary)
+            rounds.advance(record, "decided")
+        else:
+            rounds.write_summary(RoundSummary(record.round, "failed", record.candidates, reason=reason))
+            rounds.advance(record, "decided", error=reason)
         (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)
+
+    def live_summary(
+        self, current: Scenario, run: RecipeRun, record: RoundRecord, result: RoundTrialResult, reason: str
+    ) -> RoundSummary | None:
+        """The summary of the open ``record`` of ``run``, which ended for ``reason``, when the choice of its trial's
+        ``result`` went live before the run ended. None when no decision began, its attempt failed, or the choice did
+        not serve by then: a person can activate it after the run."""
+        failed = result.error is not None or any(
+            entry.error is not None for entry in record.attempts if entry.attempt == record.attempt
+        )
+        if failed or record.activation_commit is None:
+            return None
+        choice, _ = round_choice(record, result)
+        if choice is None or not current.was_active(choice, run.target, record.activation_commit, run.ended_commit):
+            return None
+        check = result.check
+        return RoundSummary(
+            record.round,
+            "served",
+            record.candidates,
+            choice,
+            {} if check is None else check.feedback,
+            {} if check is None else check.metrics,
+            f"{reason} (the round's choice {choice} went live before)",
+        )
 
     def manifest(self, run: RecipeRun) -> RecipeManifest | str:
         """The manifest of the recipe directory of ``run``, or why it cannot be read."""
@@ -361,9 +404,8 @@ class RoundLoop(IntervalWorker):
             expires_at=int(time.time() + lifetime),
         )
         item_id = round_item_id(run.run_id, record.round, record.attempt)
-        self.queue.append(
-            RECIPE_ROUND_KIND_CONTRACT.new_work(RECIPE_ROUNDS_QUEUE, item_id, current.name, RECIPE_ROUND_KIND, work)
-        )
+        kind = RECIPE_ROUNDS_CONTRACT.work_kind(self.round_kind)
+        self.queue.append(kind.new_work(RECIPE_ROUNDS_QUEUE, item_id, current.name, self.round_kind, work))
 
     def retry(
         self,
@@ -389,7 +431,12 @@ class RoundLoop(IntervalWorker):
             self.open(current, run, manifest, rounds, record.round, record.attempt + 1, error)
             return
         rounds.end_attempt(record, error)
-        ended = runs.end(run, "failed", f"round {record.round} failed {MAX_ATTEMPTS} times: {error}")
+        ended = runs.end(
+            run,
+            "failed",
+            f"round {record.round} failed {MAX_ATTEMPTS} times: {error}",
+            commit_number=current.commit_number,
+        )
         self.close(current, ended, runs=runs)
 
     def decide(
@@ -415,18 +462,7 @@ class RoundLoop(IntervalWorker):
         the choice went live. If it did, the round is ``served``, and the choice replaces nothing that was activated
         after it."""
         check = result.check
-        served: str | None
-        if check is None:
-            # A recipe without tests serves what its last proposal made.
-            served = record.candidates[-1] if record.candidates else None
-            reason = (
-                "the round has no tests" if served is None else "the round has no tests: it chooses its last candidate"
-            )
-        else:
-            served = check.activate if check.activate in record.candidates else None
-            reason = check.reason
-            if check.activate is not None and served is None:
-                reason = f"{reason} (the tests chose {check.activate}, which src did not propose)"
+        served, reason = round_choice(record, result)
         if served is not None:
             component = manifest.target if len(current.artifact_status()) > 1 else None
             began = record.activation_commit
@@ -463,6 +499,19 @@ class RoundLoop(IntervalWorker):
         rounds.advance(record, "decided")
         # The next step opens the next round. It starts now, not after the interval.
         self.wake()
+
+
+def round_choice(record: RoundRecord, result: RoundTrialResult) -> tuple[str | None, str]:
+    """The candidate of ``record`` that its trial's ``result`` chooses to serve, or None, and why."""
+    check = result.check
+    if check is None:
+        # A recipe without tests serves what its last proposal made.
+        if not record.candidates:
+            return None, "the round has no tests"
+        return record.candidates[-1], "the round has no tests: it chooses its last candidate"
+    if check.activate is None or check.activate in record.candidates:
+        return check.activate, check.reason
+    return None, f"{check.reason} (the tests chose {check.activate}, which src did not propose)"
 
 
 __all__ = ["MAX_ATTEMPTS", "RoundActivation", "RoundChoiceError", "RoundKeepsActiveError", "RoundLoop"]

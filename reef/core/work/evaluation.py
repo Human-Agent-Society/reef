@@ -13,11 +13,12 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Self, cast
+from typing import Literal, Self, cast
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import LEGACY_SANDBOX_KEY, calls_no_model
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES
 from reef.core.messages import (
     EmptyMessage,
     Message,
@@ -25,6 +26,7 @@ from reef.core.messages import (
     read_int,
     read_object,
     read_optional_int,
+    read_optional_number,
     read_optional_object,
     read_optional_string,
     read_optional_text,
@@ -41,9 +43,15 @@ from reef.core.work.inference import (
     SERVING_QUEUE,
     ServeArtifactRequest,
 )
-from reef.core.work.queue import NewWork, QueueContract, WorkItem, WorkKind
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
-from reef.protocol.base import JsonValue, MessageError, require_text
+from reef.core.work.queue import NewWork, QueueContract, WorkItem, WorkKind, is_finite_time
+from reef.core.work.recipe_rounds import (
+    ISOLATED_RECIPE_ROUND_KIND,
+    RECIPE_ROUND_KIND,
+    RECIPE_ROUNDS_QUEUE,
+    RoundTrialResult,
+    RoundWork,
+)
+from reef.protocol.base import JsonValue, MessageError, failure_text, require_text
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples import FILES_DIGEST_PATTERN
 
@@ -579,6 +587,157 @@ class TaskTemplateResult(Message):
         return cls(images, read_optional_text(value, PREPARED_DIGEST_RESULT))
 
 
+#: The metadata of a rollout item that records the ended outcome of each attempt: the 1-based attempt number, as a
+#: decimal string, to a ``RolloutAttempt`` JSON object. Workers write it in the same change that fails or gives back an
+#: attempt, and control archives the current attempt into it before retrying or resuming a final rollout.
+ATTEMPTS_METADATA = "attempts"
+#: The longest error string kept on one ``RolloutAttempt`` entry so rollout metadata stays compact across retries.
+MAX_ATTEMPT_ERROR_LENGTH = 1000
+#: The ended outcomes that a recorded ``RolloutAttempt`` can have.
+RolloutAttemptOutcome = Literal[
+    "finished",
+    "failed",
+    "deferred",
+    "handed_back",
+    "stopped",
+    "lease_expired",
+    "cancelled",
+]
+ROLLOUT_ATTEMPT_OUTCOMES: tuple[RolloutAttemptOutcome, ...] = (
+    "finished",
+    "failed",
+    "deferred",
+    "handed_back",
+    "stopped",
+    "lease_expired",
+    "cancelled",
+)
+
+
+@dataclass(frozen=True)
+class RolloutAttempt(Message):
+    """The ended outcome of one attempt of an ``evaluation_rollout`` item.
+
+    Values:
+
+    - ``outcome`` is one of ``ROLLOUT_ATTEMPT_OUTCOMES``.
+    - ``error`` is a non-empty string or None; it is always None when ``outcome`` is ``finished``.
+    - ``cause`` is a name of ``ROLLOUT_FAILURE_CAUSES`` or None; it is None unless ``outcome`` is ``failed``.
+    - ``score`` is a ``RolloutScore`` or None: a scored ``RolloutScore`` exactly when ``outcome`` is ``finished``,
+      ``RolloutScore.failed()`` or None when ``outcome`` is ``failed``, and None for every other outcome.
+    - ``trial_exception`` is a non-empty string or None; it is None unless ``outcome`` is ``finished`` or ``failed``.
+    - ``started_at`` is a finite Unix timestamp in seconds or None.
+    - ``ended_at`` is a finite Unix timestamp in seconds or None.
+
+    JSON keys:
+
+    - ``outcome`` (string): one of ``finished``, ``failed``, ``deferred``, ``handed_back``, ``stopped``,
+      ``lease_expired`` or ``cancelled``.
+    - ``error`` (string): non-empty reason for a non-finished attempt; omitted when null.
+    - ``cause`` (string): failure cause name from ``ROLLOUT_FAILURE_CAUSES`` for a failed attempt; omitted when null.
+    - ``score`` (number or string): finite score for a finished attempt, or ``"failed"`` for a trial that finished
+      with a failed score; omitted when null.
+    - ``trial_exception`` (string): Harbor exception class name when the trial ended with one; omitted when null.
+    - ``started_at`` (number): finite Unix timestamp in seconds when the attempt was taken; omitted when null.
+    - ``ended_at`` (number): finite Unix timestamp in seconds when the attempt ended; omitted when null.
+
+    Purpose: the evaluation worker writes it in ``ATTEMPTS_METADATA`` on failure, deferral, stop or hand-back; control
+    archives a final attempt into ``ATTEMPTS_METADATA`` before retrying or resuming it; and ``EvaluationReads`` reads
+    it to render per-attempt rollout history.
+    """
+
+    outcome: RolloutAttemptOutcome
+    error: str | None = None
+    cause: str | None = None
+    score: RolloutScore | None = None
+    trial_exception: str | None = None
+    ended_at: float | None = None
+    started_at: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.outcome not in ROLLOUT_ATTEMPT_OUTCOMES:
+            raise ValueError(f"outcome must be one of {ROLLOUT_ATTEMPT_OUTCOMES}, not {self.outcome!r}")
+        if self.error is not None:
+            require_text(self.error, "error")
+            if self.outcome == "finished":
+                raise ValueError("a finished attempt has no error")
+        if self.cause is not None:
+            if self.outcome != "failed":
+                raise ValueError("only a failed attempt has a failure cause")
+            if self.cause not in ROLLOUT_FAILURE_CAUSES:
+                raise ValueError(f"cause must be one of {ROLLOUT_FAILURE_CAUSES}, not {self.cause!r}")
+        if self.score is not None and not isinstance(self.score, RolloutScore):
+            raise TypeError("score is a RolloutScore or None")
+        if self.outcome == "finished":
+            if self.score is None or self.score.is_failed:
+                raise ValueError("a finished attempt has a numeric score")
+        elif self.outcome == "failed":
+            if self.score is not None and not self.score.is_failed:
+                raise ValueError("a failed attempt cannot have a numeric score")
+        else:
+            if self.score is not None:
+                raise ValueError(f"a {self.outcome} attempt has no score")
+        if self.trial_exception is not None:
+            require_text(self.trial_exception, "trial_exception")
+            if self.outcome not in ("finished", "failed"):
+                raise ValueError(f"a {self.outcome} attempt has no trial_exception")
+        if self.started_at is not None and not is_finite_time(self.started_at):
+            raise ValueError("started_at is a finite time or None")
+        if self.ended_at is not None and not is_finite_time(self.ended_at):
+            raise ValueError("ended_at is a finite time or None")
+
+    def to_json(self) -> dict[str, JsonValue]:
+        value: dict[str, JsonValue] = {"outcome": self.outcome}
+        if self.error is not None:
+            value["error"] = self.error
+        if self.cause is not None:
+            value["cause"] = self.cause
+        if self.score is not None:
+            value["score"] = self.score.to_json()
+        if self.trial_exception is not None:
+            value["trial_exception"] = self.trial_exception
+        if self.started_at is not None:
+            value["started_at"] = self.started_at
+        if self.ended_at is not None:
+            value["ended_at"] = self.ended_at
+        return value
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        outcome = read_text(value, "outcome")
+        if outcome not in ROLLOUT_ATTEMPT_OUTCOMES:
+            raise MessageError(f"outcome must be one of {', '.join(ROLLOUT_ATTEMPT_OUTCOMES)}", key="outcome")
+        error = read_optional_text(value, "error")
+        raw_cause = read_optional_text(value, "cause")
+        cause = (
+            None if raw_cause is None else (raw_cause if raw_cause in ROLLOUT_FAILURE_CAUSES else OTHER_FAILURE_CAUSE)
+        )
+        raw_score = value.get("score")
+        score: RolloutScore | None
+        if raw_score is None:
+            score = None
+        else:
+            try:
+                score = RolloutScore.from_json(raw_score)
+            except ValueError as refused:
+                raise MessageError(f"score: {refused}", key="score") from refused
+        trial_exception = read_optional_text(value, "trial_exception")
+        started_at = read_optional_number(value, "started_at")
+        ended_at = read_optional_number(value, "ended_at")
+        try:
+            return cls(
+                cast(RolloutAttemptOutcome, outcome),
+                error,
+                cause,
+                score,
+                trial_exception,
+                ended_at,
+                started_at,
+            )
+        except (TypeError, ValueError) as refused:
+            raise MessageError(str(refused)) from refused
+
+
 #: The metadata of a rollout item that counts the agent calls of each attempt: the attempt, as a decimal string, to the
 #: number of agent calls that its worker captured (``RolloutCalls``). The worker writes it before the attempt ends; the
 #: calls can still be on their way to the data store then (``agent_calls_kept``).
@@ -653,6 +812,10 @@ EVALUATIONS_CONTRACT = QueueContract(
         AGENT_CALLS_METADATA: "an object of each attempt, as a decimal string, to the number of agent calls that "
         "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
         "check them against it (agent_calls_kept).",
+        ATTEMPTS_METADATA: "an object of each ended attempt, as a decimal string from 1, to its RolloutAttempt JSON "
+        "object ({outcome, error, cause, score, trial_exception, started_at, ended_at}); the evaluation worker writes "
+        "it when an attempt fails or is given back, control archives a final attempt before retrying or resuming it, "
+        "and evaluation reads expose per-attempt outcomes.",
         SANDBOX_REQUEUE_COUNT_METADATA: "number of times the worker requeued this rollout at the sandbox "
         "provider's request without consuming a retry. Defaults to 0.",
         SANDBOX_STOP_RECORD_METADATA: "provider record used to stop the attempt's sandboxes and confirm "
@@ -692,6 +855,71 @@ def agent_calls_kept(item: WorkItem, kept: Mapping[int, int]) -> bool:
     return True
 
 
+def compact_attempt_error(error: str | None) -> str | None:
+    """Sanitize, trim and bound ``error`` for ``ATTEMPTS_METADATA``; return None for empty or missing text."""
+    if error is None:
+        return None
+    trimmed = failure_text(error, default="")
+    if not trimmed:
+        return None
+    if len(trimmed) <= MAX_ATTEMPT_ERROR_LENGTH:
+        return trimmed
+    return trimmed[: MAX_ATTEMPT_ERROR_LENGTH - 3].rstrip() + "..."
+
+
+def parse_rollout_attempts(value: object, *, max_attempt: int | None = None) -> dict[int, RolloutAttempt]:
+    """Validate and parse an ``ATTEMPTS_METADATA`` mapping strictly, raising ``ValueError`` on invalid entries."""
+    if not isinstance(value, Mapping):
+        raise ValueError("attempts must be a JSON object")
+    parsed: dict[int, RolloutAttempt] = {}
+    for key, entry in value.items():
+        if not isinstance(key, str) or not key.isdecimal():
+            raise ValueError("attempt keys must be decimal strings from 1")
+        number = int(key)
+        if number < 1 or str(number) != key:
+            raise ValueError("attempt keys must be canonical decimal strings from 1")
+        if max_attempt is not None and number > max_attempt:
+            raise ValueError("attempt records must refer to an existing attempt")
+        if not isinstance(entry, Mapping):
+            raise ValueError("each attempt record must be a JSON object")
+        try:
+            parsed[number] = RolloutAttempt.from_json(entry)
+        except MessageError as refused:
+            raise ValueError(f"attempt {number}: {refused}") from refused
+    return parsed
+
+
+def rollout_attempts(item: WorkItem) -> dict[int, RolloutAttempt]:
+    """The valid ``RolloutAttempt`` entries stored in ``item.metadata[ATTEMPTS_METADATA]``, keyed by attempt number.
+
+    Malformed or non-matching entries are skipped so older or partially written items stay readable.
+    """
+    stored = item.metadata.get(ATTEMPTS_METADATA)
+    if not isinstance(stored, Mapping):
+        return {}
+    found: dict[int, RolloutAttempt] = {}
+    for key, entry in stored.items():
+        if not isinstance(key, str) or not key.isdecimal() or not isinstance(entry, Mapping):
+            continue
+        number = int(key)
+        if number < 1 or str(number) != key:
+            continue
+        try:
+            found[number] = RolloutAttempt.from_json(entry)
+        except MessageError:
+            continue
+    return found
+
+
+def recorded_attempt_metadata(item: WorkItem, attempt: int, record: RolloutAttempt) -> dict[str, JsonValue]:
+    """The ``ATTEMPTS_METADATA`` object of ``item`` with ``attempt`` set to ``record``."""
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise ValueError("attempt must be an integer from 1")
+    updated = rollout_attempts(item)
+    updated[attempt] = record
+    return {str(number): updated[number].to_json() for number in sorted(updated)}
+
+
 def rollout_of(item: WorkItem) -> EvaluationRollout:
     """The payload of ``item``, a rollout or a template item of the evaluations queue.
 
@@ -710,11 +938,32 @@ RECIPE_ROUND_KIND_CONTRACT = WorkKind(
     RoundTrialResult,
     EmptyMessage,
 )
+#: A ``recipe_round_isolated`` item, with the ID, the payload and the result of a ``recipe_round`` item.
+ISOLATED_RECIPE_ROUND_KIND_CONTRACT = WorkKind(
+    ISOLATED_RECIPE_ROUND_KIND,
+    "Run one attempt of one round, as recipe_round, in a cloud sandbox of its own: only a worker with "
+    "sandbox.recipe-rounds takes it.",
+    RoundWork,
+    RoundTrialResult,
+    EmptyMessage,
+)
 #: The queue of the round trials.
 RECIPE_ROUNDS_CONTRACT = QueueContract(
     RECIPE_ROUNDS_QUEUE,
     "The rounds of the scenarios' recipe runs, which control's round loop queues and the evaluation service runs.",
     ("control",),
     ("evaluation",),
-    (RECIPE_ROUND_KIND_CONTRACT,),
+    (RECIPE_ROUND_KIND_CONTRACT, ISOLATED_RECIPE_ROUND_KIND_CONTRACT),
 )
+
+
+def round_work_of(item: WorkItem) -> RoundWork:
+    """The payload of ``item``, a round trial of either kind; ``MessageError`` for another item."""
+    work: RoundWork = RECIPE_ROUNDS_CONTRACT.work_kind(item.kind).payload_of(item)
+    return work
+
+
+def round_result_of(item: WorkItem) -> RoundTrialResult | None:
+    """The result of ``item``, a round trial of either kind, or None without one; ``MessageError`` for another item."""
+    result: RoundTrialResult | None = RECIPE_ROUNDS_CONTRACT.work_kind(item.kind).result_of(item)
+    return result

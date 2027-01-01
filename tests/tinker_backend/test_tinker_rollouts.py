@@ -380,6 +380,39 @@ def test_the_sampler_chat_answers_a_bad_request_and_a_sampler_failure_with_their
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
+    ("error_status", "expected_status", "message"),
+    [
+        (402, 402, "billing required"),
+        (403, 403, "forbidden key"),
+        (418, 400, "unexpected client status"),
+        (503, 502, "service unavailable"),
+        (504, 502, "request timed out"),
+    ],
+)
+def test_the_sampler_chat_maps_upstream_status_errors_without_closing_the_connection(
+    error_status, expected_status, message
+):
+    from reef.core.errors import UpstreamStatusError
+
+    class Failing(Sampler):
+        def sample(self, sampler_path, prompt, params, *, topk_logprobs):
+            raise UpstreamStatusError(message, status=error_status)
+
+    chat = {"messages": [{"role": "user", "content": "hi"}]}
+    with ChatEndpoint(
+        SamplerChat(Failing(), None, model=MODEL, runtime_load_id="tinker:base", topk_logprobs=0)
+    ) as endpoint:
+        request = urllib.request.Request(
+            f"{endpoint.url}/v1/chat/completions", data=json.dumps(chat).encode(), method="POST"
+        )
+        with pytest.raises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(request, timeout=60)
+    assert raised.value.code == expected_status
+    assert message in raised.value.read().decode()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     ("rollout", "message"),
     [
         (None, "needs the rollout parameter"),

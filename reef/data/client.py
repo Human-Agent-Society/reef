@@ -22,7 +22,7 @@ from reef.core.work.training import JOBS_QUEUE
 from reef.data.client_reads import RemoteWorkReads
 from reef.data.http_client import DataClient
 from reef.data.wire import RevisionConflictError, check_path_identifier
-from reef.protocol.base import JsonValue
+from reef.protocol.base import JsonValue, failure_text
 from reef.storage.coordination.clock import HostClock
 from reef.storage.coordination.work_queue import (
     FairGroup,
@@ -308,7 +308,7 @@ class RemoteWorkQueue(RemoteWorkReads):
         _, credential = self.held_claim(queue, item_id, worker_id, claim, attempt)
         body: dict[str, object] = {
             "claim": credential,
-            "error": {"code": "worker_error", "message": error, "retryable": retryable},
+            "error": {"code": "worker_error", "message": failure_text(error), "retryable": retryable},
         }
         if metadata:
             body["metadata"] = dict(metadata)
@@ -337,7 +337,7 @@ class RemoteWorkQueue(RemoteWorkReads):
         body: dict[str, object] = {
             "claim": credential,
             "reason": "capacity" if deferred else "shutdown",
-            "error": error,
+            "error": failure_text(error),
             "deferred": deferred,
             "final": final,
             "metadata": dict(metadata or {}),
@@ -355,7 +355,7 @@ class RemoteWorkQueue(RemoteWorkReads):
             self.item_path(queue, item_id, "cancel"),
             {
                 **self.producer_body(item),
-                "reason": error,
+                "reason": failure_text(error),
             },
             missing_ok=True,
         )
@@ -371,7 +371,7 @@ class RemoteWorkQueue(RemoteWorkReads):
             self.http.request_json(
                 "POST",
                 self.collection_path(queue, "cancel-batch"),
-                {"ids": list(item_ids), "reason": error},
+                {"ids": list(item_ids), "reason": failure_text(error)},
             )
         )
 
@@ -390,7 +390,7 @@ class RemoteWorkQueue(RemoteWorkReads):
             self.item_path(queue, item_id, "failure-annotation"),
             {
                 **self.producer_body(item),
-                "error": error,
+                "error": failure_text(error),
                 "metadata": dict(metadata),
             },
             missing_ok=True,

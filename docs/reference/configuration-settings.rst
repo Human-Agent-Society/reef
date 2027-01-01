@@ -37,6 +37,9 @@ The Reef server: its address, authentication and scenario limits.
    ``reef.console-origins`` : list : []
        Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
 
+   ``reef.allowed-hosts`` : list : []
+       Additional DNS hostnames accepted in the HTTP Host header when authentication is disabled, as a JSON/YAML list, without ports or wildcards. Loopback names, IP literals, reef.console-origins hosts, and a non-wildcard reef.host are always accepted.
+
    ``reef.routing-manifest`` : string : unset
        Path of the manifest that routes requests among external targets, for a deployment that trains nothing. Unset turns routing off; reef.routing-deployment holds the router's settings.
 
@@ -44,10 +47,10 @@ The Reef server: its address, authentication and scenario limits.
        Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset, the deployment keeps none and refuses a recipe run.
 
    ``reef.recipe-api-url`` : string : unset
-       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. Unset refuses the start of a recipe run.
+       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. With sandbox.recipe-rounds, only the evaluation service must reach it. Unset refuses the start of a recipe run.
 
    ``reef.recipe-harbor`` : string : harbor
-       The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or a path. Each round runs in the sandbox provider of sandbox.tasks.provider.
+       The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or a path. Each round runs in the sandbox provider of sandbox.tasks.provider. With sandbox.recipe-rounds, the harbor program of each round's sandbox runs it, and Reef does not read this key.
 
    ``reef.allow-implicit-scenario-creation`` : boolean : true
        Let a report or a record import create a scenario that does not exist yet. When false, such a request gets HTTP 404.
@@ -249,8 +252,8 @@ Request providers and engines that serve trained weights.
    ``inference.serving-config`` : object : {}
        The settings of a module:Factory serving runtime; refused without one.
 
-   ``inference.max-loaded-adapters`` : integer : 1
-       Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at least the number of training scenarios; one more lets a new adapter load beside the served one, without a pause of generation.
+   ``inference.max-loaded-adapters`` : integer : unset
+       Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at least the number of training scenarios; one more lets a new adapter load beside the served one, without a pause of generation. Default: 2.
 
    ``inference.prefix-sharing`` : boolean : unset
        Share the engines' prefix cache among requests on the same snapshot. Default: true for serving engines; false turns the prefix cache off. The engines finish their requests and clear the cache before each load that pauses them. An adapter that loads beside the others keeps the cache, which holds the prefixes of each adapter apart.
@@ -521,7 +524,7 @@ The harness that every scenario of the deployment evolves: the adapter, the mode
        The methods' own models by name: url, model, optional api (openai, responses or anthropic), timeout-s, api-key or api-key-env, and metadata. The name served is refused.
 
    ``harness.model-metadata`` : object : {}
-       Model metadata by exact model name: context-window, a positive token count, and reasoning, a boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as codex. Without an entry for the model, such an adapter's binding reads the provider's /models.
+       Model metadata by exact model name: context-window, a positive token count, and reasoning, a boolean. Reef gives the window to each adapter whose model binding states one. Without an entry for the model, an adapter whose binding writes {model_metadata}, such as codex, reads the provider's /models; the others state a default window.
 
    ``harness.state-dir`` : string : .reef/harness
        The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.
@@ -540,10 +543,13 @@ Where tasks and agents run, one subsection for each purpose. Each subsection nam
 .. container:: config
 
    ``sandbox.tasks.provider`` : string : docker
-       Where Harbor task trials run, for the evaluations and for the rounds of a recipe run: docker, e2b or modal. An evaluation request that names no sandbox uses it.
+       Where Harbor task trials run, for the evaluations and, without sandbox.recipe-rounds, for the rounds of a recipe run: docker, e2b or modal. An evaluation request that names no sandbox uses it.
 
    ``sandbox.harness-agent`` : object : unset
        Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the host has one, and runs no agent where it has none.
+
+   ``sandbox.recipe-rounds`` : object : unset
+       The cloud sandbox in which each recipe round runs, with a sandbox of its own: provider (e2b, or a package.module:ClassName that limits the network of a running sandbox) and its options, among them an image with Docker and Harbor (docker/Dockerfile.recipe-round). A recipe with src.secrets does not start then. Unset runs Harbor on the evaluation service's host, in sandbox.tasks.provider.
 
 Evaluation
 ----------

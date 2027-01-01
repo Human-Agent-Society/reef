@@ -85,6 +85,9 @@ KEPT_HTTP_HEADERS = ("Allow", "Retry-After", "WWW-Authenticate")
 #: chat fill it.
 MODEL_ROUTES = web.AppKey("model_routes", set[web.AbstractRoute])
 
+#: Set on a request by ``mark_response_started`` (``on_response_prepare``) right before response headers are sent.
+RESPONSE_STARTED = web.RequestKey("response_started", bool)
+
 
 def error_response(
     status: int,
@@ -231,13 +234,20 @@ def translate_http_error(request: web.Request, exc: web.HTTPException) -> web.Re
 def raised_answer(answer: web.Response) -> web.HTTPError:
     """``answer`` as an exception with the same status, headers and body.
 
-    The middleware raises its answer, as a route raises an HTTP error, so aiohttp and the middlewares outside it
-    treat it as an error: a stream whose headers were sent already is closed, not followed by a second response.
+    The middleware raises its answer, as a route raises an HTTP error, so the middlewares outside it treat it as
+    an error before response headers are sent. aiohttp does not close a started stream on a raised
+    ``HTTPException``; it writes the exception as a second HTTP response, so ``translate_errors`` never raises one
+    after ``RESPONSE_STARTED`` is set.
     """
     headers = {name: value for name, value in answer.headers.items() if name.lower() != "content-type"}
     error = web.HTTPError(headers=headers, text=answer.text, content_type=answer.content_type)
     error.set_status(answer.status)
     return error
+
+
+async def mark_response_started(request: web.Request, response: web.StreamResponse) -> None:
+    """Record on ``request`` that response headers are about to be written (``on_response_prepare``)."""
+    request[RESPONSE_STARTED] = True
 
 
 async def log_refusal(request: web.Request, response: web.StreamResponse) -> None:
@@ -263,18 +273,57 @@ async def translate_errors(request: web.Request, handler):
     except on a model route. An ``InternalError`` and any other exception pass, so the route answers 500.
 
     The log of a mapped error holds its text. On a model route, a 4xx that Reef itself refused logs only the type
-    and the status, because its text can repeat the client's request.
+    and the status, because its text can repeat the client's request. Once ``RESPONSE_STARTED`` is set on the
+    request, the middleware logs the failure, aborts ``request.transport``, and raises a non-``HTTPException``
+    instead of writing a second HTTP response: ``RuntimeError`` without the original cause for an
+    ``HTTPException`` or a non-upstream domain error on a model route (so the server error log omits request text),
+    and otherwise the original domain exception or ``RuntimeError`` chained from the ``HTTPException``.
     """
     try:
         return await handler(request)
     except InternalError:
         raise
     except web.HTTPException as exc:
+        if request.get(RESPONSE_STARTED, False):
+            logger.warning(
+                "%s %r failed with HTTP %d after response headers were sent",
+                request.method,
+                request.path,
+                exc.status,
+            )
+            if request.transport is not None:
+                request.transport.abort()
+            if model_route(request):
+                raise RuntimeError(f"HTTP {exc.status} after response headers were sent") from None
+            raise RuntimeError(f"HTTP {exc.status} after response headers were sent") from exc
         answer = translate_http_error(request, exc)
         if answer is None:
             raise
         raise raised_answer(answer) from exc
     except tuple(error_type for error_type, _ in ERROR_STATUS_TABLE) as exc:
+        if request.get(RESPONSE_STARTED, False):
+            redact = model_route(request) and not isinstance(exc, UpstreamStatusError)
+            if redact:
+                # The text of these refusals can repeat the client's request, at any length.
+                logger.warning(
+                    "%s %r failed with %s after response headers were sent",
+                    request.method,
+                    request.path,
+                    type(exc).__name__,
+                )
+            else:
+                logger.warning(
+                    "%s %r failed with %s after response headers were sent: %s",
+                    request.method,
+                    request.path,
+                    type(exc).__name__,
+                    exc,
+                )
+            if request.transport is not None:
+                request.transport.abort()
+            if redact:
+                raise RuntimeError(f"{type(exc).__name__} after response headers were sent") from None
+            raise
         translated = translate_model_error(exc) if model_route(request) else translate_error(exc)
         if translated is None:
             raise RuntimeError("mapped service error did not translate") from exc
@@ -299,8 +348,10 @@ async def translate_errors(request: web.Request, handler):
 __all__ = [
     "ERROR_STATUS_TABLE",
     "MODEL_ROUTES",
+    "RESPONSE_STARTED",
     "error_response",
     "log_refusal",
+    "mark_response_started",
     "model_route",
     "raised_answer",
     "translate_error",

@@ -205,9 +205,9 @@ A recipe can say what a report must hold, in a JSON Schema (`The reports that a 
 that does not fit, with the name of the field. Without a schema, Reef stores every report, and the recipe's script
 reads it.
 
-When your client knows which call a call follows, it can say so: send the earlier call's receipt in the header
-``x-reef-parent`` of the later call. Reef then links the two exactly, instead of choosing among calls with the same
-messages (`Headers <../reference/http-api.rst#headers>`__). With ``reef-client``, pass it in ``extra_headers``.
+To separate conversations with identical prompts, give each a distinct ``x-reef-session-key`` and repeat it
+on every turn. If you know the parent, also send its receipt in ``x-reef-parent``. Reef prefers that call
+when it belongs to the same session and its request is a prefix of the new request (`Headers <../reference/http-api.rst#headers>`__). With ``reef-client``, pass it in ``extra_headers``.
 
 `The client contract <../developer-guide/production-interfaces.rst#the-client-contract-http>`__ lists every header and
 field of the two calls.
@@ -245,7 +245,12 @@ This is the client of ``minimal``'s example
 
    def ask(question: str) -> tuple[str, str]:
        """One model call through Reef; return the answer and the call's receipt."""
-       request = {"model": "active", "messages": [{"role": "user", "content": question}], "max_tokens": 64}
+       request = {
+           "model": "active",
+           "messages": [{"role": "user", "content": question}],
+           "max_tokens": 64,
+           "chat_template_kwargs": {"enable_thinking": False},
+       }
        body, receipt = client.inference_with_record(SCENARIO, "/v1/chat/completions", request)
        return body["choices"][0]["message"]["content"], receipt
 
@@ -253,6 +258,9 @@ This is the client of ``minimal``'s example
    def report(receipt: str, score: float) -> None:
        """Report on the run that ends with the call ``receipt``: the score of your own check."""
        client.report(SCENARIO, {"score": score}, references=[receipt])
+
+``chat_template_kwargs`` turns off thinking on Qwen3 models served by Reef or Tinker. Remove it for hosted providers
+that do not accept it, such as OpenAI.
 
 ``ask`` keeps the receipt of each call, and ``report`` sends your check's score for the run that ends with it. An
 answer with status 400 or more raises ``ReefClientError``, with its ``status``, its ``code`` or None, and its

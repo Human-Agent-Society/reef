@@ -10,16 +10,29 @@ from typing import Any, cast
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from hypothesis import given
+from hypothesis import strategies as st
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, ChatBackend, answer_chunks, chunk
 
+from reef.core.chat_requests import BILLING_HEADER, strip_billing_header_blocks
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.inference import dialects
-from reef.inference.anthropic import BILLING_HEADER, anthropic_request, strip_billing_header_blocks
+from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, anthropic_request
+from reef.inference.chat import response_json_schema
 from reef.inference.contracts import InferenceHandler
-from reef.inference.dialects import BATCH_SECONDS, MESSAGES_PATH, RESPONSES_PATH, DeltaBatch, NativeCall, model_call
-from reef.inference.engines.sglang.chat import SGLangInferenceHandler
-from reef.inference.engines.vllm.chat import VLLMInferenceHandler
+from reef.inference.dialects import (
+    BATCH_SECONDS,
+    MESSAGES_PATH,
+    RESPONSES_PATH,
+    DeltaBatch,
+    MessagesCall,
+    NativeCall,
+    event_bytes,
+    model_call,
+)
+from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMGenerateClient, VLLMInferenceHandler
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.types import InferenceArtifact, converted_apis
@@ -95,7 +108,7 @@ def test_a_call_that_the_backend_serves_itself_is_not_converted():
 def test_a_buffered_message_keeps_reasoning_tools_and_cached_tokens():
     reply = send(ChatBackend(), MESSAGES_PATH)
     assert reply["content"] == [
-        {"type": "thinking", "thinking": "let me think", "signature": ""},
+        {"type": "thinking", "thinking": "let me think", "signature": LOCAL_THINKING_SIGNATURE},
         {"type": "text", "text": "Hello"},
         {"type": "tool_use", "id": "call_a", "name": "shell", "input": {"cmd": "ls"}},
         {"type": "tool_use", "id": "call_b", "name": "apply_patch", "input": {"content": PATCH}},
@@ -110,6 +123,13 @@ def test_a_streamed_message_builds_the_same_reply():
     assert events[0]["type"] == "message_start" and events[-1]["type"] == "message_stop"
     blocks = [event["content_block"]["type"] for event in events if event["type"] == "content_block_start"]
     assert blocks == ["thinking", "text", "tool_use", "tool_use"]
+    thinking_events = [event for event in events if event.get("index") == 0]
+    thinking_types = [
+        event["delta"]["type"] if event["type"] == "content_block_delta" else event["type"]
+        for event in thinking_events
+    ]
+    assert thinking_types[-2:] == ["signature_delta", "content_block_stop"]
+    assert thinking_events[-2]["delta"]["signature"] == LOCAL_THINKING_SIGNATURE
     arguments: dict[int, str] = {}
     for event in events:
         if event["type"] == "content_block_delta" and event["delta"]["type"] == "input_json_delta":
@@ -143,7 +163,11 @@ def test_the_items_of_a_streamed_response_go_back_as_the_next_turn():
     started = next(event["item"] for event in events if event["type"] == "response.output_item.added")
     assert (started["type"], started["summary"]) == ("reasoning", [])
     items = [event["item"] for event in events if event["type"] == "response.output_item.done"]
-    assert sorted(item["type"] for item in items) == ["custom_tool_call", "function_call", "message", "reasoning"]
+    assert [item["type"] for item in items] == ["reasoning", "message", "function_call", "custom_tool_call"]
+    assert [event["output_index"] for event in events if event["type"] == "response.output_item.done"] == list(
+        range(4)
+    )
+    assert [item["type"] for item in items] == [item["type"] for item in events[-1]["response"]["output"]]
     reasoning = events[-1]["response"]["output"][0]
     assert reasoning["type"] == "reasoning" and reasoning["summary"][0]["text"] == "let me think"
 
@@ -316,6 +340,13 @@ def test_a_tool_of_a_namespace_keeps_its_namespace():
     assert backend.bodies[1]["messages"][1]["tool_calls"][0]["function"]["name"] == "agents__spawn"
 
 
+def test_a_responses_call_can_ask_for_text_or_any_json_object():
+    backend = ChatBackend()
+    send(backend, RESPONSES_PATH, text={"format": {"type": "text"}})
+    send(backend, RESPONSES_PATH, text={"format": {"type": "json_object"}})
+    assert [body.get("response_format") for body in backend.bodies] == [None, {"type": "json_object"}]
+
+
 def test_a_json_schema_reaches_the_backend_from_both_dialects():
     backend = ChatBackend()
     schema = {"type": "object", "properties": {}}
@@ -336,6 +367,10 @@ def test_a_json_schema_reaches_the_backend_from_both_dialects():
         (MESSAGES_PATH, {"tools": [{"type": "web_search_20250305", "name": "web_search"}]}, "web_search_20250305"),
         (MESSAGES_PATH, {"output_config": {"format": {"type": "xml"}}}, "output_config.format"),
         (RESPONSES_PATH, {"previous_response_id": "resp_1"}, "previous_response_id"),
+        (RESPONSES_PATH, {"text": "json"}, "text"),
+        (RESPONSES_PATH, {"text": {"format": "json_schema"}}, "text.format"),
+        (RESPONSES_PATH, {"text": {"format": {"type": "xml"}}}, "text.format"),
+        (RESPONSES_PATH, {"text": {"format": {"type": "json_schema", "name": "out"}}}, "schema object"),
         (RESPONSES_PATH, {"input": []}, "input"),
         (RESPONSES_PATH, {"input": [{"type": "item_reference", "id": "x"}]}, "'item_reference'"),
         (RESPONSES_PATH, {"tools": [{"type": "web_search"}]}, "'web_search'"),
@@ -570,12 +605,14 @@ class MessageTokenTokenizer:
 
     def __init__(self) -> None:
         self.rendered_messages: list[list[dict[str, Any]]] = []
+        self.rendered_kwargs: list[dict[str, Any]] = []
 
     def apply_chat_template(
         self, messages: list[dict[str, Any]], *, tokenize: bool, add_generation_prompt: bool, **kwargs: Any
     ) -> list[int]:
         assert tokenize is True and add_generation_prompt is True
         self.rendered_messages.append(messages)
+        self.rendered_kwargs.append(kwargs)
         return [ord(char) for char in json.dumps(messages, ensure_ascii=False)]
 
     def decode(self, token_ids: list[int], *, skip_special_tokens: bool = False) -> str:
@@ -721,6 +758,47 @@ def test_native_anthropic_handlers_strip_billing_header_and_keep_recorded_body(
     asyncio.run(run())
 
 
+def test_anthropic_request_names_thinking_off_as_reasoning_effort_none() -> None:
+    body = {"model": "m", "max_tokens": 2, "messages": [{"role": "user", "content": "hi"}]}
+    for kind in ("disabled", "between_tools"):
+        assert anthropic_request({**body, "thinking": {"type": kind}})["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in anthropic_request({**body, "thinking": {"type": "enabled"}})
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [SGLangInferenceHandler, VLLMInferenceHandler],
+)
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        (
+            MESSAGES_PATH,
+            {
+                "model": "m",
+                "max_tokens": 2,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "disabled"},
+            },
+        ),
+        (
+            "/v1/chat/completions",
+            {"model": "m", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"},
+        ),
+    ],
+)
+def test_native_chat_handlers_render_a_prompt_with_thinking_off(
+    handler_type: type[SGLangInferenceHandler] | type[VLLMInferenceHandler],
+    path: str,
+    payload: dict[str, Any],
+) -> None:
+    """The engine takes the call itself, so its prompt renderer must apply the request's thinking-off field."""
+    tokenizer = MessageTokenTokenizer()
+    handler = handler_type("http://engine", model_path="model", tokenizer=tokenizer)
+    handler._chat_call(path, payload)
+    assert tokenizer.rendered_kwargs[-1].get("enable_thinking") is False
+
+
 def test_chat_exchange_reads_an_error_object_after_a_second_space() -> None:
     exchange = dialects.ChatExchange(prepared(ChatBackend(), MESSAGES_PATH), artifact())  # type: ignore[arg-type]
 
@@ -806,3 +884,158 @@ def test_messages_provider_call_closes_http_client_and_skips_to_thread_after_loa
     assert reply["choices"][0]["message"]["content"] == "ok"
     assert len(created_clients) == 1
     assert created_clients[0].is_closed
+
+
+def test_response_json_schema_extracts_schema_and_refuses_unsupported_formats() -> None:
+    schema = {"type": "object", "properties": {"capital": {"type": "string"}}, "required": ["capital"]}
+    assert response_json_schema({}) is None
+    assert response_json_schema({"response_format": {"type": "text"}}) is None
+    assert (
+        response_json_schema(
+            {"response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}}
+        )
+        == schema
+    )
+    assert response_json_schema({"response_format": {"type": "json_object"}}) == {"type": "object"}
+    for bad in (
+        "json_object",
+        {"type": "grammar"},
+        {"type": "json_schema"},
+        {"type": "json_schema", "json_schema": {"name": "answer"}},
+    ):
+        with pytest.raises(ValueError, match="response_format"):
+            response_json_schema({"response_format": bad})
+
+
+def test_anthropic_request_forwards_json_schema_output_config() -> None:
+    schema = {"type": "object", "properties": {"capital": {"type": "string"}}}
+    req = anthropic_request(
+        {
+            "model": "m",
+            "max_tokens": 9,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"format": {"type": "json_schema", "schema": schema}},
+        }
+    )
+    assert req["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "output", "schema": schema, "strict": True},
+    }
+    with pytest.raises(ValueError, match="output_config"):
+        anthropic_request(
+            {
+                "model": "m",
+                "max_tokens": 9,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"format": {"type": "json_object"}},
+            }
+        )
+
+
+def test_native_engine_clients_forward_json_schema_in_sampling_params() -> None:
+    schema = {"type": "object", "properties": {"capital": {"type": "string"}}, "required": ["capital"]}
+    request = {
+        "max_tokens": 16,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}},
+    }
+    sglang_params = SGLangGenerateClient().sampling_params(request, {})
+    assert json.loads(sglang_params["json_schema"]) == schema
+    vllm_params = VLLMGenerateClient().sampling_params(request, {})
+    assert vllm_params["structured_outputs"] == {"json": schema}
+
+
+def test_thinking_signatures_are_filled_when_blank_and_preserved_when_present() -> None:
+    call = MessagesCall(ChatBackend(), BODIES[MESSAGES_PATH], model_name="engine-name")
+    buffered = call.reply(
+        {
+            "content": [
+                {"type": "thinking", "thinking": "a"},
+                {"type": "thinking", "thinking": "b", "signature": ""},
+                {"type": "thinking", "thinking": "c", "signature": "   "},
+                {"type": "thinking", "thinking": "d", "signature": "upstream-sig"},
+                {"type": "text", "text": "ok"},
+            ]
+        },
+        {},
+    )
+    assert [block.get("signature") for block in buffered["content"]] == [
+        LOCAL_THINKING_SIGNATURE,
+        LOCAL_THINKING_SIGNATURE,
+        LOCAL_THINKING_SIGNATURE,
+        "upstream-sig",
+        None,
+    ]
+
+    def run_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        stream_call = MessagesCall(ChatBackend(), BODIES[MESSAGES_PATH], model_name="engine-name")
+        frames = [frame for event in events for frame in stream_call.event_frames(event_bytes(event), {})]
+        return [json.loads(frame_data(frame)) for frame in frames]
+
+    stop = {"type": "content_block_stop", "index": 0}
+    empty_start = {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+    }
+    signed_start = {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "thinking", "thinking": "", "signature": "upstream-sig"},
+    }
+    thinking_delta = {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hm"}}
+
+    def sig_delta(signature: str) -> dict[str, Any]:
+        return {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": signature},
+        }
+
+    # Blank signature_delta is rewritten in place without adding a duplicate.
+    rewritten = run_events([empty_start, thinking_delta, sig_delta("   "), stop])
+    assert [
+        event["delta"]["signature"] for event in rewritten if event.get("delta", {}).get("type") == "signature_delta"
+    ] == [LOCAL_THINKING_SIGNATURE]
+    # Missing signature_delta is inserted right before content_block_stop.
+    inserted = run_events([empty_start, thinking_delta, stop])
+    assert [
+        event["delta"]["type"] if event["type"] == "content_block_delta" else event["type"] for event in inserted
+    ] == [
+        "content_block_start",
+        "thinking_delta",
+        "signature_delta",
+        "content_block_stop",
+    ]
+    assert inserted[2]["delta"]["signature"] == LOCAL_THINKING_SIGNATURE
+    # Upstream non-blank signatures are preserved in both signature_delta and content_block_start.
+    preserved_delta = run_events([empty_start, thinking_delta, sig_delta("upstream-sig"), stop])
+    assert [
+        event["delta"]["signature"]
+        for event in preserved_delta
+        if event.get("delta", {}).get("type") == "signature_delta"
+    ] == ["upstream-sig"]
+    preserved_start = run_events([signed_start, thinking_delta, stop])
+    assert [event["type"] for event in preserved_start] == [
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+    ]
+    assert preserved_start[0]["content_block"]["signature"] == "upstream-sig"
+    dropped_blank = run_events([signed_start, sig_delta(""), stop])
+    assert [event["type"] for event in dropped_blank] == ["content_block_start", "content_block_stop"]
+
+
+@given(st.permutations(range(4)))
+def test_output_completions_form_an_ordered_prefix_even_when_tools_finish_first(order):
+    call = dialects.ResponsesCall(ChatBackend(), RESPONSES_BODY, model_name=None)
+    done = []
+    for index in order:
+
+        class Finished:
+            def model_dump(self, index=index, **kwargs):
+                return {"type": "response.output_item.done", "item": {"type": "message"}, "output_index": index}
+
+        done.extend(json.loads(frame_data(frame)) for frame in call.event_frames(Finished(), {}))
+        assert [event["output_index"] for event in done] == list(range(len(done)))
+        assert [event["sequence_number"] for event in done] == list(range(len(done)))
+    assert len(done) == len(order)

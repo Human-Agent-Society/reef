@@ -79,6 +79,10 @@ from each of the commands:
 Starts Reef and stays in the foreground until you press Ctrl-C. It reads the deployment file once, at startup (`The
 deployment file <configuration.rst>`__).
 
+On Linux and macOS, Reef also stops when you close the terminal or the SSH session (SIGHUP). To keep it running after
+you log out, start it with ``nohup reef serve``. A deployment with managed routing reads its policy again on SIGHUP
+instead.
+
 .. code:: text
 
    reef serve [-c FILE] [--<section>.<key> VALUE ...] [--provider {ollama,openai}]
@@ -204,7 +208,8 @@ Starts a run of a recipe directory on a scenario, and creates the scenario when 
 
 .. code:: text
 
-   reef recipe run SCENARIO DIRECTORY [--model MODEL] [--config JSON | --config @PATH] [--url URL] [--token TOKEN]
+   reef recipe run SCENARIO DIRECTORY [--model MODEL] [--config JSON | --config @PATH] [--deadline TIME]
+                   [--url URL] [--token TOKEN]
 
 .. list-table::
    :header-rows: 1
@@ -229,6 +234,10 @@ Starts a run of a recipe directory on a scenario, and creates the scenario when 
      - A JSON object, or ``@`` and the path of a JSON file that holds one, such as ``@config.json``. It merges into the
        ``config`` of ``recipe.yml`` key by key, in nested objects too. Other values replace. Reef refuses a top-level
        key that the ``config`` of ``recipe.yml`` does not have.
+   * - ``--deadline TIME``
+     - ``budget.deadline`` of ``recipe.yml``
+     - An ISO 8601 time with a time zone, such as ``2027-01-31T00:00:00Z``. The run ends then. An earlier
+       ``budget.deadline`` still ends it.
    * - ``--url URL``, ``--token TOKEN``
      - `Common options`_
      - The Reef server and the service token.

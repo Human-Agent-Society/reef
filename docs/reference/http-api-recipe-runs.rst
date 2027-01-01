@@ -33,8 +33,8 @@ tests decide whether a candidate serves. A scenario runs at most one recipe at a
 Control runs each run one round at a time:
 
 #. It opens the next round and queues its trial. The evaluation service runs the trial with Harbor
-   (``reef.recipe-harbor``) in the sandbox provider of the task sandboxes (``sandbox.tasks.provider``). The scripts
-   reach the round routes at ``reef.recipe-api-url``, with a token that Reef makes from ``reef.tokens``. The deployment
+   (``reef.recipe-harbor``) in the sandbox provider of the task sandboxes (``sandbox.tasks.provider``), or in a cloud
+   sandbox of the round's own (``sandbox.recipe-rounds``). The scripts reach the round routes at ``reef.recipe-api-url``, with a token that Reef makes from ``reef.tokens``. The deployment
    must set both.
 #. ``src`` runs and proposes candidates (`Propose a candidate`_). Then the tests run in a container of their own and
    write ``decision.json``.
@@ -61,7 +61,7 @@ rule <http-api-scenarios.rst#activation-rules>`__ does not apply to it.
 artifact. The round then runs again as its next attempt, up to three attempts. After the third, the run fails.
 `Read a recipe run`_ gives the error of each attempt, and `Read the output of a round`_ what its scripts printed.
 
-**When a run ends.** A script finishes it, a person stops it, a round fails three times, or the deadline of its budget
+**When a run ends.** A script finishes it, a person stops it, a round fails three times, or its deadline
 passes. A restart of control does not end a run. A scenario stays loaded while a run runs or a round of an ended
 run is not closed. When the service holds its limit of loaded scenarios (``reef.max-loaded-scenarios``), the
 scenario loads again as soon as a load slot frees.
@@ -98,6 +98,16 @@ directory on disk (`CLI <cli.rst>`__):
        name keeps its value. Each top-level key must be a key of that ``config``. The keys of a nested object, such as
        ``job_parameters``, are not checked.
 
+   ``deadline`` : number
+       A Unix time in seconds that is still to come. The run ends then, as ``finished``. ``budget.deadline`` of
+       ``recipe.yml`` ends the run when it is earlier. Without both, the run has no deadline. From that time on, the
+       scripts of the open round can call neither Reef nor a model.
+
+   ``labels`` : object of strings : {}
+       Names and values of your own, such as who started the run. Reef keeps them and answers them with the run; the
+       scripts do not see them. At most 16. A name has 1 to 64 lowercase letters, digits, ``_``, ``.`` or ``-``, with a
+       letter or a digit first. A value is one line of 1 to 256 characters.
+
 **Response:** 201 with the run:
 
 .. container:: config
@@ -127,6 +137,17 @@ directory on disk (`CLI <cli.rst>`__):
        Unix times in seconds. ``ended_at`` is null while the run runs. Both are null for a run of a release of Reef that
        did not keep them.
 
+   ``ended_commit`` : integer or null
+       The commit number of the scenario when the run ended. Null while the run runs, and for a run of a release of Reef
+       that did not keep it.
+
+   ``deadline`` : number or null
+       The Unix time in seconds at which the run ends at the latest; null for a run without a deadline, and for a run
+       of a release of Reef that did not keep it.
+
+   ``labels`` : object of strings
+       The labels of the request.
+
    ``actions``, ``objectives`` : list
        What ``permissions`` of ``recipe.yml`` allows the scripts.
 
@@ -140,12 +161,12 @@ directory on disk (`CLI <cli.rst>`__):
 .. container:: errors
 
    400
-       An unknown key of the request or of ``config``, a source that control does not keep, or an invalid
+       An unknown key of the request or of ``config``, a deadline that is not still to come, an invalid label, a source that control does not keep, or an invalid
        ``recipe.yml``. The deployment does not have the recipe's ``target`` component, unless the target is
        ``none``.
        ``permissions.objectives`` names an objective that is no built-in of the backend that trains the target.
-       ``report`` names a JSON Schema with a keyword that Reef does not check. Fix the request, the recipe or the
-       deployment, then start again.
+       ``report`` names a JSON Schema with a keyword that Reef does not check. The recipe names ``src.secrets``, and
+       ``sandbox.recipe-rounds`` is set. Fix the request, the recipe or the deployment, then start again.
    403
        Another token than the service token.
    404
@@ -171,7 +192,7 @@ directory on disk (`CLI <cli.rst>`__):
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-       "started_at": 1767000000.0, "ended_at": null,
+       "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}
 
 List the recipe runs
@@ -211,7 +232,7 @@ Lists every run of the scenario. ``reef recipe status SCENARIO`` prints it.
       {"runs": [{"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
                  "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
                  "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-                 "started_at": 1767000000.0, "ended_at": null,
+                 "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
                  "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}]}
 
 Read a recipe run
@@ -237,7 +258,7 @@ is one of:
        The run goes on.
 
    ``finished`` : state
-       A script finished the run, or the deadline of its budget passed.
+       A script finished the run, or its deadline passed.
 
    ``stopped`` : state
        A person stopped the run.
@@ -285,7 +306,8 @@ Each round has:
 
    ``decision`` : object or null
        Null until the round is decided. Then ``round``, ``candidates``, ``outcome`` (``served``, ``kept`` or
-       ``failed``), ``served_artifact``, ``reason``, ``metrics`` and ``feedback``.
+       ``failed``), ``served_artifact``, ``reason``, ``metrics`` and ``feedback``. A run that ends closes its open round
+       as ``failed``, or as ``served`` when the round's choice was active already.
 
    ``training`` : object or null
        The training for whose end the next round waits, with the fields of `Read a training`_. Null when the round
@@ -318,7 +340,7 @@ Each round has:
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-       "started_at": 1767000000.0, "ended_at": null,
+       "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null,
        "rounds": [
          {"round": 0, "attempt": 2, "stage": "decided", "start_artifact": "artifact-1",
@@ -459,6 +481,7 @@ round. A training or an evaluation that the run started goes on: it belongs to t
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "stopped",
        "reason": "a person stopped the run", "started_at": 1767000000.0, "ended_at": 1767003600.0,
+       "ended_commit": 12, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"],
        "report_schema": null}
 
@@ -589,7 +612,8 @@ takes the URL with ``/v1``, and an Anthropic client takes it as it is:
 - The token opens no recorded call, no route that names an artifact or a component, and no other scenario (401). An
   expired token gets 401. A token of a round that ended, or of a run that stopped, gets 403 ``round_closed``.
 - The URL has the address of ``reef.recipe-api-url``. When the model routes have another address, set
-  ``reef.served-url`` to one that the round's sandbox reaches.
+  ``reef.served-url`` to one that the round's sandbox reaches. With ``sandbox.recipe-rounds``, the evaluation service
+  must reach it, not the sandbox.
 
 Call a model outside Reef
 ~~~~~~~~~~~~~~~~~~~~~~~~~

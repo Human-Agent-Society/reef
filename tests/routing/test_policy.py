@@ -149,6 +149,10 @@ class RouterConfigServer:
         #: When set, each ``/ready`` asks the controller to stop before it answers.
         self.stop_at_ready = False
         self.controller: RoutingDeploymentController | None = None
+        #: HTTP status and body for ``mode == "refuse"``, leaving ``document`` unchanged; ``refused_at`` records time.
+        self.refuse_status = 500
+        self.refuse_body: dict[str, object] = {}
+        self.refused_at: float | None = None
         state = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -240,6 +244,25 @@ class RouterConfigServer:
                 document = self.body()["yaml"]
                 state.puts.append(document)
                 mode, state.mode, state.next_mode = state.mode, state.next_mode, "ok"
+                if mode == "refuse":
+                    state.refused_at = time.monotonic()
+                    self.reply(state.refuse_status, state.refuse_body)
+                    return
+                if mode == "lost_unchanged":
+                    self.close_connection = True
+                    return
+                if mode in {"refuse_pending_500", "refuse_hash_changed_500", "refuse_matching_hash_500"}:
+                    candidate_hash = runtime(document)
+                    state.generated = candidate_hash
+                    body: dict[str, object] = {"error": {"code": "WRITE_ERROR"}}
+                    if mode == "refuse_pending_500":
+                        state.activation_status = "pending"
+                    else:
+                        state.active = candidate_hash
+                        if mode == "refuse_matching_hash_500":
+                            body["generated_runtime_hash"] = candidate_hash
+                    self.reply(500, body)
+                    return
                 if mode == "other_writer":
                     state.document = "written: elsewhere\n"
                 if self.headers.get("If-Match") != etag(state.document):
@@ -326,12 +349,14 @@ def domain_case(tmp_path: Path) -> Iterator[PolicyCase]:
 
 
 @contextlib.contextmanager
-def started_case(tmp_path: Path, source: Path, *, resolved_image: str | None = None) -> Iterator[PolicyCase]:
+def started_case(
+    tmp_path: Path, source: Path, *, resolved_image: str | None = None, ready_timeout_seconds: float = 2
+) -> Iterator[PolicyCase]:
     """A ready case; ``resolved_image`` is the image that startup resolved for a source that omits one."""
     actions: list[str] = []
     policy = RoutingDeploymentSettings(
         deployment_id="unit-routing",
-        ready_timeout_seconds=2,
+        ready_timeout_seconds=ready_timeout_seconds,
         drain_timeout_seconds=0.05,
         finalization_timeout_seconds=0.05,
         container_stop_timeout_seconds=0.05,
@@ -1031,6 +1056,59 @@ def test_journal_write_failures_never_reopen(
         case.controller.drain(recovery=False)
         assert "control:close" in case.actions
         assert case.control.active_requests == 0 and case.control.forced_requests == 1
+
+
+@pytest.mark.parametrize("status", [400, 500, 503])
+def test_http_error_refusal_without_document_change_reopens_immediately(tmp_path: Path, status: int) -> None:
+    """When the router refuses PUT without changing the document or runtime, reopen without waiting for timeout."""
+    source = write_source(tmp_path / "source.json")
+    with started_case(tmp_path, source, ready_timeout_seconds=5) as case:
+        committed = case.state()["committed"]
+        original_document = case.router.document
+        case.router.mode = "refuse"
+        case.router.refuse_status = status
+        case.router.refuse_body = {"error": {"code": "WRITE_ERROR", "message": "no space left on device"}}
+        write_source(case.source, keyword="escalate", rule="escalated")
+        reload(case)
+        assert case.router.refused_at is not None
+        elapsed = time.monotonic() - case.router.refused_at
+
+        assert elapsed < 1.0
+        assert len(case.router.puts) == 1
+        assert case.controller.state == "ready"
+        assert case.control.accepting
+        assert case.controller.snapshot_version == case.control.snapshot_version == case.startup_version
+        assert case.router.document == original_document
+        assert case.state() == {"committed": committed}
+        assert "policy_restoring" in case.events()
+        assert case.events()[-1] == "ready"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["lost_unchanged", "refuse_pending_500", "refuse_hash_changed_500", "refuse_matching_hash_500"],
+)
+def test_replace_keeps_inspecting_when_status_is_unknown_or_runtime_changed(case: PolicyCase, mode: str) -> None:
+    """A lost PUT reply or a 5xx with a changing runtime must keep inspecting instead of rejecting immediately."""
+    case.controller.policy = replace(case.controller.policy, ready_timeout_seconds=0.4)
+    management = case.controller.management
+    assert management is not None
+    current = case.router.document
+    candidate = current + "# candidate\n"
+    committed = case.controller.committed_policy()
+    case.router.mode = mode
+    started = time.monotonic()
+    outcome = case.controller.policy_updates.replace_router_document(
+        management,
+        candidate,
+        etag(current),
+        etag(candidate),
+        current_runtime_hash=None if mode == "refuse_matching_hash_500" else committed.runtime_hash,
+    )
+    elapsed = time.monotonic() - started
+    assert outcome == "timeout"
+    assert elapsed >= 0.35
+    assert case.router.puts == [candidate]
 
 
 def test_stop_during_activation_takes_priority_over_opening(case: PolicyCase) -> None:

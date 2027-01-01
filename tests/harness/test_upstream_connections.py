@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
 
 import pytest
-
+import reef_client.upstream
 from tests.support.polling import became_true
 
 from reef.execution.sandbox.relay import Relay
@@ -33,6 +33,9 @@ class Upstream(BaseHTTPRequestHandler):
     """Counts the connections that reach it; a stream for a request with ``stream``, else a completion."""
 
     protocol_version = "HTTP/1.1"
+    # BaseHTTPRequestHandler sends headers and body in separate writes; disable Nagle so macOS without TCP_QUICKACK
+    # does not stall 40 ms per kept HTTP request when the fixture enables pooling below.
+    disable_nagle_algorithm = True
     connections: ClassVar[int] = 0
     requests: ClassVar[int] = 0
 
@@ -61,7 +64,11 @@ class Upstream(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def upstream() -> Iterator[str]:
+def upstream(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    # keeps("http") is False without TCP_QUICKACK (e.g. macOS) to avoid delayed-ACK stalls against two-write
+    # http.server stubs; enable it only there so Linux still exercises the production keeps() decision.
+    if reef_client.upstream.QUICK_ACK is None:
+        monkeypatch.setattr(reef_client.upstream, "keeps", lambda scheme: True)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     Upstream.connections = 0

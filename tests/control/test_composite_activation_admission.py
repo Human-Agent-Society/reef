@@ -6,8 +6,11 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs
 from tests.support.component_trainers import _dispatcher as two_trainer_dispatcher
 from tests.support.component_trainers import _scenario as two_trainer_scenario
@@ -227,12 +230,21 @@ class PinnedSource(DirectorySource):
         return {REFERENCE_FILE: json.dumps(HuggingFaceRevision("org/harness", "0" * 40).to_dict()).encode()}
 
 
+# Fixes: d7bede585
 @pytest.mark.unit
-def test_an_import_binds_one_component_on_the_active_selection_and_activates_nothing(tmp_path: Path) -> None:
+@settings(max_examples=5, deadline=None)
+@given(st.text("abc漢字. 9", min_size=1, max_size=32))
+@example("harness imported")
+def test_an_import_binds_one_component_on_the_active_selection_and_activates_nothing(contents):
+    with TemporaryDirectory() as directory:
+        check_imported_component(Path(directory), contents)
+
+
+def check_imported_component(tmp_path: Path, contents: str):
     dispatcher = _dispatcher(tmp_path, harness_spec=IMPORTING_HARNESS)
     imported_dir = tmp_path / "imported"
     imported_dir.mkdir()
-    (imported_dir / f"{HARNESS}.txt").write_text("harness imported", encoding="utf-8")
+    (imported_dir / f"{HARNESS}.txt").write_text(contents, encoding="utf-8")
     try:
         scenario = _scenario(dispatcher)
         _step(scenario, WEIGHTS)
@@ -286,11 +298,13 @@ def test_an_import_binds_one_component_on_the_active_selection_and_activates_not
                 directory=store(tmp_path),
             )
 
+        # Removing the source proves that this component can read the imported copy independently.
+        (imported_dir / f"{HARNESS}.txt").unlink()
         # Activating it binds the imported harness to the weights that serve now.
         scenario.artifact_changes.activate(imported.artifact_id, HARNESS)
         assert component_files(scenario, scenario.repository.require_current_artifact()) == {
             WEIGHTS: "weights step 1",
-            HARNESS: "harness imported",
+            HARNESS: contents,
         }
     finally:
         dispatcher.close()
