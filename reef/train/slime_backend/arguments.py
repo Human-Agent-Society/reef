@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from reef.core.config import interpolate_config
@@ -93,7 +94,7 @@ def absolute_path(path: str) -> str:
     """``path`` with ``~`` expanded and, when relative, joined to this process's working directory."""
     expanded = os.path.expanduser(path)
     # The kernel must follow symlinks before interpreting any subsequent parent component.
-    return expanded if os.path.isabs(expanded) else os.path.join(os.getcwd(), expanded)
+    return str(Path(expanded).absolute())
 
 
 def slime_options(settings: Mapping[str, Any]) -> dict[str, OptionValue]:

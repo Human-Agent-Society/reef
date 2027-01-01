@@ -216,3 +216,10 @@ def test_worker_paths_follow_links_before_parent_components(option, absolute):
         resolved = slime_options({"training_backend_options": {option: str(value)}})
         assert Path(resolved[option]).is_absolute()
         assert Path(resolved[option]).samefile(expected)
+
+
+@given(st.from_regex("[a-z]{1,10}", fullmatch=True))
+def test_anchored_worker_paths_remove_current_directory_but_keep_parent_steps(name):
+    options = {"sglang-config": f"./{name}/./../worker.yaml"}
+    resolved = slime_options({"training_backend_options": options})
+    assert resolved["sglang-config"] == str(Path.cwd() / name / ".." / "worker.yaml")
