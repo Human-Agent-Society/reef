@@ -227,7 +227,7 @@ allowed-confusables = ["α", "γ", "−"]
 [tool.mypy]
 # Reef's training adapters are checked with the rest of the package; the
 # runtime remains a separately installed distribution.
-files = ["reef"]
+files = ["reef", ".github/scripts/check_code_conventions.py"]
 python_version = "3.12"  # sync with requires-python in [project]
 ignore_missing_imports = true
 

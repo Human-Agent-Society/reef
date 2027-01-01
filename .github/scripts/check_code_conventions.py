@@ -267,8 +267,8 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             )
             direct = value.elts if isinstance(value, (ast.List, ast.Tuple, ast.Set)) else [value]
             for call, callee in info.calls:
-                target = None if callee in hidden or callee in replaced else callee
-                calls.append((target, not conditional and target is not None and call in direct))
+                resolved = None if callee in hidden or callee in replaced else callee
+                calls.append((resolved, not conditional and resolved is not None and call in direct))
             # Class locals shadow the module only after their binding executes.
             if not conditional and isinstance(
                 statement, (ast.Assign, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef)
@@ -383,8 +383,8 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
             bound.add(part.id)
         else:
             if isinstance(part, ast.Call):
-                name = part.func.id if isinstance(part.func, ast.Name) and part.func.id not in hidden else None
-                calls.append((part, name))
+                callee = part.func.id if isinstance(part.func, ast.Name) and part.func.id not in hidden else None
+                calls.append((part, callee))
             if isinstance(part, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and part.name:
                 bound.add(part.name)
             if isinstance(part, ast.MatchMapping) and part.rest:
