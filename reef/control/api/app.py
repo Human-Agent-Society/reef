@@ -32,6 +32,7 @@ from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
 from reef.control.scenario.registry import ScenarioDirectory
+from reef.control.workers.serving import ServingWorker
 from reef.core.http.auth import RequestAuthorizer, normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
@@ -447,13 +448,17 @@ def assemble_evaluations(
 
 
 class PreloadPriorityListener(StartingScenarioListener):
-    """Forward starting model requests to an embedded control dispatcher's preload queue."""
+    """Forward starting model requests to control's preload queue and the serving worker."""
 
-    def __init__(self, lifecycle: DispatcherLifecycle) -> None:
+    def __init__(self, lifecycle: DispatcherLifecycle | None, serving_worker: ServingWorker | None = None) -> None:
         self.lifecycle = lifecycle
+        self.serving_worker = serving_worker
 
     def scenario_starting(self, scenario: str) -> None:
-        self.lifecycle.prioritize_preload(scenario)
+        if self.lifecycle is not None:
+            self.lifecycle.prioritize_preload(scenario)
+        if self.serving_worker is not None:
+            self.serving_worker.prioritize_scenario(scenario)
 
 
 def create_app(
@@ -568,7 +573,12 @@ def create_app(
                 scenarios=DirectoryScenarios(dispatcher.scenarios),
                 named_models=named_models,
                 on_starting=(
-                    PreloadPriorityListener(dispatcher.lifecycle) if dispatcher.services.runs_control else None
+                    PreloadPriorityListener(
+                        dispatcher.lifecycle if dispatcher.services.runs_control else None,
+                        dispatcher.serving_worker,
+                    )
+                    if dispatcher.services.runs_control or dispatcher.serving_worker is not None
+                    else None
                 ),
             )
         else:

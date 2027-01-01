@@ -824,3 +824,27 @@ def test_row_selection_notifies_on_starting_only_for_pending_or_starting_states(
         assert listener.scenarios == ["late-scenario", "late-scenario"]
 
     asyncio.run(exercise())
+
+
+@pytest.mark.unit
+def test_preload_priority_listener_forwards_to_lifecycle_and_serving_worker() -> None:
+    """``PreloadPriorityListener`` forwards demand to control preload and/or the serving worker when present."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from reef.control.api.app import PreloadPriorityListener
+    from reef.control.dispatcher_lifecycle import DispatcherLifecycle
+    from reef.control.workers.serving import ServingWorker
+
+    calls: list[tuple[str, str]] = []
+    lifecycle = cast(
+        DispatcherLifecycle, SimpleNamespace(prioritize_preload=lambda scenario: calls.append(("preload", scenario)))
+    )
+    worker = cast(
+        ServingWorker, SimpleNamespace(prioritize_scenario=lambda scenario: calls.append(("serving", scenario)))
+    )
+
+    PreloadPriorityListener(lifecycle, worker).scenario_starting("s2")
+    PreloadPriorityListener(None, worker).scenario_starting("s3")
+    PreloadPriorityListener(lifecycle, None).scenario_starting("s4")
+    assert calls == [("preload", "s2"), ("serving", "s2"), ("serving", "s3"), ("preload", "s4")]

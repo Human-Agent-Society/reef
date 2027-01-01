@@ -2242,3 +2242,112 @@ def test_cancel_during_registration_releases_the_late_request(startup, monkeypat
 
     asyncio.run(run())
     assert not routes.has_requests(served)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prioritize_before_recovery", [False, True])
+def test_serving_worker_prioritizes_requested_scenario_ahead_of_recovery_queue(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, prioritize_before_recovery: bool
+) -> None:
+    """After a restart, ``on_starting`` for a late scenario claims and publishes its route ahead of earlier recovery
+    items, whether demand arrives before or after ``recover_completed()`` runs, and skips scenarios with no queued
+    serving work."""
+    from aiohttp import web
+
+    from reef.control.api.app import PreloadPriorityListener
+    from reef.deploy.server.services import ServingPriorityListener
+    from reef.inference.api.row_selection import RowSelection
+    from reef.inference.api.startup_status import StartupStatus
+
+    runtime = PausedRuntime()
+    runtime.release.set()
+    monkeypatch.setattr(runtime, "adopt", lambda served: False)
+    live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    coordination = memory_coordination()
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    control = assemble_dispatcher(
+        backends,
+        live=live,
+        scenario_storage=storage,
+        coordination=coordination,
+        components=frozenset({"control"}),
+        local_artifact_dir=tmp_path / "control",
+    ).start()
+    restarted_runtime = PausedRuntime()
+    restarted_runtime.release.set()
+    monkeypatch.setattr(restarted_runtime, "adopt", lambda served: False)
+    restarted_live = live_objects(StubTrainingComponent(tmp_path / "checkpoints-restarted"), restarted_runtime)
+    initial_worker = ServingWorker(
+        live, backends, coordination, worker_id="inference-1", local_artifact_dir=tmp_path / "inference-1"
+    )
+    restarted_worker = ServingWorker(
+        restarted_live, backends, coordination, worker_id="inference-2", local_artifact_dir=tmp_path / "inference-2"
+    )
+    try:
+        for name in ("s0", "s1", "s2"):
+            control.lifecycle.create_scenario(name)
+        while initial_worker.run_once():
+            pass
+        routes = coordination.served_models
+        requests = coordination.serving_requests
+        for name in ("s0", "s1", "s2"):
+            assert routes.read_scenario(name)
+            assert requests.current_request(name).state == "finished"
+        initial_worker.stop()
+
+        def published_order(worker: ServingWorker) -> list[str]:
+            order: list[str] = []
+            for _ in range(3):
+                assert worker.run_once()
+                published = [name for name in ("s0", "s1", "s2") if name not in order and routes.read_scenario(name)]
+                assert len(published) == 1
+                order.append(published[0])
+            assert not worker.run_once()
+            return order
+
+        if prioritize_before_recovery:
+            before_announcements = coordination.work_queue.announcements(SERVING_QUEUE)
+            restarted_worker.prioritize_scenario("missing")
+            restarted_worker.prioritize_scenario("s2")
+            restarted_worker.prioritize_scenario("s2")
+            assert coordination.work_queue.announcements(SERVING_QUEUE) > before_announcements
+            assert list(restarted_worker.priority_scenarios) == ["missing", "s2"]
+            assert published_order(restarted_worker) == ["s2", "s0", "s1"]
+        else:
+            # Run recovery first so s0, s1, s2 sit queued in FIFO order with routes cleared.
+            restarted_worker.owner = serving.ServingLease.acquire(
+                coordination.work_queue,
+                restarted_worker.worker_id,
+                restarted_live.runtime_lifecycle,
+                restarted_worker.stopped,
+            )
+            assert restarted_worker.owner is not None
+            requests.recover_completed(
+                restarted_worker.owner.item,
+                restarted_worker.worker_id,
+                stop_delay_seconds=restarted_worker.stop_delay_seconds,
+                kept=(),
+            )
+            restarted_worker.recovered = True
+            for name in ("s0", "s1", "s2"):
+                assert routes.read_scenario(name) == {}
+
+            cache = ServedModelsCache(routes)
+            status = StartupStatus(cache, requests, FixedEngineClients(Answer()), RegisteredScenarios(backends))
+            listener = PreloadPriorityListener(None, restarted_worker)
+            selection = RowSelection(cache, status, on_starting=listener)
+            before_announcements = coordination.work_queue.announcements(SERVING_QUEUE)
+            listener.scenario_starting("missing")
+            with pytest.raises(web.HTTPServiceUnavailable) as exc_info:
+                asyncio.run(selection.resolve("s2", CHAT, name=None, refresh=True))
+            assert exc_info.value.headers["Retry-After"] == "30"
+            assert "inference_starting" in (exc_info.value.text or "")
+            ServingPriorityListener(restarted_worker).scenario_starting("s2")
+            assert coordination.work_queue.announcements(SERVING_QUEUE) > before_announcements
+            assert list(restarted_worker.priority_scenarios) == ["missing", "s2"]
+            assert published_order(restarted_worker) == ["s2", "s0", "s1"]
+    finally:
+        restarted_worker.stop()
+        initial_worker.stop()
+        control.close()

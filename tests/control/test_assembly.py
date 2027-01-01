@@ -274,6 +274,17 @@ def test_assembly_defers_publication_until_worker_start() -> None:
     finally:
         context.workers.stop()
 
+    from typing import cast
+
+    assert (
+        AssembledWorkers(
+            publisher=assembled.publisher, sweeper=assembled.sweeper, round_loop=assembled.round_loop
+        ).serving_worker
+        is None
+    )
+    with pytest.raises(TypeError, match="serving_worker must be a ServingWorker or None"):
+        AssembledWorkers(serving_worker=cast(ServingWorker, "not-a-worker"))
+
 
 def test_assemble_non_control_registers_the_follower_and_inference() -> None:
     live = LiveObjects(runtime=AssemblyRuntime(serves=True))
@@ -281,6 +292,7 @@ def test_assemble_non_control_registers_the_follower_and_inference() -> None:
     assembled = call_assemble_service_workers(context)
     assert assembled.publisher is None
     assert assembled.sweeper is None
+    assert isinstance(assembled.serving_worker, ServingWorker)
     types = worker_types(context.workers)
     assert DeletedScenarioFollower in types
     assert ServingWorker in types
@@ -290,7 +302,8 @@ def test_assemble_non_control_registers_the_follower_and_inference() -> None:
 def test_assemble_inference_skips_serving_worker_when_runtime_cannot_serve() -> None:
     live = LiveObjects(runtime=AssemblyRuntime(serves=False))
     context = build_assembly_context(frozenset({"inference"}), live=live)
-    call_assemble_service_workers(context)
+    assembled = call_assemble_service_workers(context)
+    assert assembled.serving_worker is None
     assert worker_types(context.workers) == [DeletedScenarioFollower]
 
 
