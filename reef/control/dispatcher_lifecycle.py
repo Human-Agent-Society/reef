@@ -6,8 +6,11 @@ import logging
 import time
 from collections import deque
 from collections.abc import Mapping
+from contextlib import ExitStack
 from threading import Event, Lock
 from typing import Any
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.candidates import ScenarioCandidates
 from reef.control.recipe.rounds.loop import RoundLoop
@@ -25,6 +28,7 @@ from reef.control.workers.store_changes import ScenarioWork
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
+from reef.protocol.base import ReefError
 from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModels
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
@@ -172,33 +176,36 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         """
         if "/" in scenario or scenario in ("", ".", ".."):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-        with self.registry.lock_for(scenario):
+        with ExitStack() as after_unlock, self.registry.lock_for(scenario):
             if not self.registry.directory.has(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             self.registry.require_archivable()
             request_cleanup(self.work.queue, scenario)
             archived = self.registry.archive_registration(scenario)
-            # A sweep of another control instance can have ended the first item, finding no mark yet: the mark
-            # always gets a cleanup item that is not final.
-            request_cleanup(self.work.queue, scenario)
-            if self.publisher is not None:
-                try:
-                    # The inference service answers the scenario 404 at once; the sweep withdraws it again.
-                    self.publisher.withdraw(scenario)
-                except ControlLeaseConflictError:
-                    logger.warning(
-                        "scenario %r: this instance lost the control lease; the sweep withdraws it", scenario
-                    )
-            dropped = self.registry.remove(scenario)
-            self.candidates.forget(scenario)
-            self.local_workers.remove(scenario)
-            self.errors.forget(scenario)
-            if dropped is not None:
-                dropped.close()
-            self.local_workers.close_replaced_instances(scenario)
-        self.registry.forget_lock(scenario)
-        if self.sweeper is not None:
-            self.sweeper.wake()
+            # Once archived, local cleanup must also run if the queue or publisher fails.
+            if self.sweeper is not None:
+                after_unlock.callback(self.sweeper.wake)
+            after_unlock.callback(self.registry.forget_lock, scenario)
+            try:
+                # A sweep of another control instance can have ended the first item, finding no mark yet: the mark
+                # always gets a cleanup item that is not final.
+                request_cleanup(self.work.queue, scenario)
+                if self.publisher is not None:
+                    try:
+                        # The inference service answers the scenario 404 at once; the sweep withdraws it again.
+                        self.publisher.withdraw(scenario)
+                    except ControlLeaseConflictError:
+                        logger.warning(
+                            "scenario %r: this instance lost the control lease; the sweep withdraws it", scenario
+                        )
+            finally:
+                dropped = self.registry.remove(scenario)
+                self.candidates.forget(scenario)
+                self.local_workers.remove(scenario)
+                self.errors.forget(scenario)
+                if dropped is not None:
+                    dropped.close()
+                self.local_workers.close_replaced_instances(scenario)
         return {"scenario": scenario, "archived": list(archived)}
 
     def scenario_loaded(self, instance: Scenario) -> None:
@@ -309,7 +316,10 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         """Until the dispatcher closes, unload each scenario that has no use for ``idle_seconds`` and is idle."""
         while not self.local_workers.closed.wait(min(idle_seconds, check_seconds)):
             for name in self.registry.unused_since(time.monotonic() - idle_seconds):
-                self.unload_if_idle(name)
+                try:
+                    self.unload_if_idle(name)
+                except (SQLAlchemyError, ReefError, OSError):
+                    logger.exception("could not unload idle scenario %r", name)
 
     def prioritize_preload(self, scenario: str) -> None:
         """Move ``scenario`` ahead of remaining queued preload entries when it has not finished loading yet."""

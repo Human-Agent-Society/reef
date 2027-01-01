@@ -381,35 +381,24 @@ class WandbExperimentTracker(ExperimentTracker):
         source_artifacts: ArtifactSelection,
         run_segment: int,
     ) -> ExperimentLogger:
-        with self.scenario_lock(scenario):
-            run_id: str | None = None
-            context: TrainingExperimentContext | None = None
-            with self._lock:
-                logger = self._scenario_loggers.get(scenario)
-                if logger is None:
-                    logger = _WandbScenarioLogger(
-                        self,
-                        scenario=scenario,
-                        recipe=recipe,
-                        source_artifacts=source_artifacts,
-                        run_segment=run_segment,
-                    )
-                    self._scenario_loggers[scenario] = logger
-                else:
-                    logger._rebind(
-                        recipe=recipe,
-                        source_artifacts=source_artifacts,
-                        run_segment=run_segment,
-                    )
-                if self.config.active:
-                    context = logger._context()
-                    run_id = self._run_id(context)
-            if run_id is not None and context is not None:
-                with self._run_lock(run_id):
-                    with self._lock:
-                        existing = self._runs.get(run_id)
-                    if existing is None:
-                        self._initialize_run(run_id, context)
+        # Binding is part of scenario load. The first event opens the provider run.
+        with self.scenario_lock(scenario), self._lock:
+            logger = self._scenario_loggers.get(scenario)
+            if logger is None:
+                logger = _WandbScenarioLogger(
+                    self,
+                    scenario=scenario,
+                    recipe=recipe,
+                    source_artifacts=source_artifacts,
+                    run_segment=run_segment,
+                )
+                self._scenario_loggers[scenario] = logger
+            else:
+                logger._rebind(
+                    recipe=recipe,
+                    source_artifacts=source_artifacts,
+                    run_segment=run_segment,
+                )
             return logger
 
     def correlation_metrics(self, context: TrainingExperimentContext) -> Mapping[str, Any]:

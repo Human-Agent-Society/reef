@@ -396,3 +396,29 @@ def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_
     updated = results.clear_wait_marks("active", "e-wait", "cancelled")
     assert len(updated) == 1
     assert updated[0].metadata[RETRY_WAIT_METADATA] is False
+
+
+def test_startup_reconciliation_retries_a_failed_scenario_list(dispatcher_stack, tmp_path, monkeypatch):
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
+    )
+    results = assemble_evaluations(dispatcher).results
+    listed = threading.Event()
+    names = results.access.registry.directory.names
+    attempts = []
+
+    def interrupted():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("temporary outage")
+        listed.set()
+        return names()
+
+    monkeypatch.setattr(results.access.registry.directory, "names", interrupted)
+    monkeypatch.setattr("reef.control.evaluations.results.DUE_SETTLE_RETRY_SECONDS", 0.02)
+    results.open()
+    try:
+        assert listed.wait(timeout=4)
+        assert results.thread.is_alive()
+    finally:
+        results.close()

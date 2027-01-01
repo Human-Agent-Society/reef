@@ -18,6 +18,8 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import replace
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from reef.control.evaluation_progress import (
     CANCELLED_ERROR,
     STOPPED_ERROR,
@@ -122,7 +124,7 @@ class EvaluationResults:
         """Fail the evaluations whose rollouts the queue lost (``fail_stopped``), then settle each evaluation whose
         rollouts changed, and each one whose due settle time came (``due_settles``), until ``close``. A first read of
         the changes reads every item, so a new thread settles each evaluation, and finds the due times again."""
-        self.fail_stopped()
+        reconcile_at: float | None = 0.0
         sequence = 0
         replay_preparations_at: float | None = 0.0
         # The state of each rollout that its evaluation was settled with (``settled_state``). A change that leaves it,
@@ -130,6 +132,14 @@ class EvaluationResults:
         settled: OrderedDict[str, tuple[str, int, bool]] = OrderedDict()
         settled_limit = 100_000
         while not self.stopped.is_set():
+            if reconcile_at is not None and time.time() >= reconcile_at:
+                try:
+                    self.fail_stopped()
+                except (SQLAlchemyError, ReefError, OSError):
+                    logger.exception("could not reconcile stopped evaluations")
+                    reconcile_at = time.time() + DUE_SETTLE_RETRY_SECONDS
+                else:
+                    reconcile_at = None
             if replay_preparations_at is not None and time.time() >= replay_preparations_at:
                 # Failure of this scan must not stall ordinary rollout settlement.
                 try:

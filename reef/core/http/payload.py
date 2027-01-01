@@ -66,7 +66,7 @@ async def read_object(request: web.Request, *, strict: bool = False) -> dict[str
         if model_route(request):
             raise
         raise RequestStatusError(
-            exc.text, code="limit_exceeded", status=413, max_body_bytes=request.client_max_size
+            exc.text or exc.reason, code="limit_exceeded", status=413, max_body_bytes=request.client_max_size
         ) from exc
     if strict:
         try:

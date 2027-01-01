@@ -725,7 +725,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
         """List registered scenarios from one ``ls-remote`` without acquiring any scenario workspace lock."""
         return tuple(sorted(set(self.persisted_registrations())))
 
-    def read_refs(self, *names: str, timeout_s: float | None = None) -> dict[str, str]:
+    def read_refs(self, *names: str) -> dict[str, str]:
         """Read refs matching ``names`` from the configured repository without taking any scenario workspace lock."""
         return read_remote_refs(
             GitClient(self._work_dir / ".registration-check", self._git_config),
@@ -733,7 +733,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
             names,
             local_repository=local_directory(str(self._repository)),
             source_error=True,
-            timeout_s=timeout_s,
+            timeout_s=REGISTRATION_CHECK_TIMEOUT_SECONDS,
         )
 
     def has_persisted_registration(self, scenario: str) -> bool:
@@ -741,7 +741,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
             return False
         encoded = encoded_scenario(scenario)
         ref_name = self._refs.scenario(encoded)
-        return bool(self.read_refs(ref_name, timeout_s=REGISTRATION_CHECK_TIMEOUT_SECONDS))
+        return bool(self.read_refs(ref_name))
 
     @property
     def archives_registrations(self) -> bool:

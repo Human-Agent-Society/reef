@@ -1160,7 +1160,12 @@ def test_owner_restart_after_an_interrupted_update_recovers_the_committed_policy
 
     recovered = case.controller.startup_source()
     assert RoutingSnapshot.load(recovered).version == case.startup_version
-    assert case.controller.validate_candidate() == case.startup_version
+    if source == "candidate":
+        version = case.controller.validate_candidate()
+        assert version is not None and version != case.startup_version
+    else:
+        with pytest.raises(ValueError):
+            case.controller.validate_candidate()
     # Not retired before this generation's router runs the committed policy.
     case.router.activation_status, case.router.active = "pending", "loading"
     with pytest.raises(RoutingControlError):

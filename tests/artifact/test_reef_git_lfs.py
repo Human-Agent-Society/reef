@@ -4241,3 +4241,23 @@ def test_open_repository_uses_single_config_read_fast_path_for_configured_clone(
     assert any(cmd[:2] == ("lfs", "install") for cmd in commands.commands)
     assert run_git("--git-dir", git_dir, "config", "--local", "--get", "filter.lfs.clean") == "git-lfs clean -- %f"
     assert run_git("--git-dir", git_dir, "config", "--local", "--get", "filter.LFS.clean") == "git-lfs clean -- %f"
+
+
+@pytest.mark.unit
+def test_all_factory_ref_reads_bound_the_wait_for_a_silent_remote(tmp_path, monkeypatch):
+    from reef.artifact import git_lfs
+
+    limits = []
+
+    def refs(*args, **kwargs):
+        limits.append(kwargs["timeout_s"])
+        return {}
+
+    monkeypatch.setattr(git_lfs, "read_remote_refs", refs)
+    factory = GitLFSRepositoryBackend.factory(
+        "https://example.invalid/artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    assert not factory.has_persisted_registration("demo")
+    assert not factory.has_archived_registration("demo")
+    assert factory.persisted_registrations() == ()
+    assert limits == [git_lfs.REGISTRATION_CHECK_TIMEOUT_SECONDS] * 3

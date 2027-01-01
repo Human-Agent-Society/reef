@@ -221,7 +221,9 @@ def register_scenario_changes(
         # the ordered update between two accepted settings.
         def apply_update() -> dict[str, object]:
             result: dict[str, object] = {"scenario": name}
-            changes = {key: payload[key] for key in ("artifact_evaluation", "activation") if key in payload}
+            changes: dict[str, object] = {
+                key: payload[key] for key in ("artifact_evaluation", "activation") if key in payload
+            }
             if changes:
                 result.update(evaluations.configure(name, changes))
             if "serving_config" in payload:

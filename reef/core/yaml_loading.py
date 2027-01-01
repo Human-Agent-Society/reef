@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TextIO
 
 import yaml
 
@@ -29,7 +29,7 @@ class MarkedSafeLoader(yaml.SafeLoader):
             raise yaml.constructor.ConstructorError(None, None, reason, node.start_mark) from exc
 
 
-def _repeated_keys(node: yaml.Node, visited: set[yaml.Node], path: str = "") -> list[str]:
+def repeated_keys(node: yaml.Node, visited: set[yaml.Node], path: str = "") -> list[str]:
     """Describe every mapping key that appears twice, with the lines of both occurrences."""
     if node in visited:
         return []
@@ -46,14 +46,14 @@ def _repeated_keys(node: yaml.Node, visited: set[yaml.Node], path: str = "") -> 
                 repeated.append(f"{name} (lines {first_lines[key_node.value]} and {line})")
             else:
                 first_lines[key_node.value] = line
-            repeated.extend(_repeated_keys(value_node, visited, name))
+            repeated.extend(repeated_keys(value_node, visited, name))
     elif isinstance(node, yaml.SequenceNode):
         for index, item in enumerate(node.value):
-            repeated.extend(_repeated_keys(item, visited, f"{path}[{index}]"))
+            repeated.extend(repeated_keys(item, visited, f"{path}[{index}]"))
     return repeated
 
 
-def load_yaml_document(handle: Any) -> tuple[Any, list[str]]:
+def load_yaml_document(handle: str | TextIO) -> tuple[Any, list[str]]:
     """Load one YAML document as ``yaml.safe_load`` does, also reporting repeated mapping keys."""
     loader = MarkedSafeLoader(handle)
     try:
@@ -62,7 +62,7 @@ def load_yaml_document(handle: Any) -> tuple[Any, list[str]]:
             return None, []
         # PyYAML expands merges in place. Only duplicate keys in the
         # original mapping are ambiguous, not explicit overrides.
-        repeated = _repeated_keys(node, set())
+        repeated = repeated_keys(node, set())
         return loader.construct_document(node), repeated
     finally:
         loader.dispose()
