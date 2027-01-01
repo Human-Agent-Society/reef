@@ -358,7 +358,8 @@ them, and what the scenario serves.
        With ``expected_inputs_digest``, all eligible tasks must match at this update and again before each new
        evaluation samples tasks. A training commit keeps the policy it saw. A mismatch skips that publication
        and logs the reason. A duplicate delivery of accepted work keeps its original inputs.
-       Without the digest, tasks may arrive later. Deployments with ``evaluation.require-pinned-inputs`` require
+       With ``expected_collection_revision``, the entire expanded collection must match and the eval split must
+       hold every member at both checks. Without either condition, tasks may arrive later. Deployments with ``evaluation.require-pinned-inputs`` require
        a digest for every policy. Save existing policies again with verified inputs before enabling this setting.
 
    ``activation`` : object or null

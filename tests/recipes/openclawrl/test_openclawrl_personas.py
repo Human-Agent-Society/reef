@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from recipes.openclawrl.examples.openclawrl.user_sim.personas import (
     STUDENT,
@@ -19,11 +21,12 @@ So the answer is 6 apples.
 
 
 @pytest.mark.property
-def test_student_needs_two_steps_even_with_currency_units_or_inline_math() -> None:
+@given(left=st.integers(1, 999), right=st.integers(1, 999))
+def test_student_needs_two_steps_even_with_currency_units_or_inline_math(left, right) -> None:
     # Missing work and style are independent. A single calculation is still insufficient.
-    for first in ("3 * 4", "$900 divided by 20", "150 meters times $194", "15 minus 6"):
+    for first in ("3 * 4", "$900 divided by 20", "150 meters times $194", "15 minus 6", f"{left} minus {right}"):
         assert student_violations(first) == ["no-shown-work"], first
-        for second in ("12 + 5", "$45 plus $20", "170 times $65", "9 minus 3"):
+        for second in ("12 + 5", "$45 plus $20", "170 times $65", "9 minus 3", f"{right} + {left}"):
             reply = f"First we do {first}. Then we do {second}."
             assert STUDENT.prefers(reply), reply
             assert student_violations(reply) == []

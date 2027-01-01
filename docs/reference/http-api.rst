@@ -522,6 +522,8 @@ Read, change and delete items; deleted items, collections and the sets that a sc
      - List items
    * - `POST /reef/namespaces/{owner}/data/count <http-api-data-items.rst#post-reef-namespaces-owner-data-count>`__
      - Count items
+   * - `POST /reef/namespaces/{owner}/data/sync <http-api-data-items.rst#post-reef-namespaces-owner-data-sync>`__
+     - Request a data sync
    * - `GET /reef/namespaces/{owner}/data/{item_id} <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id>`__
      - Read an item
    * - `POST /reef/namespaces/{owner}/data/read <http-api-data-items.rst#post-reef-namespaces-owner-data-read>`__

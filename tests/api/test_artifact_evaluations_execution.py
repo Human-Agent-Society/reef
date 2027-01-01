@@ -1269,7 +1269,7 @@ def test_the_original_evaluation_cap_is_still_enforced_after_retry(limit):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("changed", [None, "add", "sort"])
+@pytest.mark.parametrize("changed", [None, "add", "sort", "collection"])
 @pytest.mark.parametrize("durable", [True, False])
 def test_automatic_policies_check_all_inputs_before_sampling_and_keep_the_first_start(
     dispatcher_stack, tmp_path, changed, durable
@@ -1283,20 +1283,26 @@ def test_automatic_policies_check_all_inputs_before_sampling_and_keep_the_first_
             artifact = await created(client, tmp_path, "add", "sort")
             data = dispatcher.data.store
             files = {name: data.read("s", name).digest for name in ("add", "sort")}
-            policy = {
-                "harness": {"name": "terminus-2"},
-                "expected_inputs_digest": inputs_digest(files, None),
-                "num_samples": 1,
-            }
+            policy = {"harness": {"name": "terminus-2"}, "num_samples": 1}
+            if changed == "collection":
+                data.update("s", ["add", "sort"], {"benchmarks": ["full"]})
+                path = "/reef/namespaces/s/collections/suite"
+                assert (await client.put(path, headers=AUTH, json={"benchmarks": ["full"]})).status == 200
+                saved = await client.get(path + "?revision=true", headers=AUTH)
+                policy.update(
+                    collection="suite", expected_collection_revision=(await saved.json())["collection_revision"]
+                )
+                condition = "expected_collection_revision"
+            else:
+                condition = "expected_inputs_digest"
+                policy[condition] = inputs_digest(files, None)
             route = "/reef/scenarios/s/update"
             posted = await client.post(route, headers=AUTH, json={"artifact_evaluation": policy})
             assert posted.status == 200, await posted.text()
-            assert (await posted.json())["artifact_evaluation"]["expected_inputs_digest"] == policy[
-                "expected_inputs_digest"
-            ]
+            assert (await posted.json())["artifact_evaluation"][condition] == policy[condition]
             for invalid, status in [(None, 400), ("0" * 64, 409), ("A" * 64, 400), (True, 400)]:
                 response = await client.post(
-                    route, headers=AUTH, json={"artifact_evaluation": {**policy, "expected_inputs_digest": invalid}}
+                    route, headers=AUTH, json={"artifact_evaluation": {**policy, condition: invalid}}
                 )
                 assert response.status == status, await response.text()
             with dispatcher.lifecycle.access.locked("s") as scenario:
@@ -1327,13 +1333,16 @@ def test_automatic_policies_check_all_inputs_before_sampling_and_keep_the_first_
                 store = scenario.store.evaluations
             reader = assemble_evaluations(dispatcher)
             if changed is not None:
-                replacement = write_harbor_task(task_for(changed, "record-2", 9000), tmp_path / "changed")
-                assert data.replace_task("s", changed, replacement).digest != files[changed]
+                if changed == "collection":
+                    data.update("s", ["sort"], {"benchmarks": []})
+                else:
+                    replacement = write_harbor_task(task_for(changed, "record-2", 9000), tmp_path / "changed")
+                    assert data.replace_task("s", changed, replacement).digest != files[changed]
                 if durable:
                     reader.automatic.deliver(new)
                     assert journal.state_document(new.key) is None
                 else:
-                    with pytest.raises(RequestStatusError, match="expected_inputs_digest"):
+                    with pytest.raises(RequestStatusError, match=condition):
                         reader.automatic.deliver(new)
                 assert not store.active() and not queue.items(EVALUATIONS_QUEUE, scenario="s")
                 return

@@ -699,7 +699,8 @@ def test_a_running_jobs_step_takes_no_commit_lock(tmp_path, open_dispatcher, mon
     trainer = scenario.trainers[0].trainer
     polled = threading.Event()
 
-    def poll():
+    def poll(*, late_parent):
+        assert callable(late_parent)
         polled.set()
 
     monkeypatch.setattr(trainer.jobs, "poll_jobs", poll)

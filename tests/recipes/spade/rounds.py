@@ -254,7 +254,8 @@ class Rounds:
         evaluation ended, and the job that the script filed runs in the component."""
         if self.runtime.loads.is_set():
             wait_for_serving(self.dispatcher, SCENARIO)
-        deadline = time.monotonic() + 30
+        # Cold evaluation workers may spend the first round loading dependencies on a busy host.
+        deadline = time.monotonic() + 120
         waits_for = str((self.resume() or {}).get("done", ""))
         jobs = int(waits_for.removeprefix("job-")) + 1 if waits_for.startswith("job-") else 0
         while True:

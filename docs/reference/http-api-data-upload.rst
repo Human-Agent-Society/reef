@@ -456,6 +456,10 @@ Starts a background import of task or trajectory items from a URI. `Read an impo
    ``request`` : object
        The body of the request.
 
+   ``source_snapshot`` : string, optional
+       Opaque digest of the trajectory selection, present after the worker has staged and verified the files.
+       Every progress entry of that transfer refers to this snapshot.
+
    ``progress`` : object or null
        ``{items}``: the items that a trajectory import stored so far.
 
@@ -489,8 +493,19 @@ Starts a background import of task or trajectory items from a URI. `Read an impo
        "request": {"uri": "hf://my-org/my-tasks", "metadata": {"kind": "task"}},
        "progress": null, "result": null, "error": null}
 
-A trajectory import checks all lines before it writes, and then writes in batches. A later failure keeps the written
-batches. An import does not wait for control to sync.
+A trajectory import checks all lines before it writes in batches. A later failure keeps completed batches.
+A retry rechecks access and verifies the entire selection before proceeding. The snapshot covers the owner,
+batch limits and ordered root file names and bytes, including compressed bytes. An S3 read requires the ETag
+seen during listing. A Hub retry requests the original commit, even if a branch has moved. Other sources must
+reproduce the selected files. An import does not wait for control to sync.
+
+Keep the original files available through all retries. The worker removes its private copy when an attempt
+returns or raises an error. After an abrupt process exit, an operator may need to remove abandoned copies.
+The snapshot remains with the queue item through its retention period. A missing or different selection
+fails with ``SourceChangedError`` before further writes. A temporary read error can retry. An older import
+already attempted without a snapshot or selection marker also fails closed, since progress can lag a committed
+batch. Reconcile previously stored items before submitting a new transfer. Drain older workers before upgrading
+so that every attempt enforces the same rule.
 
 When the data worker opens the queue and the data store locally with the same PostgreSQL URL, it checks the
 worker's claim in the transaction of each trajectory batch. A worker that lost its claim cannot add another

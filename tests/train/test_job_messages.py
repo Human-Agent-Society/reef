@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from itertools import product
@@ -24,7 +25,7 @@ from reef.core.work.jobs import (
     JobResult,
     StoredCheckpoint,
 )
-from reef.core.work.queue import NewWork, WorkItem
+from reef.core.work.queue import AnyWorkKind, NewWork, WorkItem
 from reef.core.work.training import (
     CHECK_KIND_CONTRACT,
     CHECKS_CONTRACT,
@@ -38,7 +39,7 @@ from reef.core.work.training import (
     check_kind,
     job_kind,
 )
-from reef.protocol.base import MessageError
+from reef.protocol.base import JsonValue, MessageError
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
@@ -129,14 +130,22 @@ def test_stored_jobs_reconstruct_their_inputs_and_results_with_every_legacy_fiel
                     del stored[key]
             queue.append(NewWork(JOBS_QUEUE, item_id, "s", job_kind("steps"), stored))
             claimed = queue.take(JOBS_QUEUE, "trainer", [job_kind("steps")])
-            assert claimed.id == item_id and claimed.payload == stored
+            assert claimed is not None and claimed.id == item_id and claimed.payload == stored
             payload = JOB_KIND_CONTRACT.payload_of(claimed)
             bound = payload.training_job(item_id, "s", store.job_directories)
-            assert bound == replace(JOB, job_id=item_id, **{key: stored.get(key) for key in fields})
+            assert bound == replace(
+                JOB,
+                job_id=item_id,
+                component=stored.get("component"),
+                previous_job_id=stored.get("previous_job_id"),
+                train_from_artifact_id=stored.get("train_from_artifact_id"),
+                model=stored.get("model"),
+            )
             assert bound.data.reader is store.job_directories
             assert (payload.sample_count, payload.sample_kind) == (0, None)
             queue.finish(JOBS_QUEUE, item_id, "trainer", {"state": "finished"}, claim=claimed)
             finished = queue.read(JOBS_QUEUE, item_id)
+            assert finished is not None
             assert JOB_KIND_CONTRACT.result_of(finished) == JobResult({})
             assert JOB_KIND_CONTRACT.payload_of(finished) == payload
         assert store.job_directories.uses.unused_since(float("inf")) == (JOB.data.key,)
@@ -161,6 +170,8 @@ def test_stored_jobs_reconstruct_their_inputs_and_results_with_every_legacy_fiel
 def test_stored_malformed_messages_are_rejected_by_their_queue_readers(
     message_type: type[Message], value: dict, error: str
 ) -> None:
+    contract: AnyWorkKind
+    reader: Callable[[WorkItem], object]
     if message_type is CheckPayload:
         name, kind, contract = CHECKS_QUEUE, check_kind("steps"), CHECK_KIND_CONTRACT
     else:
@@ -174,7 +185,6 @@ def test_stored_malformed_messages_are_rejected_by_their_queue_readers(
         if message_type is StoredCheckpoint:
             queue.append_progress(name, "bad", "trainer", StoredCheckpoint(CHECKPOINT).to_json(), number=0)
             queue.append_progress(name, "bad", "trainer", value, number=1)
-            assert listed_checkpoints(queue.read(name, "bad")) == [StoredCheckpoint(CHECKPOINT)]
             reader = contract.progress_of
         elif message_type is JobResult:
             queue.finish(name, "bad", "trainer", value, claim=claim)
@@ -182,38 +192,58 @@ def test_stored_malformed_messages_are_rejected_by_their_queue_readers(
         else:
             reader = contract.payload_of
         item = queue.read(name, "bad")
+        assert item is not None
+        if message_type is StoredCheckpoint:
+            assert listed_checkpoints(item) == [StoredCheckpoint(CHECKPOINT)]
         with pytest.raises(MessageError, match=error):
             reader(item)
 
 
-@pytest.mark.unit
-def test_the_contracts_build_and_read_the_items_of_each_queue() -> None:
+@pytest.mark.integration
+def test_a_legacy_progress_entry_does_not_hide_later_durable_checkpoints() -> None:
     assert (JOBS_CONTRACT.name, CHECKS_CONTRACT.name) == (JOBS_QUEUE, CHECKS_QUEUE)
     assert JOBS_CONTRACT.work_kind(job_kind("steps")) is JOB_KIND_CONTRACT
     assert CHECKS_CONTRACT.work_kind(check_kind("steps")) is CHECK_KIND_CONTRACT
     work = JOB_KIND_CONTRACT.new_work(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(JOB))
-    old = {"step": 1, "path": "/old/step-1", "artifact_path": "/old/step-1", "metrics": {}, "changed_parts": []}
-    item = WorkItem(
-        JOBS_QUEUE, "j1", "s", work.kind, work.payload, progress=(old, StoredCheckpoint(CHECKPOINT).to_json())
-    )
-    assert JOB_KIND_CONTRACT.payload_of(item) == JobPayload.of(JOB)
-    # The job's status reads every entry strictly; the job listing leaves out an entry of another form.
-    with pytest.raises(MessageError, match="a checkpoint's content"):
-        JOB_KIND_CONTRACT.progress_of(item)
-    assert listed_checkpoints(item) == [StoredCheckpoint(CHECKPOINT)]
+    old: dict[str, JsonValue] = {
+        "step": 1,
+        "path": "/old/step-1",
+        "artifact_path": "/old/step-1",
+        "metrics": {},
+        "changed_parts": [],
+    }
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        queue.append(work)
+        claim = queue.take(JOBS_QUEUE, "trainer", [work.kind])
+        assert claim and JOB_KIND_CONTRACT.payload_of(claim) == JobPayload.of(JOB)
+        queue.append_progress(JOBS_QUEUE, "j1", "trainer", old, number=0)
+        second = StoredCheckpoint(CHECKPOINT)
+        queue.append_progress(JOBS_QUEUE, "j1", "trainer", second.to_json(), number=1)
+        item = queue.read(JOBS_QUEUE, "j1")
+        assert item and JOB_KIND_CONTRACT.payload_of(item) == JobPayload.of(JOB)
+        with pytest.raises(MessageError, match="a checkpoint's content"):
+            JOB_KIND_CONTRACT.progress_of(item)
+        assert listed_checkpoints(item) == [second]
 
 
 @pytest.mark.integration
 def test_metadata_defaults_survive_every_subset_of_persisted_job_fields() -> None:
     run = ExperimentRun("wandb", "reef", "run-1", None, None)
-    fields = {
+    fields: dict[str, JsonValue] = {
         "stored_content": ["j1:1"],
         "progress": {"phase": "a"},
-        "experiment": run.to_dict(),
+        "experiment": {**run.to_dict()},
         "failed_metrics": {"x": 1},
     }
     with closing(memory_coordination()) as coordination:
         queue = coordination.work_queue
+
+        def stored(queue_name: str, key: str) -> WorkItem:
+            item = queue.read(queue_name, key)
+            assert item is not None
+            return item
+
         for index, flags in enumerate(product((False, True), repeat=len(fields))):
             key = f"j{index}"
             queue.append(NewWork(JOBS_QUEUE, key, "s", job_kind("steps"), old_job_payload(JOB)))
@@ -226,33 +256,34 @@ def test_metadata_defaults_survive_every_subset_of_persisted_job_fields() -> Non
                 run if flags[2] else None,
                 {"x": 1} if flags[3] else {},
             )
-            assert JobMetadata.of(queue.read(JOBS_QUEUE, key)) == expected
+            assert JobMetadata.of(stored(JOBS_QUEUE, key)) == expected
             queue.write_metadata(JOBS_QUEUE, key, "stored_content", "j1:1")
             with pytest.raises(MessageError, match="stored_content must be a list"):
-                JobMetadata.of(queue.read(JOBS_QUEUE, key))
+                JobMetadata.of(stored(JOBS_QUEUE, key))
 
         queue.append(NewWork(CHECKS_QUEUE, "check", "s", check_kind("steps"), {}))
-        assert CheckMetadata.of(queue.read(CHECKS_QUEUE, "check")) == CheckMetadata(None, False)
+        assert CheckMetadata.of(stored(CHECKS_QUEUE, "check")) == CheckMetadata(None, False)
         queue.write_metadata(CHECKS_QUEUE, "check", "asked_at", 12.5)
-        assert CheckMetadata.of(queue.read(CHECKS_QUEUE, "check")) == CheckMetadata(12.5, False)
+        assert CheckMetadata.of(stored(CHECKS_QUEUE, "check")) == CheckMetadata(12.5, False)
         queue.write_metadata(CHECKS_QUEUE, "check", "answer_read", True)
-        assert CheckMetadata.of(queue.read(CHECKS_QUEUE, "check")) == CheckMetadata(12.5, True)
+        assert CheckMetadata.of(stored(CHECKS_QUEUE, "check")) == CheckMetadata(12.5, True)
 
 
 @pytest.mark.property
 @pytest.mark.parametrize("backend", ["steps", "slime", "custom-2"])
 def test_backend_selects_a_kind_independently_of_the_scenario_component(backend: str) -> None:
+    def round_trip(contract: AnyWorkKind, kind: str, payload: Message) -> None:
+        work = contract.new_work("q", "j1", "s", kind, payload)
+        assert contract.payload_of(WorkItem("q", work.id, "s", kind, work.payload)) == payload
+
     for component in ("policy", None, backend, "value"):
         job = jobs.JobPayload.from_json({**old_job_payload(JOB), "backend": backend, "component": component})
         assert job.component == component
         assert queues.job_kind(job.backend) == f"training_job:{backend}"
         assert queues.check_kind(job.backend) == f"training_check:{backend}"
-        for contract, kind, payload in (
-            (JOB_KIND_CONTRACT, queues.job_kind(backend), job),
-            (CHECK_KIND_CONTRACT, queues.check_kind(backend), CheckPayload(JobCheckPayload("j1", job))),
-        ):
-            work = contract.new_work("q", "j1", "s", kind, payload)
-            assert contract.payload_of(WorkItem("q", work.id, "s", kind, work.payload)) == payload
+        round_trip(JOB_KIND_CONTRACT, queues.job_kind(backend), job)
+        round_trip(CHECK_KIND_CONTRACT, queues.check_kind(backend), CheckPayload(JobCheckPayload("j1", job)))
+
     kind, check = queues.job_kind(backend), queues.check_kind(backend)
     assert queues.JOBS_CONTRACT.work_kind(kind).payload is jobs.JobPayload
     assert queues.CHECKS_CONTRACT.work_kind(check).payload is jobs.CheckPayload

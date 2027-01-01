@@ -28,6 +28,14 @@ def test_only_regular_files_can_be_read_as_descriptors_or_text(tmp_path: Path) -
     with os.fdopen(descriptor, encoding="utf-8") as file:
         assert file.read() == read_plain_text(regular) == "海\n"
 
+    descriptor = open_plain(regular)
+    assert descriptor is not None
+    with os.fdopen(descriptor, encoding="utf-8") as opened:
+        regular.unlink()
+        regular.symlink_to(pipe)
+        assert read_plain_text(regular) is None
+        assert opened.read() == "海\n"
+
 
 @pytest.mark.integration
 def test_writing_new_text_replaces_the_entry_and_preserves_earlier_files(tmp_path: Path) -> None:
@@ -44,6 +52,13 @@ def test_writing_new_text_replaces_the_entry_and_preserves_earlier_files(tmp_pat
         write_new_text(path, "new")
         assert first.read() == '{"exit_code": 0}\n'
         assert read_plain_text(path) == "new"
+
+    path.unlink()
+    os.link(original, path)
+    write_new_text(path, "new hardlink content")
+    assert read_plain_text(original) == "keep me"
+    assert read_plain_text(path) == "new hardlink content"
+    assert not path.samefile(original)
 
 
 @pytest.mark.integration
@@ -71,6 +86,17 @@ def test_copy_plain_tree_copies_regular_files_and_leaves_out_links(tmp_path: Pat
     assert not (target / "pipe").exists()
     assert outside.read_text(encoding="utf-8") == "not for the copy"
 
+    (source / "session.jsonl").unlink()
+    (source / "sub" / "nested.jsonl").write_text("changed")
+    restored = tmp_path / "restored"
+    copy_plain_tree(target, restored)
+    assert sorted(str(p.relative_to(restored)) for p in restored.rglob("*")) == [
+        "session.jsonl",
+        "sub",
+        "sub/nested.jsonl",
+    ]
+    assert read_plain_text(restored / "sub" / "nested.jsonl") == '{"type": "message"}\n'
+
 
 @pytest.mark.integration
 def test_copy_plain_tree_creates_a_target_only_for_a_directory(tmp_path: Path) -> None:
@@ -84,6 +110,12 @@ def test_copy_plain_tree_creates_a_target_only_for_a_directory(tmp_path: Path) -
     for invalid in (tmp_path / "missing", link, regular):
         copy_plain_tree(invalid, target)
         assert not target.exists(), invalid
+
+    copy_plain_tree(source, target)
+    assert (target / regular.name).read_bytes() == regular.read_bytes()
+    regular.write_text("new")
+    copy_plain_tree(link, target)
+    assert (target / regular.name).read_text() == "{}"
 
 
 def test_open_plain_gives_none_for_a_directory_without_permissions(

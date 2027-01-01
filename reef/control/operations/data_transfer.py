@@ -44,7 +44,15 @@ from pathlib import Path
 from typing import IO, Any
 from urllib.parse import unquote, urlsplit
 
-from reef.artifact.sources import ArtifactSources
+from reef.artifact.artifact import ArtifactSourceError
+from reef.artifact.sources import (
+    COMMIT_SHA,
+    ArtifactSources,
+    HuggingFaceRevision,
+    HuggingFaceRevisionFiles,
+    SourceChangedError,
+    parse_huggingface_source,
+)
 from reef.control.data_access import DataAccess
 from reef.control.operations.data import (
     check_items,
@@ -61,6 +69,7 @@ from reef.core.work.data import (
     DATA_IMPORT_KIND,
     DATA_IMPORT_KIND_CONTRACT,
     DATA_QUEUE,
+    IMPORT_SNAPSHOT,
     MAX_ITEMS_PER_CREATE,
     MAX_QUERY_LIMIT,
     DataExportRequest,
@@ -71,6 +80,7 @@ from reef.core.work.data import (
 )
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue
+from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.durable_files import fsync_dir
@@ -153,7 +163,9 @@ def transfer_json(item: WorkItem) -> dict[str, JsonValue]:
         # An export adds no progress entry.
         last = None
         result = DATA_EXPORT_KIND_CONTRACT.result_of(item)
+    snapshot = item.metadata.get(IMPORT_SNAPSHOT)
     return {
+        **({"source_snapshot": snapshot["digest"]} if isinstance(snapshot, dict) and "digest" in snapshot else {}),
         "id": item.id,
         "kind": item.kind,
         "state": item.state,
@@ -162,6 +174,62 @@ def transfer_json(item: WorkItem) -> dict[str, JsonValue]:
         "result": None if result is None else result.to_json(),
         "error": item.error,
     }
+
+
+def import_snapshot(data: DataAccess, claim: WorkItem, proposal: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Read or install the immutable snapshot of a claimed import, including before any progress exists."""
+    current = data.queue.write_metadata(DATA_QUEUE, claim.id, IMPORT_SNAPSHOT, proposal, lease=claim)
+    if current is None:
+        raise WorkLeaseLostError("the import disappeared")
+    snapshot = current.metadata.get(IMPORT_SNAPSHOT)
+    if not isinstance(snapshot, dict) or (not snapshot and current.progress):
+        raise SourceChangedError("an earlier attempt has no verified source snapshot, reconcile its items first")
+    return snapshot
+
+
+def stage_trajectories(
+    data: DataAccess, sources: ArtifactSources, request: DataImportRequest, root: Path, claim: WorkItem | None
+) -> list[Path]:
+    """Verify a private copy of the entire ordered selection before reading or storing any batch.
+
+    Only the manifest digest, never source paths or credentials, stays with the work. Reopen a Hub branch at
+    the selected commit. For other sources a new listing must reproduce the selected paths and bytes.
+    """
+    if claim is not None and (
+        claim.scenario != request.owner or DATA_IMPORT_KIND_CONTRACT.payload_of(claim) != request
+    ):
+        raise WorkLeaseLostError("the import claim does not match the request")
+    saved = {} if claim is None else import_snapshot(data, claim, {})
+    uri = request.uri
+    if "commit" in saved:
+        commit = saved["commit"]
+        if not isinstance(commit, str) or not COMMIT_SHA.fullmatch(commit) or not uri.startswith("hf://"):
+            raise SourceChangedError("invalid Hub commit in the import snapshot")
+        uri = HuggingFaceRevision(parse_huggingface_source(uri).model_name, commit).uri
+    try:
+        source = sources.open(uri)
+        paths = sorted(path for path in source.paths() if "/" not in path and path.endswith(TRAJECTORY_FILE_SUFFIXES))
+        if not paths or len(paths) != len(set(paths)):
+            raise ValueError("a trajectory import needs distinct *.jsonl or *.jsonl.gz files at its root")
+        digests = source.stage_files(root, paths)
+    except SourceChangedError:
+        raise
+    except (ValueError, FileNotFoundError):
+        if saved:
+            raise SourceChangedError("the selected trajectory files are no longer available") from None
+        raise ValueError("could not select trajectory files at the import source") from None
+    except (ArtifactSourceError, OSError):
+        raise ArtifactSourceError("could not stage the trajectory import source") from None
+    if claim is not None:
+        manifest = [(path, digests[path]) for path in paths]
+        identity = [request.owner, MAX_ITEMS_PER_CREATE, MAX_IMPORT_BATCH_CHARACTERS, manifest]
+        digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        proposed: dict[str, JsonValue] = {"digest": digest}
+        if isinstance(source, HuggingFaceRevisionFiles):
+            proposed["commit"] = source.version
+        if import_snapshot(data, claim, proposed) != proposed:
+            raise SourceChangedError("the trajectory source differs from the original import snapshot")
+    return [root / path for path in paths]
 
 
 def run_import(
@@ -189,8 +257,8 @@ def run_import(
     with tempfile.TemporaryDirectory(prefix="reef-data-import-") as work:
         root = Path(work) / "files"
         root.mkdir()
-        sources.open(uri).copy_into(root)
         if request.kind == "task":
+            sources.open(uri).copy_into(root)
             directories = (
                 [root]
                 if (root / "task.toml").is_file()
@@ -206,9 +274,7 @@ def run_import(
                 directories = [root.rename(Path(work) / name)]
             create_task_directories(data, owner, directories, metadata, set_instances=set_instances, wait=False)
             return ItemCount(len(directories))
-        files = sorted(path for path in root.iterdir() if path.name.endswith(TRAJECTORY_FILE_SUFFIXES))
-        if not files:
-            raise ValueError(f"{uri} holds no *.jsonl or *.jsonl.gz file of trajectories at its root")
+        files = stage_trajectories(data, sources, request, root, claim)
         # Pass 1 checks every line and keeps no batch, so that a bad line fails the import before it stores an item.
         deque(trajectory_batches(files), maxlen=0)
         store = data.require_store()

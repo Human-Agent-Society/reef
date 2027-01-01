@@ -8,6 +8,7 @@ import urllib.request
 import weakref
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any
 
 import aiohttp
@@ -17,10 +18,9 @@ from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
-from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
-from reef.evaluation.service import artifact_endpoint, artifact_endpoint_server
+from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns, refusal_limit
 from reef.evaluation.service.artifact_endpoint_server import CLOSED_ERROR
 from reef.harness.capture import CaptureProxy
@@ -42,18 +42,12 @@ class RefusingHandler(InferenceHandler):
 
 
 class Runtime(InferenceRuntime):
-    """A runtime without engines that answers through ``RefusingHandler``.
-
-    Values: ``any_artifact`` is ``serves_any_artifact``. With it, ``artifact_model`` names the base model at the
-    artifact's revision; without it, the base refusal applies. ``activate_checkpoint`` loads nothing and returns
-    "load-0". ``inference_timeout_s`` is the runtime's request timeout. Purpose: the tests build an
-    ``ArtifactEndpoint`` on it.
-    """
+    """Local handlers execute under the real runtime admission controller."""
 
     def __init__(self, *, any_artifact: bool, inference_timeout_s: float = 300.0) -> None:
         super().__init__(base_url="http://runtime.invalid", inference_timeout_s=inference_timeout_s)
         self.any_artifact = any_artifact
-        self.handler = RefusingHandler()
+        self.handler: InferenceHandler = RefusingHandler()
 
     @property
     def inference_handler(self):
@@ -63,50 +57,54 @@ class Runtime(InferenceRuntime):
     def serves_any_artifact(self) -> bool:
         return self.any_artifact
 
-    def artifact_model(self, artifact):
-        if not self.any_artifact:
-            return super().artifact_model(artifact)
-        return PolicyModel("base", artifact.ref.revision)
-
     def activate_checkpoint(self, artifact, *, scenario=None):
-        return "load-0"
+        raise AssertionError("sampling an artifact must not activate it")
 
     def served_artifact(self, artifact_id: str, scenario: str) -> ServedArtifact | None:
         """No route: these tests give each artifact endpoint its route themselves."""
         return None
 
 
-def call(url: str, path: str, body: object, *, api_key: str | None = None) -> tuple[int, dict]:
+ARTIFACT = Artifact(SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7")
+SERVED = ServedArtifact("artifact:r7", "https://engine.invalid", "engine-model")
+PATH = "/v1/chat/completions"
+CHAT = {"messages": [{"role": "user", "content": "add 2 and 3"}]}
+REPLY = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "five"}, "finish_reason": "stop"}]}
+IDLE = {"open": True, "active": 0}
+
+
+def answered(url: str, body: object, path: str = PATH, *, api_key: str | None = None) -> tuple[int, dict, str | None]:
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     request = urllib.request.Request(f"{url}{path}", data=json.dumps(body).encode(), headers=headers, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
-            return response.status, json.loads(response.read())
+            return response.status, json.loads(response.read()), response.headers.get("Retry-After")
     except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read())
+        return exc.code, json.loads(exc.read()), exc.headers.get("Retry-After")
+
+
+def call(url: str, path: str, body: object, *, api_key: str | None = None) -> tuple[int, dict]:
+    """Return the status and JSON for the converted-call tests that use this endpoint."""
+    status, response, _ = answered(url, body, path, api_key=api_key)
+    return status, response
 
 
 class EngineHandler(InferenceHandler):
-    """An engine's handler, which sets its own sampling values and keeps each body."""
+    """Record calls after the handler sets its own defaults and applies the admitted overrides."""
 
     def __init__(self) -> None:
-        self.bodies: list[dict[str, Any]] = []
-        self.session_keys: list[str | None] = []
-        self.configs: list[Mapping[str, Any]] = []
+        self.calls: list[tuple[str | None, str, Mapping[str, Any], dict[str, Any]]] = []
 
     def request_payload(self, payload: Mapping[str, Any], *, serving_config: Mapping[str, Any]) -> dict[str, Any]:
         return {**payload, "temperature": 0.2, **serving_config}
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        self.bodies.append(payload)
-        self.configs.append(artifact.serving_config)
-        self.session_keys.append(REQUEST_SESSION_KEY.get())
+        self.calls.append((REQUEST_SESSION_KEY.get(), path, artifact.serving_config, payload))
         return {"artifact_id": artifact.artifact_id}
 
 
 class StartedElsewhereRuntime(Runtime):
-    """A runtime that another process started an engine of: it has no handler of its own, as a Modal runtime has none
-    before an activation."""
+    """A remote engine may already serve the artifact before this runtime has a local handler."""
 
     def __init__(self) -> None:
         super().__init__(any_artifact=True)
@@ -117,146 +115,143 @@ class StartedElsewhereRuntime(Runtime):
         raise RuntimeError("no engine serves yet")
 
     def handler_for(self, url: str) -> InferenceHandler | None:
-        return self.engine
+        return self.engine if url == SERVED.url else None
 
 
 # Fixes: 509e98c77, f5673ab9c
-@pytest.mark.unit
+@pytest.mark.property
 @settings(deadline=None, max_examples=25)
-@given(st.booleans(), st.text("abc", min_size=1, max_size=8), st.floats(0.0, 1.0), st.none() | st.floats(0.0, 2.0))
-@example(True, "model", 0.95, None)
-@example(False, "base", 1.0, 0.0)
-def test_evaluation_addresses_the_selected_handler_with_its_admitted_sampling_values(
-    remote, model, top_p, temperature
-):
-    runtime = StartedElsewhereRuntime() if remote else Runtime(any_artifact=True)
-    if not remote:
-        runtime.handler = EngineHandler()
-    served = ServedArtifact("artifact:r7", "https://engine.invalid", model) if remote else None
-    artifact = Artifact(
-        SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
-    )
-    policy = {"top_p": top_p}
+@given(
+    st.booleans(),
+    st.text("abc", min_size=1, max_size=8),
+    st.none() | st.floats(0.0, 1.0),
+    st.none() | st.floats(0.0, 2.0),
+    st.booleans(),
+)
+@example(True, "model", 0.95, None, False)
+@example(False, "base", 1.0, 0.0, False)
+@example(True, "engine-model", None, None, False)
+@example(True, "engine-model", 0.95, 1.0, True)
+@example(False, "engine-model", 0.95, 1.0, True)
+def test_serving_policy_survives_direct_and_http_delivery_without_changing_the_callers_context(
+    remote, model, top_p, temperature, reasoning
+) -> None:
+    runtime: Runtime
+    if remote:
+        runtime = StartedElsewhereRuntime()
+        engine = runtime.engine
+        served = ServedArtifact("artifact:r7", SERVED.url, model)
+    else:
+        runtime = Runtime(any_artifact=True)
+        runtime.handler = engine = EngineHandler()
+        served = None
+    policy = {}
+    if top_p is not None:
+        policy["top_p"] = top_p
     if temperature is not None:
         policy["temperature"] = temperature
-    endpoint = ArtifactEndpoint(runtime, artifact, served, serving_config=policy)
+    if reasoning:
+        policy["reasoning_effort"] = "high"
+
     body = {"model": "agent", "top_p": -1.0, "temperature": -1.0}
-    assert asyncio.run(endpoint.answer("/v1/chat/completions", body)) == (200, {"artifact_id": "artifact:r7"})
-    handler = runtime.engine if remote else runtime.handler
-    assert handler.bodies == [{"model": model if remote else "agent", "temperature": 0.2, **policy}]
-    assert handler.configs == [policy]
-    assert body == {"model": "agent", "top_p": -1.0, "temperature": -1.0}
-
-
-@pytest.mark.unit
-def test_a_call_reaches_an_engine_that_another_process_started_with_the_engines_values() -> None:
-    artifact = Artifact(
-        SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
-    )
-    runtime = StartedElsewhereRuntime()
-    served = ServedArtifact("artifact:r7", "https://engine.invalid", "engine-model")
-    with ArtifactEndpoint(runtime, artifact, served) as endpoint:
-        chat = {"model": "from-the-agent", "messages": [{"role": "user", "content": "ok"}]}
-        assert call(endpoint.url, "/v1/chat/completions", chat) == (200, {"artifact_id": "artifact:r7"})
-    assert runtime.engine.bodies == [{**chat, "model": "engine-model", "temperature": 0.2}]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("remote", [False, True])
-def test_evaluation_applies_the_request_policy_before_addressing_the_engine(remote: bool) -> None:
-    runtime = StartedElsewhereRuntime() if remote else Runtime(any_artifact=True)
-    if not remote:
-        runtime.handler = EngineHandler()
-    served = ServedArtifact("artifact:r7", "https://engine.invalid", "engine-model") if remote else None
-    artifact = Artifact(
-        SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
-    )
-    policy = {"top_p": 0.95, "temperature": 1, "reasoning_effort": "high"}
-    body = {"model": "agent", "top_p": 1}
-    with ArtifactEndpoint(runtime, artifact, served, serving_config=policy) as endpoint:
-        assert call(endpoint.url, "/v1/chat/completions", body) == (200, {"artifact_id": "artifact:r7"})
-    handler = runtime.engine if remote else runtime.handler
-    assert handler.bodies == [{"model": "engine-model" if remote else "agent", **policy}]
-    assert handler.configs == [policy]
-    assert body == {"model": "agent", "top_p": 1}
-
-
-@pytest.mark.unit
-def test_each_call_of_an_endpoint_has_its_session_key_and_no_other_call_sees_it() -> None:
-    artifact = Artifact(
-        SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
-    )
-    runtime = StartedElsewhereRuntime()
-    served = ServedArtifact("artifact:r7", "https://engine.invalid", "engine-model")
     chat = {"model": "from-the-agent", "messages": [{"role": "user", "content": "ok"}]}
-    # Two rollouts send the same first messages, as the tasks of one benchmark can.
-    with (
-        ArtifactEndpoint(runtime, artifact, served, session_key="rollout-0") as first,
-        ArtifactEndpoint(runtime, artifact, served, session_key="rollout-1") as second,
-    ):
-        for url in (first.url, second.url, first.url):
-            assert call(url, "/v1/chat/completions", chat)[0] == 200
-    assert runtime.engine.session_keys == ["rollout-0", "rollout-1", "rollout-0"]
-    assert REQUEST_SESSION_KEY.get() is None
+    reply = {"artifact_id": "artifact:r7"}
+    with ArtifactEndpoint(runtime, ARTIFACT, served, serving_config=dict(policy), session_key="rollout") as endpoint:
 
+        async def direct():
+            token = REQUEST_SESSION_KEY.set("outer")
+            try:
+                assert await endpoint.answer(PATH, body) == (200, reply)
+                assert REQUEST_SESSION_KEY.get() == "outer"
+            finally:
+                REQUEST_SESSION_KEY.reset(token)
 
-@pytest.mark.unit
-def test_an_endpoint_with_log_probs_asks_each_protocol_for_log_probabilities_and_token_ids() -> None:
-    artifact = Artifact(
-        SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
-    )
-    runtime = StartedElsewhereRuntime()
-    served = ServedArtifact("artifact:r7", "https://engine.invalid", "engine-model")
-    chat = {"messages": [{"role": "user", "content": "ok"}], "logprobs": False, "top_logprobs": 3}
-    messages = {"messages": [{"role": "user", "content": "ok"}], "max_tokens": 8}
-    responses = {"input": "ok", "include": ["reasoning.encrypted_content"]}
-    with ArtifactEndpoint(runtime, artifact, served, log_probs=True) as endpoint:
-        for path, body in (("/v1/chat/completions", chat), ("/v1/messages", messages), ("/v1/responses", responses)):
-            assert call(endpoint.url, path, body)[0] == 200
-    engine = {"model": "engine-model", "temperature": 0.2}
-    assert runtime.engine.bodies == [
-        {**chat, **engine, "logprobs": True, "return_token_ids": True, "return_prompt_token_ids": True},
-        {**messages, **engine, "logprobs": True, "return_token_ids": True},
-        {**engine, "input": "ok", "include": ["reasoning.encrypted_content", "message.output_text.logprobs"]},
+        asyncio.run(direct())
+        assert answered(endpoint.url, chat) == (200, reply, None)
+        assert answered(endpoint.url, {"model": "agent", "top_p": 1}) == (200, reply, None)
+    assert body == {"model": "agent", "top_p": -1.0, "temperature": -1.0}
+    assert engine.calls == [
+        (
+            "rollout",
+            PATH,
+            policy,
+            {**request, "model": model if remote else request["model"], "temperature": 0.2, **policy},
+        )
+        for request in (body, chat, {"model": "agent", "top_p": 1})
     ]
+    assert REQUEST_SESSION_KEY.get() is None and runtime.inference_admission_status == IDLE
 
 
-@pytest.mark.unit
-def test_the_endpoint_answers_every_call_from_its_artifact_and_maps_each_failure_to_a_status() -> None:
-    artifact = Artifact(
-        SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
-    )
+@pytest.mark.property
+def test_identical_prompts_keep_rollout_keys_and_logprob_requests_local_to_each_protocol() -> None:
+    runtime = StartedElsewhereRuntime()
+    chat = {
+        "model": "from-the-agent",
+        "messages": [{"role": "user", "content": "ok"}],
+        "logprobs": False,
+        "top_logprobs": 3,
+    }
+    messages = {"messages": chat["messages"], "max_tokens": 8}
+    field = "message.output_text.logprobs"
+    requests: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+        (PATH, chat, {"logprobs": True, "return_token_ids": True, "return_prompt_token_ids": True}),
+        ("/v1/messages", messages, {"logprobs": True, "return_token_ids": True}),
+    ]
+    for include in ([], ["reasoning.encrypted_content"], [field], [field, "other"]):
+        requests.append(
+            (
+                "/v1/responses",
+                {"input": "ok", "include": include},
+                {"include": include if field in include else [*include, field]},
+            )
+        )
+    engine = {"model": "engine-model", "temperature": 0.2}
+    no_policy: dict[str, Any] = {}
+    with (
+        ArtifactEndpoint(runtime, ARTIFACT, SERVED, session_key="rollout-0", log_probs=True) as first,
+        ArtifactEndpoint(runtime, None, SERVED, session_key="rollout-1") as second,
+    ):
+        for path, body, updates in requests:
+            for endpoint in (first, second, first):
+                assert answered(endpoint.url, body, path) == (200, {"artifact_id": "artifact:r7"}, None)
+            enabled = ("rollout-0", path, no_policy, {**body, **engine, **updates})
+            assert runtime.engine.calls[-3:] == [enabled, ("rollout-1", path, {}, {**body, **engine}), enabled]
+            assert REQUEST_SESSION_KEY.get() is None and runtime.inference_admission_status == IDLE
+    assert len(runtime.engine.calls) == 3 * len(requests)
+
+
+@pytest.mark.integration
+def test_rejected_http_calls_release_admission_and_the_same_endpoint_recovers_until_shutdown() -> None:
     runtime = Runtime(any_artifact=True)
-    with ArtifactEndpoint(runtime, artifact) as endpoint:
-        chat = {"messages": [{"role": "user", "content": "ok"}]}
-        assert call(endpoint.url, "/v1/chat/completions", chat) == (
-            200,
-            {"artifact_id": "artifact:r7", "path": "/v1/chat/completions"},
-        )
-        assert call(endpoint.url, "/v1/embeddings", chat)[0] == 404
-        # The Anthropic SDK posts /v1/messages?beta=true: the route is the path without its query.
-        assert call(endpoint.url, "/v1/messages?beta=true", chat) == (
-            200,
-            {"artifact_id": "artifact:r7", "path": "/v1/messages"},
-        )
-        assert call(endpoint.url, "/v1/chat/completions", [1, 2])[0] == 400
-        assert call(endpoint.url, "/v1/chat/completions", {"messages": [{"content": "bad"}]})[0] == 422
-        status, body = call(endpoint.url, "/v1/chat/completions", {"messages": [{"content": "?"}]})
-        assert status == 502 and "the sampler returned nothing" in body["error"]["message"]
-        assert runtime.inference_admission_status == {"open": True, "active": 0}, "every call releases admission"
+    chat = {"messages": [{"role": "user", "content": "ok"}]}
+    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+        for path, body, status in (
+            ("/v1/embeddings", chat, 404),
+            (PATH, [1, 2], 400),
+            (PATH, {"messages": [{"content": "bad"}]}, 422),
+            (PATH, {"messages": [{"content": "?"}]}, 502),
+        ):
+            actual, failure, header = answered(endpoint.url, body, path)
+            assert (actual, header) == (status, None)
+            if status == 502:
+                assert "the sampler returned nothing" in failure["error"]["message"]
+            assert runtime.inference_admission_status == IDLE
+            for route in (PATH, "/v1/messages?beta=true"):
+                assert answered(endpoint.url, chat, route) == (
+                    200,
+                    {"artifact_id": "artifact:r7", "path": route.partition("?")[0]},
+                    None,
+                )
         runtime.close_admission()
-        assert call(endpoint.url, "/v1/chat/completions", chat)[0] == 503
-    elsewhere = ServedArtifact("artifact:r7", "http://elsewhere.invalid", "m")
-    with ArtifactEndpoint(Runtime(any_artifact=True), artifact, elsewhere) as endpoint:
-        status, body = call(endpoint.url, "/v1/chat/completions", {"messages": [{"content": "ok"}]})
-        assert status == 502 and "no handler" in body["error"]["message"]
+        assert answered(endpoint.url, chat)[0] == 503
+        assert runtime.inference_admission_status == {"open": False, "active": 0}
+    with ArtifactEndpoint(Runtime(any_artifact=True), ARTIFACT, SERVED) as endpoint:
+        status, failure, _ = answered(endpoint.url, chat)
+        assert status == 502 and "no handler" in failure["error"]["message"]
     with pytest.raises(ValueError, match="serves only its current artifact"):
-        ArtifactEndpoint(Runtime(any_artifact=False), artifact)
-
-
-ARTIFACT = Artifact(SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7")
-CHAT = {"messages": [{"role": "user", "content": "add 2 and 3"}]}
-REPLY = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "five"}, "finish_reason": "stop"}]}
+        ArtifactEndpoint(Runtime(any_artifact=False), ARTIFACT)
+    with pytest.raises(ValueError, match="needs the served model"):
+        ArtifactEndpoint(runtime, None)
 
 
 def refused(status: int, **fields: Any) -> UpstreamStatusError:
@@ -268,21 +263,17 @@ def rate_limited(status: int = 429, wait_seconds: float | None = None) -> Upstre
 
 
 class ScriptedHandler(InferenceHandler):
-    """A provider's handler that meets each try with the next of ``outcomes``, and with the last one after them.
-
-    An outcome is a reply that it returns or an error that it raises. Before it, the try waits the next of ``delays``
-    in seconds, and the last one after them. ``payloads`` keeps the payload of each try, and ``sent_at`` the
-    ``time.monotonic()`` time at which it came, in order. Purpose: the tests count the tries of a call, check that
-    each try sends the same call, and check when each try came.
-    """
+    """Return or raise one outcome per attempt and repeat the last after the script ends."""
 
     def __init__(self, *outcomes: Mapping[str, Any] | BaseException, delays: Sequence[float] = (0.0,)) -> None:
         self.outcomes = outcomes
         self.delays = delays
+        self.sessions: list[str | None] = []
         self.payloads: list[dict[str, Any]] = []
         self.sent_at: list[float] = []
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.sessions.append(REQUEST_SESSION_KEY.get())
         self.payloads.append(payload)
         self.sent_at.append(time.monotonic())
         index = len(self.payloads) - 1
@@ -297,458 +288,233 @@ def scripted(
     *outcomes: Mapping[str, Any] | BaseException, delays: Sequence[float] = (0.0,), inference_timeout_s: float = 300.0
 ) -> tuple[Runtime, ScriptedHandler]:
     runtime = Runtime(any_artifact=True, inference_timeout_s=inference_timeout_s)
-    runtime.handler = ScriptedHandler(*outcomes, delays=delays)
-    return runtime, runtime.handler
+    runtime.handler = handler = ScriptedHandler(*outcomes, delays=delays)
+    return runtime, handler
 
 
-def answered(url: str, body: object) -> tuple[int, dict, str | None]:
-    """The status, the JSON body and the ``Retry-After`` header of one chat call to ``url``."""
-    request = urllib.request.Request(f"{url}/v1/chat/completions", data=json.dumps(body).encode(), method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return response.status, json.loads(response.read()), response.headers.get("Retry-After")
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read()), exc.headers.get("Retry-After")
+SHORT_WAIT = 0.002
 
 
 @pytest.fixture
-def short_waits(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", 0.01)
+def short_waits(monkeypatch):
+    for name in ("TRANSIENT_FIRST_WAIT_SECONDS", "RATE_LIMIT_FIRST_WAIT_SECONDS"):
+        monkeypatch.setattr(artifact_endpoint, name, SHORT_WAIT)
 
 
-@pytest.mark.unit
-def test_a_call_that_a_rate_limit_refused_is_sent_again_unchanged_until_it_is_answered(short_waits) -> None:
-    # A 429, then OpenRouter's temporary in-flight 402 with no wait to name, then the answer.
-    runtime, handler = scripted(rate_limited(), rate_limited(402, wait_seconds=0.0), REPLY)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        assert answered(endpoint.url, CHAT) == (200, REPLY, None)
-    assert handler.payloads == [CHAT, CHAT, CHAT]
-    assert runtime.inference_admission_status == {"open": True, "active": 0}, "each try releases its admission"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("failure", "status", "code", "wait_seconds"),
-    [
-        (refused(402, limit=UpstreamLimit.PAYMENT), 402, "payment_required", None),
-        # A payment refusal is not sent again, also when an intermediary added a wait; the wait reaches the agent.
-        (refused(402, limit=UpstreamLimit.PAYMENT, retry_after_seconds=5.0), 402, "payment_required", 5),
-        (refused(429, limit=UpstreamLimit.PAYMENT), 429, "payment_required", None),
-        # An older handler's 402 that names no limit requires payment, and its 401 refuses access. Only the handler
-        # that read a 403's body names its limit.
-        (refused(402), 402, "payment_required", None),
-        (refused(401), 401, "access_denied", None),
-        (refused(403), 403, None, None),
-        (refused(403, limit=UpstreamLimit.ACCESS), 403, "access_denied", None),
-        # A 500 keeps the provider's wait in its body, but no Retry-After header tells the agent to wait.
-        (refused(500, retry_after_seconds=7.0), 500, None, 7),
-        # A limit on a status that names none is no limit.
-        (refused(500, limit=UpstreamLimit.RATE), 500, None, None),
-        (TimeoutError("the provider took too long"), 502, None, None),
-    ],
-)
-def test_no_other_failure_is_sent_again_and_a_refusal_keeps_its_status_limit_and_wait(
-    short_waits, failure: BaseException, status: int, code: str | None, wait_seconds: int | None
-) -> None:
-    runtime, handler = scripted(failure, REPLY)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        answer_status, body, retry_after = answered(endpoint.url, CHAT)
-    header = (
-        None if wait_seconds is None or status not in artifact_endpoint_server.REFUSAL_STATUSES else str(wait_seconds)
-    )
-    assert (answer_status, body["error"].get("code"), retry_after) == (status, code, header)
-    assert body["error"].get("retry_after_seconds") == wait_seconds
-    assert len(handler.payloads) == 1
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "failure_kind",
-    ["502", "503", "504", "payload_eof", "server_disconnected", "connection_reset", "eof", "incomplete_read"],
-)
-def test_transient_upstream_and_eof_errors_retry_with_backoff_and_recover(
-    monkeypatch: pytest.MonkeyPatch, failure_kind: str
-) -> None:
+def retryable_failures():
     from http.client import IncompleteRead
 
-    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
-    failures: dict[str, BaseException] = {
+    return {
+        "rate": rate_limited(),
+        "temporary": rate_limited(402, wait_seconds=0.0),
+        "older_429": refused(429),
+        "older_402": refused(402, retry_after_seconds=0.0),
         "502": refused(502),
         "503": refused(503, retry_after_seconds=0.0),
         "504": refused(504),
         "payload_eof": aiohttp.ClientPayloadError("Error reading content: unexpected EOF"),
-        "server_disconnected": aiohttp.ServerDisconnectedError("server disconnected"),
-        "connection_reset": ConnectionResetError("connection reset by peer"),
+        "disconnected": aiohttp.ServerDisconnectedError("server disconnected"),
+        "reset": ConnectionResetError("connection reset by peer"),
         "eof": EOFError("Error reading content: unexpected EOF"),
-        "incomplete_read": IncompleteRead(b"partial"),
+        "incomplete": IncompleteRead(b"partial"),
     }
+
+
+RATE_EVENTS = {"rate", "temporary", "older_429", "older_402"}
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=40)
+@given(st.lists(st.sampled_from(tuple(retryable_failures())), max_size=10))
+@example(["rate", "temporary"])
+@example(["older_429"])
+@example(["older_402"])
+@example(["rate"] * 5)
+@example(["temporary"] * 5)
+@example(["rate", "503"] * 3 + ["rate", "rate", "reset"])
+@example(["incomplete", "rate", "504", "older_429", "503", "temporary", "reset", "rate"])
+def test_mixed_disconnects_and_refusals_spend_independent_retry_budgets(history) -> None:
+    # The fifth rate limit or fourth transient failure ends the call, whichever occurs first.
+    failures = retryable_failures()
+    counts = {"rate": 0, "transient": 0}
+    waits = []
+    for event in history:
+        category = "rate" if event in RATE_EVENTS else "transient"
+        counts[category] += 1
+        if counts["rate"] == 5 or counts["transient"] == 4:
+            break
+        # The shortest jitter is half the doubling backoff for that category.
+        waits.append(SHORT_WAIT * 2 ** (counts[category] - 1) / 2)
+
+    runtime, handler = scripted(*(failures[event] for event in history), REPLY)
     cooldowns = ProviderCooldowns()
-    runtime, handler = scripted(failures[failure_kind], failures[failure_kind], REPLY)
-    with ArtifactEndpoint(runtime, ARTIFACT, cooldowns=cooldowns) as endpoint:
-        assert answered(endpoint.url, CHAT) == (200, REPLY, None)
-    assert handler.payloads == [CHAT, CHAT, CHAT]
-    assert cooldowns.resume_at(handler, "") == 0.0, "transient failures do not hold peer rollouts"
-    assert runtime.inference_admission_status == {"open": True, "active": 0}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", SHORT_WAIT)
+        patch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", SHORT_WAIT)
+        with ArtifactEndpoint(runtime, ARTIFACT, cooldowns=cooldowns, session_key="trial") as endpoint:
+            status, body, header = answered(endpoint.url, CHAT)
+            assert runtime.inference_admission_status == IDLE
+    if len(waits) == len(history):
+        assert (status, body, header) == (200, REPLY, None)
+    else:
+        last = history[len(waits)]
+        assert str(failures[last]) in body["error"]["message"]
+        if last in RATE_EVENTS:
+            code = 402 if last in ("temporary", "older_402") else 429
+            assert (status, body["error"]["code"], header) == (code, "rate_limit", "0" if code == 402 else None)
+        else:
+            assert (status, header) == ({"503": 503, "504": 504}.get(last, 502), None)
+            assert "4 attempts" in body["error"]["message"]
+    assert handler.payloads == [CHAT] * (len(waits) + 1)
+    assert handler.sessions == ["trial"] * len(handler.payloads)
+    for index, wait in enumerate(waits):
+        assert handler.sent_at[index + 1] - handler.sent_at[index] >= wait
+    assert (cooldowns.resume_at(handler, "") > 0) == (counts["rate"] > 0)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("failure_kind", "expected_status", "expected_wait"),
-    [
-        ("502", 502, None),
-        ("503", 503, 1),
-        ("504", 504, None),
-        ("payload_eof", 502, None),
-        ("connection_reset", 502, None),
-    ],
-)
-def test_transient_errors_surface_clear_error_when_retry_budget_is_exhausted(
-    monkeypatch: pytest.MonkeyPatch, failure_kind: str, expected_status: int, expected_wait: int | None
-) -> None:
-    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
-    failures: dict[str, BaseException] = {
-        "502": refused(502),
-        "503": refused(503, retry_after_seconds=0.1),
-        "504": refused(504),
-        "payload_eof": aiohttp.ClientPayloadError("Error reading content: unexpected EOF"),
-        "connection_reset": ConnectionResetError("connection reset"),
-    }
-    runtime, handler = scripted(failures[failure_kind])
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        status, body, retry_after = answered(endpoint.url, CHAT)
-    assert (status, retry_after) == (expected_status, None)
-    assert body["error"].get("retry_after_seconds") == expected_wait
-    assert len(handler.payloads) == artifact_endpoint.TRANSIENT_ERROR_TRIES
-    assert f"{artifact_endpoint.TRANSIENT_ERROR_TRIES} attempts" in body["error"]["message"]
-    assert runtime.inference_admission_status == {"open": True, "active": 0}
-
-
-@pytest.mark.unit
-def test_a_streaming_call_retries_when_first_chunk_hits_unexpected_eof(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
-
-    class FailingFirstChunkHandler(StreamingHandler):
-        """A ``StreamingHandler`` whose first stream ends with a body-read error before its first chunk.
-
-        Values: those of ``StreamingHandler``. ``payloads`` holds one entry per stream that the handler opened.
-        Purpose: this test makes one and reads ``payloads`` and ``closed`` to count the tries of one call.
-        ``inference_stream``: when ``payloads`` is empty, it returns a stream with status 200 whose ``chunks`` raise
-        ``aiohttp.ClientPayloadError`` at the first read and whose ``close`` adds 1 to ``closed``. Otherwise it
-        returns the stream of ``StreamingHandler``. Either way ``payloads`` grows by ``payload``.
-        """
-
-        async def inference_stream(
-            self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
-        ) -> InferenceStream:
-            self.payloads.append(payload)
-            if len(self.payloads) == 1:
-
-                async def failing_chunks():
-                    if False:
-                        yield b""
-                    raise aiohttp.ClientPayloadError("Error reading content: unexpected EOF")
-
-                async def close() -> None:
-                    self.closed += 1
-
-                return InferenceStream(
-                    status=200,
-                    headers={"Content-Type": "text/event-stream"},
-                    chunks=failing_chunks(),
-                    close=close,
-                )
-            self.payloads.pop()
-            return await super().inference_stream(artifact, path, payload)
-
-    runtime = Runtime(any_artifact=True)
-    runtime.handler = handler = FailingFirstChunkHandler(ENGINE_STREAM)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        proxy = CaptureProxy(endpoint.url, "s", is_unrecorded=True)
-        proxy.start()
-        try:
-            stream = streamed(proxy)
-            turns = proxy.drain()
-        finally:
-            proxy.stop()
-    assert len(handler.payloads) == 2
-    assert stream == b"".join(ENGINE_STREAM)
-    assert handler.closed == 2 and runtime.inference_admission_status["active"] == 0
-    assert [turn["status"] for turn in turns] == [200]
-
-
-@pytest.mark.unit
-def test_transient_retry_stops_when_endpoint_closes_or_timeout_expires(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 30.0)
-    # Timeout too short for backoff: exits immediately after 1 try.
-    runtime, handler = scripted(refused(502), REPLY, inference_timeout_s=0.5)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        status, _, _ = answered(endpoint.url, CHAT)
-    assert (status, len(handler.payloads)) == (502, 1)
-
-    # Endpoint closes during backoff: answers immediately with last failure.
-    runtime, handler = scripted(refused(504), REPLY)
-    with ThreadPoolExecutor(1) as pool:
+@pytest.mark.integration
+def test_each_transient_error_recovers_exhausts_then_recovers_on_the_same_route(short_waits) -> None:
+    for name, error in retryable_failures().items():
+        if name in RATE_EVENTS:
+            continue
+        busy = refused(503, retry_after_seconds=0.1) if name == "503" else error
+        runtime, handler = scripted(error, error, REPLY, busy, busy, busy, busy, REPLY)
         with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-            pending = pool.submit(answered, endpoint.url, CHAT)
-            wait_until(lambda: len(handler.payloads) == 1)
-            closed_at = time.monotonic()
-        status, _, _ = pending.result(5)
-    assert status == 504 and len(handler.payloads) == 1 and time.monotonic() - closed_at < 5
+            assert answered(endpoint.url, CHAT) == (200, REPLY, None)
+            assert handler.payloads == [CHAT] * 3
+            status, body, header = answered(endpoint.url, CHAT)
+            assert (status, header) == ({"503": 503, "504": 504}.get(name, 502), None)
+            assert body["error"].get("retry_after_seconds") == (1 if name == "503" else None)
+            assert "4 attempts" in body["error"]["message"] and str(error) in body["error"]["message"]
+            assert runtime.inference_admission_status == IDLE and endpoint.cooldowns.resume_at(handler, "") == 0
+            assert answered(endpoint.url, CHAT) == (200, REPLY, None)
+        assert handler.payloads == [CHAT] * 8
+        if name == "503":
+            for index in (3, 4, 5):
+                assert handler.sent_at[index + 1] - handler.sent_at[index] >= 0.1
 
 
-@pytest.mark.unit
-def test_transient_503_honors_retry_after_and_answers_at_once_past_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
-    # A 503 with Retry-After waits at least that long before resending.
-    runtime, handler = scripted(refused(503, retry_after_seconds=0.25), REPLY)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        assert answered(endpoint.url, CHAT) == (200, REPLY, None)
-    assert len(handler.sent_at) == 2 and handler.sent_at[1] - handler.sent_at[0] >= 0.23
+@pytest.mark.property
+def test_terminal_refusals_keep_their_own_code_and_header_and_the_next_call_succeeds(short_waits) -> None:
+    # Status-only 401 and 402 errors from older handlers have a fallback. A bare 403 has none.
+    for status, limits in (
+        (401, {None: "access_denied", UpstreamLimit.ACCESS: "access_denied"}),
+        (402, {None: "payment_required", UpstreamLimit.PAYMENT: "payment_required"}),
+        (403, {None: None, UpstreamLimit.ACCESS: "access_denied", UpstreamLimit.PAYMENT: "payment_required"}),
+        (429, {UpstreamLimit.PAYMENT: "payment_required"}),
+        (500, {None: None, UpstreamLimit.RATE: None}),
+    ):
+        for limit, code in limits.items():
+            # With a wait, an unclassified 402 is a rate limit, exercised by the retry property.
+            waits = (None,) if status == 402 and limit is None else (None, 0, 5, 7)
+            success = {**REPLY, "error": {"retry_after_seconds": 5}}
+            outcomes = [
+                reply for wait in waits for reply in (refused(status, limit=limit, retry_after_seconds=wait), success)
+            ]
+            runtime, handler = scripted(*outcomes)
+            with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+                for wait in waits:
+                    actual, body, header = answered(endpoint.url, CHAT)
+                    assert (
+                        actual == status and body["error"]["message"] == f"inference provider returned {status}: busy"
+                    )
+                    assert body["error"].get("code") == code and body["error"].get("retry_after_seconds") == wait
+                    assert header == (str(wait) if wait is not None and status != 500 else None)
+                    assert answered(endpoint.url, CHAT) == (200, success, None)
+                    assert runtime.inference_admission_status == IDLE
+            assert handler.payloads == [CHAT] * len(outcomes)
 
-    # A 503 whose Retry-After passes inference_timeout_s answers at once without sleeping or resending.
-    runtime, handler = scripted(refused(503, retry_after_seconds=30.0), REPLY, inference_timeout_s=20.0)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        started = time.monotonic()
-        status, body, retry_after = answered(endpoint.url, CHAT)
-    assert (status, retry_after, body["error"]["retry_after_seconds"], len(handler.payloads)) == (503, None, 30, 1)
-    assert time.monotonic() - started < 10
 
-    # A 503 whose Retry-After passes TRANSIENT_RETRY_SECONDS (60 s) answers at once even within a 300 s timeout.
-    runtime, handler = scripted(refused(503, retry_after_seconds=120.0), REPLY, inference_timeout_s=300.0)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        started = time.monotonic()
-        status, body, retry_after = answered(endpoint.url, CHAT)
-    assert (status, retry_after, body["error"]["retry_after_seconds"], len(handler.payloads)) == (503, None, 120, 1)
-    assert time.monotonic() - started < 10
-
-
-@pytest.mark.unit
-def test_malformed_2xx_and_non_disconnect_client_errors_are_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_a_processed_or_non_disconnect_failure_never_replays_and_the_caller_retains_its_session(short_waits) -> None:
     import ssl
 
     from aiohttp.client_reqrep import ConnectionKey
 
-    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
-    key = ConnectionKey("api.example", 443, True, None, None, None, None)
-    non_transient: list[tuple[BaseException, int]] = [
-        (
-            UpstreamStatusError(
-                "inference provider returned a body that is not JSON", status=502, is_unusable_answer=True
-            ),
-            502,
+    key = ConnectionKey("api.example", 443, True, True, None, None, None)
+    errors = (
+        UpstreamStatusError(
+            "inference provider returned a body that is not JSON", status=502, is_unusable_answer=True
         ),
-        (aiohttp.ClientConnectorCertificateError(key, ssl.SSLCertVerificationError("bad cert")), 502),
-        (aiohttp.ClientConnectorDNSError(key, OSError("dns failed")), 502),
-        (aiohttp.ServerTimeoutError("server timed out"), 502),
-    ]
-    for error, expected_status in non_transient:
-        runtime, handler = scripted(error, REPLY)
-        with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-            status, _, _ = answered(endpoint.url, CHAT)
-        assert (status, len(handler.payloads)) == (expected_status, 1), f"{type(error).__name__} must not retry"
-
-
-@pytest.mark.unit
-def test_transient_retry_timeout_preserves_original_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
-    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_MIN_RETRY_WINDOW_SECONDS", 0.2)
-    # Try 2 starts with enough window, then times out: return the original 503 and its wait, not a generic 502.
-    runtime, handler = scripted(
-        refused(503, retry_after_seconds=0.05),
-        REPLY,
-        delays=(0.0, 30.0),
-        inference_timeout_s=1.5,
+        aiohttp.ClientConnectorCertificateError(key, ssl.SSLCertVerificationError("bad cert")),
+        aiohttp.ClientConnectorDNSError(key, OSError("dns failed")),
+        aiohttp.ServerTimeoutError("server timed out"),
+        TimeoutError("the provider took too long"),
     )
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        status, body, _ = answered(endpoint.url, CHAT)
-    assert (status, len(handler.payloads)) == (503, 2)
-    assert "503" in body["error"]["message"]
-    assert body["error"]["retry_after_seconds"] is not None
+    runtime, handler = scripted(*(outcome for error in errors for outcome in (error, error, REPLY)))
+    with ArtifactEndpoint(runtime, ARTIFACT, session_key="trial") as endpoint:
 
-    # When less than TRANSIENT_MIN_RETRY_WINDOW_SECONDS remains after backoff, skip the retry and return the 503.
-    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_MIN_RETRY_WINDOW_SECONDS", 1.0)
-    runtime, handler = scripted(refused(503, retry_after_seconds=0.1), REPLY, inference_timeout_s=0.5)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        status, body, _ = answered(endpoint.url, CHAT)
-    assert (status, len(handler.payloads)) == (503, 1)
-    assert "503" in body["error"]["message"]
+        async def recover():
+            for error in errors:
+                status, body, wait = await asyncio.to_thread(answered, endpoint.url, CHAT)
+                assert (status, wait) == (502, None) and str(error) in body["error"]["message"]
+                assert "code" not in body["error"] and "retry_after_seconds" not in body["error"]
+                token = REQUEST_SESSION_KEY.set("outer")
+                try:
+                    failed, detail = await endpoint.answer(PATH, dict(CHAT))
+                    assert failed == 502 and str(error) in detail["error"]["message"]
+                    assert REQUEST_SESSION_KEY.get() == "outer"
+                finally:
+                    REQUEST_SESSION_KEY.reset(token)
+                assert await endpoint.answer(PATH, dict(CHAT)) == (200, REPLY)
+                assert REQUEST_SESSION_KEY.get() is None
+                assert runtime.inference_admission_status == IDLE
 
-
-@pytest.mark.unit
-def test_a_rate_limited_call_has_a_bounded_number_of_tries_and_no_wait_past_its_time(short_waits) -> None:
-    runtime, handler = scripted(rate_limited())
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        status, body, retry_after = answered(endpoint.url, CHAT)
-    assert (status, body["error"]["code"], retry_after) == (429, "rate_limit", None)
-    assert len(handler.payloads) == artifact_endpoint.RATE_LIMIT_TRIES
-    # A wait that ends after RATE_LIMIT_SECONDS is not made: the agent gets the provider's wait at once.
-    runtime, handler = scripted(rate_limited(wait_seconds=artifact_endpoint.RATE_LIMIT_SECONDS + 1))
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        started = time.monotonic()
-        status, body, retry_after = answered(endpoint.url, CHAT)
-    assert (status, retry_after, body["error"]["retry_after_seconds"], len(handler.payloads)) == (429, "61", 61, 1)
-    assert time.monotonic() - started < 5
+        asyncio.run(recover())
+    assert handler.sessions == ["trial"] * (3 * len(errors))
 
 
-@pytest.mark.unit
-def test_the_runtimes_request_timeout_bounds_every_try_after_the_first(short_waits) -> None:
-    # A two-second wait passes a half-second timeout: no second try, and the agent gets the provider's wait.
-    runtime, handler = scripted(rate_limited(wait_seconds=2.0), REPLY, inference_timeout_s=0.5)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        status, body, retry_after = answered(endpoint.url, CHAT)
-    assert (status, body["error"]["code"], retry_after, len(handler.payloads)) == (429, "rate_limit", "2", 1)
-    # A try after a wait gets only the time left of the timeout, and a try that times out is not sent again.
-    runtime, handler = scripted(rate_limited(wait_seconds=0.0), REPLY, delays=(0.0, 30.0), inference_timeout_s=1.5)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        started = time.monotonic()
-        status, body, _ = answered(endpoint.url, CHAT)
-    assert (status, len(handler.payloads)) == (502, 2) and time.monotonic() - started < 5
-    # A first try with no wait before it keeps the handler's own timeout, also past the runtime's.
-    runtime, handler = scripted(REPLY, delays=(0.3,), inference_timeout_s=0.1)
+@pytest.mark.property
+def test_retry_deadlines_keep_the_refusal_and_never_start_a_doomed_attempt(short_waits) -> None:
+    runtime, handler = scripted(refused(503, retry_after_seconds=0.25), REPLY)
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
         assert answered(endpoint.url, CHAT) == (200, REPLY, None)
+    assert len(handler.sent_at) == 2 and handler.sent_at[1] - handler.sent_at[0] >= 0.25
 
+    # Cross the provider wait with both budgets and the runtime timeout.
+    for wait, timeout in ((2, 0.5), (30, 20), (61, 300), (120, 300)):
+        for failure in (refused(503, retry_after_seconds=wait), rate_limited(wait_seconds=wait)):
+            runtime, handler = scripted(failure, REPLY, inference_timeout_s=timeout)
+            with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+                started = time.monotonic()
+                status, body, retry_after = answered(endpoint.url, CHAT)
+                assert time.monotonic() - started < 5
+            assert (status, body["error"]["retry_after_seconds"]) == (failure.status, wait)
+            assert body["error"]["message"] == str(failure)
+            assert retry_after == (str(wait) if status == 429 else None)
+            assert body["error"].get("code") == ("rate_limit" if status == 429 else None)
+            assert handler.payloads == [CHAT] and runtime.inference_admission_status == IDLE
 
-@pytest.mark.unit
-def test_a_call_that_waits_to_try_again_ends_when_its_endpoint_closes_or_its_task_is_cancelled() -> None:
-    runtime, handler = scripted(rate_limited(wait_seconds=30.0), REPLY)
-    with ThreadPoolExecutor(1) as pool:
+    # No room for the minimum transient retry window, even if the wait itself fits.
+    for status in (502, 503, 504):
+        runtime, handler = scripted(refused(status, retry_after_seconds=0.1), REPLY, inference_timeout_s=0.5)
         with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-            pending = pool.submit(answered, endpoint.url, CHAT)
-            wait_until(lambda: len(handler.payloads) == 1)
-            closed_at = time.monotonic()
-        # The rollout ended: the call answers with the refusal at once, and the provider gets no second try.
-        status, body, retry_after = pending.result(5)
-    assert (status, body["error"]["code"]) == (429, "rate_limit")
-    assert body["error"]["message"] == "inference provider returned 429: busy"
-    assert 25 <= int(retry_after) <= 30 and body["error"]["retry_after_seconds"] == int(retry_after)
-    assert time.monotonic() - closed_at < 5 and len(handler.payloads) == 1
-
-    runtime, handler = scripted(rate_limited(wait_seconds=30.0), REPLY)
-    endpoint = ArtifactEndpoint(runtime, ARTIFACT)
-
-    async def cancel_during_the_wait() -> None:
-        answer = asyncio.create_task(endpoint.answer("/v1/chat/completions", dict(CHAT)))
-        while not handler.payloads:
-            await asyncio.sleep(0.01)
-        answer.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await answer
-
-    asyncio.run(cancel_during_the_wait())
-    assert len(handler.payloads) == 1
-    assert runtime.inference_admission_status == {"open": True, "active": 0}
+            actual, body, header = answered(endpoint.url, CHAT)
+            assert (actual, header, body["error"]["retry_after_seconds"]) == (status, None, 1)
+            assert str(status) in body["error"]["message"] and handler.payloads == [CHAT]
+            assert runtime.inference_admission_status == IDLE
 
 
-@pytest.mark.unit
-def test_a_streaming_agent_gets_one_stream_after_its_call_was_sent_again(short_waits) -> None:
-    runtime, handler = scripted(rate_limited(), REPLY)
+@pytest.mark.integration
+def test_first_attempt_uses_the_handlers_timeout_but_a_stalled_retry_inherits_the_remaining_time(
+    short_waits, monkeypatch
+) -> None:
+    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_MIN_RETRY_WINDOW_SECONDS", 0.2)
+    runtime, first = scripted(REPLY, delays=(0.3,), inference_timeout_s=0.1)
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        # The call streams. The handler has no stream of its own, so the endpoint gives its answer as one piece,
-        # and the proxy makes the agent's stream from it.
-        proxy = CaptureProxy(endpoint.url, "s", is_unrecorded=True)
-        proxy.start()
-        try:
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{proxy.port}/v1/chat/completions",
-                data=json.dumps({**CHAT, "stream": True}).encode(),
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {proxy.api_key}"},
-                method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=10) as response:
-                stream = response.read().decode()
-            turns = proxy.drain()
-        finally:
-            proxy.stop()
-    assert handler.payloads == [{**CHAT, "stream": True}] * 2, "the tries ran before the agent got any output"
-    assert stream.count('"content": "five"') == 1 and stream.count("[DONE]") == 1
-    assert [(turn["status"], turn["response"]) for turn in turns] == [(200, REPLY)]
+        assert answered(endpoint.url, CHAT) == (200, REPLY, None)
+        assert first.payloads == [CHAT] and runtime.inference_admission_status == IDLE
 
-
-@pytest.mark.unit
-def test_a_handler_that_fails_without_a_status_gives_a_502_that_the_capture_keeps() -> None:
-    runtime, _ = scripted(OSError("the host is unreachable"))
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        proxy = CaptureProxy(endpoint.url, "s", is_unrecorded=True)
-        proxy.start()
-        try:
-            status, _ = call(f"http://127.0.0.1:{proxy.port}", "/v1/chat/completions", CHAT, api_key=proxy.api_key)
-            turns = proxy.drain()
-        finally:
-            proxy.stop()
-    # The capture keeps the failure, so the rollout counts it as a failure of the inference service.
-    assert (status, [turn["status"] for turn in turns]) == (502, [502])
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(("provider_wait", "held_seconds"), [(600.0, range(590, 601)), (None, range(10, 31))])
-def test_a_rate_limit_holds_the_calls_to_its_model_route_and_no_other(monkeypatch, provider_wait, held_seconds):
-    # The last try's refusal holds the route for the provider's wait, or for a backoff of 15 to 30 s without one.
-    # Both pass the runtime's 5 s timeout, so a held call answers at once.
-    monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", 30.0)
-    monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_TRIES", 1)
-    cooldowns = ProviderCooldowns()
-    runtime, handler = scripted(rate_limited(wait_seconds=provider_wait), REPLY, inference_timeout_s=5.0)
-    other_owner, other_handler = scripted(REPLY)
-    other_artifact = Artifact(SnapshotRef(revision="storage:other", parent_revision=None), None, artifact_id="r8")
-    model_a, model_b = {**CHAT, "model": "a"}, {**CHAT, "model": "b"}
-    with (
-        ArtifactEndpoint(runtime, ARTIFACT, cooldowns=cooldowns) as first,
-        ArtifactEndpoint(runtime, other_artifact, cooldowns=cooldowns) as peer,
-        ArtifactEndpoint(other_owner, ARTIFACT, cooldowns=cooldowns) as other,
-    ):
-        # The refusal names only the provider's own wait.
-        status, body, retry_after = answered(first.url, model_a)
-        assert (status, body["error"]["code"], retry_after) == (429, "rate_limit", "600" if provider_wait else None)
-        # A peer call of the same model through the same handler, for another artifact, reaches no provider.
-        status, body, retry_after = answered(peer.url, model_a)
-        assert (status, body["error"]["code"]) == (429, "rate_limit") and int(retry_after) in held_seconds
-        # Another model of the handler, and the model through another handler and credential, go at once.
-        assert answered(peer.url, model_b) == (200, REPLY, None)
-        assert answered(other.url, model_a) == (200, REPLY, None)
-    assert (handler.payloads, other_handler.payloads) == ([model_a, model_b], [model_a])
-
-
-@pytest.mark.unit
-def test_a_peer_call_waits_until_the_route_wait_ends_and_then_runs(short_waits) -> None:
-    cooldowns = ProviderCooldowns()
-    runtime, handler = scripted(rate_limited(wait_seconds=0.3), REPLY)
-    with (
-        ArtifactEndpoint(runtime, ARTIFACT, cooldowns=cooldowns) as first,
-        ArtifactEndpoint(runtime, ARTIFACT, cooldowns=cooldowns) as peer,
-        ThreadPoolExecutor(2) as pool,
-    ):
-        refused_first = pool.submit(answered, first.url, CHAT)
-        wait_until(lambda: cooldowns.resume_at(handler, "") > 0)
-        held = pool.submit(answered, peer.url, CHAT)
-        assert refused_first.result(5) == held.result(5) == (200, REPLY, None)
-    # Neither the refused call nor its peer sent a try before the provider's wait ended.
-    assert len(handler.sent_at) == 3 and min(handler.sent_at[1:]) - handler.sent_at[0] >= 0.3
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("ends_by", ["closing", "cancelling"])
-def test_a_call_that_its_route_holds_ends_with_its_rollout_and_sends_nothing(ends_by: str) -> None:
-    cooldowns = ProviderCooldowns()
-    runtime, handler = scripted(REPLY)
-    cooldowns.hold(handler, "", time.monotonic() + 30)
-    endpoint = ArtifactEndpoint(runtime, ARTIFACT, cooldowns=cooldowns)
-
-    async def end_the_held_call() -> tuple[int, Mapping[str, Any]] | None:
-        answer = asyncio.create_task(endpoint.answer("/v1/chat/completions", dict(CHAT)))
-        await asyncio.sleep(0.05)
-        if ends_by == "cancelling":
-            answer.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await answer
-            return None
-        endpoint.closed.set()
-        return await answer
-
-    ended = asyncio.run(end_the_held_call())
-    assert handler.payloads == []
-    # The provider refused none of the call's tries, so the closed endpoint answers for itself.
-    assert ended in (None, (503, {"error": {"message": CLOSED_ERROR}}))
+    for failure, status in ((refused(503, retry_after_seconds=0.05), 503), (rate_limited(wait_seconds=0.0), 502)):
+        runtime, handler = scripted(failure, REPLY, delays=(0.0, 30.0, 0.0), inference_timeout_s=1.5)
+        with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+            started = time.monotonic()
+            actual, body, wait = answered(endpoint.url, CHAT)
+            assert (actual, wait) == (status, None) and time.monotonic() - started < 5
+            if status == 503:
+                assert body["error"] == {"message": str(failure), "retry_after_seconds": 0}
+            assert handler.payloads == [CHAT, CHAT] and runtime.inference_admission_status == IDLE
+            assert answered(endpoint.url, CHAT) == (200, REPLY, None)
 
 
 @pytest.mark.property
@@ -774,278 +540,421 @@ def test_only_refusal_statuses_consult_the_error_code() -> None:
             assert refusal_limit(status, body) is fallback.get(status), (status, body)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(("status", "wait_seconds"), [(429, None), (402, 0.0)])
-def test_an_older_handlers_status_only_refusal_is_retried_by_its_status(short_waits, status, wait_seconds) -> None:
-    # A bare 429, and a 402 with a Retry-After, from a handler that names no limit, are rate limits.
-    older_refusal = UpstreamStatusError("temporary", status=status, retry_after_seconds=wait_seconds)
-    runtime, handler = scripted(older_refusal, REPLY)
+@pytest.mark.integration
+def test_closing_an_http_endpoint_interrupts_both_backoffs_and_preserves_the_provider_error(monkeypatch) -> None:
+    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 30.0)
+    runtime, handler = scripted(refused(502), REPLY, inference_timeout_s=0.5)
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        assert answered(endpoint.url, CHAT) == (200, REPLY, None)
-    assert handler.payloads == [CHAT, CHAT]
+        assert answered(endpoint.url, CHAT)[0] == 502 and handler.payloads == [CHAT]
+
+    def interrupt(failure):
+        runtime, handler = scripted(failure, REPLY)
+        with ThreadPoolExecutor(1) as pool:
+            with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+                pending = pool.submit(answered, endpoint.url, CHAT)
+                wait_until(lambda: handler.payloads == [CHAT] and runtime.inference_admission_status == IDLE)
+                assert not pending.done()
+                closed_at = time.monotonic()
+            status, body, header = pending.result(5)
+        assert status == failure.status and body["error"]["message"] == str(failure)
+        if status == 429:
+            assert body["error"]["code"] == "rate_limit" and header is not None
+            assert 25 <= int(header) <= 30 and body["error"]["retry_after_seconds"] == int(header)
+        else:
+            assert header is None and "retry_after_seconds" not in body["error"]
+        assert time.monotonic() - closed_at < 5 and handler.payloads == [CHAT]
+        assert runtime.inference_admission_status == IDLE
+
+    interrupt(refused(504))
+    interrupt(rate_limited(wait_seconds=30.0))
 
 
 class GatedRuntime(Runtime):
-    """A runtime whose admission sets ``waiting``, and admits once ``admitted`` is set."""
+    """Block a chosen admission until the rollout ends or the test lets the handler run."""
 
-    def __init__(self) -> None:
-        super().__init__(any_artifact=True)
+    def __init__(self, block_on: int | None, *, timeout: float = 300.0) -> None:
+        super().__init__(any_artifact=True, inference_timeout_s=timeout)
+        self.block_on = block_on
+        self.admissions = 0
         self.waiting, self.admitted = asyncio.Event(), asyncio.Event()
 
     async def acquire_inference(self):
-        self.waiting.set()
-        await self.admitted.wait()
+        self.admissions += 1
+        if self.admissions == self.block_on:
+            self.waiting.set()
+            await self.admitted.wait()
         return await super().acquire_inference()
 
 
-@pytest.mark.unit
-def test_a_call_after_its_rollout_ended_reaches_no_provider_and_releases_its_admission() -> None:
-    closed_answer = (503, {"error": {"message": CLOSED_ERROR}})
-    # Closed before the call: no try.
-    runtime, handler = scripted(REPLY)
-    endpoint = ArtifactEndpoint(runtime, ARTIFACT)
-    endpoint.closed.set()
-    assert asyncio.run(endpoint.answer("/v1/chat/completions", dict(CHAT))) == closed_answer
-    # Closed while the call waits for its admission: the admission goes back, and the handler gets no call.
-    gated = GatedRuntime()
-    gated.handler = handler
-    endpoint = ArtifactEndpoint(gated, ARTIFACT)
+@pytest.mark.property
+def test_ending_a_rollout_at_each_wait_boundary_releases_admission_before_the_next_rollout(short_waits) -> None:
+    closed = (503, {"error": {"message": CLOSED_ERROR}})
 
-    async def close_during_the_admission() -> tuple[int, Mapping[str, Any]]:
-        answer = asyncio.create_task(endpoint.answer("/v1/chat/completions", dict(CHAT)))
-        await gated.waiting.wait()
-        endpoint.closed.set()
-        gated.admitted.set()
-        return await answer
+    async def end_at(phase, cancel):
+        runtime = GatedRuntime({"admission": 1, "retry admission": 2}.get(phase))
+        sent = phase in ("retry admission", "backoff")
+        failure = rate_limited(wait_seconds=30 if phase == "backoff" else None)
+        runtime.handler = handler = ScriptedHandler(failure if sent else REPLY, REPLY)
+        endpoint = ArtifactEndpoint(runtime, ARTIFACT, session_key="old")
+        if phase == "before":
+            endpoint.closed.set()
+            assert await endpoint.answer(PATH, dict(CHAT)) == closed
+        else:
+            if phase == "route":
+                endpoint.cooldowns.hold(handler, "", time.monotonic() + 30)
+            task = asyncio.create_task(endpoint.answer(PATH, dict(CHAT)))
+            if runtime.block_on:
+                await runtime.waiting.wait()
+            elif phase == "backoff":
+                while endpoint.cooldowns.resume_at(handler, "") == 0:
+                    await asyncio.sleep(0)
+            else:
+                await asyncio.sleep(0)  # Let the held task reach its first suspension.
+            assert not task.done() and runtime.inference_admission_status == IDLE
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                endpoint.closed.set()
+                runtime.admitted.set()
+                status, body = await task
+                assert isinstance(body, Mapping)
+                if sent:
+                    assert status == 429 and body["error"]["message"] == str(failure)
+                else:
+                    assert (status, body) == closed
+        assert handler.payloads == ([CHAT] if sent else [])
+        assert runtime.inference_admission_status == IDLE
+        runtime.admitted.set()
+        fresh = ArtifactEndpoint(runtime, ARTIFACT, session_key="new")
+        assert await fresh.answer(PATH, dict(CHAT)) == (200, REPLY)
+        assert handler.sessions == (["old", "new"] if sent else ["new"])
+        assert runtime.inference_admission_status == IDLE
 
-    assert asyncio.run(close_during_the_admission()) == closed_answer
-    assert handler.payloads == [] and gated.inference_admission_status == {"open": True, "active": 0}
+    async def run():
+        async with asyncio.timeout(5):
+            await end_at("before", False)
+            for phase in ("route", "admission", "retry admission", "backoff"):
+                for cancel in (False, True):
+                    await end_at(phase, cancel)
+
+    asyncio.run(run())
 
 
-class SlowAdmissionRuntime(Runtime):
-    """A runtime that admits each try after the next of ``admission_seconds``, and at once after them."""
+@pytest.mark.property
+def test_late_admission_cannot_restart_a_retry_after_either_deadline(short_waits, monkeypatch) -> None:
+    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_MIN_RETRY_WINDOW_SECONDS", 0.0)
 
-    def __init__(self, *admission_seconds: float, inference_timeout_s: float) -> None:
-        super().__init__(any_artifact=True, inference_timeout_s=inference_timeout_s)
-        self.admission_seconds = list(admission_seconds)
+    from types import SimpleNamespace
 
-    async def acquire_inference(self):
-        if self.admission_seconds:
-            await asyncio.sleep(self.admission_seconds.pop(0))
-        return await super().acquire_inference()
+    async def expire(failure, timeout):
+        offset = 0.0
+        monkeypatch.setattr(artifact_endpoint, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset))
+        runtime = GatedRuntime(2, timeout=timeout)
+        runtime.handler = handler = ScriptedHandler(failure, REPLY)
+        endpoint = ArtifactEndpoint(runtime, ARTIFACT)
+        task = asyncio.create_task(endpoint.answer(PATH, dict(CHAT)))
+        await asyncio.wait_for(runtime.waiting.wait(), timeout=5)
+        offset = 45.0
+        runtime.admitted.set()
+        status, body = await asyncio.wait_for(task, timeout=5)
+        assert isinstance(body, Mapping)
+        assert status == failure.status and body["error"]["message"] == str(failure)
+        assert body["error"].get("code") == ("rate_limit" if status == 429 else None)
+        assert handler.payloads == [CHAT] and runtime.inference_admission_status == IDLE
+        assert await endpoint.answer(PATH, dict(CHAT)) == (200, REPLY)
+        assert runtime.admissions == 3 and runtime.inference_admission_status == IDLE
+
+    for start_by, timeout in ((30, 300.0), (60, 30)):
+        monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_SECONDS", start_by)
+        monkeypatch.setattr(artifact_endpoint, "TRANSIENT_RETRY_SECONDS", start_by)
+        for failure in (rate_limited(), refused(503)):
+            asyncio.run(expire(failure, timeout))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(("start_by", "timeout"), [(0.05, 300.0), (60.0, 0.05)])
-def test_a_retry_admitted_after_its_time_sends_nothing(short_waits, monkeypatch, start_by, timeout) -> None:
-    # The second try's admission comes after its latest start, or after the runtime's timeout of the call.
-    monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_SECONDS", start_by)
-    runtime = SlowAdmissionRuntime(0.0, 0.12, inference_timeout_s=timeout)
-    runtime.handler = handler = ScriptedHandler(rate_limited(), REPLY)
-    status, body = asyncio.run(ArtifactEndpoint(runtime, ARTIFACT).answer("/v1/chat/completions", dict(CHAT)))
-    # The call gets the provider's refusal, and the late try reached no provider.
-    assert (status, body["error"]["code"], len(handler.payloads)) == (429, "rate_limit", 1)
-    assert runtime.inference_admission_status == {"open": True, "active": 0}
+@pytest.mark.property
+@settings(deadline=None, max_examples=10)
+@given(
+    st.lists(st.text("abc", min_size=1, max_size=4), min_size=2, max_size=5, unique=True),
+    st.none() | st.integers(120, 900),
+)
+@example(["a", "b"], 600)
+@example(["a", "b"], None)
+def test_cooldowns_follow_the_addressed_model_across_artifacts_but_never_cross_handlers(models, provider_wait) -> None:
+    cooldowns = ProviderCooldowns()
+    runtime, handler = scripted(rate_limited(wait_seconds=provider_wait), REPLY, inference_timeout_s=5.0)
+    other_owner, other_handler = scripted(REPLY)
+    other_artifact = Artifact(SnapshotRef(revision="storage:other", parent_revision=None), None, artifact_id="r8")
+    pending, *free = [{**CHAT, "model": model} for model in models]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", 30.0)
+        patch.setattr(artifact_endpoint, "RATE_LIMIT_TRIES", 1)
+        with (
+            ArtifactEndpoint(runtime, ARTIFACT, cooldowns=cooldowns) as first,
+            ArtifactEndpoint(runtime, other_artifact, cooldowns=cooldowns) as peer,
+            ArtifactEndpoint(other_owner, ARTIFACT, cooldowns=cooldowns) as other,
+        ):
+            status, body, header = answered(first.url, pending)
+            assert (status, body["error"]["code"], header) == (
+                429,
+                "rate_limit",
+                str(provider_wait) if provider_wait else None,
+            )
+            for request in free:
+                assert answered(peer.url, request) == (200, REPLY, None)
+                assert answered(other.url, pending) == (200, REPLY, None)
+                status, body, header = answered(peer.url, pending)
+                assert (status, body["error"]["code"]) == (429, "rate_limit")
+                assert header is not None and int(header) == body["error"]["retry_after_seconds"]
+                assert (
+                    10 <= int(header) <= 30
+                    if provider_wait is None
+                    else provider_wait - 10 <= int(header) <= provider_wait
+                )
+    assert handler.payloads == [pending, *free] and other_handler.payloads == [pending] * len(free)
+    assert runtime.inference_admission_status == other_owner.inference_admission_status == IDLE
 
 
-@pytest.mark.unit
-def test_answer_gives_a_status_and_a_body_and_only_a_refusal_gets_a_retry_after_header() -> None:
-    runtime, _ = scripted(REPLY)
-    status, body = asyncio.run(ArtifactEndpoint(runtime, ARTIFACT).answer("/v1/chat/completions", dict(CHAT)))
-    assert (status, body) == (200, REPLY)
-    for outcome, header in (
-        # A 200 or a 5xx whose body names a wait gets no header.
-        ({**REPLY, "error": {"retry_after_seconds": 5}}, None),
-        (refused(500, retry_after_seconds=5.0), None),
-        (refused(402, limit=UpstreamLimit.PAYMENT, retry_after_seconds=5.0), "5"),
+@pytest.mark.integration
+def test_all_waiting_rollouts_respect_an_extension_and_then_send_exactly_once() -> None:
+    cooldowns = ProviderCooldowns()
+    runtime, handler = scripted(rate_limited(wait_seconds=0.3), REPLY)
+    with (
+        ArtifactEndpoint(runtime, ARTIFACT, cooldowns=cooldowns, session_key="first") as first,
+        ArtifactEndpoint(runtime, ARTIFACT, cooldowns=cooldowns, session_key="peer") as peer,
+        ThreadPoolExecutor(3) as pool,
     ):
-        runtime, _ = scripted(outcome)
-        with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-            assert answered(endpoint.url, CHAT)[2] == header
+        refused_first = pool.submit(answered, first.url, CHAT)
+        wait_until(lambda: cooldowns.resume_at(handler, "") > 0)
+        peers = [pool.submit(answered, peer.url, {**CHAT, "seed": seed}) for seed in range(2)]
+        until = cooldowns.resume_at(handler, "") + 0.15
+        cooldowns.hold(handler, "", until)
+        assert runtime.inference_admission_status == IDLE
+        for future in (refused_first, *peers):
+            assert future.result(5) == (200, REPLY, None)
+    assert len(handler.sent_at) == 4 and min(handler.sent_at[1:]) >= until >= handler.sent_at[0] + 0.3
+    assert handler.sessions.count("first") == handler.sessions.count("peer") == 2
+    assert sorted(payload.get("seed", -1) for payload in handler.payloads) == [-1, -1, 0, 1]
+    assert runtime.inference_admission_status == IDLE
 
 
-@pytest.mark.unit
-def test_a_route_wait_keeps_no_handler_alive() -> None:
+@pytest.mark.property
+@given(st.lists(st.tuples(st.sampled_from(["a", "b", "c"]), st.integers(60, 900)), min_size=1, max_size=25))
+@example([("a", 600), ("a", 120), ("b", 60)])
+def test_route_holds_never_shorten_and_retired_handlers_release_every_model(holds) -> None:
     cooldowns = ProviderCooldowns()
     handler, healthy = ScriptedHandler(REPLY), ScriptedHandler(REPLY)
     retired = weakref.ref(handler)
-    cooldowns.hold(handler, "a", time.monotonic() + 600)
-    assert cooldowns.resume_at(handler, "a") > time.monotonic()
+    now = time.monotonic()
+    expected: dict[str, float] = {}
+    for model, seconds in holds:
+        cooldowns.hold(handler, model, now + seconds)
+        expected[model] = max(expected.get(model, 0), now + seconds)
+        for route in ("a", "b", "c"):
+            assert cooldowns.resume_at(handler, route) == expected.get(route, 0)
+            assert cooldowns.resume_at(healthy, route) == 0
     del handler
     assert retired() is None
-    # A new handler gets no wait of the dead one, also with its id, and the next refusal drops the dead route.
-    assert cooldowns.resume_at(ScriptedHandler(REPLY), "a") == 0.0
-    assert all(cooldowns.resume_at(healthy, "b") == 0.0 for _ in range(100))
-    cooldowns.hold(healthy, "b", time.monotonic() + 600)
-    assert list(cooldowns.until) == [(id(healthy), "b")]
+    for route in expected:
+        assert cooldowns.resume_at(ScriptedHandler(REPLY), route) == 0
+    cooldowns.hold(healthy, "expired", now - 1)
+    cooldowns.hold(healthy, "b", now + 600)
+    assert set(cooldowns.until) == {(id(healthy), "b")}
+    assert cooldowns.resume_at(healthy, "b") == now + 600
 
 
-def sse(*chunks: Mapping[str, Any]) -> list[bytes]:
-    return [f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks] + [b"data: [DONE]\n\n"]
+def chunk(delta, *, finish=None, **fields):
+    choice = {"index": 0, "delta": delta, "finish_reason": finish, **fields}
+    return {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [choice]}
 
 
-#: A reasoning model's stream as vLLM sends it: the reasoning under ``reasoning``, then a tool call.
+def sse(*events):
+    return [f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode() for event in events] + [b"data: [DONE]\n\n"]
+
+
+TOOL = {"id": "call-1", "type": "function", "function": {"name": "add", "arguments": "{}"}}
 ENGINE_STREAM = sse(
-    {
-        "id": "c1",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "m",
-        "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning": "add "}, "finish_reason": None}],
-    },
-    {
-        "id": "c1",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "m",
-        "choices": [{"index": 0, "delta": {"reasoning": "them"}, "finish_reason": None}],
-    },
-    {
-        "id": "c1",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "m",
-        "choices": [
-            {
-                "index": 0,
-                "delta": {
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "id": "call-1",
-                            "type": "function",
-                            "function": {"name": "add", "arguments": "{}"},
-                        }
-                    ]
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-    },
+    chunk({"role": "assistant", "reasoning": "add "}),
+    chunk({"reasoning": "them"}),
+    chunk({"tool_calls": [{"index": 0, **TOOL}]}, finish="tool_calls"),
 )
 
 
-class StreamingHandler(ScriptedHandler):
-    """``ScriptedHandler`` whose streaming tries meet the outcomes too: an error that the stream raises when it opens,
-    or a list of chunks that the open stream sends. ``closed`` counts the streams that Reef closed."""
+class StreamingHandler(InferenceHandler):
+    """An error in the script fails opening the stream. An error in a chunk fails reading it."""
 
-    def __init__(self, *outcomes: list[bytes] | BaseException) -> None:
-        super().__init__(*outcomes)  # type: ignore[arg-type]
-        self.closed = 0
+    def __init__(self, *scripts: Sequence[bytes | Exception] | Exception) -> None:
+        self.scripts = scripts
+        self.payloads: list[dict[str, Any]] = []
+        self.closed: list[int] = []
 
-    async def inference_stream(
-        self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
-    ) -> InferenceStream:
+    async def inference(self, artifact, path, payload):
+        raise AssertionError("expected an upstream stream")
+
+    async def inference_stream(self, artifact, path, payload):
+        index = len(self.payloads)
         self.payloads.append(payload)
-        outcome = self.outcomes[min(len(self.payloads) - 1, len(self.outcomes) - 1)]
-        if isinstance(outcome, BaseException):
-            raise outcome
+        script = self.scripts[index]
+        if isinstance(script, Exception):
+            raise script
 
         async def chunks():
-            for chunk in outcome:
-                yield chunk
+            for item in script:
+                if isinstance(item, Exception):
+                    raise item
+                yield item
 
-        async def close() -> None:
-            self.closed += 1
+        async def close():
+            self.closed.append(index)
 
         return InferenceStream(status=200, headers={"Content-Type": "text/event-stream"}, chunks=chunks(), close=close)
 
 
-def streamed(proxy: CaptureProxy) -> bytes:
+@contextmanager
+def captured(runtime, *, log_probs=False):
+    with ArtifactEndpoint(runtime, ARTIFACT, log_probs=log_probs) as endpoint:
+        proxy = CaptureProxy(endpoint.url, "s", is_unrecorded=True)
+        proxy.start()
+        try:
+            yield proxy
+        finally:
+            proxy.stop()
+    assert runtime.inference_admission_status == IDLE
+
+
+def streamed(proxy):
     request = urllib.request.Request(
-        f"http://127.0.0.1:{proxy.port}/v1/chat/completions",
+        f"http://127.0.0.1:{proxy.port}{PATH}",
         data=json.dumps({**CHAT, "stream": True}).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {proxy.api_key}"},
-        method="POST",
     )
     with urllib.request.urlopen(request, timeout=10) as response:
         return response.read()
 
 
-@pytest.mark.unit
-def test_a_streaming_proxy_gives_the_agent_the_engines_own_stream_and_captures_every_field(short_waits) -> None:
-    runtime = Runtime(any_artifact=True)
-    runtime.handler = handler = StreamingHandler(rate_limited(), ENGINE_STREAM)
-    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        proxy = CaptureProxy(endpoint.url, "s", is_unrecorded=True)
-        proxy.start()
-        try:
-            stream = streamed(proxy)
-            turns = proxy.drain()
-        finally:
-            proxy.stop()
-    # The call streamed, and a rate limit's refusal before the stream opened sent it again.
-    assert [payload.get("stream") for payload in handler.payloads] == [True, True]
-    assert stream == b"".join(ENGINE_STREAM), "the agent got the engine's bytes unchanged"
-    assert handler.closed == 1 and runtime.inference_admission_status["active"] == 0
-    assert [turn["status"] for turn in turns] == [200]
-    assert turns[0]["response"]["choices"][0]["message"] == {
-        "role": "assistant",
-        "content": "",
-        "reasoning": "add them",
-        "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "add", "arguments": "{}"}}],
-    }
+@pytest.mark.integration
+def test_capture_records_one_failure_then_one_synthesized_stream_even_with_provider_retries(short_waits) -> None:
+    runtime, handler = scripted(OSError("the host is unreachable"), rate_limited(), REPLY)
+    with captured(runtime) as proxy:
+        status, body, header = answered(f"http://127.0.0.1:{proxy.port}", CHAT, api_key=proxy.api_key)
+        assert (status, header) == (502, None) and "the host is unreachable" in body["error"]["message"]
+        stream = streamed(proxy)
+        assert stream.count(b'"content": "five"') == 1 and stream.count(b"[DONE]") == 1
+        assert [(turn["status"], turn["response"]) for turn in proxy.drain()] == [(502, body), (200, REPLY)]
+        assert proxy.drain() == []
+    assert handler.payloads == [CHAT, {**CHAT, "stream": True}, {**CHAT, "stream": True}]
 
 
-@pytest.mark.unit
-def test_an_endpoint_with_log_probs_streams_and_the_capture_adds_up_the_token_ids_and_log_probs() -> None:
-    def piece(delta: Mapping[str, Any], token: str, token_id: int, **top: Any) -> dict[str, Any]:
-        choice = {
-            "index": 0,
-            "delta": delta,
-            "finish_reason": None,
-            "logprobs": {"content": [{"token": token, "logprob": -0.5}]},
-            "token_ids": [token_id],
-        }
-        return {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [choice], **top}
-
+@pytest.mark.integration
+def test_engine_stream_retries_before_the_first_byte_and_capture_folds_only_the_successful_attempt(
+    short_waits,
+) -> None:
     runtime = Runtime(any_artifact=True)
     runtime.handler = handler = StreamingHandler(
-        sse(
-            piece({"role": "assistant", "content": "fi"}, "fi", 11, prompt_token_ids=[1, 2]),
-            piece({"content": "ve"}, "ve", 12),
-        )
+        rate_limited(),
+        ENGINE_STREAM,
+        [retryable_failures()["payload_eof"]],
+        ENGINE_STREAM,
+        rate_limited(),
+        [retryable_failures()["reset"]],
+        ENGINE_STREAM,
     )
-    with ArtifactEndpoint(runtime, ARTIFACT, log_probs=True) as endpoint:
-        proxy = CaptureProxy(endpoint.url, "s", is_unrecorded=True)
-        proxy.start()
-        try:
-            streamed(proxy)
-            turns = proxy.drain()
-        finally:
-            proxy.stop()
-    assert handler.payloads[0]["stream"] is True and handler.payloads[0]["return_token_ids"] is True
-    response = turns[0]["response"]
-    assert response["prompt_token_ids"] == [1, 2]
-    assert response["choices"][0]["token_ids"] == [11, 12]
-    assert [entry["token"] for entry in response["choices"][0]["logprobs"]["content"]] == ["fi", "ve"]
-    assert response["choices"][0]["message"]["content"] == "five"
+    with captured(runtime) as proxy:
+        for tries, closed in ((2, [1]), (4, [1, 2, 3]), (7, [1, 2, 3, 5, 6])):
+            assert streamed(proxy) == b"".join(ENGINE_STREAM)
+            (turn,) = proxy.drain()
+            assert turn["status"] == 200
+            (choice,) = turn["response"]["choices"]
+            assert choice["finish_reason"] == "tool_calls"
+            assert choice["message"] == {
+                "role": "assistant",
+                "content": "",
+                "reasoning": "add them",
+                "tool_calls": [TOOL],
+            }
+            assert handler.closed == closed and handler.payloads == [{**CHAT, "stream": True}] * tries
+            assert runtime.inference_admission_status == IDLE
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "header_lines",
-    [
-        b"Content-Length: abc\r\n",
-        b"Content-Length: -1\r\n",
-        b"Content-Length: 2\r\nContent-Length: 2\r\n",
-    ],
-    ids=["non-numeric", "negative", "duplicate"],
+@pytest.mark.integration
+def test_disconnect_after_any_delivered_frame_truncates_the_http_body_without_replay(short_waits) -> None:
+    from http.client import IncompleteRead
+
+    runtime = Runtime(any_artifact=True)
+    cuts = [ENGINE_STREAM[:size] for size in range(1, len(ENGINE_STREAM))]
+    runtime.handler = handler = StreamingHandler(
+        *([*cut, retryable_failures()["payload_eof"]] for cut in cuts), ENGINE_STREAM
+    )
+    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+        request = urllib.request.Request(endpoint.url + PATH, data=json.dumps({**CHAT, "stream": True}).encode())
+        for index, cut in enumerate(cuts):
+            with urllib.request.urlopen(request, timeout=5) as response, pytest.raises(IncompleteRead) as disconnected:
+                response.read()
+            assert disconnected.value.partial == b"".join(cut)
+            assert handler.closed == list(range(index + 1)) and runtime.inference_admission_status == IDLE
+        with urllib.request.urlopen(request, timeout=5) as response:
+            assert response.read() == b"".join(ENGINE_STREAM)
+    assert handler.closed == list(range(len(cuts) + 1)) and runtime.inference_admission_status == IDLE
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=8)
+@given(
+    st.lists(
+        st.tuples(st.text("abé🚀", min_size=1, max_size=5), st.integers(1, 500), st.integers(1, 8)),
+        min_size=1,
+        max_size=10,
+    ),
+    st.lists(st.integers(1, 500), min_size=1, max_size=6),
+    st.integers(1, 500),
 )
-def test_endpoint_rejects_invalid_content_length_with_400(header_lines: bytes) -> None:
+@example([("fi", 11, 2), ("ve", 12, 2)], [1, 2], 40)
+def test_proxy_preserves_every_sampled_token_and_probability_across_arbitrary_wire_splits(
+    samples, prompt, size
+) -> None:
+    entries = [{"token": text, "logprob": -score / 4} for text, _, score in samples]
+    events = []
+    for index, (text, token, _) in enumerate(samples):
+        delta = {"content": text} if index else {"role": "assistant", "content": text}
+        events.append(chunk(delta, token_ids=[token], logprobs={"content": [entries[index]]}))
+    events[0]["prompt_token_ids"] = prompt
+    wire = b"".join(sse(*events))
+    runtime = Runtime(any_artifact=True)
+    runtime.handler = handler = StreamingHandler([wire[i : i + size] for i in range(0, len(wire), size)])
+    with captured(runtime, log_probs=True) as proxy:
+        assert streamed(proxy) == wire
+        (turn,) = proxy.drain()
+        assert turn["status"] == 200
+        response = turn["response"]
+    assert handler.closed == [0]
+    assert handler.payloads == [
+        {**CHAT, "stream": True, "logprobs": True, "return_token_ids": True, "return_prompt_token_ids": True}
+    ]
+    assert response["prompt_token_ids"] == prompt
+    (choice,) = response["choices"]
+    assert choice["token_ids"] == [token for _, token, _ in samples]
+    assert choice["logprobs"]["content"] == entries
+    assert choice["message"]["content"] == "".join(text for text, _, _ in samples)
+
+
+@pytest.mark.integration
+def test_invalid_lengths_are_rejected_before_provider_dispatch_and_leave_the_listener_usable() -> None:
     import socket
     from urllib.parse import urlsplit
 
-    runtime = Runtime(any_artifact=True)
+    runtime, handler = scripted(REPLY)
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
         parsed = urlsplit(endpoint.url)
-        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=2.0) as sock:
-            sock.settimeout(2.0)
-            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n" + header_lines + b"\r\n{}")
-            response = b""
-            while chunk := sock.recv(4096):
-                response += chunk
-    status_line = response.split(b"\r\n", 1)[0]
-    assert b" 400 " in status_line, f"unexpected response: {response!r}"
-    body = response.split(b"\r\n\r\n", 1)[1]
-    assert body.strip() and b"Content-Length" in body
+        for index, headers in enumerate(
+            (b"Content-Length: abc\r\n", b"Content-Length: -1\r\n", b"Content-Length: 2\r\nContent-Length: 2\r\n")
+        ):
+            with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=2.0) as sock:
+                sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers + b"\r\n{}")
+                with sock.makefile("rb") as incoming:
+                    response = incoming.read()
+            status, body = response.split(b"\r\n\r\n", 1)
+            assert b" 400 " in status.splitlines()[0] and b"Content-Length" in body
+            assert handler.payloads == [CHAT] * index and runtime.inference_admission_status == IDLE
+            assert answered(endpoint.url, CHAT) == (200, REPLY, None)
+    assert handler.payloads == [CHAT] * 3 and runtime.inference_admission_status == IDLE

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import urllib.request
+import weakref
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,11 +26,8 @@ from reef.inference.engines import process as shared_process
 from reef.inference.local_engine import LocalEngineRuntime, LocalEngineSettings, stop_process
 from reef.inference.startup import StartupFailedError, serving_work
 
-#: A stand-in engine: it writes its arguments to a file, then answers 200 on every path.
-ENGINE = """
-import http.server, json, sys
-with open(sys.argv[1], "w") as file:
-    json.dump(sys.argv[2:], file)
+SERVER = """
+import http.server, sys
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -39,25 +37,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
 """
 
-
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
+#: A stand-in engine: it writes its arguments to a file, then answers 200 on every path.
+ENGINE = f"""
+import json, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))
+{SERVER}"""
 
 
 def engine_runtime(tmp_path: Path, script: str = ENGINE) -> tuple[LocalEngineRuntime, Path]:
     """A runtime whose engine is ``script``, and the file to which the stand-in engine writes its arguments."""
     (tmp_path / "engine.py").write_text(script)
-    port = free_port()
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = str(probe.getsockname()[1])
     arguments = tmp_path / "arguments.json"
-    command = [sys.executable, str(tmp_path / "engine.py"), str(arguments), str(port)]
+    command = [sys.executable, str(tmp_path / "engine.py"), str(arguments), port]
     runtime = LocalEngineRuntime(
         command=[*command, "{model_path}", "{served_model_name}"],
         base_url=f"http://127.0.0.1:{port}",
         health_path="/health",
         ready_timeout_seconds=30,
     )
+    if sys.platform == "linux":
+        # HTTPServer also uses SO_REUSEADDR, so only ordinary probes are excluded between launches.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        weakref.finalize(runtime, probe.close)
+    else:
+        probe.close()
     return runtime, arguments
 
 
@@ -212,7 +218,7 @@ def test_restart_stops_orphaned_child_before_starting_replacement(tmp_path: Path
         "time.sleep(60)\n"
     )
     script = f"""
-import http.server, json, pathlib, subprocess, sys
+import json, pathlib, subprocess, sys
 import psutil
 info_file = pathlib.Path({str(child_info_file)!r})
 observed_file = pathlib.Path({str(observed_file)!r})
@@ -226,14 +232,7 @@ if info_file.exists():
     observed_file.write_text(state)
     info_file.unlink()
 subprocess.Popen([sys.executable, "-c", {child_script!r}, str(info_file)])
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-    def log_message(self, *arguments):
-        pass
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
-"""
+{SERVER}"""
     runtime, _ = engine_runtime(tmp_path, script)
     children: list[psutil.Process] = []
     try:
@@ -262,6 +261,11 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
         second_child = psutil.Process(second_info["pid"])
         children.append(second_child)
         assert second_child.pid != first_child.pid
+        second = runtime.process
+        assert second is not None and second is not first and health_ok(runtime)
+        assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        assert runtime.process is second
+        assert json.loads(child_info_file.read_text()) == second_info
 
         runtime.shutdown()
         assert runtime.process is None and runtime.process_token is None

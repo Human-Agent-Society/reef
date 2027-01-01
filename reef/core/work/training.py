@@ -28,6 +28,8 @@ ANSWER_READ_KEY = "answer_read"
 #: The key of a job item's ``metadata`` that holds the names of the content that the training worker stored, or
 #: was about to store, for the job's checkpoints: a list of strings.
 STORED_CONTENT_KEY = "stored_content"
+#: The record uploads of the attempts of a training job. Only a completed upload can be selected.
+RECORD_UPLOADS_KEY = "record_uploads"
 #: The key of a job item's ``metadata`` that holds the running job's progress, as its component reports it.
 PROGRESS_METADATA_KEY = "progress"
 #: The key of a job item's ``metadata`` that holds the experiment run that records the job.
@@ -38,6 +40,28 @@ FAILED_METRICS_KEY = "failed_metrics"
 
 JOB_PREFIX = "training_job:"
 CHECK_PREFIX = "training_check:"
+
+
+def job_records_content(job_id: str, *, created_sequence: int | None = None, attempt: int | None = None) -> str:
+    """The stored record directory of one job creation and attempt. Older jobs shared one name across attempts."""
+    if created_sequence is None and attempt is None:
+        return f"{job_id}:records"
+    if created_sequence is None or attempt is None:
+        raise ValueError("job records require both creation and attempt")
+    return f"{job_id}:{created_sequence}:{attempt}:claimed-records"
+
+
+def record_uploads(item: WorkItem) -> dict[str, str]:
+    """The record uploads on a jobs item by attempt, including those left by an earlier worker for cleanup."""
+    uploads = read_object(item.metadata, RECORD_UPLOADS_KEY, {})
+    result: dict[str, str] = {}
+    for key, state in uploads.items():
+        if not key.isdecimal() or str(int(key)) != key or not 1 <= int(key) <= item.attempt_count:
+            raise ValueError("record uploads must identify existing attempts")
+        if not isinstance(state, str) or state not in ("uploading", "stored", "absent"):
+            raise ValueError("a record upload must be uploading, stored or absent")
+        result[key] = state
+    return result
 
 
 def job_kind(component_name: str) -> str:
@@ -187,6 +211,9 @@ JOBS_CONTRACT = QueueContract(
     {
         STORED_CONTENT_KEY: "A list of strings: the names of the content that the training worker stored, or was "
         "about to store, for the job's checkpoints. The worker and control's sweep of ended jobs read it.",
+        RECORD_UPLOADS_KEY: "An object mapping attempt numbers to uploading, stored or absent. Training registers "
+        "each upload before storing it. The terminal claim selects the stored records or explicit absence. Control "
+        "discards unselected uploads when the job expires.",
         PROGRESS_METADATA_KEY: "An object or null: what the training component reports about the running job "
         "(TrainingComponent.job_progress). The training worker writes it; control reads it as the progress of the "
         "running harness step.",

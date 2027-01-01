@@ -215,7 +215,12 @@ class AutomaticEvaluations(AutomaticOwnership):
         try:
             self.evaluate_with_settings(new, ArtifactEvaluationSettings.from_json(saved["settings"]), start)
         except RequestStatusError as exc:
-            if exc.code not in ("evaluation_inputs_required", "evaluation_inputs_changed"):
+            if exc.code not in (
+                "evaluation_inputs_required",
+                "evaluation_inputs_changed",
+                "evaluation_collection_changed",
+                "evaluation_collection_not_held",
+            ):
                 raise
             # The publication cannot be retargeted. Leaving it pending would start stale work after a later edit.
             logger.warning("Skipped automatic evaluation of %s in %s: %s", new.artifact_id, new.scenario, exc)

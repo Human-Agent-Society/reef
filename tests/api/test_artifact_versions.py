@@ -308,7 +308,7 @@ def test_a_poll_that_starts_while_the_train_from_record_is_stored_reads_the_new_
         job_loop = scenario.trainer.job_loop_required()
         polled_starts: list[str] = []
 
-        def poll(state: JobLoopState) -> None:
+        def poll(state: JobLoopState, *, late_parent=None) -> None:
             # The scenario's worker polls too: only the poll of this test counts.
             if current_thread() is polling:
                 polled_starts.append(state.start)

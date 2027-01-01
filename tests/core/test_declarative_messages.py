@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.core.messages import (
     MESSAGE_FIELD_METADATA,
@@ -37,7 +39,13 @@ class SampleDeclarative(DeclarativeMessage):
 
 
 @pytest.mark.property
-def test_declarative_message_round_trip_and_omission_flags() -> None:
+@given(
+    tags=st.lists(st.text(alphabet="abc123海", min_size=1, max_size=6), max_size=6),
+    count=st.integers(1, 2**31),
+    ratio=st.floats(min_value=0, max_value=1),
+)
+@example(tags=["alpha", "beta"], count=3, ratio=0.5)
+def test_declarative_message_round_trip_and_omission_flags(tags, count, ratio) -> None:
     minimal = SampleDeclarative.from_json({"name": "job-1", "labels": {"env": "test"}})
     assert minimal.to_json() == {
         "name": "job-1",
@@ -57,25 +65,28 @@ def test_declarative_message_round_trip_and_omission_flags() -> None:
         "label": "custom",
         "alias": "",
         "enabled": True,
-        "count": 3,
+        "count": count,
         "limit": 0,
         "weight": 2,
-        "ratio": 0.5,
+        "ratio": ratio,
         "config": {"k": 1},
         "extra": {"a": True},
-        "tags": ["alpha", "beta"],
+        "tags": tags,
         "labels": {"team": "ml"},
     }
     # Omission flags must work independently of one another.
     for note, label, extra in itertools.product((None, "hello"), ("default", "custom"), (None, {"a": True})):
         values = {**full, "note": note, "label": label, "extra": extra}
         message = SampleDeclarative.from_json(values)
-        assert message.tags == ("alpha", "beta")
+        assert message.tags == tuple(tags)
         assert message.weight == 2.0 and isinstance(message.weight, float)
         expected = {key: value for key, value in values.items() if value not in (None, "default")}
         encoded = json.loads(json.dumps(message.to_json()))
         assert encoded == expected
-        assert SampleDeclarative.from_json(encoded) == message
+        restored = SampleDeclarative.from_json(encoded)
+        assert restored == message
+
+        assert restored.to_json() == encoded
 
 
 @pytest.mark.property

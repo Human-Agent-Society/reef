@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from reef.inference.types import (
     RuntimeLoadId,
@@ -11,16 +13,17 @@ from reef.inference.types import (
 
 
 @pytest.mark.property
-def test_runtime_load_ids_survive_routing_and_stay_distinct_across_restarts() -> None:
+@given(sequence_number=st.integers(0, 2**96), suffix=st.text(alphabet="abcΔ123_é", min_size=1, max_size=20))
+def test_runtime_load_ids_survive_routing_and_stay_distinct_across_restarts(sequence_number, suffix) -> None:
     first, second = new_runtime_load_id_incarnation(), new_runtime_load_id_incarnation()
     assert first != second and len(first) == len(second) == 32
     names = set()
     for incarnation in ("engine-a", "engine.b", first, second):
-        for sequence in (0, 17, 2**64):
+        for sequence in dict.fromkeys((0, 17, 2**64, sequence_number)):
             load = RuntimeLoadId(incarnation, sequence)
             assert str(load) == f"{incarnation}:{sequence}"
             assert RuntimeLoadId.parse(str(load)) == load
-            for model in ("org/model", "/models/v1.0", "模型"):
+            for model in ("org/model", "/models/v1.0", "模型", f"generated/{suffix}"):
                 name = full_weight_name(model, str(load))
                 assert name not in names
                 names.add(name)
