@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from numbers import Integral, Real
 from typing import Any
 
-from reef.train.types.rows import policy_row_violation
+from reef.train.types.rows import finite_floats, plain_ints, policy_row_violation
 
 
 def normalized_rollout_ids(payload: Mapping[str, Any], samples: Sequence) -> list[int]:
@@ -76,20 +76,30 @@ def validate_policy_columns(
     )
     if violation is not None:
         raise ValueError(f"{label} {violation}")
-    if any(not isinstance(token, Integral) or isinstance(token, bool) for token in tokens):
+    # A column of plain ints or floats, which is what a harness returns, needs no check and no cast of each value:
+    # the lists above are copies already. Any other column is checked and cast value by value.
+    plain_tokens = set(map(type, tokens)) == {int}
+    if not plain_tokens and any(not isinstance(token, Integral) or isinstance(token, bool) for token in tokens):
         raise ValueError(f"{label} tokens must contain integers")
-    if action_mask_values is not None and any(
-        value not in (0, 1) or isinstance(value, bool) for value in action_mask_values
+    plain_actions = action_mask_values is None or plain_ints(action_mask_values, (0, 1))
+    if (
+        action_mask_values is not None
+        and not plain_actions
+        and any(value not in (0, 1) or isinstance(value, bool) for value in action_mask_values)
     ):
         raise ValueError(f"{label} action_mask must contain only 0 or 1")
     if not isinstance(reward, Real) or isinstance(reward, bool):
         raise ValueError(f"{label} reward must be numeric")
 
     return (
-        [int(token) for token in tokens],
-        [int(value) for value in loss_mask],
-        [float(value) for value in log_probs],
-        None if action_mask_values is None else [int(value) for value in action_mask_values],
+        tokens if plain_tokens else [int(token) for token in tokens],
+        loss_mask if plain_ints(loss_mask, (0, 1)) else [int(value) for value in loss_mask],
+        log_probs if finite_floats(log_probs) else [float(value) for value in log_probs],
+        (
+            None
+            if action_mask_values is None
+            else action_mask_values if plain_actions else [int(value) for value in action_mask_values]
+        ),
         float(reward),
     )
 
