@@ -345,8 +345,11 @@ def test_a_secret_refusal_leaves_the_sandbox_available_for_an_isolated_trial(
         rounds.trials = MachineTrials(MachineExecutor(machine=retry), tmp_path / "work")
         monkeypatch.setattr(round_worker, "STOP_CHECK_SECONDS", 0.01)
         item = round_item(rounds, work)
-        with pytest.raises(WorkLeaseLostError, match="lost its lease"):
-            rounds.run_item(item, retry.waiting)
+        try:
+            with pytest.raises(WorkLeaseLostError, match="lost its lease"):
+                rounds.run_item(item, retry.waiting)
+        finally:
+            retry.released.set()
         assert retry.closed and retry.steps.count("close") == 1
         stored = rounds.queue.read(RECIPE_ROUNDS_QUEUE, item.id)
         assert stored is not None and not stored.final and stored.result is None
