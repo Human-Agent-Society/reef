@@ -542,6 +542,7 @@ class SQLWorkQueue(SQLWorkClaims):
         *,
         now: float | None = None,
         keep_deferrals: bool = False,
+        expected_attempt: int | None = None,
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem | None:
         if metadata is not None:
@@ -551,7 +552,11 @@ class SQLWorkQueue(SQLWorkClaims):
         moment = self.database.moment(now)
         with self.changes(queue) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
-            if item is None or not item.final:
+            if (
+                item is None
+                or not item.final
+                or (expected_attempt is not None and item.attempt_count != expected_attempt)
+            ):
                 return item
             # The retry waits for capacity as a new item does: an item that failed after its last deferral would
             # otherwise fail again at the first refusal.

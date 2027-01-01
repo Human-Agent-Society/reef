@@ -455,8 +455,12 @@ def test_http_retry_accepts_expected_attempts_and_rejects_invalid_values(dispatc
                 assert error["request_id"]
             assert queue.items(EVALUATIONS_QUEUE, scenario="s") == before
 
+            for invalid_id in (None, "", " ", 42, "x" * 257):
+                refused = await client.post(f"{route}/retry", headers=AUTH, json={"operation_id": invalid_id})
+                assert refused.status == 400
             expected = {selected.id: selected.attempt_count}
-            retried = await client.post(f"{route}/retry", headers=AUTH, json={"expected_attempts": expected})
+            keyed = {"expected_attempts": expected, "operation_id": "retry/once"}
+            retried = await client.post(f"{route}/retry", headers=AUTH, json=keyed)
             assert retried.status == 202, await retried.text()
             assert (await retried.json())["state"] == "running"
             unchanged_peer = queue.read(EVALUATIONS_QUEUE, peer.id)
@@ -472,6 +476,11 @@ def test_http_retry_accepts_expected_attempts_and_rejects_invalid_values(dispatc
             replayed = await client.post(f"{route}/retry", headers=AUTH, json={"expected_attempts": expected})
             assert replayed.status == 202, await replayed.text()
             assert (await replayed.json())["state"] == settled_evaluation["state"]
+            assert (await client.post(f"{route}/retry", headers=AUTH, json=keyed)).status == 202
+            changed = {**keyed, "max_concurrent_rollouts": 2}
+            assert (await client.post(f"{route}/retry", headers=AUTH, json=changed)).status == 409
+            conflict = await client.post(f"{route}/resume", headers=AUTH, json={"operation_id": "retry/once"})
+            assert conflict.status == 409
             assert queue.items(EVALUATIONS_QUEUE, scenario="s") == settled
 
     asyncio.run(run())

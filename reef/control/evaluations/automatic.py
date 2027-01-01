@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
 from reef.control.evaluations.admission import EvaluationAdmission, MissingEvaluationTasksError, ModelNotReadyError
+from reef.control.evaluations.reruns import PENDING_RERUNS, RELEASED_AUTOMATIC
 from reef.core.errors import RequestStatusError, ServiceUnavailableError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
@@ -29,7 +30,6 @@ logger = logging.getLogger(__name__)
 
 #: The wait before a new artifact whose scenario has not loaded its model yet is tried again, in seconds.
 MODEL_RETRY_SECONDS = 10.0
-RELEASED_AUTOMATIC = "released-automatic-evaluations"
 
 
 class NewArtifacts(CommitObserver):
@@ -468,9 +468,9 @@ class AutomaticEvaluations:
                         continue
                     if candidate.created_at > accepted.created_at:
                         continue
-                    if (
-                        self.access.registry.storage.journals_automatic_evaluations
-                        and current.store.states.open(RELEASED_AUTOMATIC).state_document(evaluation_id) is not None
+                    if self.access.registry.storage.journals_automatic_evaluations and (
+                        current.store.states.open(RELEASED_AUTOMATIC).state_document(evaluation_id) is not None
+                        or current.store.states.open(PENDING_RERUNS).state_document(evaluation_id) is not None
                     ):
                         continue
                     if candidate.state != "queued" and not still_tracked and evaluation_id not in recovered:
