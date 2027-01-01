@@ -11,7 +11,7 @@ import threading
 import time
 import types
 from collections.abc import Iterator, Mapping
-from concurrent.futures import Future, wait
+from concurrent.futures import wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -33,9 +33,11 @@ from reef.artifact.sources import (
     ArtifactSourceReader,
     ArtifactSources,
     DownloadedSnapshot,
+    FileReader,
     HuggingFaceReader,
     HuggingFaceRevision,
     HuggingFaceRevisionFiles,
+    S3PrefixFiles,
     S3Reader,
     SourceFiles,
     model_directory,
@@ -96,26 +98,38 @@ def tree(directory: Path) -> list[str]:
     return sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file())
 
 
-@pytest.mark.unit
-@settings(max_examples=16, deadline=None)
-@given(st.lists(st.text("xyz123", min_size=1, max_size=6), min_size=1, max_size=4), st.binary(max_size=4096))
-@example(["adapter"], b"w")
-def test_the_checksum_covers_the_files_and_their_paths_only(parents, weights) -> None:
+@pytest.mark.property
+@settings(max_examples=25, deadline=None)
+@given(
+    st.lists(st.text("xyz123", min_size=1, max_size=6), min_size=1, max_size=4),
+    st.lists(st.binary(max_size=4096), min_size=1, max_size=8),
+)
+@example(["adapter"], [b"w"])
+def test_imported_tree_checksum_tracks_names_and_content_but_survives_source_edits(parents, blobs):
     with TemporaryDirectory() as root:
         path = "/".join([*parents, "weights.bin"])
-        # a/b precedes a-b under component ordering but follows it under string ordering.
-        files = {path: weights, "config.json": b"{}", "a-b": b"1", "a/b": b"2"}
-        source = write_tree(Path(root) / "source", files)
+        files = {
+            path: blobs[0],
+            "config.json": b"{}",
+            "a-b": b"1",
+            "a/b": b"2",
+            **{f"sub folder/{i}.bin": data for i, data in enumerate(blobs)},
+        }
+        source = write_tree(Path(root) / "source dir", dict(reversed(files.items())))
         listed = [(key, hashlib.sha256(files[key]).hexdigest()) for key in sorted(files, key=Path)]
         expected = f"sha256:{hashlib.sha256(json.dumps(listed).encode()).hexdigest()}"
-        assert directory_checksum(source) == expected
-        duplicate = write_tree(Path(root) / "copy", dict(reversed(files.items())))
-        assert directory_checksum(duplicate) == expected
-        (duplicate / "config.json").write_bytes(b"{ }")
-        assert directory_checksum(duplicate) != expected
-        (duplicate / "config.json").write_bytes(b"{}")
-        (duplicate / path).rename(duplicate / "weights.bin")
-        assert directory_checksum(duplicate) != expected
+        reader = FileReader().open(source.as_uri())
+        assert reader.checksum() == directory_checksum(source) == expected
+        target = copied(reader, Path(root) / "copy")
+        for key, content in files.items():
+            (source / key).write_bytes(content + b"!")
+        assert {k: (target / k).read_bytes() for k in tree(target)} == files
+        assert directory_checksum(target) == expected != directory_checksum(source)
+        (target / "config.json").write_bytes(b"{ }")
+        assert directory_checksum(target) != expected
+        (target / "config.json").write_bytes(b"{}")
+        (target / path).rename(target / "weights.bin")
+        assert directory_checksum(target) != expected
 
 
 @pytest.mark.integration
@@ -232,105 +246,123 @@ def s3(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeS3Client, list[str | None]]
     return client, endpoints
 
 
-@pytest.mark.unit
-def test_an_s3_uri_opens_every_object_under_its_prefix(tmp_path: Path, s3) -> None:
+@pytest.mark.integration
+def test_s3_prefix_copy_retries_after_remote_and_path_errors_without_touching_neighbors(tmp_path, s3):
     client, endpoints = s3
     client.objects = {"models/a/config.json": b"{}", "models/a/sub/w.bin": b"w", "models/ab/other": b"x"}
     reader = S3Reader.from_config({"endpoint_url": "https://s3.example"})
-
-    files = reader.open("s3://bucket/models/a")
-    # Opening lists the prefix and downloads nothing; a check reads only the objects it needs.
-    assert files.paths() == ("config.json", "sub/w.bin") and client.downloads == []
+    uri = "s3://bucket/models/a"
+    files = reader.open(uri)
+    assert files.paths() == ("config.json", "sub/w.bin") and not client.downloads
     assert files.read_bytes("config.json") == b"{}" and client.downloads == ["models/a/config.json"]
     assert tree(copied(files, tmp_path / "copy")) == ["config.json", "sub/w.bin"]
     assert endpoints == ["https://s3.example"]
-    # The same objects give the same version.
-    assert reader.open("s3://bucket/models/a/").version == files.version
-
-    with pytest.raises(ValueError, match="holds no object"):
-        reader.open("s3://bucket/empty")
-    with pytest.raises(ValueError, match="names no bucket"):
-        reader.open("s3:///models")
+    client.objects.update({"models/a/": b"", "models/a/sub/": b""})
+    assert reader.open(uri + "/").version == files.version
+    for bad_uri, message in (("s3://bucket/empty", "holds no object"), ("s3:///models", "names no bucket")):
+        with pytest.raises(ValueError, match=message):
+            reader.open(bad_uri)
     client.fail = True
     with pytest.raises(ArtifactSourceError, match="access denied"):
-        reader.open("s3://bucket/models/a")
+        reader.open(uri)
     with pytest.raises(ArtifactSourceError, match="access denied"):
         copied(files, tmp_path / "failed")
+    client.fail = False
+    client.objects["models/a/./weights"] = b"weights"
+    client.downloads.clear()
+    for key, message in (
+        ("models/a/bad/", "a key that names a folder"),
+        ("models/a/config.json/x", "both a file and a folder"),
+        ("models/a/weights", "multiple objects for file weights"),
+    ):
+        client.objects[key] = b"other"
+        with pytest.raises(ValueError, match=message):
+            reader.open(uri)
+        del client.objects[key]
+    assert not client.downloads
+    repaired = reader.open(uri)
+    assert repaired.version == reader.open(uri + "/").version != files.version
+    target = copied(repaired, tmp_path / "recovered")
+    assert tree(target) == ["config.json", "sub/w.bin", "weights"]
+    assert repaired.read_bytes("weights") == (target / "weights").read_bytes() == b"weights"
+    assert directory_checksum(target) == repaired.checksum()
+    assert "models/ab/other" not in client.downloads
 
 
-@pytest.mark.unit
-def test_a_failed_s3_download_stops_the_others_before_it_raises(tmp_path: Path, s3, monkeypatch) -> None:
+@pytest.mark.integration
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_aborted_parallel_download_drains_active_writers_and_allows_a_complete_retry(
+    tmp_path, s3, monkeypatch, interrupt
+):
     client, _ = s3
-    client.objects = {f"set/{number:03d}": b"x" for number in range(1000)}
-    download_file = client.download_file
-    running: set[str] = set()
-    another_runs, failed = threading.Event(), threading.Event()
+    client.objects = {f"set/{i:03d}": b"x" for i in range(1000)}
+    original = client.download_file
+    running = set()
+    entered, release = threading.Event(), threading.Event()
 
-    def download(bucket: str, key: str, filename: str, **options: TransferConfig) -> None:
-        if key == "set/000":
-            assert another_runs.wait(10), "one download runs at a time"
-            failed.set()
+    def download(bucket, key, filename, **options):
+        if key == "set/000" and not interrupt:
+            assert entered.wait(10)
+            release.set()
             client.refuse("GetObject")
         running.add(key)
-        another_runs.set()
-        assert failed.wait(10)
-        # The import sees the failure during this time, and must still wait for this file.
-        time.sleep(0.05)
-        download_file(bucket, key, filename, **options)
+        entered.set()
+        assert release.wait(10)
+        time.sleep(0.01)
+        original(bucket, key, filename, **options)
         running.remove(key)
 
-    monkeypatch.setattr(client, "download_file", download)
-    files = S3Reader.from_config({}).open("s3://bucket/set")
-    with pytest.raises(ArtifactSourceError, match=r"failed to read set/000 of s3://bucket/set: .*access denied"):
-        copied(files, tmp_path / "copy")
-    assert running == set()
-    assert 1 <= len(client.downloads) < 999
-
-
-@pytest.mark.unit
-def test_no_s3_download_starts_after_one_failed(tmp_path: Path, s3, monkeypatch) -> None:
-    client, _ = s3
-    client.objects = {f"set/{number:03d}": b"x" for number in range(100)}
-    download_file = client.download_file
-    started: list[str] = []
-
-    def download(bucket: str, key: str, filename: str, **options: TransferConfig) -> None:
-        started.append(key)
-        if key == "set/000":
-            client.refuse("GetObject")
-        download_file(bucket, key, filename, **options)
-
-    def slow_wait(downloads: list[Future[None]], return_when: str) -> None:
-        wait(downloads, return_when=return_when)
-        # The free thread can take queued downloads until the pool cancels them.
-        time.sleep(0.2)
-
-    monkeypatch.setattr(client, "download_file", download)
-    monkeypatch.setattr("reef.artifact.sources.S3_DOWNLOAD_THREADS", 1)
-    monkeypatch.setattr("reef.artifact.sources.wait", slow_wait)
-    with pytest.raises(ArtifactSourceError, match="failed to read set/000"):
-        copied(S3Reader.from_config({}).open("s3://bucket/set"), tmp_path / "copy")
-    assert started == ["set/000"]
-
-
-@pytest.mark.unit
-def test_an_interrupt_stops_the_s3_downloads(tmp_path: Path, s3, monkeypatch) -> None:
-    client, _ = s3
-    client.objects = {f"set/{number:03d}": b"x" for number in range(1000)}
-    download_file = client.download_file
-
-    def download(bucket: str, key: str, filename: str, **options: TransferConfig) -> None:
-        time.sleep(0.01)
-        download_file(bucket, key, filename, **options)
-
-    def interrupted_wait(downloads: object, return_when: str) -> None:
+    def interrupt_wait(*args, **kwargs):
+        assert entered.wait(10)
+        release.set()
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(client, "download_file", download)
-    monkeypatch.setattr("reef.artifact.sources.wait", interrupted_wait)
-    with pytest.raises(KeyboardInterrupt):
-        copied(S3Reader.from_config({}).open("s3://bucket/set"), tmp_path / "copy")
-    assert len(client.downloads) < 1000
+    files = S3Reader.from_config({}).open("s3://bucket/set")
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "download_file", download)
+        if interrupt:
+            patch.setattr("reef.artifact.sources.wait", interrupt_wait)
+            with pytest.raises(KeyboardInterrupt):
+                copied(files, tmp_path / "copy")
+        else:
+            with pytest.raises(
+                ArtifactSourceError, match=r"failed to read set/000 of s3://bucket/set: .*access denied"
+            ):
+                copied(files, tmp_path / "copy")
+    assert not running and 1 <= len(client.downloads) < 999
+    client.downloads.clear()
+    target = copied(files, tmp_path / "retry")
+    assert sorted(client.downloads) == sorted(client.objects)
+    assert tuple(tree(target)) == files.paths()
+
+
+# Fixes: 53b336925
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.integers(0, 12), st.integers(1, 12))
+@example(0, 99)
+def test_first_failure_stops_the_queue_even_when_the_consumer_waits_for_every_future(before, after):
+    keys = [f"set/{i:03}" for i in range(before + after + 1)]
+    client = FakeS3Client(dict.fromkeys(keys, b"x"))
+    original = client.download_file
+    started = []
+
+    def download(bucket, key, filename, **options):
+        started.append(key)
+        if key == keys[before]:
+            client.refuse("GetObject")
+        original(bucket, key, filename, **options)
+
+    files = S3PrefixFiles("s3://bucket/set", client, (ClientError,))
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(client, "download_file", download)
+        patch.setattr("reef.artifact.sources.S3_DOWNLOAD_THREADS", 1)
+        # Drain the executor before shutdown can cancel a queued transfer.
+        patch.setattr("reef.artifact.sources.wait", lambda jobs, **kwargs: wait(jobs, timeout=10))
+        with pytest.raises(ArtifactSourceError, match=f"failed to read {keys[before]}"):
+            files.copy_into(Path(folder))
+        assert started == keys[: before + 1]
+        assert [f"set/{name}" for name in tree(Path(folder))] == keys[:before]
 
 
 class S3Server(ThreadingHTTPServer):
@@ -399,8 +431,8 @@ def s3_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[S3Server]:
         thread.join()
 
 
-@pytest.mark.unit
-def test_boto3_copies_small_and_large_objects(tmp_path: Path, s3_server: S3Server) -> None:
+@pytest.mark.integration
+def test_multipart_and_single_part_retries_restore_the_original_tree(tmp_path: Path, s3_server: S3Server) -> None:
     # boto3 downloads an object from 8 MiB on in parts.
     small = {f"task-{number}/task.toml": str(number).encode() for number in range(40)}
     contents = {**small, "empty": b"", "weights.bin": bytes(range(256)) * (36 << 10)}
@@ -413,83 +445,53 @@ def test_boto3_copies_small_and_large_objects(tmp_path: Path, s3_server: S3Serve
     s3_server.shifted = {"set/weights.bin"}
     with pytest.raises(ArtifactSourceError, match=r"failed to read set/weights\.bin of s3://bucket/set"):
         copied(reader.open("s3://bucket/set"), tmp_path / "shifted")
+    s3_server.shifted.clear()
     s3_server.cut = {"set/task-7/task.toml"}
     s3_server.objects["set/task-7/task.toml"] = b"cut"
     with pytest.raises(ArtifactSourceError, match=r"failed to read set/task-7/task\.toml of s3://bucket/set"):
         copied(reader.open("s3://bucket/set"), tmp_path / "failed")
 
+    s3_server.cut.clear()
+    s3_server.objects["set/task-7/task.toml"] = contents["task-7/task.toml"]
+    recovered = copied(reader.open("s3://bucket/set"), tmp_path / "recovered")
+    assert directory_checksum(recovered) == directory_checksum(copy)
 
-@pytest.mark.unit
-def test_s3_prefix_files_sha256_streams_in_chunks_without_unbounded_read(s3, monkeypatch) -> None:
-    """Release a partially read body on failure and hash the whole object afresh on retry."""
-    client, _ = s3
-    payload = b"0123456789abcdef" * 100
-    client.objects = {"models/a/weights.safetensors": payload}
+
+# Fixes: a4518b4ce
+@pytest.mark.property
+@settings(max_examples=30, deadline=None)
+@given(st.binary(max_size=4096), st.integers(1, 257))
+@example(b"", 1)
+@example(b"abcdef" * 80, 7)
+@example(b"0123456789abcdef" * 100, 128)
+def test_streaming_digest_restarts_from_zero_after_a_short_read_failure(payload, chunk):
+    key = "models/a/weights.safetensors"
     bodies = []
 
     class ChunkedBody(io.BytesIO):
+        reads = 0
+
         def read(self, size=-1):
             assert size == 1 << 20
-            if len(bodies) == 1 and self.tell() > 0:
+            if len(bodies) == 1 and (not payload or self.tell() > 0):
                 client.refuse("GetObject")
-            return super().read(min(size, 128))
+            self.reads += 1
+            return super().read(min(size, chunk))
 
-    def streaming_get_object(**request):
-        assert request == {"Bucket": "bucket", "Key": "models/a/weights.safetensors"}
-        bodies.append(ChunkedBody(payload))
-        return {"Body": bodies[-1]}
+    class StreamingClient(FakeS3Client):
+        def get_object(self, **request):
+            assert request == {"Bucket": "bucket", "Key": key}
+            bodies.append(ChunkedBody(payload))
+            return {"Body": bodies[-1]}
 
-    monkeypatch.setattr(client, "get_object", streaming_get_object)
-    files = S3Reader.from_config({}).open("s3://bucket/models/a")
+    client = StreamingClient({key: payload})
+    files = S3PrefixFiles("s3://bucket/models/a", client, (ClientError,))
     with pytest.raises(ArtifactSourceError, match="access denied"):
         files.sha256("weights.safetensors")
     assert len(bodies) == 1 and bodies[0].closed
     assert files.sha256("weights.safetensors") == hashlib.sha256(payload).hexdigest()
     assert len(bodies) == 2 and bodies[1].closed
-
-
-@pytest.mark.unit
-def test_an_s3_uri_skips_folder_markers(tmp_path: Path, s3) -> None:
-    client, _ = s3
-    # The S3 console's "Create folder" writes an empty object whose key ends in "/".
-    client.objects = {
-        "models/a/": b"",
-        "models/a/config.json": b"{}",
-        "models/a/sub/": b"",
-        "models/a/sub/w.bin": b"w",
-    }
-    reader = S3Reader.from_config({})
-    assert tree(copied(reader.open("s3://bucket/models/a"), tmp_path / "target")) == ["config.json", "sub/w.bin"]
-    # A key that ends in "/" and holds data, or a key that is a file and a folder, names no tree of files.
-    for extra, message in (
-        ({"models/b/": b"data"}, "a key that names a folder"),
-        ({"models/b/w": b"w", "models/b/w/z": b"z"}, "both a file and a folder"),
-    ):
-        client.objects = {"models/b/config.json": b"{}", **extra}
-        with pytest.raises(ValueError, match=message):
-            reader.open("s3://bucket/models/b")
-
-
-@pytest.mark.unit
-def test_an_s3_uri_refuses_two_keys_for_the_same_file(tmp_path: Path, s3) -> None:
-    client, _ = s3
-    client.objects = {
-        "models/a/./weights": b"weights",
-        "models/a/config.json": b"{}",
-        "models/a/sub/w.bin": b"shard",
-    }
-    reader = S3Reader.from_config({})
-    files = reader.open("s3://bucket/models/a")
-    target = copied(files, tmp_path / "copy")
-    assert tree(target) == ["config.json", "sub/w.bin", "weights"]
-    assert files.read_bytes("weights") == (target / "weights").read_bytes() == b"weights"
-    assert files.version == reader.open("s3://bucket/models/a/").version
-
-    client.objects["models/a/weights"] = b"other"
-    client.downloads.clear()
-    with pytest.raises(ValueError, match="multiple objects for file weights"):
-        reader.open("s3://bucket/models/a")
-    assert client.downloads == []
+    assert bodies[1].reads == (len(payload) + chunk - 1) // chunk + 1
 
 
 @st.composite
@@ -504,61 +506,48 @@ def equivalent_paths(draw):
     return base + left, base + right
 
 
-@pytest.mark.unit
-def test_an_s3_uri_refuses_keys_that_one_filesystem_stores_as_one_file(s3) -> None:
-    client, _ = s3
-    reader = S3Reader.from_config({})
+# Fixes: d671b6218, a7f08cbb4
+@pytest.mark.property
+@settings(max_examples=48, deadline=None)
+@given(equivalent_paths(), st.sampled_from(["files", "directories", "mixed"]))
+@example(("Weights", "weights"), "files")
+@example(("sub/W.bin", "SUB/w.bin"), "files")
+@example(("café.json", "cafe\u0301.json"), "files")
+@example(("CAFÉ.json", "cafe\u0301.json"), "files")
+@example(("A", "a"), "directories")
+@example(("Sub", "sub"), "mixed")
+@example(("café", "cafe\u0301"), "directories")
+@example(("file", "FILE"), "files")
+@example(("folderé", "foldere\u0301"), "directories")
+def test_ambiguous_s3_paths_fail_before_io_and_repaired_names_materialize_independently(pair, kind):
+    first, second = pair
+    a = first + ("/x" if kind == "directories" else "")
+    suffix = "" if kind == "files" else "/y"
+    prefix = "models/a/"
+    left, right = prefix + a, prefix + second + suffix
+    client = FakeS3Client({})
 
-    @settings(max_examples=24, deadline=None)
-    @given(equivalent_paths())
-    @example(("Weights", "weights"))
-    @example(("sub/W.bin", "SUB/w.bin"))
-    @example(("café.json", "cafe\u0301.json"))
-    @example(("CAFÉ.json", "cafe\u0301.json"))
-    def check(pair):
-        first, second = pair
-        left, right = f"models/a/{first}", f"models/a/{second}"
-        # Each raw key is usable alone. The ambiguous listing must fail before a download.
-        for key, path in ((left, first), (right, second)):
-            client.objects = {key: b"weights"}
-            assert reader.open("s3://bucket/models/a").paths() == (path,)
-        client.objects = {"models/a/config.json": b"{}", left: b"one", right: b"two"}
-        with pytest.raises(ValueError, match="multiple objects for file") as refused:
-            reader.open("s3://bucket/models/a")
+    def listing():
+        return S3PrefixFiles("s3://bucket/models/a", client, (ClientError,))
+
+    for key in (left, right):
+        client.objects = {key: b"data"}
+        assert listing().paths() == (key.removeprefix(prefix),)
+    client.objects = {left: b"one", right: b"two"}
+    message = "multiple objects for file" if kind == "files" else "differ only by letter case or Unicode normalization"
+    with pytest.raises(ValueError, match=message) as refused:
+        listing()
+    if kind == "files":
         assert left in str(refused.value) and right in str(refused.value)
-        assert client.downloads == []
-
-    check()
-
-
-@pytest.mark.unit
-def test_an_s3_uri_refuses_folder_names_that_one_filesystem_stores_as_one(s3) -> None:
-    client, _ = s3
-    reader = S3Reader.from_config({})
-
-    @settings(max_examples=24, deadline=None)
-    @given(equivalent_paths(), st.booleans())
-    @example(("A", "a"), False)
-    @example(("Sub", "sub"), True)
-    @example(("café", "cafe\u0301"), False)
-    def check(pair, file_first):
-        client.downloads.clear()
-        first, second = pair
-        left = f"models/a/{first}" + ("" if file_first else "/x")
-        suffix = "/w.bin" if file_first else "/y"
-        right = f"models/a/{second}{suffix}"
-        client.objects = {left: b"one", right: b"two"}
-        with pytest.raises(ValueError, match="differ only by letter case or Unicode normalization") as refused:
-            reader.open("s3://bucket/models/a")
-        assert " and ".join(f"models/a/{name}" for name in sorted(pair)) in str(refused.value)
-        assert client.downloads == []
-        # Changing just the conflicting component restores two distinct, readable files.
-        fixed = f"models/a/{second}-other{suffix}"
-        client.objects = {left: b"one", fixed: b"two"}
-        files = reader.open("s3://bucket/models/a")
-        assert {f"models/a/{key}": files.read_bytes(key) for key in files.paths()} == client.objects
-
-    check()
+    else:
+        assert " and ".join(prefix + name for name in sorted(pair)) in str(refused.value)
+    assert not client.downloads
+    client.objects[prefix + "other/" + second + suffix] = client.objects.pop(right)
+    files = listing()
+    with TemporaryDirectory() as folder:
+        target = copied(files, Path(folder) / "tree")
+        assert {prefix + key: (target / key).read_bytes() for key in tree(target)} == client.objects
+        assert {prefix + key: files.read_bytes(key) for key in files.paths()} == client.objects
 
 
 @pytest.mark.property
@@ -580,66 +569,59 @@ def test_a_hugging_face_revision_is_a_repo_and_a_full_commit(owner, commit) -> N
             HuggingFaceRevision(repo, bad)
         with pytest.raises(ValueError):
             HuggingFaceRevision.parse(f"hf://{repo}@{bad}")
+    value: object
     for value in ({"uri": f"s3://{repo}", "version": commit}, {"uri": f"hf://{repo}"}, []):
         with pytest.raises(ValueError, match=REFERENCE_FILE):
             HuggingFaceRevision.from_dict(value)
 
 
-@pytest.mark.unit
-def test_revision_files_are_the_hub_listing_and_download_only_what_is_read(tmp_path: Path) -> None:
+@pytest.mark.integration
+@pytest.mark.parametrize("method", ["model_info", "hf_hub_download"])
+def test_recovered_hub_references_and_branch_copies_match_the_same_revision(tmp_path, monkeypatch, method):
+    from huggingface_hub.errors import HTTPError
+
     files = {"config.json": b"{}", "model.safetensors": b"weights-bytes", "sub/tokenizer.json": b"tokenizer-bytes"}
     hub = MemoryHub(tmp_path / "cache", "org/model", files)
-    remote = HuggingFaceRevisionFiles("org/model", COMMIT, hub)
-    local = write_tree(tmp_path / "local", files)
-    assert remote.paths() == DirectoryFiles(local).paths()
-    # The same bytes get the content ID of a copy; only the file below the LFS size is downloaded, to hash it.
-    assert remote.checksum() == directory_checksum(local)
-    assert hub.downloads == ["config.json"]
-    assert remote.read_bytes("sub/tokenizer.json") == b"tokenizer-bytes"
-    with pytest.raises(FileNotFoundError):
-        remote.read_bytes("missing.json")
-    with pytest.raises(ValueError, match="names no revision"):
-        HuggingFaceRevisionFiles("org/other", COMMIT, hub)
-
-
-@pytest.mark.unit
-def test_a_commit_is_kept_by_reference_and_a_branch_is_copied_at_its_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    hub = MemoryHub(tmp_path / "cache", "org/model", {"config.json": b"{}", "model.safetensors": b"weights-bytes"})
     monkeypatch.setattr("reef.artifact.sources.HfApi", lambda: hub)
-    snapshot = write_tree(tmp_path / "snapshots" / COMMIT, hub.files)
+    snapshot = write_tree(tmp_path / "snapshots" / COMMIT, files)
     monkeypatch.setattr(
         "reef.artifact.sources.download_huggingface_snapshot", lambda source: DownloadedSnapshot(snapshot, COMMIT)
     )
     reader = HuggingFaceReader()
+    uri = f"hf://org/model@{COMMIT}"
 
-    pinned = reader.open(f"hf://org/model@{COMMIT}")
+    def fail(*args, **kwargs):
+        raise HTTPError("lost connection")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hub, method, fail)
+        with pytest.raises(ArtifactSourceError) as failure:
+            reader.open(uri).read_bytes("config.json")
+        assert failure.value.retryable
+    pinned = reader.open(uri)
+    assert pinned.paths() == DirectoryFiles(snapshot).paths()
+    assert pinned.checksum() == directory_checksum(snapshot)
+    assert hub.downloads == ["config.json"]
+    assert pinned.read_bytes("sub/tokenizer.json") == b"tokenizer-bytes"
+    with pytest.raises(FileNotFoundError):
+        pinned.read_bytes("missing.json")
+    with pytest.raises(ValueError, match="names no revision"):
+        HuggingFaceRevisionFiles("org/other", COMMIT, hub)
     assert pinned.version == COMMIT and pinned.reference is not None
     stored = tmp_path / "stored"
     stored.mkdir()
-    for path, data in pinned.reference.items():
-        (stored / path).write_bytes(data)
-    assert read_reference(stored) == HuggingFaceRevision("org/model", COMMIT)
-
-    # A branch can move, so it is copied, at the commit it named when it was opened.
-    branch = reader.open("hf://org/model@main")
-    assert branch.version == COMMIT and branch.reference is None
-    assert directory_checksum(copied(branch, tmp_path / "copy")) == pinned.checksum()
-
-
-@pytest.mark.unit
-def test_an_artifact_refers_to_a_revision_when_it_holds_the_reference(tmp_path: Path) -> None:
-    stored = tmp_path / "stored"
-    stored.mkdir()
     assert read_reference(stored) is None
-    (stored / REFERENCE_FILE).write_text(json.dumps(HuggingFaceRevision("org/model", COMMIT).to_dict()))
-    # Files beside it, such as a checkpoint manifest or the repository's own files, describe the artifact.
-    (stored / "tinker-checkpoint.json").write_text("{}")
-    assert read_reference(stored) == HuggingFaceRevision("org/model", COMMIT)
     (stored / REFERENCE_FILE).write_text("not json")
     with pytest.raises(ValueError, match="no JSON object"):
         read_reference(stored)
+    write_tree(stored, pinned.reference)
+    (stored / "tinker-checkpoint.json").write_text("{}")
+    assert read_reference(stored) == HuggingFaceRevision("org/model", COMMIT)
+    branch = reader.open("hf://org/model@main")
+    assert branch.version == COMMIT and branch.reference is None
+    target = copied(branch, tmp_path / "copy")
+    assert directory_checksum(target) == pinned.checksum()
+    assert read_reference(target) is None
 
 
 def test_a_model_is_a_directory_of_this_host_or_a_hugging_face_repository(tmp_path, monkeypatch):
@@ -664,69 +646,3 @@ def test_a_model_is_a_directory_of_this_host_or_a_hugging_face_repository(tmp_pa
         with pytest.raises(ArtifactSourceError, match="is no directory on this host and no Hugging Face repository"):
             model_directory(model)
     assert len(calls) == 2
-
-
-# Fixes: a4518b4ce
-@pytest.mark.unit
-def test_streamed_s3_digest_is_independent_of_read_boundaries(s3):
-    """A short chunk is data and the empty chunk ends the object. Always release its stream."""
-    client, _ = s3
-
-    @settings(max_examples=30, deadline=None)
-    @given(st.binary(max_size=4096), st.integers(1, 257))
-    @example(b"", 1)
-    @example(b"abcdef" * 80, 7)
-    def check(payload, chunk):
-        client.objects = {"models/a/file": payload}
-        sizes = []
-
-        class ShortReads(io.BytesIO):
-            def read(self, size=-1):
-                assert 0 < size <= 1 << 20
-                sizes.append(size)
-                return super().read(min(size, chunk))
-
-        body = ShortReads(payload)
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(client, "get_object", lambda **kwargs: {"Body": body})
-            files = S3Reader.from_config({}).open("s3://bucket/models/a")
-            assert files.sha256("file") == hashlib.sha256(payload).hexdigest()
-        assert len(sizes) == (len(payload) + chunk - 1) // chunk + 1
-        assert body.closed
-
-    check()
-
-
-# Fixes: d671b6218, a7f08cbb4
-@pytest.mark.unit
-def test_distinct_s3_keys_need_distinct_files_and_folders(s3):
-    client, _ = s3
-
-    @given(st.text("abcdefghijk", min_size=1, max_size=12), st.booleans(), st.booleans())
-    @example("file", False, False)
-    @example("folder", True, True)
-    def check(name, folder, normalize):
-        left, right = (name + "é", name + "e\u0301") if normalize else (name, name.upper())
-        first, second = (left + "/one", right + "/two") if folder else (left, right)
-        client.objects = {f"models/a/{first}": b"first", f"models/a/{second}": b"second"}
-        expected = "differ only by letter case or Unicode normalization" if folder else "multiple objects for file"
-        with pytest.raises(ValueError, match=expected):
-            S3Reader.from_config({}).open("s3://bucket/models/a")
-        assert client.downloads == []
-
-    check()
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("method", ["model_info", "hf_hub_download"])
-def test_transport_errors_without_a_hub_response_are_retryable(tmp_path, monkeypatch, method):
-    from huggingface_hub.errors import HTTPError
-
-    def fail(*args, **kwargs):
-        raise HTTPError("lost connection")
-
-    hub = MemoryHub(tmp_path / "cache", "org/model", {"config.json": b"{}"})
-    monkeypatch.setattr(hub, method, fail)
-    with pytest.raises(ArtifactSourceError) as failure:
-        HuggingFaceRevisionFiles("org/model", COMMIT, hub).read_bytes("config.json")
-    assert failure.value.retryable

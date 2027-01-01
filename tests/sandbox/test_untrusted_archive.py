@@ -6,15 +6,17 @@ import gzip
 import io
 import os
 import tarfile
-from collections.abc import Callable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 import reef.execution.sandbox.untrusted_archive as untrusted_archive
+from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.untrusted_archive import UntrustedArchiveError, unpack_untrusted
-
-pytestmark = pytest.mark.unit
+from tests.support.local_session import LocalSession
 
 
 def member(name: str, data: bytes = b"", **fields: object) -> tuple[tarfile.TarInfo, bytes]:
@@ -51,29 +53,46 @@ def unpack(source: io.BytesIO, copy: Path, *, max_bytes: int = 10_000, max_files
     return sorted(path.relative_to(copy).as_posix() for path in copy.rglob("*"))
 
 
-@pytest.mark.parametrize("tar_format", [tarfile.GNU_FORMAT, tarfile.PAX_FORMAT])
-def test_files_directories_and_inner_links_come_into_the_copy(tmp_path: Path, tar_format: int) -> None:
-    long_name = "./trial/" + "n" * 200
-    source = packed(
-        directory("."),
-        directory("./trial"),
-        member("./trial/result.json", b"{}", mode=0o4711),
-        member(long_name, b"long"),
-        symbolic_link("./latest", "trial"),
-        symbolic_link("./through", "latest/../latest/result.json"),
-        hard_link("./same", "./trial/result.json"),
-        tar_format=tar_format,
-    )
-    copy = tmp_path / "copy"
-    assert unpack(source, copy) == ["latest", "same", "through", "trial", long_name[2:], "trial/result.json"]
-    assert (copy / "through").read_text() == "{}" and (copy / "latest").is_symlink()
-    assert os.path.samefile(copy / "same", copy / "trial" / "result.json")
-    # No set-user-ID bit comes from the sandbox.
-    assert (copy / "same").stat().st_mode & 0o7000 == 0
-    assert [path.name for path in tmp_path.iterdir()] == ["copy"]
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from([tarfile.GNU_FORMAT, tarfile.PAX_FORMAT]), st.binary(max_size=256))
+@example(tarfile.GNU_FORMAT, b"{}")
+@example(tarfile.PAX_FORMAT, b"{}")
+def test_inner_links_share_exact_bytes_and_ownership_bits_are_stripped(tar_format, payload):
+    with TemporaryDirectory() as directory_name:
+        tmp_path = Path(directory_name)
+        long_name = "./trial/" + "n" * 200
+        source = packed(
+            directory("."),
+            directory("./trial"),
+            member("./trial/result.json", payload, mode=0o4711),
+            member(long_name, b"long"),
+            symbolic_link("./latest", "trial"),
+            symbolic_link("./through", "latest/../latest/result.json"),
+            hard_link("./same", "./trial/result.json"),
+            tar_format=tar_format,
+        )
+        copy = tmp_path / "copy"
+        assert unpack(source, copy, max_bytes=len(payload) * 2 + 4, max_files=7) == [
+            "latest",
+            "same",
+            "through",
+            "trial",
+            long_name[2:],
+            "trial/result.json",
+        ]
+        assert (copy / "through").read_bytes() == payload and (copy / "latest").is_symlink()
+        assert os.path.samefile(copy / "same", copy / "trial" / "result.json")
+        # No set-user-ID bit comes from the sandbox.
+        assert (copy / "same").stat().st_mode & 0o7000 == 0
+        assert [path.name for path in tmp_path.iterdir()] == ["copy"]
+
+        assert (copy / "same").read_bytes() == payload
+        assert (copy / long_name).read_bytes() == b"long"
 
 
-def test_a_member_that_leaves_the_copy_is_left_out_and_the_rest_comes(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_conflicting_link_names_are_discarded_without_touching_previous_copies(tmp_path: Path) -> None:
     (tmp_path / "secret").write_text("secret")
     absolute = str(tmp_path / "secret")
     source = packed(
@@ -99,8 +118,8 @@ def test_a_member_that_leaves_the_copy_is_left_out_and_the_rest_comes(tmp_path: 
     assert sorted(path.name for path in tmp_path.iterdir()) == ["copy", "secret"]
     assert (tmp_path / "secret").read_text() == "secret"
 
-
-def test_no_member_is_written_through_a_link(tmp_path: Path) -> None:
+    prior = tmp_path / "kept"
+    (tmp_path / "copy").rename(prior)
     outside = tmp_path / "outside"
     outside.mkdir()
     source = packed(directory("d"), symbolic_link("d/out", str(outside)), member("d/out/file", b"x"))
@@ -117,6 +136,9 @@ def test_no_member_is_written_through_a_link(tmp_path: Path) -> None:
     )
     assert unpack(source, tmp_path / "copy") == ["d", "d/out", "d/out/file", "e", "e/x"]
     assert not (tmp_path / "copy" / "d" / "out").is_symlink() and list(outside.iterdir()) == []
+    assert (tmp_path / "copy/e/x/out/file").read_bytes() == b"x"
+    assert (prior / "a/kept").read_bytes() == b"kept" and (tmp_path / "secret").read_text() == "secret"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["copy", "kept", "outside", "secret"]
 
 
 def sparse_member() -> io.BytesIO:
@@ -151,17 +173,42 @@ def huge_long_name() -> io.BytesIO:
     return io.BytesIO(gzip.compress(header.tobuf(tarfile.GNU_FORMAT) + b"n" * 4096))
 
 
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from(["files", "hard links", "symbolic links"]), st.integers(1, 12), st.integers(1, 512))
+@example("files", 1, 10001)
+@example("files", 11, 1000)
+@example("hard links", 3, 4000)
+@example("files", 101, 0)
+@example("symbolic links", 101, 0)
+def test_archive_limits_are_inclusive_and_failed_staging_can_be_retried(kind, count, size):
+    data = b"\0" * size
+    if kind == "files":
+        entries = [member(f"f{i}", data) for i in range(count)]
+    elif kind == "hard links":
+        entries = [member("f0", data), *(hard_link(f"f{i}", "f0") for i in range(1, count))]
+    else:
+        entries = [symbolic_link(f"f{i}", "missing") for i in range(count)]
+    total = 0 if kind == "symbolic links" else count * size
+    with TemporaryDirectory() as directory_name:
+        root = Path(directory_name)
+        target = root / "copy"
+        with pytest.raises(UntrustedArchiveError, match=f"more than {count - 1} files"):
+            unpack(packed(*entries), target, max_files=count - 1, max_bytes=total)
+        if total:
+            bound = 10000 if total > 10000 else total - 1
+            with pytest.raises(UntrustedArchiveError, match=f"more than {bound} bytes"):
+                unpack(packed(*entries), target, max_files=count, max_bytes=bound)
+        assert not list(root.iterdir())
+        names = unpack(packed(*entries), target, max_files=count, max_bytes=total)
+        expected = {} if kind == "symbolic links" else {f"f{i}": data for i in range(count)}
+        assert {name: (target / name).read_bytes() for name in names} == expected
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("source", "message"),
     [
-        (lambda: packed(member("big", b"\0" * 10_001)), "more than 10000 bytes"),
-        (lambda: packed(*(member(f"f{index}", b"\0" * 1000) for index in range(11))), "more than 10000 bytes"),
-        (
-            lambda: packed(member("f", b"\0" * 4000), *(hard_link(f"l{index}", "f") for index in range(2))),
-            "more than 10000 bytes",
-        ),
-        (lambda: packed(*(member(f"f{index}") for index in range(101))), "more than 100 files"),
-        (lambda: packed(*(symbolic_link(f"l{index}", "f") for index in range(101))), "more than 100 files"),
         (sparse_member, "header type of 'sparse' is not supported"),
         (
             lambda: packed(member("f"), tar_format=tarfile.PAX_FORMAT, pax_headers={"comment": "global"}),
@@ -180,19 +227,30 @@ def huge_long_name() -> io.BytesIO:
         (lambda: io.BytesIO(packed(member("f", os.urandom(5000))).getvalue()[:2000]), "no archive"),
     ],
 )
-def test_an_archive_over_a_limit_leaves_no_copy(
-    tmp_path: Path, source: Callable[[], io.BytesIO], message: str
-) -> None:
-    with pytest.raises(UntrustedArchiveError, match=message):
-        unpack(source(), tmp_path / "copy")
-    assert list(tmp_path.iterdir()) == []
-    # The same destination must still accept a valid copy at both exact limits.
-    valid = packed(member("ok", b"ok"))
-    assert unpack(valid, tmp_path / "copy", max_files=1, max_bytes=2) == ["ok"]
-    assert (tmp_path / "copy" / "ok").read_bytes() == b"ok"
+def test_refused_archive_is_reported_by_the_session_and_a_retry_can_publish(tmp_path, monkeypatch, source, message):
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "ok").write_bytes(b"ok")
+    target = tmp_path / "copy"
+    session = LocalSession(tmp_path)
+
+    def supplied_archive(path):
+        yield source().read()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session, "read_stream", supplied_archive)
+        with pytest.raises(ProgramLaunchError, match=message) as failure:
+            session.read_tree(str(remote), target, max_files=100, max_bytes=10_000)
+        assert isinstance(failure.value.__cause__, UntrustedArchiveError)
+    assert list(tmp_path.iterdir()) == [remote]
+    session.read_tree(str(remote), target, max_files=2, max_bytes=10_000)
+    assert (target / "ok").read_bytes() == b"ok" and not list(tmp_path.glob("reef-copy-*"))
+    with pytest.raises(FileExistsError):
+        session.read_tree(str(remote), target, max_files=2, max_bytes=10_000)
 
 
-def test_a_compressed_bomb_is_read_no_further_than_its_first_member_over_the_limit(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_first_oversized_member_stops_the_read_and_a_retry_uses_only_its_own_bytes(tmp_path: Path) -> None:
     class CountingReader(io.BytesIO):
         taken = 0
 
@@ -206,13 +264,26 @@ def test_a_compressed_bomb_is_read_no_further_than_its_first_member_over_the_lim
     with pytest.raises(UntrustedArchiveError, match="more than 1000 bytes"):
         unpack(source, tmp_path / "copy", max_bytes=1000)
     assert len(bomb) > 250_000 and source.taken <= 140_000
+    assert not list(tmp_path.iterdir())
+    assert unpack(packed(member("ok", b"ok")), tmp_path / "copy", max_bytes=2, max_files=1) == ["ok"]
+    assert (tmp_path / "copy" / "ok").read_bytes() == b"ok"
 
 
-def test_archive_link_resolution_keeps_exactly_the_resolvable_prefix(tmp_path: Path, monkeypatch) -> None:
-    for budget in range(3, 11):
-        monkeypatch.setattr(untrusted_archive, "MAX_LINK_STEPS", budget)
-        links = [symbolic_link(f"l{index}", f"l{index - 1}" if index else "f") for index in range(12)]
-        root = tmp_path / str(budget)
-        expected = [f"l{i}" for i in range(budget - 2)]
-        assert unpack(packed(member("f", b"x"), *links), root) == ["f", *expected]
-        assert all((root / name).read_bytes() == b"x" for name in expected)
+@pytest.mark.property
+@settings(max_examples=16, deadline=None)
+@given(st.integers(1, 20), st.booleans())
+@example(12, False)
+@example(12, True)
+def test_link_resolution_prefix_is_monotone_regardless_of_archive_order(length, reverse):
+    links = [symbolic_link(f"l{i}", f"l{i - 1}" if i else "f") for i in range(length)]
+    if reverse:
+        links.reverse()
+    with TemporaryDirectory() as directory_name, pytest.MonkeyPatch.context() as patch:
+        previous = set()
+        for budget in range(3, 11):
+            patch.setattr(untrusted_archive, "MAX_LINK_STEPS", budget)
+            root = Path(directory_name) / str(budget)
+            names = set(unpack(packed(member("f", b"x"), *links), root))
+            assert previous <= names == {"f", *(f"l{i}" for i in range(min(length, budget - 2)))}
+            assert all((root / name).read_bytes() == b"x" for name in names)
+            previous = names

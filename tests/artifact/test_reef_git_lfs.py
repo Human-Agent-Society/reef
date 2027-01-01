@@ -987,8 +987,8 @@ def test_a_clone_stays_when_git_can_make_no_new_one(tmp_path: Path, fake_git_lfs
     assert (tmp_path / "work" / "repository" / "here").exists()
 
 
-@pytest.mark.unit
-def test_a_default_start_writes_its_text_files_and_refuses_other_values(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_default_start_can_be_published_from_stored_content_after_rejecting_invalid_names(tmp_path, fake_git_lfs):
     start = DefaultStart(
         files={"harness/AGENTS.md": "seed rules\n", "weights/base.json": "{}\n"},
         inputs={"weights.model": "org/model"},
@@ -1006,6 +1006,28 @@ def test_a_default_start_writes_its_text_files_and_refuses_other_values(tmp_path
         DefaultStart(files={"model.safetensors": b"weights"})
     with pytest.raises(ValueError, match="non-empty string"):
         DefaultStart(inputs={"model": ""})
+    assert StoredFiles(content="job:0") != StoredFiles(artifact_id="job:0")
+    for values in ({}, {"content": ""}, {"content": "a", "artifact_id": "b"}, {"artifact_id": 3}):
+        with pytest.raises(ValueError, match="exactly one of content and artifact_id"):
+            StoredFiles(**values)
+    with pytest.raises(ValueError, match="no local_path"):
+        Artifact(SnapshotRef("local:x", None), None, local_path=Path("."), content="job:0")
+    stored = Artifact.stored("job:0")
+    assert (stored.content, stored.local_path) == ("job:0", None)
+    assert stored.artifact_id != Artifact.stored("job:0").artifact_id
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    head = backend.register(root_tree(tmp_path / "seed", {"readme": "initial"}), metadata={})
+    backend.contents.store(stored.content, tree)
+    shutil.rmtree(tree)
+    published = backend.publish_stored(
+        StoredFiles(content=stored.content), metadata={"artifact_id": stored.artifact_id}, expected_parent=head
+    )
+    backend.contents.discard(stored.content)
+    restored = backend.materialize(published).local_path
+    assert {path: (restored / path).read_text() for path in start.files} == start.files
+    assert backend.current() == published and published.parent_revision == head.revision
 
 
 @pytest.mark.integration
@@ -1532,19 +1554,6 @@ def test_a_backend_publishes_a_snapshot_of_stored_content_and_bound_artifacts_by
     assert files_of(backend("late").materialize(flat).local_path) == evolved
 
 
-@pytest.mark.unit
-def test_stored_files_name_content_or_an_artifact() -> None:
-    assert StoredFiles(content="job:0") != StoredFiles(artifact_id="job:0")
-    for values in ({}, {"content": ""}, {"content": "a", "artifact_id": "b"}, {"artifact_id": 3}):
-        with pytest.raises(ValueError, match="exactly one of content and artifact_id"):
-            StoredFiles(**values)
-    with pytest.raises(ValueError, match="no local_path"):
-        Artifact(SnapshotRef("local:x", None), None, local_path=Path("."), content="job:0")
-    stored = Artifact.stored("job:0")
-    assert (stored.content, stored.local_path) == ("job:0", None)
-    assert stored.artifact_id != Artifact.stored("job:0").artifact_id
-
-
 def copies_of(root: Path, byte_count: int) -> int:
     """How many files of ``byte_count`` bytes under ``root`` hold their own bytes: hard links count once."""
     return len(
@@ -1845,19 +1854,29 @@ def object_bytes(repository: Path) -> int:
     return sum(path.stat().st_size for path in (repository / "lfs" / "objects").rglob("*") if path.is_file())
 
 
-@pytest.mark.unit
-def test_forgetting_an_empty_scenario_preserves_the_work_directory(tmp_path: Path) -> None:
-    work = tmp_path / "work"
-    clone = work / "existing" / "repository"
-    clone.mkdir(parents=True)
-    backend = GitLFSArtifactBackend(
-        GitLFSRepositoryBackend, tmp_path / "remote", work_dir=work, cache_dir=tmp_path / "cache"
-    )
+@pytest.mark.property
+@settings(max_examples=16, deadline=None)
+@given(st.text("ab12 β/", min_size=1, max_size=12))
+@example("existing")
+def test_forget_rejects_an_empty_name_and_removes_only_the_selected_workspace(name):
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        work = tmp_path / "work"
+        clone = work / "existing" / "repository"
+        clone.mkdir(parents=True)
+        backend = GitLFSArtifactBackend(
+            GitLFSRepositoryBackend, tmp_path / "remote", work_dir=work, cache_dir=tmp_path / "cache"
+        )
 
-    with pytest.raises(ValueError, match="scenario must be non-empty"):
-        backend.forget_local_state("")
+        with pytest.raises(ValueError, match="scenario must be non-empty"):
+            backend.forget_local_state("")
 
-    assert clone.is_dir()
+        assert clone.is_dir()
+        selected = work / encoded_scenario(name)
+        (selected / "repository").mkdir(parents=True)
+        backend.forget_local_state(name)
+        backend.forget_local_state(name)
+        assert not selected.exists() and clone.is_dir()
 
 
 @pytest.mark.integration
@@ -3997,12 +4016,12 @@ def test_git_blob_bytes_ignore_checkout_line_ending_rules(tmp_path: Path, monkey
 
 
 # Fixes: 99c523b37
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=20, deadline=None)
 @given(st.lists(st.booleans(), min_size=1, max_size=8), st.booleans())
 @example([True, False, True], True)
 @example([False], False)
-def test_ref_durability_orders_surviving_files_before_all_ancestor_directories(survives, packed_changed):
+def test_ref_durability_orders_both_creation_and_deletion_before_ancestors(survives, packed_changed):
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory).resolve()
         packed = root / "packed-refs"
@@ -4027,6 +4046,13 @@ def test_ref_durability_orders_surviving_files_before_all_ancestor_directories(s
         assert set(events[len(files) :]) == directories
         for path in directories - {root}:
             assert events.index(path) < events.index(path.parent)
+        # Repack and remove all loose refs. Their parent directories must still be flushed.
+        for name in names:
+            (root / name).unlink(missing_ok=True)
+        events.clear()
+        git_lfs_workspace.fsync_local_refs(root, names, fsync_packed_refs=True)
+        assert events[0] == packed and events[-1] == root
+        assert len(events) == len(directories) + 1 and set(events[1:]) == directories
 
 
 @pytest.mark.integration
@@ -4250,15 +4276,19 @@ def test_open_repository_uses_single_config_read_fast_path_for_configured_clone(
     assert run_git("--git-dir", git_dir, "config", "--local", "--get", "filter.LFS.clean") == "git-lfs clean -- %f"
 
 
-@pytest.mark.unit
-def test_all_factory_ref_reads_bound_the_wait_for_a_silent_remote(tmp_path, monkeypatch):
+@pytest.mark.integration
+def test_remote_registration_reads_bound_waits_and_recover_from_an_unavailable_repository(tmp_path, monkeypatch):
     from reef.artifact import git_lfs
 
     limits = []
 
-    def refs(*args, **kwargs):
+    def refs(client, repository, names, **kwargs):
         limits.append(kwargs["timeout_s"])
-        return {}
+        if len(limits) == 4:
+            raise ArtifactSourceError("unavailable")
+        if len(limits) <= 3:
+            return {}
+        return {factory._refs.scenario(encoded_scenario("demo")): "a" * 40}
 
     monkeypatch.setattr(git_lfs, "read_remote_refs", refs)
     factory = GitLFSRepositoryBackend.factory(
@@ -4267,7 +4297,11 @@ def test_all_factory_ref_reads_bound_the_wait_for_a_silent_remote(tmp_path, monk
     assert not factory.has_persisted_registration("demo")
     assert not factory.has_archived_registration("demo")
     assert factory.persisted_registrations() == ()
-    assert limits == [git_lfs.REGISTRATION_CHECK_TIMEOUT_SECONDS] * 3
+    with pytest.raises(ArtifactSourceError, match="unavailable"):
+        factory.list_registrations()
+    assert factory.list_registrations() == ("demo",)
+    assert factory.has_persisted_registration("demo")
+    assert limits == [git_lfs.REGISTRATION_CHECK_TIMEOUT_SECONDS] * 6
 
 
 @pytest.mark.integration
@@ -4294,17 +4328,24 @@ def test_git_cache_reclaims_cold_weights_but_retains_live_adapter_paths(tmp_path
     assert not (cache / first.revision).exists()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
-@settings(max_examples=24, deadline=None)
-@given(retain=st.lists(st.booleans(), min_size=3, max_size=12))
-def test_cache_reclamation_never_removes_a_live_view_or_stored_content(retain):
-    from reef.artifact.git_lfs_cache import pin_checkout, trim_checkouts
+@settings(max_examples=28, deadline=None)
+@given(
+    st.lists(st.booleans(), min_size=3, max_size=12),
+    st.lists(st.booleans(), min_size=1, max_size=10),
+    st.integers(0, 10),
+)
+@example([True, False, True], [False, True], 1)
+@example([False] * 12, [True], 10)
+def test_trim_and_forget_keep_every_checkout_until_its_last_reader_releases(retain, readers, release_first):
+    from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout, trim_checkouts
 
     with TemporaryDirectory() as root:
         cache = Path(root)
         content = cache / ("b" * 40)
         content.mkdir()
+        markers = cache / ".checkouts"
         live = []
         for index, keep in enumerate(retain):
             entry = cache / (f"{index:040x}" + (".component" if index % 2 else ""))
@@ -4313,53 +4354,23 @@ def test_cache_reclamation_never_removes_a_live_view_or_stored_content(retain):
             assert view is not None
             if keep:
                 live.append(view / "adapter")
-        del view
-        trim_checkouts(cache / ".checkouts")
-        assert content.is_dir()
-        assert all(path.parent.is_dir() for path in live)
+            del view
+        trim_checkouts(markers)
+        assert content.is_dir() and all(path.parent.is_dir() for path in live)
         assert sum(path.is_dir() for path in cache.iterdir()) <= 2 + len(live) + git_lfs_workspace.KEPT_UPLOADS
-
-
-@pytest.mark.unit
-@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
-@settings(max_examples=24, deadline=None)
-@given(readers=st.lists(st.booleans(), min_size=1, max_size=10), release_first=st.integers(min_value=0, max_value=10))
-def test_forgetting_a_checkout_waits_for_every_live_reader(readers, release_first):
-    from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout
-
-    with TemporaryDirectory() as root:
-        entry = Path(root) / ("a" * 40 + ".component")
-        entry.mkdir()
-        (entry / "weights").write_text("model")
-        paths = [pin_checkout(entry) / "weights" if file else pin_checkout(entry) for file in readers]
+        target = cache / ("a" * 40 + ".component")
+        target.mkdir()
+        (target / "weights").write_text("model")
+        paths = [pin_checkout(target) / "weights" if file else pin_checkout(target) for file in readers]
         del paths[:release_first]
-        forget_checkout(entry)
+        forget_checkout(target)
         while paths:
-            assert (entry / "weights").read_text() == "model"
+            trim_checkouts(markers)
+            assert (target / "weights").read_text() == "model"
+            assert (markers / target.name).stat().st_size
             paths.pop()
-        assert not entry.exists()
-        assert not (Path(root) / ".checkouts" / entry.name).exists()
-
-
-@pytest.mark.unit
-@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
-def test_trim_retries_retirement_interrupted_after_rename(tmp_path, monkeypatch):
-    from reef.artifact.git_lfs_cache import forget_checkout, trim_checkouts
-
-    entry = tmp_path / ("c" * 40)
-    entry.mkdir()
-    (entry / "weights").write_text("model")
-
-    def interrupted(path):
-        raise OSError("interrupted")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(shutil, "rmtree", interrupted)
-        forget_checkout(entry)
-    assert not entry.exists() and list(tmp_path.rglob("weights"))
-    trim_checkouts(tmp_path / ".checkouts")
-    assert not list(tmp_path.rglob("weights"))
-    assert not (tmp_path / ".checkouts" / entry.name).exists()
+        assert not target.exists() and not (markers / target.name).exists()
+        assert content.is_dir() and all(path.parent.is_dir() for path in live)
 
 
 @pytest.mark.integration
@@ -4378,14 +4389,16 @@ def test_scenario_cleanup_honors_a_second_services_checkout(tmp_path, fake_git_l
     assert not (cache / ".checkouts" / ref.revision).exists()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
-@settings(max_examples=5, deadline=None)
-@given(replacements=st.integers(1, 5))
-def test_forget_marks_the_current_checkout_when_trim_replaces_the_open_marker(replacements):
+@settings(max_examples=6, deadline=None)
+@given(replacements=st.integers(0, 5))
+@example(0)
+@example(5)
+def test_interrupted_retirement_retries_on_the_current_marker_after_replacement(replacements):
     import fcntl
 
-    from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout
+    from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout, trim_checkouts
 
     with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
         entry = Path(root) / ("d" * 40)
@@ -4410,7 +4423,25 @@ def test_forget_marks_the_current_checkout_when_trim_replaces_the_open_marker(re
             return flock(fd, operation)
 
         patch.setattr(fcntl, "flock", competing_trim)
-        forget_checkout(entry)
-        assert len(readers) == 1 and readers[0].is_dir() and marker.stat().st_size
-        readers.clear()
+
+        def interrupted(path):
+            raise OSError("interrupted")
+
+        with patch.context() as fail:
+            fail.setattr(shutil, "rmtree", interrupted)
+            if not replacements:
+                (entry / "weights").write_text("model")
+            forget_checkout(entry)
+            if replacements:
+                assert len(readers) == 1 and readers[0].is_dir() and marker.stat().st_size
+                (entry / "weights").write_text("model")
+                readers.clear()
+        assert not entry.exists() and list(Path(root).rglob("weights"))
+        trim_checkouts(marker.parent)
+        assert not list(Path(root).rglob("weights"))
         assert not marker.exists() and not entry.exists()
+        entry.mkdir()
+        (entry / "weights").write_text("fresh")
+        fresh = pin_checkout(entry)
+        trim_checkouts(marker.parent)
+        assert fresh is not None and (fresh / "weights").read_text() == "fresh"

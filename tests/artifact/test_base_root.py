@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BASE_FORMAT, BaseRoot, base_root_of, read_base_root
@@ -65,15 +69,24 @@ def test_a_missing_or_invalid_base_file_is_not_a_base_root(tmp_path):
             base_root_of(DirectoryFiles(directory))
 
 
-@pytest.mark.unit
-def test_a_base_root_holds_no_other_file_but_the_repositorys_own(tmp_path):
-    directory = base_root(tmp_path / "root", LORA_INPUTS)
-    (directory / "reef-artifact.json").write_text("{}")
-    assert base_root_of(DirectoryFiles(directory)) == BaseRoot(LORA_INPUTS)
-    (directory / "adapter").mkdir()
-    (directory / "adapter" / "adapter_model.safetensors").write_bytes(b"a")
-    with pytest.raises(ValueError, match=r"holds base\.json alone.*adapter/adapter_model\.safetensors"):
-        base_root_of(DirectoryFiles(directory))
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.lists(st.text("abcd123", min_size=1, max_size=6), max_size=4), st.binary(max_size=128))
+@example(["adapter"], b"a")
+def test_base_root_stays_readable_after_removing_an_unrelated_file(parents, data):
+    with TemporaryDirectory() as root:
+        directory = base_root(Path(root) / "root", LORA_INPUTS)
+        (directory / "reef-artifact.json").write_text("{}")
+        assert base_root_of(DirectoryFiles(directory)) == BaseRoot(LORA_INPUTS)
+        extra = directory.joinpath(*parents, "adapter_model.safetensors")
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_bytes(data)
+        with pytest.raises(
+            ValueError, match=rf"holds base\.json alone.*{re.escape(extra.relative_to(directory).as_posix())}"
+        ):
+            base_root_of(DirectoryFiles(directory))
+        extra.unlink()
+        assert base_root_of(DirectoryFiles(directory)) == read_base_root(directory) == BaseRoot(LORA_INPUTS)
 
 
 @pytest.mark.integration
