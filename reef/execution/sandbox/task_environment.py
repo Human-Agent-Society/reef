@@ -14,17 +14,19 @@ Harbor tasks selects an environment by name, instead of naming a provider's pack
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
 from reef.core.values import strict_json_object
 from reef.core.work.images import PreparedImage, PreparedImageJson
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
+from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS, deployment_owner
 
 #: Every Harbor task environment type Reef passes to Harbor: local Docker, and each cloud type in
 #: ``REMOTE_TASK_ENVIRONMENTS``.
@@ -39,6 +41,8 @@ SANDBOX_LIFETIME_MARGIN_S = 3600
 SANDBOX_LIFETIME_MAX_S = 24 * 60 * 60
 #: The lifetime of the Modal sandbox of a trial whose agent has no time limit, in seconds.
 MODAL_SANDBOX_DEFAULT_S = 2 * 60 * 60
+#: Docker trial environment. It gives Harbor's default Linux command an init process.
+HARBOR_DOCKER_ENVIRONMENT = "reef.execution.sandbox.docker_trial:DockerTrialEnvironment"
 #: E2B trial environment stored in Harbor configurations. It deletes the sandbox at its timeout.
 HARBOR_E2B_ENVIRONMENT = "reef.execution.sandbox.e2b.trial:E2BTrialEnvironment"
 #: The variable that names the E2B trial environment of a process, as ``module:Class``, in place of
@@ -49,6 +53,54 @@ HARBOR_MODAL_ENVIRONMENT = "reef.execution.sandbox.modal.trial:ModalTrialEnviron
 #: The variable of a training process that names the manifest of its tasks' prepared images
 #: (``task_images_from_environ``).
 TASK_IMAGES_VARIABLE = "REEF_TASK_IMAGES"
+
+
+@contextmanager
+def service_trial_sandboxes(provider: str, work_directory: Path) -> Iterator[None]:
+    """Own the configured trial sandboxes for the life of a service process.
+
+    Harbor trials and their child processes inherit one stable owner. A startup can sweep leftovers only
+    while it has exclusive use of the deployment directory. Overlapping replicas share the lock while
+    they serve, so a peer can neither reap live trials nor start trials during an earlier startup sweep.
+    """
+    if provider != "e2b":
+        yield
+        return
+
+    from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, flock
+
+    try:
+        import httpx
+        from e2b import SandboxException
+
+        from reef.execution.sandbox.e2b.trial import TRIAL_OWNER_ENV, reap_trial_sandboxes
+    except ImportError as error:
+        logging.getLogger(__name__).warning("Cannot check E2B trial sandboxes without the provider: %s", error)
+        yield
+        return
+
+    previous = os.environ.get(TRIAL_OWNER_ENV)
+    owner = (previous or "").strip() or deployment_owner(work_directory)
+    work_directory.mkdir(parents=True, exist_ok=True)
+    with (work_directory / ".trial-owner.lock").open("a") as lease:
+        try:
+            flock(lease, LOCK_EX | LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            try:
+                reap_trial_sandboxes(owner)
+            except (SandboxException, httpx.HTTPError, OSError, ValueError) as exc:
+                logging.getLogger(__name__).warning("Could not list E2B trial sandboxes for %s: %s", owner, exc)
+        flock(lease, LOCK_SH)
+        os.environ[TRIAL_OWNER_ENV] = owner
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop(TRIAL_OWNER_ENV, None)
+            else:
+                os.environ[TRIAL_OWNER_ENV] = previous
 
 
 def checked_task_environment(environment: object, label: str = "the Harbor environment") -> str:
@@ -64,9 +116,8 @@ def checked_task_environment(environment: object, label: str = "the Harbor envir
 class HarborEnvironmentConfig(TypedDict):
     """The ``environment`` section of a Harbor trial config, as ``environment_config`` makes it.
 
-    Values: ``type`` is the Harbor environment type that the caller selected. ``import_path`` is present if and only
-    if ``type`` is ``e2b`` or ``modal``, and then it is ``HARBOR_E2B_ENVIRONMENT`` or ``HARBOR_MODAL_ENVIRONMENT``
-    respectively. ``kwargs`` is present if and only if it is not empty. Its keys are ``sandbox_timeout_secs``, on
+    Values: ``type`` is the selected environment and ``import_path`` names its Reef subclass.
+    ``kwargs`` is present if and only if it is not empty. Its keys are ``sandbox_timeout_secs``, on
     ``e2b`` and ``modal``, an integer number of seconds at most ``SANDBOX_LIFETIME_MAX_S``; ``modal_vm_runtime``, on
     ``modal`` only, True; ``builds_templates``, on ``e2b`` only, False; and, on ``e2b`` only and together,
     ``prepared_images``, a non-empty JSON list of ``PreparedImage`` objects, and ``task_directory``, the absolute
@@ -86,6 +137,8 @@ class HarborEnvironmentConfig(TypedDict):
 
 def trial_import_path(environment: str) -> str | None:
     """The trusted environment override used for both preflight and Harbor trials."""
+    if environment == "docker":
+        return HARBOR_DOCKER_ENVIRONMENT
     if environment == "e2b":
         return e2b_trial_environment(os.environ)
     if environment == "modal":
@@ -172,7 +225,10 @@ def environment_config(
     task's files. An ``e2b`` trial starts each environment that has one from it, and builds nothing for it. Raise
     ``ValueError`` for ``builds_templates`` false or for prepared images on any other type.
 
-    It is ``{"type": environment}`` for any type but ``e2b`` and ``modal``. For those two it adds:
+    It includes the type of the environment and the following overrides.
+
+    - ``import_path`` on ``docker`` selects ``HARBOR_DOCKER_ENVIRONMENT``, which enables Docker's init for
+      Harbor's default Linux command so that Compose can stop it gracefully.
 
     - ``import_path`` on ``e2b``: ``HARBOR_E2B_ENVIRONMENT``, Harbor's E2B environment with its sandbox deleted at its
       timeout (:mod:`reef.execution.sandbox.e2b.trial`). Harbor's own class leaves the timeout to the
@@ -217,6 +273,8 @@ def environment_config(
         raise ValueError(f"only an e2b trial can refuse to build its templates, not a {environment!r} trial")
     if prepared_images and environment != "e2b":
         raise ValueError(f"only an e2b trial starts from prepared images, not a {environment!r} trial")
+    if environment == "docker":
+        return {"type": environment, "import_path": HARBOR_DOCKER_ENVIRONMENT}
     if environment not in ("e2b", "modal"):
         return {"type": environment}
     # Imported here: only a cloud trial needs Harbor's trial models. Only the two time limits go to the model. The
@@ -312,6 +370,7 @@ def task_images_from_environ(environment: str, environ: Mapping[str, str]) -> Ta
 __all__ = [
     "E2B_TRIAL_ENVIRONMENT_VARIABLE",
     "HARBOR_BUILD_TIMEOUT_S",
+    "HARBOR_DOCKER_ENVIRONMENT",
     "HARBOR_E2B_ENVIRONMENT",
     "HARBOR_MODAL_ENVIRONMENT",
     "HARBOR_TASK_ENVIRONMENTS",
@@ -326,5 +385,6 @@ __all__ = [
     "environment_config",
     "package_needs_overlay",
     "package_source",
+    "service_trial_sandboxes",
     "task_images_from_environ",
 ]
