@@ -83,6 +83,12 @@ def answered(url: str, body: object, path: str = PATH, *, api_key: str | None = 
         return exc.code, json.loads(exc.read()), exc.headers.get("Retry-After")
 
 
+def call(url: str, path: str, body: object, *, api_key: str | None = None) -> tuple[int, dict]:
+    """Return the status and JSON for the converted-call tests that use this endpoint."""
+    status, response, _ = answered(url, body, path, api_key=api_key)
+    return status, response
+
+
 class EngineHandler(InferenceHandler):
     """Record calls after the handler sets its own defaults and applies the admitted overrides."""
 
