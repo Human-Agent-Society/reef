@@ -5032,7 +5032,9 @@ driver.main()
 
 
 @pytest.mark.parametrize("colocated", [False, True], ids=["separate", "colocated"])
-def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(tmp_path, monkeypatch, colocated) -> None:
+def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(
+    tmp_path, monkeypatch, colocated, request
+) -> None:
     ray = pytest.importorskip("ray")
     pytest.importorskip("slime")
     stub_dir = write_slime_stub_dir(tmp_path / "slime-stubs")
@@ -5040,6 +5042,8 @@ def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(tmp_path
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([*existing_pythonpath, str(stub_dir)]))
     stub_slime_parser(tmp_path, monkeypatch)
     namespace = f"slime-cancel-{colocated}"
+    # Release this cluster even if closing the component reports a worker failure.
+    request.addfinalizer(ray.shutdown)
     address = ray.init(num_cpus=2, include_dashboard=False, object_store_memory=80_000_000).address_info["address"]
     arguments = (*SETTINGS.arguments, f"--save={tmp_path}/megatron", f"--save-hf={tmp_path}/hf/{{rollout_id}}")
     component = ScriptedComponent(replace(SETTINGS, arguments=arguments))
@@ -5089,7 +5093,6 @@ def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(tmp_path
     finally:
         component.release_failure = None
         component.close()
-        ray.shutdown()
 
 
 @pytest.mark.unit
