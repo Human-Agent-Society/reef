@@ -9,7 +9,7 @@ from dataclasses import replace
 from typing import ClassVar, Literal
 
 import sqlalchemy
-from sqlalchemy import bindparam, func, insert, select, update
+from sqlalchemy import bindparam, delete, func, insert, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import InterfaceError, OperationalError
@@ -26,6 +26,7 @@ from reef.core.work.queue import (
     WorkItem,
     is_finite_time,
 )
+from reef.core.work.training import JOBS_QUEUE, RECORD_UPLOADS_KEY, job_records_content, record_uploads
 from reef.protocol.base import JsonValue, ReefError, canonical_json, failure_text, require_text
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.sql.coordination.database import (
@@ -41,6 +42,17 @@ from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintena
 from reef.storage.sql.coordination.work_queue_rows import item_from_row, queue_operation
 from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import batches
+
+
+def check_transition_metadata(queue: str, metadata: Mapping[str, JsonValue] | None) -> None:
+    """A failure, handback or retry must preserve the queue's assignment and upload history."""
+    if metadata is None:
+        return
+    for reserved in TAKE_RESERVED_METADATA:
+        if reserved in metadata:
+            raise ValueError(f"{reserved} is reserved for queue assignments")
+    if queue == JOBS_QUEUE and RECORD_UPLOADS_KEY in metadata:
+        raise ValueError("record uploads can only be registered under the current claim")
 
 
 class SQLWorkQueue(SQLWorkClaims):
@@ -419,6 +431,40 @@ class SQLWorkQueue(SQLWorkClaims):
             return self.write_item(connection, counter, item, moment, progress=(*item.progress, dict(progress)))
 
     @queue_operation
+    def retained_job_records(self, scenario: str, job_id: str) -> str | None:
+        table = self.database.tables.job_record_selection
+        with self.database.read() as connection:
+            selected = connection.execute(
+                select(table.c.content).where(table.c.scenario == scenario, table.c.job_id == job_id)
+            ).first()
+        return job_records_content(job_id) if selected is None else selected.content
+
+    @queue_operation
+    def forget_job_records(self, scenario: str) -> None:
+        table = self.database.tables.job_record_selection
+        with self.database.write(WORK_SEQUENCE) as (connection, _):
+            connection.execute(delete(table).where(table.c.scenario == scenario))
+
+    def select_job_records(self, connection: Connection, item: WorkItem, claim: WorkItem | None) -> None:
+        """Select a confirmed upload or explicit absence under the same work lock as the terminal claim.
+
+        Metadata from an earlier attempt, an interrupted store and a legacy worker provide no decision.
+        """
+        if item.queue != JOBS_QUEUE:
+            return
+        state = record_uploads(item).get(str(item.attempt_count))
+        if state not in ("stored", "absent"):
+            return
+        if claim is None:
+            raise WorkLeaseLostError("selecting job records requires the current claim")
+        content = None
+        if state == "stored":
+            content = job_records_content(item.id, created_sequence=item.created_sequence, attempt=item.attempt_count)
+        table = self.database.tables.job_record_selection
+        connection.execute(delete(table).where(table.c.scenario == item.scenario, table.c.job_id == item.id))
+        connection.execute(insert(table).values(scenario=item.scenario, job_id=item.id, content=content))
+
+    @queue_operation
     def finish(
         self,
         queue: str,
@@ -432,6 +478,7 @@ class SQLWorkQueue(SQLWorkClaims):
         moment = self.database.moment(now)
         with self.changes(queue) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, claim=claim)
+            self.select_job_records(connection, item, claim)
             return self.finish_item(connection, counter, item, moment, result)
 
     def finish_item(
@@ -472,16 +519,15 @@ class SQLWorkQueue(SQLWorkClaims):
         requeue_at_back: bool = False,
     ) -> WorkItem:
         error = failure_text(error)
-        if metadata is not None:
-            for reserved in TAKE_RESERVED_METADATA:
-                if reserved in metadata:
-                    raise ValueError(f"{reserved} is reserved for queue assignments")
+        check_transition_metadata(queue, metadata)
         if available_at is not None and not is_finite_time(available_at):
             raise ValueError("available_at is a finite time or None")
         moment = self.database.moment(now)
         with self.changes(queue) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
             again = retryable and self.has_attempts_left(item)
+            if not again:
+                self.select_job_records(connection, item, claim)
             changes: dict[str, object] = {
                 "state": "queued" if again else "failed",
                 "error": error,
@@ -513,10 +559,7 @@ class SQLWorkQueue(SQLWorkClaims):
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem:
         error = failure_text(error)
-        if metadata is not None:
-            for reserved in TAKE_RESERVED_METADATA:
-                if reserved in metadata:
-                    raise ValueError(f"{reserved} is reserved for queue assignments")
+        check_transition_metadata(queue, metadata)
         if available_at is not None and not is_finite_time(available_at):
             raise ValueError("available_at is a finite time or None")
         moment = self.database.moment(now)
@@ -557,10 +600,7 @@ class SQLWorkQueue(SQLWorkClaims):
         keep_deferrals: bool = False,
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem | None:
-        if metadata is not None:
-            for reserved in TAKE_RESERVED_METADATA:
-                if reserved in metadata:
-                    raise ValueError(f"{reserved} is reserved for queue assignments")
+        check_transition_metadata(queue, metadata)
         moment = self.database.moment(now)
         with self.changes(queue) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
@@ -590,9 +630,7 @@ class SQLWorkQueue(SQLWorkClaims):
         self, queue: str, item_id: str, error: str, metadata: Mapping[str, JsonValue]
     ) -> WorkItem | None:
         error = failure_text(error)
-        for reserved in TAKE_RESERVED_METADATA:
-            if reserved in metadata:
-                raise ValueError(f"{reserved} is reserved for queue assignments")
+        check_transition_metadata(queue, metadata)
         moment = self.database.current_time()
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
@@ -685,6 +723,19 @@ class SQLWorkQueue(SQLWorkClaims):
             else:
                 worker_id, attempt = lease
                 item = self.held(connection, queue, item_id, worker_id, moment, attempt)
+            if queue == JOBS_QUEUE and name == RECORD_UPLOADS_KEY and item is not None:
+                if not isinstance(lease, WorkItem):
+                    raise WorkLeaseLostError("record uploads require the job's current claim")
+                previous = record_uploads(item)
+                uploads = record_uploads(replace(item, metadata={name: value}))
+                key = str(item.attempt_count)
+                if key not in uploads or uploads != {**previous, key: uploads[key]}:
+                    raise ValueError("only the current attempt can register a record upload")
+                if uploads[key] != previous.get(key) and (
+                    (previous.get(key), uploads[key])
+                    not in ((None, "absent"), (None, "uploading"), ("absent", "uploading"), ("uploading", "stored"))
+                ):
+                    raise ValueError("invalid record upload transition")
             if item is None or (
                 name in item.metadata and canonical_json(item.metadata[name]) == canonical_json(value)
             ):

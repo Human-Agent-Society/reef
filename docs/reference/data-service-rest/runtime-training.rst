@@ -654,3 +654,29 @@ the job is absent.
 A failed HTTP operation never causes the client to repeat the write against a
 local queue. The deployment retains its existing training backend and artifact
 store; this API carries scheduling, checkpoints and results between services.
+
+Retained training records
+-------------------------
+
+Training stores a job's record directory under a name specific to its creation
+sequence and attempt. On the jobs metadata route it registers that attempt as
+``uploading`` in ``record_uploads``, then marks it ``stored`` after the store
+returns. When the component produced no directory, Training writes ``absent``.
+Each update carries the claim and preserves earlier attempts' entries.
+
+Data selects the current attempt's records in the same transaction that
+accepts completion or terminal failure. An expired claim, cancellation or
+interrupted upload cannot select an object. Control uses
+``POST /internal/v1/maintenance/job-records`` with ``scenario`` and ``job_id``
+to read the selection even after queue retention. If the selected object is
+missing, the step's records endpoint reports ``missing``. Only jobs without
+a selection use the legacy job-level name. The sweep discards unselected
+uploads. When deleting a scenario, Control cancels its jobs, clears their
+stored content and calls ``POST /internal/v1/maintenance/forget-job-records``
+with ``scenario`` to remove its selections.
+
+Upgrade Data and all readers first. The coordination store creates the new
+table when it opens. Drain old training workers before enabling the new
+writers for a scenario. An old Data service refuses the new annotation,
+and an old worker can only write the legacy name. Keep upgraded readers
+and Data while any retained history uses attempt-specific records.

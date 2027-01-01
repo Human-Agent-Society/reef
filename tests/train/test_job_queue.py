@@ -38,9 +38,17 @@ from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
 from reef.core.work.queue import FINAL_STATES, NewWork, WorkItem
-from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
+from reef.core.work.training import (
+    CHECKS_QUEUE,
+    JOBS_QUEUE,
+    RECORD_UPLOADS_KEY,
+    STORED_CONTENT_KEY,
+    ExperimentRun,
+    job_kind,
+    job_records_content,
+)
 from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR, TRAINING_REQUESTS_QUEUE, request_work
-from reef.execution.workers import ItemDeferredError
+from reef.execution.workers import ItemDeferredError, ItemFailedError
 from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
@@ -63,7 +71,6 @@ from reef.train.service.job_queue import (
     cancel_scenario_jobs,
     checkpoint_content,
     job_json,
-    job_records_content,
     resolved_job,
     scenario_jobs,
     unended_jobs,
@@ -465,7 +472,7 @@ def test_remote_artifact_checks_after_reconnect_leave_the_timeout_final(tmp_path
 
 @pytest.mark.integration
 @pytest.mark.parametrize("recreate", [False, True], ids=["lease-expiry", "reused-id"])
-@pytest.mark.parametrize("paused", ["step-1", "step-2", "records"])
+@pytest.mark.parametrize("paused", ["step-1", "step-2", "records", "before-records"])
 def test_a_stale_upload_cannot_overwrite_the_winners_checkpoints_or_records(tmp_path, monkeypatch, paused, recreate):
     queue = memory_coordination(lease_seconds=30).work_queue
     backends = registered_backends(tmp_path / "artifacts")
@@ -480,16 +487,22 @@ def test_a_stale_upload_cannot_overwrite_the_winners_checkpoints_or_records(tmp_
     paused_content = None
 
     def store_content(name, directory):
-        store(name, directory)
         nonlocal paused_content
-
-        target = "step-1" if paused == "records" else paused
-        if (name == job_records_content("j1")) == (
-            paused == "records"
-        ) and directory == tmp_path / "first" / "j1" / target:
+        records = name.endswith(":claimed-records")
+        target = "step-1" if paused.endswith("records") else paused
+        pause = records == paused.endswith("records") and directory == tmp_path / "first" / "j1" / target
+        if records:
+            (directory / "worker.txt").write_text(directory.relative_to(tmp_path).parts[0])
+        # Pause on either side of the actual store. A check after a shared write cannot undo an overwrite.
+        before = paused == "before-records"
+        if not before:
+            store(name, directory)
+        if pause:
             paused_content = name
             first_stored.set()
             assert resume_first.wait(WAIT_SECONDS)
+        if before:
+            store(name, directory)
 
     monkeypatch.setattr(backend.contents, "store", store_content)
     first = TrainingJobWorker(
@@ -539,10 +552,137 @@ def test_a_stale_upload_cannot_overwrite_the_winners_checkpoints_or_records(tmp_
         expected_parent=backend.current(),
     )
     assert (backend.materialize(snapshot).local_path / "weights.txt").read_text() == "step 1"
-    assert (backend.contents.materialize(job_records_content("j1")) / "weights.txt").read_text() == "step 1"
-    if paused != "records":
-        with pytest.raises(ArtifactError):
-            backend.contents.materialize(paused_content)
+    assert (
+        backend.contents.materialize(queue.retained_job_records("s", "j1")) / "weights.txt"
+    ).read_text() == "step 1"
+    selected = queue.retained_job_records("s", "j1")
+    assert selected != paused_content
+    with pytest.raises(ArtifactError):
+        backend.contents.materialize(paused_content)
+    deadline = time.time() + 1
+    assert discard_ended_content(queue, backends, ended_before=deadline, give_up_before=0.0) == ()
+    assert queue.maintenance.delete_final(finished_before=deadline) == 1
+    assert queue.retained_job_records("s", "j1") == selected
+    assert (backend.contents.materialize(selected) / "worker.txt").read_text() == "replacement"
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(
+    previous=st.lists(
+        st.tuples(st.sampled_from(["uploading", "stored", "absent"]), st.booleans()), min_size=1, max_size=4
+    ),
+    present=st.booleans(),
+    failed=st.booleans(),
+)
+@example(previous=[("stored", True), ("uploading", False)], present=True, failed=False)
+@example(previous=[("absent", False), ("stored", True)], present=False, failed=True)
+def test_only_the_terminal_claim_selects_records_after_retries_and_takeovers(previous, present, failed):
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        queue.max_attempts[JOBS_QUEUE] = len(previous) + 1
+        original = queue.append(queued_step())
+        uploads = {}
+        lost = []
+        for state, expires in [*previous, ("stored" if present else "absent", False)]:
+            claim = queue.take(JOBS_QUEUE, "worker", [original.kind])
+            key = str(claim.attempt_count)
+            for phase in ["uploading", "stored"] if state == "stored" else [state]:
+                uploads[key] = phase
+                queue.write_metadata(JOBS_QUEUE, "j1", RECORD_UPLOADS_KEY, dict(uploads), lease=claim)
+            if len(lost) == len(previous):
+                break
+            lost.append(claim)
+            if expires:
+                assert queue.maintenance.requeue_expired(now=queue.current_time() + 600)
+            else:
+                assert not queue.fail(JOBS_QUEUE, "j1", "worker", "retry", retryable=True, claim=claim).final
+            assert queue.retained_job_records("s", "j1") == job_records_content("j1")
+        for old in reversed(lost):
+            with pytest.raises(WorkLeaseLostError):
+                queue.finish(JOBS_QUEUE, "j1", "worker", {}, claim=old)
+        if failed:
+            assert queue.fail(JOBS_QUEUE, "j1", "worker", "failed", retryable=True, claim=claim).final
+        else:
+            queue.finish(JOBS_QUEUE, "j1", "worker", {}, claim=claim)
+        assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
+        expected = job_records_content("j1", created_sequence=original.created_sequence, attempt=len(previous) + 1)
+        assert queue.retained_job_records("s", "j1") == (expected if present else None)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("error", [ItemFailedError("records skipped"), OSError("provider unavailable")])
+def test_a_job_failing_before_record_collection_never_serves_an_older_jobs_files(tmp_path, error):
+    with isolated_worker() as (queue, component, worker, patch):
+        (tmp_path / "reason.txt").write_text("previous job")
+        worker.backends("s").contents.store(job_records_content("j1"), tmp_path)
+        queue.max_attempts[JOBS_QUEUE] = 1
+        queue.append(queued_step())
+        with patch.context() as outage:
+
+            def fail_before_collection(job):
+                # An outage can prevent a read while the queue still accepts failure writes.
+                outage.setattr(queue, "read", Mock(side_effect=OSError("no answer to read")))
+                raise error
+
+            outage.setattr(component, "submit", fail_before_collection)
+            outage.setattr(component, "job_records", Mock(side_effect=AssertionError("run may still be active")))
+            assert worker.run_once()
+        item = queue.read(JOBS_QUEUE, "j1")
+        assert item.state == "failed" and str(error) in item.error
+        assert queue.retained_job_records("s", "j1") is None
+        assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
+        assert queue.retained_job_records("s", "j1") is None
+
+
+@pytest.mark.integration
+def test_a_sweep_retries_interrupted_record_uploads_without_discarding_the_winner(tmp_path, monkeypatch):
+    queue = memory_coordination(lease_seconds=30).work_queue
+    backends = registered_backends(tmp_path / "artifacts")
+    contents = backends("s").contents
+    original = queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    first = queue.take(JOBS_QUEUE, "worker", [original.kind])
+    stale = job_records_content("j1", created_sequence=original.created_sequence, attempt=1)
+    queue.write_metadata(JOBS_QUEUE, "j1", RECORD_UPLOADS_KEY, {"1": "uploading"}, lease=first)
+    files = tmp_path / "stale"
+    files.mkdir()
+    contents.store(stale, files)
+    # The first worker dies between the store and its acknowledgement.
+    assert queue.maintenance.requeue_expired(now=time.time() + 60)
+    worker = TrainingJobWorker(
+        StepComponent(tmp_path / "jobs"),
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
+        backends,
+        checks=ACCEPT_ALL,
+        worker_id="worker",
+    )
+    try:
+        assert worker.run_once()
+    finally:
+        worker.stop()
+    selected = queue.retained_job_records("s", "j1")
+    assert selected and selected != stale
+    # Never discard the winner even when checkpoint metadata also names it.
+    checkpoints = queue.read(JOBS_QUEUE, "j1").metadata[STORED_CONTENT_KEY]
+    queue.write_metadata(JOBS_QUEUE, "j1", STORED_CONTENT_KEY, [*checkpoints, selected])
+    discarded = []
+    discard = contents.discard
+
+    def fail_once(name):
+        discarded.append(name)
+        if name == stale and discarded.count(name) == 1:
+            raise OSError("storage unavailable")
+        discard(name)
+
+    monkeypatch.setattr(contents, "discard", fail_once)
+    deadline = time.time() + 1
+    assert discard_ended_content(queue, backends, ended_before=deadline, give_up_before=0) == ("j1",)
+    assert discard_ended_content(queue, backends, ended_before=deadline, give_up_before=0) == ()
+    assert discarded.count(stale) == 2 and selected not in discarded
+    with pytest.raises(ArtifactError):
+        contents.materialize(stale)
+    assert (contents.materialize(selected) / "weights.txt").read_text() == "step 1"
 
 
 @pytest.mark.integration
@@ -598,7 +738,7 @@ def test_resume_a_legacy_checkpoint_publish_then_sweep_only_uncommitted_files(tm
     with pytest.raises(ArtifactError):
         backend.contents.materialize(second_entry["content"])
     assert (backend.materialize(snapshot).local_path / "weights.txt").read_text() == "legacy step 1"
-    assert backend.contents.materialize(job_records_content("j1")).is_dir()
+    assert backend.contents.materialize(queue.retained_job_records("s", "j1")).is_dir()
     worker.stop()
 
 
@@ -736,7 +876,7 @@ def test_the_run_directory_decides_which_resources_survive_takeover(tmp_path, mo
             item = queue.read(JOBS_QUEUE, "j1")
             assert item.state == "finished" and [cp["step"] for cp in item.progress] == [1, 2]
             assert (
-                backends("s").contents.materialize(job_records_content("j1")) / "weights.txt"
+                backends("s").contents.materialize(queue.retained_job_records("s", "j1")) / "weights.txt"
             ).read_text() == "step 1"
     finally:
         first.release.set()
@@ -933,7 +1073,7 @@ def test_reentrant_cleanup_delays_release_but_cannot_consume_the_next_jobs_resou
         worker.check_lost_runs()
         assert released == ["j1"] * 3
         assert [row["state"] for row in scenario_jobs(queue, "s")] == ["failed", "finished"]
-        assert worker.backends("s").contents.materialize(job_records_content("j2")).is_dir()
+        assert worker.backends("s").contents.materialize(queue.retained_job_records("s", "j2")).is_dir()
 
 
 @pytest.mark.property
@@ -1034,7 +1174,7 @@ def test_cancel_before_claim_and_during_record_storage_then_close_once():
 
         def store_and_cancel(name, directory):
             store(name, directory)
-            if name == job_records_content("j1"):
+            if name == upload:
                 queue.cancel(JOBS_QUEUE, "j1", "cancelled")
 
         monkeypatch.setattr(backend.contents, "store", store_and_cancel)
@@ -1045,11 +1185,12 @@ def test_cancel_before_claim_and_during_record_storage_then_close_once():
         assert view.status("waiting").state == "failed" and view.status("waiting").error == "cancelled"
 
         assert not worker.run_once()
-        queue.append(queued_step())
+        original = queue.append(queued_step())
+        upload = job_records_content("j1", created_sequence=original.created_sequence, attempt=1)
         assert worker.run_once()
         assert queue.read(JOBS_QUEUE, "j1").error == "cancelled"
         with pytest.raises(ArtifactError):
-            backend.contents.materialize(job_records_content("j1"))
+            backend.contents.materialize(upload)
     assert component.closed_count == 1
 
 
@@ -1091,7 +1232,7 @@ def test_checkpoint_refusal_keeps_the_admitted_prefix_and_records_through_releas
             backends("s").contents.materialize(
                 checkpoint_content("j1", 2, attempt=item.attempt_count, created_sequence=item.created_sequence)
             )
-        records = backends("s").contents.materialize(job_records_content("j1"))
+        records = backends("s").contents.materialize(queue.retained_job_records("s", "j1"))
         assert (records / "weights.txt").read_text() == "step 1"
 
         # Cleanup is idempotent once it succeeds, even as idle polls keep running.
@@ -1133,7 +1274,7 @@ def test_archive_blocks_the_next_check_while_old_records_remain_readable(tmp_pat
     assert {"phase": "proposing"} in seen
     # The ended job reports no progress, and its record files are stored content.
     assert view.job_progress("j1") is None
-    records = backends("s").contents.materialize(job_records_content("j1"))
+    records = backends("s").contents.materialize(queue.retained_job_records("s", "j1"))
     assert (records / "weights.txt").read_text() == "step 1"
 
     # A deleted scenario: control only asks, however long the training service was away.
@@ -1157,7 +1298,9 @@ def test_archive_blocks_the_next_check_while_old_records_remain_readable(tmp_pat
     other.run_taken(successor)
     view.submit(job("next"))
     assert queue.read(JOBS_QUEUE, "next").state == "queued"
-    assert (backends("s").contents.materialize(job_records_content("j1")) / "weights.txt").read_text() == "step 1"
+    assert (
+        backends("s").contents.materialize(queue.retained_job_records("s", "j1")) / "weights.txt"
+    ).read_text() == "step 1"
     worker.stop()
 
 
@@ -1247,7 +1390,9 @@ def test_content_cleanup_honors_explicit_holds_and_keeps_each_jobs_records(worke
             backend.contents.materialize(name)
 
     for job_id in ("j1", "j2"):
-        assert (backend.contents.materialize(job_records_content(job_id)) / "weights.txt").read_text() == "step 1"
+        assert (
+            backend.contents.materialize(queue.retained_job_records("s", job_id)) / "weights.txt"
+        ).read_text() == "step 1"
 
 
 @pytest.mark.integration

@@ -6,6 +6,7 @@ The services of a deployment hand work to each other through these tables:
 - ``control_lease`` holds the control lease (``reef.storage.coordination.control_lease``);
 - ``work_item`` holds the work queues (``reef.storage.coordination.work_queue``). In PostgreSQL the view
   ``reef_queue_backlog_v1`` counts their open items (``backlog_view_query``);
+- ``job_record_selection`` keeps the winning training records for the lifetime of the scenario history;
 - ``coordination_sequence`` holds the two change counters of ``reef.storage.sql.coordination.database``.
 """
 
@@ -59,6 +60,7 @@ class CoordinationTables:
     work_log: Table
     work_request: Table
     work_signing_key: Table
+    job_record_selection: Table
 
 
 #: The indexes of ``work_item`` that a database of an earlier Reef can lack (``CoordinationDatabase.create``).
@@ -292,6 +294,15 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("id", Integer, primary_key=True),
         Column("secret", String(64), nullable=False),
     )
+    # A retained step still names its training job after queue retention has removed the work item.
+    job_record_selection = Table(
+        "job_record_selection",
+        metadata,
+        Column("scenario", Text, nullable=False),
+        Column("job_id", Text, nullable=False),
+        Column("content", Text, nullable=True),
+        PrimaryKeyConstraint("scenario", "job_id"),
+    )
     return CoordinationTables(
         sequence,
         served_model,
@@ -305,6 +316,7 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         work_log,
         work_request,
         work_signing_key,
+        job_record_selection,
     )
 
 
