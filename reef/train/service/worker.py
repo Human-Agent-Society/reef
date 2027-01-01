@@ -84,7 +84,6 @@ from typing import cast
 from reef.artifact.artifact import ArtifactError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
-from reef.core.errors import InternalError
 from reef.core.work.jobs import ArchiveCheckPayload, CheckResult, JobCheckPayload, JobResult, StoredCheckpoint
 from reef.core.work.queue import FINAL_STATES, WorkItem
 from reef.core.work.training import (
@@ -106,6 +105,7 @@ from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import TrainingComponent
+from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
     UNASKED_CHECK_ERROR,
@@ -173,9 +173,16 @@ class TrainingJobWorker(QueueWorker):
         self.local_artifact_dir = local_artifact_dir
 
     def start(self) -> None:
-        """Start the component's jobs in this process (``TrainingComponent.start_jobs``), then the worker."""
+        """Start the component's jobs in this process (``TrainingComponent.start_jobs``), then the worker.
+
+        A ``LocalJobComponent`` starts with ``resume_existing=False``: the jobs queue decides which worker runs each
+        job, and ``submit`` continues a job that another process left unended.
+        """
         if self.thread is None:
-            self.component.start_jobs()
+            if isinstance(self.component, LocalJobComponent):
+                self.component.start_jobs(resume_existing=False)
+            else:
+                self.component.start_jobs()
         super().start()
 
     def stop(self) -> None:
@@ -293,34 +300,34 @@ class TrainingJobWorker(QueueWorker):
                 for checkpoint in status.checkpoints:
                     if checkpoint.step in reported:
                         continue
-                    if checkpoint.artifact_path is None:
-                        raise InternalError(
-                            f"the {self.component.facts.name} training component reported a checkpoint with no directory"
+                    with self.component.upload_checkpoint_dir(checkpoint) as artifact_dir:
+                        try:
+                            self.checks.validate(job.scenario, job.component, artifact_dir)
+                        except (ValueError, ReefError) as exc:
+                            with self.queue.locked_item(JOBS_QUEUE, item.id) as current:
+                                self.check_job_claim(item, current)
+                                self.component.cancel(job.job_id)
+                            # A person reads the records of a refused job first.
+                            self.store_records(item, job)
+                            raise ItemFailedError(
+                                f"the scenario's check refused checkpoint {checkpoint.step} of job {job.job_id}: {exc}"
+                            ) from exc
+                        content = checkpoint_content(
+                            item.id,
+                            checkpoint.step,
+                            attempt=item.attempt_count,
+                            created_sequence=item.created_sequence,
                         )
-                    try:
-                        self.checks.validate(job.scenario, job.component, Path(checkpoint.artifact_path))
-                    except (ValueError, ReefError) as exc:
-                        with self.queue.locked_item(JOBS_QUEUE, item.id) as current:
-                            self.check_job_claim(item, current)
-                            self.component.cancel(job.job_id)
-                        # A person reads the records of a refused job first.
-                        self.store_records(item, job)
-                        raise ItemFailedError(
-                            f"the scenario's check refused checkpoint {checkpoint.step} of job {job.job_id}: {exc}"
-                        ) from exc
-                    content = checkpoint_content(
-                        item.id, checkpoint.step, attempt=item.attempt_count, created_sequence=item.created_sequence
-                    )
-                    stored_names.append(content)
-                    self.queue.write_metadata(
-                        JOBS_QUEUE,
-                        item.id,
-                        STORED_CONTENT_KEY,
-                        cast(JsonValue, list(stored_names)),
-                        lease=item,
-                    )
-                    backend = self.backends(job.scenario)
-                    self.store_content(item, content, Path(checkpoint.artifact_path))
+                        stored_names.append(content)
+                        self.queue.write_metadata(
+                            JOBS_QUEUE,
+                            item.id,
+                            STORED_CONTENT_KEY,
+                            cast(JsonValue, list(stored_names)),
+                            lease=item,
+                        )
+                        backend = self.backends(job.scenario)
+                        self.store_content(item, content, artifact_dir)
                     stored = replace(
                         checkpoint,
                         artifact_path=None,

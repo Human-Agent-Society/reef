@@ -6782,3 +6782,183 @@ def test_task_reclamation_dates_inactivity_from_the_last_reference(owner, age, t
         assert collect(100 + age + ttl) == 0
         assert collect(100 + age + 2 * ttl) == 1
         assert not files.contains(partition, digest, "task")
+
+
+def test_pruning_with_lifecycle_clears_cascaded_parent_count_after_concurrent_purge(store, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    parent, (child_inactive, child_live) = shared_parent_and_children(2, "p" * 4000)
+    first_live = inference_record("first-live", "f" * 500)
+    survivor = inference_record("survivor", "s" * 100)
+    # Put ``first_live`` before ``child_live`` so page 1 evicts ``first_live`` before ``child_inactive`` is purged.
+    store.create("acme", [parent, child_inactive, first_live, child_live, survivor])
+    store.deleted_items.lifecycle = Policy()
+    store.deleted_items.lifecycle.archive("acme", [child_inactive.item_id])
+
+    with store.transaction(read_only=True) as connection:
+        items, nodes = store.items_table, store.nodes_table
+        sizes_by_id = {
+            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+            for row in connection.execute(
+                select(
+                    items.c.item_id,
+                    func.length(items.c.content_json).label("row_bytes"),
+                    nodes.c.body_bytes.label("node_bytes"),
+                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+            ).mappings()
+        }
+
+    original_evict = store.record_retention.evict_records
+    purged_child = False
+
+    def evict_then_purge_inactive_child(owner, rows):
+        nonlocal purged_child
+        result = original_evict(owner, rows)
+        if not purged_child:
+            purged_child = True
+            assert store.deleted_items.purge("acme", child_inactive.item_id) is True
+        return result
+
+    monkeypatch.setattr(store.record_retention, "evict_records", evict_then_purge_inactive_child)
+    max_bytes = sizes_by_id[survivor.item_id]
+    # ``parent`` starts with one inactive child (``child_inactive``) and one live child (``child_live``).
+    # After ``first_live`` is evicted, purging ``child_inactive`` drops ``parent.record_count`` to 1 while
+    # ``data_deleted_item`` is empty; ``parent`` must not be wrongly promoted into ``inactive_only_bytes``.
+    evicted = store.record_retention.prune(max_bytes)
+
+    assert purged_child is True
+    assert evicted == 3
+    assert store.record_retention.held_bytes() == max_bytes
+    assert store.record_retention.prune(max_bytes) == 0
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [survivor.item_id]
+
+
+def test_pruning_with_lifecycle_drops_credit_after_concurrent_restore(store, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    restored = inference_record("restored", "r" * 4000)
+    first_live = inference_record("first-live", "f" * 500)
+    second_live = inference_record("second-live", "m" * 500)
+    survivor = inference_record("survivor", "s" * 100)
+    store.create("acme", [restored, first_live, second_live, survivor])
+    store.deleted_items.lifecycle = Policy()
+    store.deleted_items.lifecycle.archive("acme", [restored.item_id])
+
+    with store.transaction(read_only=True) as connection:
+        items, nodes = store.items_table, store.nodes_table
+        sizes_by_id = {
+            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+            for row in connection.execute(
+                select(
+                    items.c.item_id,
+                    func.length(items.c.content_json).label("row_bytes"),
+                    nodes.c.body_bytes.label("node_bytes"),
+                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+            ).mappings()
+        }
+
+    original_evict = store.record_retention.evict_records
+    did_restore = False
+
+    def evict_then_restore(owner, rows):
+        nonlocal did_restore
+        result = original_evict(owner, rows)
+        if not did_restore:
+            did_restore = True
+            store.deleted_items.restore("acme", [restored.item_id])
+        return result
+
+    monkeypatch.setattr(store.record_retention, "evict_records", evict_then_restore)
+    max_bytes = sizes_by_id[survivor.item_id]
+    store.record_retention.prune(max_bytes)
+
+    assert did_restore is True
+    assert store.record_retention.held_bytes() <= max_bytes
+    assert store.record_retention.prune(max_bytes) == 0
+
+
+def test_pruning_with_lifecycle_reconciles_external_sqlite_restore(tmp_path, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    data_dir = tmp_path / "data"
+    with (
+        closing(task_files),
+        closing(SQLiteDataStore(data_dir, task_files)) as store,
+        closing(SQLiteDataStore(data_dir, task_files)) as other,
+    ):
+
+        class Policy(ItemLifecycle):
+            """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+            def archive(self, owner, item_ids):
+                return store.deactivate_many(owner, item_ids)
+
+            def purge_at(self, item):
+                return None
+
+        restored = inference_record("restored", "r" * 4000)
+        first_live = inference_record("first-live", "f" * 500)
+        second_live = inference_record("second-live", "m" * 500)
+        survivor = inference_record("survivor", "s" * 100)
+        store.create("acme", [restored, first_live, second_live, survivor])
+        store.deleted_items.lifecycle = Policy()
+        store.deleted_items.lifecycle.archive("acme", [restored.item_id])
+
+        with store.transaction(read_only=True) as connection:
+            items, nodes = store.items_table, store.nodes_table
+            sizes_by_id = {
+                row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+                for row in connection.execute(
+                    select(
+                        items.c.item_id,
+                        func.length(items.c.content_json).label("row_bytes"),
+                        nodes.c.body_bytes.label("node_bytes"),
+                    ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+                ).mappings()
+            }
+
+        original_evict = store.record_retention.evict_records
+        did_restore = False
+
+        def evict_then_restore_externally(owner, rows):
+            nonlocal did_restore
+            result = original_evict(owner, rows)
+            if not did_restore:
+                did_restore = True
+                other.deleted_items.restore("acme", [restored.item_id])
+            return result
+
+        monkeypatch.setattr(store.record_retention, "evict_records", evict_then_restore_externally)
+        max_bytes = sizes_by_id[survivor.item_id]
+        store.record_retention.prune(max_bytes)
+
+        assert did_restore is True
+        assert store.record_retention.held_bytes() <= max_bytes
+        assert store.record_retention.prune(max_bytes) == 0

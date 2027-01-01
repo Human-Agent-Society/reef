@@ -7,6 +7,7 @@ harness is installed on its own into reef-eval's environment.
 from __future__ import annotations
 
 import ast
+import math
 import re
 
 #: The most bits of an integer power: a larger one has no value here.
@@ -62,7 +63,8 @@ def _latex_to_float(expression: str) -> float | None:
         text = re.sub(r"([\dP)])\s*([Ps(])", r"\1*\2", text)
     try:
         value = arithmetic_value(ast.parse(text, mode="eval").body)
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else None
     except Exception:
         return None
 

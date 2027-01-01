@@ -82,7 +82,7 @@ from reef.train.harness_backend.multimodal import MultimodalSettings
 from reef.train.harness_backend.records import JobRecord
 from reef.train.harness_backend.settings import HarnessDeploymentSettings, HarnessJobSettings, plugin_name
 from reef.train.harness_backend.state import HarnessState
-from reef.train.local_jobs import JOB_FILE, LocalJobComponent
+from reef.train.local_jobs import JOB_FILE, LocalJobComponent, resolve_checkpoint_path
 
 #: The backend's history and job records under the state directory of a scenario component.
 HISTORY_DIR = "history"
@@ -528,9 +528,16 @@ class HarnessTrainingComponent(LocalJobComponent):
         if checkpoint is None:
             return outcome["metrics"]
         if not self.saved(directory):
+            path = resolve_checkpoint_path(
+                checkpoint["path"],
+                directory,
+                recorded_directory=checkpoint.get("directory"),
+            )
+            if not Path(path).exists() and (directory / TREE_DIR).is_dir():
+                path = str(directory / TREE_DIR)
             self.save_checkpoint(
                 directory,
-                SavedCheckpoint(0, checkpoint["path"], checkpoint["path"], outcome["metrics"]),
+                SavedCheckpoint(0, path, path, outcome["metrics"]),
             )
         return {}
 
@@ -612,7 +619,7 @@ class HarnessTrainingComponent(LocalJobComponent):
             shutil.rmtree(kept, ignore_errors=True)
             shutil.copytree(result.artifact.local_path, kept)
             backend.discard_kept_tree()
-            checkpoint = {"path": str(kept)}
+            checkpoint = {"path": str(kept), "directory": str(directory)}
         return {
             "steps": ended_jobs + 1,
             "harness": dict(result.state),
