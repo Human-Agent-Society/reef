@@ -304,6 +304,8 @@ Train once on what the person asked for; the item ID is the request ID, and the 
        control's snapshot. Each entry gives the source ``kind`` (set or benchmark), its ``name``, optional set ``scenario`` and ``repeat`` (``TrainingSource``, left out when 1) and non-empty ``positions`` (distinct zero-based indices in ``samples``). ``positions`` holds only the members that train, so a source with a ``repeat`` below 1 lists that share. Sources can overlap. Missing on old requests.
    ``extra_positions`` : list of integer
        the distinct zero-based indices in ``samples`` of the members that train one time more than the integer part of their source's ``repeat``. Left out when empty.
+   ``selection_digest`` : string
+       the SHA-256 of the admitted listing, trainer and repeats. Control alone sets it. Omitted on older requests and requests without samples.
    ``train_from`` : string
        the non-empty ID of the artifact that the request's job starts from. Left out when null; when it is missing, the job starts from the scenario's training start.
    ``component`` : string
@@ -387,6 +389,7 @@ Run one training job on the named training component, and record each checkpoint
 Metadata keys:
 
 - ``stored_content``: A list of strings: the names of the content that the training worker stored, or was about to store, for the job's checkpoints. The worker and control's sweep of ended jobs read it.
+- ``record_uploads``: An object mapping attempt numbers to uploading, stored or absent. Training registers each upload before storing it. The terminal claim selects the stored records or explicit absence. Control discards unselected uploads when the job expires.
 - ``progress``: An object or null: what the training component reports about the running job (TrainingComponent.job_progress). The training worker writes it; control reads it as the progress of the running harness step.
 - ``experiment``: An object {tracker, project, entity, run_id, url}: the experiment run that records the job. Control writes it when its tracker records a commit of the job; the job listing reads it.
 - ``failed_metrics``: An object: the metrics that the training component reported for a failed job, since a failed item has no result. Control reads them with the job's status.

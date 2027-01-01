@@ -9,13 +9,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from tests.support.hugging_face_hub import COMMIT
-from tests.support.scenario_roots import refusal
-from tests.support.spindle import BASE
-from tests.support.spindle import MODEL as SPINDLE_MODEL
-from tests.support.spindle import SPINDLE, Exporter, SpindleClient
-from tests.support.spindle import settings as spindle_settings
-from tests.support.tinker_client import MODEL, RemoteClient
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -33,6 +26,12 @@ from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerDeployment
 from reef.train.tinker_backend.parameters import TinkerJobDefaults, tinker_parameters_schema
 from reef.train.tinker_backend.settings import TinkerSettings
+from tests.support.hugging_face_hub import COMMIT
+from tests.support.scenario_roots import refusal
+from tests.support.spindle import BASE, SPINDLE, Exporter, SpindleClient
+from tests.support.spindle import MODEL as SPINDLE_MODEL
+from tests.support.spindle import settings as spindle_settings
+from tests.support.tinker_client import MODEL, RemoteClient
 
 ITEM = RootSource("item", item="upload-1", uri="file:///upload/", version="")
 #: The job defaults of a deployment that sets none of them: the defaults of ``TinkerServiceSettings``.

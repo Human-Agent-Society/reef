@@ -15,15 +15,6 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import (
-    PI_FAKE,
-    build_harness_backend,
-    changed_rules,
-    harness_jobs,
-    make_pi_binary,
-    rebuilt_live,
-)
-from tests.support.harness_service import backend_step
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxUnavailableError
@@ -43,6 +34,15 @@ from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
 from reef.train.types.results import TrainingCommit
+from tests.support.harness_jobs import (
+    PI_FAKE,
+    build_harness_backend,
+    changed_rules,
+    harness_jobs,
+    make_pi_binary,
+    rebuilt_live,
+)
+from tests.support.harness_service import backend_step
 
 PI_PIN = "@earendil-works/pi-coding-agent@0.84.2"
 
@@ -287,12 +287,25 @@ def test_backend_construction_surfaces_vendor_failures_once(monkeypatch, tmp_pat
     if script is not None:
         assert log.read_text().splitlines() == [f"install --prefix {tmp_path / 'install/pi'} {PI_PIN}"]
 
+    # Repair the same prefix and start twice. Only the first construction after repair installs.
+    prefix = tmp_path / "install/pi"
+    recovered = tmp_path / "recovered"
+    _npm_shim(tmp_path, recovered, installs=prefix / "node_modules/.bin/pi")
+    monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.defpath}")
+    _backend(tmp_path, None).close()
+    _backend(tmp_path, None).close()
+    assert recovered.read_text().splitlines() == ["install", "--prefix", str(prefix), PI_PIN]
+
 
 @pytest.mark.integration
 def test_pinned_binary_is_probed_offline_with_disposable_state(monkeypatch, tmp_path, on_path) -> None:
     monkeypatch.setenv("PI_SKIP_VERSION_CHECK", "0")
     monkeypatch.setenv("PI_OFFLINE", "0")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    prior = tmp_path / "live-agent"
+    prior.mkdir()
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(prior))
+    probes = tmp_path / "probes"
     scratch = tmp_path / "tmp"
     scratch.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
@@ -300,11 +313,17 @@ def test_pinned_binary_is_probed_offline_with_disposable_state(monkeypatch, tmp_
     binary = _write_executable(
         prefix / "node_modules/.bin/pi",
         '#!/bin/sh\n[ "$PI_SKIP_VERSION_CHECK" = 1 ] && [ "$PI_OFFLINE" = 1 ] || exit 1\n'
-        'state="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"\nmkdir -p "$state" && touch "$state/probed" && echo 0.84.2\n',
+        'state="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"\n'
+        f'echo "$state" >> "{probes}"\n'
+        'mkdir -p "$state" && touch "$state/probed" && echo 0.84.2\n',
     )
     log = tmp_path / "npm.log"
     on_path(_npm_shim(tmp_path, log))
     assert resolve_binary(get_adapter("pi"), prefix=prefix) == str(binary)
+    assert resolve_binary(get_adapter("pi"), prefix=prefix) == str(binary)
+    first, second = map(Path, probes.read_text().splitlines())
+    assert first != second and all(p.is_relative_to(scratch) and not p.exists() for p in (first, second))
+    assert not list(prior.iterdir()) and os.environ["PI_CODING_AGENT_DIR"] == str(prior)
     assert not log.exists() and not (tmp_path / "home" / ".pi").exists()
     assert list(scratch.iterdir()) == []
 

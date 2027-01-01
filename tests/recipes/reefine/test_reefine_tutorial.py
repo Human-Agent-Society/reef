@@ -16,12 +16,12 @@ from types import ModuleType
 
 import pytest
 import yaml
-from tests.support.config_helpers import load_deployment
 
 from reef.config.parsing import service_config_from_mapping
 from reef.control.ingest import training_request_refusal
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.train.harness_backend.methods.reefine import answer as reefine_answer
+from tests.support.config_helpers import load_deployment
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TUTORIAL = REPO_ROOT / "recipes" / "beta" / "reefine" / "examples"

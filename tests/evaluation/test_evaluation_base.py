@@ -11,6 +11,8 @@ from itertools import product
 from typing import Any, cast
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
@@ -75,23 +77,52 @@ def policy_of(evaluation: Evaluation, evaluator: ScoresOnRequest) -> EvaluationP
     return EvaluationPolicy(cast(HarnessCandidateEvaluator, evaluator), evaluation)
 
 
-@pytest.mark.unit
-def test_every_class_that_reef_has_is_an_evaluation_and_decides_by_accepts() -> None:
-    high, low = scores(1.0, 0.5), scores(0.0, 0.5)
-    # The rules of a weight recipe.
-    assert (AlwaysActivate.sides, NeverActivate.sides, EvaluatedActivation.sides) == ((), (), ("candidate",))
-    assert AlwaysActivate().accepts(VersionScores()) and not NeverActivate().accepts(VersionScores())
-    assert EvaluatedActivation(0.7).accepts(VersionScores(high)) and not EvaluatedActivation(0.8).accepts(
-        VersionScores(high)
-    )
-    # The policies of a harness recipe. A policy needs its evaluator only to run the tasks, not to decide.
-    assert (NoEvaluationPolicy.sides, FloorPolicy.sides, ComparePolicy.sides) == ((), ("candidate",), EVALUATION_SIDES)
+@pytest.mark.property
+@settings(max_examples=35)
+@given(st.lists(st.tuples(st.integers(0, 4), st.integers(0, 4)), min_size=1, max_size=12), st.integers(1, 10))
+@example([(4, 0), (2, 2)], 7)
+@example([(4, 0), (2, 2)], 5)
+@example([(4, 0), (2, 2)], 8)
+@example([(0, 4), (2, 2)], 5)
+@example([(4, 0), (0, 1), (0, 1)], 5)
+def test_recipes_and_harness_decide_from_the_requested_scores(pairs: list[tuple[int, int]], tenths: int) -> None:
+    candidate = UpdateCandidate("candidate-1")
+    proposed = scores(*(a / 4 for a, _ in pairs))
+    current = scores(*(b / 4 for _, b in pairs))
+    versions = VersionScores(proposed, current)
+    left = sum(a for a, _ in pairs)
+    right = sum(b for _, b in pairs)
+    # A majority can disagree with the mean if a single large win outweighs several losses.
+    majority = sum(a > b for a, b in pairs) > sum(a < b for a, b in pairs)
     nothing = cast(HarnessCandidateEvaluator, None)
+    threshold = tenths / 10
+    meets = 10 * left >= tenths * 4 * len(pairs)
+    assert EvaluatedActivation(threshold).accepts(versions) == meets
+    assert FloorPolicy(nothing, floor_score=threshold).accepts(versions) == all(10 * a >= 4 * tenths for a, _ in pairs)
+    assert ComparePolicy(nothing).accepts(versions) == majority
+    assert ComparePolicy(nothing, statistic="mean").accepts(versions) == (left > right)
+    assert (NoEvaluationPolicy.sides, FloorPolicy.sides, ComparePolicy.sides) == ((), ("candidate",), EVALUATION_SIDES)
     assert NoEvaluationPolicy().accepts(VersionScores())
-    assert FloorPolicy(nothing, floor_score=0.5).accepts(VersionScores(high))
-    assert not FloorPolicy(nothing, floor_score=0.5).accepts(VersionScores(low))
-    assert ComparePolicy(nothing).accepts(VersionScores(high, low))
-    assert not ComparePolicy(nothing).accepts(VersionScores(low, high))
+
+    for rule, policy, sides, expected in (
+        (AlwaysActivate(), "none", (), True),
+        (NeverActivate(), "none", (), False),
+        (EvaluatedActivation(threshold), "floor", ("candidate",), meets),
+        (EveryVersion(), "none", (), True),
+        (HalfOrMore(), "floor", ("candidate",), left >= 2 * len(pairs)),
+        (BetterMean(), "compare", EVALUATION_SIDES, left > right),
+    ):
+        evaluator = ScoresOnRequest(proposed, current)
+        assert rule.sides == sides
+        decision = policy_of(rule, evaluator).evaluate_and_decide(candidate)
+        assert (decision.selected, decision.policy, evaluator.asked) == (expected, policy, [sides] if sides else [])
+        name = type(rule).__name__
+        verb = "accepted" if expected else "did not accept"
+        assert decision.reason == f"{name} {verb} the candidate"
+        assert decision.metrics == {"evaluation_class": name}
+        if sides:
+            unscored = policy_of(rule, evaluator).decide(candidate, EvaluationResult("fixed", "1", {}))
+            assert (unscored.selected, unscored.reason) == (False, "no evaluation task was scored")
 
 
 @pytest.mark.property
@@ -109,35 +140,6 @@ def test_the_sides_of_a_class_are_a_start_of_candidate_then_current() -> None:
 
             def accepts(self, scores: VersionScores) -> bool:
                 return True
-
-
-@pytest.mark.unit
-def test_the_same_evaluation_class_decides_for_a_harness_recipe() -> None:
-    candidate = UpdateCandidate("candidate-1")
-    high, low = scores(1.0, 0.5), scores(0.0, 0.5)
-
-    # Without sides, no task runs, and the tree is kept.
-    evaluator = ScoresOnRequest(low, high)
-    kept = policy_of(EveryVersion(), evaluator).evaluate_and_decide(candidate)
-    assert (kept.selected, kept.policy, evaluator.asked) == (True, "none", [])
-
-    # The job runs exactly the sides that the class names, and the class decides from their scores.
-    evaluator = ScoresOnRequest(high, low)
-    decision = policy_of(HalfOrMore(), evaluator).evaluate_and_decide(candidate)
-    assert (decision.selected, decision.policy, evaluator.asked) == (True, "floor", [("candidate",)])
-    assert (decision.reason, decision.metrics) == (
-        "HalfOrMore accepted the candidate",
-        {"evaluation_class": "HalfOrMore"},
-    )
-    evaluator = ScoresOnRequest(high, low)
-    decision = policy_of(BetterMean(), evaluator).evaluate_and_decide(candidate)
-    assert (decision.selected, decision.policy, evaluator.asked) == (True, "compare", [EVALUATION_SIDES])
-    refused = policy_of(BetterMean(), ScoresOnRequest(low, high)).evaluate_and_decide(candidate)
-    assert (refused.selected, refused.reason) == (False, "BetterMean did not accept the candidate")
-
-    # A class that reads scores keeps nothing when no task was scored.
-    unscored = policy_of(HalfOrMore(), evaluator).decide(candidate, EvaluationResult("fixed", "1", {}))
-    assert (unscored.selected, unscored.reason) == (False, "no evaluation task was scored")
 
 
 def one_task(*values: float | None) -> RolloutScores:

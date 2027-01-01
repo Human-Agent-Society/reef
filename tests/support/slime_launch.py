@@ -5,11 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from tests.support.objectives import SLIME_ALGORITHMS
-
 from reef.config.parsing import service_config_from_mapping
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES
+from tests.support.objectives import SLIME_ALGORITHMS
 
 #: The model of a scenario, which the tests hand the Slime component factory.
 MODEL = "/models/demo"

@@ -29,7 +29,13 @@ from torch_memory_saver import torch_memory_saver
 
 from reef.storage.durable_files import mkdir_durable
 from reef.train.slime_backend.objectives.distill.teacher import TeacherWeights
-from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, check_step_counts, rank_step_counts
+from reef.train.slime_backend.reef_adapters.batches import (
+    WORKER_SWITCH_KEY,
+    check_step_counts,
+    rank_reward_rows,
+    rank_step_counts,
+    trained_reward_metrics,
+)
 from reef.train.slime_backend.reef_adapters.megatron.attention_backend import (
     installed_flash_attn_4_version,
     installed_flash_attn_version,
@@ -186,15 +192,19 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         counts = rank_step_counts(
             loss_token_counts, rollout_data["micro_batch_indices"], rollout_data["num_microbatches"]
         )
-        summed = torch.tensor(counts, dtype=torch.long, device=loss_masks[0].device)
+        # Use the existing collective. A split rollout can contribute segments on several ranks.
+        reward_rows = rank_reward_rows(rollout_data, loss_token_counts) if "raw_reward" in rollout_data else []
+        summed = torch.tensor(counts + reward_rows, dtype=torch.long, device=loss_masks[0].device)
         torch.distributed.all_reduce(summed, group=mpu.get_data_parallel_group())
-        step_counts = summed.tolist()
+        reduced = summed.tolist()
+        step_counts = reduced[: len(counts)]
         check_step_counts(step_counts, rollout_data["global_batch_sizes"])
         # The first of each step's three counts is its samples.
         planned = sum(step_counts[0::3])
         if "raw_reward" not in rollout_data:
             return
         converted = len(rollout_data["raw_reward"])
+        record_worker_metrics(trained_reward_metrics(reduced[len(counts) :], rollout_data["raw_reward"], planned))
         rollout_data[DROPPED_SAMPLES_KEY] = torch.tensor(float(converted - planned))
         if planned < converted and torch.distributed.get_rank() == 0:
             logger.warning(

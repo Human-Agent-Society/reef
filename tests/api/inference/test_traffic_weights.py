@@ -16,10 +16,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
-from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import create_app
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
@@ -31,6 +27,10 @@ from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import full_weight_name
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.serving import wait_for_serving
 
 HEADERS = {"x-reef-scenario": "math"}
 #: The model name of each row of the retry tests, by (engine, artifact): the full-weight name of the runtime load that
@@ -86,7 +86,16 @@ def test_every_two_artifact_split_gives_each_artifact_its_exact_range_in_id_orde
         other = BUCKET_COUNT - weight
         for mapping in ({"a": weight, "b": other}, {"b": other, "a": weight}):
             split = TrafficWeights.from_json(mapping)
-            assert [split.artifact_for(i) for i in range(BUCKET_COUNT)] == ["a"] * weight + ["b"] * other
+            # Editing a client's map after validation cannot change an already published assignment.
+            # Refining b into adjacent buckets for b and c must leave every assignment to a intact.
+            mapping.update(b=other // 2, c=other - other // 2)
+            refined = TrafficWeights.from_json(mapping)
+            before = [split.artifact_for(i) for i in range(BUCKET_COUNT)]
+            after = [refined.artifact_for(i) for i in range(BUCKET_COUNT)]
+            assert before == ["a"] * weight + ["b"] * other
+            assert Counter(after) == Counter(mapping)
+            assert ["b" if name == "c" else name for name in after] == before
+            assert after == sorted(after)
 
 
 @pytest.mark.property

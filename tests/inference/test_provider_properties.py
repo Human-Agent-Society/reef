@@ -11,8 +11,6 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.chat_backend import BODIES, ChatBackend, chunk
-from tests.support.replica import SCENARIO, replica_client
 
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.inference import dialects
@@ -21,42 +19,60 @@ from reef.inference.api.streaming import frame_for_codex_from_payload
 from reef.inference.chat_streaming import sse_frame, stored_stream_events, stream_error_frame
 from reef.inference.http import HttpInferenceHandler, error_text
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
+from tests.support.chat_backend import BODIES, ChatBackend, chunk
+from tests.support.replica import SCENARIO, replica_client
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 TEXT = st.text(max_size=32)
 DONE = b"data: [DONE]\n\n"
 
 
-# Fixes: dc04cc7ee, e82e0efd0
-@given(st.integers(400, 499), TEXT, st.sampled_from(["GZIP", " deflate ", None]))
-def test_stream_refusals_preserve_the_provider_status_and_message(status, message, encoding):
+# Fixes: dc04cc7ee, e82e0efd0, 594b01ec7, d41ca6b82
+@given(
+    st.integers(400, 499),
+    TEXT,
+    st.sampled_from(["GZIP", " deflate ", None]),
+    st.integers(0, 3600),
+    st.sampled_from(["code", "type"]),
+    st.sampled_from([502, 503, 504]),
+)
+def test_retry_and_quota_decisions_survive_compression_but_distinguish_invalid_successes(
+    status, message, encoding, wait, field, failure
+):
     """The caller can read and act on the same refusal regardless of the stream's compression."""
     raw = message.encode()
     compress = {"GZIP": gzip.compress, " deflate ": zlib.compress, None: bytes}[encoding]
     text = error_text(compress(raw), encoding)
-    error = HttpInferenceHandler("http://engine.invalid").status_error(status, text)
+    handler = HttpInferenceHandler("http://engine.invalid")
+    error = handler.status_error(status, text)
     assert error.status == status and not error.is_unusable_answer
     assert text == message and str(error).endswith(message)
 
+    details = {"message": "insufficient_quota " + message}
 
-# Fixes: 594b01ec7, d41ca6b82
-@given(TEXT, st.integers(0, 3600), st.sampled_from(["code", "type"]), st.sampled_from([502, 503, 504]))
-def test_limits_use_structured_fields_and_only_real_provider_failures_can_retry(message, wait, field, status):
-    """Text about quota cannot override explicit metadata. An unreadable success cannot be replayed."""
-    handler = HttpInferenceHandler("http://engine.invalid")
-    error = {"message": "insufficient_quota " + message}
-    rate = handler.status_error(429, json.dumps({"error": error}), str(wait))
-    quota = handler.status_error(429, json.dumps({"error": {**error, field: "insufficient_quota"}}), str(wait))
+    def refusal(code, details):
+        body = json.dumps({"error": details}, ensure_ascii=False)
+        return handler.status_error(code, error_text(compress(body.encode()), encoding), str(wait))
+
+    rate = refusal(429, details)
+    quota = refusal(429, {**details, field: "insufficient_quota"})
     assert rate.limit == UpstreamLimit.RATE and rate.retryable
     assert quota.limit == UpstreamLimit.PAYMENT and not quota.retryable
     assert rate.retry_after_seconds == quota.retry_after_seconds == wait
-    assert handler.status_error(status, message).retryable
+    # An identical retry hint only applies to some refusals. Structured limits take precedence.
+    for code in (401, 403):
+        assert refusal(code, details).limit == UpstreamLimit.ACCESS
+    assert refusal(402, details).limit == UpstreamLimit.RATE
+    assert handler.status_error(402, json.dumps({"error": details})).limit == UpstreamLimit.PAYMENT
+    capped = {**details, "metadata": {"limit_source": "openrouter_key_limit"}}
+    assert refusal(402, capped).limit == refusal(403, capped).limit == UpstreamLimit.PAYMENT
+    assert handler.status_error(failure, text).retryable
     assert not UpstreamStatusError(message, status=502, is_unusable_answer=True).retryable
 
 
 # Fixes: 436010a57
 @given(st.lists(st.sampled_from(["message", "openrouter:web_search", "reasoning"]), min_size=1, max_size=6), TEXT)
-def test_search_translation_changes_only_the_tool_type_in_each_event(kinds, query):
+def test_search_rewrite_is_idempotent_without_altering_the_action_or_saved_frame(kinds, query):
     """Identical actions reach the consumer, with the original events still available to record."""
     original = [{"type": kind, "action": {"type": "search", "query": query}} for kind in kinds]
     expected = [
@@ -69,7 +85,11 @@ def test_search_translation_changes_only_the_tool_type_in_each_event(kinds, quer
         frame = frame_for_codex_from_payload(raw, event)
         assert frame.startswith(f"event: {event['type']}\n".encode())
         assert list(stored_stream_events(raw)) == [event]
-        return next(stored_stream_events(frame))
+        (output,) = stored_stream_events(frame)
+        assert frame_for_codex_from_payload(frame, output) == frame
+        if output == event:
+            assert frame == raw
+        return output
 
     for stage in ("response.output_item.added", "response.output_item.done"):
         assert [translate({"type": stage, "item": item})["item"] for item in original] == expected
@@ -80,10 +100,12 @@ def test_search_translation_changes_only_the_tool_type_in_each_event(kinds, quer
 # Fixes: 2df771825
 @settings(max_examples=12, deadline=None)
 @given(st.sampled_from(tuple(BODIES)), st.text("abcd é好", min_size=1, max_size=12), st.integers(1, 4))
-def test_literal_end_markers_in_model_text_survive_conversion(path, text, count):
+def test_only_a_standalone_end_marker_closes_the_converted_reply_despite_arbitrary_fragmentation(path, text, count):
     """Only a standalone data marker terminates a stream, even if an entire text delta is [DONE]."""
     parts = [text, *(["[DONE]", " data: [DONE] "] * count), "tail"]
-    backend = ChatBackend(frames=[*(chunk({"content": part}) for part in parts), chunk({}, "stop"), DONE])
+    wire = b"".join([*(chunk({"content": part}) for part in parts), chunk({}, "stop"), DONE])
+    width = len(text) * count
+    backend = ChatBackend(frames=[wire[i : i + width] for i in range(0, len(wire), width)])
 
     async def convert():
         call = dialects.model_call(backend, path, BODIES[path], model_name="model", serving_config={})
@@ -102,23 +124,25 @@ def test_literal_end_markers_in_model_text_survive_conversion(path, text, count)
         result = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
     assert "".join(result) == "".join(parts)
     assert backend.closed == 1
+    terminal = "message_stop" if path == dialects.MESSAGES_PATH else "response.completed"
+    assert [i for i, event in enumerate(events) if event["type"] == terminal] == [len(events) - 1]
 
 
 # Fixes: 9baa18bb7, 32b7292d6
 @settings(max_examples=40, deadline=None)
-@given(TEXT, st.sampled_from(["normal", "error", "cut", "abort-then-error"]), st.data())
-def test_routed_stream_persists_once_before_receipting_or_closing(text, outcome, data):
+@given(TEXT, st.sampled_from(["normal", "abort", "error", "cut", "abort-then-error"]), st.data())
+def test_routed_failures_abort_without_receipts_but_an_ordinary_engine_abort_is_receipted(text, outcome, data):
     """Chunk boundaries cannot change which routed attempts fail or when the receipt becomes visible."""
     path = "/v1/chat/completions"
     body = chunk({"content": text})
-    if outcome == "abort-then-error":
+    if outcome in ("abort", "abort-then-error"):
         body += chunk({}, "abort")
     if outcome in ("error", "abort-then-error"):
         body += stream_error_frame(path, "provider refused")
     if outcome != "cut":
         body += DONE
     split = data.draw(st.integers(0, len(body)))
-    events, records = [], []
+    events, records, wire, aborts = [], [], bytearray(), []
 
     class Response:
         prepared = False
@@ -129,6 +153,7 @@ def test_routed_stream_persists_once_before_receipting_or_closing(text, outcome,
 
         async def write(self, frame):
             assert self.prepared
+            wire.extend(frame)
             if any("reef" in event for event in stored_stream_events(frame)):
                 events.append("receipt")
 
@@ -139,6 +164,7 @@ def test_routed_stream_persists_once_before_receipting_or_closing(text, outcome,
         def record_routed_stream(self, pending, captured, *, aborted):
             events.append("record")
             records.append(captured)
+            aborts.append(aborted)
             return pending.item
 
     async def chunks():
@@ -156,9 +182,13 @@ def test_routed_stream_persists_once_before_receipting_or_closing(text, outcome,
         asyncio.run(routed_chat.relay_routed_stream(request, Store(), (), stream, pending))
     (record,) = records
     assert record["body"].encode() == body
-    if outcome == "normal":
+    receipts = [event["reef"] for event in stored_stream_events(bytes(wire)) if "reef" in event]
+    if outcome in ("normal", "abort"):
+        assert receipts == [{"agent_record_id": "record"}] and wire.endswith(DONE)
+        assert aborts == [outcome == "abort"]
         assert record["complete"] and events == ["record", "receipt", "close"]
     else:
+        assert not receipts and not wire.endswith(DONE)
         assert not record["complete"] and events == ["close", "record", "abort"]
         assert ("without a terminal event" if outcome == "cut" else "stream error") in record["error"]
 
@@ -166,13 +196,15 @@ def test_routed_stream_persists_once_before_receipting_or_closing(text, outcome,
 # Fixes: 31f79f512
 @settings(max_examples=12, deadline=None)
 @given(st.lists(st.text("abcdef123", max_size=10), min_size=2, max_size=5))
-def test_concurrent_calls_retain_their_own_routing_key(keys):
+def test_two_overlapping_batches_retain_each_routing_key_including_anonymous_followups(keys):
     """Each handler task observes its request's own routing key before and after yielding."""
+
+    barrier = asyncio.Barrier(len(keys))
 
     class RoutingBackend(ChatBackend):
         async def inference(self, artifact, path, payload):
             key = REQUEST_SESSION_KEY.get()
-            await asyncio.sleep(0)
+            await asyncio.wait_for(barrier.wait(), 5)
             return {
                 "choices": [
                     {"message": {"role": "assistant", "content": json.dumps([key, REQUEST_SESSION_KEY.get()])}}
@@ -191,9 +223,12 @@ def test_concurrent_calls_retain_their_own_routing_key(keys):
 
         try:
             async with client:
-                return await asyncio.gather(*(answer(key) for key in keys))
+                answers = await asyncio.gather(*(answer(key) for key in keys))
+                assert answers == [[key or None] * 2 for key in keys]
+                anonymous = await asyncio.gather(*(answer("") for _ in keys))
+                assert anonymous == [[None, None]] * len(keys) and REQUEST_SESSION_KEY.get() is None
         finally:
             store.close()
 
     with TemporaryDirectory() as directory:
-        assert asyncio.run(run(Path(directory))) == [[key or None] * 2 for key in keys]
+        asyncio.run(run(Path(directory)))

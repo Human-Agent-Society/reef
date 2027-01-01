@@ -30,17 +30,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.routing.routing_fakes import (
-    OPEN_DEADLINE,
-    SELECTION_TOKEN,
-    SERVICE_TOKEN,
-    FakeControl,
-    FakeRuntime,
-    routing_dispatcher,
-    routing_headers,
-    running_router,
-    write_domain_classifier,
-)
 
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import CONTROL_APPLICATION, REQUEST_HANDLING_KEY, RoutingPublication, create_app
@@ -62,7 +51,17 @@ from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingC
 from reef.routing.managed.renderer import ManagedRoutingRender, generate
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
-
+from tests.routing.routing_fakes import (
+    OPEN_DEADLINE,
+    SELECTION_TOKEN,
+    SERVICE_TOKEN,
+    FakeControl,
+    FakeRuntime,
+    routing_dispatcher,
+    routing_headers,
+    running_router,
+    write_domain_classifier,
+)
 
 MANAGEMENT_TOKEN = "unit-management-token"
 

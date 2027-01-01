@@ -8,13 +8,15 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextvars import ContextVar
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from aiohttp.typedefs import Middleware
-from tests.support.coordination import memory_coordination
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.http.auth import Caller, PublicRoute, RequestAuthorizer, RouteTarget, create_authentication_middleware
 from reef.core.serving import ServedArtifact
@@ -28,6 +30,7 @@ from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
 
 SCENARIO = "math"
 BODY = {"model": ACTIVE, "messages": [{"role": "user", "content": "hi"}]}
@@ -72,7 +75,9 @@ def replica_client(
     """A client of one route that answers through an ``InferenceReplica`` with ``handler``, behind ``middlewares``.
     The route keeps in ``after`` the session key that its task sees after ``answer`` returns or raises."""
     coordination = memory_coordination()
-    number = coordination.control_lease.acquire("control-1").number
+    lease = coordination.control_lease.acquire("control-1")
+    assert lease is not None
+    number = lease.number
     coordination.served_models.write(
         ScenarioModel(SCENARIO, ACTIVE),
         ServedArtifact("artifact-1", "http://engine.invalid", "engine-model"),
@@ -80,7 +85,8 @@ def replica_client(
     )
     cache, engines = ServedModelsCache(coordination.served_models), FixedEngineClients(handler)
     rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
-    replica = InferenceReplica(rows, SQLiteScenarioStorage(tmp_path / "records"), engines)
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    replica = InferenceReplica(rows, storage, engines)
 
     async def chat(request: web.Request) -> web.StreamResponse:
         try:
@@ -88,7 +94,12 @@ def replica_client(
         finally:
             after.append(REQUEST_SESSION_KEY.get())
 
+    async def close(app):
+        storage.close()
+        coordination.close()
+
     app = web.Application(middlewares=middlewares)
+    app.on_cleanup.append(close)
     app.cleanup_ctx.append(replica.connections.while_app_runs)
     app.router.add_post("/v1/chat/completions", chat)
     return TestClient(TestServer(app))
@@ -136,19 +147,21 @@ class TenantHeaders(UpstreamRequestHeaders):
     """Name the tenant of the request to the provider."""
 
     def headers(self, artifact: InferenceArtifact, path: str) -> Mapping[str, str]:
-        return {"x-tenant": TENANT.get() or "none"}
+        return {"x-tenant": TENANT.get() or "none", "x-key": REQUEST_SESSION_KEY.get() or "anonymous"}
 
 
-@pytest.mark.unit
-def test_the_upstream_headers_read_what_the_authorizer_set_for_their_own_request(tmp_path: Path) -> None:
-    tenants = {"tenant-0": False, "tenant-1": True, "tenant-2": False, "tenant-3": True}
-
-    async def run() -> None:
-        all_arrived = asyncio.Barrier(len(tenants))
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(calls=st.lists(st.tuples(st.booleans(), st.text("ab0123", max_size=8)), min_size=2, max_size=7))
+@example(calls=[(False, ""), (True, ""), (False, ""), (True, "")])
+def test_authorized_tenant_and_session_travel_together_across_overlapping_transports(calls):
+    async def run(tmp_path):
+        all_arrived = asyncio.Barrier(len(calls))
+        after = []
 
         async def complete(request: web.Request) -> web.Response:
-            await all_arrived.wait()
-            message = {"role": "assistant", "content": request.headers["x-tenant"]}
+            await asyncio.wait_for(all_arrived.wait(), 5)
+            message = {"role": "assistant", "content": request.headers["x-tenant"] + "/" + request.headers["x-key"]}
             if (await request.json()).get("stream"):
                 chunk = {"choices": [{"index": 0, "delta": message, "finish_reason": "stop"}]}
                 body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
@@ -160,19 +173,28 @@ def test_the_upstream_headers_read_what_the_authorizer_set_for_their_own_request
         async with TestServer(provider) as server:
             handler = HttpInferenceHandler(str(server.make_url("")), request_headers=TenantHeaders(), timeout_s=10)
             authentication = create_authentication_middleware(None, authorizer=TenantAuthorizer())
-            async with replica_client(tmp_path, handler, [], middlewares=[authentication]) as client:
+            async with replica_client(tmp_path, handler, after, middlewares=[authentication]) as client:
 
-                async def ask(tenant: str, stream: bool) -> str:
+                async def ask(tenant: str, stream: bool, key: str) -> str:
                     response = await client.post(
                         "/v1/chat/completions",
                         json={**BODY, "stream": stream},
-                        headers={"x-reef-scenario": SCENARIO, "Authorization": f"Bearer {tenant}"},
+                        headers={
+                            "x-reef-scenario": SCENARIO,
+                            "Authorization": f"Bearer {tenant}",
+                            "x-reef-session-key": key,
+                        },
                     )
                     assert response.status == 200
-                    return await response.text()
+                    if stream:
+                        line = (await response.text()).splitlines()[0]
+                        return json.loads(line.removeprefix("data: "))["choices"][0]["delta"]["content"]
+                    return (await response.json())["choices"][0]["message"]["content"]
 
-                answers = await asyncio.gather(*(ask(tenant, stream) for tenant, stream in tenants.items()))
-        for tenant, answer in zip(tenants, answers, strict=True):
-            assert [name for name in tenants if name in answer] == [tenant]
+                requests = [(f"tenant-{i}", stream, key) for i, (stream, key) in enumerate(calls)]
+                results = await asyncio.gather(*(ask(*request) for request in requests))
+                assert results == [tenant + "/" + (key or "anonymous") for tenant, _, key in requests]
+        assert after == [None] * len(calls) and TENANT.get() is None
 
-    asyncio.run(run())
+    with TemporaryDirectory() as root:
+        asyncio.run(run(Path(root)))

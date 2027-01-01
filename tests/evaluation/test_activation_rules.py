@@ -7,7 +7,6 @@ from typing import cast
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.activation_rule_plugin import AcceptsOnlyRule, ComponentRule, ScoredRule
 
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
@@ -26,6 +25,7 @@ from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
 from reef.evaluation.harness.policy import EvaluationPolicy
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.evaluation.selection import VersionScores
+from tests.support.activation_rule_plugin import AcceptsOnlyRule, ComponentRule, ScoredRule
 
 PLUGIN = "tests.support.activation_rule_plugin"
 

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import itertools
 import json
 import random
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core import prompt_encoding
 from reef.core.prompt_encoding import DICTIONARY_ENTRY_BYTES, PromptEncoder, pipeline_encoder
@@ -27,8 +30,6 @@ from tokenizers import (
     processors,
     trainers,
 )
-
-pytestmark = pytest.mark.unit
 
 #: The word pattern of Llama 3 and GLM.
 SPLIT_PATTERN = (
@@ -108,77 +109,114 @@ PIPELINES = {
 }
 
 
-@pytest.mark.parametrize("name", PIPELINES)
-def test_a_text_has_the_ids_of_its_full_encode_when_its_parts_are_new_or_cached(name) -> None:
+TEXT = st.lists(st.sampled_from((*CHAT_TOKENS, *FRAGMENTS)), max_size=30).map("".join)
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(st.sampled_from(tuple(PIPELINES)), st.lists(TEXT, min_size=1, max_size=10), st.integers(1, 32))
+@example("qwen", [], 4)
+@example("llama3", [], 4)
+@example("llama2", [], 4)
+@example("prefix-space", [], 4)
+@example("gemma", [], 4)
+@example("normalized-tokens", [], 4)
+def test_cached_and_concurrent_encodes_match_a_full_encode_despite_saved_padding_or_truncation(name, texts, limit):
     tokenizer = PIPELINES[name]()
-    added_tokens = [token.content for token in tokenizer.get_added_tokens_decoder().values()]
-    encoder = pipeline_encoder(Tokenizer.from_str(tokenizer.to_str()))
-    assert encoder is not None
-    source = random.Random(7)
-    texts = [
-        "".join(source.choice(added_tokens if source.random() < 0.3 else FRAGMENTS) for _ in range(length))
-        for length in range(120)
-    ]
+    serialized = tokenizer.to_str()
+    if not texts:
+        # Retain the fixed corpus of overlapping tokens and boundaries for each pipeline.
+        added = [token.content for token in tokenizer.get_added_tokens_decoder().values()]
+        source = random.Random(7)
+        texts = [
+            "".join(source.choice(added if source.random() < 0.3 else FRAGMENTS) for _ in range(length))
+            for length in range(120)
+        ]
     expected = [tokenizer.encode(text, add_special_tokens=False).ids for text in texts]
-    assert [encoder.encode(text) for text in texts] == expected
-    assert [encoder.encode(text) for text in texts] == expected
-    with ThreadPoolExecutor(4) as threads:
-        shared = pipeline_encoder(Tokenizer.from_str(tokenizer.to_str()))
-        assert list(threads.map(shared.encode, texts * 3)) == expected * 3
-
-
-@pytest.mark.parametrize(
-    "tokenizer",
-    [
-        *(
-            pytest.param(
-                lambda flags=flags: trained(tokens=(AddedToken("<a>", normalized=False, **flags),)),
-                id="-".join(flags),
-            )
-            for size in (1, 2, 3)
-            for names in itertools.combinations(("lstrip", "rstrip", "single_word"), size)
-            for flags in [dict.fromkeys(names, True)]
-        ),
-        pytest.param(lambda: Tokenizer(models.BPE()), id="no-added-token"),
-        pytest.param(
-            lambda: trained(pre_tokenizer=pre_tokenizers.Metaspace(prepend_scheme="first")), id="prefix-of-the-prompt"
-        ),
-        pytest.param(
-            lambda: trained(
-                pre_tokenizer=pre_tokenizers.Sequence([pre_tokenizers.Digits(), pre_tokenizers.Metaspace()])
-            ),
-            id="nested",
-        ),
-        pytest.param(lambda: trained(post_processor=template_processing("$A $A")), id="repeats-the-text"),
-        pytest.param(lambda: trained(normalizer=normalizers.Nmt()), id="unknown-normalizer"),
-    ],
-)
-def test_a_pipeline_whose_parts_can_have_other_ids_gets_no_encoder(tokenizer) -> None:
-    original = tokenizer()
-    assert pipeline_encoder(original) is None
-    assert pipeline_encoder(Tokenizer.from_str(original.to_str())) is None
-
-
-def test_an_encoder_cuts_at_the_added_tokens_of_its_tokenizer_with_normalized_false() -> None:
-    tokenizer = trained(tokens=(*CHAT_TOKENS, AddedToken("fi", normalized=True)))
-    serialized = json.loads(tokenizer.to_str())["added_tokens"]
-    assert PromptEncoder(tokenizer).added_token_ids == {
-        token["content"]: token["id"] for token in serialized if not token["normalized"]
+    saved = Tokenizer.from_str(serialized)
+    saved.enable_truncation(limit)
+    saved.enable_padding(length=limit)
+    encoder = pipeline_encoder(saved)
+    assert encoder is not None
+    assert encoder.added_token_ids == {
+        t["content"]: t["id"] for t in json.loads(serialized)["added_tokens"] if not t["normalized"]
     }
+    cold = [encoder.encode(text) for text in texts]
+    assert cold == expected
+    for ids in cold:
+        ids.append(-1)
+    assert [encoder.encode(text) for text in texts] == expected
+    with ThreadPoolExecutor(2) as threads:
+        shared = pipeline_encoder(Tokenizer.from_str(serialized))
+        assert shared is not None and list(threads.map(shared.encode, texts * 3)) == expected * 3
+        assert dict(shared.cached_ids) == dict(encoder.cached_ids)
+
+
+@pytest.mark.property
+@settings(deadline=None)
+@given(st.booleans(), st.booleans(), st.booleans())
+def test_only_context_independent_added_tokens_can_cut_a_prompt(lstrip, rstrip, single_word):
+    flags = {"lstrip": lstrip, "rstrip": rstrip, "single_word": single_word}
+    original = trained(tokens=(AddedToken("<a>", normalized=False, **flags),))
+    texts = ("a<a>b", " one <a> two ", "<a><a>")
+    expected = [original.encode(t).ids for t in texts]
+    for tokenizer in (original, Tokenizer.from_str(original.to_str())):
+        encoder = pipeline_encoder(tokenizer)
+        assert (encoder is None) == any(flags.values())
+        assert [tokenizer.encode(t).ids for t in texts] == expected
+        if encoder:
+            assert [encoder.encode(t) for t in texts] == expected
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=8)
+@given(TEXT)
+@example("the user")
+@example("<|im_start|>" * 5)
+def test_refused_pipelines_retain_their_padding_truncation_and_encoding(text):
+    # A normalized token can occur between cuts but cannot be a cut itself.
+    mixed = trained(tokens=(*CHAT_TOKENS, AddedToken("fi", normalized=True)))
+    cuts = PromptEncoder(mixed)
+    assert set(cuts.added_token_ids) == {"<unk>", *CHAT_TOKENS}
+    assert cuts.encode(text) == mixed.encode(text, add_special_tokens=False).ids
     only_normalized = Tokenizer(models.BPE())
     only_normalized.add_tokens([AddedToken("fi", normalized=True)])
     with pytest.raises(ValueError, match="normalized=False"):
         PromptEncoder(only_normalized)
 
-
-def test_a_model_that_is_not_a_fixed_function_or_an_unserializable_step_gets_no_encoder() -> None:
     dropout = trained()
     dropout.model.dropout = 0.5
-    assert pipeline_encoder(dropout) is None
     unigram = Tokenizer(models.Unigram([("a", 0.0), ("b", -1.0)], 0, False))
     unigram.add_tokens([AddedToken("<a>", normalized=False)])
-    assert pipeline_encoder(unigram) is None
+    for candidate in (
+        Tokenizer(models.BPE()),
+        only_normalized,
+        dropout,
+        unigram,
+        trained(pre_tokenizer=pre_tokenizers.Metaspace(prepend_scheme="first")),
+        trained(pre_tokenizer=pre_tokenizers.Sequence([pre_tokenizers.Digits(), pre_tokenizers.Metaspace()])),
+        trained(post_processor=template_processing("$A $A")),
+        trained(normalizer=normalizers.Nmt()),
+    ):
+        # An ineligible tokenizer stays usable by the caller, also after a file round trip.
+        candidate.enable_padding(length=8)
+        candidate.enable_truncation(8)
+        state = candidate.to_str()
+        for backend in (candidate, Tokenizer.from_str(state)):
+            expected = backend.encode(text).ids
+            assert pipeline_encoder(backend) is None
+            assert backend.to_str() == state
+            ids = backend.encode(text).ids
+            assert len(ids) >= 8
+            if candidate is not dropout:
+                assert ids == expected
 
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=10)
+@given(TEXT)
+@example("the user")
+def test_custom_input_steps_disable_caching_but_custom_decoders_still_run_after_cache_hits(text):
     class PythonStep:
         def pre_tokenize(self, text):
             text.split(lambda index, part: [part])
@@ -186,30 +224,25 @@ def test_a_model_that_is_not_a_fixed_function_or_an_unserializable_step_gets_no_
         def normalize(self, text):
             pass
 
-    custom = trained()
-    custom.pre_tokenizer = pre_tokenizers.PreTokenizer.custom(PythonStep())
-    assert pipeline_encoder(custom) is None
-    nested = trained()
-    nested.pre_tokenizer = pre_tokenizers.Sequence(
-        [pre_tokenizers.Digits(), pre_tokenizers.Sequence([pre_tokenizers.PreTokenizer.custom(PythonStep())])]
-    )
-    assert pipeline_encoder(nested) is None
-    normalized = trained(normalizers.Sequence([normalizers.NFC(), normalizers.Normalizer.custom(PythonStep())]))
-    assert pipeline_encoder(normalized) is None
-
-
-def test_a_decoder_written_in_python_keeps_the_encoder_and_still_decodes() -> None:
-    class PythonDecoder:
         def decode_chain(self, tokens):
             return [token.upper() for token in tokens]
 
-    tokenizer = trained()
-    tokenizer.decoder = decoders.Decoder.custom(PythonDecoder())
-    ids = tokenizer.encode("the user", add_special_tokens=False).ids
-    decoded = tokenizer.decode(ids)
-    encoder = pipeline_encoder(tokenizer)
-    assert encoder is not None and encoder.encode("the user") == ids
-    assert tokenizer.decode(ids) == decoded and decoded.isupper()
+    direct = pre_tokenizers.PreTokenizer.custom(PythonStep())
+    nested = pre_tokenizers.Sequence([pre_tokenizers.Digits(), pre_tokenizers.Sequence([direct])])
+    normalized = normalizers.Sequence([normalizers.NFC(), normalizers.Normalizer.custom(PythonStep())])
+    for tokenizer in (trained(pre_tokenizer=direct), trained(pre_tokenizer=nested), trained(normalized), trained()):
+        tokenizer.decoder = decoders.Decoder.custom(PythonStep())
+        ids = tokenizer.encode(text, add_special_tokens=False).ids
+        decoded = tokenizer.decode(ids)
+        encoder = pipeline_encoder(tokenizer)
+        assert (encoder is None) == (tokenizer.pre_tokenizer is not None or tokenizer.normalizer is not None)
+        if encoder is not None:
+            assert encoder.encode(text) == ids
+            assert tokenizer.decode(encoder.encode(text)) == decoded
+        assert tokenizer.encode(text, add_special_tokens=False).ids == ids
+        assert tokenizer.decode(ids) == decoded == decoded.upper()
+        if text == "the user":
+            assert decoded.isupper()
 
 
 class OtherFlagBackend:
@@ -241,21 +274,26 @@ class OtherFlagBackend:
         return self.tokenizer.to_str().replace('"normalized":true', '"normalized":false')
 
 
-def test_a_tokenizer_that_matches_a_token_by_another_flag_than_it_serializes_gets_no_encoder(monkeypatch) -> None:
-    monkeypatch.setattr(tokenizers, "__version__", "0.22.2")
-    assert pipeline_encoder(OtherFlagBackend()) is None
-    assert pipeline_encoder(PIPELINES["normalized-tokens"]()) is not None
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(TEXT, st.booleans())
+@example("the user", True)
+@example("the user", False)
+def test_readding_a_token_with_a_changed_flag_never_changes_the_full_encode_or_decode(prefix, first_flag):
 
-
-@pytest.mark.parametrize("first_flag", [True, False])
-def test_a_token_that_was_added_again_with_another_flag_keeps_its_ids_and_its_text(first_flag) -> None:
     def added_twice() -> Tokenizer:
         tokenizer = trained(normalizers.Prepend("▁"), tokens=("<|im_end|>",))
         for normalized in (first_flag, not first_flag):
             tokenizer.add_special_tokens([AddedToken("<think>", normalized=normalized, special=True)])
         return tokenizer
 
-    text = "the user<think>the prompt<|im_end|>"
+    text = prefix + "<think>the prompt<|im_end|>"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tokenizers, "__version__", "0.22.2")
+        backend = OtherFlagBackend()
+        before = backend.tokenizer.encode(text).ids
+        assert pipeline_encoder(backend) is None and backend.tokenizer.encode(text).ids == before
+        assert pipeline_encoder(PIPELINES["normalized-tokens"]()) is not None
     original, tokenizer = added_twice(), added_twice()
     expected = original.encode(text, add_special_tokens=False).ids
     encoder = pipeline_encoder(tokenizer)
@@ -276,15 +314,20 @@ class RecordingBackend:
         return self.tokenizer.encode_batch_fast(texts, add_special_tokens=add_special_tokens)
 
 
-def test_the_next_turn_encodes_only_its_new_text() -> None:
+@pytest.mark.property
+@settings(deadline=None, max_examples=16)
+@given(st.lists(st.integers(0, 10), min_size=1, max_size=14))
+@example([0, 1, 0, 2, 1])
+def test_extending_then_rewinding_a_conversation_only_encodes_new_text(sequence):
     tokenizer = PIPELINES["qwen"]()
     encoder = pipeline_encoder(Tokenizer.from_str(tokenizer.to_str()))
     encoder.backend = backend = RecordingBackend(encoder.backend)
     turn = "<|im_start|>user\nthe prompt<|im_end|>\n<|im_start|>assistant\n"
     assert encoder.encode(turn) == tokenizer.encode(turn, add_special_tokens=False).ids
     assert backend.encoded == ["", "user\nthe prompt", "\n", "assistant\n"]
-    seen: set[int] = set()
-    for index in (0, 1, 0, 2, 1):
+    seen = set()
+    first = turn
+    for index in sequence:
         backend.encoded.clear()
         reply, question = f"the tokens {index}", f"the user {index}"
         turn += f"{reply}<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n"
@@ -292,21 +335,44 @@ def test_the_next_turn_encodes_only_its_new_text() -> None:
         new = [f"assistant\n{reply}", f"user\n{question}"]
         assert backend.encoded == (new if index not in seen else [])
         seen.add(index)
+    backend.encoded.clear()
+    assert encoder.encode(first) == tokenizer.encode(first, add_special_tokens=False).ids
+    assert encoder.encode(turn) == tokenizer.encode(turn, add_special_tokens=False).ids
+    assert not backend.encoded
 
 
-def test_the_cache_stays_below_its_byte_bound_and_drops_the_text_that_was_used_least_recently(monkeypatch) -> None:
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(st.lists(st.integers(0, 20), min_size=1, max_size=24), st.integers(3, 8))
+@example(list(range(20)), 4)
+def test_every_hit_refreshes_recency_and_oversized_misses_cannot_evict_other_entries(numbers, capacity):
+    with pytest.MonkeyPatch.context() as patch:
+        check_cache(patch, numbers, capacity)
+
+
+def check_cache(monkeypatch, numbers, capacity):
     encoder = pipeline_encoder(PIPELINES["qwen"]())
     encoder.encode("shared")
     entry_bytes = encoder.cached_bytes
     assert entry_bytes > DICTIONARY_ENTRY_BYTES
-    monkeypatch.setattr(prompt_encoding, "CACHE_BYTES", 4 * entry_bytes)
+    monkeypatch.setattr(prompt_encoding, "CACHE_BYTES", capacity * entry_bytes)
     monkeypatch.setattr(prompt_encoding, "CACHE_ENTRY_BYTES", 2 * entry_bytes)
     encoder.backend = backend = RecordingBackend(encoder.backend)
-    for number in range(20):
-        encoder.encode(f"text {number}")
-        encoder.encode("shared")
-        assert encoder.cached_bytes <= 4 * entry_bytes
-    assert backend.encoded == [f"text {number}" for number in range(20)], "the text in use stays"
+    recent = ["shared"]
+    misses = []
+    for number in numbers:
+        for text in (f"text {number}", "shared"):
+            if text in recent:
+                recent.remove(text)
+            else:
+                misses.append(text)
+            recent.append(text)
+            encoder.encode(text)
+            assert encoder.cached_bytes <= capacity * entry_bytes
+            assert list(encoder.cached_ids) == recent[-len(encoder.cached_ids) :]
+            recent = list(encoder.cached_ids)
+            assert backend.encoded == misses
+    assert "shared" not in misses
     held = list(encoder.cached_ids)
     long_text = "the prompt " * 100
     expected = PIPELINES["qwen"]().encode(long_text, add_special_tokens=False).ids
@@ -316,7 +382,16 @@ def test_the_cache_stays_below_its_byte_bound_and_drops_the_text_that_was_used_l
     assert list(encoder.cached_ids) == held, "a text above the entry bound removes no other"
 
 
-def test_a_handler_renders_the_ids_of_the_tokenizer_s_own_template_call(tmp_path) -> None:
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(st.lists(TEXT, min_size=1, max_size=4))
+@example(["the <|im_end|> e", "\u0301 <think> user", "  the prompt\n", "the tokens"])
+def test_supplied_and_cached_tokenizers_agree_with_the_template_across_turns_tools_and_limits(contents):
+    with TemporaryDirectory() as folder:
+        check_template(Path(folder), contents)
+
+
+def check_template(tmp_path, contents):
     transformers = pytest.importorskip("transformers")
     template = (
         "{% if tools %}<|im_start|>system\n{{ tools | tojson }}<|im_end|>\n{% endif %}"
@@ -331,8 +406,10 @@ def test_a_handler_renders_the_ids_of_the_tokenizer_s_own_template_call(tmp_path
     transformers.PreTrainedTokenizerFast(tokenizer_object=saved, chat_template=template).save_pretrained(tmp_path)
     tokenizer = transformers.AutoTokenizer.from_pretrained(tmp_path)
     handler = SGLangInferenceHandler("http://unused", model_path=str(tmp_path))
+    tokenizer.connection_lock = threading.Lock()
+    supplied = SGLangInferenceHandler("http://unused", model_path="", tokenizer=tokenizer)
     messages = []
-    for content in ("the <|im_end|> e", "\u0301 <think> user", "  the prompt\n", "the tokens"):
+    for content in contents:
         messages.append({"role": "user", "content": content})
         for arguments in ({}, {"thinking": True}, {"truncation": True, "max_length": 5}):
             for tools in (None, [{"type": "function", "function": {"name": "read"}}]):
@@ -342,12 +419,10 @@ def test_a_handler_renders_the_ids_of_the_tokenizer_s_own_template_call(tmp_path
                 expected = tokenizer.apply_chat_template(
                     messages, tools=tools, add_generation_prompt=True, return_dict=False, **arguments
                 )
-                assert handler._render_prompt(request) == expected, json.dumps(request)
+                assert handler._render_prompt(request) == supplied._render_prompt(request) == expected, json.dumps(
+                    request
+                )
     assert handler.prompt_encoder is not None
-    # A supplied tokenizer keeps the full encode, and the handler never copies it: this one refuses a copy.
-    tokenizer.connection_lock = threading.Lock()
-    supplied = SGLangInferenceHandler("http://unused", model_path="", tokenizer=tokenizer)
-    assert supplied._render_prompt({"messages": messages}) == handler._render_prompt({"messages": messages})
     supplied.load_tokenizers()
     assert supplied.prompt_encoder is None and supplied.decoding_tokenizer is tokenizer
 
@@ -367,28 +442,11 @@ def test_a_handler_renders_the_ids_of_the_tokenizer_s_own_template_call(tmp_path
     assert prompt_encoding.prompt_encoder(split) is None
 
 
-def test_a_handler_refuses_a_prompt_without_a_token_with_the_error_of_the_full_encode(tmp_path) -> None:
-    transformers = pytest.importorskip("transformers")
-    # The template renders the contents only, so an empty content gives a prompt without a token.
-    template = "{% for message in messages %}{{ message.content }}{% endfor %}"
-    transformers.PreTrainedTokenizerFast(tokenizer_object=trained(), chat_template=template).save_pretrained(tmp_path)
-    with_encoder = SGLangInferenceHandler("http://unused", model_path=str(tmp_path))
-    supplied = transformers.AutoTokenizer.from_pretrained(tmp_path)
-    full_encode = SGLangInferenceHandler("http://unused", model_path="", tokenizer=supplied)
-    request = {"messages": [{"role": "user", "content": ""}]}
-    for handler in (with_encoder, full_encode):
-        with pytest.raises(ValueError) as refusal:
-            handler._render_prompt(request)
-        assert str(refusal.value) == "chat template input_ids must be a non-empty integer list"
-    assert with_encoder.prompt_encoder is not None and full_encode.prompt_encoder is None
-    # The refusal comes from the prompt, not from the handler: the next prompt renders.
-    request = {"messages": [{"role": "user", "content": "the prompt"}]}
-    assert with_encoder._render_prompt(request) == full_encode._render_prompt(request) != []
-
-
-def test_a_handler_whose_second_tokenizer_load_fails_makes_both_again_at_the_next_request(
+@pytest.mark.integration
+def test_retry_after_a_partial_load_uses_only_the_repaired_template_and_recovers_from_empty_text(
     tmp_path, monkeypatch
 ) -> None:
+
     transformers = pytest.importorskip("transformers")
     template = "{% for message in messages %}{{ message.content }}<|im_end|>{% endfor %}"
     transformers.PreTrainedTokenizerFast(tokenizer_object=trained(), chat_template=template).save_pretrained(tmp_path)
@@ -406,5 +464,17 @@ def test_a_handler_whose_second_tokenizer_load_fails_makes_both_again_at_the_nex
     request = {"messages": [{"role": "user", "content": "the prompt"}]}
     with pytest.raises(OSError, match="does not answer"):
         handler._render_prompt(request)
-    assert handler._render_prompt(request)
-    assert len(loads) == 4 and handler.prompt_encoder is not None
+    assert handler.decoding_tokenizer is handler.prompt_encoder is None
+    # Replace the template on disk between attempts. The first tokenizer would still emit a delimiter.
+    repaired = "{% for message in messages %}{{ message.content }}{% endfor %}"
+    transformers.PreTrainedTokenizerFast(tokenizer_object=trained(), chat_template=repaired).save_pretrained(tmp_path)
+    full = SGLangInferenceHandler("http://unused", model_path="", tokenizer=load(tmp_path))
+    expected = full._render_prompt(request)
+    assert handler._render_prompt(request) == expected != []
+    assert len(loads) == 4 and handler.prompt_encoder is not None and full.prompt_encoder is None
+    for reader in (handler, full):
+        with pytest.raises(ValueError) as refusal:
+            reader._render_prompt({"messages": [{"role": "user", "content": ""}]})
+        assert str(refusal.value) == "chat template input_ids must be a non-empty integer list"
+        assert reader._render_prompt(request) == expected
+    assert len(loads) == 4

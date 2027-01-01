@@ -11,7 +11,7 @@ job ends, the trainer commits its outcome. A failed job ends like a finished
 one, so its request does not train again.
 
 A job continues the trainer's training start unless its request names another start (``train_from``, RFC #1324).
-A job that continues the training start begins there and moves it to each checkpoint that it saves, so the next such
+A job that continues the training start begins there and moves it to its greatest published step, so the next such
 job continues where it ended; the trainer runs one such job at a time. A job with its own start never moves the
 training start, and it runs beside the other jobs when the component allows it
 (``TrainingBackendFacts.concurrent_jobs``).
@@ -54,7 +54,8 @@ class RunningJob:
 
     Values: ``job_id`` is the job's non-empty ID. ``start`` is the non-empty start that the job trains from, as the
     training component reads it. ``checkpoints_handled`` is the number of its saved checkpoints that the trainer
-    committed, a non-negative int. ``train_from`` is the non-empty ID of the artifact that the job's request named as
+    committed, a non-negative int. ``checkpoint_steps`` lists their distinct steps in increasing order. An empty tuple
+    beside a positive count means a legacy state that needs recovery from the commit history. ``train_from`` is the non-empty ID of the artifact that the job's request named as
     its start, or None for a job that continues the training start. ``isolated`` is true for a candidate job with its
     own start whose checkpoints never activate automatically. ``cancelled`` is true for a job that continued the
     training start before the start changed (``JobLoop.started_from``, ``JobLoop.submit``): control cancelled it at the
@@ -69,6 +70,7 @@ class RunningJob:
     train_from: str | None = None
     isolated: bool = False
     cancelled: bool = False
+    checkpoint_steps: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.job_id, str) or not self.job_id:
@@ -76,6 +78,15 @@ class RunningJob:
         if not isinstance(self.start, str) or not self.start:
             raise ValueError("RunningJob.start must be a non-empty string")
         require_count(self.checkpoints_handled, "RunningJob.checkpoints_handled")
+        if not isinstance(self.checkpoint_steps, tuple):
+            raise ValueError("RunningJob.checkpoint_steps must be a tuple")
+        for step in self.checkpoint_steps:
+            require_count(step, "RunningJob.checkpoint_steps entry")
+        if self.checkpoint_steps and (
+            len(self.checkpoint_steps) != self.checkpoints_handled
+            or self.checkpoint_steps != tuple(sorted(set(self.checkpoint_steps)))
+        ):
+            raise ValueError("checkpoint_steps must name each handled step once, in increasing order")
         if self.train_from is not None and (not isinstance(self.train_from, str) or not self.train_from):
             raise ValueError("RunningJob.train_from must be a non-empty string or None")
         if not isinstance(self.isolated, bool) or (self.isolated and self.train_from is None):
@@ -146,7 +157,10 @@ class JobLoopState:
         """The value as a JSON object; ``from_dict`` of the result is an equal value."""
         return {
             "start": self.start,
-            "jobs": [job.to_dict() for job in self.jobs],
+            "jobs": [
+                {**job.to_dict(), **({"checkpoint_steps": list(job.checkpoint_steps)} if job.checkpoint_steps else {})}
+                for job in self.jobs
+            ],
             "finished_jobs": self.finished_jobs,
             "last_job": None if self.last_job is None else self.last_job.to_dict(),
             **({"component": self.component} if self.component is not None else {}),
@@ -171,10 +185,20 @@ class JobLoopState:
         elif given == keys | {"jobs"}:
             job_keys = {"job_id", "start", "checkpoints_handled", "train_from"}
             if not isinstance(value["jobs"], list) or not all(
-                isinstance(job, Mapping) and set(job) - {"isolated", "cancelled"} == job_keys for job in value["jobs"]
+                isinstance(job, Mapping) and set(job) - {"isolated", "cancelled", "checkpoint_steps"} == job_keys
+                for job in value["jobs"]
             ):
                 raise ValueError(f"a job loop state's jobs each have the keys {sorted(job_keys)}")
-            jobs = tuple(RunningJob(**job) for job in value["jobs"])
+            parsed = []
+            for job in value["jobs"]:
+                fields = dict(job)
+                if "checkpoint_steps" in fields:
+                    steps = fields["checkpoint_steps"]
+                    if not isinstance(steps, list) or len(steps) != fields["checkpoints_handled"]:
+                        raise ValueError("checkpoint_steps must list all handled steps")
+                    fields["checkpoint_steps"] = tuple(steps)
+                parsed.append(RunningJob(**fields))
+            jobs = tuple(parsed)
         else:
             raise ValueError(f"a job loop state has the keys {sorted(keys | {'jobs'})}, not {sorted(value)}")
         return cls(
@@ -383,7 +407,7 @@ class JobLoop:
                 job_id, "failed", error=f"training component {self.component.facts.name!r} has no such job"
             )
 
-    def poll(self, state: JobLoopState) -> JobCommit | None:
+    def poll(self, state: JobLoopState, *, late_parent: Callable[[str, int], str] | None = None) -> JobCommit | None:
         """The next commit about a running job of ``state``, or ``None`` while every job runs with nothing new.
 
         For the first job with news, in the order of submission, the result is the publication of its next
@@ -391,21 +415,34 @@ class JobLoop:
         component does not know ends as failed; a cancelled job publishes no checkpoint and ends as failed.
         """
         for job in state.jobs:
+            if job.checkpoints_handled and not job.checkpoint_steps:
+                raise ValueError(f"recover the checkpoint steps of job {job.job_id} before polling")
             status = self.job_status(job.job_id)
             # A cancelled job's checkpoints train from a start that the trainer left: they publish nothing.
-            if not job.cancelled and len(status.checkpoints) > job.checkpoints_handled:
-                return self.publish(state, job, status.checkpoints[job.checkpoints_handled])
+            if not job.cancelled:
+                handled = set(job.checkpoint_steps)
+                for checkpoint in status.checkpoints:
+                    if checkpoint.step not in handled:
+                        return self.publish(state, job, checkpoint, late_parent=late_parent)
             if status.state != "running":
                 return self.end(state, job, status)
         return None
 
-    def publish(self, state: JobLoopState, job: RunningJob, checkpoint: SavedCheckpoint) -> JobCommit:
+    def publish(
+        self,
+        state: JobLoopState,
+        job: RunningJob,
+        checkpoint: SavedCheckpoint,
+        *,
+        late_parent: Callable[[str, int], str] | None = None,
+    ) -> JobCommit:
         """The commit that publishes ``checkpoint``, the next unpublished one of ``job``, as an artifact.
 
         ``job`` is a running job of ``state``. The commit publishes the checkpoint's stored ``content`` by name
         (``Artifact.stored``), so this process reads no file of the checkpoint, and
-        the scenario's activation rule decides whether it serves. A job that continues the training start moves it to
-        ``checkpoint.path``; the commit of any other job names the job's start (``TrainingCommit.train_from``). The
+        the scenario's activation rule decides whether it serves. Only a new maximum of a continuing job moves
+        the start to ``checkpoint.path``. For a late step of that job the scenario supplies its earlier parent
+        (``late_parent``) and the artifact stays inactive. Explicit starts retain their activation policy. The
         commit's metrics are the checkpoint's training metrics and ``training_job``. Raise ``ValueError`` when a
         training metric is named ``training_job``: a metric is never overwritten, and for a checkpoint whose files
         no training service stored.
@@ -417,10 +454,19 @@ class JobLoop:
             )
         if TRAINING_JOB_KEY in checkpoint.metrics:
             raise ValueError(f"checkpoint {job.job_id}:{checkpoint.step}'s training metrics name {TRAINING_JOB_KEY!r}")
-        handled = replace(job, checkpoints_handled=job.checkpoints_handled + 1)
+        if job.checkpoints_handled and not job.checkpoint_steps:
+            raise ValueError(f"recover the checkpoint steps of job {job.job_id} before publishing")
+        if checkpoint.step in job.checkpoint_steps:
+            raise ValueError(f"already published checkpoint {job.job_id}:{checkpoint.step}")
+        steps = tuple(sorted((*job.checkpoint_steps, checkpoint.step)))
+        handled = replace(job, checkpoints_handled=len(steps), checkpoint_steps=steps)
+        late = job.train_from is None and checkpoint.step != steps[-1]
+        parent = job.train_from
+        if late and late_parent is not None:
+            parent = late_parent(job.job_id, checkpoint.step)
         published = replace(
             state,
-            start=checkpoint.path if job.train_from is None else state.start,
+            start=checkpoint.path if job.train_from is None and not late else state.start,
             jobs=tuple(handled if running is job else running for running in state.jobs),
         )
         metrics = {
@@ -438,8 +484,8 @@ class JobLoop:
                 metrics=metrics,
                 artifact=Artifact.stored(checkpoint.content),
                 training_job_id=job.job_id,
-                train_from=job.train_from,
-                isolated=job.isolated,
+                train_from=parent,
+                isolated=job.isolated or (late and parent is not None),
             )
         )
 

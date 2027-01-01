@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from threading import Lock
 from typing import Any
@@ -81,7 +81,7 @@ class TrainerJobs:
     def __init__(self, trainer: TrainerJobsBase) -> None:
         self.trainer = trainer
 
-    def poll_jobs(self) -> TrainingCommit | None:
+    def poll_jobs(self, *, late_parent: Callable[[str, int], str] | None = None) -> TrainingCommit | None:
         """Read the progress of the running jobs. Return the next commit about one of them, or None: when a result
         waits for its commit or a request is reserved, when no job runs, and while every job runs with nothing new."""
         with self.trainer._lock:
@@ -90,7 +90,7 @@ class TrainerJobs:
             observed_state = self.trainer._state
         # Reading a job's checkpoints can take a while: the trainer lock stays free, so status remains live.
         with self.trainer.operations.measure("execution"):
-            polled = self.trainer._job_loop.poll(JobLoopState.from_dict(observed_state))
+            polled = self.trainer._job_loop.poll(JobLoopState.from_dict(observed_state), late_parent=late_parent)
         with self.trainer._lock:
             # A new training start, or a reservation, since the poll read the state: the next cycle polls again.
             if polled is None or self.trainer._state is not observed_state or self.trainer.pending_commit is not None:

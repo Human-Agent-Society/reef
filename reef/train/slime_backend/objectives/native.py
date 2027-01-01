@@ -6,8 +6,9 @@ model (``--custom-rm-path`` or ``--rm-type``), computes the advantages with its
 ``--advantage-estimator`` and trains its ``policy_loss``. Slime's own hooks
 customize the rest, for example ``--rollout-data-postprocess-path``, which sees
 the rollout data after the advantages and before the loss. A task job
-(``reef.train.slime_backend.rollouts``) differs only in its prompts and its
-generate step: a Harbor rollout gives each sample and the verifier its reward.
+(``reef.train.slime_backend.rollouts``) gets each sample from a Harbor rollout
+and its reward from the verifier. With a nonunit gamma, Reef's REINFORCE++
+patch advances the discount only on trainable actions in Harbor jobs.
 ``reef.train.slime_backend.objectives.loss_families`` knows this family by reference, so
 only the training driver and the workers import the Slime code.
 """

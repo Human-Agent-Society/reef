@@ -8,7 +8,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.routing.routing_fakes import routing_adapter
 
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.inference.connections import ProviderConnections
@@ -17,6 +16,7 @@ from reef.routing.adapter import RoutingAdapter, RoutingDecision, RoutingRequest
 from reef.routing.manifest import DEFAULT_RULE, RoutingScenario
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.routing.selection import READINESS_TEXT, TargetSelector
+from tests.routing.routing_fakes import routing_adapter
 
 
 class DefaultTargetSelector(TargetSelector):

@@ -5,8 +5,7 @@ from dataclasses import replace
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
-from tests.support.trajectory_uploads import atif, trajectory_lines
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.data_access import DataAccess
@@ -26,9 +25,12 @@ from reef.plugins.data_store import (
     TrajectoryReceipt,
 )
 from reef.plugins.work_queue import WorkLeaseLostError
+from reef.storage.data.segments import LocalSegmentStore
 from reef.storage.sql import trajectory_publication
 from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from reef.storage.sql.data import writes
+from tests.support.trajectory_uploads import atif, trajectory_lines
 
 
 @pytest.fixture
@@ -39,7 +41,13 @@ def publishers(postgres_config, tmp_path):
         files = stack.enter_context(closing(LocalTaskFileStore(tmp_path)))
 
         def open_publisher():
-            store = stack.enter_context(closing(PostgresDataStore(url, files, schema=f"{schema}_data")))
+            store = stack.enter_context(
+                closing(
+                    PostgresDataStore(
+                        url, files, schema=f"{schema}_data", segments=LocalSegmentStore(tmp_path / "segments")
+                    )
+                )
+            )
             database = stack.enter_context(closing(PostgresCoordinationDatabase(url, schema=schema)))
             return TrajectoryPublisher(store, SQLWorkQueue(database, lease_seconds=60, default_attempts=3))
 
@@ -244,3 +252,105 @@ def test_retention_forgets_the_old_incarnation_only(publishers):
     with pytest.raises(WorkLeaseLostError):
         first.publish("acme", claim, 0, [trajectory("0")])
     assert other.publish("acme", current, 0, [trajectory("new")]).items[0][0] == "new"
+
+
+@pytest.mark.parametrize("operation", ["create", "replace", "replace_many", "publish"])
+def test_segment_writers_exclude_reclaim_before_waiting_for_set_holds(publishers, monkeypatch, operation):
+    first, other = publishers
+    store = first.store
+    if operation == "replace":
+        store.create("acme", [trajectory("a")])
+    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 0)
+    uses = store.item_writes.item_uses
+    original = uses.lock_uses
+    checked = []
+
+    def check_order(connection, owner, metadata):
+        # A queued EXCLUSIVE lock must not get between the advisory lock and a writer's ROW SHARE.
+        # Probe from a second session before the writer even asks for the advisory lock.
+        table = connection.dialect.identifier_preparer.format_table(store.segment_table)
+        with pytest.raises(OperationalError) as refused, other.store.transaction() as probe:
+            probe.exec_driver_sql(f"LOCK TABLE {table} IN EXCLUSIVE MODE NOWAIT")
+        assert refused.value.orig.sqlstate == "55P03"
+        checked.append(owner)
+        return original(connection, owner, metadata)
+
+    monkeypatch.setattr(uses, "lock_uses", check_order)
+    if operation == "create":
+        store.create("acme", [trajectory("a")])
+    elif operation == "replace":
+        store.replace_trajectory("acme", "a", atif("replaced"))
+    elif operation == "replace_many":
+        store.replace_trajectories("acme", [trajectory("a")], [])
+    else:
+        first.publish("acme", take(first.queue), 0, [trajectory("a")])
+    assert checked == ["acme"]
+    assert other.store.read("acme", "a").content == atif("replaced" if operation == "replace" else "a")
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+def test_reclaim_is_excluded_but_the_claim_can_change_during_segment_io(publishers, monkeypatch, takeover):
+    first, other = publishers
+    claim = take(first.queue)
+    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 0)
+    original = first.store.segments.check_readable
+    checked = []
+
+    def assert_pinned(segments):
+        with other.store.transaction() as connection:
+            segment = other.store.segment_table.c.segment_id
+            query = select(segment).where(segment.in_(segments))
+            assert set(connection.scalars(query)) == set(segments)
+            assert connection.scalar(query.with_for_update(skip_locked=True)) is None
+
+    def check_readable(owner, segments):
+        assert_pinned(segments)
+        original(owner, segments)
+        checked.extend(segments)
+        with other.store.transaction() as connection:
+            work = other.queue.table.c
+            row = select(work.item_id).where(work.queue == claim.queue).with_for_update(skip_locked=True)
+            assert connection.scalar(row) == claim.id
+        if takeover:
+            assert other.queue.maintenance.requeue_expired(now=claim.lease_expires_at + 1)
+
+    monkeypatch.setattr(first.store.segments, "check_readable", check_readable)
+    write = first.store.item_writes.write_creates
+
+    def check_pin(*args, **kwargs):
+        result = write(*args, **kwargs)
+        assert_pinned(checked)
+        return result
+
+    monkeypatch.setattr(first.store.item_writes, "write_creates", check_pin)
+    if takeover:
+        with pytest.raises(WorkLeaseLostError):
+            first.publish("acme", claim, 0, [trajectory("a")])
+        assert other.receipts("acme", claim) == visible(other) == ()
+    else:
+        receipt = first.publish("acme", claim, 0, [trajectory("a")])
+        assert receipt.items == visible(other)
+        assert other.store.read("acme", "a").content == atif("a")
+    assert len(checked) == 1
+
+
+def test_a_committed_receipt_after_purge_needs_no_new_segment_read(publishers, monkeypatch):
+    first, other = publishers
+    claim = take(first.queue)
+    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 0)
+    items = [trajectory("a")]
+    receipt = first.publish("acme", claim, 0, items)
+    other.store.delete("acme", "a")
+    other.store.deleted_items.purge("acme", "a")
+
+    def unreadable(owner, segments):
+        raise OSError("unavailable staged segment")
+
+    monkeypatch.setattr(first.store.segments, "check_readable", unreadable)
+    assert first.publish("acme", claim, 0, items) == receipt
+    with pytest.raises(ItemConflictError):
+        first.publish("acme", claim, 0, [trajectory("changed")])
+    with pytest.raises(OSError, match="unavailable staged segment"):
+        first.publish("acme", claim, 1, items)
+    assert visible(other) == ()
+    assert other.receipts("acme", claim) == (receipt,)

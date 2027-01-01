@@ -6,8 +6,6 @@ import asyncio
 
 import pytest
 from aiohttp import web
-from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
 
 from reef.artifact.git_lfs import GitLFSArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -20,6 +18,8 @@ from reef.deploy.server import startup as assembly
 from reef.deploy.server.startup_objects import deployment_objects
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
 
 
 class OwnedComponent(StubTrainingComponent):

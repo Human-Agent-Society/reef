@@ -13,9 +13,6 @@ from urllib.parse import quote, unquote, urlsplit
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import deployed_live
-from tests.support.harness_service import create_harness_scenario
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
@@ -38,6 +35,9 @@ from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import deployed_live
+from tests.support.harness_service import create_harness_scenario
 
 SKILL = "---\nname: fix\ndescription: Fix the failing test first.\n---\n\nRun the tests, then fix.\n"
 COMMAND = "---\ndescription: Ship the change.\n---\n\nRun the tests and commit.\n"

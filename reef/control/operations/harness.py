@@ -39,7 +39,6 @@ from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.records import read_job_records
-from reef.train.service.job_queue import job_records_content
 
 #: What each state means, in the words the page prints beside it.
 STATE_WORDS = {
@@ -230,9 +229,11 @@ def harness_step_records(
         job = metrics.get(TRAINING_JOB_KEY)
         if not metrics.get("step_record") or not isinstance(job, Mapping):
             return {"status": "not_recorded", "files": []}
-        # The training service stored the job's record directory in the artifact store when the job ended.
+        content = dispatcher.coordination.work_queue.retained_job_records(scenario.name, str(job["job_id"]))
+        if content is None:
+            return {"status": "missing", "files": []}
         try:
-            directory = scenario.repository.backend.contents.materialize(job_records_content(str(job["job_id"])))
+            directory = scenario.repository.backend.contents.materialize(content)
         except ArtifactNotFoundError:
             return {"status": "missing", "files": []}
         try:

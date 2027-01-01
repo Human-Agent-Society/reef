@@ -11,10 +11,6 @@ from urllib.parse import urlencode
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harbor_tasks import task_for
-from tests.support.harness_jobs import IdleMethod, harness_jobs
-from tests.support.harness_service import harness_dispatcher as harness_jobs_dispatcher
-from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served
 
 from reef.control.api.app import create_app
 from reef.control.operations.tasks import unpack_task_archive
@@ -22,6 +18,10 @@ from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.training import JOBS_QUEUE
 from reef.storage.data.item_kinds import task_partition
 from reef.storage.data.queries import ItemFilter
+from tests.support.harbor_tasks import task_for
+from tests.support.harness_jobs import IdleMethod, harness_jobs
+from tests.support.harness_service import harness_dispatcher as harness_jobs_dispatcher
+from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 GZIP = {**AUTH, "Content-Type": "application/gzip"}

@@ -264,7 +264,7 @@ def test_retention_arguments_enforce_the_free_floor_even_for_an_explicit_cap(tot
     assert capped.capacity_bytes(total) == min(cap, total - total // 10)
     with pytest.raises(ValueError, match="must not exceed"):
         checkpoint_storage.retention_options(
-            ["--reef-checkpoint-max-storage-fraction=0.9", f"--reef-checkpoint-min-free-space-fraction={excess/100}"]
+            ["--reef-checkpoint-max-storage-fraction=0.9", f"--reef-checkpoint-min-free-space-fraction={excess / 100}"]
         )
 
 
@@ -1006,7 +1006,7 @@ def test_a_receipt_cannot_claim_a_foreign_asset_or_publish_an_incomplete_record(
     with TemporaryDirectory() as directory:
         tmp_path = Path(directory).resolve()
         name = {
-            "sibling": f"other/iter_{rollout+1:07d}",
+            "sibling": f"other/iter_{rollout + 1:07d}",
             "parent": f"../iter_{rollout:07d}",
             "bare": f"iter_{rollout:07d}",
         }[kind]

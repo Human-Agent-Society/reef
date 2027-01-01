@@ -12,14 +12,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from tests.support.local_rounds import run_rounds
-from tests.support.polling import wait_for_value, wait_until
-from tests.support.records import inference, report
-from tests.support.round_scripts import REPLY, TOKEN, SavingComponent
-from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
-from tests.support.served_app import Served
-from tests.support.trajectory_uploads import dispatcher_for
-
 from recipes.tttd.examples.start_recipe import running_run, wait_for_first_round
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
@@ -28,6 +20,13 @@ from reef.control.recipe.sources import DirectorySources
 from reef.core.training_jobs import JobStatus
 from reef.deploy.recipe_cli import ReefServer
 from reef.storage.data.training_job import TrainingJob
+from tests.support.local_rounds import run_rounds
+from tests.support.polling import wait_for_value, wait_until
+from tests.support.records import inference, report
+from tests.support.round_scripts import REPLY, TOKEN, SavingComponent
+from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
+from tests.support.served_app import Served
+from tests.support.trajectory_uploads import dispatcher_for
 
 SCENARIO = "s"
 MODEL = "m"

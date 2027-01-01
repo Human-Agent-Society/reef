@@ -12,13 +12,13 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.records import inference, report
-from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round, set_plan_sizes
-from tests.support.stale_samples import StaleSampleTests
 
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.training.job_data import JobData, trajectory_groups
 from reef.train.entropic_advantages import comparison_set_advantages
+from tests.support.records import inference, report
+from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round, set_plan_sizes
+from tests.support.stale_samples import StaleSampleTests
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "coral" / "recipe"

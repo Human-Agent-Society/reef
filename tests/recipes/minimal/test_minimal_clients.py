@@ -10,9 +10,9 @@ import reef_client
 from aiohttp import web
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.served_app import Served
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from tests.support.served_app import Served
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "examples"
 

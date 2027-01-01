@@ -131,17 +131,11 @@ MISSING_REWARD = "No reward file found at /t/verifier/reward.txt or /t/verifier/
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("environment", "failure", "output", "names_the_mount"),
-    [
-        ("docker", MISSING_REWARD, False, True),
-        ("docker", MISSING_REWARD, True, False),
-        ("docker", "docker compose build failed", False, False),
-        ("e2b", MISSING_REWARD, False, False),
-    ],
-)
+@pytest.mark.parametrize("environment", ["docker", "e2b"])
+@pytest.mark.parametrize("failure", [MISSING_REWARD, "docker compose build failed"])
+@pytest.mark.parametrize("output", [False, True])
 def test_only_a_missing_reward_and_missing_output_on_local_docker_point_to_a_mount_problem(
-    tmp_path: Path, monkeypatch, environment: str, failure: str, output: bool, names_the_mount: bool
+    tmp_path: Path, monkeypatch, environment: str, failure: str, output: bool
 ) -> None:
     class Lab:
         def __init__(self, trials_dir: Path) -> None:
@@ -164,7 +158,7 @@ def test_only_a_missing_reward_and_missing_output_on_local_docker_point_to_a_mou
     assert runner.run("hello-world") == 1
     (event,) = TrialReader()(tmp_path / "sessions")
     assert event["failed"] and event["reward"] is None
-    if names_the_mount:
+    if environment == "docker" and failure == MISSING_REWARD and not output:
         assert event["error"].startswith(failure) and "the Docker VM does not share that path" in event["error"]
     else:
         assert event["error"] == failure
@@ -197,6 +191,8 @@ def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
             dump(trial, "first")
             (trial / "agent" / "trajectory.cont-1.json").write_text("{ truncated")
             dump(trial, "second", "trajectory.cont-2.json")
+            dump(trial, "middle", "trajectory.cont-9.json")
+            dump(trial, "final", "trajectory.cont-101.json")
             if names_its_trial:
                 # A second new trial makes the directory alone ambiguous, so only the URI can identify ours.
                 dump(self.trials_dir / f"{task}__other", "from another run")
@@ -212,9 +208,9 @@ def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
 
     assert runner.run("hello-world") == 0
     events = TrialReader()(tmp_path / "sessions")
-    assert [event["type"] for event in events] == ["verifier", "step", "step", "step"]
+    assert [event["type"] for event in events] == ["verifier"] + ["step"] * 5
     assert events[0]["reward"] == 1.0 and events[0]["task"] == "hello-world"
-    assert [step["message"] for step in events[1:]] == ["first", "second", "last"]
+    assert [step["message"] for step in events[1:]] == ["first", "second", "middle", "last", "final"]
 
 
 @pytest.mark.unit

@@ -1,5 +1,6 @@
 """Observable training contracts independent of the training backend."""
 
+import json
 import math
 import sys
 from dataclasses import replace
@@ -9,7 +10,6 @@ from pathlib import Path
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.trajectories import recorded_trajectory
 
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.samples.generator import TaskRollout
@@ -22,41 +22,34 @@ from reef.train.learning_rate import (
 )
 from reef.train.parameters import check_finite_number
 from reef.train.task_rollouts import HarborSettings, RolloutSettings, training_rollout
+from tests.support.trajectories import recorded_trajectory
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 
-@given(st.integers(2**1024, 2**2048))
-@example(10**309)
-def test_policy_rewards_must_fit_in_a_finite_float(magnitude):
-    for value in (magnitude, -magnitude):
-        sample = recorded_trajectory("r", {}, value)
+@given(st.integers(2**1024, 2**2048), st.integers(1, int(sys.float_info.max)), st.integers(1, 10**6))
+@example(10**309, int(sys.float_info.max), 1)
+@example(2**1024, int(sys.float_info.max), 2)
+def test_training_fields_agree_on_both_sides_of_the_finite_float_boundary(magnitude, numerator, denominator):
+    for sign in (1, -1):
+        value = sign * magnitude
+        assert trajectory_reward(recorded_trajectory("r", {}, sign * numerator)) == float(sign * numerator)
         with pytest.raises(ValueError, match="finite reward"):
-            trajectory_reward(sample)
+            trajectory_reward(recorded_trajectory("r", {}, value))
+        with pytest.raises(ValueError, match="coefficient must be"):
+            check_finite_number("coefficient", value)
+        with pytest.raises(ValueError, match="verifier_timeout_reward must be"):
+            HarborSettings(verifier_timeout_reward=value)
+        with pytest.raises(ValueError, match="step_deadline_seconds must be"):
+            RolloutSettings(rollouts_per_task=2, step_deadline_seconds=value)
+        for field in ("peak_learning_rate", "initial_learning_rate", "min_learning_rate"):
+            with pytest.raises(ValueError, match=field + " must be"):
+                replace(LearningRateSchedule("run", 1.0), **{field: value})
+    accepted = LearningRateSchedule("run", numerator, initial_learning_rate=numerator, min_learning_rate=numerator)
+    assert (
+        accepted.initial_learning_rate == accepted.min_learning_rate == accepted.peak_learning_rate == float(numerator)
+    )
 
-
-@pytest.mark.parametrize(
-    ("field", "validate"),
-    [
-        ("peak_learning_rate", lambda n: LearningRateSchedule("run", n)),
-        ("initial_learning_rate", lambda n: LearningRateSchedule("run", 1.0, initial_learning_rate=n)),
-        ("min_learning_rate", lambda n: LearningRateSchedule("run", 1.0, min_learning_rate=n)),
-        ("coefficient", lambda n: check_finite_number("coefficient", n)),
-        ("verifier_timeout_reward", lambda n: HarborSettings(verifier_timeout_reward=n)),
-        ("step_deadline_seconds", lambda n: RolloutSettings(rollouts_per_task=2, step_deadline_seconds=n)),
-    ],
-)
-@given(magnitude=st.integers(2**1024, 2**2048))
-@example(magnitude=10**309)
-def test_oversized_training_numbers_raise_the_fields_validation_error(field, validate, magnitude):
-    for value in (magnitude, -magnitude):
-        with pytest.raises(ValueError, match=field + " must be"):
-            validate(value)
-
-
-@given(st.integers(1, int(sys.float_info.max)), st.integers(1, 10**6))
-@example(int(sys.float_info.max), 1)
-def test_representable_training_numbers_keep_their_input_contracts(numerator, denominator):
     # Learning rates accept Real values. The wire parameters accept only JSON numbers.
     rate = Fraction(numerator, denominator)
     assert LearningRateSchedule("run", rate).peak_learning_rate == float(rate)
@@ -78,7 +71,7 @@ def test_representable_training_numbers_keep_their_input_contracts(numerator, de
 @example([0, 1, -1, 0, 1], 256)
 @example([1, 0, -1], 1023)
 @example([0, 1, -1, 0, 1], 1023)
-def test_reward_units_preserve_the_adaptive_entropic_solution(rewards, power):
+def test_entropic_solution_tracks_units_and_sample_order(rewards, power):
     """The KL target is reachable when fewer than half the rewards tie for the maximum."""
     reference, beta = adaptive_entropic_advantages(rewards)
     scaled, adjusted = adaptive_entropic_advantages([math.ldexp(r, power) for r in rewards])
@@ -86,6 +79,9 @@ def test_reward_units_preserve_the_adaptive_entropic_solution(rewards, power):
     # Recover the scaled solution in the original units. Subtracting the scaled extremes can overflow.
     recovered = math.ldexp(adjusted, power)
     assert recovered == pytest.approx(beta, rel=1e-10, abs=0)
+    reverse, reverse_beta = adaptive_entropic_advantages(list(reversed(rewards)))
+    assert reverse == pytest.approx(reference[::-1])
+    assert reverse_beta == pytest.approx(beta)
     mass = [math.exp(recovered * (r - max(rewards))) for r in rewards]
     probabilities = [p / math.fsum(mass) for p in mass]
     kl = math.fsum(p * math.log(len(rewards) * p) for p in probabilities if p)
@@ -96,7 +92,7 @@ def test_reward_units_preserve_the_adaptive_entropic_solution(rewards, power):
 @given(st.lists(st.lists(st.integers(-10, 10), min_size=1, max_size=5), min_size=1, max_size=5))
 @example([[1], [0, 1, 0], [1, 0]])
 @example([[0, 1], [1]])
-def test_short_comparison_sets_do_not_disturb_other_groups(groups):
+def test_comparison_groups_keep_their_signal_when_permuted_with_short_groups(groups):
     """Every complete group has exactly its standalone signal. A group below three has none."""
     data = JobData(
         "job",
@@ -120,6 +116,9 @@ def test_short_comparison_sets_do_not_disturb_other_groups(groups):
         assert (values[offset : offset + len(group)], beta) == expected
         offset += len(group)
     assert offset == len(values)
+    reverse, shuffled = comparison_set_advantages(replace(data, samples=data.samples[::-1]))
+    assert reverse == pytest.approx(values[::-1])
+    assert shuffled["adaptive_betas"] == pytest.approx(metrics["adaptive_betas"][::-1])
 
 
 # Fixes: ec1b606e0, 492b3e5c4, 0d1e3131b, 63c24b2fb
@@ -136,7 +135,7 @@ def test_short_comparison_sets_do_not_disturb_other_groups(groups):
 @example([(200, False), (200, True)], 1.0, True)
 @example([(402, False), (200, True)], 0.0, False)
 @example([(429, False), (200, True)], 0.0, False)
-def test_training_discards_invalid_rollouts_without_changing_verifier_results(calls, reward, aborted):
+def test_only_transient_model_failures_recover_after_a_final_answer(calls, reward, aborted):
     """A recovered transient failure can train. A lasting refusal or engine abort invalidates the entire attempt."""
     statuses = tuple(status for status, _ in calls)
     answered = tuple(answer for _, answer in calls)
@@ -162,6 +161,10 @@ def test_training_discards_invalid_rollouts_without_changing_verifier_results(ca
     assert trained.rewards == named
     assert trained.is_infrastructure_failure == (reward is None or not eligible)
     assert training_rollout(trained) == trained
+    retry = replace(result, model_call_statuses=(*statuses, 200), model_calls_answered=(*answered, True))
+    recovered = training_rollout(retry)
+    assert recovered.reward == (None if aborted or {401, 402}.intersection(statuses) else reward)
+    assert recovered.rewards == named
 
 
 @given(
@@ -169,37 +172,31 @@ def test_training_discards_invalid_rollouts_without_changing_verifier_results(ca
     st.floats(0, 1),
     st.integers(0, 20),
     st.sampled_from(["linear", "cosine"]),
-)
-@example(sys.float_info.max, 0.052, 1, "linear")
-@example(sys.float_info.max, 0.052, 0, "cosine")
-def test_finite_rates_reach_the_exact_peak_with_or_without_warmup(peak, fraction, warmup, style):
-    low = peak * fraction
-    schedule = LearningRateSchedule("run", peak, warmup, style, 10, low, low)
-    rates = [schedule.learning_rate(step) for step in range(warmup + 11)]
-    assert rates[0] == (low if warmup else peak)
-    assert rates[warmup] == peak
-    assert rates[-1] == low
-    assert rates[: warmup + 1] == sorted(rates[: warmup + 1])
-    assert rates[warmup:] == sorted(rates[warmup:], reverse=True)
-
-
-@given(
-    st.integers(0, 20),
     st.integers(1, 20),
-    st.sampled_from(["linear", "cosine"]),
     st.lists(st.integers(0, 10), min_size=1, max_size=10),
 )
-def test_checkpoint_boundaries_do_not_change_learning_rates(warmup, decay, style, steps):
-    """Saving and reloading after any number of optimizer updates preserves the schedule exactly."""
-    schedule = LearningRateSchedule("run", 0.1, warmup, style, decay)
+@example(sys.float_info.max, 0.052, 1, "linear", 10, [0, 1, 10, 1])
+@example(sys.float_info.max, 0.052, 0, "cosine", 10, [1, 0, 9, 1])
+def test_rate_curve_survives_json_restarts_through_warmup_decay_and_floor(peak, fraction, warmup, style, decay, steps):
+    low = peak * fraction
+    schedule = LearningRateSchedule("run", peak, warmup, style, decay, low, low)
+    steps = [*steps, max(0, warmup + decay + 2 - sum(steps))]
+    rates = tuple(schedule.learning_rate(i) for i in range(sum(steps)))
+    assert rates[0] == (low if warmup else peak)
+    assert rates[warmup] == peak and rates[-2:] == (low, low)
+    assert list(rates[: warmup + 1]) == sorted(rates[: warmup + 1])
+    assert list(rates[warmup:]) == sorted(rates[warmup:], reverse=True)
+
     state = LearningRateScheduleState(schedule)
-    expected = state.learning_rates(sum(steps))
+    assert state.learning_rates(sum(steps)) == rates
     actual = []
     for count in steps:
         actual.extend(state.learning_rates(count))
-        state = LearningRateScheduleState.from_dict(state.advanced(count).to_dict())
+        state = LearningRateScheduleState.from_dict(
+            json.loads(json.dumps(state.advanced(count).to_dict(), allow_nan=False))
+        )
         assert resolve_learning_rate_schedule_state(state, schedule) == state
         assert resolve_learning_rate_schedule_state(state, None) == state
-    assert tuple(actual) == expected
+    assert tuple(actual) == rates
     assert state.completed_steps == sum(steps)
     assert resolve_learning_rate_schedule_state(state, replace(schedule, name="reset")).completed_steps == 0

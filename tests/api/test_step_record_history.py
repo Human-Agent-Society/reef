@@ -7,6 +7,13 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+
+from reef.control.api.app import create_app
+from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.scenario import Scenario
+from reef.core.work.training import job_records_content
+from reef.harness.tree.tree import TreePatch
+from reef.train.harness_backend.records import MAX_RECORD_BYTES, read_job_records
 from tests.support.harness_jobs import HarnessJobs, changed_rules, harness_jobs
 from tests.support.harness_service import (
     catalog,
@@ -15,12 +22,6 @@ from tests.support.harness_service import (
     train_request,
     wait_for_rows,
 )
-
-from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.scenario import Scenario
-from reef.harness.tree.tree import TreePatch
-from reef.train.harness_backend.records import MAX_RECORD_BYTES, read_job_records
 
 SCENARIO = "agents"
 
@@ -88,6 +89,20 @@ def test_step_record_http_contract(tmp_path: Path) -> None:
             assert (await client.get("/reef/harness/artifacts/99/records", headers=headers)).status == 404
             response = await client.get("/reef/harness/artifacts/0/records", headers=headers)
             assert (await response.json())["status"] == "not_recorded"
+            # History outlives queue retention. A missing selected object must never fall back to stale legacy files.
+            job_id = catalog(scenario)[0]["metrics"]["training_job"]["job_id"]
+            queue = dispatcher.coordination.work_queue
+            selected = queue.retained_job_records(SCENARIO, job_id)
+            assert selected and selected != job_records_content(job_id)
+            contents = scenario.repository.backend.contents
+            contents.store(job_records_content(job_id), contents.materialize(selected))
+            contents.discard(selected)
+            response = await client.get(url, headers=headers)
+            assert await response.json() == {"status": "missing", "files": []}
+            # A pre-upgrade step has only the legacy name.
+            queue.forget_job_records(SCENARIO)
+            response = await client.get(url, headers=headers)
+            assert (await response.json())["status"] == "retained"
         finally:
             await client.close()
 

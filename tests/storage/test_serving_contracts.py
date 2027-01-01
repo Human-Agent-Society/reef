@@ -6,7 +6,6 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
-from tests.support.coordination import memory_coordination
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.messages import EmptyMessage
@@ -36,6 +35,7 @@ from reef.core.work.inference import (
 from reef.core.work.queue import NewWork, WorkItem
 from reef.execution.workers import SERVICE_NAMES
 from reef.protocol.base import MessageError
+from tests.support.coordination import memory_coordination
 
 SERVED = ServedArtifact("artifact-1", "http://engine:8000", "math-v1")
 SELECTION = ArtifactSelection({"weights": "artifact-1", "records": "records-1"})

@@ -12,11 +12,9 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from sqlalchemy import event
-from tests.support.polling import became_true
-from tests.support.recipe_sources import tar_gz
-from tests.support.records import inference, report
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
 from reef.control.operations.recipe_rounds import run_deadline
@@ -66,7 +64,12 @@ from reef.core.work.recipe_rounds import (
 from reef.execution.sandbox.round_machine import HostTrials, RoundTrials
 from reef.execution.sandbox.round_trial import RoundTrial
 from reef.protocol.base import ReefError
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from reef.storage.sql.scenario.state_documents import SQLStateStore
+from tests.support.polling import became_true
+from tests.support.recipe_sources import tar_gz
+from tests.support.records import inference, report
+from tests.support.trajectory_uploads import dispatcher_for
 
 SRC_ONLY = b"""\
 schema: reef.recipe/1
@@ -348,27 +351,42 @@ def test_a_round_of_a_release_that_kept_no_attempts_loads_and_goes_on(tmp_path: 
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_a_stored_run_or_round_without_the_new_keys_loads_and_a_wrong_value_is_refused() -> None:
-    kept = {"name": "demo", "version": "1", "started_at": 1.5, "deadline": 9.5, "labels": {"started_by": "u"}}
-    run = RecipeRun("a" * 32, "0" * 64, "weights", {}, **kept)
-    assert RecipeRun.from_document(run.document()) == run
-    old = {key: value for key, value in run.document().items() if key not in ("name", "version")}
-    for key in ("started_at", "ended_at", "ended_commit", "deadline", "labels"):
-        del old[key]
-    loaded = RecipeRun.from_document(old)
-    assert (loaded.deadline, loaded.labels, loaded.ended_commit) == (None, {}, None)
-    assert (loaded.name, loaded.version, loaded.started_at, loaded.ended_at) == (None, None, None, None)
-    record = RoundRecord(0, 2, "decided", None, None, attempts=(RoundAttempt(1), RoundAttempt(2, 1.0, 2.0)))
-    assert RoundRecord.from_document(record.document()) == record
+@pytest.mark.property
+@given(
+    st.sets(st.sampled_from(("name", "version", "started_at", "ended_at", "ended_commit", "deadline", "labels"))),
+    st.integers(2, 10),
+)
+@example(set(), 2)
+@example({"name"}, 3)
+@example({"name", "version", "started_at", "ended_at", "ended_commit", "deadline", "labels"}, 2)
+def test_stored_rounds_survive_partial_upgrades_but_reject_invalid_attempt_histories(omitted, count):
+    run = RecipeRun(
+        "a" * 32,
+        "0" * 64,
+        "weights",
+        {},
+        name="demo",
+        version="1",
+        started_at=1.5,
+        deadline=9.5,
+        labels={"started_by": "u"},
+    )
+    old = {k: v for k, v in run.document().items() if k not in omitted}
+    expected = replace(run, **{key: {} if key == "labels" else None for key in omitted})
+    assert RecipeRun.from_document(json.loads(json.dumps(old))) == expected
+    assert RecipeRun.from_document(expected.document()) == expected
+    attempts = tuple(RoundAttempt(i) if i == 1 else RoundAttempt(i, i - 1.0, float(i)) for i in range(1, count + 1))
+    record = RoundRecord(0, count, "decided", None, None, attempts=attempts)
+    assert RoundRecord.from_document(json.loads(json.dumps(record.document()))) == record
     with pytest.raises(RoundStoreError, match="ended_at"):
-        RecipeRun("a" * 32, "0" * 64, "weights", {}, ended_at=2.0)
+        replace(expected, ended_at=2.0)
     with pytest.raises(RoundStoreError, match="finite Unix time"):
-        RoundAttempt(1, float("nan"))
-    with pytest.raises(RoundStoreError, match="1 to its attempt"):
-        RoundRecord(0, 2, "src", None, None, attempts=(RoundAttempt(2),))
+        replace(attempts[0], started_at=float("nan"))
+    for i in range(count):
+        with pytest.raises(RoundStoreError, match="1 to its attempt"):
+            replace(record, attempts=attempts[:i] + attempts[i + 1 :])
     with pytest.raises(RoundStoreError, match="decided_at"):
-        RoundRecord(0, 1, "src", None, None, decided_at=1.0)
+        replace(record, stage="src", decided_at=1.0)
 
 
 @pytest.mark.integration
@@ -774,38 +792,39 @@ def test_a_start_stopped_between_its_writes_leaves_no_run_that_the_open_index_mi
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_each_read_of_the_rounds_and_runs_is_one_query_of_the_keys_that_it_needs(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_round_reads_stay_scoped_to_one_run_and_one_query_as_the_history_grows(tmp_path: Path) -> None:
     with closing(SQLiteScenarioStorage(tmp_path)) as storage, closing(storage.open("s")) as session:
         runs = ScenarioRecipeRuns(session.states.open(RUNS_STORE_NAME), RunReports(), scenario="s")
-        ended = runs.start("source", "weights", {})
-        ended = runs.end(ended, "stopped", "done")
+        ended = runs.end(runs.start("source", "weights", {}), "stopped", "done")
         run = runs.start("source", "weights", {})
-        records = [RoundRecord(number, 1, "decided", None, None) for number in range(12)]
-        summaries = [RoundSummary(number, "kept") for number in range(12)]
-        for run_id in (ended.run_id, run.run_id):
-            rounds = ScenarioRounds(runs.store, run_id)
-            assert rounds.current() is None and rounds.newest(5) == () and rounds.summaries() == ()
-            for record, summary in zip(records, summaries, strict=True):
-                rounds.write(record)
-                rounds.write_summary(summary)
-                rounds.write_state("state", f"key-{record.round}", record.round)
         queries: list[str] = []
 
-        def keep(_conn, _cursor, statement: str, _params, _context, _many) -> None:
+        def keep(_conn, _cursor, statement, _params, _context, _many):
             if statement.startswith("SELECT"):
                 queries.append(statement)
 
+        assert isinstance(runs.store, SQLStateStore) and isinstance(runs.store.database, SQLiteScenarioDatabase)
         event.listen(runs.store.database._engine, "before_cursor_execute", keep)
-        assert rounds.current() == records[-1]
-        assert rounds.newest(5) == tuple(records[-5:])
-        assert rounds.summaries() == tuple(summaries)
-        assert runs.runs() == sorted([ended, run], key=lambda item: item.run_id)
-        assert len(queries) == 4 and all("document_key >= ?" in query for query in queries)
+        for owner in (ended, run):
+            rounds = ScenarioRounds(runs.store, owner.run_id)
+            assert rounds.current() is None and rounds.newest(5) == () and rounds.summaries() == ()
+            records, summaries = [], []
+            for number in range(12):
+                records.append(RoundRecord(number, 1, "decided", owner.run_id, None))
+                summaries.append(RoundSummary(number, "kept", feedback={"owner": owner.run_id}))
+                rounds.write(records[-1])
+                rounds.write_summary(summaries[-1])
+                rounds.write_state("state", f"key-{number}", number)
+                queries.clear()
+                assert rounds.current() == records[-1] and rounds.newest(5) == tuple(records[-5:])
+                assert rounds.summaries() == tuple(summaries)
+                assert runs.runs() == sorted([ended, run], key=lambda item: item.run_id)
+                assert len(queries) == 4 and all("document_key >= ?" in q for q in queries)
 
 
-@pytest.mark.unit
-def test_many_threads_check_a_round_in_the_store_and_open_no_session(
+@pytest.mark.integration
+def test_concurrent_readers_follow_phase_retry_deadline_and_run_closure_without_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with (
@@ -821,23 +840,31 @@ def test_many_threads_check_a_round_in_the_store_and_open_no_session(
         credential = RoundCredential("s", run.run_id, 0, 1, "src", 4102444800)
         monkeypatch.setattr(storage, "open", lambda scenario: pytest.fail("the check opened a session"))
 
-        def check(_index: int) -> bool:
+        def check(claim: RoundCredential) -> bool:
             try:
-                require_open_round(storage, credential)
+                require_open_round(storage, claim)
             except RoundClosedError:
                 return False
             return True
 
-        assert all(pool.map(check, range(80)))
+        assert all(pool.map(check, [credential] * 80))
         # The deadline of the run closes the round, also while the round loop has not ended the run.
         kept = ScenarioRecipeRuns(store, RunReports(), scenario="s")
         kept.write(replace(run, deadline=time.time() - 1))
         with pytest.raises(RoundClosedError, match=r"the deadline of recipe run .* passed"):
             require_open_round(storage, credential)
         kept.write(replace(run, deadline=time.time() + 3600))
-        assert check(0)
+        assert check(credential)
+
         rounds.advance(record, "tests")
-        assert not any(pool.map(check, range(80))), "no check answers from an earlier read"
+        verifier = replace(credential, phase="tests")
+        retry = replace(credential, attempt=2)
+        claims = [credential, verifier, retry] * 40
+        assert list(pool.map(check, claims)) == [False, True, False] * 40
+        rounds.open(0, 2, None, None, error="retry")
+        assert list(pool.map(check, claims)) == [False, False, True] * 40
+        kept.end(run, "stopped", "done")
+        assert not any(pool.map(check, claims))
 
 
 @pytest.mark.integration

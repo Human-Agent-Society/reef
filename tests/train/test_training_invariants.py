@@ -6,7 +6,6 @@ from itertools import accumulate, batched, groupby, product
 from math import ceil
 
 import pytest
-from tests.support.trajectories import policy_trajectory
 
 from reef.core.trajectory.rendering import render_job_data, render_trajectory
 from reef.protocol.samples import TrajectorySample
@@ -21,8 +20,9 @@ from reef.train.slime_backend.preparation import (
 from reef.train.slime_backend.schedule import schedule_job_data as slime_schedule
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.schedule import schedule_job_data as tinker_schedule
+from tests.support.trajectories import policy_trajectory
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 PROMPT = 10
 END = 11
@@ -67,7 +67,7 @@ def check_turns(flags, boundaries):
     if not eligible:
         with pytest.raises(ValueError, match="one or more agent steps"):
             render_trajectory(template, document)
-        return
+        return 0
 
     # The same document is reused by two different owners. Every emitted segment must keep its own references.
     owners = ("first", "second")
@@ -98,12 +98,19 @@ def check_turns(flags, boundaries):
         trained = [token for token, keep in zip(tokens[-len(mask) :], mask, strict=True) if keep]
         assert trained == [token for turn in turns for token in (ord("ABCD"[turn]), END)]
 
+    return len(expected)
+
 
 def test_only_owned_completed_turns_train_once_despite_context_rewrites():
     """All 2,048 combinations of four copied flags, four truncation flags and three prefix changes."""
     for flags in product(tuple(product((False, True), repeat=2)), repeat=4):
-        for boundaries in product((0, 1), repeat=3):
-            check_turns(flags, boundaries)
+        counts = {cuts: check_turns(flags, cuts) for cuts in product((0, 1), repeat=3)}
+        assert counts[(1, 1, 1)] == flags.count((False, False))
+        for cuts, count in counts.items():
+            for i, cut in enumerate(cuts):
+                if not cut:
+                    split = (*cuts[:i], 1, *cuts[i + 1 :])
+                    assert count <= counts[split] <= count + 1
 
 
 def expected_units(labels, packed):
@@ -127,7 +134,7 @@ def check_schedule(job, labels, packed, size, shuffle, remainder):
         for backend in (slime_schedule, tinker_schedule):
             with pytest.raises(ValueError, match="do not form"):
                 backend(job, "comparison_set", schedule, step_size=size)
-        return
+        return None
     slime = slime_schedule(job, "comparison_set", schedule, step_size=size)
     tinker = tinker_schedule(job, "comparison_set", schedule, step_size=size)
     kept = units[: len(units) - tail] if remainder == "drop" else units
@@ -169,6 +176,12 @@ def check_schedule(job, labels, packed, size, shuffle, remainder):
                 seen.append(unit)
             assert not groups
         assert (sorted(seen) if shuffle else seen) == kept
+    # A multi-step read crossing the epoch boundary must match the corresponding optimizer steps.
+    start, end = per_epoch - 1, per_epoch + 1
+    crossing = to_slime_rollout_data(slime_payload_steps(payload, start, end), family)
+    assert crossing["external_step_sizes"] == list(slime.step_sizes[start:end])
+    assert [tokens[0] for tokens in crossing["tokens"]] == [row for step in tinker.steps[start:end] for row in step]
+    return len(tinker.steps)
 
 
 def test_comparison_sets_stay_whole_across_backend_schedules_and_checkpoint_slices():
@@ -182,7 +195,6 @@ def test_comparison_sets_stay_whole_across_backend_schedules_and_checkpoint_slic
         job = JobData(
             "training", tuple(replace(sample, group_id=label) for sample, label in zip(samples, labels, strict=True))
         )
-        for packed, size, shuffle, remainder in product(
-            (False, True), range(1, 5), (False, True), ("error", "partial", "drop")
-        ):
-            check_schedule(job, labels, packed, size, shuffle, remainder)
+        for packed, size, remainder in product((False, True), range(1, 5), ("error", "partial", "drop")):
+            ordered = check_schedule(job, labels, packed, size, False, remainder)
+            assert check_schedule(job, labels, packed, size, True, remainder) == ordered

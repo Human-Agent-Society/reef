@@ -17,18 +17,6 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harbor_tasks import task_for
-from tests.support.job_data import job_data_ref
-from tests.support.polling import async_wait_for_value
-from tests.support.trajectory_uploads import (
-    TOKEN,
-    atif,
-    dispatcher_for,
-    served,
-    trajectory_lines,
-    upload_live,
-    upload_trajectories,
-)
 
 from reef.artifact.backend import DefaultStart, FileDownload
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -51,6 +39,18 @@ from reef.data.worker import DataImport
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.train.service.job_queue import job_json
+from tests.support.harbor_tasks import task_for
+from tests.support.job_data import job_data_ref
+from tests.support.polling import async_wait_for_value
+from tests.support.trajectory_uploads import (
+    TOKEN,
+    atif,
+    dispatcher_for,
+    served,
+    trajectory_lines,
+    upload_live,
+    upload_trajectories,
+)
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/acme/data"

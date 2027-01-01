@@ -24,26 +24,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_evaluations import (
-    AUTH,
-    TOKEN,
-    ArtifactHandler,
-    ArtifactRuntime,
-    ModelCallingLab,
-    NoCallLab,
-    PayloadReads,
-    TreeCallingLab,
-    created,
-    evaluating_server,
-    finished,
-    harness_tree,
-    open_items,
-    taken,
-    tree_item,
-)
-from tests.support.polling import async_wait_for_value, async_wait_until
-from tests.support.runtime_stubs import served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.artifact import Artifact
 from reef.control.api.app import assemble_evaluations, create_app
@@ -67,6 +47,26 @@ from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
+from tests.support.artifact_evaluations import (
+    AUTH,
+    TOKEN,
+    ArtifactHandler,
+    ArtifactRuntime,
+    ModelCallingLab,
+    NoCallLab,
+    PayloadReads,
+    TreeCallingLab,
+    created,
+    evaluating_server,
+    finished,
+    harness_tree,
+    open_items,
+    taken,
+    tree_item,
+)
+from tests.support.polling import async_wait_for_value, async_wait_until
+from tests.support.runtime_stubs import served_weights_live
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 def test_a_repeated_cancel_finishes_a_cancel_whose_queue_write_failed(
@@ -455,8 +455,12 @@ def test_http_retry_accepts_expected_attempts_and_rejects_invalid_values(dispatc
                 assert error["request_id"]
             assert queue.items(EVALUATIONS_QUEUE, scenario="s") == before
 
+            for invalid_id in (None, "", " ", 42, "x" * 257):
+                refused = await client.post(f"{route}/retry", headers=AUTH, json={"operation_id": invalid_id})
+                assert refused.status == 400
             expected = {selected.id: selected.attempt_count}
-            retried = await client.post(f"{route}/retry", headers=AUTH, json={"expected_attempts": expected})
+            keyed = {"expected_attempts": expected, "operation_id": "retry/once"}
+            retried = await client.post(f"{route}/retry", headers=AUTH, json=keyed)
             assert retried.status == 202, await retried.text()
             assert (await retried.json())["state"] == "running"
             unchanged_peer = queue.read(EVALUATIONS_QUEUE, peer.id)
@@ -472,6 +476,11 @@ def test_http_retry_accepts_expected_attempts_and_rejects_invalid_values(dispatc
             replayed = await client.post(f"{route}/retry", headers=AUTH, json={"expected_attempts": expected})
             assert replayed.status == 202, await replayed.text()
             assert (await replayed.json())["state"] == settled_evaluation["state"]
+            assert (await client.post(f"{route}/retry", headers=AUTH, json=keyed)).status == 202
+            changed = {**keyed, "max_concurrent_rollouts": 2}
+            assert (await client.post(f"{route}/retry", headers=AUTH, json=changed)).status == 409
+            conflict = await client.post(f"{route}/resume", headers=AUTH, json={"operation_id": "retry/once"})
+            assert conflict.status == 409
             assert queue.items(EVALUATIONS_QUEUE, scenario="s") == settled
 
     asyncio.run(run())
@@ -1754,13 +1763,12 @@ def test_harbor_package_evaluation(
     import shutil
     import zipfile
 
-    from tests.support import artifact_evaluations as support
-
     from reef.artifact.files import directory_checksum
     from reef.artifact.sources import ArtifactSources, FileReader
     from reef.evaluation.service.endpoints import LocalCandidateEndpoints
     from reef.evaluation.service.template_worker import TaskTemplateWorker
     from reef.harness.harbor.releases import PACKAGE, release_root, scope_of
+    from tests.support import artifact_evaluations as support
 
     # Source CI has no Modal SDK. Exercise Harbor's provider class without constructing a cloud sandbox.
     if sandbox == "modal":

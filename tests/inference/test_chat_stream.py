@@ -4,8 +4,9 @@ import json
 from itertools import combinations, product
 
 import pytest
-from reef_client.provider_protocol import SSEFrameDecoder, frame_data
-from tests.support.json_reads import count_json_reads
+from hypothesis import example, given
+from hypothesis import strategies as st
+from reef_client.provider_protocol import SSEFrameDecoder, StreamFold, frame_data, stream_events
 
 from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
 from reef.inference.chat_streaming import (
@@ -21,6 +22,7 @@ from reef.inference.chat_streaming import (
     stream_error_frame,
 )
 from reef.inference.dialects import event_bytes
+from tests.support.json_reads import count_json_reads
 
 
 @pytest.mark.property
@@ -269,37 +271,60 @@ def test_only_a_cut_reply_may_omit_a_streamed_call_with_valid_json(finish_reason
 
 @pytest.mark.property
 @pytest.mark.parametrize("streamed", [0, 1, 2])
-def test_calls_after_a_broken_one_keep_distinct_wire_ids_and_indices(streamed: int) -> None:
+@given(st.lists(st.text(max_size=24), max_size=4), st.integers(1, 64))
+@example([], 1)
+def test_calls_after_a_broken_one_keep_distinct_wire_ids_and_indices(
+    streamed: int, extra: list[str], width: int
+) -> None:
     # SGLang can skip broken JSON in the completed parse after streaming it.
     broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
     functions = [{"name": "bash", "arguments": '{"command": "ls"}'}, {"name": "read", "arguments": '{"path": "a.py"}'}]
+    functions.extend({"name": "read", "arguments": json.dumps({"path": path}, ensure_ascii=False)} for path in extra)
     valid = [StreamedToolCall(i, f["name"], f["arguments"]) for i, f in enumerate(functions, 1)]
     relay = openai_relay(StreamedToolCall(0, "write_file", broken), *valid[:streamed])
     calls = [{"id": f"call-{i}", "type": "function", "function": f} for i, f in enumerate(functions, 1)]
-    sent = tool_deltas(relay.piece("text", "<tool_call>"))
-    assert len(sent) == streamed + 1
-    sent.extend(tool_deltas(relay.reconcile({"content": None, "tool_calls": calls})))
-    assert len({call["id"] for call in sent}) == 3
+    frames = relay.piece("text", "<tool_call>")
+    assert len(tool_deltas(frames)) == streamed + 1
+    frames.extend(relay.reconcile({"content": None, "tool_calls": calls}))
+    sent = tool_deltas(frames)
+    assert len({call["id"] for call in sent}) == 1 + len(functions)
     assert sent[0]["index"] == 0 and sent[0]["function"]["arguments"] == broken
     assert sent[1:] == [{"index": i, **call} for i, call in enumerate(calls, 1)]
+    wire = b"".join(frames)
+    fold = StreamFold()
+    for event in stream_events(wire[i : i + width] for i in range(0, len(wire), width)):
+        fold.add(event)
+    assert fold.response is not None
+    received = fold.response["choices"][0]["message"]["tool_calls"]
+    assert received[0]["function"] == {"name": "write_file", "arguments": broken}
+    assert received[1:] == calls
 
 
 @pytest.mark.property
 def test_two_calls_of_one_tool_match_in_order_for_every_prefix_of_the_first() -> None:
     first, second = json.dumps({"path": 'a file "é"'}, ensure_ascii=False), '{"path": "b"}'
-    for cut in range(len(first) + 1):
-        relay = openai_relay(StreamedToolCall(0, "read", first[:cut]), StreamedToolCall(1, "read", second))
-        sent = tool_deltas(relay.piece("text", "<tool_call>"))
+    for cut, other in product(range(len(first) + 1), range(len(second) + 1)):
+        relay = openai_relay(StreamedToolCall(0, "read", first[:cut]), StreamedToolCall(1, "read", second[:other]))
+        frames = relay.piece("text", "<tool_call>")
+        sent = tool_deltas(frames)
         calls = [
             {"id": "unset", "type": "function", "function": {"name": "read", "arguments": arguments}}
             for arguments in (first, second)
         ]
-        rest = tool_deltas(relay.reconcile({"content": None, "tool_calls": calls}))
+        rest = relay.reconcile({"content": None, "tool_calls": calls})
         assert [call["id"] for call in calls] == [delta["id"] for delta in sent]
+        assert len({call["id"] for call in calls}) == 2
         assert [delta["index"] for delta in sent] == [0, 1]
-        assert sent[1]["function"]["arguments"] == second
-        assert [delta["index"] for delta in rest] == ([0] if cut < len(first) else [])
-        assert "".join(delta["function"]["arguments"] for delta in [sent[0], *rest]) == first
+        assert [delta["function"]["arguments"] for delta in sent] == [first[:cut], second[:other]]
+        assert tool_deltas(rest) == [
+            {"index": i, "function": {"arguments": suffix}}
+            for i, suffix in enumerate((first[cut:], second[other:]))
+            if suffix
+        ]
+        fold = StreamFold()
+        for event in stream_events(frames + rest):
+            fold.add(event)
+        assert fold.response is not None and fold.response["choices"][0]["message"]["tool_calls"] == calls
 
 
 @pytest.mark.unit

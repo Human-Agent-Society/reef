@@ -54,7 +54,7 @@ def parse_client(value: object) -> ClientReport:
 def request_parameter(request: LearningRequest) -> dict[str, Any]:
     """``request`` as the ``request`` job parameter of a job that reads its request: its ID and its fields
     without the sample IDs, their source positions, and the component, which the job itself names."""
-    left_out = ("samples", "sources", "extra_positions", "component")
+    left_out = ("samples", "sources", "extra_positions", "component", "selection_digest")
     fields = {key: value for key, value in request.to_json().items() if key not in left_out}
     return {"id": request.id, **fields}
 
@@ -151,6 +151,8 @@ class TrainingRequest(LearningRequest, Message):
       train, so a source with a ``repeat`` below 1 lists that share. Sources can overlap. Missing on old requests.
     - ``extra_positions`` (list of integer): the distinct zero-based indices in ``samples`` of the members that train one time
       more than the integer part of their source's ``repeat``. Left out when empty.
+    - ``selection_digest`` (string): the SHA-256 of the admitted listing, trainer and repeats. Control alone sets
+      it. Omitted on older requests and requests without samples.
     - ``train_from`` (string): the non-empty ID of the artifact that the request's job starts from. Left out when
       null; when it is missing, the job starts from the scenario's training start.
     - ``component`` (string): the scenario component that the request's job trains, a non-empty name such as ``weights``
@@ -168,6 +170,7 @@ class TrainingRequest(LearningRequest, Message):
     sources: SourceMembers = ()
     extra_positions: tuple[int, ...] = ()
     component: str | None = None
+    selection_digest: str | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -180,6 +183,12 @@ class TrainingRequest(LearningRequest, Message):
             or len(set(self.samples)) != len(self.samples)
         ):
             raise MessageError("samples must be a non-empty list of distinct non-empty sample IDs")
+        if self.selection_digest is not None and (
+            not self.samples
+            or not isinstance(self.selection_digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", self.selection_digest)
+        ):
+            raise MessageError("selection_digest needs samples and a lowercase SHA-256 digest")
         if self.sources:
             validate_members(self.sources, len(self.samples))
         fractional = {
@@ -235,6 +244,8 @@ class TrainingRequest(LearningRequest, Message):
         samples = value.get("samples", ())
         if "samples" in value and (not isinstance(samples, list) or not samples):
             raise MessageError("samples must be a non-empty list of distinct non-empty sample IDs")
+        if "selection_digest" in value and value["selection_digest"] is None:
+            raise MessageError("selection_digest cannot be null")
         extra = value.get("extra_positions", [])
         if not isinstance(extra, list):
             raise MessageError("extra_positions must be a list of positions")
@@ -245,6 +256,7 @@ class TrainingRequest(LearningRequest, Message):
             sources=decode_members(value["sources"]) if "sources" in value else (),
             extra_positions=tuple(extra),
             component=value.get("component"),
+            selection_digest=value.get("selection_digest"),
         )
 
     def to_json(self) -> dict[str, JsonValue]:
@@ -255,6 +267,7 @@ class TrainingRequest(LearningRequest, Message):
             **super().to_json(),
             **({"client": client} if client else {}),
             **({"samples": list(self.samples)} if self.samples else {}),
+            **({"selection_digest": self.selection_digest} if self.selection_digest is not None else {}),
             **(
                 {"sources": [{**source.to_json(), "positions": list(indices)} for source, indices in self.sources]}
                 if self.sources
