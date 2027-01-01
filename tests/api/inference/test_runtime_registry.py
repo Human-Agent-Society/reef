@@ -222,9 +222,12 @@ def test_proxy_calls_keep_authentication_and_local_artifact_paths_isolated_acros
             claude = InferenceProxyRuntime(
                 model_path="claude-compatible", base_url=url, api_key="anthropic-secret"
             ).inference_handler
+            import copy
+
             body = {"messages": [{"role": "user", "content": prompt}]}
             other = {"model": "claude-compatible", "messages": []}
             stream_body = {"messages": [], "stream": True}
+            expected = copy.deepcopy((body, other, stream_body))
             assert await proxy.inference(InferenceArtifact(revision, local_path=tmp_path), chat, body) == {
                 "provider": "ok"
             }
@@ -236,9 +239,9 @@ def test_proxy_calls_keep_authentication_and_local_artifact_paths_isolated_acros
             finally:
                 await stream.close()
         assert received == [
-            (chat, body, revision, str(tmp_path), "Bearer secret", None, None),
-            (messages, other, "rev", None, None, "anthropic-secret", "2023-06-01"),
-            (chat, stream_body, revision, None, "Bearer secret", None, None),
+            (chat, expected[0], revision, str(tmp_path), "Bearer secret", None, None),
+            (messages, expected[1], "rev", None, None, "anthropic-secret", "2023-06-01"),
+            (chat, expected[2], revision, None, "Bearer secret", None, None),
         ]
 
     with TemporaryDirectory() as folder:
