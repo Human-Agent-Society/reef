@@ -190,7 +190,7 @@ def run_child(request: Mapping[str, object]) -> int:
             exec(compile(arguments[1], "<string>", "exec"), {"__name__": "__main__"})
         else:
             sys.argv = arguments
-            sys.path.insert(0, str(Path(arguments[0]).parent))
+            sys.path.insert(0, str(Path(arguments[0]).resolve().parent))
             runpy.run_path(arguments[0], run_name="__main__")
     except SystemExit as exc:
         if exc.code is None or isinstance(exc.code, int):
