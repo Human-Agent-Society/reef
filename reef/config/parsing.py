@@ -16,7 +16,7 @@ from reef.config.layout import reject_former_settings
 from reef.config.loading import interpolate_config_values
 from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.core.config import ConfigArgument, interpolate_config, parse_config_values
-from reef.core.http.origins import console_origins
+from reef.core.http.origins import allowed_hosts, console_origins
 from reef.core.model_metadata import ModelMetadata
 from reef.execution.sandbox.config import round_executor_class
 from reef.harness.runs.model_binding import ModelBinding
@@ -109,6 +109,7 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     """Read the Reef server settings from a resolved deployment's ``reef`` section."""
     values, _ = parse_service_arguments(config)
     values["console_origins"] = console_origins(values["console_origins"])
+    values["allowed_hosts"] = allowed_hosts(values["allowed_hosts"])
     values["routing_deployment"] = routing_deployment_settings(values["routing_deployment"])
     execution = {key: config[key] for key in ("execution", "executors") if key in config}
     reef_section = _reef_section(config)

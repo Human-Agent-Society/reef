@@ -87,6 +87,15 @@ class ServiceSettings:
             "list, with no path or wildcard. Empty allows no console."
         ),
     )
+    allowed_hosts: tuple[str, ...] = config_option(
+        (),
+        public_path=("reef", "allowed_hosts"),
+        help=(
+            "Additional DNS hostnames accepted in the HTTP Host header when authentication is disabled, as a "
+            "JSON/YAML list, without ports or wildcards. Loopback names, IP literals, reef.console-origins hosts, "
+            "and a non-wildcard reef.host are always accepted."
+        ),
+    )
     routing_manifest: str | None = config_option(
         None,
         public_path=("reef", "routing_manifest"),
@@ -768,6 +777,7 @@ class ServiceSettings:
             allow_unauthenticated=self.allow_unauthenticated,
             served_url=self.served_url,
             console_origins=self.console_origins,
+            allowed_hosts=self.allowed_hosts,
             routing_manifest=self.routing_manifest,
             routing_deployment=self.routing_deployment,
             recipe_sources=self.recipe_sources,
@@ -931,6 +941,7 @@ class ServiceSettings:
             served_url=srv.served_url,
             harness_inference_url=obs.harness_inference_url,
             console_origins=srv.console_origins,
+            allowed_hosts=srv.allowed_hosts,
             routing_manifest=srv.routing_manifest,
             routing_deployment=srv.routing_deployment,
             ray_address=trn.ray_address,

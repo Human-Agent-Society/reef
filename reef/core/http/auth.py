@@ -77,6 +77,10 @@ SIGNING_DIGEST = web.RequestKey("reef_signing_digest", bytes)
 #: Where the middleware keeps whether authentication is enabled (service tokens or a custom ``RequestAuthorizer``).
 AUTH_ENABLED = web.RequestKey("reef_auth_enabled", bool)
 
+#: Where ``service_application`` records whether authentication is enabled so middleware running before
+#: ``authenticate`` (such as browser and Host header checks) can tell without inspecting request state.
+APP_AUTH_ENABLED = web.AppKey("reef_app_auth_enabled", bool)
+
 #: Set by the middleware before calling an explicit authorizer when deployment service tokens are configured,
 #: so ``BearerTokenAuthorizer`` and its subclasses do not treat their own bearer tokens as scoped signing roots.
 DEPLOYMENT_SCOPED_ROOT = web.RequestKey("reef_deployment_scoped_root", bool)
@@ -940,6 +944,7 @@ def create_authentication_middleware(
 
 
 __all__ = [
+    "APP_AUTH_ENABLED",
     "CALLER",
     "EVALUATION_ROUTES",
     "MAX_DOWNLOAD_URL_SECONDS",
