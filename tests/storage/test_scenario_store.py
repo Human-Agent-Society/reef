@@ -557,6 +557,17 @@ def test_sqlite_storage_does_not_require_posix_locks(tmp_path):
 
         sys.modules['fcntl'] = None
         import reef
+        from reef.storage.data.local_tasks import LocalTaskFileStore
+
+        with closing(LocalTaskFileStore()) as files:
+            source = Path(sys.argv[1]) / "demo"
+            source.mkdir()
+            (source / "test").write_text("payload")
+            digest = files.write("scenario", source)
+            assert files.reclaim_unused(lambda candidates: set(), now=100, ttl=0) == 0
+            assert not files.delete("scenario", digest)
+            assert files.path("scenario", digest).is_dir()
+
         from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
         with closing(SQLiteScenarioStorage()) as factory:
