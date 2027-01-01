@@ -715,6 +715,7 @@ def flag_cancellation(cancelled: bool = False):
     return FlagCancellation(cancelled)
 
 
+@pytest.mark.unit
 def test_executor_launch_excludes_cancellation_and_pickles_executor(fake_ray):
     first = ExecutorLaunch(backend="ray", cancellation=flag_cancellation(False))
     second = ExecutorLaunch(backend="ray", cancellation=flag_cancellation(True))
@@ -807,6 +808,7 @@ def test_ray_launch_cancellation_during_health_wait_cleans_up_actors_and_lease(f
     assert len(leases) == 1 and leases[0].closes == 1
 
 
+@pytest.mark.unit
 def test_ray_future_cancellation_caps_wait_without_failure_state_and_wins_over_timeout(fake_ray, monkeypatch):
     from reef.execution.executor.ray import FAILURE_POLL_S, RayExecutorFuture
 

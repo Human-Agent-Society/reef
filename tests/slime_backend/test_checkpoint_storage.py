@@ -239,7 +239,7 @@ def test_storage_flags_unknown_assets_in_the_critic_root(tmp_path) -> None:
     assert any("unowned" in reason for reason in plan["reasons"])
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 class TestCheckpointStorage:
     def test_retention_settings_validates_fraction_budget(self) -> None:
         settings, unused = checkpoint_storage.retention_options(["--lr=0.1"])

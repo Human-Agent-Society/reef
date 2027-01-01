@@ -93,6 +93,7 @@ def test_modal_vm_policy_follows_the_current_compose_and_gpu_requirements(tmp_pa
 
 
 @pytest.mark.property
+@pytest.mark.parametrize("custom_limits", [False, True])
 @settings(max_examples=36, deadline=None)
 @given(st.sampled_from([None, 900, 28800.0]), st.one_of(st.none(), st.integers(0, 90000)), st.integers(0, 4000))
 @example(900, float("inf"), 0)
@@ -103,14 +104,20 @@ def test_modal_vm_policy_follows_the_current_compose_and_gpu_requirements(tmp_pa
 @example(900, 81599, 0)
 @example(900, 81600, 0)
 @example(900, 81601, 0)
-def test_cloud_defaults_and_the_lifetime_cap_agree_for_numeric_and_text_overrides(task, override, setup):
+def test_cloud_defaults_and_the_lifetime_cap_agree_for_numeric_and_text_overrides(
+    custom_limits, task, override, setup
+):
     # Harbor's default build and verifier each take 600 seconds, and cleanup adds one hour.
+    build, verifier = (300, 1200) if custom_limits else (600, 600)
     effective = override or task
-    lifetime = min(86400, 4800 + effective + setup) if effective else None
+    lifetime = min(86400, 3600 + build + verifier + effective + setup) if effective else None
     expected = {} if lifetime is None else {"kwargs": {"sandbox_timeout_secs": lifetime}}
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        (root / "task.toml").write_text(f"[agent]\ntimeout_sec = {task}\n" if task else "")
+        config = f"[agent]\ntimeout_sec = {task}\n" if task else ""
+        if custom_limits:
+            config += f"[verifier]\ntimeout_sec = {verifier}\n[environment]\nbuild_timeout_sec = {build}\n"
+        (root / "task.toml").write_text(config)
         limits = {"override_timeout_sec": override, "override_setup_timeout_sec": setup}
         as_text = {key: str(value) if value else value for key, value in limits.items()}
         for agent in (limits, as_text):

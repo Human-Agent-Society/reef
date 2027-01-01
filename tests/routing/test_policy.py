@@ -1757,6 +1757,7 @@ def test_policy_state_store_stat_cache_and_invalidation(tmp_path: Path, monkeypa
     assert store.load() == first and reads == 3
 
 
+@pytest.mark.unit
 @settings(deadline=None, max_examples=5)
 @given(keyword=st.from_regex("[a-z]{1,8}", fullmatch=True))
 def test_validation_checks_the_candidate_without_replacing_recovery_state(keyword):
@@ -1776,6 +1777,7 @@ def test_validation_checks_the_candidate_without_replacing_recovery_state(keywor
             assert RoutingSnapshot.load(current.controller.startup_source()).version == current.startup_version
 
 
+@pytest.mark.unit
 @settings(deadline=None, max_examples=4)
 @given(keyword=st.from_regex("[a-z]{1,7}", fullmatch=True))
 def test_prepare_recovers_even_when_the_configured_candidate_is_broken(keyword):

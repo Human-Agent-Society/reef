@@ -812,6 +812,7 @@ def test_validate_checks_a_source_without_an_image_as_fully_as_a_render(tmp_path
 
 
 # Fixes: 9f8f91054
+@pytest.mark.unit
 @settings(max_examples=12, deadline=None)
 @given(st.sampled_from(["qwen2.5", "opd"]), st.lists(st.integers(10000, 60000), unique=True, min_size=3, max_size=3))
 def test_tutorial_configs_keep_the_requested_ports_and_accept_them_as_reef_settings(script, ports):

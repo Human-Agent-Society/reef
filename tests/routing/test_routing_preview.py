@@ -962,6 +962,7 @@ def test_readiness_never_exceeds_the_client_or_router_capacity() -> None:
         assert RoutingPreviewClient(settings).readiness_concurrency() == min(capacity, limit)
 
 
+@pytest.mark.unit
 def test_the_preview_encodes_the_conversation_off_the_event_loop(monkeypatch):
     from reef.routing import preview
 
@@ -979,6 +980,7 @@ def test_the_preview_encodes_the_conversation_off_the_event_loop(monkeypatch):
     assert len(threads) == 1 and threads[0] != on_loop
 
 
+@pytest.mark.unit
 @settings(max_examples=8, deadline=None)
 @given(cancellations=st.integers(1, 4), fail=st.booleans())
 def test_cancelled_selection_drains_the_builder_before_returning(cancellations, fail):
@@ -1019,6 +1021,7 @@ def test_cancelled_selection_drains_the_builder_before_returning(cancellations, 
     asyncio.run(run())
 
 
+@pytest.mark.unit
 @settings(max_examples=8, deadline=None)
 @given(st.text(min_size=1, max_size=17), st.integers(min_value=2**64, max_value=2**90))
 def test_batched_preview_preserves_exact_json_and_yields_between_messages(text, number):
