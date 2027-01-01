@@ -43,7 +43,7 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.sandbox.task_environment import HARBOR_MODAL_ENVIRONMENT
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.protocol.evaluation.scores import RolloutScore
-from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
@@ -69,39 +69,44 @@ from tests.support.runtime_stubs import served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
 
-def test_a_repeated_cancel_finishes_a_cancel_whose_queue_write_failed(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def start_four_rollouts(client: TestClient, tmp_path: Path, queue: WorkQueue) -> tuple[str, str]:
+    artifact_id = await created(client, tmp_path, "add", "sort")
+    body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "rollouts_per_task": 2}
+    response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+    assert response.status == 202, await response.text()
+    evaluation_id = (await response.json())["evaluation_id"]
+    await open_items(queue, 4)
+    return evaluation_id, f"/reef/scenarios/s/evaluations/{evaluation_id}"
+
+
+async def interrupt_cancel(client: TestClient, route: str, queue: WorkQueue) -> None:
+    """Fail the first queue write after the evaluation is marked cancelled, then restore the real queue."""
+    interrupted = False
+
+    def fail_once(queue_name: str, item_ids: Sequence[str], error: str) -> int:
+        nonlocal interrupted
+        interrupted = True
+        patch.undo()
+        raise RuntimeError("coordination database refused cancel_items")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(queue, "cancel_items", fail_once)
+        response = await client.post(f"{route}/cancel", headers=AUTH)
+        assert interrupted and response.status == 500, await response.text()
+
+
+def test_a_repeated_cancel_finishes_a_cancel_whose_queue_write_failed(dispatcher_stack, tmp_path: Path) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     evaluations = assemble_evaluations(dispatcher)
-    real_cancel_items = queue.cancel_items
-    fail_next = False
-
-    def fail_once(queue_name: str, item_ids: Sequence[str], error: str) -> int:
-        nonlocal fail_next
-        if fail_next:
-            fail_next = False
-            raise RuntimeError("coordination database refused cancel_items")
-        return real_cancel_items(queue_name, item_ids, error)
-
-    monkeypatch.setattr(queue, "cancel_items", fail_once)
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         async with TestClient(server) as client:
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "rollouts_per_task": 2}
-            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
-            evaluation_id = accepted["evaluation_id"]
-            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
-            await open_items(queue, 4)
+            evaluation_id, route = await start_four_rollouts(client, tmp_path, queue)
 
             # First cancel stores failed/cancelled, then fails while cancelling rollout items.
-            nonlocal fail_next
-            fail_next = True
-            first = await client.post(f"{route}/cancel", headers=AUTH)
-            assert first.status == 500
+            await interrupt_cancel(client, route, queue)
             stored = await (await client.get(route, headers=AUTH)).json()
             assert (stored["state"], stored["error"]) == ("failed", CANCELLED_ERROR)
             assert any(not item.final for item in queue.items(EVALUATIONS_QUEUE, scenario="s"))
@@ -141,27 +146,11 @@ def test_a_repeated_cancel_after_partial_retention_preserves_saved_progress(
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     evaluations = assemble_evaluations(dispatcher)
-    real_cancel_items = queue.cancel_items
-    fail_next = False
-
-    def fail_once(queue_name: str, item_ids: Sequence[str], error: str) -> int:
-        nonlocal fail_next
-        if fail_next:
-            fail_next = False
-            raise RuntimeError("coordination database refused cancel_items")
-        return real_cancel_items(queue_name, item_ids, error)
-
-    monkeypatch.setattr(queue, "cancel_items", fail_once)
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         async with TestClient(server) as client:
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "rollouts_per_task": 2}
-            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
-            evaluation_id = accepted["evaluation_id"]
-            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
-            await open_items(queue, 4)
+            evaluation_id, route = await start_four_rollouts(client, tmp_path, queue)
 
             # Finish one rollout early with a score so its end time precedes the remaining cancellations.
             early = await taken(queue)
@@ -171,10 +160,7 @@ def test_a_repeated_cancel_after_partial_retention_preserves_saved_progress(
             early_ended_at = early_after.ended_at
 
             # First cancel stores failed/cancelled, then fails while cancelling the remaining rollout items.
-            nonlocal fail_next
-            fail_next = True
-            first = await client.post(f"{route}/cancel", headers=AUTH)
-            assert first.status == 500
+            await interrupt_cancel(client, route, queue)
 
             # Second cancel runs much later, ends the remaining three rollouts, and saves complete progress.
             monkeypatch.setattr(queue.database, "current_time", lambda: early_ended_at + 10.0)
@@ -209,27 +195,11 @@ def test_a_repeated_cancel_after_retention_expires_finishes_cleanup_without_savi
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     evaluations = assemble_evaluations(dispatcher)
-    real_cancel_items = queue.cancel_items
-    fail_next = False
-
-    def fail_once(queue_name: str, item_ids: Sequence[str], error: str) -> int:
-        nonlocal fail_next
-        if fail_next:
-            fail_next = False
-            raise RuntimeError("coordination database refused cancel_items")
-        return real_cancel_items(queue_name, item_ids, error)
-
-    monkeypatch.setattr(queue, "cancel_items", fail_once)
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         async with TestClient(server) as client:
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "rollouts_per_task": 2}
-            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
-            evaluation_id = accepted["evaluation_id"]
-            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
-            await open_items(queue, 4)
+            evaluation_id, route = await start_four_rollouts(client, tmp_path, queue)
 
             early = await taken(queue)
             queue.finish(EVALUATIONS_QUEUE, early.id, "w", {"score": RolloutScore(1.0).to_json()})
@@ -238,10 +208,7 @@ def test_a_repeated_cancel_after_retention_expires_finishes_cleanup_without_savi
             early_ended_at = early_after.ended_at
 
             # First cancel stores failed/cancelled, then fails before cancelling siblings or saving progress.
-            nonlocal fail_next
-            fail_next = True
-            first = await client.post(f"{route}/cancel", headers=AUTH)
-            assert first.status == 500
+            await interrupt_cancel(client, route, queue)
             with dispatcher.lifecycle.access.locked("s") as current:
                 stored = current.store.evaluations.read(evaluation_id)
                 assert stored is not None and stored.finished_at is not None
@@ -277,26 +244,13 @@ def test_a_repeated_cancel_after_retention_expires_finishes_cleanup_without_savi
     asyncio.run(run())
 
 
-def test_a_repeated_cancel_also_cancels_open_template_and_preparation_items(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_repeated_cancel_also_cancels_open_template_and_preparation_items(dispatcher_stack, tmp_path: Path) -> None:
     from reef.core.work.evaluation import TASK_TEMPLATE_KIND, preparation_id, rollout_item_id, template_item_id
     from reef.core.work.inference import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     evaluations = assemble_evaluations(dispatcher)
-    real_cancel_items = queue.cancel_items
-    fail_next = False
-
-    def fail_once(queue_name: str, item_ids: Sequence[str], error: str) -> int:
-        nonlocal fail_next
-        if fail_next:
-            fail_next = False
-            raise RuntimeError("coordination database refused cancel_items")
-        return real_cancel_items(queue_name, item_ids, error)
-
-    monkeypatch.setattr(queue, "cancel_items", fail_once)
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
@@ -315,10 +269,7 @@ def test_a_repeated_cancel_also_cancels_open_template_and_preparation_items(
             )
             prep_id = preparation_id(evaluation_id)
 
-            nonlocal fail_next
-            fail_next = True
-            first = await client.post(f"{route}/cancel", headers=AUTH)
-            assert first.status == 500
+            await interrupt_cancel(client, route, queue)
             # Simulate a partial failure that also left the preparation item queued (held back from the live worker).
             queue.append(
                 NewWork(
