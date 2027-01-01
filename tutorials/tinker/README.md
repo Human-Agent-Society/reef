@@ -68,9 +68,8 @@ The smoke prints one line `rollout N:` for each completion. It worked when the l
 - **The smoke raises an error or times out.** `reef recipe status SCENARIO` lists the runs of the scenario,
   `tinker-smoke-...`. Take the `run_id` from there: `reef recipe status SCENARIO RUN_ID` shows the newest rounds. The
   service log has the errors of Tinker.
-- **You run the smoke a second time.** The service trains one scenario. Use a fresh service and state directory for each
-  run. Keep the old state directory to inspect or resume its version. The random name keeps old reports out of a new run,
-  but does not let two scenarios train at once.
+- **You run the smoke a second time.** Reuse the service and state directory. The random scenario name gives each
+  run its own reports and versions. You can still inspect the earlier scenario.
 - **Your account has no access to the model.** Set another one in `MODEL` of `smoke.py`.
 
 ## What to know before you change it

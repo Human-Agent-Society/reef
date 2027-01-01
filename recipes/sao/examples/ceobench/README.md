@@ -67,10 +67,10 @@ curl -sS -H "Authorization: Bearer $(cat work/token)" \
 
 ### Run again
 
-Each replicate is an independent run from the base model, with one stack. Between replicates, run
-`docker compose down` or use a fresh `RUN_DIR`. A Slime deployment trains one scenario for its lifetime: a second
-seed on the same stack would start from the first seed's adapter. A second `./run.sh` on a running stack goes on with
-the recipe run of the first.
+The script defaults to `REEF_SCENARIO=ceobench-sao`. Running it again on that scenario continues the same recipe
+and adapter, even if you change the seed. To start a replicate from the base model, choose a new scenario name and
+keep the evaluation state separate. Scenarios take turns on the training GPUs. Check serving capacity before
+running several at once.
 
 ### Start the critic warm
 

@@ -84,9 +84,10 @@ These settings come from the environment:
 
 ### Switch streams, or restart
 
-A Slime deployment trains one scenario for its lifetime. A different stream name, or a fresh run directory, on a
-stack that has trained already fails with "training is already bound to scenario ...". Before you switch streams or
-start a variant, stop Reef. The harness refuses to go on with a scenario on which no recipe runs.
+A new stream name selects a new scenario. Scenarios on the same Slime deployment take turns on the training
+GPUs. This example reserves one GPU for serving, so a second stream may have to wait for serving capacity.
+The harness requires a running recipe on its scenario. Stop the stack before changing the deployment's
+`RUN_DIR` so it opens the intended state directory.
 
 A stopped stack restarts from `$RUN_DIR`:
 
