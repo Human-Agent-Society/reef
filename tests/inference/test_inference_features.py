@@ -1,6 +1,7 @@
 """The values of the native qualification's checks that need no engine, model or GPU."""
 
 import pytest
+
 from tests.smoke.inference_features import ExpectedToken
 
 

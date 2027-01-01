@@ -18,7 +18,6 @@ from typing import Any
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.trajectories import policy_trajectory
 
 from reef.core.trajectory.atif import source_record_id
 from reef.protocol.samples import TrajectorySample
@@ -29,6 +28,7 @@ from reef.train.slime_backend.objectives.distill.algorithm import (
 )
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.preparation import to_slime_rollout_data
+from tests.support.trajectories import policy_trajectory
 
 STUDENT_TOKENS = [5, 6, 7, 1, 2, 3]  # three prompt ids, three response ids
 STUDENT_LOSS_MASK = [1, 1, 1]
@@ -93,7 +93,7 @@ def test_reordered_flags_overwrite_every_distillation_setting_and_preserve_other
         "--toydistill-teacher-update-rate=0.02",
         f"--toydistill-importance-sampling-cap={cap}",
         f"--toydistill-skip-response-tokens={skipped}",
-        f"--toydistill-jsd-beta={beta/100}",
+        f"--toydistill-jsd-beta={beta / 100}",
         "--lr=1",
     ]
     settings, remaining = toy_family.parse_driver_options(options)

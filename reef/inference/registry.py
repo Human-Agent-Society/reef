@@ -16,7 +16,6 @@ from reef.core.errors import RuntimeConfigError
 from reef.core.plugins import PluginConfigError
 from reef.inference.contracts import InferenceRuntime
 
-
 #: Bundled kinds, as references so that importing this module loads no integration.
 BUILTIN_FACTORIES = {
     "inference_proxy": "reef.inference.http:InferenceProxyRuntimeFactory",

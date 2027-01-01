@@ -15,7 +15,6 @@ import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.recipe_sources import tar_gz
 
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
@@ -30,6 +29,7 @@ from reef.core.recipe_rounds.manifest import RecipeManifest
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server import startup as assembly
 from reef.train.harness_backend.facts import HarnessFacts
+from tests.support.recipe_sources import tar_gz
 
 TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}

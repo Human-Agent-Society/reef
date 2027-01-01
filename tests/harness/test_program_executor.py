@@ -12,7 +12,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
 import reef
 from reef.core.plugins import PluginConfigError
@@ -28,6 +27,7 @@ from reef.execution.sandbox.process import (
 )
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.protocol.base import ReefError
+from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
 
 def _script(tmp_path: Path, body: str, name: str = "prog") -> Path:

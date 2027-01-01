@@ -4,12 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
 import pytest
-from tests.support.artifact_versions import RecordingExperimentTracker, dispatcher, train
-from tests.support.component_trainers import wait_for_job_check
 
-from tests.support.request_training import file_request
 from reef.core.work.training import ExperimentRun
 from reef.train.service.job_queue import scenario_jobs
+from tests.support.artifact_versions import RecordingExperimentTracker, dispatcher, train
+from tests.support.component_trainers import wait_for_job_check
+from tests.support.request_training import file_request
 
 
 class RunRecordingTracker(RecordingExperimentTracker):

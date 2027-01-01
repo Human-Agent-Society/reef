@@ -8,12 +8,12 @@ from argparse import Namespace
 from types import ModuleType
 
 import pytest
-from tests.support.slime_launch import sao_args
 
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.score_centering import ROLLOUT_KEYS
+from tests.support.slime_launch import sao_args
 
 
 @pytest.fixture

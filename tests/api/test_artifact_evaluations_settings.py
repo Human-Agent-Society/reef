@@ -15,21 +15,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_evaluations import (
-    AUTH,
-    TOKEN,
-    ArtifactRuntime,
-    ModelCallingLab,
-    created,
-    evaluating_server,
-    finished,
-    settings_of,
-    taken,
-    until,
-)
-from tests.support.polling import async_wait_for_value, async_wait_until, wait_until
-from tests.support.runtime_stubs import served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations, create_app
@@ -56,6 +41,21 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.train.harness_backend.facts import HarnessFacts
+from tests.support.artifact_evaluations import (
+    AUTH,
+    TOKEN,
+    ArtifactRuntime,
+    ModelCallingLab,
+    created,
+    evaluating_server,
+    finished,
+    settings_of,
+    taken,
+    until,
+)
+from tests.support.polling import async_wait_for_value, async_wait_until, wait_until
+from tests.support.runtime_stubs import served_weights_live
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 @pytest.mark.integration

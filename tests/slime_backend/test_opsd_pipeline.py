@@ -14,7 +14,6 @@ from typing import Any
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.chat_templates import CharTemplate
 
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.protocol.samples import TrajectorySample
@@ -23,6 +22,7 @@ from reef.train.slime_backend.objectives.loss_families import resolve_loss_famil
 from reef.train.slime_backend.objectives.opsd.algorithm import OpsdSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
+from tests.support.chat_templates import CharTemplate
 
 #: The built-in name of the OPSD algorithm on Slime: each job's objective, and the workers' loss family.
 OPSD = "opsd"
@@ -57,7 +57,7 @@ def attempt(score: float, *, hinted: bool, identity: str) -> TrajectorySample:
 @given(st.lists(st.tuples(st.sampled_from([0.0, 0.5, 1.0]), st.booleans()), min_size=1, max_size=8))
 @example([(0.0, True), (1.0, False), (0.0, False)])
 def test_hints_choose_their_teacher_per_attempt_across_a_shuffled_job(outcomes):
-    samples = tuple(attempt(score, hinted=hinted, identity=f"a{i+1}") for i, (score, hinted) in enumerate(outcomes))
+    samples = tuple(attempt(score, hinted=hinted, identity=f"a{i + 1}") for i, (score, hinted) in enumerate(outcomes))
     data, left = rendered_job_data(JobData("d1", samples), CharTemplate())
     assert left == ()
     expected = {}
@@ -66,7 +66,7 @@ def test_hints_choose_their_teacher_per_attempt_across_a_shuffled_job(outcomes):
         assert ("teacher_tokens" in sample.training) == hinted
         teacher = sample.training.get("teacher_tokens", tokens)
         assert (tokens != teacher) == hinted
-        expected[f"a{i+1}"] = [tokens, sample.training["loss_mask"], [], score, teacher, 1.0]
+        expected[f"a{i + 1}"] = [tokens, sample.training["loss_mask"], [], score, teacher, 1.0]
     prepared = prepare_slime_job(data, OPSD, {}, StepScheduling(), step_size=1)
     payload = prepared.payload
     assert payload is not None and payload["loss"] == "opsd" and "advantages" not in payload

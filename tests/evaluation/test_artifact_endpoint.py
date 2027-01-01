@@ -14,7 +14,6 @@ import aiohttp
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
@@ -27,6 +26,7 @@ from reef.evaluation.service.artifact_endpoint_server import CLOSED_ERROR
 from reef.harness.capture import CaptureProxy
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
+from tests.support.polling import wait_until
 
 
 class RefusingHandler(InferenceHandler):

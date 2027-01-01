@@ -11,12 +11,12 @@ from argparse import Namespace
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.trajectories import recorded_trajectory
 
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
+from tests.support.trajectories import recorded_trajectory
 
 #: The built-in name of the SDPO algorithm on Slime: each job's objective, and the workers' loss family.
 SDPO = "sdpo"
@@ -54,7 +54,7 @@ def test_algorithm_trains_every_step_and_refuses_a_job_without_samples() -> None
 def test_sdpo_validates_the_saved_student_support_before_and_after_a_bad_job(width, rate) -> None:
     family = SdpoAlgorithm()
     settings, remaining = family.parse_driver_options(
-        [f"--sdpo-top-k={width}", "--lr=1e-5", f"--sdpo-teacher-update-rate={rate/100}"]
+        [f"--sdpo-top-k={width}", "--lr=1e-5", f"--sdpo-teacher-update-rate={rate / 100}"]
     )
     args = Namespace(
         num_steps_per_rollout=1, calculate_per_token_loss=False, attention_dropout=0.0, hidden_dropout=0.0

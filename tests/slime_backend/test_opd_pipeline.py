@@ -7,8 +7,6 @@ from typing import Any
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.chat_templates import CharTemplate
-from tests.support.trajectories import recorded_trajectory
 
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.protocol.training.job_data import JobData
@@ -18,6 +16,8 @@ from reef.train.slime_backend.objectives.loss_families import resolve_loss_famil
 from reef.train.slime_backend.objectives.opd.algorithm import OpdSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
+from tests.support.chat_templates import CharTemplate
+from tests.support.trajectories import recorded_trajectory
 
 #: The built-in name of the OPD algorithm on Slime: each job's objective, and the workers' loss family.
 OPD = "opd"

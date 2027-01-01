@@ -23,12 +23,12 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 from reef_client import ReefClientError
+
+from reef.core.http.auth import ClientCredential, client_token_for
 from tests.support.example_entrypoints import install_harbor_protocol
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, TOKEN, ServedReef
 from tests.support.running_rounds import RunningRounds
-
-from reef.core.http.auth import ClientCredential, client_token_for
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "recipes" / "sdpo" / "examples" / "sciknoweval"

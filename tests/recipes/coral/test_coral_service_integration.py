@@ -19,8 +19,6 @@ import pytest
 reef_service = pytest.importorskip("reef.control.api.app", reason="requires a reef checkout")
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.inference import wait_for_inference
 
 from recipes.beta.coral.examples.adapter.journal import CallJournal
 from recipes.beta.coral.examples.adapter.middleware import ReefGatewayMiddleware
@@ -31,6 +29,8 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import InferenceProxyRuntime
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.inference import wait_for_inference
 
 
 class _EchoBackend(InferenceHandler):

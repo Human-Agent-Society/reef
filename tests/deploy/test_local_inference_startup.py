@@ -13,11 +13,11 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 import pytest
-from tests.support.polling import reef_server_url, wait_until
 
 import reef
 from reef.cli import main
 from reef.deploy import orchestrator
+from tests.support.polling import reef_server_url, wait_until
 
 
 @pytest.fixture

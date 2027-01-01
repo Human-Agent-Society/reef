@@ -9,9 +9,6 @@ from itertools import product
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.slime_launch import sao_args
-from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
@@ -27,6 +24,9 @@ from reef.train.slime_backend.objectives.score_centering import (
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.step_scheduling import StepScheduling
+from tests.support.objectives import SLIME_ALGORITHMS
+from tests.support.slime_launch import sao_args
+from tests.support.trajectories import policy_trajectory
 
 
 def driver_args(**overrides: object) -> SlimeArguments:
@@ -209,7 +209,7 @@ def test_scheduled_rows_keep_their_own_heads_through_bridge_validation(count, ep
     data = {"tokens": [[1, 2, 3] for _ in rows], "loss_masks": [[1] for _ in rows]}
     recorded = [[-0.5] for _ in rows]
     recorded[-1] = [-0.25]
-    with pytest.raises(ValueError, match=f"sample {len(rows)-1} position 0 .*not aligned"):
+    with pytest.raises(ValueError, match=f"sample {len(rows) - 1} position 0 .*not aligned"):
         attached(width, {**data, "rollout_log_probs": recorded}, payload)
     recorded[-1] = [-0.5]
     for inputs in (data, {**data, "rollout_log_probs": recorded}):
@@ -331,9 +331,8 @@ def test_sampler_head_validation_is_local_to_trained_tokens_and_kept_columns() -
 @pytest.mark.integration
 def test_the_term_is_added_to_the_family_loss_and_reported(monkeypatch):
     torch = pytest.importorskip("torch")
-    from tests.support.distill_cpu import install_cpu_batch_adapters
-
     from reef.train.slime_backend.objectives.score_centering import term
+    from tests.support.distill_cpu import install_cpu_batch_adapters
 
     install_cpu_batch_adapters(monkeypatch)
     args = driver_args(score_centering_top_k=3)

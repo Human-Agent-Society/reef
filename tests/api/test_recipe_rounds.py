@@ -7,13 +7,13 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.round_scripts import TOKEN, bearer
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
 from reef.control.recipe.rounds.models import KEPT_OUTPUT_ROUNDS, RoundStoreError
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.core.work.recipe_rounds import RoundOutput, ScriptOutput
+from tests.support.round_scripts import TOKEN, bearer
+from tests.support.trajectory_uploads import dispatcher_for
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUND = "/reef/scenarios/s/rounds/v1"

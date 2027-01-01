@@ -8,8 +8,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.coordination import memory_coordination
-from tests.support.trajectory_uploads import upload_live
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -27,6 +25,8 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.trajectory_uploads import upload_live
 
 
 def build_dispatcher(tmp_path: Path, *, max_loaded_scenarios: int = 1):
