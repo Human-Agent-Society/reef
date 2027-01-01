@@ -19,12 +19,15 @@ from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
 import yaml
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.routing.routing_fakes import (
     OPEN_DEADLINE,
     SELECTION_TOKEN,
@@ -1160,7 +1163,12 @@ def test_owner_restart_after_an_interrupted_update_recovers_the_committed_policy
 
     recovered = case.controller.startup_source()
     assert RoutingSnapshot.load(recovered).version == case.startup_version
-    assert case.controller.validate_candidate() == case.startup_version
+    if source == "candidate":
+        version = case.controller.validate_candidate()
+        assert version is not None and version != case.startup_version
+    else:
+        with pytest.raises(ValueError):
+            case.controller.validate_candidate()
     # Not retired before this generation's router runs the committed policy.
     case.router.activation_status, case.router.active = "pending", "loading"
     with pytest.raises(RoutingControlError):
@@ -1665,3 +1673,49 @@ def test_policy_state_store_stat_cache_and_invalidation(tmp_path: Path, monkeypa
     assert store.load() == PolicyState()
     store.path.write_text(json.dumps({"committed": COMMITTED}))
     assert store.load() == first and reads == 3
+
+
+@settings(deadline=None, max_examples=5)
+@given(keyword=st.from_regex("[a-z]{1,8}", fullmatch=True))
+def test_validation_checks_the_candidate_without_replacing_recovery_state(keyword):
+    with TemporaryDirectory() as root:
+        directory = Path(root)
+        with started_case(directory, write_source(directory / "source.json")) as current:
+            write_source(current.source, keyword=keyword)
+            expected = current.controller.validate_candidate()
+            assert expected is not None and expected != current.startup_version
+            state_file = current.controller.registry.directory / "policy-state.json"
+            state = current.state()
+            state["pending"] = {"to_etag": '"new"'}
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+            journal = current.state()
+            assert current.controller.validate_candidate() == expected
+            assert current.state() == journal
+            assert RoutingSnapshot.load(current.controller.startup_source()).version == current.startup_version
+
+
+@settings(deadline=None, max_examples=4)
+@given(keyword=st.from_regex("[a-z]{1,7}", fullmatch=True))
+def test_prepare_recovers_even_when_the_configured_candidate_is_broken(keyword):
+    with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
+        patch.setattr("sys.platform", "linux")
+        directory = Path(root)
+        with started_case(directory, write_source(directory / "source.json", keyword=keyword)) as current:
+            state = current.state()
+            state["pending"] = {"to_etag": '"new"'}
+            (current.controller.registry.directory / "policy-state.json").write_text(json.dumps(state))
+            current.source.write_text("not: [a manifest")
+            with pytest.raises(ValueError):
+                current.controller.validate_candidate()
+        owner = RoutingDeploymentController(
+            current.controller.policy,
+            current.controller.service,
+            FakeRuntime([]),
+            registry_root=directory / "registry",
+        )
+        try:
+            owner.prepare()
+            assert owner.snapshot_version == current.startup_version
+        finally:
+            owner.registry.release()
+            owner.release_control_directory()

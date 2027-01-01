@@ -238,7 +238,7 @@ class RoutingDeploymentController(DeploymentPolicyHost):
         """
         if sys.platform != "linux":
             raise ValueError("managed routing requires a local Linux Docker host")
-        self.validate_candidate()
+        self.validate_manifest(recover=True)
         self.registry.acquire()
         try:
             self.runtime.ensure_available()
@@ -343,12 +343,16 @@ class RoutingDeploymentController(DeploymentPolicyHost):
         The version is None when the source omits the router image: the version names the image, which only
         startup resolves. The source, the settings and a domain classifier are checked as a render checks them.
         """
+        return self.validate_manifest(recover=False)
+
+    def validate_manifest(self, *, recover: bool) -> str | None:
+        """Startup can recover a committed pair even when the operator's candidate is invalid."""
         service = self.service
         if service.routing_manifest is None or not service.has_tokens or service.host != "127.0.0.1":
             raise ValueError("managed routing requires routing_manifest, tokens and reef.host=127.0.0.1")
         if service.port == self.policy.sr_management_port:
             raise ValueError("reef.port must differ from routing sr_management_port")
-        source = self.startup_source()
+        source = self.startup_source() if recover else Path(service.routing_manifest)
         snapshot = RoutingSnapshot.load(source)
         if snapshot.semantic_router_image is None:
             check_domain_classifier(snapshot)
