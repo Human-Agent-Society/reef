@@ -73,8 +73,10 @@ TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
 #: An import ends a transaction at ``MAX_ITEMS_PER_CREATE`` items, or at the line that brings its lines to this
 #: many characters.
 MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
-#: The items of an export by ID that ``run_export`` reads at a time. It holds them, and the item that it wrote last.
-#: Each item holds its whole content, so the items of a full request can be larger than the memory of the worker.
+#: The full items (with content) that ``run_export`` reads at a time, whether selected by ID, by set, or by filter.
+#: It holds one batch or page and the item that it wrote last; each item holds its whole content, so a larger read
+#: can exceed worker memory. Unfiltered exports list up to ``MAX_QUERY_LIMIT`` items without content first to avoid
+#: rescanning an owner's rows every 16 items, then load their content in batches of ``EXPORT_READ_ITEMS``.
 EXPORT_READ_ITEMS = 16
 #: Global PAX header storing the export work item ID so retries recognize their own completed archive.
 EXPORT_HEADER = "REEF.export"
@@ -290,10 +292,39 @@ def run_export(
             exported = ItemFilter(benchmark=request.set.name)
         else:
             exported = ItemFilter(trajectory_set=request.set.name)
+        if exported == ItemFilter():
+            # Unfiltered SQLite queries lack an (owner, sequence) index, so list IDs without content in
+            # MAX_QUERY_LIMIT pages and load full items in EXPORT_READ_ITEMS batches to keep memory flat without
+            # rescanning the owner's rows every 16 items.
+            after = 0
+            while True:
+                listed: tuple[StoredItem, ...] | None = store.query(
+                    owner, exported, after=after, limit=MAX_QUERY_LIMIT, content=False
+                )
+                if not listed:
+                    break
+                after = listed[-1].sequence
+                item_ids = [item.item_id for item in listed]
+                listed = None
+                for batch in batched(item_ids, EXPORT_READ_ITEMS):
+                    found = {item.item_id: item for item in store.read_many(owner, list(batch))}
+                    for item_id in batch:
+                        item = found.get(item_id)
+                        if item is not None:
+                            yield item
+                    # The next read must not hold this batch beside its own.
+                    found.clear()
+                item_ids.clear()
+            return
         after = 0
-        while page := store.query(owner, exported, after=after, limit=MAX_QUERY_LIMIT):
-            yield from page
+        while True:
+            page: tuple[StoredItem, ...] | None = store.query(owner, exported, after=after, limit=EXPORT_READ_ITEMS)
+            if not page:
+                break
             after = page[-1].sequence
+            yield from page
+            # The next read must not hold this page beside its own.
+            page = None
 
     with tempfile.TemporaryDirectory(prefix="reef-data-export-") as work:
         archive = Path(work) / "export.tar.gz"
