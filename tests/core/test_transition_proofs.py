@@ -22,6 +22,7 @@ from z3 import (
     Reals,
     Solver,
     Store,
+    is_implies,
     sat,
     unsat,
 )
@@ -30,18 +31,27 @@ from reef.core.work.queue import MAX_LOG_LINES
 from reef.execution.work_logs import MAX_FLUSH_RETRIES
 
 
+pytestmark = pytest.mark.property
+
+
 def prove(assumptions, *claims):
     """Avoid vacuous successes and treat a timeout or unknown as a failed check."""
     solver = Solver()
     solver.set(timeout=5000)
     solver.add(*assumptions)
     assert solver.check() == sat, "empty or undecidable input domain"
+    # A satisfiable domain can still make an implication pass by ruling out its premise.
+    # Exercise both sides of every conditional before checking the universal obligation.
+    for claim in claims:
+        if is_implies(claim):
+            premise = claim.arg(0)
+            assert solver.check(premise) == sat, f"unreachable case: {premise}"
+            assert solver.check(Not(premise)) == sat, f"unconditional case: {premise}"
     solver.add(Not(And(*claims)))
     result = solver.check()
     assert result == unsat, solver.model() if result == sat else solver.reason_unknown()
 
 
-@pytest.mark.unit
 def test_commit_transition_preserves_prefix_and_retry_identity():
     """CommitHistoryScenarioStore.append_checked_commit with no gaps after initial registration.
 
@@ -55,9 +65,11 @@ def test_commit_transition_preserves_prefix_and_retry_identity():
     retry = And(admissible, number <= head, log[number] == value)
     after = If(append, Store(log, number, value), log)
     end = If(append, number, head)
+    next_log = Store(after, end + 1, Int("later_value"))
     prove(
         [head >= 0, expected >= 0, number > 0],
         Or(end == head, end == head + 1),
+        Implies(Or(append, retry), next_log[number] == value),
         Implies(And(probe >= 1, probe <= head), after[probe] == log[probe]),
         Implies(Or(append, retry), And(number <= end, after[number] == value)),
         Implies(Not(append), And(after == log, end == head)),
@@ -65,7 +77,6 @@ def test_commit_transition_preserves_prefix_and_retry_identity():
     )
 
 
-@pytest.mark.unit
 def test_admission_is_work_conserving_and_cannot_increase_existing_excess():
     """RolloutAdmission partitions a ready prefix even after an operator lowers the limit."""
     ready, blocked, active, limit, index = Ints("ready blocked active limit index")
@@ -80,12 +91,12 @@ def test_admission_is_work_conserving_and_cannot_increase_existing_excess():
         waiting + admitted == ready + blocked,
         Implies(capped, active + admitted <= If(active > limit, active, limit)),
         Implies(stopped, admitted == 0),
+        (waiting == blocked) == Or(ready == 0, And(Not(stopped), Or(Not(capped), limit >= active + ready))),
         Implies(And(Not(stopped), admitted < ready), And(capped, active + admitted >= limit)),
         Implies(And(index >= 0, index < ready), (index < free) == (index < admitted)),
     )
 
 
-@pytest.mark.unit
 def test_attempt_budget_is_invariant_under_give_back():
     """SQL work queue after one take and its disposition. Counts start at zero."""
     taken, stopped, deferred = Ints("taken stopped deferred")
@@ -97,11 +108,11 @@ def test_attempt_budget_is_invariant_under_give_back():
         next_deferred >= 0,
         next_deferred <= next_stopped,
         next_stopped <= taken + 1,
+        next_stopped - next_deferred == stopped - deferred + If(And(returned, Not(capacity)), 1, 0),
         taken + 1 - next_stopped == taken - stopped + If(returned, 0, 1),
     )
 
 
-@pytest.mark.unit
 def test_rebased_log_preserves_the_prefix_and_reserves_one_marker_slot():
     """rebase_log_lines after stripping an old marker. A full log has next index MAX_LOG_LINES+1."""
     start, size, index = Ints("start size index")
@@ -114,13 +125,13 @@ def test_rebased_log_preserves_the_prefix_and_reserves_one_marker_slot():
         [start >= 0, start <= cap + 1, size >= 0],
         end >= start,
         end <= cap + 1,
+        end == If(start + size <= cap, start + size, cap + 1),
         Implies(marker, And(start + kept == cap, end == cap + 1)),
         Implies(And(index >= 0, index < size), (index < kept) == (start + index < cap)),
         Implies(size <= space, end == start + size),
     )
 
 
-@pytest.mark.unit
 def test_transient_flush_retries_have_a_decreasing_budget():
     """AttemptLog.flush on repeated transient failures of one nonempty batch, counting forced attempts."""
     retries = Int("retries")
@@ -132,11 +143,11 @@ def test_transient_flush_retries_have_a_decreasing_budget():
         remaining > 0,
         next_remaining >= 0,
         next_remaining < remaining,
+        next_remaining == remaining - 1,
         (next_remaining == 0) == drop,
     )
 
 
-@pytest.mark.unit
 def test_activation_with_known_commit_numbers_is_order_independent():
     """Two successful, known-commit auto-activations of one component, absent a manual restore."""
     current, first, second = Ints("current first second")
@@ -154,29 +165,32 @@ def test_activation_with_known_commit_numbers_is_order_independent():
         left >= second,
         Or(left == current, left == first, left == second),
         activate(left, first) == left,
+        left == activate(current, activate(second, first)),
     )
 
 
-@pytest.mark.unit
 def test_worker_exit_cannot_steal_a_successor_or_relaunch_after_unload():
     """A slot is empty or holds a positive generation. Only the exiting owner can empty it."""
     owner, exiting, fresh, pending = Ints("owner exiting fresh pending")
     running, loaded = Bools("running loaded")
     ours = owner == exiting
     eligible = And(running, loaded)
-    transfer = And(ours, pending > 0, running)
-    remaining = If(ours, 0, owner)
-    next_owner = If(And(transfer, eligible, remaining == 0), fresh, remaining)
+
+    def retire(slot, replacement):
+        remaining = If(slot == exiting, 0, slot)
+        return If(And(slot == exiting, pending > 0, eligible, remaining == 0), replacement, remaining)
+
+    next_owner = retire(owner, fresh)
     prove(
         [owner >= 0, exiting > 0, fresh > owner, fresh > exiting, pending >= 0],
         Implies(Not(ours), next_owner == owner),
         Implies(And(ours, Not(eligible)), next_owner == 0),
         (next_owner == fresh) == And(ours, pending > 0, running, loaded),
         next_owner != exiting,
+        retire(next_owner, fresh + 1) == next_owner,
     )
 
 
-@pytest.mark.unit
 def test_minimum_scored_count_search_preserves_the_cut_and_terminates():
     """The share test on a positive total is monotone even with ties in rounded division.
 
@@ -195,10 +209,10 @@ def test_minimum_scored_count_search_preserves_the_cut_and_terminates():
         Implies(left < right, And(left <= low, low <= cut, cut <= high, high <= right)),
         Implies(left < right, And(high - low >= 0, high - low < right - left)),
         scored + low > 0,
+        high - low <= (right - left) / 2,
     )
 
 
-@pytest.mark.unit
 def test_earliest_announcement_per_prefix_dominates_every_other_path():
     """One step of ChatStreamRelay.ordered_announcements, for any fixed final prefix length.
 
@@ -222,12 +236,12 @@ def test_earliest_announcement_per_prefix_dominates_every_other_path():
         (chosen >= 0) == Or(skip_possible, take_possible),
         Implies(chosen >= 0, Or(And(skip_possible, chosen == skipped), And(take_possible, chosen == taken))),
         Implies(And(whole, chosen >= 0), chosen % 2 == 1),
+        Implies(And(skip_possible, take_possible), (chosen == taken) == (shorter >= best)),
         Implies(legal, chosen >= extended),
         Implies(And(legal, alternative < If(take, shorter, best)), chosen > extended),
     )
 
 
-@pytest.mark.unit
 def test_best_fit_consumes_capacity_and_oversized_rollouts_are_never_reused():
     """One insertion in pack_rollouts, assuming the sorted free list contains only positive residuals.
 
@@ -244,13 +258,13 @@ def test_best_fit_consumes_capacity_and_oversized_rollouts_are_never_reused():
         [limit > 0, tokens >= 0, Implies(existing, And(remaining > 0, remaining <= limit, tokens <= remaining))],
         after >= before,
         after + residual == limit,
+        Not(reusable) == (after >= limit),
         (after > limit) == And(Not(existing), tokens > limit),
         Implies(reusable, And(residual <= limit, after < limit)),
         Implies(And(existing, tokens > 0), residual < remaining),
     )
 
 
-@pytest.mark.unit
 def test_dropping_an_incomplete_step_removes_exactly_a_suffix_before_shuffle():
     """One epoch of plan_rollout_steps on packs or individual rollouts.
 
@@ -274,13 +288,13 @@ def test_dropping_an_incomplete_step_removes_exactly_a_suffix_before_shuffle():
         complete >= size,
         dropped >= 0,
         dropped < size,
+        complete / size == total / size,
         (index < total - dropped) == Not(in_tail),
         Implies(in_tail, And(dropped > 0, index - complete < dropped)),
         Implies(Not(in_tail), index + dropped < total),
     )
 
 
-@pytest.mark.unit
 def test_retirement_preserves_due_stops_and_caps_retries_across_clock_changes():
     """ServingWorker.serve_item and defer. Route reads are stable. Queue times are independent reals."""
     created, checked, now, deadline, backoff = Reals("created checked now deadline backoff")
@@ -296,6 +310,7 @@ def test_retirement_preserves_due_stops_and_caps_retries_across_clock_changes():
     prove(
         [backoff >= 0],
         Implies(Or(Not(listed), refreshed, in_use), Not(Or(stop, wait))),
+        And(Or(stop, wait) == eligible, Not(And(stop, wait))),
         Implies(And(eligible, Or(created >= deadline, checked >= deadline, drained)), stop),
         Implies(And(stop, created < deadline, checked < deadline), And(policy, tracked, Not(busy))),
         Implies(wait, And(now <= retry, retry <= now + backoff)),
@@ -306,7 +321,6 @@ def test_retirement_preserves_due_stops_and_caps_retries_across_clock_changes():
     )
 
 
-@pytest.mark.unit
 def test_eviction_preserves_replacements_and_charges_each_generation_at_most_once():
     """One candidate per owner and ID. Sequence 0 denotes absence. A lock holds through removal.
 
@@ -329,10 +343,10 @@ def test_eviction_preserves_replacements_and_charges_each_generation_at_most_onc
         Implies(current == scanned, And(after == 0, records == count + 1, charged == total + size)),
         records + If(after > 0, 1, 0) == count + If(current > 0, 1, 0),
         And(remaining == before_replay, replay_count == records, replay_total == charged),
+        (replay_total > total) == (current == scanned),
     )
 
 
-@pytest.mark.unit
 def test_shared_node_is_charged_once_independent_of_eviction_order_or_paging():
     """EvictionSizes.count for one node. A reference is either a record or a child node.
 
@@ -350,12 +364,12 @@ def test_shared_node_is_charged_once_independent_of_eviction_order_or_paging():
         [refs > 0, first >= 0, second >= 0, first + second <= refs, size > 0],
         forward == reverse,
         forward == release(refs, first + second),
+        Implies(And(first > 0, second > 0), And(release(refs, first) == 0, release(refs, second) == 0)),
         Implies(first + second < refs, forward == 0),
         Implies(first + second == refs, forward == size),
     )
 
 
-@pytest.mark.unit
 def test_a_stale_append_conflicts_and_a_marked_outage_requires_recovery():
     """One writer, at most one lost reply, and a distinct next operation.
 
@@ -387,6 +401,7 @@ def test_a_stale_append_conflicts_and_a_marked_outage_requires_recovery():
     prove(
         [domain],
         valid(visible, end, uncertain),
+        Implies(And(accepted, Not(reply)), And(visible + 1 == end, uncertain == tracked)),
         Implies(accepted, target == durable + 1),
         Implies(conflict, And(visible == memory, end == durable)),
         Implies(And(tracked, ready), target == durable + 1),
@@ -398,7 +413,6 @@ def test_a_stale_append_conflicts_and_a_marked_outage_requires_recovery():
     assert witness.check(persisted, target == durable, conflict) == sat
 
 
-@pytest.mark.unit
 def test_upload_without_a_head_change_requires_only_the_final_publication_fence():
     """Publication fence in #3583. The reader owns a continuous interval. The upload modifies no visible state.
 
@@ -414,6 +428,7 @@ def test_upload_without_a_head_change_requires_only_the_final_publication_fence(
         [*times, *reads, exclusion],
         (log_read >= append) == (head_read >= move),
         (head_read >= move) == (number_read >= advance),
+        (start > advance) == (log_read >= append),
     )
     # A read can finish during staging. Without the fence a mixed read exists.
     witness = Solver()
@@ -422,7 +437,6 @@ def test_upload_without_a_head_change_requires_only_the_final_publication_fence(
     assert witness.check(log_read >= append, number_read < advance) == sat
 
 
-@pytest.mark.unit
 def test_process_log_drain_partitions_the_selected_prefix_and_decreases_the_snapshot_backlog():
     """Absolute offsets at 6b3e27707. In #3557 ProcessWorker records the launch size before spawning.
 
@@ -446,6 +460,7 @@ def test_process_log_drain_partitions_the_selected_prefix_and_decreases_the_snap
         If(prior, 1, 0) + If(copied, 1, 0) == If(prefix, 1, 0),
         Implies(And(relative, byte < launch), Not(copied)),
         start + after <= size,
+        Implies(after > end, And(size > start + end, remaining == 0)),
         And(remaining >= 0, remaining < end - offset),
         Implies(And(size == start + end, remaining == 0), start + after == size),
     )
@@ -454,7 +469,6 @@ def test_process_log_drain_partitions_the_selected_prefix_and_decreases_the_snap
     assert witness.check(byte < launch, copied) == sat
 
 
-@pytest.mark.unit
 def test_trial_sweep_never_overlaps_a_serving_peer_in_the_same_work_directory():
     """The service_trial_sandboxes design in #3566. Model successful flock operations on one lease file.
 
@@ -484,12 +498,12 @@ def test_trial_sweep_never_overlaps_a_serving_peer_in_the_same_work_directory():
             Implies(leave, serving > 0),
         ],
         valid(next_shared, next_serving, next_exclusive),
+        Implies(Or(acquire, leave), next_shared - next_serving == shared - serving + 1),
         Implies(Or(exclusive, next_exclusive), And(serving == 0, next_serving == 0)),
         Implies(serving > 0, Not(begin)),
     )
 
 
-@pytest.mark.unit
 def test_retry_of_a_stopped_prefix_does_not_admit_its_missing_suffix():
     """Under #3581 a retained cancelled item or the retry marker suffices until explicit resume."""
     total, queued, cancelled, limit = Ints("total queued cancelled limit")
@@ -503,6 +517,7 @@ def test_retry_of_a_stopped_prefix_does_not_admit_its_missing_suffix():
     prove(
         domain,
         Implies(Not(resume), offered == 0),
+        (offered == missing) == And(resume, limit >= missing),
         Implies(resume, And(offered > 0, offered <= limit, queued + offered <= total)),
     )
     # Previously a cancel between rollouts left no item to hold the suffix.
@@ -511,7 +526,6 @@ def test_retry_of_a_stopped_prefix_does_not_admit_its_missing_suffix():
     assert witness.check(remaining_cancelled == 0, missing > 0) == sat
 
 
-@pytest.mark.unit
 def test_a_completed_submission_cannot_execute_twice_under_the_run_lock():
     """One directory and identity, serial claims, durable result before releasing the lock.
 
@@ -530,11 +544,11 @@ def test_a_completed_submission_cannot_execute_twice_under_the_run_lock():
         [count >= 0, count <= 1, published == (count == 1), original == prior],
         And(runs >= 0, runs <= 1, result == (runs == 1)),
         Implies(published, runs == count),
+        runs + If(And(Bool("later_claim"), Not(result)), 1, 0) <= 1,
         after_time == original,
     )
 
 
-@pytest.mark.unit
 def test_a_stop_crossing_the_decode_boundary_cannot_retract_visible_text():
     """StopBuffer.feed in #3563 before the first eligible match. Count decoded characters, end exclusive."""
     prior, delta, longest, size, end = Ints("prior delta longest size end")
@@ -550,6 +564,7 @@ def test_a_stop_crossing_the_decode_boundary_cannot_retract_visible_text():
         And(visible >= 0, visible <= decoded),
         decoded - visible <= longest - 1,
         visible <= end - size,
+        And(visible >= published, visible - published <= delta),
         Implies(And(decoded >= longest, size == longest, end == decoded + 1), visible == end - size),
     )
     # Withholding even one fewer character can reveal a future stop.
@@ -558,7 +573,6 @@ def test_a_stop_crossing_the_decode_boundary_cannot_retract_visible_text():
     assert witness.check(visible < decoded, visible + 1 > end - size) == sat
 
 
-@pytest.mark.unit
 def test_responses_frame_numbers_follow_emission_order_independent_of_output_indices():
     """ResponsesCall.event_frames at 6b3e27707 emits one frame immediately and increments event_count.
 
@@ -571,6 +585,7 @@ def test_responses_frame_numbers_follow_emission_order_independent_of_output_ind
     prove(
         [count >= 0, probe >= 0, index >= 0],
         Implies(probe < count, numbered[probe] == indices[probe]),
+        Implies(probe < after, Store(numbered, after, Int("later_index"))[probe] == numbered[probe]),
         Implies(And(probe >= count, probe < after), And(probe == count, numbered[probe] == index)),
     )
     # Immediate emission can number the second output before the first.
@@ -578,7 +593,6 @@ def test_responses_frame_numbers_follow_emission_order_independent_of_output_ind
     assert witness.check(count == 1, indices[0] == 1, index == 0, numbered[0] > numbered[1]) == sat
 
 
-@pytest.mark.unit
 def test_buffering_finished_responses_items_preserves_exactly_the_unpublished_indices():
     """The response.output_item.done branch of ResponsesCall.event_frames in #3338.
 
@@ -613,10 +627,10 @@ def test_buffering_finished_responses_items_preserves_exactly_the_unpublished_in
         waiting[probe] == And(seen[probe], probe >= after),
         Implies(And(probe >= frontier, probe < after), And(probe == frontier, queued[probe])),
         Implies(Not(release), Not(seen[frontier])),
+        Implies(And(adding, incoming == frontier), And(after == frontier + 1, Not(waiting[incoming]))),
     )
 
 
-@pytest.mark.unit
 def test_reusing_the_first_copy_bounds_automatic_paths_by_twice_the_number_of_lengths():
     """Oldest-copy selection proposed in #3567. The root has depth one and one distinct request length.
 
@@ -632,6 +646,7 @@ def test_reusing_the_first_copy_bounds_automatic_paths_by_twice_the_number_of_le
         [*valid, Implies(retry, Not(copied))],
         depth + 1 <= 2 * next_levels - If(retry, 0, 1),
         Implies(retry, depth + 1 <= 2 * levels),
+        Implies(depth == 2 * levels, And(Not(retry), next_levels == levels + 1)),
     )
     # Newest-copy selection at 6b3e27707 allows a third node with only one request length.
     witness = Solver()
@@ -639,7 +654,6 @@ def test_reusing_the_first_copy_bounds_automatic_paths_by_twice_the_number_of_le
     assert witness.check(copied, retry, levels == 1, depth + 1 > 2 * next_levels) == sat
 
 
-@pytest.mark.unit
 def test_keyed_evaluation_admission_survives_every_interruption_before_acknowledgement():
     """SQL journal and AutomaticEvaluations.deliver in #3584. Exclude in-memory notifications.
 
@@ -664,6 +678,7 @@ def test_keyed_evaluation_admission_survives_every_interruption_before_acknowled
     prove(
         [valid(published, pending, starts)],
         valid(recorded, remaining, count),
+        Implies(And(admitted, Not(And(reply, ack))), And(remaining, count == 1)),
         Implies(And(recorded, Not(remaining)), count == 1),
         Implies(And(recorded, available, accepted, reply, ack), And(count == 1, Not(remaining))),
     )
@@ -673,7 +688,6 @@ def test_keyed_evaluation_admission_survives_every_interruption_before_acknowled
     assert witness.check(valid(published, pending, starts), admitted, starts + 1 > 1) == sat
 
 
-@pytest.mark.unit
 def test_checkout_retirement_cannot_remove_the_tree_under_a_reader():
     """POSIX pin_checkout and retire_checkout in #3585. Successful locks share a marker until unlink.
 
@@ -694,7 +708,11 @@ def test_checkout_retirement_cannot_remove_the_tree_under_a_reader():
         Implies(opened == linked, Or(unlock < acquired, release < lock)),
     ]
     # The reader checked the tree before retirement and relies on the name through read.
-    prove([*intervals, opened == linked, verified < rename], read < rename)
+    prove(
+        [*intervals, opened == linked, verified < rename],
+        read < rename,
+        release < lock,
+    )
     # Without the recheck a stale exclusive lock can rename a newly pinned checkout.
     witness = Solver()
     witness.add(*intervals, opened != linked)

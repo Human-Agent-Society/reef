@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import calendar
+import io
 import json
 import re
+from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -22,7 +24,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core.recipe_rounds.manifest import RecipeBudget, RecipeManifestError, read_recipe_manifest
-from reef.core.recipe_rounds.report_schema import check_report_body, read_report_schema
+from reef.core.recipe_rounds.report_schema import check_report_body, read_report_schema, request_body_schema
 from reef.core.recipe_rounds.round_result import read_round_check
 from reef.core.recipe_rounds.round_task import (
     RoundContext,
@@ -163,7 +165,7 @@ def report_schema(tmp_path_factory):
     return loaded
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     score=st.none() | st.floats(-100, 100),
     step=st.integers(-100, 100) | st.text(max_size=16),
@@ -171,9 +173,15 @@ def report_schema(tmp_path_factory):
 )
 @example(score=None, step=1, references=["r"])
 @example(score=1, step="end", references=[])
-def test_a_report_schema_reads_every_keyword_and_names_the_wrong_field(report_schema, score, step, references):
+def test_report_validation_agrees_before_and_after_attaching_the_receipt(report_schema, score, step, references):
     body = {"score": score, "references": references, "metadata": {"step": step, "more": True}}
+    published = request_body_schema(report_schema)
     check_report_body(body, report_schema)
+    check_report_body({**body, "agent_record_id": "receipt"}, published)
+    with pytest.raises(ReportValidationError, match="agent_record_id is not allowed"):
+        check_report_body({**body, "agent_record_id": "receipt"}, report_schema)
+    with pytest.raises(ReportValidationError, match="agent_record_id must be a string"):
+        check_report_body({**body, "agent_record_id": 1}, published)
     # Each error must name the faulty field or array index in this report.
     for invalid, message in (
         ({"score": score}, "metadata.step is required"),
@@ -184,12 +192,15 @@ def test_a_report_schema_reads_every_keyword_and_names_the_wrong_field(report_sc
     ):
         with pytest.raises(ReportValidationError, match=re.escape(message)):
             check_report_body(invalid, report_schema)
+        with pytest.raises(ReportValidationError, match=re.escape(message)):
+            check_report_body({**invalid, "agent_record_id": "receipt"}, published)
 
 
-@pytest.mark.unit
-def test_the_manifest_reads_a_running_runs_report_schema_that_a_start_refuses(tmp_path):
+@pytest.mark.integration
+def test_rechecking_a_running_recipe_cannot_corrupt_the_schema_of_the_admitted_round(tmp_path):
     # A run that started before Reef checked the keywords reads its directory again in each round.
     directory = recipe_directory(tmp_path)
+    admitted = read_report_schema(directory, read_recipe_manifest(directory))
     (directory / "report.schema.json").write_text('{"minimum": 0}')
     manifest = read_recipe_manifest(directory)
     assert manifest.report_schema == PurePosixPath("report.schema.json")
@@ -198,19 +209,42 @@ def test_the_manifest_reads_a_running_runs_report_schema_that_a_start_refuses(tm
     (directory / "report.schema.json").write_text("[" * 30_000)
     with pytest.raises(RecipeManifestError, match="is not a JSON file"):
         read_recipe_manifest(directory)
+    (directory / "report.schema.json").write_text('{"required":["score"]}')
+    current = read_report_schema(directory, read_recipe_manifest(directory))
+    assert admitted == {"type": "object"} and current == {"required": ["score"]}
+    check_report_body({}, admitted)
+    with pytest.raises(ReportValidationError, match="score is required"):
+        check_report_body({}, current)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(cpus=st.integers(1, 32), memory=st.integers(1024, 65536), timeout=st.integers(1, 3600))
 @example(cpus=2, memory=4096, timeout=600)
-def test_a_manifest_reads_every_section(cpus, memory, timeout):
+def test_resources_follow_the_manifest_while_verifier_permissions_follow_the_network(cpus, memory, timeout):
     text = MANIFEST.replace("cpus: 2", f"cpus: {cpus}").replace("memory_mb: 4096", f"memory_mb: {memory}")
     with TemporaryDirectory() as root:
         directory = recipe_directory(Path(root), text.replace("timeout_sec: 600", f"timeout_sec: {timeout}"))
         manifest = read_recipe_manifest(directory)
         task = write_round_task(directory, manifest, context(), NETWORK, Path(root) / "round")
         config = Task(task.directory).config
+        local = RoundNetwork("http://127.0.0.1:8900", "http://127.0.0.1:8900/models", restricted=False)
+        public = Task(write_round_task(directory, manifest, context(), local, Path(root) / "local").directory).config
+        assert (public.environment.cpus, public.environment.memory_mb, public.verifier.timeout_sec) == (
+            cpus,
+            memory,
+            timeout,
+        )
+        assert config.agent.network_mode == NetworkMode.ALLOWLIST
+        assert public.agent.network_mode == public.verifier.network_mode == NetworkMode.PUBLIC
+        assert public.solution.env["REEF_RECIPE_API_URL"] == "http://127.0.0.1:8900"
+        assert public.solution.env["REEF_MODELS_URL"] == "http://127.0.0.1:8900/models"
+        assert "REEF_MODEL_GATEWAY_URL" not in public.solution.env
+        assert config.solution.env["REEF_MODEL_GATEWAY_URL"] == "https://llm-gateway.reef.internal"
+        for verifier in (config.verifier, public.verifier):
+            assert verifier.environment_mode == VerifierEnvironmentMode.SEPARATE
+            assert verifier.env["REEF_RECIPE_TOKEN"] == "${REEF_RECIPE_TESTS_TOKEN}"
+            assert not {"REEF_MODELS_URL", "REEF_MODEL_GATEWAY_URL", "E2B_API_KEY"} & verifier.env.keys()
 
     assert (manifest.name, manifest.version, manifest.target) == ("acme/researcher", "0.4.0", "weights")
     assert (manifest.environment.cpus, manifest.environment.memory_mb) == (cpus, memory)
@@ -255,83 +289,62 @@ def test_a_manifest_refuses_a_value_out_of_format(tmp_path, change, message):
     assert read_recipe_manifest(directory) == original
 
 
-@pytest.mark.unit
-def test_tests_need_a_section_and_the_section_needs_tests(tmp_path):
+@pytest.mark.integration
+def test_adding_a_verifier_requires_matching_manifest_and_script_and_leaves_the_prior_task_untouched(tmp_path):
     without_section = MANIFEST.replace("tests: {entry: tests/test.sh, timeout_sec: 600}\n", "")
     directory = recipe_directory(tmp_path, without_section, tests=False)
-    assert read_recipe_manifest(directory).tests is None
+    initial = read_recipe_manifest(directory)
+    assert initial.tests is None
+    first = write_round_task(directory, initial, context(), NETWORK, tmp_path / "initial")
+    assert not first.runs_tests and Task(first.directory).config.verifier.environment_mode is None
     path = directory / "recipe.yml"
     path.write_text(MANIFEST)
     with pytest.raises(RecipeManifestError, match=re.escape("tests.entry names tests/test.sh")):
         read_recipe_manifest(directory)
     (directory / "tests").mkdir()
     (directory / "tests" / "test.sh").write_text("exit 0\n")
-    assert read_recipe_manifest(directory).tests.entry == PurePosixPath("tests/test.sh")
+    repaired = read_recipe_manifest(directory)
+    assert repaired.tests.entry == PurePosixPath("tests/test.sh")
+    next_task = write_round_task(directory, repaired, context(), NETWORK, tmp_path / "repaired")
+    assert (
+        next_task.runs_tests
+        and Task(next_task.directory).config.verifier.environment_mode == VerifierEnvironmentMode.SEPARATE
+    )
+    assert not (first.directory / "tests/recipe/tests").exists()
     path.write_text(without_section)
     with pytest.raises(RecipeManifestError, match="no tests section"):
         read_recipe_manifest(directory)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("deadline", "reason"),
-    [
-        ("2027-02-29T00:00:00Z", "day is out of range for month"),
-        ("2027-01-31T24:00:00Z", "hour must be in 0..23"),
-    ],
-)
-def test_unquoted_invalid_yaml_timestamp_reports_file_and_position(tmp_path, capsys, deadline, reason):
+@pytest.mark.property
+@settings(deadline=None, max_examples=10)
+@given(st.integers(1900, 2100), st.integers(1, 12), st.integers(0, 8), st.booleans())
+@example(2027, 2, 0, True)
+@example(2027, 1, 0, False)
+def test_recipe_loader_and_cli_agree_on_invalid_deadlines_and_recover_after_repair(year, month, padding, bad_day):
     from reef.cli import main as cli_main
 
-    manifest_text = MANIFEST.replace("deadline: 2026-12-31T00:00:00Z", f"deadline: {deadline}", 1)
-    expected_line, line_text = next(
-        (idx, line) for idx, line in enumerate(manifest_text.splitlines(), 1) if f"deadline: {deadline}" in line
-    )
-    expected_column = line_text.index(deadline) + 1
-    directory = recipe_directory(tmp_path, manifest_text)
-
-    with pytest.raises(RecipeManifestError, match=re.escape(reason)) as caught:
-        read_recipe_manifest(directory)
-    assert f"recipe.yml is not valid YAML at line {expected_line}, column {expected_column}:" in str(caught.value)
-
-    with pytest.raises(SystemExit) as exited:
-        cli_main(["recipe", "run", "demo", str(directory), "--url", "http://127.0.0.1:9"])
-    assert exited.value.code == 2
-    err = capsys.readouterr().err
-    assert "Traceback" not in err
-    assert "[reef] ERROR:" in err
-    assert "recipe.yml" in err
-    assert f"line {expected_line}, column {expected_column}" in err
-    assert reason in err
-
-
-@pytest.mark.unit
-@settings(max_examples=20, deadline=None)
-@given(
-    year=st.integers(1900, 2100),
-    month=st.integers(1, 12),
-    indent=st.integers(1, 8),
-    padding=st.integers(0, 8),
-    offset=st.integers(1, 2),
-)
-@example(year=2027, month=2, indent=2, padding=0, offset=2)
-@example(year=2000, month=2, indent=4, padding=2, offset=1)
-def test_load_config_reports_invalid_unquoted_yaml_date_as_config_error(year, month, indent, padding, offset):
-    from reef.config.loading import load_config
-    from reef.core.errors import DeployConfigError
-
-    invalid = f"{year}-{month:02d}-{calendar.monthrange(year, month)[1] + offset:02d}"
-    prefix = " " * indent + "when: "
+    day = calendar.monthrange(year, month)[1] + int(bad_day)
+    deadline = f"{year}-{month:02}-{day:02}T{'00' if bad_day else '24'}:00:00Z"
+    reason = "day is out of range for month" if bad_day else "hour must be in 0..23"
+    manifest = "\n" * padding + MANIFEST.replace("2026-12-31T00:00:00Z", deadline)
+    line, text = next((i, t) for i, t in enumerate(manifest.splitlines(), 1) if deadline in t)
+    where = f"recipe.yml is not valid YAML at line {line}, column {text.index(deadline)+1}:"
     with TemporaryDirectory() as root:
-        path = Path(root) / "stack.yaml"
-        path.write_text("\n" * padding + f"reef:\n{prefix}{invalid}\n", encoding="utf-8")
-        with pytest.raises(DeployConfigError, match="day is out of range for month") as caught:
-            load_config(path)
-    assert str(path) in str(caught.value)
-    assert f"line {padding + 2}, column {len(prefix) + 1}" in str(caught.value)
+        directory = recipe_directory(Path(root), manifest)
+        with pytest.raises(RecipeManifestError, match=re.escape(reason)) as caught:
+            read_recipe_manifest(directory)
+        assert where in str(caught.value)
+        with redirect_stderr(io.StringIO()) as errors, pytest.raises(SystemExit) as exited:
+            cli_main(["recipe", "run", "demo", str(directory), "--url", "http://127.0.0.1:9"])
+        err = errors.getvalue()
+        assert exited.value.code == 2 and "Traceback" not in err and "[reef] ERROR:" in err
+        assert where in err and reason in err
+        (directory / "recipe.yml").write_text(MANIFEST)
+        assert read_recipe_manifest(directory).budget == BUDGET
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=20, deadline=None)
 @given(
     tag=st.sampled_from(["float", "int", "bool", "timestamp"]),
@@ -341,7 +354,7 @@ def test_load_config_reports_invalid_unquoted_yaml_date_as_config_error(year, mo
 @example(tag="int", secret="token_secret_99")
 @example(tag="bool", secret="maybe_secret")
 @example(tag="timestamp", secret="soon_secret")
-def test_invalid_tagged_scalar_does_not_echo_value(tag, secret):
+def test_config_and_manifest_hide_invalid_tagged_values_but_preserve_quoted_secrets(tag, secret):
     from reef.config.loading import load_config
     from reef.core.errors import DeployConfigError
 
@@ -355,13 +368,23 @@ def test_invalid_tagged_scalar_does_not_echo_value(tag, secret):
         config_path.write_text(f"reef:\n  value: {tagged}\n", encoding="utf-8")
         with pytest.raises(DeployConfigError, match=reason) as config_caught:
             load_config(config_path)
-    assert secret not in str(caught.value) and secret not in str(config_caught.value)
+        assert secret not in str(caught.value) and secret not in str(config_caught.value)
+        config_path.write_text(f"reef:\n  value: '{tagged}'\n")
+        assert load_config(config_path)["reef"]["value"] == tagged
+        (directory / "recipe.yml").write_text(MANIFEST.replace("model: glm5.3", f"model: '{tagged}'"))
+        assert read_recipe_manifest(directory).config["agent"]["model"] == tagged
 
 
-@pytest.mark.unit
-def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
+@pytest.mark.integration
+def test_a_refused_round_leaves_no_partial_task_and_the_corrected_task_isolates_carried_files(tmp_path):
     directory = recipe_directory(tmp_path)
     manifest = read_recipe_manifest(directory)
+    destination = tmp_path / "round"
+    with pytest.raises(RoundTaskError, match="another recipe version"):
+        write_round_task(directory, manifest, context(version="0.3.0"), NETWORK, destination)
+    with pytest.raises(RoundTaskError, match="not carry paths"):
+        write_round_task(directory, manifest, context(), NETWORK, destination, {PurePosixPath("/etc"): tmp_path})
+    assert not destination.exists()
     notes = tmp_path / "previous" / "notes"
     notes.mkdir(parents=True)
     (notes / "idea.md").write_text("try a lower lr\n")
@@ -370,6 +393,7 @@ def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
         directory, manifest, context(), NETWORK, tmp_path / "round", {PurePosixPath("/workspace/notes"): notes}
     )
 
+    (notes / "idea.md").write_text("a later edit")
     task = Task(round_task.directory)
     assert round_task.runs_tests
     assert task.config.agent.timeout_sec == 3600
@@ -416,28 +440,7 @@ def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
     assert solve.rstrip().endswith("exec ./src/run.sh")
 
 
-@pytest.mark.unit
-def test_a_round_task_of_a_recipe_without_tests_runs_no_verifier(tmp_path):
-    manifest_text = MANIFEST.replace("tests: {entry: tests/test.sh, timeout_sec: 600}\n", "")
-    directory = recipe_directory(tmp_path, manifest_text, tests=False)
-
-    round_task = write_round_task(directory, read_recipe_manifest(directory), context(), NETWORK, tmp_path / "round")
-
-    assert not round_task.runs_tests
-    assert Task(round_task.directory).config.verifier.environment_mode is None
-
-
-@pytest.mark.unit
-def test_a_round_task_refuses_another_recipe_and_unknown_carried_paths(tmp_path):
-    directory = recipe_directory(tmp_path)
-    manifest = read_recipe_manifest(directory)
-    with pytest.raises(RoundTaskError, match="another recipe version"):
-        write_round_task(directory, manifest, context(version="0.3.0"), NETWORK, tmp_path / "a")
-    with pytest.raises(RoundTaskError, match="not carry paths"):
-        write_round_task(directory, manifest, context(), NETWORK, tmp_path / "b", {PurePosixPath("/etc"): tmp_path})
-
-
-def trial_directory(root: Path, *, rewards=None, decision=None, error=None) -> Path:
+def trial_directory(root: Path, *, rewards, decision, error=None) -> Path:
     """Write the directory of one Harbor trial with ``rewards``, ``decision.json`` and an exception."""
     directory = root / "trial"
     (directory / "verifier").mkdir(parents=True)
@@ -449,7 +452,7 @@ def trial_directory(root: Path, *, rewards=None, decision=None, error=None) -> P
         task_checksum="0",
         config=TrialConfig(task=TrialTaskConfig(path=root / "round")),
         agent_info=AgentInfo(name="oracle", version="1"),
-        verifier_result=None if rewards is None else VerifierResult(rewards=rewards),
+        verifier_result=VerifierResult(rewards=rewards),
         exception_info=(
             None
             if error is None
@@ -462,12 +465,11 @@ def trial_directory(root: Path, *, rewards=None, decision=None, error=None) -> P
         ),
     )
     (directory / "result.json").write_text(result.model_dump_json())
-    if decision is not None:
-        (directory / "verifier" / "decision.json").write_text(json.dumps(decision))
+    (directory / "verifier" / "decision.json").write_text(json.dumps(decision))
     return directory
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=24, deadline=None)
 @given(
     scores=st.dictionaries(
@@ -481,10 +483,23 @@ def trial_directory(root: Path, *, rewards=None, decision=None, error=None) -> P
 @example(scores={"reward": 0.71, "serving": 0.69}, artifact="art-3", improved=True)
 @example(scores={"heldout": 1.5}, artifact=None, improved=False)
 @example(scores={"heldout": 1.5, "serving": 0.3}, artifact=None, improved=True)
-def test_the_round_check_reads_the_decision_and_the_rewards(scores, artifact, improved):
+def test_only_a_complete_trial_can_publish_a_decision_and_it_survives_the_wire(scores, artifact, improved):
     decision = {"activate": artifact, "reason": "heldout +0.02", "feedback": {"improved": improved}}
     with TemporaryDirectory() as root:
-        result = read_round_check(trial_directory(Path(root), rewards=scores, decision=decision))
+        trial = trial_directory(Path(root), rewards=scores, decision=decision)
+        result = read_round_check(trial)
+        path = trial / "verifier" / "decision.json"
+        path.unlink()
+        outside = Path(root) / "outside.json"
+        outside.write_text(json.dumps({"activate": "art-9", "reason": "pulled from the host"}))
+        path.symlink_to(outside)
+        linked = read_round_check(trial)
+        path.unlink()
+        assert linked == read_round_check(trial)
+        assert linked.activate is None and "no decision.json" in linked.reason
+        assert linked.metrics == scores and linked.feedback == {}
+        path.write_text(json.dumps(decision))
+        assert read_round_check(trial) == result
     primary = next(iter(scores.values())) if len(scores) == 1 else scores.get("reward")
     assert (result.activate, result.reason, result.error) == (artifact, decision["reason"], None)
     assert result.reward == primary and result.metrics == scores
@@ -494,62 +509,54 @@ def test_the_round_check_reads_the_decision_and_the_rewards(scores, artifact, im
     assert RoundTrialResult.from_json(json.loads(json.dumps(message.to_json()))) == message
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("rewards", "decision", "error", "reason"),
-    [
-        ({"reward": 1.0}, {"activate": "art-3", "reason": "ok"}, "src ran out of time", "the round's trial failed"),
-        (None, {"activate": "art-3", "reason": "ok"}, None, "no reward.json"),
-        ({"reward": 1.0}, None, None, "no decision.json"),
-        ({"reward": 1.0}, {"activate": "art-3"}, None, "an object with activate, reason"),
-        ({"reward": 1.0}, {"activate": 3, "reason": "ok"}, None, "an artifact ID or null"),
-        ({"reward": 1.0}, {"activate": "art-3", "reason": "ok", "feedback": []}, None, "feedback of decision.json"),
-    ],
-)
-def test_the_round_check_serves_nothing_when_the_tests_did_not_decide(tmp_path, rewards, decision, error, reason):
-    directory = trial_directory(tmp_path, rewards=rewards, decision=decision, error=error)
-    result = read_round_check(directory)
-    assert result.activate is None and reason in result.reason
-    assert result.metrics == (rewards or {}) and result.feedback == {}
-    assert result.error == (f"AgentTimeoutError: {error}" if error else None)
-    # A repaired decision is sufficient only when Harbor has also supplied rewards and no trial error.
-    (directory / "verifier" / "decision.json").write_text(json.dumps({"activate": "art-4", "reason": "ok"}))
-    repaired = read_round_check(directory)
-    if rewards is None or error:
-        assert repaired == result
-    else:
-        assert repaired.activate == "art-4" and repaired.reward == rewards["reward"]
+@pytest.mark.property
+@settings(deadline=None, max_examples=16)
+@given(st.integers(-100, 100), st.integers(1, 9999))
+@example(1, 4)
+def test_a_repaired_decision_cannot_override_a_trial_failure_or_missing_rewards(score, number):
+    decision = {"activate": "art-3", "reason": "ok"}
+    repaired = {"activate": f"art-{number}", "reason": "ok"}
+    rewards = {"reward": float(score)}
+    with TemporaryDirectory() as root:
+        directory = trial_directory(Path(root), rewards=rewards, decision=decision, error="src ran out of time")
+        path = directory / "verifier" / "decision.json"
+        failed = read_round_check(directory)
+        assert failed.activate is None and "the round's trial failed" in failed.reason
+        assert (
+            failed.error == "AgentTimeoutError: src ran out of time"
+            and failed.metrics == rewards
+            and failed.feedback == {}
+        )
+        path.write_text(json.dumps(repaired))
+        assert read_round_check(directory) == failed
 
-
-@pytest.mark.unit
-def test_the_round_check_does_not_follow_a_link_left_in_the_trial_directory(tmp_path):
-    # The tests run in a container that can write the trial directory, so a link there can point at a host file.
-    # A decision that is a link reads as no decision, and the outside file is not read.
-    directory = trial_directory(tmp_path, rewards={"reward": 1.0}, decision=None)
-    outside = tmp_path / "outside.json"
-    outside.write_text(json.dumps({"activate": "art-9", "reason": "pulled from the host"}))
-    (directory / "verifier" / "decision.json").symlink_to(outside)
-    result = read_round_check(directory)
-    assert result.activate is None
-    assert "no decision.json" in result.reason
-
-
-@pytest.mark.unit
-def test_a_round_task_for_a_local_environment_leaves_the_network_public(tmp_path):
-    directory = recipe_directory(tmp_path)
-    local = RoundNetwork("http://127.0.0.1:8900", "http://127.0.0.1:8900/models", restricted=False)
-
-    task = Task(
-        write_round_task(directory, read_recipe_manifest(directory), context(), local, tmp_path / "round").directory
-    )
-
-    assert task.config.agent.network_mode == NetworkMode.PUBLIC
-    assert task.config.verifier.network_mode == NetworkMode.PUBLIC
-    assert task.config.solution.env["REEF_RECIPE_API_URL"] == "http://127.0.0.1:8900"
-    assert task.config.solution.env["REEF_MODELS_URL"] == "http://127.0.0.1:8900/models"
-    assert "REEF_MODELS_URL" not in task.config.verifier.env
-    # A scenario that serves no model gives src no address.
-    assert "REEF_MODEL_GATEWAY_URL" not in task.config.solution.env
+        # Repair the result independently of the verifier file. Neither one alone can publish a decision.
+        result = directory / "result.json"
+        recovered = TrialResult.model_validate_json(result.read_text()).model_copy(update={"exception_info": None})
+        pending = recovered.model_copy(update={"verifier_result": None})
+        result.write_text(pending.model_dump_json())
+        waiting = read_round_check(directory)
+        assert waiting.activate is waiting.error is None and "no reward.json" in waiting.reason
+        assert waiting.metrics == waiting.feedback == {}
+        path.write_text(json.dumps(decision))
+        assert read_round_check(directory) == waiting
+        result.write_text(recovered.model_dump_json())
+        for invalid, reason in (
+            (None, "no decision.json"),
+            ({"activate": "art-3"}, "an object with activate, reason"),
+            ({"activate": 3, "reason": "ok"}, "an artifact ID or null"),
+            ({**decision, "feedback": []}, "feedback of decision.json"),
+            ({**decision, "reason": " "}, "a non-empty string"),
+        ):
+            path.unlink()
+            if invalid is not None:
+                path.write_text(json.dumps(invalid))
+            rejected = read_round_check(directory)
+            assert rejected.activate is rejected.error is None and reason in rejected.reason
+            assert rejected.metrics == rewards and rejected.feedback == {}
+            path.write_text(json.dumps(repaired))
+            accepted = read_round_check(directory)
+            assert accepted.activate == repaired["activate"] and accepted.reward == score
 
 
 @pytest.mark.property
@@ -584,16 +591,27 @@ def test_the_output_of_a_script_keeps_the_end_that_fits() -> None:
         ScriptOutput(text)
 
 
-@pytest.mark.unit
-@given(key=st.sampled_from(["agent", "parameters", "lr"]))
-@example(key="lr")
-def test_manifest_refuses_duplicate_nested_settings(key):
+@pytest.mark.property
+@given(key=st.sampled_from(["agent", "parameters", "lr"]), gap=st.integers(0, 12))
+@example(key="lr", gap=0)
+def test_each_nested_duplicate_names_both_lines_and_the_unique_value_survives_task_generation(key, gap):
     with TemporaryDirectory() as root:
         manifest = MANIFEST.replace(
-            "config: {agent: {harness: opencode, model: glm5.3}}", f"config:\n  {key}: 1\n  {key}: 2"
+            "config: {agent: {harness: opencode, model: glm5.3}}",
+            f"config:\n  {key}: 1\n" + "\n" * gap + f"  {key}: 2",
         )
-        with pytest.raises(RecipeManifestError, match=rf"config.{key} .*lines"):
-            read_recipe_manifest(recipe_directory(Path(root), manifest))
+        directory = recipe_directory(Path(root), manifest)
+        line = manifest.splitlines().index(f"  {key}: 1") + 1
+        with pytest.raises(RecipeManifestError) as err:
+            read_recipe_manifest(directory)
+        assert f"config.{key} (lines {line} and {line+gap+1})" in str(err.value)
+        (directory / "recipe.yml").write_text(manifest.replace(f"  {key}: 1", ""))
+        loaded = read_recipe_manifest(directory)
+        assert loaded.config == {key: 2}
+        task = write_round_task(
+            directory, loaded, replace(context(), config=loaded.config), NETWORK, Path(root) / "round"
+        )
+        assert json.loads((task.directory / "solution/round.json").read_text())["config"] == {key: 2}
 
 
 @pytest.fixture(scope="module")
@@ -601,10 +619,10 @@ def valid_manifest(tmp_path_factory):
     return read_recipe_manifest(recipe_directory(tmp_path_factory.mktemp("carry")))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(child=st.from_regex("[a-z]{1,10}", fullmatch=True), reverse=st.booleans())
 @example(child="a", reverse=True)
-def test_carry_roots_are_disjoint_in_either_order(valid_manifest, child, reverse):
+def test_carry_overlap_depends_on_whole_path_components_at_every_depth(valid_manifest, child, reverse):
     root = PurePosixPath("/work")
     paths = (root, root / child)
     with pytest.raises(RecipeManifestError, match="overlap"):
@@ -612,3 +630,7 @@ def test_carry_roots_are_disjoint_in_either_order(valid_manifest, child, reverse
 
     siblings = (root, PurePosixPath(f"/work{child}"))
     assert replace(valid_manifest, carry=siblings).carry == siblings
+    nested = (*siblings, root / child / "notes")
+    with pytest.raises(RecipeManifestError, match="overlap"):
+        replace(valid_manifest, carry=nested[::-1] if reverse else nested)
+    assert replace(valid_manifest, carry=nested[1:]).carry == nested[1:]
