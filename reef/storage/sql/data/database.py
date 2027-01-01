@@ -35,7 +35,7 @@ from reef.storage.data.segments import (
     segment_lines,
 )
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.sql.data.schema import DataTables
+from reef.storage.sql.data.schema import DataTables, item_id_in
 from reef.storage.sql.data.trajectory_nodes import NodeContent, TrajectoryNodes, row_line
 from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import ScopedTable, batches
@@ -292,6 +292,11 @@ class SQLDataDatabase(ABC):
         """The condition that the ``item_id`` of an item row starts with ``prefix``, in the form of an index
         (``item_id_prefix``)."""
 
+    def has_id_in(self, item_ids: Sequence[str]) -> ColumnElement[bool]:
+        """The condition that the ``item_id`` of an item row is one of ``item_ids``, in the form of an index
+        (``item_id_in``)."""
+        return item_id_in(self.items_table, item_ids, sqlite=self.sqlite)
+
     @abstractmethod
     def use_has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
         """The condition that the ``item_id`` of a use row starts with ``prefix``, in a form that no index of the
@@ -364,7 +369,7 @@ class SQLDataDatabase(ABC):
             return {row["item_id"]: row for row in connection.execute(statement).mappings()}
         found: dict[str, RowMapping] = {}
         for ids in batches(item_ids):
-            statement = select(*columns).where(items.c.owner == owner, items.c.item_id.in_(ids))
+            statement = select(*columns).where(items.c.owner == owner, self.has_id_in(ids))
             if lock:
                 statement = statement.order_by(items.c.item_id).with_for_update()
             found.update((row["item_id"], row) for row in connection.execute(statement).mappings())
