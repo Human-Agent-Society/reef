@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 
+import hypothesis
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.assembly import ScenarioReads, ServiceSettings, build_dispatcher, open_coordination
 from reef.control.scenario.registration import ModelStart
@@ -43,8 +49,8 @@ def settings(tmp_path: Path, **overrides: object) -> ServiceSettings:
     return ServiceSettings(**values)
 
 
-@pytest.mark.unit
-def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_standalone_owner_reads_follow_settlement_and_never_mix_reopened_evaluations(tmp_path: Path) -> None:
     deployment = settings(tmp_path)
     request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
     with scenario_session(deployment, "math", owner="acme") as session:
@@ -71,8 +77,24 @@ def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -
             # A later settlement must take precedence over the earlier queue fallback.
             with scenario_session(deployment, "math", owner="acme") as session:
                 assert session.evaluations.keep_ended_progress("e1", 2, {"total": 1, "scored": 0, "benchmarks": []})
-            assert reader.status_json("math", [stored])[0]["progress"]["total"] == 1
-            assert reader.summaries_json("math")[0]["progress"]["total"] == 1
+
+            def total(row: dict) -> int:
+                progress = row["progress"]
+                assert isinstance(progress, dict)
+                return progress["total"]
+
+            assert total(reader.status_json("math", [stored])[0]) == total(reader.summaries_json("math")[0]) == 1
+            with scenario_session(deployment, "math", owner="acme") as session:
+                store = session.evaluations
+                store.reopen("e1")
+                second = store.fail("e1", error="second", finished_at=3)
+                assert not store.keep_ended_progress("e1", 2, {"total": 100})
+                assert store.keep_ended_progress("e1", 3, {"total": 2, "scored": 0, "benchmarks": []})
+            assert total(reader.status_json("math", [stored])[0]) == 1
+            fresh = EvaluationReads(reads, coordination.work_queue, reads.data)
+            stale, current = fresh.status_json("math", [stored, second])
+            assert stale["progress"] is None and total(current) == 2
+            assert total(reader.status_json("math", [second])[0]) == total(reader.summaries_json("math")[0]) == 2
         # The data store keeps the items of the owner; the scenario has none yet.
         assert list(reads.data.query("acme", ItemFilter(kind="record", scenario="math"))) == []
         assert list(scenario_samples(reads.data, "acme", "math").read([])) == []
@@ -111,121 +133,104 @@ def test_standalone_reader_exports_stored_trajectory_after_reopen(tmp_path: Path
         assert trajectory["extra"]["reef"]["records"][0]["agent_record_id"] == "eval:0:0:1:0"
 
 
-@pytest.mark.unit
-def test_the_status_of_a_running_evaluation_reads_only_the_rollouts_that_changed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.property
+@hypothesis.settings(max_examples=5, deadline=None)
+@given(st.permutations([(1, 0), (0, 1), (0, 0)]), st.integers(0, 100))
+@example([(1, 0), (0, 1), (0, 0)], 100)
+def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rollouts_and_removal(
+    order: list[tuple[int, int]], points: int
 ) -> None:
-    deployment = settings(tmp_path)
-    request = ArtifactEvaluationRequest(
-        "artifact-1", "weights", {"name": "native"}, task_names=("a", "b"), rollouts_per_task=2
-    )
-    with scenario_session(deployment, "math", owner="acme") as session:
-        session.evaluations.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
-        stored = session.evaluations.read("e1")
-    with (
-        closing(
-            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
-        ) as coordination,
-        closing(ScenarioReads.open(deployment)) as reads,
-    ):
-        queue = coordination.work_queue
-        kind = EVALUATION_ROLLOUT_KIND_CONTRACT
-
-        def add(task_index: int, repeat: int) -> None:
-            name = request.task_names[task_index]
-            rollout = EvaluationRollout(
-                "math",
-                "e1",
-                "artifact-1",
-                "weights",
-                task_index,
-                name,
-                repeat,
-                PolicyModel("m"),
-                {"name": "native"},
-                "docker",
-                {},
-            )
-            queue.append(kind.new_work(EVALUATIONS_QUEUE, rollout.item_id(), "math", kind.kind, rollout))
-
-        # The rollouts enter the queue out of their order.
-        for position in ((1, 0), (0, 1), (0, 0)):
-            add(*position)
-        reader = EvaluationReads(reads, queue, reads.data)
-        whole_reads: list[str] = []
-        items = queue.items
-        monkeypatch.setattr(
-            queue, "items", lambda *args, **kwargs: whole_reads.append(args[0]) or items(*args, **kwargs)
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as monkeypatch:
+        deployment = settings(Path(folder))
+        score = points / 100
+        request = ArtifactEvaluationRequest(
+            "artifact-1", "weights", {"name": "native"}, task_names=("a", "b"), rollouts_per_task=2
         )
+        with scenario_session(deployment, "math", owner="acme") as session:
+            session.evaluations.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
+            stored = session.evaluations.read("e1")
+            assert stored is not None
+        with (
+            closing(
+                open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
+            ) as coordination,
+            closing(ScenarioReads.open(deployment)) as reads,
+        ):
+            queue = coordination.work_queue
+            kind = EVALUATION_ROLLOUT_KIND_CONTRACT
 
-        def progress(*, reads_all: bool = False) -> dict:
-            before = len(whole_reads)
-            (status,) = reader.status_json("math", [stored])
-            assert (len(whole_reads) > before) == reads_all
-            assert reader.running_rollouts("e1", "math") == reader.rollouts("e1", "math", payload=False)
-            return status["progress"]
+            def add(task_index: int, repeat: int) -> None:
+                name = request.task_names[task_index]
+                rollout = EvaluationRollout(
+                    "math",
+                    "e1",
+                    "artifact-1",
+                    "weights",
+                    task_index,
+                    name,
+                    repeat,
+                    PolicyModel("m"),
+                    {"name": "native"},
+                    "docker",
+                    {},
+                )
+                queue.append(kind.new_work(EVALUATIONS_QUEUE, rollout.item_id(), "math", kind.kind, rollout))
 
-        assert (progress()["ended"], progress()["running"]) == (0, 0)
-        taken = queue.take(EVALUATIONS_QUEUE, "worker", [kind.kind])
-        assert progress()["running"] == 1
-        queue.finish(EVALUATIONS_QUEUE, taken.id, "worker", {"score": RolloutScore(1.0).to_json()})
-        assert (progress()["ended"], progress()["running"], progress()["mean_score"]) == (1, 0, 1.0)
-        # A rollout that comes later takes its place in the order.
-        add(1, 1)
-        assert progress()["ended"] == 1
-        assert [item_position(item.id)[1:] for item in reader.running_rollouts("e1", "math")] == [
-            (0, 0),
-            (0, 1),
-            (1, 0),
-            (1, 1),
-        ]
-        # A removed rollout changes no other one: the reader counts them and reads them all again.
-        cursors: list[int] = []
-        prefix_changes = queue.prefix_changes
-        monkeypatch.setattr(
-            queue,
-            "prefix_changes",
-            lambda name, after, **kwargs: cursors.append(after) or prefix_changes(name, after, **kwargs),
-        )
-        rollouts = reader.rollouts
+            for position in order:
+                add(*position)
+            reader = EvaluationReads(reads, queue, reads.data)
+            whole_reads = Mock(wraps=queue.items)
+            monkeypatch.setattr(queue, "items", whole_reads)
 
-        def changed_before_the_whole_read(*args, **kwargs):
-            # A rollout changes after the reader read the changes and before the whole read.
-            queue.write_metadata(EVALUATIONS_QUEUE, rollout_ids[0], "note", 1)
-            return rollouts(*args, **kwargs)
+            def progress() -> dict:
+                whole_reads.reset_mock()
+                (status,) = reader.status_json("math", [stored])
+                whole_reads.assert_not_called()
+                assert reader.running_rollouts("e1", "math") == reader.rollouts("e1", "math", payload=False)
+                current = status["progress"]
+                assert isinstance(current, dict)
+                return current
 
-        rollout_ids = [item.id for item in reader.running_rollouts("e1", "math")]
-        assert queue.maintenance.delete_final(finished_before=float("inf")) == 1
-        monkeypatch.setattr(reader, "rollouts", changed_before_the_whole_read)
-        assert len(reader.running_rollouts("e1", "math")) == 3
-        monkeypatch.setattr(reader, "rollouts", rollouts)
-        assert progress()["ended"] == 0
-        # The whole read gives no cursor: a queue can read it in pages, one after the other. The next read goes on
-        # after the changes that the reader read before it.
-        assert cursors[-2] == cursors[-3]
+            assert (progress()["ended"], progress()["running"]) == (0, 0)
+            taken = queue.take(EVALUATIONS_QUEUE, "worker", [kind.kind])
+            assert taken is not None and item_position(taken.id)[1:] == tuple(order[0])
+            assert progress()["running"] == 1
+            queue.finish(EVALUATIONS_QUEUE, taken.id, "worker", {"score": RolloutScore(score).to_json()})
+            assert (progress()["ended"], progress()["running"], progress()["mean_score"]) == (1, 0, score)
+            # A rollout that comes later takes its place in the order.
+            add(1, 1)
+            assert progress()["ended"] == 1
+            assert [item_position(item.id)[1:] for item in reader.running_rollouts("e1", "math")] == [
+                (0, 0),
+                (0, 1),
+                (1, 0),
+                (1, 1),
+            ]
+            # A removed rollout changes no other one: the reader counts them and reads them all again.
+            changes = Mock(wraps=queue.prefix_changes)
+            monkeypatch.setattr(queue, "prefix_changes", changes)
+            rollouts = reader.rollouts
 
+            def changed_before_the_whole_read(*args, **kwargs):
+                # A rollout changes after the reader read the changes and before the whole read.
+                queue.write_metadata(EVALUATIONS_QUEUE, rollout_ids[0], "note", 1)
+                return rollouts(*args, **kwargs)
 
-@pytest.mark.unit
-def test_status_does_not_mix_progress_from_two_ends_of_an_evaluation(tmp_path: Path) -> None:
-    deployment = settings(tmp_path)
-    request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
-    with scenario_session(deployment, "math", owner="acme") as session:
-        store = session.evaluations
-        store.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
-        first = store.fail("e1", error="first", finished_at=2)
-        store.reopen("e1")
-        second = store.fail("e1", error="second", finished_at=3)
-        assert store.keep_ended_progress("e1", 3, {"total": 1, "scored": 0, "benchmarks": []})
-
-    with (
-        closing(
-            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
-        ) as coordination,
-        closing(ScenarioReads.open(deployment)) as reads,
-    ):
-        reader = EvaluationReads(reads, coordination.work_queue, reads.data)
-        assert reader.status_json("math", [first])[0]["progress"] is None
-        assert reader.status_json("math", [second])[0]["progress"]["total"] == 1
+            rollout_ids = [item.id for item in reader.running_rollouts("e1", "math") if item.id != taken.id]
+            assert queue.maintenance.delete_final(finished_before=float("inf")) == 1
+            monkeypatch.setattr(reader, "rollouts", changed_before_the_whole_read)
+            assert len(reader.running_rollouts("e1", "math")) == 3
+            monkeypatch.setattr(reader, "rollouts", rollouts)
+            assert progress()["ended"] == 0
+            # The whole read gives no cursor: a queue can read it in pages, one after the other. The next read goes on
+            # after the changes that the reader read before it.
+            cursors = [call.args[1] for call in changes.call_args_list]
+            assert cursors[-2] == cursors[-3]
+            assert [item.id for item in reader.running_rollouts("e1", "math")] == rollout_ids
+            another = queue.take(EVALUATIONS_QUEUE, "second", [kind.kind])
+            assert another is not None and progress()["running"] == 1
+            queue.finish(EVALUATIONS_QUEUE, another.id, "second", {"score": RolloutScore(1.0 - score).to_json()})
+            assert (progress()["ended"], progress()["mean_score"]) == (1, 1.0 - score)
 
 
 @pytest.mark.integration
@@ -269,13 +274,33 @@ def test_open_lists_registered_scenarios_lazily_without_touching_missing_repo(
         assert not registered_missing_db.exists()
 
 
-@pytest.mark.unit
-def test_from_dispatcher_borrows_stores_and_reads_scenarios(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_mismatched_and_borrowed_reads_never_close_the_owner_and_plain_reads_can_reopen_the_database(
+    tmp_path: Path,
+) -> None:
     deployment = settings(tmp_path, artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "memory"}})
     request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
     missing_db = Path(deployment.agent_record_dir) / f"{hashlib.sha256(b'missing').hexdigest()}.sqlite3"
     dispatcher = build_dispatcher(deployment, environ={})
     try:
+        with closing(
+            build_dispatcher(
+                settings(tmp_path / "peer", artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "peer"}}),
+                environ={},
+            )
+        ) as second:
+            with pytest.raises(ValueError, match="same scenario registry"):
+                ScenarioReads(
+                    dispatcher.storage,
+                    dispatcher.data.require_store(),
+                    owns_stores=False,
+                    directory=dispatcher.scenarios,
+                    dispatcher_settings=second.settings,
+                )
+
+            for invalid in json.loads('[0, "no", null]'):
+                with pytest.raises(TypeError, match="owns_stores must be a boolean"):
+                    ScenarioReads(dispatcher.storage, dispatcher.data.require_store(), owns_stores=invalid)
         dispatcher.lifecycle.create_scenario("math", ModelStart("reef"))
         dispatcher.settings.set_scenario_owner("math", "acme")
         reads = ScenarioReads.from_dispatcher(dispatcher)
@@ -299,10 +324,6 @@ def test_from_dispatcher_borrows_stores_and_reads_scenarios(tmp_path: Path) -> N
         assert list(dispatcher.data.require_store().query("acme", ItemFilter(kind="record", scenario="math"))) == []
     finally:
         dispatcher.close()
-
-
-@pytest.mark.unit
-def test_plain_scenario_reads_requires_open_or_from_dispatcher_to_list(tmp_path: Path) -> None:
     storage = SQLiteScenarioStorage(tmp_path / "records")
     with closing(ScenarioReads(storage, storage.data)) as reads:
         assert reads.owns_stores is True
@@ -310,29 +331,5 @@ def test_plain_scenario_reads_requires_open_or_from_dispatcher_to_list(tmp_path:
             reads.has_scenario("math")
         with pytest.raises(RuntimeError, match="open\\(settings\\) or from_dispatcher\\(dispatcher\\)"):
             reads.list_scenarios()
-
-
-@pytest.mark.unit
-def test_scenario_reads_rejects_mismatched_registry_and_non_bool_ownership(tmp_path: Path) -> None:
-    first = build_dispatcher(
-        settings(tmp_path / "first", artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "first"}}),
-        environ={},
-    )
-    second = build_dispatcher(
-        settings(tmp_path / "second", artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "second"}}),
-        environ={},
-    )
-    try:
-        with pytest.raises(ValueError, match="same scenario registry"):
-            ScenarioReads(
-                first.storage,
-                first.data.require_store(),
-                owns_stores=False,
-                directory=first.scenarios,
-                dispatcher_settings=second.settings,
-            )
-        with pytest.raises(TypeError, match="owns_stores must be a boolean"):
-            ScenarioReads(first.storage, first.data.require_store(), owns_stores="no")  # type: ignore[arg-type]
-    finally:
-        first.close()
-        second.close()
+        assert reads.scenario_owner("math") == "acme"
+        assert reads.evaluation("math", "e1") == stored

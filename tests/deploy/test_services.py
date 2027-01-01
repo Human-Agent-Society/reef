@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
-from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import hypothesis
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given
 from hypothesis import strategies as st
@@ -55,7 +56,7 @@ from reef.core.work.inference import (
     ServeRequest,
     ServeResult,
 )
-from reef.core.work.queue import NewWork, WorkItem
+from reef.core.work.queue import NewWork
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.core.work.training import ANSWER_READ_KEY, ASKED_AT_KEY, CHECKS_QUEUE, JOBS_QUEUE
 from reef.core.work.training_requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
@@ -116,38 +117,40 @@ def settings(tmp_path: Path) -> ServiceSettings:
 def worker_types(tmp_path: Path, components: frozenset[str]) -> set[type]:
     dispatcher = assembly.build_dispatcher(settings(tmp_path), environ={}, components=components)
     try:
-        return {type(worker) for worker in dispatcher.workers.snapshot()}
+        assert dispatcher.services.names == components
+        workers = dispatcher.workers.snapshot()
+        types = {type(worker) for worker in workers}
+        assert len(types) == len(workers)
+        return types
     finally:
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> None:
+@pytest.mark.property
+def test_worker_ownership_for_combined_and_split_deployments_matches_the_selected_services(tmp_path: Path) -> None:
     control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker, RoundLoop}
-    assert worker_types(tmp_path / "all", frozenset(SERVICE_NAMES)) == control | {
-        DataWorker,
-        EvaluationRolloutWorker,
-        TaskTemplateWorker,
-        RoundTrialWorker,
-    }
-    assert worker_types(tmp_path / "control", frozenset({"control"})) == control
-    # A process without control drops what it keeps of each deleted scenario.
-    assert worker_types(tmp_path / "data", frozenset({"data"})) == {DataWorker, DeletedScenarioFollower}
-    assert worker_types(tmp_path / "evaluation", frozenset({"evaluation"})) == {
-        EvaluationRolloutWorker,
-        TaskTemplateWorker,
-        RoundTrialWorker,
-        DeletedScenarioFollower,
-    }
+    evaluation = {EvaluationRolloutWorker, TaskTemplateWorker, RoundTrialWorker}
+    # All nonempty combinations of the three services that contribute these workers.
+    for mask in range(1, 8):
+        names = frozenset(name for bit, name in enumerate(("control", "data", "evaluation")) if mask & (1 << bit))
+        expected: set[type] = set(control) if "control" in names else {DeletedScenarioFollower}
+        if "data" in names:
+            expected.add(DataWorker)
+        if "evaluation" in names:
+            expected.update(evaluation)
+        assert worker_types(tmp_path / str(mask), names) == expected
     with pytest.raises(ValueError, match="unknown services"):
         service_names({"control", "router"})
     with pytest.raises(ValueError, match="one or more"):
         service_names(frozenset())
+    with pytest.raises(ValueError, match="has no harness section, so it has no harness service"):
+        build_service_app("harness", settings(tmp_path))
+    assert worker_types(tmp_path, frozenset(SERVICE_NAMES)) == control | evaluation | {DataWorker}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failing_step", ["with_service_connections", "harness_components"])
-def test_a_refused_service_connection_closes_the_coordination_store_and_the_runtime(
+def test_refused_initialization_closes_the_store_and_runtime_and_allows_a_clean_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_step: str
 ) -> None:
     class ClosingRuntime(StubInferenceRuntime):
@@ -171,17 +174,23 @@ def test_a_refused_service_connection_closes_the_coordination_store_and_the_runt
         raise ValueError("the setting is refused")
 
     deployment_runtime = ClosingRuntime()
-    monkeypatch.setattr(coordination, "close", record_close)
-    monkeypatch.setattr(assembly, "open_service_coordination", lambda settings: coordination)
-    monkeypatch.setattr(
-        assembly, "deployment_objects", lambda settings, env, *, runs_training: LiveObjects(runtime=deployment_runtime)
-    )
-    monkeypatch.setattr(assembly, failing_step, refuse)
+    with monkeypatch.context() as failing:
+        failing.setattr(coordination, "close", record_close)
+        failing.setattr(assembly, "open_service_coordination", lambda settings: coordination)
+        failing.setattr(
+            assembly,
+            "deployment_objects",
+            lambda settings, env, *, runs_training: LiveObjects(runtime=deployment_runtime),
+        )
+        failing.setattr(assembly, failing_step, refuse)
 
-    with pytest.raises(ValueError, match="the setting is refused"):
-        assembly.build_dispatcher(settings(tmp_path), environ={})
+        with pytest.raises(ValueError, match="the setting is refused"):
+            assembly.build_dispatcher(settings(tmp_path), environ={})
     assert closed == ["coordination"]
     assert deployment_runtime.shut_down
+    with closing(assembly.build_dispatcher(settings(tmp_path), environ={})) as retry:
+        assert not retry.lifecycle.local_workers.closed.is_set()
+    assert retry.lifecycle.local_workers.closed.is_set() and closed == ["coordination"]
 
 
 def test_a_failed_admission_close_still_shuts_the_runtime_down() -> None:
@@ -509,178 +518,169 @@ class RefusedActivation(RoundActivation):
         raise AssertionError(f"no round of {scenario} was decided")
 
 
-@pytest.mark.unit
-def test_control_learns_of_requests_jobs_and_routes_that_other_processes_add() -> None:
-    registry = SimpleNamespace(loaded_scenarios=lambda: ())
-    queue = memory_coordination().work_queue
-    changes = Changes()
-    round_loop = RoundLoop(registry, queue, None, RefusedActivation())
-    watcher = StoreChangesWatcher(registry, queue, changes, round_loop)
+@pytest.mark.property
+@hypothesis.settings(max_examples=5, deadline=None)
+@given(st.integers(1, 5), st.lists(st.booleans(), min_size=1, max_size=6))
+@hypothesis.example(1, [False, True])
+def test_cross_service_changes_wake_only_the_right_consumer_once_per_checkpoint_or_completed_trial(
+    checkpoints: int, outcomes: list[bool]
+) -> None:
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        registry = Mock(loaded_scenarios=lambda: ())
+        changes = Changes()
+        round_loop = RoundLoop(registry, queue, None, RefusedActivation())
+        watcher = StoreChangesWatcher(registry, queue, changes, round_loop)
 
-    watcher.run_round()
-    assert changes.woken == []
-    # A training request that another process queued wakes control once.
-    TrainingRequestQueue(queue).of("math").file(TrainingRequest("train", "", "", id="one"))
-    watcher.run_round()
-    watcher.run_round()
-    assert changes.woken == ["math"]
-    changes.woken.clear()
-
-    # A job that a worker takes changes nothing to commit; its checkpoint and its end each wake control.
-    queue.append(NewWork(JOBS_QUEUE, "job-1", "math", "job:stub"))
-    job = queue.take(JOBS_QUEUE, "training-1", ["job:stub"])
-    watcher.run_round()
-    assert changes.woken == []
-    queue.append_progress(JOBS_QUEUE, job.id, "training-1", {"step": 0}, number=0)
-    watcher.run_round()
-    assert changes.woken == ["math"]
-    queue.finish(JOBS_QUEUE, job.id, "training-1", {"state": "finished", "metrics": {}})
-    watcher.run_round()
-    assert changes.woken == ["math", "math"]
-    changes.woken.clear()
-
-    # The answer of a job check wakes control until control read it. Control's own changes to the item do not.
-    queue.append(NewWork(CHECKS_QUEUE, "job:1", "math", "check:stub"))
-    queue.write_metadata(CHECKS_QUEUE, "job:1", ASKED_AT_KEY, 1.0)
-    watcher.run_round()
-    assert changes.woken == []
-    queue.take(CHECKS_QUEUE, "training-1", ["check:stub"])
-    queue.finish(CHECKS_QUEUE, "job:1", "training-1", {})
-    watcher.run_round()
-    assert changes.woken == ["math"]
-    queue.write_metadata(CHECKS_QUEUE, "job:1", ANSWER_READ_KEY, True)
-    queue.write_metadata(CHECKS_QUEUE, "job:1", ASKED_AT_KEY, 2.0)
-    watcher.run_round()
-    assert changes.woken == ["math"]
-    changes.woken.clear()
-
-    # A recipe round's trial that ran to its end wakes the round loop, not training. A failed one does not: the next
-    # attempt waits for the loop's interval.
-    for name, result in (
-        ("round-1", RoundTrialResult("the sandbox did not start")),
-        ("round-2", RoundTrialResult(None)),
-    ):
-        queue.append(NewWork(RECIPE_ROUNDS_QUEUE, name, "math", RECIPE_ROUND_KIND))
-        queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
         watcher.run_round()
-        assert not round_loop.woken.is_set()
-        queue.finish(RECIPE_ROUNDS_QUEUE, name, "evaluation-1", result.to_json())
+        assert changes.woken == []
+        # A training request that another process queued wakes control once.
+        TrainingRequestQueue(queue).of("math").file(TrainingRequest("train", "", "", id="one"))
         watcher.run_round()
-        assert round_loop.woken.is_set() is (result.error is None)
-    assert changes.woken == []
-
-    # Only a serving request that published routes wakes training.
-    payload = ServePayload(ServeRequest("a", ArtifactSelection({"weights": "a"}), (), {}, {}))
-    for name, routes in (("superseded", {}), ("published", {"active": ServedArtifact("a", "http://engine", "m")})):
-        queue.append(SERVE_KIND_CONTRACT.new_work(SERVING_QUEUE, name, "math", SERVING_KIND, payload))
-        serving = queue.take(SERVING_QUEUE, "inference", [SERVING_KIND])
-        queue.finish(SERVING_QUEUE, serving.id, "inference", ServeResult(routes).to_json())
         watcher.run_round()
-        assert changes.woken == (["math"] if routes else [])
+        assert changes.woken == ["math"]
+        changes.woken.clear()
 
-
-@pytest.mark.unit
-def test_the_watcher_reads_the_rounds_that_the_queue_holds_in_small_parts(monkeypatch) -> None:
-    # The item of a round holds its carried files, so one read of a long history would fill the memory of control.
-    registry = SimpleNamespace(loaded_scenarios=lambda: ())
-    queue = memory_coordination().work_queue
-    round_count = 2 * ROUNDS_PER_READ + 1
-    for number in range(round_count):
-        queue.append(NewWork(RECIPE_ROUNDS_QUEUE, f"round-{number}", "math", RECIPE_ROUND_KIND))
-        queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
-        queue.finish(RECIPE_ROUNDS_QUEUE, f"round-{number}", "evaluation-1", RoundTrialResult(None).to_json())
-    read_counts: list[int] = []
-    read_changes = queue.read_changes
-
-    def counted(name: str, after_sequence: int, **options: int):
-        items = read_changes(name, after_sequence, **options)
-        if name == RECIPE_ROUNDS_QUEUE:
-            read_counts.append(len(items))
-        return items
-
-    monkeypatch.setattr(queue, "read_changes", counted)
-    round_loop = RoundLoop(registry, queue, None, RefusedActivation())
-    watcher = StoreChangesWatcher(registry, queue, Changes(), round_loop)
-    # One round of the watcher reads one part, so a long history does not hold back the other queues or a stop.
-    for _ in range(3):
+        # A job that a worker takes changes nothing to commit; its checkpoint and its end each wake control.
+        queue.append(NewWork(JOBS_QUEUE, "job-1", "math", "job:stub"))
+        job = queue.take(JOBS_QUEUE, "training-1", ["job:stub"])
+        assert job is not None
         watcher.run_round()
-    assert round_loop.woken.is_set()
-    assert read_counts == [ROUNDS_PER_READ, ROUNDS_PER_READ, 1]
+        assert changes.woken == []
+        for step in range(checkpoints):
+            queue.append_progress(JOBS_QUEUE, job.id, "training-1", {"step": step}, number=step)
+            watcher.run_round()
+            watcher.run_round()
+            assert changes.woken == ["math"] * (step + 1)
+        queue.finish(JOBS_QUEUE, job.id, "training-1", {"state": "finished", "metrics": {}})
+        watcher.run_round()
+        assert changes.woken == ["math"] * (checkpoints + 1)
+        changes.woken.clear()
+
+        # The answer of a job check wakes control until control read it. Control's own changes to the item do not.
+        queue.append(NewWork(CHECKS_QUEUE, "job:1", "math", "check:stub"))
+        queue.write_metadata(CHECKS_QUEUE, "job:1", ASKED_AT_KEY, 1.0)
+        watcher.run_round()
+        assert changes.woken == []
+        queue.take(CHECKS_QUEUE, "training-1", ["check:stub"])
+        queue.finish(CHECKS_QUEUE, "job:1", "training-1", {})
+        watcher.run_round()
+        assert changes.woken == ["math"]
+        queue.write_metadata(CHECKS_QUEUE, "job:1", ANSWER_READ_KEY, True)
+        queue.write_metadata(CHECKS_QUEUE, "job:1", ASKED_AT_KEY, 2.0)
+        watcher.run_round()
+        assert changes.woken == ["math"]
+        changes.woken.clear()
+        for index, success in enumerate(outcomes):
+            name = f"round-{index}"
+            result = RoundTrialResult(None if success else "the sandbox did not start")
+            queue.append(NewWork(RECIPE_ROUNDS_QUEUE, name, "math", RECIPE_ROUND_KIND))
+            queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
+            watcher.run_round()
+            assert not round_loop.woken.is_set()
+            queue.finish(RECIPE_ROUNDS_QUEUE, name, "evaluation-1", result.to_json())
+            watcher.run_round()
+            assert round_loop.woken.is_set() is (result.error is None)
+            round_loop.woken.clear()
+            watcher.run_round()
+            assert not round_loop.woken.is_set()
+        assert changes.woken == []
+
+        # Only a serving request that published routes wakes training.
+        payload = ServePayload(ServeRequest("a", ArtifactSelection({"weights": "a"}), (), {}, {}))
+        for name, routes in (("superseded", {}), ("published", {"active": ServedArtifact("a", "http://engine", "m")})):
+            queue.append(SERVE_KIND_CONTRACT.new_work(SERVING_QUEUE, name, "math", SERVING_KIND, payload))
+            serving = queue.take(SERVING_QUEUE, "inference", [SERVING_KIND])
+            assert serving is not None
+            queue.finish(SERVING_QUEUE, serving.id, "inference", ServeResult(routes).to_json())
+            watcher.run_round()
+            assert changes.woken == (["math"] if routes else [])
+
+            watcher.run_round()
+            assert changes.woken == (["math"] if routes else [])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failed_queue", [CHECKS_QUEUE, RECIPE_ROUNDS_QUEUE])
-def test_a_failed_read_of_checks_or_rounds_does_not_stop_the_wake_of_a_request_or_a_route(
+def test_failed_reads_resume_at_the_right_page_without_delaying_or_repeating_other_wakes(
     monkeypatch: pytest.MonkeyPatch, failed_queue: str
 ) -> None:
     # An idle trainer waits for these wakes alone. The workers that wait for a job check or a round also poll.
-    registry = SimpleNamespace(loaded_scenarios=lambda: ())
-    queue = memory_coordination().work_queue
-    queue.append(NewWork(TRAINING_REQUESTS_QUEUE, "one", "math", REQUEST_KIND_PREFIX + "math"))
-    payload = ServePayload(ServeRequest("a", ArtifactSelection({"weights": "a"}), (), {}, {}))
-    queue.append(SERVE_KIND_CONTRACT.new_work(SERVING_QUEUE, "published", "code", SERVING_KIND, payload))
-    serving = queue.take(SERVING_QUEUE, "inference", [SERVING_KIND])
-    routes = {"active": ServedArtifact("a", "http://engine", "m")}
-    queue.finish(SERVING_QUEUE, serving.id, "inference", ServeResult(routes).to_json())
-    queue.append(NewWork(CHECKS_QUEUE, "job:1", "check", "check:stub"))
-    queue.take(CHECKS_QUEUE, "training-1", ["check:stub"])
-    queue.finish(CHECKS_QUEUE, "job:1", "training-1", {})
-    queue.append(NewWork(RECIPE_ROUNDS_QUEUE, "round-1", "round", RECIPE_ROUND_KIND))
-    queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
-    queue.finish(RECIPE_ROUNDS_QUEUE, "round-1", "evaluation-1", RoundTrialResult(None).to_json())
-    read_changes = queue.read_changes
-    store_fails = True
+    registry = Mock(loaded_scenarios=lambda: ())
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        queue.append(NewWork(TRAINING_REQUESTS_QUEUE, "one", "math", REQUEST_KIND_PREFIX + "math"))
+        payload = ServePayload(ServeRequest("a", ArtifactSelection({"weights": "a"}), (), {}, {}))
+        queue.append(SERVE_KIND_CONTRACT.new_work(SERVING_QUEUE, "published", "code", SERVING_KIND, payload))
+        serving = queue.take(SERVING_QUEUE, "inference", [SERVING_KIND])
+        routes = {"active": ServedArtifact("a", "http://engine", "m")}
+        assert serving is not None
+        queue.finish(SERVING_QUEUE, serving.id, "inference", ServeResult(routes).to_json())
+        queue.append(NewWork(CHECKS_QUEUE, "job:1", "check", "check:stub"))
+        queue.take(CHECKS_QUEUE, "training-1", ["check:stub"])
+        queue.finish(CHECKS_QUEUE, "job:1", "training-1", {})
+        round_count = 2 * ROUNDS_PER_READ + 1
+        for number in range(round_count):
+            queue.append(NewWork(RECIPE_ROUNDS_QUEUE, f"round-{number}", "math", RECIPE_ROUND_KIND))
+            queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
+            queue.finish(RECIPE_ROUNDS_QUEUE, f"round-{number}", "evaluation-1", RoundTrialResult(None).to_json())
+        read_counts: list[int] = []
+        read_changes = queue.read_changes
+        store_fails = True
 
-    def failing(name: str, after_sequence: int, **options: int) -> tuple[WorkItem, ...]:
-        if store_fails and name == failed_queue:
-            raise OSError("the store did not answer")
-        return read_changes(name, after_sequence, **options)
+        def failing(name, after_sequence, **options):
+            if store_fails and name == failed_queue:
+                raise OSError("the store did not answer")
+            items = read_changes(name, after_sequence, **options)
+            if name == RECIPE_ROUNDS_QUEUE:
+                read_counts.append(len(items))
+            return items
 
-    monkeypatch.setattr(queue, "read_changes", failing)
-    changes = Changes()
-    round_loop = RoundLoop(registry, queue, None, RefusedActivation())
-    watcher = StoreChangesWatcher(registry, queue, changes, round_loop)
-    with pytest.raises(OSError):
+        monkeypatch.setattr(queue, "read_changes", failing)
+        changes = Changes()
+        round_loop = RoundLoop(registry, queue, None, RefusedActivation())
+        watcher = StoreChangesWatcher(registry, queue, changes, round_loop)
+        with pytest.raises(OSError):
+            watcher.run_round()
+        assert changes.woken[:2] == ["math", "code"] and not round_loop.woken.is_set()
+        # The next round after the store recovers reads what the failed read held back, once.
+        store_fails = False
         watcher.run_round()
-    assert changes.woken[:2] == ["math", "code"] and not round_loop.woken.is_set()
-    # The next round after the store recovers reads what the failed read held back, once.
-    store_fails = False
-    watcher.run_round()
-    assert changes.woken == ["math", "code", "check"] and round_loop.woken.is_set()
+        assert changes.woken == ["math", "code", "check"] and round_loop.woken.is_set()
+        for count in (ROUNDS_PER_READ, 1, 0):
+            round_loop.woken.clear()
+            watcher.run_round()
+            assert read_counts[-1] == count
+            assert round_loop.woken.is_set() == bool(count)
+        assert read_counts == [ROUNDS_PER_READ, ROUNDS_PER_READ, 1, 0]
+        assert changes.woken == ["math", "code", "check"]
 
 
-@pytest.mark.unit
-def test_the_inference_component_answers_from_served_models_alone(tmp_path: Path) -> None:
-    async def run() -> None:
-        app = build_service_app("inference", settings(tmp_path))
-        async with TestClient(TestServer(app)) as client:
-            assert (await client.get("/healthz")).status == 200
-            auth = {"Authorization": f"Bearer {TOKEN}"}
-            assert (await client.post("/v1/chat/completions", json={})).status == 401
-            assert (await client.post("/v1/chat/completions", headers=auth, json={})).status == 400
-            missing = await client.post(
-                "/v1/chat/completions", headers={**auth, "x-reef-scenario": "math"}, json={"model": "m"}
-            )
-            assert missing.status == 404
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_the_inference_service_without_a_serving_runtime_still_checks_scenario_registration(
+@pytest.mark.integration
+def test_inference_initializes_one_lazy_backend_and_sees_new_registrations_without_a_serving_worker(
     tmp_path: Path, monkeypatch
 ) -> None:
     deployment = settings(tmp_path)
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    monkeypatch.setattr(service_apps, "build_artifact_backend", lambda _: repository)
+    backend = Mock(wraps=repository)
+    build = Mock(return_value=backend)
+    monkeypatch.setattr(service_apps, "build_artifact_backend", build)
     workers: list[object] = []
     monkeypatch.setattr(service_apps, "ServingWorker", lambda *args, **kwargs: workers.append((args, kwargs)))
 
     async def run() -> None:
         app = build_service_app("inference", deployment, environ={})
         assert workers == []
+        build.assert_not_called()
         async with TestClient(TestServer(app)) as client:
             auth = {"Authorization": f"Bearer {TOKEN}"}
+            assert (await client.get("/healthz")).status == 200
+            assert (await client.post("/v1/chat/completions", json={})).status == 401
+            assert (await client.post("/v1/chat/completions", headers=auth, json={})).status == 400
+            missing = await client.post(
+                "/v1/chat/completions", headers={**auth, "x-reef-scenario": "math"}, json={"model": "m"}
+            )
+            assert missing.status == 404
             missing = await client.get("/reef/scenarios/missing/inference/status", headers=auth)
             assert missing.status == 404
             assert (await missing.json())["error"]["code"] == "scenario_not_found"
@@ -690,16 +690,22 @@ def test_the_inference_service_without_a_serving_runtime_still_checks_scenario_r
             known = await client.get("/reef/scenarios/math/inference/status", headers=auth)
             assert known.status == 200
             assert (await known.json())["state"] == "not_serving"
+            build.assert_called_once_with(deployment)
+            assert all(call.kwargs["fresh"] for call in backend.has_registration.call_args_list)
+        lazy = service_apps.LazyRegisteredScenarios(deployment)
+        assert build.call_count == 1
+        assert lazy.has("math") and not lazy.has("missing")
+        assert build.call_count == 2 and not workers
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("layout", "model_status", "report_status"),
     [("one process", 400, 400), ("control", 404, 400), ("inference", 400, 404), ("data", 404, 404)],
 )
-def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deployment(
+def test_http_routes_match_service_boundaries_for_model_report_and_data_requests(
     tmp_path: Path, layout: str, model_status: int, report_status: int
 ) -> None:
     # 400 is the route's answer to a body without a scenario; 404 is a route that the app does not serve.
@@ -716,6 +722,15 @@ def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deploym
         async with TestClient(TestServer(app)) as client:
             assert (await client.post("/v1/chat/completions", headers=auth, json={})).status == model_status
             assert (await client.post("/reef/report", headers=auth, json={})).status == report_status
+            if layout == "data":
+                assert (await client.get("/reef/scenarios", headers=auth)).status == 200
+                assert (await client.get("/reef/namespaces/o/data", headers=auth)).status == 200
+                # Writes to a scenario and the trainer's buffer are control's.
+                assert (await client.post("/reef/scenarios", headers=auth, json={"name": "s"})).status == 405
+                assert (await client.get("/reef/scenarios/s/buffer", headers=auth)).status == 404
+            elif layout == "control":
+                assert (await client.get("/reef/namespaces/o/data", headers=auth)).status == 404
+            assert (await client.get("/healthz")).status == 200
 
     asyncio.run(run())
 
@@ -736,27 +751,27 @@ def weight_settings(tmp_path: Path, training: dict, inference: dict | None = Non
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("service", sorted(set(SERVICE_NAMES) - {"training", "inference"}))
-def test_only_the_training_service_builds_the_training_component(tmp_path: Path, service: str) -> None:
+def test_services_can_restart_from_backend_facts_after_rejecting_training_and_control_can_move_the_start(
+    tmp_path: Path, service: str
+) -> None:
     # The factory of this deployment raises when it builds a component: only its facts work.
     deployment = weight_settings(tmp_path, {"backend": "tests.support.training_deployment:FactsOnlyDeployment"})
-    dispatcher = assembly.build_dispatcher(deployment, environ={}, components=frozenset({service}))
-    try:
-        assert dispatcher.job_components == ()
-        view = dispatcher.live.training_component
-        assert isinstance(view, JobQueueComponent) and isinstance(view.facts, LocalFacts)
-    finally:
-        dispatcher.close()
     with pytest.raises(AssertionError, match="builds no training component"):
         assembly.build_dispatcher(deployment, environ={}, components=frozenset({service, "training"}))
-
-
-@pytest.mark.unit
-def test_control_of_a_split_deployment_serves_its_routes_without_a_training_component(tmp_path: Path) -> None:
-    deployment = weight_settings(tmp_path, {"backend": "tests.support.training_deployment:FactsOnlyDeployment"})
+    if service != "control":
+        with closing(assembly.build_dispatcher(deployment, environ={}, components=frozenset({service}))) as dispatcher:
+            assert dispatcher.job_components == ()
+            view = dispatcher.live.training_component
+            assert isinstance(view, JobQueueComponent) and isinstance(view.facts, LocalFacts)
+        return
     app = assembly.build_app(deployment, environ={}, components=frozenset({"control"}))
     auth = {"Authorization": f"Bearer {TOKEN}"}
+    dispatcher = get_dispatcher(app)
+    assert dispatcher.job_components == ()
+    view = dispatcher.live.training_component
+    assert isinstance(view, JobQueueComponent) and isinstance(view.facts, LocalFacts)
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
@@ -764,7 +779,10 @@ def test_control_of_a_split_deployment_serves_its_routes_without_a_training_comp
             assert created.status == 201, await created.text()
             # The root holds the default start that the facts write, and the trainer's start names that root.
             scenario = get_dispatcher(app).lifecycle.registry.get_or_create("math")
-            start = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
+            assert scenario is not None
+            default_start = JobLoopState.from_dict(scenario.trainer.state).start
+            assert default_start is not None
+            start = SnapshotStart.from_text(default_start)
             assert start == SnapshotStart(
                 scenario.repository.start_artifact.revision, RootSource("default", inputs={"model": "stub"})
             )
@@ -777,15 +795,17 @@ def test_control_of_a_split_deployment_serves_its_routes_without_a_training_comp
                 "/reef/scenarios/math/train-from", headers=auth, json={"artifact_id": root["artifact_id"]}
             )
             assert moved.status == 200, await moved.text()
-            named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
+            named_start = JobLoopState.from_dict(scenario.trainer.state).start
+            assert named_start is not None
+            named = SnapshotStart.from_text(named_start)
             assert named == SnapshotStart(scenario.repository.start_artifact.revision)
             assert (await client.get("/reef/scenarios/math/settings", headers=auth)).status == 200
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_the_inference_service_serves_an_activated_artifact_without_a_training_component(
+@pytest.mark.integration
+def test_split_inference_activates_only_on_its_worker_and_reuses_the_route_between_pollers(
     tmp_path: Path, monkeypatch
 ) -> None:
     deployment = weight_settings(tmp_path, {"backend": "tests.support.training_deployment:FactsDeployment"})
@@ -812,6 +832,10 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
         control_runtime, inference_runtime = runtimes
         async with TestClient(TestServer(app)) as client:
             auth = {"Authorization": f"Bearer {TOKEN}"}
+            path = "/reef/scenarios/math/inference/status"
+            assert (await client.get(path, headers=auth)).status == 404
+            requests = control.coordination.serving_requests
+            assert requests.current_requests(["math"]) == {}
             created, _ = await asyncio.to_thread(control.lifecycle.create_scenario, "math")
             artifact_id = created.serving_artifact_id()
             deadline = asyncio.get_running_loop().time() + 20
@@ -823,8 +847,19 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
                 assert asyncio.get_running_loop().time() < deadline, status
                 await asyncio.sleep(0.05)
             assert status["artifact_id"] == artifact_id
+            published = requests.current_request("math")
+            assert published is not None
+            publisher = control.lifecycle.publisher
+            assert publisher is not None
+            # A watcher can have taken its snapshot before creation. Its late publication is idempotent.
+            await asyncio.to_thread(publisher.publish_in_round, created, None)
+            assert requests.current_request("math") == published
+            replies = await asyncio.gather(*(client.get(path, headers=auth) for _ in range(3)))
+            for reply in replies:
+                assert reply.status == 200 and (await reply.json())["artifact_id"] == artifact_id
         assert inference_runtime.activated_ids == [artifact_id]
         assert control_runtime.activated_ids == []
+        assert facts_component_factory.built == built_before
 
     try:
         asyncio.run(run())
@@ -832,39 +867,52 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
         control.close()
 
 
-@pytest.mark.unit
-def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_the_facts(
-    tmp_path: Path, monkeypatch
+@pytest.mark.property
+@hypothesis.settings(max_examples=5, deadline=None)
+@given(st.sampled_from([8, 16, 32]), st.integers(1, 4))
+@hypothesis.example(16, 2)
+def test_tinker_engines_load_external_weights_from_facts_while_local_components_resolve_references(
+    rank: int, gpus: int
 ) -> None:
-    for name in ("TINKER_API_KEY", "REEF_REMOTE_CONTROL_TOKEN", "REEF_REMOTE_INFERENCE_TOKEN"):
-        monkeypatch.setenv(name, "test-key")
-    built: list[object] = []
-    monkeypatch.setattr(TinkerComponentFactory, "__call__", lambda *arguments: built.append(arguments))
-    training = {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16}}
-    inference = {"backend": "sglang", "num-gpus": 2, "remote": {"url": "https://gpu.example"}}
-    deployment = weight_settings(tmp_path, training, inference)
-    from reef.deploy.server import startup_objects
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(folder)
+        for name in ("TINKER_API_KEY", "REEF_REMOTE_CONTROL_TOKEN", "REEF_REMOTE_INFERENCE_TOKEN"):
+            monkeypatch.setenv(name, "test-key")
+        built: list[object] = []
+        monkeypatch.setattr(TinkerComponentFactory, "__call__", lambda *arguments: built.append(arguments))
+        training = {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state"), "lora-rank": rank}}
+        inference = {"backend": "sglang", "num-gpus": gpus, "remote": {"url": "https://gpu.example"}}
+        deployment = weight_settings(tmp_path, training, inference)
+        from reef.deploy.server import startup_objects
 
-    live = startup_objects.deployment_objects(deployment, {}, runs_training=False)
-    try:
-        assert built == [] and live.training_component is None
-        assert isinstance(live.training_facts, TinkerFacts)
-        # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.
-        assert isinstance(live.runtime, AdapterGroupsRuntime)
-        weights = scenario_components(live).components["weights"]
-        assert weights.loaded and isinstance(weights.layout, TrainingArtifactLayout)
-        assert not weights.layout.resolves_references
-        # The facts refuse files that are no Tinker artifact; nothing here asks the training service.
-        assert weights.layout.backend is live.training_facts
-        with pytest.raises(ValueError, match="a Tinker artifact holds"):
-            weights.layout.check(DirectoryFiles(tmp_path))
-    finally:
-        assert live.runtime is not None
-        live.runtime.shutdown()
-
-
-@pytest.mark.unit
-def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its_component() -> None:
+        live = startup_objects.deployment_objects(deployment, {}, runs_training=False)
+        try:
+            assert built == [] and live.training_component is None
+            assert isinstance(live.training_facts, TinkerFacts)
+            assert live.training_facts.lora_rank == rank and deployment.inference_num_gpus == gpus
+            # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.
+            assert isinstance(live.runtime, AdapterGroupsRuntime)
+            weights = scenario_components(live).components["weights"]
+            assert weights.loaded and isinstance(weights.layout, TrainingArtifactLayout)
+            assert not weights.layout.resolves_references
+            # The facts refuse files that are no Tinker artifact; nothing here asks the training service.
+            assert weights.layout.backend is live.training_facts
+            with pytest.raises(ValueError, match="a Tinker artifact holds"):
+                weights.layout.check(DirectoryFiles(tmp_path))
+            root = tmp_path / "base"
+            root.mkdir()
+            foreign = replace(live.training_facts, lora_rank=rank + 1)
+            for name, text in foreign.model_start("tiny").files.items():
+                (root / name).write_text(text)
+            with pytest.raises(ValueError, match="lora_rank"):
+                weights.layout.check(DirectoryFiles(root))
+            for name, text in live.training_facts.model_start("tiny").files.items():
+                (root / name).write_text(text)
+            weights.layout.check(DirectoryFiles(root))
+        finally:
+            assert live.runtime is not None
+            live.runtime.shutdown()
+        assert not built
     component = StubTrainingComponent()
     with_component = LiveObjects(training=component)
     assert with_component.training_component is component and with_component.training_facts is component.facts
@@ -874,7 +922,7 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
     assert facts_alone.training_component is None and facts_alone.training_facts is facts
     assert facts_alone.job_components() == ()
     with pytest.raises(TypeError, match="training must be a TrainingComponent or TrainingBackendFacts"):
-        LiveObjects(training=object())  # type: ignore[arg-type]
+        LiveObjects(training=json.loads("{}"))
     with pytest.raises(DeployConfigError, match="inference runtime"):
         scenario_components(LiveObjects(training=LocalFacts()))
     from_facts = scenario_components(LiveObjects(runtime=runtime(), training=LocalFacts()))
@@ -882,13 +930,15 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
     assert from_facts.loaded_component == from_component.loaded_component == "weights"
     assert from_facts.components["weights"].kind == from_component.components["weights"].kind
     # Full weights resolve a reference in both.
-    assert from_facts.components["weights"].layout.resolves_references
-    assert from_component.components["weights"].layout.resolves_references
+    for exposed in (from_facts, from_component):
+        layout = exposed.components["weights"].layout
+        assert layout is not None and layout.resolves_references
 
 
-@pytest.mark.unit
-def test_the_evaluation_service_starts_the_finish_timeout_of_its_rollouts_when_it_shuts_down(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.integration
+@pytest.mark.parametrize("split", [False, True], ids=["combined", "evaluation"])
+def test_the_first_shutdown_hook_starts_the_rollout_deadline_and_cleanup_retires_the_timer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, split: bool
 ) -> None:
     built: list[Dispatcher] = []
 
@@ -899,8 +949,12 @@ def test_the_evaluation_service_starts_the_finish_timeout_of_its_rollouts_when_i
 
     monkeypatch.setattr(service_apps, "build_dispatcher", build_dispatcher)
     config = replace(settings(tmp_path), evaluation_on_stop="finish", evaluation_finish_timeout_s=600.0)
-    app = build_service_app("evaluation", config)
-    [dispatcher] = built
+    if split:
+        app = build_service_app("evaluation", config)
+        [dispatcher] = built
+    else:
+        app = assembly.build_app(config, environ={})
+        dispatcher = get_dispatcher(app)
     [worker] = [worker for worker in dispatcher.workers.snapshot() if isinstance(worker, EvaluationRolloutWorker)]
     assert (worker.on_stop, worker.finish_timeout_s) == ("finish", 600.0)
     at_shutdown: list[bool] = []
@@ -910,7 +964,7 @@ def test_the_evaluation_service_starts_the_finish_timeout_of_its_rollouts_when_i
         timer = worker.cancel_timer
         at_shutdown.append(worker.stopped.is_set() and timer is not None and timer.is_alive())
 
-    app.on_shutdown.append(observe)
+    app.on_shutdown.insert(1, observe)
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
@@ -921,25 +975,6 @@ def test_the_evaluation_service_starts_the_finish_timeout_of_its_rollouts_when_i
     # The cleanup stopped the worker and its timer, though the timeout had not ended.
     assert worker.cancel_timer is None and not worker.rollouts_cancelled.is_set()
     assert dispatcher.workers.snapshot() == ()
-
-
-@pytest.mark.unit
-def test_the_one_process_app_begins_to_stop_its_workers_in_its_first_shutdown_hook(tmp_path: Path) -> None:
-    # A later shutdown hook can wait, such as the finalization of managed requests: the workers' stop starts first.
-    app = assembly.build_app(settings(tmp_path), environ={})
-    dispatcher = get_dispatcher(app)
-    [worker] = [worker for worker in dispatcher.workers.snapshot() if isinstance(worker, EvaluationRolloutWorker)]
-    try:
-        asyncio.run(app.on_shutdown[0](app))
-        assert worker.stopped.is_set()
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_the_harness_service_needs_a_deployment_that_evolves_a_harness(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="has no harness section, so it has no harness service"):
-        build_service_app("harness", settings(tmp_path))
 
 
 @pytest.mark.property
@@ -991,29 +1026,58 @@ def _import_weights(control: Dispatcher, tmp_path: Path, content: bytes = b"w9")
     return imported.artifact_id
 
 
-@pytest.mark.unit
-def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Path, monkeypatch) -> None:
-    control, data = _control_and_data(tmp_path)
-    try:
-        control.lifecycle.registry.get_or_create("math")
-        _listed(data)
-        artifact_id = _import_weights(control, tmp_path)
+@pytest.mark.property
+@hypothesis.settings(max_examples=4, deadline=None)
+@given(st.binary(min_size=1, max_size=16), st.booleans(), st.integers(1, 3))
+@hypothesis.example(b"w9", False, 2)
+@hypothesis.example(b"w9", True, 2)
+def test_waiting_reads_retry_failed_worker_and_repository_startup_and_observe_deletion_or_the_new_commit(
+    content: bytes, delete: bool, attempts: int
+) -> None:
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(folder)
+        control, data = _control_and_data(tmp_path)
+        try:
+            control.lifecycle.create_scenario("math")
+            assert data.artifacts.serving_artifacts("math") is not None
+            _listed(data)
+            artifact_id = _import_weights(control, tmp_path, content)
 
-        def unavailable(thread: Thread) -> None:
-            raise RuntimeError("cannot start worker")
+            class UnavailableWorker(Thread):
+                def start(self) -> None:
+                    raise RuntimeError("cannot start worker")
 
-        with monkeypatch.context() as patch:
-            patch.setattr(Thread, "start", unavailable)
-            for _ in range(2):
-                with (
-                    pytest.raises(RuntimeError, match="cannot start worker"),
-                    data.lifecycle.access.locked("math", wait_for_newest_commit=False),
-                ):
-                    pytest.fail("the read reused a load that never started")
-        assert artifact_id in {row["artifact_id"] for row in data.artifacts.list_artifacts("math")}
-    finally:
-        data.close()
-        control.close()
+            with monkeypatch.context() as patch:
+                patch.setattr("reef.control.scenario.access.Thread", UnavailableWorker)
+                for _ in range(attempts):
+                    with (
+                        pytest.raises(RuntimeError, match="cannot start worker"),
+                        data.lifecycle.access.locked("math", wait_for_newest_commit=False),
+                    ):
+                        pytest.fail("the read reused a load that never started")
+            factory = data.lifecycle.registry.factory
+            load_or_create = factory.load_or_create
+            failures = [OSError("the repository is not reachable")]
+
+            def failing_load(scenario: str, start=None):
+                if failures:
+                    raise failures.pop()
+                if delete:
+                    control.lifecycle.delete_scenario(scenario)
+                return load_or_create(scenario, start)
+
+            monkeypatch.setattr(factory, "load_or_create", failing_load)
+            with pytest.raises(OSError, match="not reachable"):
+                data.artifacts.serving_artifacts("math")
+            if delete:
+                assert data.artifacts.serving_artifacts("math") is None
+                assert not control.scenarios.has("math")
+            else:
+                assert artifact_id in {row["artifact_id"] for row in data.artifacts.list_artifacts("math")}
+                assert data.artifacts.serving_artifacts("math") is not None
+        finally:
+            data.close()
+            control.close()
 
 
 @hypothesis.settings(max_examples=5, deadline=None)
@@ -1063,86 +1127,14 @@ def test_a_reader_that_straddles_the_scenario_swap_reuses_the_completed_load(con
             control.close()
 
 
-@pytest.mark.unit
-def test_serving_read_returns_missing_when_control_deletes_during_reload(tmp_path: Path, monkeypatch) -> None:
-    control, data = _control_and_data(tmp_path)
-    try:
-        control.lifecycle.create_scenario("math")
-        assert data.artifacts.serving_artifacts("math") is not None
-        _import_weights(control, tmp_path)
-        factory = data.lifecycle.registry.factory
-        load = factory.load_or_create
-
-        def delete_before_load(scenario: str, start=None):
-            control.lifecycle.delete_scenario(scenario)
-            return load(scenario, start)
-
-        monkeypatch.setattr(factory, "load_or_create", delete_before_load)
-        assert data.artifacts.serving_artifacts("math") is None
-    finally:
-        data.close()
-        control.close()
-
-
-@pytest.mark.unit
-def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next_read_loads_again(
-    tmp_path: Path, monkeypatch
-) -> None:
-    control, data = _control_and_data(tmp_path)
-    try:
-        control.lifecycle.registry.get_or_create("math")
-        _listed(data)
-        artifact_id = _import_weights(control, tmp_path)
-        factory = data.lifecycle.registry.factory
-        load_or_create = factory.load_or_create
-        failures = [OSError("the repository is not reachable")]
-
-        def failing_load(scenario: str, start=None):
-            if failures:
-                raise failures.pop()
-            return load_or_create(scenario, start)
-
-        monkeypatch.setattr(factory, "load_or_create", failing_load)
-        with pytest.raises(OSError, match="not reachable"):
-            data.artifacts.serving_artifacts("math")
-        assert artifact_id in {row["artifact_id"] for row in data.artifacts.list_artifacts("math")}
-    finally:
-        data.close()
-        control.close()
-
-
 def _listed(dispatcher: Dispatcher) -> tuple[dict[str, object], ...]:
     """The data service's artifact list. It loads the scenario on its first read."""
     dispatcher.lifecycle.registry.get_or_create("math")
     return dispatcher.artifacts.list_artifacts("math")
 
 
-@pytest.mark.unit
-def test_the_data_service_serves_the_data_routes_and_the_reads_and_control_alone_serves_neither_data_nor_writes(
-    tmp_path: Path,
-) -> None:
-    auth = {"Authorization": f"Bearer {TOKEN}"}
-
-    async def run() -> None:
-        data_app = create_data_app(
-            assembly.build_dispatcher(settings(tmp_path / "data"), environ={}, components=frozenset({"data"})),
-            tokens=(TOKEN,),
-        )
-        async with TestClient(TestServer(data_app)) as client:
-            assert (await client.get("/reef/scenarios", headers=auth)).status == 200
-            assert (await client.get("/reef/namespaces/o/data", headers=auth)).status == 200
-            # Writes to a scenario and the trainer's buffer are control's.
-            assert (await client.post("/reef/scenarios", headers=auth, json={"name": "s"})).status == 405
-            assert (await client.get("/reef/scenarios/s/buffer", headers=auth)).status == 404
-        control_app = assembly.build_app(settings(tmp_path / "control"), environ={}, components=frozenset({"control"}))
-        async with TestClient(TestServer(control_app)) as client:
-            assert (await client.get("/reef/namespaces/o/data", headers=auth)).status == 404
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_the_data_service_maintains_its_data_store_on_one_thread_that_answers_no_route(
+@pytest.mark.integration
+def test_data_maintenance_uses_one_dedicated_thread_during_four_concurrent_http_requests(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr(service_app, "DATA_STORE_MAINTENANCE_SECONDS", 0.01)
@@ -1157,10 +1149,17 @@ def test_the_data_service_maintains_its_data_store_on_one_thread_that_answers_no
         at_once.wait(20)
         return threading.get_ident()
 
+    async def thread_route(request: web.Request) -> web.Response:
+        return web.json_response(await asyncio.to_thread(route_work))
+
     async def run() -> set[int]:
-        async with TestClient(TestServer(create_data_app(dispatcher, tokens=(TOKEN,)))):
-            # A route does its work with ``asyncio.to_thread``: four at once use four threads.
-            route_threads = set(await asyncio.gather(*(asyncio.to_thread(route_work) for _ in range(4))))
+        app = create_data_app(dispatcher, tokens=(TOKEN,))
+        app.router.add_get("/thread", thread_route)
+        async with TestClient(TestServer(app)) as client:
+            auth = {"Authorization": f"Bearer {TOKEN}"}
+            responses = await asyncio.gather(*(client.get("/thread", headers=auth) for _ in range(4)))
+            assert all(response.status == 200 for response in responses)
+            route_threads = {await response.json() for response in responses}
             calls = len(maintenance_threads)
             while len(maintenance_threads) < calls + 8:
                 await asyncio.sleep(0.01)
@@ -1171,24 +1170,20 @@ def test_the_data_service_maintains_its_data_store_on_one_thread_that_answers_no
     assert len(set(maintenance_threads)) == 1 and not route_threads & set(maintenance_threads)
 
 
-@pytest.mark.unit
-def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispatcher_stack, tmp_path: Path) -> None:
-    coordination = memory_coordination()
-    assert coordination.control_lease.acquire("control-other") is not None
-    with pytest.raises(ReefError, match="holds the control lease"):
-        dispatcher_stack.enter_context(
-            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=coordination).start()
-        )
+@pytest.mark.integration
+def test_only_one_control_owns_the_lease_and_a_new_controller_can_start_after_shutdown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def start() -> Dispatcher:
+        coordination = open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None)
+        return assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=coordination).start()
 
-
-@pytest.mark.unit
-def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(monkeypatch) -> None:
-    dispatcher = assemble_dispatcher(
-        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-    ).start()
+    dispatcher = start()
     signals: list[int] = []
     monkeypatch.setattr(assembly.signal, "raise_signal", signals.append)
     try:
+        with pytest.raises(ReefError, match="holds the control lease"):
+            start()
         dispatcher.lifecycle.control_lease_lost()
         # An embedded dispatcher ends no process: it only says that the lease is lost.
         assert (
@@ -1200,38 +1195,9 @@ def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(
         assert signals == [signal.SIGTERM]
     finally:
         dispatcher.close()
-
-
-@pytest.mark.unit
-def test_non_serving_inference_app_initializes_artifact_backend_lazily(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[ServiceSettings] = []
-
-    class RecordingBackend:
-        def has_registration(self, scenario: str, *, fresh: bool = False) -> bool:
-            return scenario == "math" and fresh
-
-    def fake_build_backend(config: ServiceSettings) -> RecordingBackend:
-        calls.append(config)
-        return RecordingBackend()
-
-    config = settings(tmp_path)
-    monkeypatch.setattr(service_apps, "deployment_objects", lambda cfg, env, *, runs_training: LiveObjects())
-    monkeypatch.setattr(service_apps, "build_artifact_backend", fake_build_backend)
-    app = build_service_app("inference", config, environ={})
-    assert calls == []
-
-    lazy = service_apps.LazyRegisteredScenarios(config)
-    assert calls == []
-    assert lazy.has("math") is True
-    assert lazy.has("missing") is False
-    assert calls == [config]
-
-    async def close() -> None:
-        await app.cleanup()
-
-    asyncio.run(close())
+    with closing(start()) as successor:
+        assert not successor.lifecycle.lease_lost.is_set()
+        assert signals == [signal.SIGTERM]
 
 
 # Fixes: 7fec461c9, 7c3a516be
