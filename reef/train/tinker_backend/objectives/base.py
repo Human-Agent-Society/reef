@@ -21,7 +21,7 @@ from typing import Any, ClassVar, Literal
 
 from reef.protocol.samples import TrajectorySample
 from reef.train.objectives import WeightAlgorithm
-from reef.train.types.rows import policy_row_violation
+from reef.train.types.rows import plain_ints, policy_row_violation
 
 
 @dataclass(frozen=True)
@@ -51,7 +51,9 @@ class TokenRow:
         violation = policy_row_violation(self.tokens, self.mask, self.logprobs or None)
         if violation:
             raise ValueError(f"invalid Tinker training row: {violation}")
-        if any(isinstance(token, bool) or not isinstance(token, int) or token < 0 for token in self.tokens):
+        if not plain_ints(self.tokens) and any(
+            isinstance(token, bool) or not isinstance(token, int) or token < 0 for token in self.tokens
+        ):
             raise ValueError("Tinker tokens must be non-negative integers")
         if not math.isfinite(self.advantage):
             raise ValueError("Tinker advantages must be finite")

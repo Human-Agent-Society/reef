@@ -14,10 +14,13 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType
 
 import pytest
 import reef_client
+from hypothesis import given
+from hypothesis import strategies as st
 from tests.support.harness_jobs import TEST_METHOD, HarnessJobs, build_harness_backend, harness_live, head_of
 from tests.support.harness_render import (
     NATIVE_SEED_FILES,
@@ -2278,3 +2281,13 @@ def test_compact_cleans_lone_surrogates_in_summary_for_messages_and_session(tmp_
         "content": "Summary of the earlier steps:\nsummary\ufffd with bad\ufffd",
     }
     json.dumps(final_messages, ensure_ascii=False).encode("utf-8")
+
+
+@given(st.lists(st.sampled_from(["read", "write", "exec", "network"]), min_size=1, unique=True))
+def test_native_tool_loader_keeps_tuple_capabilities(capabilities: list[str]) -> None:
+    declared = native_tool("shout", SHOUT_CODE, parameters=SHOUT_PARAMETERS, capabilities=capabilities)
+    source = {path: text.replace(repr(capabilities), repr(tuple(capabilities))) for path, text in declared.items()}
+    assert problems(source) == ()
+    with TemporaryDirectory() as root:
+        write_rendered(Path(root), HarnessTree(source), NATIVE)
+        assert load_tools(Path(root) / "native" / "tools")["shout"].capabilities == tuple(capabilities)

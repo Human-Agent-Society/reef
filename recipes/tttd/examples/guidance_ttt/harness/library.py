@@ -4,7 +4,8 @@ import hashlib
 import json
 import math
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from fcntl import LOCK_EX, LOCK_UN, flock
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ class GuidanceLibrary:
         self.groups_per_batch = int(groups_per_batch)
         self.score_direction = self._normalize_score_direction(score_direction)
         self._thread_lock = threading.RLock()
+        self.in_step = False
         self._nodes: dict[str, LibraryNode] = {}
         self._entries: dict[str, LibraryEntry] = {}
         self._groups: dict[str, dict[str, Any]] = {}
@@ -75,9 +77,43 @@ class GuidanceLibrary:
             finally:
                 flock(lock_file, LOCK_UN)
 
+    @contextmanager
+    def step(self):
+        """Hold the archive lock across a whole step while workers take turns updating its in-memory state.
+
+        Standalone operations still reload and save independently. On failure the working file records
+        the partial step for diagnosis. A restart restores the last committed step as before.
+        """
+        with ExitStack() as locks:
+            with self._thread_lock:
+                if self.in_step:
+                    raise RuntimeError("a Guidance step is already running")
+                locks.enter_context(self._file_lock())
+                self._reload()
+                self.in_step = True
+            try:
+                yield
+            finally:
+                with self._thread_lock:
+                    self.in_step = False
+                    self._save()
+
+    @contextmanager
+    def access(self):
+        with self._thread_lock:
+            if self.in_step:
+                yield
+            else:
+                with self._file_lock():
+                    self._reload()
+                    yield
+
+    def save_changes(self) -> None:
+        if not self.in_step:
+            self._save()
+
     def snapshot(self) -> dict[str, Any]:
-        with self._thread_lock, self._file_lock():
-            self._reload()
+        with self.access():
             return self._to_store()
 
     def configure_pristine_archive(
@@ -103,8 +139,7 @@ class GuidanceLibrary:
             groups_per_batch=groups_per_batch,
             score_direction=score_direction,
         )
-        with self._thread_lock, self._file_lock():
-            self._reload()
+        with self.access():
             if self._groups or self._puct_T or self._puct_n or self._puct_m:
                 raise ValueError(
                     f"Seed library {self.path} is not pristine: run-local groups or PUCT statistics "
@@ -119,7 +154,7 @@ class GuidanceLibrary:
             self.groups_per_batch = expected["groups_per_batch"]
             self.score_direction = expected["score_direction"]
             self._normalize_node_values()
-            self._save()
+            self.save_changes()
 
     def assert_runtime_config(
         self,
@@ -257,8 +292,7 @@ class GuidanceLibrary:
         visible_timestep_exclusive: int | None = None,
         require_solution: bool = False,
     ) -> LibraryNode:
-        with self._thread_lock, self._file_lock():
-            self._reload()
+        with self.access():
             group = self._groups.get(group_uid)
             if group is not None:
                 selected = self._nodes[group["selected_node_id"]]
@@ -281,7 +315,7 @@ class GuidanceLibrary:
                 "finalized": False,
                 "visible_timestep_exclusive": visible_timestep_exclusive,
             }
-            self._save()
+            self.save_changes()
             return selected
 
     def ensure_pristine_root_count(self, count: int) -> None:
@@ -289,8 +323,7 @@ class GuidanceLibrary:
         target_count = int(count)
         if target_count <= 0:
             raise ValueError(f"root count must be positive, got {target_count!r}")
-        with self._thread_lock, self._file_lock():
-            self._reload()
+        with self.access():
             if self._groups or self._puct_T or self._puct_n or self._puct_m:
                 raise ValueError(
                     f"Cannot change root count for non-pristine library {self.path}; use a fresh output directory."
@@ -330,11 +363,10 @@ class GuidanceLibrary:
                 roots.append(clone)
             self._normalize_node_values()
             self._refresh_best()
-            self._save()
+            self.save_changes()
 
     def submit_child(self, group_uid: str, entry: LibraryEntry) -> LibraryNode | None:
-        with self._thread_lock, self._file_lock():
-            self._reload()
+        with self.access():
             if group_uid not in self._groups:
                 raise KeyError(f"Unknown group_uid: {group_uid}")
             group = self._groups[group_uid]
@@ -393,14 +425,13 @@ class GuidanceLibrary:
                 self._refresh_best()
             else:
                 self._refresh_best()
-            self._save()
+            self.save_changes()
             return child
 
     def attach_entry_to_root(
         self, root_node_id: str, entry: LibraryEntry, *, overwrite_existing: bool = False
     ) -> None:
-        with self._thread_lock, self._file_lock():
-            self._reload()
+        with self.access():
             if root_node_id not in self._nodes:
                 raise KeyError(f"Unknown root node id: {root_node_id}")
             root = self._nodes[root_node_id]
@@ -423,7 +454,7 @@ class GuidanceLibrary:
                 }
             )
             self._refresh_best()
-            self._save()
+            self.save_changes()
 
     def context_for_node(
         self,
@@ -431,8 +462,7 @@ class GuidanceLibrary:
         *,
         visible_timestep_exclusive: int | None = None,
     ) -> dict[str, Any]:
-        with self._thread_lock, self._file_lock():
-            self._reload()
+        with self.access():
             selected_node = self._nodes.get(node.id)
             lineage: list[LibraryEntry] = []
             current: LibraryNode | None = selected_node
@@ -782,13 +812,13 @@ class GuidanceLibrary:
         store = {
             "nodes": {node_id: node.to_dict() for node_id, node in self._nodes.items()},
             "entries": {entry_id: entry.to_dict() for entry_id, entry in self._entries.items()},
-            "groups": self._groups,
+            "groups": deepcopy(self._groups),
             "best_node_id": self._best_node_id,
             "config": config,
             "rollout_n": self.rollout_n,
             "puct_c": self.puct_c,
-            "puct_n": self._puct_n,
-            "puct_m": self._puct_m,
+            "puct_n": self._puct_n.copy(),
+            "puct_m": self._puct_m.copy(),
             "puct_T": self._puct_T,
         }
         if self.puct_q_mode != PUCT_Q_BLEND:

@@ -11,7 +11,7 @@ import stat
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -119,13 +119,6 @@ def read_artifact_info(dest: Path) -> dict[str, Any]:
 def _without_v1(url: str) -> str:
     url = url.rstrip("/")
     return url.removesuffix("/v1")
-
-
-def _last_text(messages: Sequence[Mapping[str, Any]]) -> str:
-    for message in reversed(messages):
-        if message.get("role") == "assistant" and isinstance(message.get("content"), str):
-            return str(message["content"])
-    return ""
 
 
 # -- sessions and the log ----------------------------------------------------------------------------------

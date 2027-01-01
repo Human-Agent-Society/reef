@@ -759,7 +759,7 @@ def test_partial_prepare_failure_keeps_lock_until_safe_cleanup(
     controller = RoutingDeploymentController(
         settings.routing_deployment, settings.routed_service(), runtime, registry_root=tmp_path / "registry"
     )
-    monkeypatch.setattr(controller, "validate_candidate", lambda: "already-validated")
+    monkeypatch.setattr(controller, "validate_manifest", lambda *, recover: "already-validated")
     with pytest.raises(ValueError, match="renderer"):
         controller.prepare()
     assert controller.registry.lock_descriptor is not None
@@ -1015,14 +1015,15 @@ def test_invalid_candidate_cannot_touch_an_existing_generation(
 ) -> None:
     import reef.routing.managed.deployment_controller as controller_module
 
-    def invalid_candidate() -> str:
+    def invalid_candidate(*, recover: bool) -> str:
+        assert recover
         raise ValueError("invalid routing candidate")
 
     case.controller.service = ServiceSettings(
         host="127.0.0.1", tokens=("test-token",), routing_manifest="invalid.yaml"
     ).routed_service()
     monkeypatch.setattr(controller_module.sys, "platform", "linux")
-    monkeypatch.setattr(case.controller, "validate_candidate", invalid_candidate)
+    monkeypatch.setattr(case.controller, "validate_manifest", invalid_candidate)
     before = case.actions.copy()
     with pytest.raises(ValueError, match="candidate"):
         case.controller.prepare()

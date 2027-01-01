@@ -5,8 +5,11 @@ import shutil
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.job_data import FixedBatches
 from tests.support.trajectories import policy_trajectory
 
@@ -568,3 +571,137 @@ def test_the_reference_of_a_job_names_the_modalities_of_its_data(tmp_path):
         replace(images, kind="task")
     with pytest.raises(ValueError, match="that holds text"):
         replace(text, modalities=frozenset({"image"}))
+
+
+@settings(deadline=None)
+@given(st.permutations(["path", "content", "append"]))
+def test_tool_order_survives_a_record_trajectory_and_batched_job(keys):
+    from reef.core.trajectory.atif import make_trajectory
+    from reef.protocol.records import AgentRecord, RequestType
+    from reef.storage.data.item_kinds import copied_record
+    from reef.storage.data.items import NewItem
+    from reef.storage.scenario.record_items import record_item
+
+    args = dict.fromkeys(keys, "hi")
+    schema = {"type": "object", "properties": {key: {"type": "string"} for key in args}}
+    function = {"name": "write", "description": "Write", "parameters": schema, "strict": False}
+    tools = [{"type": "function", "function": function}]
+    call = {
+        "id": "c",
+        "type": "function",
+        "function": {"name": "write", "arguments": json.dumps(args, separators=(",", ":"))},
+    }
+    reply = {"role": "assistant", "tool_calls": [call]}
+    payload = {
+        "messages": [{"role": "user", "content": "go"}],
+        "tools": tools,
+        "response": {"choices": [{"message": reply}]},
+    }
+    record = AgentRecord("i1", "s", RequestType.INFERENCE, payload, 1.0, artifact_id="a")
+    with (
+        TemporaryDirectory() as root,
+        closing(SQLiteDataStore(None, LocalTaskFileStore(Path(root) / "tasks"))) as store,
+    ):
+        item = record_item(record)
+        store.create("owner", [item])
+        stored = store.read("owner", item.item_id)
+        trajectory = make_trajectory([copied_record(stored.item_id, stored.content, "s", "s")]).trajectory
+        store.create("owner", [NewItem("t", trajectory, {"kind": "trajectory"})])
+        sample = TrajectorySample(store.read("owner", "t").content)
+        job = store.job_directories.write_batches("job", FixedBatches(((sample,),)), workers=2)
+        assert job.key == job_data_key(JobData("job", (sample,)))
+        trained = job.read().samples[0].trajectory
+        # Compare with the in-memory projection so the converter can evolve independently.
+        projected = make_trajectory([record]).trajectory["agent"]["tool_definitions"]
+        definitions = trained["agent"]["tool_definitions"]
+        assert json.dumps(definitions) == json.dumps(projected)
+        assert list(definitions[0]["function"]["parameters"]["properties"]) == list(args)
+        assert list(trained["steps"][-1]["tool_calls"][0]["arguments"]) == list(args)
+
+
+@settings(deadline=None)
+@given(st.permutations(["path", "content", "append"]), st.booleans())
+def test_job_reuse_requires_the_same_argument_order(keys, batched):
+    def sample(order):
+        return TrajectorySample(
+            {
+                "schema_version": "ATIF-v1.4",
+                "agent": {"name": "fixture"},
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "source": "agent",
+                        "message": "",
+                        "tool_calls": [
+                            {"tool_call_id": "c", "function_name": "write", "arguments": dict.fromkeys(order, "hi")}
+                        ],
+                    }
+                ],
+            }
+        )
+
+    with (
+        TemporaryDirectory() as root,
+        closing(SQLiteDataStore(None, LocalTaskFileStore(Path(root) / "tasks"))) as store,
+    ):
+        jobs = store.job_directories
+
+        def write(order, use_batches):
+            samples = (sample(order),)
+            if use_batches:
+                return jobs.write_batches("job", FixedBatches((samples,)), workers=1)
+            return jobs.write(JobData("job", samples))
+
+        first = write(keys, batched)
+        second = write(keys[::-1], not batched)
+        assert first.key == second.key == job_data_key(JobData("job", (sample(keys),)))
+        assert first.uri != second.uri
+        assert first.uri == write(keys, not batched).uri
+        for ref, expected in [(first, keys), (second, keys[::-1])]:
+            restored = jobs.open(ref.to_dict()).read().samples[0].trajectory
+            assert list(restored["steps"][0]["tool_calls"][0]["arguments"]) == list(expected)
+        assert jobs.delete_unused(float("inf")) == 2
+
+
+@settings(deadline=None)
+@given(st.permutations(["path", "content", "append"]), st.booleans(), st.booleans())
+def test_stored_request_inherits_only_equal_tool_and_argument_orders(keys, change_schema, batched):
+    from reef.protocol.records import AgentRecord, RequestType
+    from reef.storage.data.item_kinds import copied_record
+    from reef.storage.scenario.record_items import record_item
+
+    def item(record_id, fields, arguments):
+        parameters = {"type": "object", "properties": {key: {"type": "string"} for key in fields}}
+        tools = [{"type": "function", "function": {"name": "write", "parameters": parameters}}]
+        call = {
+            "id": "c",
+            "type": "function",
+            "function": {
+                "name": "write",
+                "arguments": json.dumps(dict.fromkeys(arguments, "hi"), separators=(",", ":")),
+            },
+        }
+        payload = {
+            "tools": tools,
+            "messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [call]}],
+        }
+        return record_item(AgentRecord(record_id, "s", RequestType.INFERENCE, payload, 1.0, artifact_id="a"))
+
+    fields = keys[::-1] if change_schema else keys
+    arguments = keys if change_schema else keys[::-1]
+    with (
+        TemporaryDirectory() as root,
+        closing(SQLiteDataStore(None, LocalTaskFileStore(Path(root) / "tasks"))) as store,
+    ):
+        first, second = item("i1", keys, keys), item("i2", fields, arguments)
+        if batched:
+            store.create("owner", [first, second])
+        else:
+            store.create("owner", [first])
+            store.create("owner", [second])
+        for record, expected_fields, expected_arguments in [(first, keys, keys), (second, fields, arguments)]:
+            stored = store.read("owner", record.item_id)
+            payload = copied_record(stored.item_id, stored.content, "s", "s").payload
+            assert list(payload["tools"][0]["function"]["parameters"]["properties"]) == list(expected_fields)
+            text = payload["messages"][1]["tool_calls"][0]["function"]["arguments"]
+            assert list(json.loads(text)) == list(expected_arguments)

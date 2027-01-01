@@ -297,7 +297,7 @@ def tool_from_source(path: Path) -> ToolModule:
         str(fields.get("DESCRIPTION", "")),
         parameters if isinstance(parameters, dict) else {},
         _ModuleRun(path),
-        capabilities if isinstance(capabilities, list) else (),
+        capabilities if isinstance(capabilities, (list, tuple)) else (),
         path=path,
     )
 

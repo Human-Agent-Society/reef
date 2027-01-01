@@ -14,6 +14,24 @@ from pathlib import Path
 from typing import Any
 
 
+def append_line(descriptor: int, line: str, *, sync: bool) -> None:
+    """Append a UTF-8 line to a regular file, restoring its length on short writes or failures.
+
+    The caller owns the only writer or holds its file lock until this returns. Use the descriptor directly so
+    closing a buffered file cannot replay an unwritten suffix after the rollback.
+    """
+    data = (line + "\n").encode()
+    offset = os.lseek(descriptor, 0, os.SEEK_END)
+    try:
+        if os.write(descriptor, data) != len(data):
+            raise OSError("incomplete append of a JSON line")
+        if sync:
+            os.fsync(descriptor)
+    except OSError:
+        os.ftruncate(descriptor, offset)
+        raise
+
+
 def read_json(path: Path) -> dict[str, Any] | None:
     """The JSON object in ``path``, or None when the file is missing; ``ValueError`` for another JSON value."""
     try:

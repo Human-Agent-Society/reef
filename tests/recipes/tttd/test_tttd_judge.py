@@ -91,3 +91,33 @@ def test_judge_marks_crashing_scorer_invalid(monkeypatch, tmp_path):
     assert payload["score"] == 0.0
     assert payload["valid"] is False
     assert "boom" in payload["reason"]
+
+
+@pytest.mark.parametrize("server", JUDGE_SERVERS)
+def test_timeout_releases_files_held_by_a_solutions_workers(tmp_path, server):
+    import fcntl
+    import time
+
+    score = _load_judge_server(server.with_name("score.py"), f"test_{server.parents[1].name}_score")
+    score.TIMEOUT_SEC = 2
+    lock = tmp_path / "worker"
+    worker = (
+        f"import fcntl,time; f=open({str(lock)!r}, 'w'); fcntl.flock(f, fcntl.LOCK_EX); "
+        "f.write('ready'); f.flush(); time.sleep(8)"
+    )
+    solution = tmp_path / "solution.py"
+    solution.write_text(
+        f"import subprocess,sys,time\nsubprocess.Popen([sys.executable, '-c', {worker!r}])\ntime.sleep(8)\n"
+    )
+    assert score.grade(solution)["reason"] == "program exceeded 2s"
+    assert lock.read_text() == "ready"
+    deadline = time.monotonic() + 2
+    with lock.open() as handle:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    pytest.fail("a worker kept running after its solution timed out")
+                time.sleep(0.01)

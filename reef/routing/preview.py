@@ -20,9 +20,12 @@ relayed, and no log line carries a token or request text.
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import math
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -37,6 +40,7 @@ from aiohttp import (
     TCPConnector,
 )
 
+from reef.core.cancellation import wait_ended
 from reef.core.values import strict_json_object
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.manifest import (
@@ -202,15 +206,26 @@ def preview_messages(payload: Mapping[str, object]) -> list[object]:
 def preview_body(scenario: RoutingScenario, payload: Mapping[str, object]) -> bytes:
     """The exact preview body: the Scenario's private entrypoint and the projected messages."""
     request = {"model": scenario_entrypoint(scenario.name), "messages": preview_messages(payload)}
+    # One whole-conversation C encode keeps the GIL even in a worker. Iterate JSON tokens
+    # and yield between batches. A single string is still one indivisible encoder token.
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    stream = io.BytesIO()
+    yielded = 0
     try:
-        body = json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        for token in encoder.iterencode(request):
+            stream.write(token.encode("utf-8"))
+            if stream.tell() > PREVIEW_BODY_LIMIT_BYTES:
+                raise RoutingRequestError(
+                    "routed messages exceed the router's preview size limit",
+                    code="routing_input_too_large",
+                    status=413,
+                )
+            if stream.tell() - yielded >= 128 * 1024:
+                time.sleep(0)
+                yielded = stream.tell()
     except UnicodeEncodeError as exc:
         raise unrepresentable("message text is not valid Unicode") from exc
-    if len(body) > PREVIEW_BODY_LIMIT_BYTES:
-        raise RoutingRequestError(
-            "routed messages exceed the router's preview size limit", code="routing_input_too_large", status=413
-        )
-    return body
+    return stream.getvalue()
 
 
 def router_error_code(data: bytes) -> str | None:
@@ -402,7 +417,15 @@ class RoutingPreviewClient(TargetSelector):
             raise ValueError("Scenario is not part of the routing snapshot")
         if payload.get("model") != routing.snapshot.automatic_model:
             raise ValueError("routing preview selects only automatic requests; explicit targets resolve locally")
-        body = preview_body(scenario, payload)
+        building = asyncio.create_task(asyncio.to_thread(preview_body, scenario, payload))
+        try:
+            body = await asyncio.shield(building)
+        except asyncio.CancelledError:
+            # The worker still holds the caller's payload. Drain it before returning ownership.
+            await wait_ended(building)
+            if not building.cancelled():
+                building.exception()
+            raise
         headers = {
             "Authorization": "Bearer " + self.settings.token,
             "Content-Type": "application/json",

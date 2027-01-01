@@ -214,7 +214,7 @@ class ServedModelsPublisher(IntervalWorker):
         The read is not a use of the scenario (``ScenarioRegistry.touch``): ``run_once`` reads every loaded scenario
         on each interval, and a use on each read would keep an idle scenario loaded."""
         with self.registry.lock_for(scenario):
-            current = self.registry.get_optional(scenario)
+            current = self.registry.get_settled(scenario)
             if current is None:
                 return None
             if current.runtime is None or not current.runtime.serves_requests or not current.serves:
