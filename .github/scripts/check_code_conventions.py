@@ -213,12 +213,45 @@ def yields_in_body(node: ast.AST) -> bool:
     return any(yields_in_body(child) for child in ast.iter_child_nodes(node))
 
 
+def suppression_imports(node: ast.Import | ast.ImportFrom) -> Iterator[tuple[str, str | None]]:
+    """Pair each imported local name with its suppression target, if any."""
+    for alias in node.names:
+        name = alias.asname or alias.name.split(".")[0]
+        if isinstance(node, ast.Import) and alias.name == "contextlib":
+            yield name, f"{name}.suppress"
+        elif isinstance(node, ast.ImportFrom) and node.module == "contextlib" and alias.name == "suppress":
+            yield name, name
+        else:
+            yield name, None
+
+
+def global_writes(function: ast.FunctionDef) -> dict[str, str | None]:
+    """Return definite writes to module names along a plain function's straight-line prefix."""
+    declared = {name for statement in function.body if isinstance(statement, ast.Global) for name in statement.names}
+    writes: dict[str, str | None] = {}
+    for statement in function.body:
+        if isinstance(statement, (ast.Global, ast.Pass, ast.Expr)):
+            continue
+        if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            if statement.value is None:
+                continue
+            for target in statement.targets if isinstance(statement, ast.Assign) else [statement.target]:
+                if isinstance(target, ast.Name) and target.id in declared:
+                    writes[target.id] = None
+        elif isinstance(statement, (ast.Import, ast.ImportFrom)):
+            writes.update((name, binding) for name, binding in suppression_imports(statement) if name in declared)
+        else:
+            break
+    return writes
+
+
 def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
     """Track possible contextlib aliases in execution order, deferring only function and generator bodies."""
     delayed: dict[ast.AST, set[str]] = {}
     # Definition keys travel with aliases through branch copies and joins.
     # A key cannot be a Python identifier and belongs to one lexical scope.
     functions: dict[str, dict[str, set[str]]] = {}
+    effects: dict[str, dict[str, str | None]] = {}
     # A nested class or comprehension body sees the enclosing function or module.
     class_parents: list[set[str]] = []
     cleanup_scopes: list[tuple[int, set[str]]] = []
@@ -385,6 +418,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     key = f"{node.name}@{node.lineno}:{node.col_offset}"
                     functions.setdefault(node.name, {})[key] = delayed[node]
                     names.add(key)
+                    if isinstance(scope, ast.Module):
+                        effects[key] = global_writes(node)
             elif isinstance(node, ast.ClassDef):
                 yield from scan([*node.decorator_list, *node.bases, *node.keywords], names, local_imports)
                 # Methods close over the enclosing function or module, outside this class namespace.
@@ -418,12 +453,19 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     yield from scan([node.iter], names, local_imports)
                     iteration = [node.target, *node.body]
                 loop_exits.append((set(), set()))
-                yield from alternatives([[], iteration], names, local_imports)
+                # Only a break reaches the next statement after an unconditional loop.
+                forever = isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and bool(node.test.value)
+                if forever:
+                    yield from scan(iteration, names, local_imports)
+                    names.clear()
+                else:
+                    yield from alternatives([[], iteration], names, local_imports)
                 broken, continued = loop_exits.pop()
-                names.update(continued)
-                yield from scan(node.orelse, names, local_imports)
+                if not forever:
+                    names.update(continued)
+                    yield from scan(node.orelse, names, local_imports)
                 names.update(broken)
-            elif isinstance(node, (ast.Break, ast.Continue)) and loop_exits and cleanup_scopes:
+            elif isinstance(node, (ast.Break, ast.Continue)) and loop_exits:
                 # Leaving finally cancels a pending exception. Carry the bindings
                 # to the innermost loop exit, bypassing its else only for break.
                 broken, continued = loop_exits[-1]
@@ -438,16 +480,11 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     (child for child in ast.iter_child_nodes(node) if child is not node.value), names, local_imports
                 )
             elif isinstance(node, (ast.ImportFrom, ast.Import)):
-                for alias in node.names:
-                    name = alias.asname or alias.name.split(".")[0]
+                for name, binding in suppression_imports(node):
                     bind(names, name)
                     if local_imports is not None:
                         local_imports.add(name)
-                    if isinstance(node, ast.Import) and alias.name == "contextlib":
-                        binding = f"{name}.suppress"
-                    elif isinstance(node, ast.ImportFrom) and node.module == "contextlib" and alias.name == "suppress":
-                        binding = name
-                    else:
+                    if binding is None:
                         continue
                     names.add(binding)
                     # An explicit import in cleanup survives on normal continuation too.
@@ -462,10 +499,15 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                         yield node
                     if isinstance(node.func, ast.Name):
                         # Resolve the callee first. Argument assignments occur before body entry.
-                        targets = [live for key, live in functions.get(node.func.id, {}).items() if key in names]
+                        targets = {key: live for key, live in functions.get(node.func.id, {}).items() if key in names}
                         yield from scan([*node.args, *node.keywords], names, local_imports)
-                        for live in targets:
+                        for live in targets.values():
                             live.update(enclosing(names))
+                        if len(targets) == 1 and not class_parents:
+                            for name, binding in effects.get(next(iter(targets)), {}).items():
+                                bind(names, name)
+                                if binding:
+                                    names.add(binding)
                     else:
                         yield from scan(ast.iter_child_nodes(node), names, local_imports)
                     # Calls can fail inside conditions and assignment expressions,

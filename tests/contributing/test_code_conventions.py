@@ -619,3 +619,39 @@ ignore(Exception)
 """
     reaches = exit_kind == "break" or (exit_kind == "continue" and not reset)
     assert len(policy.inspect_source(source, "reef/example.py")) == int(reaches)
+
+
+@pytest.mark.unit
+@given(
+    test=st.sampled_from(["True", "1", "flag"]),
+    reset=st.booleans(),
+)
+def test_a_constant_true_loop_can_only_finish_at_a_break(policy, test, reset):
+    source = f"""from contextlib import suppress as ignore
+while {test}:
+    {"ignore = print" if reset else "pass"}
+    break
+ignore(Exception)
+"""
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(test == "flag" or not reset)
+
+
+@pytest.mark.unit
+@given(
+    kind=st.sampled_from(["global ignore", "pass"]),
+    call=st.sampled_from(["disable()", "pass", "if flag: disable()"]),
+    value=st.sampled_from(["ignore = print", "from contextlib import suppress as ignore"]),
+)
+def test_an_earlier_call_can_rebind_a_suppression_alias_in_the_module(policy, kind, call, value):
+    source = f"""from contextlib import suppress as ignore
+def disable():
+    {kind}
+    {value}
+def run():
+    ignore(Exception)
+{call}
+run()
+ignore = print
+"""
+    changed = kind == "global ignore" and call == "disable()" and value == "ignore = print"
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(not changed)
