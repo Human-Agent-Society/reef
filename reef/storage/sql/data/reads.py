@@ -111,17 +111,19 @@ class ItemReads:
         if before is not None:
             statement = statement.where(sequence < before)
         page = statement.order_by(order).limit(limit)
+        if not content:
+            with self.database.transaction(single_read=True) as connection:
+                rows = connection.execute(page).mappings().all()
+            return stored_items(rows)
         return stored_items(
-            *self.database.read_rows(
-                owner, lambda connection: connection.execute(page).mappings().all(), content=content
-            )
+            *self.database.read_rows(owner, lambda connection: connection.execute(page).mappings().all(), content=True)
         )
 
     def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int:
         check_page(owner, after, MAX_QUERY_LIMIT)
         source, _, conditions = self.filtered(owner, item_filter, after)
         statement = select(func.count()).select_from(source).where(*conditions)
-        with self.database.transaction(read_only=True) as connection:
+        with self.database.transaction(single_read=True) as connection:
             return int(connection.execute(statement).scalar_one())
 
     def last_sequence(self, owner: str, item_filter: ItemFilter) -> int:
@@ -130,7 +132,7 @@ class ItemReads:
         # The largest sequence as the first row in descending order: the database reads an index backwards from the
         # newest row and stops at the first row that the conditions keep. A max() over a join reads every row.
         statement = select(sequence).select_from(source).where(*conditions).order_by(sequence.desc()).limit(1)
-        with self.database.transaction(read_only=True) as connection:
+        with self.database.transaction(single_read=True) as connection:
             return int(connection.execute(statement).scalar() or 0)
 
     def filtered(

@@ -15,6 +15,10 @@ from sqlalchemy.sql.operators import custom_op
 
 from reef.protocol.base import ReefError
 
+#: Keep each service's existing peak of 5 pooled and 10 overflow connections. Open lazily and reuse all 15
+#: instead of disconnecting every checkout beyond the fifth during bursts.
+POSTGRES_POOL_SIZE = 15
+
 
 def sqlite_filter(column: ColumnElement[str]) -> ColumnElement[str]:
     """A text condition SQLite checks after the index lookup. Unary + disqualifies this column as an index key.
