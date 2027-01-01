@@ -17,6 +17,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+import reef_client
 from tests.support.harness_jobs import TEST_METHOD, HarnessJobs, build_harness_backend, harness_live, head_of
 from tests.support.harness_render import (
     NATIVE_SEED_FILES,
@@ -38,6 +39,7 @@ from tests.support.native_harness import (
 )
 from tests.support.trajectories import recorded_trajectory
 
+import reef
 from reef.control.scenario.live_objects import LiveObjects
 from reef.evaluation.harness.policy import ComparePolicy, NoEvaluationPolicy
 from reef.evaluation.harness.settings import EvaluationSettings
@@ -1372,10 +1374,15 @@ def test_a_seatbelt_run_runs_tool_calls_under_the_run_profile(tmp_path: Path) ->
         probe = native_tool("probe", PROBE, description="probe")
         files = render_tree(HarnessTree({**NATIVE_SEED_TOOLS, **probe}), NATIVE, binding.config_overlays(NATIVE))
         checkout = Path(__file__).resolve().parents[2]
+        # Editable installs in a shared venv can point at the main checkout or submodule outside a worktree root.
+        package_roots = (
+            str(Path(reef.__file__).resolve().parents[1]),
+            str(Path(reef_client.__file__).resolve().parents[1]),
+        )
         interpreter = (sys.prefix, sys.base_prefix, str(Path(sys.executable).resolve().parent))
         executor = SeatbeltExecutor(
             egress_hosts=(model.base_url,),
-            base_paths=(*SeatbeltExecutor.base_paths, str(tmp_path), str(checkout), *interpreter),
+            base_paths=(*SeatbeltExecutor.base_paths, str(tmp_path), str(checkout), *package_roots, *interpreter),
         )
         result = run_task(
             NATIVE, files, "probe, then put hello in notes.txt", binary=_launcher(tmp_path), executor=executor
