@@ -7,11 +7,14 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.artifact_evaluations import (
     AUTH,
     TOKEN,
@@ -41,13 +44,14 @@ from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
 from reef.control.evaluations.automatic import NewArtifact, NewArtifacts
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import CommitPendingError, InternalError
+from reef.core.errors import CommitPendingError, InternalError, ServiceUnavailableError
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND, rollout_of
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.harness.adapters import get_adapter
 from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.scenario.automatic import PENDING_EVALUATIONS
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
@@ -133,8 +137,9 @@ def test_a_started_evaluation_service_fails_the_evaluations_whose_rollouts_the_q
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("restart", [False, True])
 def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_the_queue(
-    dispatcher_stack, tmp_path: Path
+    dispatcher_stack, tmp_path: Path, restart
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     new_artifacts = NewArtifacts()
@@ -172,15 +177,39 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
                 high_water_sequence=0,
                 high_water_offset=0,
             )
-            new_artifacts.record_committed(commit)
-            new_artifacts.record_committed(replace(commit, checkpoint=False))
+            with dispatcher.lifecycle.access.locked("s") as scenario:
+                number = scenario.commit_number
+                commit = replace(commit, commit_number=number + 1)
+                scenario.store.append_commit(expected_commit_number=number, commit=commit)
+                [notification] = NewArtifact.published(commit)
+                # SQL has committed, but the trainer still has to finish or retry this commit. A catalog
+                # cached for the previous commit cannot prove that this component was carried over.
+                with pytest.raises(ServiceUnavailableError, match="trainer"):
+                    evaluations.automatic.deliver(notification)
+                document = scenario.store.states.open(PENDING_EVALUATIONS).state_document(notification.key)
+                assert document is not None
+                scenario.commits.advance_to(commit)
+            if restart:
+                # A fresh reader has no process-local notification of this durable commit.
+                evaluations.close()
+                evaluations.new_artifacts = NewArtifacts()
+                evaluations.open()
+            else:
+                new_artifacts.record_committed(commit)
+                new_artifacts.record_committed(replace(commit, checkpoint=False))
             queued = await until(client, lambda listing: len(listing) == 1)
             assert queued[0]["request"]["artifact_id"] == artifact_id
+            answer = await finished(client, queued[0]["evaluation_id"])
             rollouts = evaluations.reads.rollouts(queued[0]["evaluation_id"], "s")
             assert [rollout_of(item).repeat for item in rollouts] == [0, 1]
-            answer = await finished(client, queued[0]["evaluation_id"])
             assert answer["state"] == "finished" and answer["mean_score"] == 1.0
-            assert len(await until(client, lambda listing: True)) == 1, "a step that published nothing is no artifact"
+            # A crash after admission but before acknowledgement repeats the same keyed start.
+            with dispatcher.lifecycle.access.locked("s") as scenario:
+                journal = scenario.store.states.open(PENDING_EVALUATIONS)
+                journal.write_state_document(key=notification.key, document=document)
+            evaluations.automatic.deliver(notification)
+            assert journal.state_document(notification.key) is None
+            assert len(await until(client, lambda listing: True)) == 1, "replay created a second evaluation"
 
             # Without settings, a new artifact is not evaluated.
             off = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"artifact_evaluation": None})
@@ -188,6 +217,134 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
             assert evaluations.automatic.evaluate_new(NewArtifact("s", artifact_id, None, "r")) is None
 
     asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("resume", [False, True])
+def test_an_interrupted_automatic_start_keeps_supersession_until_an_operator_takes_over(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    exercise_interrupted_start(dispatcher, tmp_path, monkeypatch, resume=resume)
+
+
+@pytest.mark.integration
+@settings(deadline=None, max_examples=4)
+@given(terminal=st.booleans(), restarted=st.booleans())
+def test_unacknowledged_automatic_work_survives_the_retention_window(terminal, restarted):
+    with (
+        TemporaryDirectory() as folder,
+        dispatcher_for(Path(folder), live=served_weights_live(ArtifactRuntime())) as dispatcher,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        reason, replacement, pending = exercise_interrupted_start(
+            dispatcher, Path(folder), patch, resume=False, terminal=terminal, expired=True, restart=restarted
+        )
+        assert reason == "cancelled"
+        assert replacement == ("failed" if terminal else "queued")
+        assert pending is None
+
+
+def exercise_interrupted_start(
+    dispatcher, tmp_path, monkeypatch, *, resume, terminal=False, expired=False, restart=False
+):
+    evaluations = assemble_evaluations(dispatcher)
+
+    async def run():
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            evaluations.configure(
+                "s", {"artifact_evaluation": {"harness": {"name": "terminus-2"}, "supersede_older": True}}
+            )
+            with dispatcher.lifecycle.access.locked("s") as scenario:
+                snapshot = next(
+                    row["snapshot"]
+                    for row in scenario.artifact_catalog.artifact_rows()
+                    if row["artifact_id"] == artifact_id
+                )
+                store = scenario.store.evaluations
+                journal = scenario.store.states.open(PENDING_EVALUATIONS)
+
+            def publish() -> NewArtifact:
+                with dispatcher.lifecycle.access.locked("s") as current:
+                    commit = CommitRecord(
+                        scenario="s",
+                        commit_number=current.commit_number + 1,
+                        snapshot=snapshot,
+                        selection=ArtifactSelection({"weights": artifact_id}),
+                        checkpoint=True,
+                        algorithm_state={},
+                        high_water_sequence=0,
+                        high_water_offset=0,
+                    )
+                    current.store.append_commit(expected_commit_number=current.commit_number, commit=commit)
+                    current.commits.advance_to(commit)
+                    [new] = NewArtifact.published(commit)
+                    return new
+
+            evaluations.automatic.deliver(publish())
+            [older] = store.active()
+            store.begin(older.evaluation_id)
+            second = publish()
+            document = journal.state_document(second.key)
+            assert document is not None
+
+            append = evaluations.queue.append
+
+            def fail_append(work):
+                if terminal:
+                    append(work)
+                raise OSError("queue interrupted")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(evaluations.queue, "append", fail_append)
+                with pytest.raises(OSError, match="queue interrupted"):
+                    evaluations.automatic.deliver(second)
+            [interrupted, still_running] = store.active()
+            assert still_running.evaluation_id == older.evaluation_id
+            assert journal.state_document(second.key) == document
+            if terminal:
+                store.fail(interrupted.evaluation_id, error="worker failed", finished_at=time.time())
+            reader = assemble_evaluations(dispatcher) if restart else evaluations
+            if expired:
+                reader.results.work_retention_seconds = 1e-9
+            if restart:
+                reader.results.fail_stopped()
+            reader.automatic.deliver(second)
+            outcome = (
+                store.read(older.evaluation_id).stop_reason,
+                store.read(interrupted.evaluation_id).state,
+                journal.state_document(second.key),
+            )
+            assert outcome[0] == "cancelled"
+            assert outcome[2] is None
+            if terminal:
+                assert not store.active()
+                assert store.read(interrupted.evaluation_id).error == "worker failed"
+                assert interrupted.evaluation_id not in reader.automatic.automatic_evaluations.get(
+                    ("s", "weights"), ()
+                )
+                return outcome
+            [replayed] = store.active()
+            assert replayed.evaluation_id == interrupted.evaluation_id
+            assert journal.state_document(second.key) is None
+            assert replayed.evaluation_id in reader.automatic.automatic_evaluations["s", "weights"]
+            store.begin(replayed.evaluation_id)
+            if resume:
+                evaluations.cancel("s", replayed.evaluation_id)
+                evaluations.run_again("s", replayed.evaluation_id, "resume")
+                # A crash before acknowledging the publication must not reclaim this run on restart.
+                journal.write_state_document(key=second.key, document=document)
+            restarted = assemble_evaluations(dispatcher)
+            restarted.automatic.deliver(second)
+            restarted.automatic.deliver(publish())
+            previous = store.read(replayed.evaluation_id)
+            assert previous.state == ("running" if resume else "failed")
+            assert len(store.newest()) == 3
+
+            return outcome
+
+    return asyncio.run(run())
 
 
 def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_is_done(

@@ -252,6 +252,11 @@ class ScenarioStorage(ABC):
         with closing(self.open(scenario)) as session:
             yield session.states
 
+    @property
+    def journals_automatic_evaluations(self) -> bool:
+        """Whether publishing a training commit also writes its pending evaluation documents."""
+        return False
+
     def append_record(self, record: AgentRecord) -> AppendResult:
         """Append ``record`` to the records of its scenario (``RecordStore.append_result``), and fail as ``open``
         does. The default opens a session; a storage that appends without one overrides it."""
