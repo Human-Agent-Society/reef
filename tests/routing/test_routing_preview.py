@@ -869,3 +869,21 @@ def test_settings_never_show_the_token_and_wait_out_the_routers_write_allowance(
     assert TOKEN not in repr(settings)
     assert settings.preview_url == "http://127.0.0.1:8080" + PREVIEW_PATH
     assert settings.http_timeout_seconds == 7 + routing_preview.RESPONSE_WRITE_ALLOWANCE_SECONDS == 12
+
+
+def test_the_preview_encodes_the_conversation_off_the_event_loop(monkeypatch):
+    import threading
+    from reef.routing import preview
+
+    on_loop = threading.get_ident()
+    threads = []
+    build = preview.preview_body
+
+    def capture(scenario, payload):
+        threads.append(threading.get_ident())
+        return build(scenario, payload)
+
+    monkeypatch.setattr(preview, "preview_body", capture)
+    decision, calls = select_once(json_reply(selection_reply("chat-opd", "default", "chat-student", method="static")))
+    assert isinstance(decision, RoutingDecision) and len(calls) == 1
+    assert len(threads) == 1 and threads[0] != on_loop
