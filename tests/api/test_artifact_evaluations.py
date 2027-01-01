@@ -1546,6 +1546,11 @@ def test_collection_average_controls_progress_and_activation(
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(None).to_json()})
             answer = await finished(client, evaluation_id)
             assert answer["state"] == "finished"
+            if activates:
+                await async_wait_until(lambda: bool(activated), message="the collection never requested activation")
+            else:
+                with dispatcher.lifecycle.access.locked("s") as current:
+                    assert not current.store.evaluations.pending_activations()
             assert (running["progress"]["mean_score"], answer["progress"]["mean_score"], activated) == (
                 expected_score,
                 expected_score,
