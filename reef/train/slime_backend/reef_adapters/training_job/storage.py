@@ -394,7 +394,9 @@ def same_checkpoint_state(left: object, right: object) -> bool:
 
 
 def same_save(left: Mapping[str, object], right: Mapping[str, object]) -> bool:
-    """Compare common fields. The catalog omits a null schedule when neither role saved a count."""
+    """Only older catalogs without scheduler metadata can omit a null schedule."""
+    if any("scheduler_samples" in item and "schedule_state" not in item for item in (left, right)):
+        return False
     fields = ("job_id", "rollout_id", "has_optimizer_state", "schedule_state", "reward", "publication")
     return all(same_checkpoint_state(left.get(key), right.get(key)) for key in fields)
 
@@ -900,11 +902,9 @@ class CheckpointStorage:
                 "reward": _finite_or_none(reward),
                 # The next job's workers load the optimizer state only from a checkpoint that holds it.
                 "has_optimizer_state": self._saves_optimizer if has_optimizer_state is None else has_optimizer_state,
-                **(
-                    {"scheduler_samples": samples, "schedule_state": schedule_state}
-                    if samples or schedule_state is not None
-                    else {}
-                ),
+                # An empty mapping records that neither role saved a count. Omission means a legacy record.
+                "scheduler_samples": samples,
+                "schedule_state": schedule_state,
             },
         )
 
@@ -936,7 +936,9 @@ class CheckpointStorage:
         counts = record.get("scheduler_samples", {})
         if not isinstance(counts, dict):
             raise CheckpointStorageError("invalid checkpoint scheduler samples")
-        for name in {self.megatron_root.name, *counts}:
+        # Check for new counts on either local role and retain counts from an earlier driver's roots.
+        roots = {path.parent.name for path in self.asset_paths(rollout_id)[1:]}
+        for name in roots.union(counts):
             root = self.root / name
             if root.parent != self.root or root.name != name or name == ".." or root.is_symlink():
                 raise CheckpointStorageError("invalid checkpoint scheduler root")

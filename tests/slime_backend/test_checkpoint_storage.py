@@ -862,6 +862,76 @@ def test_only_successfully_committed_scheduler_samples_survive_repeated_native_s
         assert not storage.validate_capacity()["blocked"]
 
 
+@pytest.mark.integration
+def test_receipt_replay_preserves_a_legacy_record_without_scheduler_metadata(tmp_path, monkeypatch):
+    storage = _storage(tmp_path)
+    complete = storage.complete
+
+    def publish_legacy(*args, **kwargs):
+        complete(*args, **kwargs)
+        path = storage._record_path(0)
+        record = durable_io.read_json(path)
+        record.pop("scheduler_samples")
+        record.pop("schedule_state")
+        durable_io.write_json(path, record)
+        raise InterruptedError("before receipt cleanup")
+
+    with storage.admit(rollout_id=0):
+        for asset in storage.required_assets(0):
+            _write_bytes(asset, 10)
+        (storage.megatron_root / checkpoint_storage.MEGATRON_TRACKER).write_text("0")
+        monkeypatch.setattr(storage, "complete", publish_legacy)
+        with pytest.raises(InterruptedError, match="receipt cleanup"):
+            storage.record_saved("job", 0, reward=1.0, schedule_state=None)
+
+    original = storage._record_path(0).read_bytes()
+    assert not _storage(tmp_path).validate_capacity()["blocked"]
+    assert not storage.receipt_path.exists()
+    assert storage._record_path(0).read_bytes() == original
+
+
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(critic=st.booleans(), count=st.integers(0, 10**6))
+@example(critic=True, count=0)
+@example(critic=False, count=0)
+def test_publication_rejects_a_count_added_to_a_checkpoint_saved_without_progress(critic, count):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        storage = _storage(root, critic=True)
+        publication = {"step": 2, "metrics": {}, "objective": "sft", "algorithm_state": {}}
+        with storage.admit(rollout_id=0):
+            storage.begin_save("job", 0, reward=None, schedule_state=None, publication=publication)
+            hf, actor, value = storage.required_assets(0)
+            _write_bytes(hf, 10)
+            checkpoint_storage.write_hf_export_marker(hf, 0)
+            for path in (actor, value):
+                _write_bytes(path, 10)
+                (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0")
+            storage.record_saved("job", 0, reward=None, schedule_state=None)
+
+        restarted = _storage(root, critic=True)
+        record = restarted.completed_record("job", 0)
+        assert record["scheduler_samples"] == {} and record["schedule_state"] is None
+        sidecar = (value if critic else actor) / checkpoint_storage.SCHEDULER_SAMPLES
+        offered = []
+
+        def add_count(saved):
+            offered.append(saved)
+            sidecar.write_text(str(count))
+
+        with pytest.raises(ValueError, match="scheduler"):
+            restarted.finish_publication("job", 0, 2, publish=add_count)
+        with pytest.raises(ValueError, match="scheduler"):
+            restarted.finish_publication("job", 0, 2, publish=offered.append)
+        assert offered == [record]
+        assert restarted.completed_record("job", 0) == record
+        sidecar.unlink()
+        restarted.finish_publication("job", 0, 2, publish=offered.append)
+        assert offered == [record, record]
+        assert restarted.completed_record("job", 0)["publication_result"] == "acknowledged"
+
+
 @pytest.mark.property
 @settings(max_examples=8, deadline=None)
 @given(
@@ -874,6 +944,7 @@ def test_only_successfully_committed_scheduler_samples_survive_repeated_native_s
 @example(failure="lost acknowledgment", actor_samples=0, critic_samples=17)
 @example(failure="lost acknowledgment", actor_samples=None, critic_samples=17)
 @example(failure="lost acknowledgment", actor_samples=0, critic_samples=None)
+@example(failure="lost acknowledgment", actor_samples=None, critic_samples=None)
 def test_receipt_replay_preserves_per_role_progress_and_ownership_through_partial_failures(
     failure, actor_samples, critic_samples
 ):
@@ -919,6 +990,12 @@ def check_receipt_replay(
             durable_io.write_json(record_path, {**record, **change})
             with pytest.raises(CheckpointStorageError, match="receipt"):
                 restarted.validate_capacity()
+        incomplete = dict(record)
+        incomplete.pop("schedule_state")
+        durable_io.write_json(record_path, incomplete)
+        with pytest.raises(CheckpointStorageError, match="receipt"):
+            restarted.validate_capacity()
+        assert storage.receipt_path.exists()
         durable_io.write_json(record_path, record)
     if failure == "tracker":
         tracker = actor.parent / checkpoint_storage.MEGATRON_TRACKER
