@@ -232,6 +232,8 @@ def evaluation_end(
             "failure_stop",
         )
     if unstarted_at_stop:
+        if unstarted_stop_reason == "cancelled":
+            return EvaluationFailure(CANCELLED_ERROR, "cancelled")
         # An older marker was true and kept no count.
         count = missing_count if unstarted_at_stop is True else unstarted_at_stop
         if unstarted_stop_reason == "decided_stop":
