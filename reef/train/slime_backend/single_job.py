@@ -47,6 +47,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     checkpoint_record_path,
     hf_export_complete,
     megatron_iteration_path,
+    recovered_start_path,
     same_checkpoint_state,
     saved_progress,
 )
@@ -243,7 +244,7 @@ def publish_saved_checkpoint(
             if not (export / PUBLISHED_START).exists():
                 write_published_start(
                     export,
-                    start,
+                    recovered_start_path(export, start),
                     root_id=ensure_root_id(storage.root),
                     relative_start=start.relative_to(storage.root).as_posix(),
                 )

@@ -306,15 +306,21 @@ def hf_export_complete(output_dir: Path, rollout_id: int, *, written_at: Path | 
         and original.parts[-2:] == directory.parts[-2:]
     ):
         return False
-    if written_at is not None and written_at not in (directory, original):
-        # A recovered publication can first write the start link on a second mount.
-        # Require that link to establish the supplied mount independently of the marker.
-        start = root / STARTS_DIRECTORY / f"rollout_{rollout_id}"
-        try:
-            return published_export_directory(directory, start) == written_at
-        except (OSError, ValueError):
-            return False
+    if written_at is not None and written_at != directory:
+        return payload["directory"] == str(written_at)
     return True
+
+
+def recovered_start_path(export: Path, start: Path) -> Path:
+    """Record the original writer's mount in a missing link after verifying the export under the publication lock.
+
+    The relative path locates the start on this mount. Keep the absolute path consistent with the
+    completion marker, so a later retry can still detect a link naming an unrelated mount.
+    """
+    marker = read_json(export / HF_COMPLETE_MARKER)
+    if marker is None:
+        raise CheckpointStorageError("the verified export lost its completion marker")
+    return Path(marker["directory"]).parent.parent / start.relative_to(start.parent.parent)
 
 
 def checkpoint_has_optimizer_state(megatron_root: Path, rollout_id: int) -> bool | None:

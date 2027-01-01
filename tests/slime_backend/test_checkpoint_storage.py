@@ -2147,8 +2147,27 @@ def test_export_and_recovered_start_can_come_from_different_mounts(rollout: int)
         checkpoint_storage.write_hf_export_marker(first / relative, rollout)
         first.rename(second)
         start = f"reef-starts/rollout_{rollout}"
-        write_published_start(second / relative, second / start, root_id=root_id, relative_start=start)
+        recovered = checkpoint_storage.recovered_start_path(second / relative, second / start)
+        assert recovered == first / start
+        write_published_start(second / relative, recovered, root_id=root_id, relative_start=start)
         second.rename(third)
         export = third / relative
-        assert checkpoint_storage.hf_export_complete(export, rollout, written_at=second / relative)
+        writer = checkpoint_storage.published_export_directory(export, third / start)
+        assert checkpoint_storage.hf_export_complete(export, rollout, written_at=writer)
         assert not checkpoint_storage.hf_export_complete(export, rollout, written_at=tmp_path / "wrong" / relative)
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=10)
+@given(st.integers(0, 10000))
+def test_a_link_on_an_unrelated_mount_cannot_validate_itself(rollout):
+    with TemporaryDirectory() as folder:
+        root = Path(folder).resolve()
+        root_id = ensure_root_id(root)
+        export = root / "hf" / str(rollout)
+        _write_bytes(export, 10)
+        checkpoint_storage.write_hf_export_marker(export, rollout)
+        relative = f"reef-starts/rollout_{rollout}"
+        write_published_start(export, Path("/wrong") / relative, root_id=root_id, relative_start=relative)
+        writer = checkpoint_storage.published_export_directory(export, root / relative)
+        assert not checkpoint_storage.hf_export_complete(export, rollout, written_at=writer)
