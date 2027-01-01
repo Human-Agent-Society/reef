@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,8 @@ import yaml
 from aiohttp import ClientSession, web
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import get_adapter
@@ -74,7 +77,7 @@ from reef.harness.harbor.uv_runtime import (
     uv_archive,
     uv_build_name,
 )
-from reef.harness.runs.run import headless_env
+from reef.harness.runs.run import headless_argv, headless_env
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
@@ -2120,3 +2123,40 @@ def test_operator_dependency_index_problems(tmp_path: Path, monkeypatch: pytest.
         with pytest.raises(ValueError, match="no SHA-256 for nuclei on Linux x64"):
             asyncio.run(install_deps(sandbox, ["nuclei"]))
     assert not sandbox.uploads
+
+
+# Fixes: 2bd077d79
+@settings(max_examples=16, deadline=None)
+@given(st.sampled_from(["-", "--", "@", "@team "]), st.text(alphabet="ab 012é雪'-@\n\t", max_size=65))
+def test_claude_and_pi_preserve_leading_prompt_characters(prefix: str, body: str) -> None:
+    instruction = prefix + body + "\nAnswer 'ready'."
+    with TemporaryDirectory() as temp:
+        for name in ("claude", "pi"):
+            root = Path(temp) / name
+            logs = root / "logs"
+            logs.mkdir(parents=True)
+            adapter = get_adapter(name)
+            environment = RecordingEnvironment()
+            agent = AdapterAgent(logs, **adapter_agent_kwargs(adapter, adapter.install, root / "files", 60.0))
+            asyncio.run(agent.run(instruction, environment, AgentContext()))
+            (command,) = [cmd for cmd in environment.commands if '"$agent" ' in cmd]
+            argv = shlex.split(command[command.index('"$agent" ') :])
+            if name == "pi":
+                # Pi interprets a positional @name as a file and has no end-of-options marker.
+                assert argv == [
+                    "$agent",
+                    "--mode",
+                    "json",
+                    "-p",
+                    "-e",
+                    f"{CONTAINER_ROOT}/plugin",
+                    f"<{CONTAINER_INSTRUCTION}",
+                ]
+                assert environment.uploads[CONTAINER_INSTRUCTION] == instruction
+            else:
+                assert argv[-3:] == ["--", instruction, "</dev/null"]
+                assert argv.count(instruction) == 1
+                for resume in (True, False):
+                    local = headless_argv(adapter, name, instruction, root, resume=resume)
+                    assert local[-2:] == ["--", instruction]
+                    assert local.count(instruction) == 1

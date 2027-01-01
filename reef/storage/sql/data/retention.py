@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from sqlalchemy import and_, delete, func, insert, literal, or_, select, update
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.records_types import RecordLoss
 from reef.core.work.data import check_owner
@@ -43,6 +44,10 @@ class RecordRetention(RecordRetentionStore):
     def use_segment_archive(self) -> None:
         self.archive = True
 
+    def item_bytes(self) -> ColumnElement[int]:
+        """Use the same byte count for the total and for each eviction from that total."""
+        return func.coalesce(self.database.item_content_bytes(), self.database.items_table.c.segment_length, 0)
+
     def held_bytes(self, connection: Connection | None = None) -> int:
         """The inference row bytes in ``data_item`` plus all scenario-call node bytes in ``data_record_node``.
 
@@ -51,15 +56,11 @@ class RecordRetention(RecordRetentionStore):
         index (``data_item_of_inference``, ``data_record_node_scenario_bytes``). When ``connection`` is given, read
         from that transaction's snapshot instead of opening a new one.
         """
-        items, nodes = self.database.items_table, self.database.nodes_table
+        nodes = self.database.nodes_table
 
         def sum_held(active: Connection) -> int:
             held = active.execute(
-                select(
-                    func.coalesce(
-                        func.sum(func.coalesce(func.length(items.c.content_json), items.c.segment_length)), 0
-                    )
-                ).where(self.database.is_inference())
+                select(func.coalesce(func.sum(self.item_bytes()), 0)).where(self.database.is_inference())
             ).scalar_one()
             held += active.execute(
                 select(func.coalesce(func.sum(nodes.c.body_bytes), 0)).where(node_of_scenario_call(nodes))
@@ -138,19 +139,23 @@ class RecordRetention(RecordRetentionStore):
                 break
 
     def deleted_node_bytes(
-        self,
+        self, connection: Connection | None = None
     ) -> tuple[int, dict[tuple[tuple[str, ...], int], int], dict[tuple[tuple[str, ...], int], int]]:
         """Return scenario-call node bytes held only by inactive inference records, the inactive count contributed
         to each uncredited ancestor shared with live records, and the ``body_bytes`` of each credited inactive-only
-        node keyed by ``(scope, node_sequence)``."""
+        node keyed by ``(scope, node_sequence)``.
+
+        When ``connection`` is given, read from that transaction's snapshot instead of opening a new one.
+        """
         deleted, nodes = self.database.deleted_table, self.database.nodes_table
         sizes = EvictionSizes(nodes, ("owner",))
-        freed = 0
-        after = 0
-        with self.database.transaction(read_only=True) as connection:
+
+        def scan(active: Connection) -> int:
+            freed = 0
+            after = 0
             while True:
                 page = (
-                    connection.execute(
+                    active.execute(
                         select(
                             deleted.c.sequence,
                             deleted.c.owner,
@@ -170,10 +175,17 @@ class RecordRetention(RecordRetentionStore):
                 )
                 if not page:
                     break
-                sizes.read(connection, page)
+                sizes.read(active, page)
                 for row in page:
                     freed += sizes.count(row)
                 after = int(page[-1]["sequence"])
+            return freed
+
+        if connection is not None:
+            freed = scan(connection)
+        else:
+            with self.database.transaction(read_only=True) as active:
+                freed = scan(active)
         credited_at_start = {key for key, count in sizes.counted.items() if count >= sizes.seen[key][1]}
         inactive_only_bytes = {key: sizes.seen[key][2] for key in credited_at_start}
         inactive_counted = {key: count for key, count in sizes.counted.items() if key not in credited_at_start}
@@ -288,66 +300,95 @@ class RecordRetention(RecordRetentionStore):
             SegmentCompaction(self.database).archive_records(max_bytes)
             return 0
         items, nodes = self.database.items_table, self.database.nodes_table
-        # Capture ``delete_generation`` before ``data_version()`` initially: a same-process delete completing during
-        # ``data_version()`` only triggers one conservative extra recheck before the second page.
-        seen_delete_generation = self.database.delete_generation
+        # Capture mutation generations before ``data_version()`` initially: a same-process mutation completing during
+        # ``data_version()`` only triggers one conservative extra recheck before the next page.
+        seen_delete_generation, seen_inactive_generation = self.database.mutation_generations()
         seen_data_version = self.database.data_version()
-        excess = self.held_bytes() - max_bytes
-        if excess <= 0:
-            return 0
         inactive_credited_bytes = 0
         inactive_counted: dict[tuple[tuple[str, ...], int], int] = {}
         inactive_only_bytes: dict[tuple[tuple[str, ...], int], int] = {}
         touched_shared: set[tuple[tuple[str, ...], int]] = set()
         if self.item_deletes.lifecycle is None:
+            excess = self.held_bytes() - max_bytes
+            if excess <= 0:
+                return 0
             self.purge_deleted_records(excess, max_bytes)
             excess = self.held_bytes() - max_bytes
             if excess <= 0:
                 return 0
         else:
             # The deployment owns inactive rows in ``data_deleted_item``: never purge them, and exclude nodes only
-            # they retain from live eviction.
-            inactive_credited_bytes, inactive_counted, inactive_only_bytes = self.deleted_node_bytes()
-            excess -= inactive_credited_bytes
+            # they retain from live eviction. Read held bytes and inactive credits in one snapshot.
+            with self.database.transaction(read_only=True) as connection:
+                held = self.held_bytes(connection)
+                if held <= max_bytes:
+                    return 0
+                inactive_credited_bytes, inactive_counted, inactive_only_bytes = self.deleted_node_bytes(connection)
+            excess = held - inactive_credited_bytes - max_bytes
             if excess <= 0:
                 return 0
         evicted, after, page_index = 0, 0, 0
         while excess > 0:
+            current_data_version = seen_data_version
+            current_delete_generation = seen_delete_generation
+            current_inactive_generation = seen_inactive_generation
+            delete_changed = False
+            inactive_changed = False
+            missing_external_version = False
             if self.item_deletes.lifecycle is not None and page_index > 0:
-                # Read ``data_version()`` before ``delete_generation`` so a same-process delete that commits while
-                # ``data_version()`` waits on ``self.lock`` (without changing ``PRAGMA data_version``) is observed
-                # before this page selects rows.
+                # Read ``data_version()`` before ``mutation_generations()`` so a same-process change that commits
+                # while ``data_version()`` waits on ``self.lock`` (without changing ``PRAGMA data_version``) is
+                # observed before this page selects rows.
                 current_data_version = self.database.data_version()
-                current_delete_generation = self.database.delete_generation
-                # ``delete_generation`` catches in-process deletes/purges after commit, and ``data_version`` catches
-                # writes by other SQLite connections to the same file. Backends without an external-commit counter
-                # (PostgreSQL) still recheck ``held_bytes`` whenever ``touched_shared`` is non-empty, matching the
-                # pre-counter sweep; in-memory SQLite has no other connections, so ``delete_generation`` suffices.
-                external_change = current_delete_generation != seen_delete_generation or (
+                current_delete_generation, current_inactive_generation = self.database.mutation_generations()
+                # ``delete_generation`` catches in-process deletes/purges/restores after commit,
+                # ``inactive_generation`` catches changes to ``data_deleted_item`` that can invalidate cascaded
+                # counts or restored credits, and ``data_version`` catches writes by other SQLite connections to
+                # the same file. Backends without an external-commit counter (PostgreSQL) still recheck
+                # ``held_bytes`` whenever ``touched_shared`` is non-empty, matching the pre-counter sweep;
+                # in-memory SQLite has no other connections, so the generation counters suffice.
+                external_data_version_change = (
                     seen_data_version is not None and current_data_version != seen_data_version
+                )
+                delete_changed = current_delete_generation != seen_delete_generation or external_data_version_change
+                inactive_changed = (
+                    current_inactive_generation != seen_inactive_generation or external_data_version_change
                 )
                 missing_external_version = not self.database.in_memory and (
                     seen_data_version is None or current_data_version is None
                 )
-                if touched_shared or external_change:
-                    with self.database.transaction(read_only=True) as connection:
+            # Rebuild per page because previous commits and concurrent deletes lower database reference counts.
+            sizes = EvictionSizes(nodes, ("owner",))
+            with self.database.transaction(read_only=True) as connection:
+                if self.item_deletes.lifecycle is not None and (touched_shared or delete_changed or inactive_changed):
+                    if inactive_changed:
+                        seen_delete_generation = current_delete_generation
+                        seen_inactive_generation = current_inactive_generation
+                        seen_data_version = current_data_version
+                        inactive_credited_bytes, inactive_counted, inactive_only_bytes = self.deleted_node_bytes(
+                            connection
+                        )
+                        touched_shared.clear()
+                        after = 0
+                        excess = self.held_bytes(connection) - inactive_credited_bytes - max_bytes
+                        if excess <= 0:
+                            break
+                    else:
                         credited = 0
                         removed: set[tuple[tuple[str, ...], int]] = set()
                         if touched_shared:
                             credited, removed, _ = self.refresh_inactive_shared(
                                 connection, inactive_counted, touched_shared, list(touched_shared), inactive_only_bytes
                             )
-                        if credited or removed or external_change or missing_external_version:
+                        if credited or removed or delete_changed or missing_external_version:
                             seen_delete_generation = current_delete_generation
+                            seen_inactive_generation = current_inactive_generation
                             seen_data_version = current_data_version
                             inactive_credited_bytes += credited
                             inactive_credited_bytes -= self.drop_vanished_inactive(connection, inactive_only_bytes)
                             excess = self.held_bytes(connection) - inactive_credited_bytes - max_bytes
-                    if excess <= 0:
-                        break
-            # Rebuild per page because previous commits and concurrent deletes lower database reference counts.
-            sizes = EvictionSizes(nodes, ("owner",))
-            with self.database.transaction(read_only=True) as connection:
+                            if excess <= 0:
+                                break
                 page = (
                     connection.execute(
                         select(
@@ -356,9 +397,7 @@ class RecordRetention(RecordRetentionStore):
                             items.c.item_id,
                             items.c.message_field,
                             items.c.metadata_json,
-                            func.coalesce(func.length(items.c.content_json), items.c.segment_length, 0).label(
-                                "body_bytes"
-                            ),
+                            self.item_bytes().label("body_bytes"),
                         )
                         .where(self.database.is_inference(), items.c.sequence > after)
                         .order_by(items.c.sequence)
@@ -377,16 +416,13 @@ class RecordRetention(RecordRetentionStore):
                         if key in inactive_counted and sizes.seen[key][1] <= inactive_counted[key]
                     ]
                     if overdue:
-                        promoted_bytes, removed, latest = self.refresh_inactive_shared(
-                            connection, inactive_counted, touched_shared, overdue, inactive_only_bytes
+                        inactive_credited_bytes, inactive_counted, inactive_only_bytes = self.deleted_node_bytes(
+                            connection
                         )
-                        inactive_credited_bytes += promoted_bytes
-                        excess -= promoted_bytes
-                        for key in removed:
+                        touched_shared.clear()
+                        excess = self.held_bytes(connection) - inactive_credited_bytes - max_bytes
+                        for key in inactive_only_bytes:
                             sizes.seen.pop(key, None)
-                        for key, entry in latest.items():
-                            if key in sizes.seen:
-                                sizes.seen[key] = entry
                         if excess <= 0:
                             break
                     for key in sizes.seen:
@@ -407,6 +443,16 @@ class RecordRetention(RecordRetentionStore):
                 by_owner.setdefault(row["owner"], []).append((row, size))
             for owner, rows in by_owner.items():
                 evicted += self.evict_records(owner, rows)
+            if excess <= 0 and self.item_deletes.lifecycle is not None:
+                # Read ``data_version()`` before ``mutation_generations()`` (same WAL ordering as above): if a
+                # restore, purge, or external write committed while the final page evicted, re-enter to reconcile
+                # so restored rows and dropped inactive credits cannot leave live storage above ``max_bytes``.
+                end_data_version = self.database.data_version()
+                _, end_inactive_generation = self.database.mutation_generations()
+                if end_inactive_generation != seen_inactive_generation or (
+                    seen_data_version is not None and end_data_version != seen_data_version
+                ):
+                    excess = 1
         return evicted
 
     def evict_records(self, owner: str, rows: Sequence[tuple[RowMapping, int]]) -> int:
@@ -416,12 +462,11 @@ class RecordRetention(RecordRetentionStore):
         metadata = {row["item_id"]: json.loads(row["metadata_json"]) for row, _ in rows}
         with self.database.transaction() as connection:
             self.database.lock_scenarios(connection, owner, scenarios_of(metadata.values()))
-            present = set(
-                connection.execute(
-                    select(items.c.item_id).where(items.c.owner == owner, items.c.item_id.in_(list(metadata)))
-                ).scalars()
-            )
-            kept = [(row, size) for row, size in rows if row["item_id"] in present]
+            # A new item can reuse a scanned ID. Lock in the same order as ItemDeletes.delete_rows and
+            # release nodes, remove uses and charge losses only for the sequences the scan actually sized.
+            locked = self.database.rows(connection, owner, list(metadata), lock=True, content=False)
+            present = {row["sequence"] for row in locked.values()}
+            kept = [(row, size) for row, size in rows if row["sequence"] in present]
             if not kept:
                 return 0
             ids = [row["item_id"] for row, _ in kept]

@@ -11,9 +11,12 @@ import stat
 import subprocess
 from itertools import product
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import yaml
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.routing.routing_fakes import DOMAIN_LABELS, FakeRuntime, write_domain_classifier
 
 from reef.config.parsing import normalize_service_config, service_config_from_mapping
@@ -806,3 +809,31 @@ def test_validate_checks_a_source_without_an_image_as_fully_as_a_render(tmp_path
     with pytest.raises(ValueError, match="sha256 digest"):
         controller.validate_candidate()
     assert actions == []
+
+
+# Fixes: 9f8f91054
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from(["qwen2.5", "opd"]), st.lists(st.integers(10000, 60000), unique=True, min_size=3, max_size=3))
+def test_tutorial_configs_keep_the_requested_ports_and_accept_them_as_reef_settings(script, ports):
+    reef, management, student = ports
+    with TemporaryDirectory() as directory:
+        subprocess.run(
+            ["bash", "-eu", "-s"],
+            input=routed_reef_yaml(TUTORIALS / script / "run.sh"),
+            text=True,
+            check=True,
+            env={
+                **os.environ,
+                "run_dir": directory,
+                "deployment_id": "tutorial-test",
+                "reef_port": str(reef),
+                "sr_port": str(management),
+                "student_port": str(student),
+                "STUDENT_BRIDGE_PORT": str(student),
+            },
+        )
+        mapping = yaml.safe_load((Path(directory) / "reef.yaml").read_text())
+        configured = service_config_from_mapping(mapping)
+        assert configured.port == reef
+        assert mapping["reef"]["routing_deployment"]["sr_management_port"] == management
+        assert mapping["inference"]["upstream_url"] == f"http://127.0.0.1:{student}"

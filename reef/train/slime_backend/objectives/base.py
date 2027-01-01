@@ -108,12 +108,12 @@ from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
-from numbers import Real
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
 
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.protocol.base import is_finite_number as is_finite_number
 from reef.protocol.samples import TrajectorySample
 from reef.train.objectives import WeightAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
@@ -121,10 +121,6 @@ from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 #: ``none`` is ``f(r) = 1``; ``truncated`` is ``min(r, upper)``; ``masked`` is
 #: ``r`` strictly inside ``(lower, upper)`` and 0 outside.
 POLICY_GRADIENT_WEIGHT_KINDS = ("none", "truncated", "masked")
-
-
-def is_finite_number(value: object) -> bool:
-    return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
 
 
 @dataclass(frozen=True)

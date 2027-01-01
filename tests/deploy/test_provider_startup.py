@@ -388,7 +388,9 @@ def provider_service(tmp_path):
 
 
 @pytest.mark.integration
-def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_gpu_imports(provider_service):
+def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_gpu_imports(
+    provider_service, record_property
+):
     base_url, requests, log_path = provider_service
     headers = {
         "Content-Type": "application/json",
@@ -418,6 +420,9 @@ def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_
         receipt = response.headers["x-reef-agent-record-id"]
         assert json.load(response)["choices"][0]["message"]["content"] == "hello"
     assert requests == [("/v1/chat/completions", "Bearer test-upstream-key", payload)]
+    record_property(
+        "reef_call", json.dumps({"path": requests[0][0], "payload": payload, "reply": "hello", "receipt": receipt})
+    )
     report = {"score": 1.0, "references": [receipt]}
     with urlopen(
         Request(f"{base_url}/reef/report", json.dumps(report).encode(), headers), timeout=WAIT_SECONDS
@@ -460,6 +465,7 @@ def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_
     receipts = [record["agent_record_id"] for record in records if record["request_type"] == "inference"]
     reports = [(record["score"], record["references"]) for record in records if record["request_type"] == "report"]
     assert len(receipts) == 2 and reports == [(1.0, [receipt]) for receipt in receipts]
+    record_property("reef_records", json.dumps({"scenario": "hello", "receipts": receipts, "reports": reports}))
 
 
 def test_port_zero_resolves_to_a_bound_port_for_serving_and_to_a_free_example_for_checking(tmp_path):

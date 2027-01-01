@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -9,12 +10,15 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.polling import wait_until, written_pid
 
 from reef.core.errors import DeployConfigError
 from reef.deploy.execution import process_executor_config, validate_processes
 from reef.deploy.process import ProcessWorker, RayProcessWorker
 from reef.deploy.stack import _Stack
+from reef.execution import owner_guard
 from reef.execution.executor.base import ExecutorLaunch
 from reef.execution.executor.config import executor_settings, role_executor_settings
 from reef.execution.executor.uniproc import UniProcExecutor
@@ -264,9 +268,7 @@ def test_a_probe_at_its_limit_stops_the_shell_and_its_children(tmp_path, monkeyp
         worker.shutdown(grace=0)
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX owner leases")
-@pytest.mark.parametrize("ignores_term", [False, True], ids=["graceful", "sigkill"])
-def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term):
+def leased_service(tmp_path, ignores_term):
     pid_file = tmp_path / "service-child.pid"
     command = [
         sys.executable,
@@ -276,6 +278,13 @@ def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term)
         + f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(120)",
     ]
     worker = RayProcessWorker({}, [{"name": "prm", "command": command}], tmp_path, 10, tmp_path / "config.yaml")
+    return worker, pid_file
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owner leases")
+@pytest.mark.parametrize("ignores_term", [False, True], ids=["graceful", "sigkill"])
+def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term):
+    worker, pid_file = leased_service(tmp_path, ignores_term)
     try:
         worker.start()
         child_pid = written_pid(pid_file)
@@ -288,6 +297,65 @@ def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term)
             os.kill(child_pid, 0)
     finally:
         worker.shutdown(grace=0)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owner leases")
+@pytest.mark.parametrize("stop", [subprocess.Popen.terminate, subprocess.Popen.kill])
+def test_ray_direct_child_death_retires_a_service_that_ignores_termination(tmp_path, stop):
+    """Ray can kill its worker's direct children before closing the owner's lease."""
+    worker, pid_file = leased_service(tmp_path, ignores_term=True)
+    try:
+        worker.start()
+        child_pid = written_pid(pid_file)
+        leader = worker._procs["prm"]
+        assert os.getpgid(child_pid) == leader.pid
+        stop(leader)
+
+        def service_exited():
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        wait_until(service_exited, timeout_seconds=8, message="the service outlived its process supervisor")
+        assert leader.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        worker.shutdown(grace=0)
+
+
+@settings(max_examples=5, deadline=None)
+@given(
+    grace_seconds=st.floats(min_value=0.0, max_value=2.0, allow_nan=False, allow_infinity=False),
+    timeout_seconds=st.one_of(
+        st.none(), st.floats(min_value=0.1, max_value=5.0, allow_nan=False, allow_infinity=False)
+    ),
+    retire_after_exit=st.booleans(),
+)
+@example(grace_seconds=0.8, timeout_seconds=None, retire_after_exit=False)
+def test_guard_in_child_requires_stop_on_signal(grace_seconds, timeout_seconds, retire_after_exit):
+    """Child guarding relies on signal forwarding so the waiting leader survives group cleanup."""
+    arguments = [
+        sys.executable,
+        str(owner_guard.SCRIPT),
+        "0",
+        "--guard-in-child",
+        f"--grace-seconds={grace_seconds!r}",
+    ]
+    if timeout_seconds is not None:
+        arguments.append(f"--timeout-seconds={timeout_seconds!r}")
+    if retire_after_exit:
+        arguments.append("--retire-group-after-exit")
+    arguments.extend(["--", sys.executable, "-c", "pass"])
+    result = subprocess.run(
+        arguments,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2
+    assert "--guard-in-child requires --stop-on-signal" in result.stderr
 
 
 def test_shutdown_reaches_all_executors_even_if_one_fails(tmp_path):

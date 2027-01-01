@@ -6,6 +6,7 @@ answer with the same strict equivalence checker the math-eval harness uses
 """
 
 import ast
+import math
 import re
 from pathlib import Path
 
@@ -61,7 +62,8 @@ def _latex_to_float(expression):
         text = re.sub(r"([\dP)])\s*([Ps(])", r"\1*\2", text)
     try:
         value = arithmetic_value(ast.parse(text, mode="eval").body)
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else None
     except Exception:
         return None
 

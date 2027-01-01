@@ -454,46 +454,55 @@ def _run_orchestrator(
         )
 
         def interrupt_startup(signum: int, frame: FrameType | None) -> None:
-            if routing_controller is not None:
-                stack.force_stop_requested = stack.stop_requested
-                stack.stop_requested = True
-                routing_controller.request_stop(force=stack.force_stop_requested)
+            # Record intent only; raising here would abort shutdown() or replace a startup error.
+            if stack.stop_requested or stack._stopping.is_set() or stack._closed:
+                stack.force_stop_requested = True
             else:
-                log_status("received signal during startup, shutting down")
-                raise KeyboardInterrupt
+                stack.stop_requested = True
+            if routing_controller is not None:
+                routing_controller.request_stop(force=stack.force_stop_requested)
 
-        started = False
+        hangup_received = False
 
         def stop_on_hangup(signum: int, frame: FrameType | None) -> None:
+            nonlocal hangup_received
             # A closed terminal hangs up more than once (its shell, then the kernel), and every later write to it
             # fails. The first hangup is one stop request with the full grace period; later ones are ignored.
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            if hangup_received:
+                return
+            hangup_received = True
             with open(os.devnull, "w") as devnull:
                 for descriptor in terminal_descriptors:
                     os.dup2(devnull.fileno(), descriptor)
-            if started:
-                stack.stop_requested = True
-            else:
-                interrupt_startup(signum, frame)
+            stack.stop_requested = True
+            if routing_controller is not None:
+                routing_controller.request_stop(force=False)
 
         # block() installs the steady-state handler only after every process is
-        # ready. Until then, interruption must unwind start() and stop its peers.
+        # ready. Until then, interruption must unwind start() and stop its peers
+        # without raising out of cleanup.
         previous_sigterm = signal.signal(signal.SIGTERM, interrupt_startup)
-        previous_sigint = signal.getsignal(signal.SIGINT)
-        if routing_controller is not None:
-            signal.signal(signal.SIGINT, interrupt_startup)
+        previous_sigint = signal.signal(signal.SIGINT, interrupt_startup)
         hangup_stops = hangup_stops_stack(routing_controller)
         terminal_descriptors = [descriptor for descriptor in (1, 2) if os.isatty(descriptor)]
         previous_sighup = signal.signal(signal.SIGHUP, stop_on_hangup) if hangup_stops else signal.SIG_DFL
         try:
             try:
                 stack.start()
+            except InterruptedError as exc:
+                if routing_controller is None and stack.stop_requested:
+                    stack._stopping.set()
+                else:
+                    raise DeployStartupError(
+                        f"deployment startup failed: {exc}\n  logs: {run_dir.resolve()}/*.log"
+                    ) from exc
             except Exception as exc:
                 raise DeployStartupError(
                     f"deployment startup failed: {exc}\n  logs: {run_dir.resolve()}/*.log"
                 ) from exc
-            started = True
-            stack.block()
+            else:
+                stack.block()
         except KeyboardInterrupt:
             # Startup signals unwind the launch tasks before final cleanup.
             stack._stopping.set()

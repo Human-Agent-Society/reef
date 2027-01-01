@@ -11,11 +11,16 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import hypothesis
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import given
+from hypothesis import strategies as st
 from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import runtime
@@ -994,12 +999,12 @@ def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
     return dispatcher(frozenset({"control"})), dispatcher(frozenset({"data"}))
 
 
-def _import_weights(control: Dispatcher, tmp_path: Path) -> str:
+def _import_weights(control: Dispatcher, tmp_path: Path, content: bytes = b"w9") -> str:
     """Control's commit of an imported weights artifact to scenario ``math``; the artifact ID."""
     weights = tmp_path / "weights"
     weights.mkdir()
     (weights / "config.json").write_text("{}")
-    (weights / "model.safetensors").write_bytes(b"w9")
+    (weights / "model.safetensors").write_bytes(content)
     directory = tmp_path / "store"
     directory.mkdir()
     imported = control.artifacts.import_artifact(
@@ -1267,3 +1272,157 @@ def test_non_serving_inference_app_initializes_artifact_backend_lazily(
         await app.cleanup()
 
     asyncio.run(close())
+
+
+# Fixes: 7fec461c9, 7c3a516be
+@pytest.mark.unit
+@hypothesis.settings(max_examples=5, deadline=None)
+@given(st.binary(min_size=1, max_size=32), st.integers(1, 4))
+def test_control_commit_reloads_once_for_all_readers_and_does_not_block_evaluation(content, readers):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        control, data = _control_and_data(root)
+        try:
+            control.lifecycle.registry.get_or_create("math")
+            before = _listed(data)
+            access = data.lifecycle.access
+            with access.locked("math") as loaded:
+                previous = loaded
+            artifact = _import_weights(control, root, content)
+            assert artifact not in {row["artifact_id"] for row in before}
+            factory = data.lifecycle.registry.factory
+            original = factory.load_or_create
+            started, release = threading.Event(), threading.Event()
+
+            def load(scenario, start=None):
+                started.set()
+                assert release.wait(15)
+                return original(scenario, start)
+
+            def evaluation_read():
+                with access.locked("math", wait_for_newest_commit=False) as current:
+                    return current
+
+            with (
+                patch.object(factory, "load_or_create", side_effect=load) as reload,
+                ThreadPoolExecutor(readers + 1) as pool,
+            ):
+                requests = [pool.submit(data.artifacts.list_artifacts, "math") for _ in range(readers)]
+                try:
+                    assert started.wait(10)
+                    assert pool.submit(evaluation_read).result(timeout=5) is previous
+                    assert not any(request.done() for request in requests)
+                finally:
+                    release.set()
+                for request in requests:
+                    assert artifact in {row["artifact_id"] for row in request.result(timeout=10)}
+                assert reload.call_count == 1
+                assert evaluation_read() is not previous
+                model = artifact_directory(data, "math", artifact, None) / "model.safetensors"
+                assert model.read_bytes() == content
+        finally:
+            data.close()
+            control.close()
+
+
+# Fixes: b7347d652
+@pytest.mark.unit
+@hypothesis.settings(max_examples=5, deadline=None)
+@given(
+    st.binary(min_size=1, max_size=32),
+    st.lists(st.sampled_from(["snapshot", "catalog", "selection"]), min_size=1, max_size=6),
+)
+def test_committed_snapshot_reads_never_take_the_preparation_lock(content, reads):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        control, data = _control_and_data(root)
+        try:
+            scenario = control.lifecycle.registry.get_or_create("math")
+            artifact = _import_weights(control, root, content)
+            queries = {
+                "snapshot": lambda: scenario.artifact_snapshot(artifact),
+                "catalog": scenario.artifact_catalog.artifact_rows,
+                "selection": scenario.artifact_selection,
+            }
+            expected = {kind: read() for kind, read in queries.items()}
+            assert artifact in {row["artifact_id"] for row in expected["catalog"]}
+            # Training holds the operation lock throughout preparation, including calls to a remote trainer.
+            with ThreadPoolExecutor(3) as pool, scenario.commits.lock:
+                pending = [(kind, pool.submit(queries[kind])) for kind in ["snapshot", *reads]]
+                for kind, request in pending:
+                    assert request.result(timeout=5) == expected[kind]
+        finally:
+            data.close()
+            control.close()
+
+
+# Fixes: 6af7583b8
+@hypothesis.settings(max_examples=6, deadline=None)
+@given(st.integers(1, 3), st.booleans())
+def test_failed_assembly_releases_the_lease_before_each_retry(count, after_start):
+    with TemporaryDirectory() as temporary:
+        config = settings(Path(temporary))
+        threads = []
+        real_start = DataWorker.start
+
+        def fail(worker):
+            if after_start:
+                real_start(worker)
+                threads.append(worker.thread)
+            raise RuntimeError("start refused")
+
+        with patch.object(DataWorker, "start", fail):
+            for i in range(count):
+                with pytest.raises(RuntimeError, match="start refused"):
+                    assembly.build_dispatcher(config, environ={}, components=frozenset({"control", "data"}))
+                assert all(t is not None and not t.is_alive() for t in threads)
+                coordination = assembly.open_service_coordination(config)
+                try:
+                    lease = coordination.control_lease.acquire(f"successor-{i}")
+                    assert lease is not None
+                    assert coordination.control_lease.release(f"successor-{i}")
+                finally:
+                    coordination.close()
+
+
+@pytest.mark.unit
+def test_inference_app_wires_serving_priority_listener_before_starting_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Standalone ``InferenceApp.build`` attaches ``ServingPriorityListener`` to the replica before starting the
+    worker."""
+    runtime = StubInferenceRuntime()
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(
+        service_apps, "deployment_objects", lambda cfg, env, *, runs_training: LiveObjects(runtime=runtime)
+    )
+    monkeypatch.setattr(service_apps, "build_artifact_backend", lambda _: repository)
+    captured: list[tuple[object, bool]] = []
+    original_replica = service_apps.deployment_replica
+
+    def recording_replica(*args, **kwargs):
+        on_starting = kwargs.get("on_starting")
+        started = (
+            isinstance(on_starting, service_apps.ServingPriorityListener) and on_starting.worker.thread is not None
+        )
+        captured.append((on_starting, started))
+        return original_replica(*args, **kwargs)
+
+    monkeypatch.setattr(service_apps, "deployment_replica", recording_replica)
+    prioritized: list[str] = []
+    monkeypatch.setattr(
+        service_apps.ServingWorker,
+        "prioritize_scenario",
+        lambda self, scenario: prioritized.append(scenario),
+    )
+    app = build_service_app("inference", settings(tmp_path), environ={})
+    try:
+        assert len(captured) == 1
+        listener, started_before_replica = captured[0]
+        assert not started_before_replica
+        assert isinstance(listener, service_apps.ServingPriorityListener)
+        assert listener.worker.thread is not None
+        listener.scenario_starting("late")
+        assert prioritized == ["late"]
+    finally:
+        asyncio.run(app.cleanup())

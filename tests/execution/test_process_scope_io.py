@@ -17,8 +17,11 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO
+from unittest.mock import patch
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.polling import wait_until, written_pid
 
 from reef.execution import processes
@@ -56,13 +59,32 @@ def pid_gone(pid: int) -> bool:
     if sys.platform == "linux":
         try:
             stat = Path(f"/proc/{pid}/stat").read_text()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # Reaping before open gives ENOENT. Reaping between open and read can give ESRCH.
             return True
         # Comm (field 2) may contain spaces or parentheses; state follows the final ')'.
         _, sep, rest = stat.rpartition(")")
         return bool(sep) and rest.lstrip().startswith("Z")
     state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     return not state or state.startswith("Z")
+
+
+@pytest.mark.property
+@given(st.integers(min_value=1, max_value=255))
+@example(errno.ENOENT)
+@example(errno.ESRCH)
+@example(errno.EACCES)
+def test_only_disappearance_during_a_proc_stat_read_counts_as_exit(number: int) -> None:
+    with (
+        patch.object(sys, "platform", "linux"),
+        patch.object(Path, "read_text", side_effect=OSError(number, "reading proc stat")),
+    ):
+        if number in (errno.ENOENT, errno.ESRCH):
+            assert pid_gone(os.getpid())
+        else:
+            with pytest.raises(OSError) as failure:
+                pid_gone(os.getpid())
+            assert failure.value.errno == number
 
 
 @pytest.mark.integration
@@ -485,3 +507,60 @@ def test_process_scope_run_raises_promptly_on_darwin_eperm_for_live_child(
         if pid_file.exists():
             with contextlib.suppress(ValueError, ChildProcessError, OSError):
                 os.waitpid(int(pid_file.read_text().strip()), 0)
+
+
+# Fixes: 5d4c9d623
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(
+    st.text(alphabet="aβ🙂\r\n\x00", min_size=1, max_size=9),
+    st.integers(257, 8193),
+    st.booleans(),
+)
+@example("a🙂\r\nb", 4095, True)
+@example("β\r", 257, False)
+def test_duplex_pipes_preserve_the_complete_input_while_draining_both_outputs(pattern, chunk_size, capture):
+    """The child fills stderr before reading stdin and returns its input in independently sized blocks."""
+    payload = pattern * (150_000 // len(pattern) + 1)
+    source = (
+        "import sys\n"
+        r"sys.stderr.buffer.write(b'line\r\n' * 30000 + b'\xff\r')"
+        "\n"
+        "sys.stderr.buffer.flush()\n"
+        "count = 0\n"
+        f"while chunk := sys.stdin.buffer.read({chunk_size}):\n"
+        "    sys.stdout.buffer.write(chunk)\n"
+        "    count += len(chunk)\n"
+        "print(count, file=sys.stderr)\n"
+    )
+    result = ProcessScope().run(
+        request(Path.cwd(), source, stdin_text=payload, capture_stdout=capture, timeout_seconds=30)
+    )
+    assert (result.reason, result.exit_code) == ("exited", 0)
+    assert result.stdout == (payload.replace("\r\n", "\n").replace("\r", "\n") if capture else "")
+    assert result.stderr == "line\n" * 30000 + f"\ufffd\n{len(payload.encode())}\n"
+
+
+# Fixes: 5d4c9d623
+@pytest.mark.property
+@given(st.integers(1, 512), st.integers(1, 512), st.integers(1, 1024))
+@example(8, 8, 10)
+def test_post_exit_budget_is_shared_across_pipes_and_deferred_bytes_remain_readable(left, right, budget):
+    with contextlib.ExitStack() as stack:
+        selector = stack.enter_context(selectors.DefaultSelector())
+        streams = []
+        for channel, payload in (("stdout", b"x" * left), ("stderr", b"y" * right)):
+            read_fd, write_fd = os.pipe()
+            stream = stack.enter_context(os.fdopen(read_fd, "rb", buffering=0))
+            stack.callback(os.close, write_fd)
+            os.set_blocking(read_fd, False)
+            selector.register(stream, selectors.EVENT_READ, channel)
+            assert os.write(write_fd, payload) == len(payload)
+            streams.append(stream)
+        out = []
+        err = []
+        _, _, count = drain_pipes(selector, *streams, out, err, timeout=0.05, byte_budget=budget)
+        assert count == min(left + right, budget)
+        assert sum(map(len, out + err)) == count
+        for stream, chunks, original in zip(streams, (out, err), (b"x" * left, b"y" * right), strict=True):
+            assert b"".join(chunks) + (stream.read() or b"") == original

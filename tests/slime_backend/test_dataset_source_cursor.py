@@ -11,9 +11,12 @@ import types
 from argparse import Namespace
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.rollout_state import RolloutCursorState, TaskJobSource
@@ -637,3 +640,36 @@ def test_dataset_source_load_state_dict_legacy_omission_preserves_active_cursor(
         assert reader.cursor_state is None
         assert reader.epoch_id == 9
         assert reader.sample_offset == 9
+
+
+# Fixes: 72432f462, 5b94174a2
+@pytest.mark.unit
+@settings(max_examples=24, deadline=None)
+@given(count=st.integers(1, 8), width=st.integers(1, 18), skip=st.integers(0, 4))
+@example(count=3, width=8, skip=1)
+@example(count=6, width=3, skip=0)
+def test_dataset_batches_must_tile_the_file_while_task_batches_wrap(count, width, skip):
+    with (
+        TemporaryDirectory() as directory,
+        pytest.MonkeyPatch.context() as patch,
+        load_dataset_source_module(patch) as module,
+    ):
+        root = Path(directory)
+        names = [f"q{i}" for i in range(count)]
+        # Slime owns tokenization and filtering. Reef admits the remaining usable prompts.
+        patch.setattr(module, "Dataset", lambda path, **kwargs: names)
+        source = module.ReefDatasetSource(make_args(root, rollout_batch_size=width))
+        if count % width:
+            with pytest.raises(ValueError, match="do not fill batches"):
+                source.load_dataset("prompts.jsonl")
+        else:
+            assert source.load_dataset("prompts.jsonl") == names
+        record = TaskJobSource(
+            "job", "token", tuple((name, str(root / name)) for name in names), HarborSettings(), str(root), 30.0, skip
+        )
+        (root / DATASET_FILE).write_text(json.dumps(record.to_record()))
+        groups = source.get_samples(width) + source.get_samples(width)
+        assert [[s.prompt for s in group] for group in groups] == [
+            [names[i % count]] * 2 for i in range(skip * width, (skip + 2) * width)
+        ]
+        assert [s.index for group in groups for s in group] == list(range(4 * width))

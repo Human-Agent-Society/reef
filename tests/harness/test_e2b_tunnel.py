@@ -1202,14 +1202,12 @@ def test_a_reply_that_the_relay_stops_reading_fails_and_frees_its_poller(monkeyp
     pump = TunnelPump(
         f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", LoopbackPort(gateway_server.server_port)
     )
-    caller = threading.Thread(
-        target=lambda: urllib.request.urlopen(
-            post(f"http://127.0.0.1:{local_server.server_port}/large", {}), timeout=10
-        ).read()
-    )
     try:
         pump.start(timeout=60)
-        caller.start()
+        with pytest.raises(urllib.error.HTTPError) as failed:
+            urllib.request.urlopen(post(f"http://127.0.0.1:{local_server.server_port}/large", {}), timeout=10)
+        with closing(failed.value):
+            assert failed.value.code == 502
         deadline = time.monotonic() + 60
         while (len(replies) < 2 or pump.active) and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -1220,7 +1218,6 @@ def test_a_reply_that_the_relay_stops_reading_fails_and_frees_its_poller(monkeyp
     finally:
         hold.set()
         pump.stop()
-        caller.join(10)
         for server in (local_server, tunnel_server, gateway_server):
             server.shutdown()
             server.server_close()

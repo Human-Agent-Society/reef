@@ -10,9 +10,12 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.component_trainers import HARNESS, WEIGHTS
 from tests.support.component_trainers import _dispatcher as two_trainer_dispatcher
 from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_jobs
@@ -369,8 +372,16 @@ def test_a_recipe_without_a_target_proposes_no_artifact(tmp_path: Path) -> None:
         dispatcher.close()
 
 
+# Fixes: 6851eadcf
 @pytest.mark.integration
-def test_an_evaluation_activates_no_artifact_that_a_round_imported(tmp_path: Path) -> None:
+@settings(max_examples=5, deadline=None)
+@given(st.integers(50, 100), st.booleans())
+def test_an_evaluation_activates_no_artifact_that_a_round_imported(percent, round_first):
+    with TemporaryDirectory() as directory:
+        compare_evaluations(Path(directory), percent / 100, round_first)
+
+
+def compare_evaluations(tmp_path: Path, score: float, round_first: bool) -> None:
     dispatcher = pi_dispatcher(tmp_path)
     # A rule that reads scores needs the evaluation of each new artifact.
     dispatcher.settings.set_evaluation_and_activation(
@@ -401,10 +412,10 @@ def test_an_evaluation_activates_no_artifact_that_a_round_imported(tmp_path: Pat
         passed = PolicyEvaluation(
             harness=PolicyHarness("pi"),
             model=PolicyModel("served"),
-            scores=RolloutScores.by_task(["task-1"], [RolloutScore(1.0)]),
+            scores=RolloutScores.by_task(["task-1"], [RolloutScore(score)]),
         )
         activates = {}
-        for artifact_id in (of_round, of_person):
+        for artifact_id in (of_round, of_person) if round_first else (of_person, of_round):
             request = ArtifactEvaluationRequest(artifact_id, "harness", model="served")
             with dispatcher.lifecycle.access.locked("s") as current:
                 current.store.evaluations.create(

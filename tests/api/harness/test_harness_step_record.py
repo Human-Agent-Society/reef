@@ -415,6 +415,45 @@ def test_run_task_keeps_the_trajectory_before_the_root_is_removed(tmp_path: Path
     assert (taken / "session.jsonl").read_text() == "earlier record\n"
 
 
+def test_run_task_skips_keep_dir_when_process_scope_is_closed(tmp_path: Path) -> None:
+    import threading
+
+    from tests.support.polling import wait_until
+
+    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+
+    ready = tmp_path / "ready"
+    binary = tmp_path / "slow-pi"
+    binary.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, time\n"
+        "session = pathlib.Path(os.environ['PI_CODING_AGENT_SESSION_DIR'])\n"
+        "session.mkdir(parents=True, exist_ok=True)\n"
+        "(session / 'session.jsonl').write_text(json.dumps({'type': 'agent_end'}) + '\\n')\n"
+        f"pathlib.Path({str(ready)!r}).write_text('ready')\n"
+        "time.sleep(15)\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    descriptor = get_adapter("pi")
+    files = render_tree(HarnessTree({"rules.md": "keep me\n"}), descriptor, MODEL.config_overlays(descriptor))
+    keep = tmp_path / "cancelled-record"
+    scope = ProcessScope()
+    stopper = threading.Thread(
+        target=lambda: (wait_until(ready.is_file, timeout_seconds=5.0), scope.request_stop()),
+        daemon=True,
+    )
+    stopper.start()
+    token = CURRENT_PROCESS_SCOPE.set(scope)
+    try:
+        with pytest.raises(TaskRunError):
+            run_task(descriptor, files, "task", binary=str(binary), keep_dir=keep)
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+        stopper.join(timeout=5.0)
+    assert not keep.exists()
+
+
 # -- what the checks never saw, the raw request seam, and the run record ------------------------
 
 

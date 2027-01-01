@@ -6,10 +6,10 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import time
 import tomllib
 from contextlib import closing
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,6 +20,7 @@ from tests.support.round_machines import Machine, MachineExecutor
 from tests.support.serving import serve_payload
 
 from reef.control.recipe.rounds import worker as round_worker
+from reef.control.recipe.rounds.loop import TOKEN_GRACE_SECONDS
 from reef.control.recipe.rounds.worker import RoundTrialWorker, pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential, round_token_for
@@ -55,14 +56,14 @@ carry: [/work/notes]
 
 
 def source(tmp_path: Path, manifest: bytes = MANIFEST) -> tuple[DirectorySources, str]:
-    data = tar_gz(
-        {
-            "recipe.yml": manifest,
-            "environment/Dockerfile": b"FROM python:3.12-slim\n",
-            "src/run.sh": b"#!/bin/bash\n",
-            "tests/test.sh": b"#!/bin/bash\n",
-        }
-    )
+    files = {
+        "recipe.yml": manifest,
+        "environment/Dockerfile": b"FROM python:3.12-slim\n",
+        "src/run.sh": b"#!/bin/bash\n",
+    }
+    if b"tests:" in manifest:
+        files["tests/test.sh"] = b"#!/bin/bash\n"
+    data = tar_gz(files)
     sources = DirectorySources(tmp_path / "sources")
     sources.put(source_digest(data), data)
     return sources, source_digest(data)
@@ -119,6 +120,8 @@ def test_a_round_runs_with_its_context_tokens_secrets_and_carried_files(tmp_path
         check = RoundCheckResult("M1", "better", reward=0.9, metrics={"score": 0.9})
         return RoundTrial(jobs_path, None, check, {PurePosixPath("/work/notes"): left})
 
+    now = 1_700_000_000.0
+    monkeypatch.setattr(round_worker, "time", SimpleNamespace(time=lambda: now))
     monkeypatch.setattr(round_machine, "run_round_trial", fake_trial)
     work = work_of(digest, pack_carry({PurePosixPath("/work/notes"): notes}))
     result = worker(tmp_path, sources).run_round("s", work)
@@ -142,8 +145,9 @@ def test_a_round_runs_with_its_context_tokens_secrets_and_carried_files(tmp_path
     ]
     assert seen["tests_context"]["history"][0]["metrics"] == {"score": 0.5}
     assert seen["src_context"]["config"] == {"lr": 1e-5} and seen["src_context"]["attempt"] == 2
+    expires_at = int(now + 600 + 300 + TOKEN_GRACE_SECONDS)
     expected = {
-        phase: round_token_for(TOKEN, RoundCredential("s", "a" * 32, 1, 2, phase, 2_000_000_000))
+        phase: round_token_for(TOKEN, RoundCredential("s", "a" * 32, 1, 2, phase, expires_at))
         for phase in ("src", "tests")
     }
     assert (seen["tokens"].src, seen["tokens"].tests) == (expected["src"], expected["tests"])
@@ -191,9 +195,6 @@ def test_a_round_that_cannot_run_answers_why(tmp_path: Path, monkeypatch) -> Non
     assert "reef.recipe-api-url" in worker(tmp_path, sources, url=None).run_round("s", work_of(digest)).error
     no_secret = HostTrials("harbor", environment="docker", environ={})
     assert "HF_TOKEN" in worker(tmp_path, sources, trials=no_secret).run_round("s", work_of(digest)).error
-
-    expired = RoundWork("a" * 32, 1, 2, digest, {}, None, None, (), None, int(time.time()) + 60)
-    assert "tokens expire" in worker(tmp_path, sources).run_round("s", expired).error
 
     def failed_src(task, manifest, tokens, jobs_path, **_):
         return RoundTrial(jobs_path, "exit 3: Traceback", None, {})
@@ -272,13 +273,50 @@ def test_a_round_answers_what_its_scripts_printed_without_tokens_and_secrets(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("queued_expires_at", "has_tests"),
+    [(1, True), (1_700_000_060, True), (1, False)],
+    ids=["already-expired-with-tests", "near-expiry-with-tests", "already-expired-src-only"],
+)
+def test_a_round_that_waited_past_its_queued_expiry_runs_with_fresh_tokens(
+    tmp_path: Path, monkeypatch, queued_expires_at: int, has_tests: bool
+) -> None:
+    manifest = MANIFEST if has_tests else MANIFEST.replace(b"tests: {entry: tests/test.sh, timeout_sec: 300}\n", b"")
+    sources, digest = source(tmp_path, manifest)
+    now = 1_700_000_000.0
+    monkeypatch.setattr(round_worker, "time", SimpleNamespace(time=lambda: now))
+    seen: dict[str, Any] = {}
+
+    def fake_trial(task, manifest, tokens, jobs_path, **_):
+        seen["tokens"] = tokens
+        return RoundTrial(jobs_path, None, RoundCheckResult(None, "none") if has_tests else None, {})
+
+    monkeypatch.setattr(round_machine, "run_round_trial", fake_trial)
+    waited = RoundWork("a" * 32, 1, 2, digest, {}, None, None, (), None, queued_expires_at)
+    result = worker(tmp_path, sources).run_round("s", waited)
+
+    assert result.error is None
+    expected_expiry = int(now + 600 + (300 if has_tests else 0) + TOKEN_GRACE_SECONDS)
+    expected = {
+        phase: round_token_for(
+            TOKEN, RoundCredential("s", waited.run_id, waited.round, waited.attempt, phase, expected_expiry)
+        )
+        for phase in ("src", "tests")
+    }
+    assert (seen["tokens"].src, seen["tokens"].tests) == (expected["src"], expected["tests"])
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("ending", ["harbor failed", "too long", "copy failed", "stopped"])
 def test_a_failed_harbor_run_in_a_sandbox_of_its_own_answers_what_its_scripts_printed(
-    tmp_path: Path, ending: str
+    tmp_path: Path, monkeypatch, ending: str
 ) -> None:
     sources, digest = source(tmp_path, MANIFEST.replace(b", secrets: [HF_TOKEN]", b""))
     work = work_of(digest)
-    token = round_token_for(TOKEN, RoundCredential("s", work.run_id, work.round, work.attempt, "src", work.expires_at))
+    now = 1_700_000_000.0
+    monkeypatch.setattr(round_worker, "time", SimpleNamespace(time=lambda: now))
+    expires_at = int(now + 600 + 300 + TOKEN_GRACE_SECONDS)
+    token = round_token_for(TOKEN, RoundCredential("s", work.run_id, work.round, work.attempt, "src", expires_at))
     machine = Machine(left={str(SRC_OUTPUT_FILE): f"step 1 {token}\n", str(TESTS_OUTPUT_FILE): "test 1\n"})
     machine.answers["harbor run"] = (
         ProgramTimeoutError("slow") if ending == "too long" else ProcessOutcome(1, "", f"Traceback {token}")

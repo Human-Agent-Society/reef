@@ -39,6 +39,8 @@ from reef.storage.sql.tables import ScopedTable, batches
 #: The ``Connection.info`` flag marking a transaction that deleted or purged rows in ``data_item`` or
 #: ``data_deleted_item``.
 DELETED_ROWS_INFO_KEY = "reef_deleted_rows"
+#: The ``Connection.info`` flag marking a transaction that inserted, purged, or restored rows in ``data_deleted_item``.
+INACTIVE_ROWS_INFO_KEY = "reef_inactive_rows_changed"
 
 
 class ItemText(NamedTuple):
@@ -136,6 +138,7 @@ class SQLDataDatabase(ABC):
         self.segments = segments
         self.delete_generation_lock = Lock()
         self.delete_generation = 0
+        self.inactive_generation = 0
         self.private_job_directory: Path | None = None
         if job_directories is not None:
             self.job_directory_store = job_directories
@@ -149,17 +152,32 @@ class SQLDataDatabase(ABC):
         """Record that ``connection`` deleted or purged rows so ``delete_generation`` advances once it commits."""
         connection.info[DELETED_ROWS_INFO_KEY] = True
 
+    def mark_inactive_change(self, connection: Connection) -> None:
+        """Record that ``connection`` changed ``data_deleted_item`` so both generation counters advance on commit."""
+        connection.info[DELETED_ROWS_INFO_KEY] = True
+        connection.info[INACTIVE_ROWS_INFO_KEY] = True
+
+    def mutation_generations(self) -> tuple[int, int]:
+        """Return ``(delete_generation, inactive_generation)`` read atomically under ``delete_generation_lock``."""
+        with self.delete_generation_lock:
+            return self.delete_generation, self.inactive_generation
+
     def finish_delete_mark(self, connection: Connection, *, committed: bool) -> None:
-        """Clear the pending delete marker on ``connection`` and advance ``delete_generation`` when it committed.
+        """Clear pending mutation markers on ``connection`` and advance generations when it committed.
 
         Skip ``connection.info`` when ``connection.invalidated`` is true, because reading ``info`` on an invalidated
         connection checks out a new pooled connection and an invalidated connection did not commit.
         """
         if connection.invalidated:
             return
-        if connection.info.pop(DELETED_ROWS_INFO_KEY, False) and committed:
+        deleted = connection.info.pop(DELETED_ROWS_INFO_KEY, False)
+        inactive_changed = connection.info.pop(INACTIVE_ROWS_INFO_KEY, False)
+        if committed and (deleted or inactive_changed):
             with self.delete_generation_lock:
-                self.delete_generation += 1
+                if deleted:
+                    self.delete_generation += 1
+                if inactive_changed:
+                    self.inactive_generation += 1
 
     @property
     def in_memory(self) -> bool:
@@ -246,6 +264,10 @@ class SQLDataDatabase(ABC):
     def is_inference(self) -> ColumnElement[bool]:
         """The condition that an item row is a record item of the source ``inference``, which ``RecordRetention.prune``
         counts and deletes (``item_is_inference``)."""
+
+    @abstractmethod
+    def item_content_bytes(self) -> ColumnElement[int]:
+        """The UTF-8 size of inline item content, or NULL when the row has no inline content."""
 
     @contextmanager
     def pack_lock(self, owner: str) -> Iterator[bool]:

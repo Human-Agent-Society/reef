@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import errno
+import importlib.util
 import io
 import itertools
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -46,20 +49,21 @@ from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
-from reef.core.training_jobs import JobStatus
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.work.jobs import JobPayload
 from reef.core.work.queue import NewWork
-from reef.core.work.training import JOBS_QUEUE, job_kind
+from reef.core.work.training import JOB_KIND_CONTRACT, JOBS_QUEUE, job_kind
 from reef.execution.workers import ItemDeferredError
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
+from reef.storage.data.job_data import LocalJobData
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train import local_jobs
 from reef.train.component import JobFailedWithMetricsError
-from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE
+from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, JobPublicationError
 from reef.train.service.worker import TrainingJobWorker
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
@@ -71,7 +75,16 @@ from reef.train.slime_backend.arguments import (
     slime_arguments,
     with_reference_model,
 )
-from reef.train.slime_backend.checkpoints import SlimeStart
+from reef.train.slime_backend.checkpoints import (
+    PUBLISHED_START,
+    ROOT_ID_FILE,
+    SlimeRound,
+    SlimeStart,
+    ensure_root_id,
+    resolve_published_start,
+    write_published_start,
+    write_rollout_start,
+)
 from reef.train.slime_backend.component import (
     ARCHIVED_SCENARIO_ROOTS,
     DRIVER_LOCK_FILE,
@@ -92,6 +105,7 @@ from reef.train.slime_backend.jobs import (
     ROLE_CONFIG_FILE,
     ROLLOUT_FILE,
     UNRELEASED_DRIVER_FILE,
+    continued_rollout_id,
     objective_loss_family,
 )
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
@@ -3102,8 +3116,13 @@ def test_a_serving_session_starts_and_ends_with_only_the_lock_of_the_drivers(ste
     assert stepped.take_driver_lock(lock_file) is not None and not session.exists()
     os.close(lock_file)
     monkeypatch.setattr(slime_runner, "serving_session", lambda args: "rollout:abc")
+    monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: "digest-fixed")
     lease = slime_runner.serving_record(types.SimpleNamespace(), stepped.root)
-    assert read_json(session) == {"session": "rollout:abc", "lease": lease}
+    assert read_json(session) == {
+        "session": "rollout:abc",
+        "lease": lease,
+        "config_digest": "digest-fixed",
+    }
 
     stepped.close()
     assert not session.exists() and [event for _, event in driver_events(stepped)] == ["disposed"]
@@ -4787,6 +4806,288 @@ def test_a_refusal_during_a_failed_preparation_is_the_result_of_the_job(stepped,
     assert status.metrics == refusal["metrics"]
 
 
+def write_slime_stub_dir(directory: Path) -> Path:
+    """Write minimal fallback stub modules for missing optional Slime dependencies into ``directory``."""
+    files = {
+        "wandb": {"wandb.py": ""},
+        "sglang": {
+            "sglang/__init__.py": "",
+            "sglang/srt/__init__.py": "",
+            "sglang/srt/server_args.py": "class ServerArgs:\n    pass\n",
+        },
+        "sglang_router": {
+            "sglang_router/__init__.py": "",
+            "sglang_router/launch_router.py": "class RouterArgs:\n    pass\n",
+        },
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    for package, modules in files.items():
+        spec = importlib.util.find_spec(package)
+        # Earlier tests call install_slime_parser_stubs(), which leaves ModuleSpec(name, loader=None) in sys.modules
+        # with no submodule_search_locations; child processes do not inherit those in-memory stubs.
+        if spec is not None and (spec.loader is not None or spec.submodule_search_locations is not None):
+            continue
+        for rel_path, content in modules.items():
+            path = directory / rel_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+    return directory
+
+
+COLOCATED_CANCEL_DRIVER = r"""
+import os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+import ray
+
+from slime.ray.placement_group import RolloutStartup
+from slime.ray.rollout import RolloutManager
+from slime.ray.training_recovery import RECOVERY_NAMESPACE
+from reef.train.slime_backend import driver, runner as slime_runner
+from reef.train.slime_backend.dataset import save_root
+from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
+from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
+from reef.train.slime_backend.rollout_group import SERVING_FILE, SlimeRolloutGroup
+from reef.train.slime_backend.runner import SlimeJobRunner
+
+SlimeJobRunner.start_jobs = lambda self: None
+root = Path(sys.argv[1]).parent.parent
+colocated = @COLOCATED@
+namespace = @NAMESPACE@
+session = f"rollout:{namespace}"
+
+def generate_rollout(args, rollout_id, data_source, evaluation=False):
+    if (root / "generating").exists():
+        raise RuntimeError("the next job reached its rollout")
+    (root / "generating").touch()
+    time.sleep(600)
+
+class Manager(RolloutManager.__ray_metadata__.modified_class):
+    def __init__(self, serving):
+        self.args = SimpleNamespace(
+            rollout_batch_size=1,
+            load_debug_rollout_data=None,
+            rollout_data_transport="ray",
+            ci_test=False,
+            use_fault_tolerance=False,
+        )
+        self.serving, self.recovery, self.servers, self.data_source = serving, None, {}, [0, 1]
+        self.batch_builder, self.generate_rollout = SimpleNamespace(), generate_rollout
+        self._recovery_admission_was_paused = self.weight_version = None
+
+class Serving:
+    def health_monitoring_pause(self):
+        pass
+
+    def health_monitoring_resume(self):
+        return {}
+
+    def detach_training(self, job_id, timeout=None):
+        pass
+
+    def dispose(self, timeout=None):
+        count_file = root / "disposed_count"
+        count = int(count_file.read_text()) if count_file.exists() else 0
+        count_file.write_text(str(count + 1))
+
+class TrainGroup:
+    train_parallel_config = {"dp_size": 1}
+
+    def set_rollout_manager(self, rollout_manager):
+        pass
+
+    def update_weights(self):
+        pass
+
+    def async_train(self, rollout_id, rollout_data_ref, external_data=None):
+        return [{"train/loss": 0.5}]
+
+    def async_pop_metrics(self):
+        return [{}]
+
+    def save_model(self, rollout_id, force_sync=False):
+        pass
+
+    def release(self):
+        pass
+
+class Workers:
+    is_released, runner = True, None
+
+    def start(self, settings, job, directory, *, serving):
+        self.is_released = False
+        ray.init(
+            address="@ADDRESS@",
+            namespace=namespace,
+            log_to_driver=False,
+            runtime_env={"env_vars": {"PYTHONPATH": os.environ["PYTHONPATH"]}},
+        )
+        slime_runner.serving_session = lambda args: session
+        slime_runner.retire_lease = lambda lease, nodes: None
+        serving_file = root / SERVING_FILE
+        lease = slime_runner.serving_record(SimpleNamespace(), root)
+        options = dict(num_cpus=0, num_gpus=0, namespace=RECOVERY_NAMESPACE, lifetime="detached", get_if_exists=True)
+        owner = ray.remote(Serving).options(name=f"{session}:serving", **options).remote()
+        manager = ray.remote(Manager).options(name=session, **options).remote(owner)
+        startup = RolloutStartup(SimpleNamespace(rollout_cleanup_timeout=60), manager=manager, serving=owner)
+        group = SlimeRolloutGroup(
+            startup,
+            colocated=colocated,
+            router_url="http://unused",
+            serving_file=serving_file,
+            lease=lease,
+        )
+        scenario_root = save_root([a for a in settings.arguments if a.startswith("--save-hf=")][-1].split("=", 1)[1])
+        source = scenario_root / "source-hf"
+        source.mkdir(parents=True, exist_ok=True)
+        args = SlimeArguments(
+            loss_family="slime",
+            loss_type="policy_loss",
+            advantage_estimator="grpo",
+            rewards_normalization=True,
+            n_samples_per_prompt=2,
+            rollout_batch_size=1,
+            over_sampling_batch_size=None,
+            group_rm=False,
+            reward_key=None,
+            custom_generate_function_path=None,
+            data_source_path=None,
+            rollout_function_path="slime.rollout.sglang_rollout.generate_rollout",
+            partial_rollout=False,
+            dynamic_sampling_filter_path=None,
+            rollout_top_p=1.0,
+            use_rollout_routing_replay=False,
+            use_score_centering=False,
+            compute_advantages_and_returns=False,
+            use_rollout_logprobs=False,
+            custom_rollout_data_keys=("producing_artifact_ids",),
+            reef_rollout_tensor_dtypes={},
+            reef_external_batch_keys=(),
+            reef_rollout_log_skip_keys=(),
+            score_centering=False,
+            global_batch_size=1,
+            num_steps_per_rollout=1,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            hf_checkpoint=str(scenario_root / "model"),
+            megatron_lora_rank=0,
+            megatron_lora_alpha=8,
+            megatron_lora_target_modules=None,
+            save_hf=str(scenario_root / "hf" / "{rollout_id}"),
+            save=str(scenario_root / "megatron"),
+            load=None,
+            megatron_to_hf_mode="raw",
+            ref_load=None,
+            start_rollout_id=0,
+            use_critic=False,
+            critic_save=None,
+            critic_save_interval=1,
+            critic_steps_per_actor=None,
+            num_critic_only_steps=0,
+            decoupled_lr=None,
+            megatron_config_path=None,
+            no_load_optim=False,
+        )
+        storage = CheckpointStorage(
+            RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0),
+            hf_template=args.save_hf,
+            megatron_root=scenario_root / "megatron",
+            critic_root=None,
+            source_hf=source,
+            measure=lambda path: 1,
+            disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
+            critic_save_interval=1,
+            saves_optimizer=True,
+        )
+        processor = TrainingBatchProcessor(
+            SlimeArguments(custom_rollout_data_keys=(), reef_rollout_tensor_dtypes={}, use_dynamic_batch_size=True),
+            {"dp_size": 1, "vpp_size": 1},
+        )
+        self.runner = SlimeJobRunner(
+            args,
+            TrainGroup(),
+            None,
+            batch_processor=processor,
+            storage=storage,
+            lora=False,
+            loss_family="slime",
+            rollout_group=group,
+        )
+        return self.runner
+
+    def close(self):
+        if self.runner is not None and not self.is_released:
+            self.runner.close()
+            ray.shutdown()
+            self.is_released = True
+
+driver.SlimeWorkers = Workers
+driver.main()
+"""
+
+
+@pytest.mark.parametrize("colocated", [False, True], ids=["separate", "colocated"])
+def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(tmp_path, monkeypatch, colocated) -> None:
+    ray = pytest.importorskip("ray")
+    pytest.importorskip("slime")
+    stub_dir = write_slime_stub_dir(tmp_path / "slime-stubs")
+    existing_pythonpath = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([*existing_pythonpath, str(stub_dir)]))
+    stub_slime_parser(tmp_path, monkeypatch)
+    namespace = f"slime-cancel-{colocated}"
+    address = ray.init(num_cpus=2, include_dashboard=False, object_store_memory=80_000_000).address_info["address"]
+    arguments = (*SETTINGS.arguments, f"--save={tmp_path}/megatron", f"--save-hf={tmp_path}/hf/{{rollout_id}}")
+    component = ScriptedComponent(replace(SETTINGS, arguments=arguments))
+    component.script = (
+        COLOCATED_CANCEL_DRIVER.replace("@COLOCATED@", str(colocated))
+        .replace("@NAMESPACE@", repr(namespace))
+        .replace("@ADDRESS@", address)
+    )
+    (tmp_path / "prompts.jsonl").write_text(json.dumps({"prompt": "p"}) + "\n")
+    parameters = {"objective": "slime_dataset", "dataset": {"path": str(tmp_path / "prompts.jsonl")}}
+
+    def dataset_job(job_id: str, scenario: str):
+        data = job_data_ref(JobData("empty", ()))
+        return replace(sft_job(component, job_id), data=data, parameters=parameters, scenario=scenario)
+
+    try:
+        component.submit(dataset_job("job-0", "math"))
+        deadline = time.monotonic() + 60
+        component.start_jobs()
+        while not (component.root / "generating").exists():
+            status = component.status("job-0")
+            if status.state != "running" or time.monotonic() >= deadline:
+                log_path = component.job_directory("job-0") / "driver.log"
+                detail = log_path.read_text()[-3000:] if log_path.exists() else (status.error or "no driver.log")
+                raise AssertionError(f"job-0 did not reach generation ({status.state}): {detail}")
+            time.sleep(0.1)
+        started = time.monotonic()
+        component.cancel("job-0")
+        component.submit(dataset_job("job-1", "math"))
+        while (status := component.status("job-1")).state == "running":
+            assert time.monotonic() < started + 45
+            time.sleep(0.1)
+        assert component.release_failure is None
+        assert not (component.root / UNRELEASED_DRIVER_FILE).exists()
+        assert "the next job reached its rollout" in (status.error or "")
+        if colocated:
+            assert (component.root / "disposed_count").read_text() == "1"
+        else:
+            assert not (component.root / "disposed_count").exists()
+
+        component.submit(dataset_job("job-2", "code"))
+        while (code_status := component.status("job-2")).state == "running":
+            assert time.monotonic() < started + 45
+            time.sleep(0.1)
+        assert component.release_failure is None
+        assert "the next job reached its rollout" in (code_status.error or "")
+    finally:
+        component.release_failure = None
+        component.close()
+        ray.shutdown()
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("hf_complete", [False, True])
 def test_submit_defers_stale_tracker_only_for_terminal_pending_intent_and_cleans_on_launch(
@@ -5067,3 +5368,989 @@ def test_restarted_component_preflight_preserves_pending_save_until_worker_relea
     assert not actor0.exists()
     assert not pending_file.exists()
     assert latest_megatron_iteration(actor0.parent) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("order", ["both services run before the job comes", "the second starts after the job came"])
+def test_a_second_training_worker_continues_a_job_that_stopped_on_the_first(tmp_path, parsed, order) -> None:
+    resuming_driver = """
+import os, signal, sys, time, types
+from pathlib import Path
+from reef.storage.durable_files import write_json
+from reef.train.local_jobs import saved_checkpoints
+from reef.train.slime_backend.checkpoints import SlimeRound, SlimeStart, write_rollout_start
+from reef.train.slime_backend.dataset import save_root
+
+class Runner:
+    def __init__(self, settings, job, directory):
+        paths = dict(a[2:].split("=", 1) for a in settings.arguments if a.startswith("--save"))
+        self.root = directory.parent.parent
+        self.save_hf = paths["save-hf"]
+        self.starts = save_root(self.save_hf) / "reef-starts"
+        self.megatron = Path(paths["save"])
+        self.events = self.root / "driver-events"
+        signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(70))
+        self.record("start")
+
+    def record(self, event):
+        with open(self.events, "a") as events:
+            events.write(f"{os.getpid()} {event}\\n")
+
+    def save_step(self, directory, existing, rollout_id, step):
+        hf_dir = Path(self.save_hf.format(rollout_id=rollout_id))
+        hf_dir.mkdir(parents=True, exist_ok=True)
+        (self.megatron / f"iter_{rollout_id:07d}").mkdir(parents=True, exist_ok=True)
+        (self.megatron / "latest_checkpointed_iteration.txt").write_text(str(rollout_id))
+        start_dir, artifact_dir = write_rollout_start(
+            self.starts,
+            hf_dir,
+            SlimeRound(rollout_id, step, None, None, None, {}),
+            None,
+            lora=False,
+            component_root=self.root,
+        )
+        entries = [
+            {
+                "step": saved.step,
+                "path": saved.path,
+                "artifact_path": saved.artifact_path,
+                "metrics": dict(saved.metrics),
+                "directory": str(directory),
+            }
+            for saved in existing
+        ]
+        entries.append(
+            {
+                "step": step,
+                "path": str(start_dir),
+                "artifact_path": str(artifact_dir),
+                "metrics": {},
+                "directory": str(directory),
+            }
+        )
+        write_json(directory / "checkpoints.json", {"checkpoints": entries})
+
+    def run(self, job, directory):
+        self.record(f"train {job.job_id}")
+        existing = saved_checkpoints(directory)
+        if existing:
+            loaded_step = existing[-1].step
+            loaded_rollout = SlimeStart.read(Path(existing[-1].path)).rollout_id
+            if loaded_step != 1 or loaded_rollout != 0:
+                raise RuntimeError(f"unexpected saved checkpoint: step={loaded_step}, rollout={loaded_rollout}")
+            self.record(f"resumed step {loaded_step} rollout {loaded_rollout}")
+            rollout_id, step = loaded_rollout + 1, loaded_step + 1
+            self.save_step(directory, existing, rollout_id, step)
+            return {"rollout_id": rollout_id}
+        write_json(directory / "rollout.json", {"rollout_id": 0, "step": 1})
+        self.save_step(directory, (), 0, 1)
+        self.record("saved step 1")
+        while Path("hanging").exists():
+            time.sleep(0.01)
+        return {"rollout_id": 0}
+
+    def close(self):
+        self.record("close")
+
+class SlimeWorkers:
+    is_released, has_closed, runner = True, False, None
+
+    def start(self, settings, job, directory, *, serving):
+        self.is_released = False
+        self.runner = Runner(settings, job, directory)
+        return self.runner
+
+    def close(self):
+        if not self.has_closed:
+            self.has_closed = True
+            if self.runner is not None:
+                self.runner.close()
+            self.is_released = True
+
+runner_mod = types.ModuleType("reef.train.slime_backend.runner")
+runner_mod.SlimeWorkers = SlimeWorkers
+sys.modules[runner_mod.__name__] = runner_mod
+from reef.train.slime_backend import driver
+
+driver.main()
+"""
+    queue = memory_coordination(lease_seconds=30).work_queue
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
+    (tmp_path / "root-snapshot").mkdir()
+    backends("s").register(Artifact.local(tmp_path / "root-snapshot"), metadata={})
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks"))
+    checks = DeploymentChecks(ScenarioComponents())
+    services: dict[str, TrainingJobWorker] = {}
+
+    def start_service(name: str) -> ScriptedComponent:
+        component = ScriptedComponent(SETTINGS)
+        component.script = resuming_driver
+        worker = TrainingJobWorker(
+            component, queue, data_store, backends, checks=checks, worker_id=name, poll_seconds=0.05
+        )
+        services[name] = worker
+        worker.start()
+        return component
+
+    def item():
+        return queue.read(JOBS_QUEUE, "job-0")
+
+    component = start_service("a")
+    if order.startswith("both"):
+        start_service("b")
+    hanging = component.job_directory("job-0") / "hanging"
+    hanging.parent.mkdir()
+    hanging.touch()
+    try:
+        queue.append(NewWork(JOBS_QUEUE, "job-0", "s", job_kind("slime"), JobPayload.of(sft_job(component)).to_json()))
+        events = component.root / "driver-events"
+        wait_until(lambda: events.exists() and "saved step 1" in events.read_text(), timeout_seconds=20)
+        first = item().worker_id
+        assert first in services
+        if "b" not in services:
+            start_service("b")
+        second = next(name for name in services if name != first)
+        services[first].stop()
+        hanging.unlink()
+        wait_until(lambda: item().worker_id == second or item().final, timeout_seconds=20)
+        wait_until(lambda: item().state == "finished", timeout_seconds=20)
+        assert services[second].component.status("job-0").state == "finished"
+        assert [entry.checkpoint.step for entry in JOB_KIND_CONTRACT.progress_of(item())] == [1, 2]
+        assert [event for _, event in driver_events(component)] == [
+            "start",
+            "train job-0",
+            "saved step 1",
+            "close",
+            "start",
+            "train job-0",
+            "resumed step 1 rollout 0",
+        ]
+    finally:
+        hanging.unlink(missing_ok=True)
+        for service in services.values():
+            service.stop()
+
+
+@pytest.mark.unit
+def test_adopted_slime_job_publishes_data_and_start_to_job_json_under_driver_lock(tmp_path, parsed) -> None:
+    reading_driver = """
+import sys
+from pathlib import Path
+from reef.storage.durable_files import write_json
+from reef.train.slime_backend.driver import read_job
+directory = Path(sys.argv[1])
+job = read_job(directory)
+write_json(directory / "driver-result.json", {"metrics": {
+    "data_path": str(job.data.path),
+    "task_paths": [str(path) for path in job.data.task_paths],
+    "start": job.start,
+}})
+"""
+    component = ScriptedComponent(SETTINGS)
+    component.script = reading_driver
+    directory = component.job_directory("job-0")
+    base_job = replace(
+        sft_job(component),
+        request_id="req-9",
+        component="policy",
+        previous_job_id="prev-8",
+        train_from_artifact_id="art-7",
+        model="org/slime-model",
+    )
+    host_a_data = tmp_path / "host-a-data"
+    host_a_start = str(tmp_path / "host-a-root" / "reef-starts" / "rollout_0")
+    write_json(
+        directory / JOB_FILE,
+        {
+            "scenario": base_job.scenario,
+            "start": host_a_start,
+            "data": {**base_job.data.to_dict(), "path": str(host_a_data), "task_paths": [str(tmp_path / "a-task")]},
+            "parameters": dict(base_job.parameters),
+            "request_id": base_job.request_id,
+            "component": base_job.component,
+            "previous_job_id": base_job.previous_job_id,
+            "train_from_artifact_id": base_job.train_from_artifact_id,
+            "model": base_job.model,
+        },
+    )
+
+    host_b_data = tmp_path / "host-b-data"
+    host_b_tasks = (tmp_path / "b-task",)
+    host_b_start = component.base_start
+    held_lock = slime_component.locked_file(component.root / DRIVER_LOCK_FILE)
+    assert held_lock is not None
+    component.start_jobs(resume_existing=False)
+    try:
+        component.submit(
+            replace(
+                base_job,
+                start=host_b_start,
+                data=replace(base_job.data, reader=LocalJobData(host_b_data, host_b_tasks)),
+            )
+        )
+        wait_until(lambda: component.driver_request is not None, timeout_seconds=20)
+        # While another process holds DRIVER_LOCK_FILE, job.json stays at host A's paths.
+        before = read_json(directory / JOB_FILE)
+        assert before is not None
+        assert before["start"] == host_a_start
+        assert before["data"]["path"] == str(host_a_data)
+        assert before["data"]["task_paths"] == [str(tmp_path / "a-task")]
+
+        os.close(held_lock)
+        held_lock = None
+        status = finished(component, "job-0")
+        assert status.state == "finished", status.error
+        assert status.metrics == {
+            "data_path": str(host_b_data),
+            "task_paths": [str(path) for path in host_b_tasks],
+            "start": host_b_start,
+            "driver_started": 1,
+        }
+        after = read_json(directory / JOB_FILE)
+        assert after is not None
+        assert after["start"] == host_b_start
+        assert after["data"]["path"] == str(host_b_data)
+        assert after["data"]["task_paths"] == [str(path) for path in host_b_tasks]
+        assert after["request_id"] == "req-9"
+        assert after["component"] == "policy"
+        assert after["previous_job_id"] == "prev-8"
+        assert after["train_from_artifact_id"] == "art-7"
+        assert after["model"] == "org/slime-model"
+    finally:
+        if held_lock is not None:
+            os.close(held_lock)
+        component.close()
+
+
+@pytest.mark.unit
+def test_slime_fresh_job_keeps_its_own_paths_if_job_json_changes_while_waiting_for_driver_lock(
+    tmp_path, parsed
+) -> None:
+    reading_driver = """
+import sys
+from pathlib import Path
+from reef.storage.durable_files import write_json
+from reef.train.slime_backend.driver import read_job
+directory = Path(sys.argv[1])
+job = read_job(directory)
+write_json(directory / "driver-result.json", {"metrics": {
+    "data_path": str(job.data.path),
+    "task_paths": [str(path) for path in job.data.task_paths],
+    "start": job.start,
+}})
+"""
+    component = ScriptedComponent(SETTINGS)
+    component.script = reading_driver
+    directory = component.job_directory("job-0")
+    base_job = sft_job(component)
+    host_a_data = tmp_path / "host-a-data"
+    host_a_tasks = (tmp_path / "a-task",)
+    host_a_start = str(tmp_path / "host-a-root" / "reef-starts" / "rollout_0")
+    host_b_data = tmp_path / "host-b-data"
+    host_b_tasks = (tmp_path / "b-task",)
+    host_b_start = component.base_start
+    held_lock = slime_component.locked_file(component.root / DRIVER_LOCK_FILE)
+    assert held_lock is not None
+    component.start_jobs(resume_existing=False)
+    try:
+        component.submit(
+            replace(
+                base_job,
+                start=host_b_start,
+                data=replace(base_job.data, reader=LocalJobData(host_b_data, host_b_tasks)),
+            )
+        )
+        wait_until(lambda: component.driver_request is not None, timeout_seconds=20)
+        # Simulate another process rewriting job.json while this component waits for DRIVER_LOCK_FILE.
+        recorded = read_json(directory / JOB_FILE)
+        assert recorded is not None
+        write_json(
+            directory / JOB_FILE,
+            {
+                **recorded,
+                "start": host_a_start,
+                "data": {
+                    **recorded["data"],
+                    "path": str(host_a_data),
+                    "task_paths": [str(path) for path in host_a_tasks],
+                },
+            },
+        )
+
+        os.close(held_lock)
+        held_lock = None
+        status = finished(component, "job-0")
+        assert status.state == "finished", status.error
+        assert status.metrics == {
+            "data_path": str(host_b_data),
+            "task_paths": [str(path) for path in host_b_tasks],
+            "start": host_b_start,
+            "driver_started": 1,
+        }
+        after = read_json(directory / JOB_FILE)
+        assert after is not None
+        assert after["start"] == host_b_start
+        assert after["data"]["path"] == str(host_b_data)
+        assert after["data"]["task_paths"] == [str(path) for path in host_b_tasks]
+
+        def pending_cleared() -> bool:
+            with component.idle_driver_lock:
+                if component.adopted_job_files:
+                    return False
+            with component.jobs_lock:
+                return not component.adopted_submissions
+
+        wait_until(pending_cleared, timeout_seconds=20)
+    finally:
+        if held_lock is not None:
+            os.close(held_lock)
+        component.close()
+
+
+@pytest.mark.unit
+def test_failed_deferred_slime_job_file_publication_retries_with_adopting_data_and_start(
+    tmp_path, parsed, monkeypatch
+) -> None:
+    reading_driver = """
+import sys
+from pathlib import Path
+from reef.storage.durable_files import write_json
+from reef.train.slime_backend.driver import read_job
+directory = Path(sys.argv[1])
+job = read_job(directory)
+write_json(directory / "driver-result.json", {"metrics": {
+    "data_path": str(job.data.path),
+    "task_paths": [str(path) for path in job.data.task_paths],
+    "start": job.start,
+}})
+"""
+    monkeypatch.setattr(local_jobs, "RETRY_SECONDS", 0.05)
+    component = ScriptedComponent(SETTINGS)
+    component.script = reading_driver
+    directory = component.job_directory("job-0")
+    base_job = replace(
+        sft_job(component),
+        request_id="req-9",
+        component="policy",
+        previous_job_id="prev-8",
+        train_from_artifact_id="art-7",
+        model="org/slime-model",
+    )
+    host_a_data = tmp_path / "host-a-data"
+    host_a_start = str(tmp_path / "host-a-root" / "reef-starts" / "rollout_0")
+    write_json(
+        directory / JOB_FILE,
+        {
+            "scenario": base_job.scenario,
+            "start": host_a_start,
+            "data": {**base_job.data.to_dict(), "path": str(host_a_data), "task_paths": [str(tmp_path / "a-task")]},
+            "parameters": dict(base_job.parameters),
+            "request_id": base_job.request_id,
+            "component": base_job.component,
+            "previous_job_id": base_job.previous_job_id,
+            "train_from_artifact_id": base_job.train_from_artifact_id,
+            "model": base_job.model,
+        },
+    )
+    initial_mtime_ns = (directory / JOB_FILE).stat().st_mtime_ns
+
+    failed_once = False
+    original_write = slime_component.write_json
+
+    def fail_first_job_file(path: Path, value: Any) -> None:
+        nonlocal failed_once
+        if path == directory / JOB_FILE and not failed_once:
+            failed_once = True
+            raise OSError("temporary storage error")
+        original_write(path, value)
+
+    monkeypatch.setattr(slime_component, "write_json", fail_first_job_file)
+    other_driver_waits = 0
+    original_wait = component.wait_while_trained_elsewhere
+
+    def observe_wait(job: TrainingJob, job_dir: Path) -> None:
+        nonlocal other_driver_waits
+        other_driver_waits += 1
+        original_wait(job, job_dir)
+
+    monkeypatch.setattr(component, "wait_while_trained_elsewhere", observe_wait)
+    retried = threading.Event()
+    retry_snapshot: dict[str, Any] = {}
+    original_retry = component.retry_job
+
+    def observe_retry(job_id: str, exc: OSError, *, wait_first: bool = False) -> None:
+        with component.idle_driver_lock:
+            pending_files = dict(component.adopted_job_files)
+        with component.jobs_lock:
+            has_adopted = job_id in component.adopted_submissions
+        retry_snapshot.update(
+            {
+                "exc_type": type(exc),
+                "has_adopted": has_adopted,
+                "pending_files": pending_files,
+                "has_result": (directory / RESULT_FILE).exists(),
+                "state": component.status(job_id).state,
+            }
+        )
+        retried.set()
+        original_retry(job_id, exc, wait_first=wait_first)
+
+    monkeypatch.setattr(component, "retry_job", observe_retry)
+    host_b_data = tmp_path / "host-b-data"
+    host_b_tasks = (tmp_path / "b-task",)
+    host_b_start = component.base_start
+    component.start_jobs(resume_existing=False)
+    try:
+        component.submit(
+            replace(
+                base_job,
+                start=host_b_start,
+                data=replace(base_job.data, reader=LocalJobData(host_b_data, host_b_tasks)),
+            )
+        )
+        assert retried.wait(20)
+        assert retry_snapshot == {
+            "exc_type": JobPublicationError,
+            "has_adopted": True,
+            "pending_files": {},
+            "has_result": False,
+            "state": "running",
+        }
+        assert other_driver_waits == 0
+
+        status = finished(component, "job-0")
+        assert status.state == "finished", status.error
+        assert status.metrics == {
+            "data_path": str(host_b_data),
+            "task_paths": [str(path) for path in host_b_tasks],
+            "start": host_b_start,
+            "driver_started": 1,
+        }
+        after = read_json(directory / JOB_FILE)
+        assert after is not None
+        assert after["start"] == host_b_start
+        assert after["data"]["path"] == str(host_b_data)
+        assert after["data"]["task_paths"] == [str(path) for path in host_b_tasks]
+        assert after["request_id"] == "req-9"
+        assert after["component"] == "policy"
+        assert after["previous_job_id"] == "prev-8"
+        assert after["train_from_artifact_id"] == "art-7"
+        assert after["model"] == "org/slime-model"
+        assert after["submitted_at_ns"] == initial_mtime_ns
+        assert other_driver_waits == 0
+
+        def pending_cleared() -> bool:
+            with component.idle_driver_lock:
+                if component.adopted_job_files:
+                    return False
+            with component.jobs_lock:
+                return not component.adopted_submissions
+
+        wait_until(pending_cleared, timeout_seconds=20)
+        with component.idle_driver_lock:
+            component.adopted_job_files["job-0"] = {
+                **after,
+                "start": str(tmp_path / "host-c-root" / "reef-starts" / "rollout_0"),
+            }
+        component.flush_adopted_job_file("job-0", directory)
+        flushed_again = read_json(directory / JOB_FILE)
+        assert flushed_again is not None
+        assert flushed_again["submitted_at_ns"] == initial_mtime_ns
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_failed_continued_slime_job_file_publication_keeps_idle_driver_and_retries(
+    tmp_path, parsed, monkeypatch
+) -> None:
+    monkeypatch.setattr(local_jobs, "RETRY_SECONDS", 0.05)
+    component = ScriptedComponent(SETTINGS)
+    component.script = REUSABLE_DRIVER
+    component.start_jobs(resume_existing=False)
+    try:
+        component.submit(sft_job(component, "job-0"))
+        status0 = finished(component, "job-0")
+        assert status0.state == "finished", status0.error
+        assert component.idle_driver is not None
+        pid0 = component.idle_driver.process.pid
+
+        job_1 = continuing_job(component, "job-0", "job-1")
+        job_1_dir = component.job_directory("job-1")
+        write_json(
+            job_1_dir / JOB_FILE,
+            {
+                "scenario": job_1.scenario,
+                "start": str(tmp_path / "host-a-root" / "reef-starts" / "rollout_0"),
+                "data": {
+                    **job_1.data.to_dict(),
+                    "path": str(tmp_path / "host-a-data"),
+                    "task_paths": [str(tmp_path / "a-task")],
+                },
+                "parameters": dict(job_1.parameters),
+                "request_id": job_1.request_id,
+                "component": job_1.component,
+                "previous_job_id": job_1.previous_job_id,
+                "train_from_artifact_id": job_1.train_from_artifact_id,
+                "model": job_1.model,
+            },
+        )
+        failed_once = False
+        original_write = slime_component.write_json
+
+        def fail_first_job_file(path: Path, value: Any) -> None:
+            nonlocal failed_once
+            if path == job_1_dir / JOB_FILE and not failed_once:
+                failed_once = True
+                raise OSError("temporary storage error")
+            original_write(path, value)
+
+        monkeypatch.setattr(slime_component, "write_json", fail_first_job_file)
+        retried = threading.Event()
+        retry_snapshot: dict[str, Any] = {}
+        original_retry = component.retry_job
+
+        def observe_retry(job_id: str, exc: OSError, *, wait_first: bool = False) -> None:
+            with component.idle_driver_lock:
+                pending_files = dict(component.adopted_job_files)
+                idle_pid = None if component.idle_driver is None else component.idle_driver.process.pid
+            with component.jobs_lock:
+                has_adopted = job_id in component.adopted_submissions
+            retry_snapshot.update(
+                {
+                    "exc_type": type(exc),
+                    "has_adopted": has_adopted,
+                    "pending_files": pending_files,
+                    "has_result": (job_1_dir / RESULT_FILE).exists(),
+                    "state": component.status(job_id).state,
+                    "idle_pid": idle_pid,
+                    "unreleased": read_json(component.root / UNRELEASED_DRIVER_FILE),
+                }
+            )
+            retried.set()
+            original_retry(job_id, exc, wait_first=wait_first)
+
+        monkeypatch.setattr(component, "retry_job", observe_retry)
+        host_b_data = tmp_path / "host-b-data"
+        host_b_tasks = (tmp_path / "b-task",)
+        component.submit(
+            replace(
+                job_1,
+                data=replace(job_1.data, reader=LocalJobData(host_b_data, host_b_tasks)),
+            )
+        )
+        assert retried.wait(20)
+        assert retry_snapshot == {
+            "exc_type": JobPublicationError,
+            "has_adopted": True,
+            "pending_files": {},
+            "has_result": False,
+            "state": "running",
+            "idle_pid": pid0,
+            "unreleased": {"job": "job-0"},
+        }
+
+        status1 = finished(component, "job-1")
+        assert status1.state == "finished", status1.error
+        assert "driver_started" not in status1.metrics
+        after = read_json(job_1_dir / JOB_FILE)
+        assert after is not None
+        assert after["start"] == job_1.start
+        assert after["data"]["path"] == str(host_b_data)
+        assert after["data"]["task_paths"] == [str(path) for path in host_b_tasks]
+        assert component.idle_driver is not None
+        assert component.idle_driver.process.pid == pid0
+
+        def pending_cleared() -> bool:
+            with component.idle_driver_lock:
+                if component.adopted_job_files:
+                    return False
+            with component.jobs_lock:
+                return not component.adopted_submissions
+
+        wait_until(pending_cleared, timeout_seconds=20)
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_recorded_directory", [True, False])
+def test_slime_continued_rollout_id_and_status_resolve_relocated_sibling_paths(
+    tmp_path, parsed, with_recorded_directory
+) -> None:
+    shared_root = tmp_path / "hosts" / "b" / "mnt" / "shared"
+    start_dir = shared_root / "reef-starts" / "rollout_0"
+    hf_dir = shared_root / "hf" / "rollout_0"
+    SlimeStart(0, None, {}, None).write(start_dir)
+    hf_dir.mkdir(parents=True)
+
+    component = ScriptedComponent(SETTINGS)
+    try:
+        # Place the component's jobs_root directly under shared_root so sibling checkpoints share parent.parent.
+        component.jobs_root = shared_root / "jobs"
+        directory = component.job_directory("job-0")
+        job = sft_job(component, "job-0")
+        write_json(
+            directory / JOB_FILE,
+            {
+                "scenario": job.scenario,
+                "start": "/host-a/shared/reef-starts/rollout_0",
+                "data": {**job.data.to_dict(), "path": str(tmp_path / "data"), "task_paths": []},
+                "parameters": dict(job.parameters),
+            },
+        )
+        entry: dict[str, Any] = {
+            "step": 1,
+            "path": "/host-a/shared/reef-starts/rollout_0",
+            "artifact_path": "/host-a/shared/hf/rollout_0",
+            "metrics": {},
+        }
+        if with_recorded_directory:
+            entry["directory"] = "/host-a/shared/jobs/job-0"
+        write_json(directory / CHECKPOINTS_FILE, {"checkpoints": [entry]})
+
+        assert continued_rollout_id(job, directory, shared_root / "megatron") == 0
+        checkpoints = component.status("job-0").checkpoints
+        assert len(checkpoints) == 1
+        assert checkpoints[0].path == str(start_dir)
+        assert checkpoints[0].artifact_path == str(hf_dir)
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("layout", ["top_level", "scenario"])
+@pytest.mark.parametrize("ended", [False, True])
+def test_published_start_stays_immutable_across_interleaved_polls_and_resolves_per_root_id(
+    tmp_path, parsed, layout, ended
+) -> None:
+    def settings_for(root: Path) -> SlimeSettings:
+        return replace(
+            SETTINGS,
+            arguments=(
+                *SETTINGS.arguments,
+                f"--save={root / 'megatron'}",
+                f"--save-hf={root / 'hf' / 'rollout_{rollout_id}'}",
+            ),
+        )
+
+    root_a = tmp_path / "mount-a" / "shared"
+    root_b = tmp_path / "hosts" / "b" / "mnt" / "shared"
+    root_c = tmp_path / "other" / "shared"
+    shared_root_id = ensure_root_id(root_a)
+    root_b.mkdir(parents=True)
+    write_json(root_b / ROOT_ID_FILE, {"root_id": shared_root_id})
+
+    component_a = ScriptedComponent(settings_for(root_a))
+    component_b = ScriptedComponent(settings_for(root_b))
+    component_c = ScriptedComponent(settings_for(root_c))
+    try:
+        assert component_a.root == root_a.resolve()
+        assert component_b.root == root_b.resolve()
+        assert component_c.root == root_c.resolve()
+        assert component_a.root_id == component_b.root_id == shared_root_id
+        assert component_c.root_id != shared_root_id
+
+        job_b = sft_job(component_b, "job-0")
+        if layout == "scenario":
+            save_root_a = scenario_save_root(component_a.root, "s")
+            save_root_b = scenario_save_root(component_b.root, "s")
+        else:
+            save_root_a = component_a.root
+            save_root_b = component_b.root
+
+        hf_dir_a = save_root_a / "hf" / "rollout_0"
+        hf_dir_a.mkdir(parents=True)
+        start_dir_a, artifact_dir_a = write_rollout_start(
+            save_root_a / "reef-starts",
+            hf_dir_a,
+            SlimeRound(0, 1, None, None, None, {}),
+            None,
+            lora=False,
+            component_root=component_a.root,
+        )
+        start_dir_b = save_root_b / "reef-starts" / "rollout_0"
+        artifact_dir_b = save_root_b / "hf" / "rollout_0"
+        SlimeStart(0, None, {}, None).write(start_dir_b)
+        artifact_dir_b.mkdir(parents=True)
+        original_note_bytes = (artifact_dir_a / PUBLISHED_START).read_bytes()
+        (artifact_dir_b / PUBLISHED_START).write_bytes(original_note_bytes)
+
+        for comp in (component_a, component_b):
+            job_dir = comp.job_directory("job-0")
+            write_json(
+                job_dir / JOB_FILE,
+                {
+                    "scenario": job_b.scenario,
+                    "start": str(start_dir_a),
+                    "data": {**job_b.data.to_dict(), "path": str(tmp_path / "data"), "task_paths": []},
+                    "parameters": dict(job_b.parameters),
+                },
+            )
+            write_json(
+                job_dir / CHECKPOINTS_FILE,
+                {
+                    "checkpoints": [
+                        {
+                            "step": 1,
+                            "path": str(start_dir_a),
+                            "artifact_path": str(artifact_dir_a),
+                            "metrics": {},
+                            "directory": str(component_a.job_directory("job-0")),
+                        }
+                    ]
+                },
+            )
+            if ended:
+                write_json(job_dir / RESULT_FILE, {"state": "finished", "metrics": {}})
+
+        held_lock = None
+        if not ended:
+            held_lock = slime_component.locked_file(component_b.root / DRIVER_LOCK_FILE)
+            assert held_lock is not None
+        try:
+            # Host B reads status (even while DRIVER_LOCK_FILE is held for an unfinished job).
+            status_b = component_b.status("job-0")
+            assert len(status_b.checkpoints) == 1
+            assert status_b.checkpoints[0].artifact_path == str(artifact_dir_b)
+
+            # Interleave Host A polling status between Host B's status read and Host B's upload.
+            status_a = component_a.status("job-0")
+            assert len(status_a.checkpoints) == 1
+
+            snapshot_dir = tmp_path / "uploaded-snapshot"
+            shutil.copytree(Path(status_b.checkpoints[0].artifact_path), snapshot_dir)
+        finally:
+            if held_lock is not None:
+                os.close(held_lock)
+
+        # Neither host mutated PUBLISHED_START on disk or in the uploaded snapshot.
+        assert (artifact_dir_a / PUBLISHED_START).read_bytes() == original_note_bytes
+        assert (artifact_dir_b / PUBLISHED_START).read_bytes() == original_note_bytes
+        assert (snapshot_dir / PUBLISHED_START).read_bytes() == original_note_bytes
+
+        # Host B resolves the relative start against its own mount root; check_start_root accepts it.
+        resolved_b = component_b.import_start(snapshot_dir)
+        assert resolved_b == str(start_dir_b)
+        assert Path(resolved_b).is_relative_to(component_b.root)
+        if layout == "top_level":
+            component_b.check_start_root(replace(sft_job(component_b, "job-1"), start=resolved_b))
+        else:
+            assert Path(resolved_b).parent == save_root_b / "reef-starts"
+
+        # A component with a different root_id keeps the raw path and rejects it.
+        resolved_c = component_c.import_start(snapshot_dir)
+        assert resolved_c == str(start_dir_a)
+        with pytest.raises(ValueError, match="no save root"):
+            component_c.check_start_root(replace(sft_job(component_c, "job-1"), start=resolved_c))
+    finally:
+        component_a.close()
+        component_b.close()
+        component_c.close()
+
+
+@pytest.mark.unit
+def test_ensure_root_id_is_idempotent_and_write_rollout_start_records_relative_reference(
+    tmp_path, monkeypatch
+) -> None:
+    root = tmp_path / "shared"
+    first_id = ensure_root_id(root)
+    assert ensure_root_id(root) == first_id
+    assert read_json(root / ROOT_ID_FILE) == {"root_id": first_id}
+
+    hf_dir = root / "hf" / "rollout_0"
+    hf_dir.mkdir(parents=True)
+    start_dir, artifact_dir = write_rollout_start(
+        root / "reef-starts",
+        hf_dir,
+        SlimeRound(0, 1, None, None, None, {}),
+        None,
+        lora=False,
+        component_root=root,
+    )
+    assert read_json(artifact_dir / PUBLISHED_START) == {
+        "start": str(start_dir),
+        "root_id": first_id,
+        "relative_start": "reef-starts/rollout_0",
+    }
+
+    relocated = tmp_path / "other-mount" / "shared"
+    assert resolve_published_start(artifact_dir, root=relocated, root_id=first_id) == str(
+        relocated / "reef-starts" / "rollout_0"
+    )
+    assert resolve_published_start(artifact_dir, root=relocated, root_id="different-id") == str(start_dir)
+
+    for bad_relative in ("../escape", "/abs/path", ""):
+        write_json(
+            artifact_dir / PUBLISHED_START,
+            {"start": str(start_dir), "root_id": first_id, "relative_start": bad_relative},
+        )
+        assert resolve_published_start(artifact_dir, root=relocated, root_id=first_id) == str(start_dir)
+
+    write_published_start(artifact_dir, start_dir)
+    assert resolve_published_start(artifact_dir, root=relocated, root_id=first_id) == str(start_dir)
+
+    (artifact_dir / PUBLISHED_START).unlink()
+    with pytest.raises(ValueError, match="is not a snapshot that a Slime component published"):
+        resolve_published_start(artifact_dir, root=relocated, root_id=first_id)
+
+    # Filesystem without hard links falls back to the flock-guarded path.
+    locked_root = tmp_path / "no-hardlink"
+    original_link = os.link
+
+    def refuse_link(src: Any, dst: Any) -> None:
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", refuse_link)
+    fallback_id = ensure_root_id(locked_root)
+    monkeypatch.setattr(os, "link", original_link)
+    assert ensure_root_id(locked_root) == fallback_id
+    assert read_json(locked_root / ROOT_ID_FILE) == {"root_id": fallback_id}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("layout", ["full", "scenario_lora"])
+def test_training_worker_stages_legacy_published_start_without_mutating_shared_artifact(
+    tmp_path, parsed, layout
+) -> None:
+    def settings_for(root: Path) -> SlimeSettings:
+        return replace(
+            SETTINGS,
+            arguments=(
+                *SETTINGS.arguments,
+                f"--save={root / 'megatron'}",
+                f"--save-hf={root / 'hf' / 'rollout_{rollout_id}'}",
+            ),
+        )
+
+    root_a = tmp_path / "mount-a" / "shared"
+    root_b = tmp_path / "hosts" / "b" / "mnt" / "shared"
+    root_c = tmp_path / "other" / "shared"
+    shared_root_id = ensure_root_id(root_a)
+    root_b.mkdir(parents=True)
+    write_json(root_b / ROOT_ID_FILE, {"root_id": shared_root_id})
+
+    component_a = ScriptedComponent(settings_for(root_a))
+    component_b = ScriptedComponent(settings_for(root_b))
+    component_c = ScriptedComponent(settings_for(root_c))
+    worker = None
+    try:
+        if layout == "scenario_lora":
+            save_root_a = scenario_save_root(component_a.root, "s")
+            save_root_b = scenario_save_root(component_b.root, "s")
+            start_dir_a = save_root_a / "reef-starts" / "rollout_0"
+            start_dir_b = save_root_b / "reef-starts" / "rollout_0"
+            artifact_dir_a = start_dir_a / "release"
+            artifact_dir_b = start_dir_b / "release"
+            (artifact_dir_b / "adapter").mkdir(parents=True)
+            (artifact_dir_b / "adapter" / "adapter_config.json").write_text("{}", encoding="utf-8")
+            (artifact_dir_b / "adapter" / "adapter_model.safetensors").write_text("adapter-0", encoding="utf-8")
+        else:
+            save_root_a = component_a.root
+            save_root_b = component_b.root
+            start_dir_a = save_root_a / "reef-starts" / "rollout_0"
+            start_dir_b = save_root_b / "reef-starts" / "rollout_0"
+            artifact_dir_a = save_root_a / "hf" / "rollout_0"
+            artifact_dir_b = save_root_b / "hf" / "rollout_0"
+            artifact_dir_b.mkdir(parents=True)
+            (artifact_dir_b / "model.safetensors").write_text("weights-0", encoding="utf-8")
+
+        SlimeStart(0, None, {}, None).write(start_dir_b)
+        # Legacy note written before root_id/relative_start: only contains host A's absolute start path.
+        write_published_start(artifact_dir_b, start_dir_a)
+        original_note_bytes = (artifact_dir_b / PUBLISHED_START).read_bytes()
+        rel_start = start_dir_b.relative_to(component_b.root).as_posix()
+
+        job_b = sft_job(component_b, "job-0")
+        job_dir_b = component_b.job_directory("job-0")
+        write_json(
+            job_dir_b / JOB_FILE,
+            {
+                "scenario": job_b.scenario,
+                "start": str(start_dir_a),
+                "data": {**job_b.data.to_dict(), "path": str(tmp_path / "data"), "task_paths": []},
+                "parameters": dict(job_b.parameters),
+            },
+        )
+        write_json(
+            job_dir_b / CHECKPOINTS_FILE,
+            {
+                "checkpoints": [
+                    {
+                        "step": 1,
+                        "path": str(start_dir_a),
+                        "artifact_path": str(artifact_dir_a),
+                        "metrics": {},
+                        "directory": str(component_a.job_directory("job-0")),
+                    }
+                ]
+            },
+        )
+        write_json(job_dir_b / RESULT_FILE, {"state": "finished", "metrics": {}})
+
+        queue = memory_coordination(lease_seconds=30).work_queue
+        backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
+        (tmp_path / "root-snapshot").mkdir()
+        backends("s").register(Artifact.local(tmp_path / "root-snapshot"), metadata={})
+        data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks"))
+        checks = DeploymentChecks(ScenarioComponents())
+        worker = TrainingJobWorker(
+            component_b, queue, data_store, backends, checks=checks, worker_id="b", poll_seconds=0.05
+        )
+        worker.start()
+        queue.append(NewWork(JOBS_QUEUE, "job-0", "s", job_kind("slime"), JobPayload.of(job_b).to_json()))
+        wait_until(lambda: queue.read(JOBS_QUEUE, "job-0").state == "finished", timeout_seconds=20)
+
+        # Shared artifact on disk remains byte-for-byte unchanged.
+        assert (artifact_dir_b / PUBLISHED_START).read_bytes() == original_note_bytes
+
+        item = queue.read(JOBS_QUEUE, "job-0")
+        content = JOB_KIND_CONTRACT.progress_of(item)[0].checkpoint.content
+        assert content is not None
+        materialized = backends("s").contents.materialize(content)
+        if layout == "scenario_lora":
+            assert (materialized / "adapter" / "adapter_config.json").read_text(encoding="utf-8") == "{}"
+            assert (materialized / "adapter" / "adapter_model.safetensors").read_text(encoding="utf-8") == "adapter-0"
+        else:
+            assert (materialized / "model.safetensors").read_text(encoding="utf-8") == "weights-0"
+        assert read_json(materialized / PUBLISHED_START) == {
+            "start": str(start_dir_b),
+            "root_id": component_b.root_id,
+            "relative_start": rel_start,
+        }
+
+        resolved_b = component_b.import_start(materialized)
+        assert resolved_b == str(start_dir_b)
+        if layout == "full":
+            component_b.check_start_root(replace(sft_job(component_b, "job-1"), start=resolved_b))
+        else:
+            assert Path(resolved_b).parent == save_root_b / "reef-starts"
+
+        resolved_c = component_c.import_start(materialized)
+        assert resolved_c == str(start_dir_b)
+        with pytest.raises(ValueError, match="no save root"):
+            component_c.check_start_root(replace(sft_job(component_c, "job-1"), start=resolved_c))
+
+        # A snapshot that already carries a foreign root_id is not staged or rewritten.
+        foreign_dir = tmp_path / "foreign-artifact"
+        foreign_dir.mkdir()
+        write_published_start(foreign_dir, start_dir_a, root_id=component_c.root_id, relative_start=rel_start)
+        with component_b.upload_checkpoint_dir(
+            SavedCheckpoint(1, str(start_dir_b), str(foreign_dir), {})
+        ) as upload_dir:
+            assert upload_dir == foreign_dir
+            assert read_json(upload_dir / PUBLISHED_START) == {
+                "start": str(start_dir_a),
+                "root_id": component_c.root_id,
+                "relative_start": rel_start,
+            }
+            with pytest.raises(ValueError, match="no save root"):
+                component_b.check_start_root(
+                    replace(sft_job(component_b, "job-1"), start=component_b.import_start(upload_dir))
+                )
+    finally:
+        if worker is not None:
+            worker.stop()
+        component_a.close()
+        component_b.close()
+        component_c.close()

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -34,12 +35,21 @@ from reef.inference.api.startup_status import StartupStatus
 from reef.protocol.base import JsonValue, ReefError
 
 
+class StartingScenarioListener(ABC):
+    """Notified when a model request observes a scenario in ``pending`` or ``starting`` state."""
+
+    @abstractmethod
+    def scenario_starting(self, scenario: str) -> None:
+        """Record demand for ``scenario`` so an embedded control process can prioritize loading it."""
+
+
 @dataclass
 class RowSelection:
     """The rows of ``served_models`` that answer the model requests of one inference replica.
 
     Values: ``cache`` reads local routes. ``status`` reads the startup status of a model without a row, which
-    selects the answer of its request.
+    selects the answer of its request. ``on_starting``, when set, is notified with the scenario name whenever a
+    model request observes ``pending`` or ``starting`` so an embedded control process can prioritize preloading it.
 
     Purpose: ``InferenceReplica.answer`` asks it for the row of each request and of each retry, and
     ``add_inference_routes`` routes the target read to ``bound_target``.
@@ -47,6 +57,7 @@ class RowSelection:
 
     cache: ServedModelsCache
     status: StartupStatus
+    on_starting: StartingScenarioListener | None = None
 
     def route(
         self, scenario: str, payload: Mapping[str, Any], session_key: str | None, *, refresh: bool
@@ -105,6 +116,8 @@ class RowSelection:
                 raise MissingResourceError(unserved) from exc
             # Keep the provider JSON body (and Retry-After header while starting).
             if status["state"] in ("pending", "starting"):
+                if self.on_starting is not None:
+                    self.on_starting.scenario_starting(scenario)
                 raise web.HTTPServiceUnavailable(
                     text=json.dumps(
                         {"error": {"type": "inference_starting", "message": "The inference engine is starting."}}
@@ -181,4 +194,4 @@ class RowSelection:
         return served, config, binding_id
 
 
-__all__ = ["RowSelection"]
+__all__ = ["RowSelection", "StartingScenarioListener"]

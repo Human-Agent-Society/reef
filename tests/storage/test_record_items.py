@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 from contextlib import closing
 from dataclasses import asdict, replace
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.conversations import conversation
 
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
@@ -452,3 +455,32 @@ def test_trajectory_reads_use_constant_queries_and_skip_content_json(
         assert len(statements) == short_count
     finally:
         sqlalchemy.event.remove(engine, "before_cursor_execute", capture)
+
+
+# Fixes: aa1f37cdf
+@pytest.mark.unit
+@settings(max_examples=15, deadline=None)
+@given(st.integers(1, 6), st.lists(st.integers(0, 20), min_size=1, max_size=40))
+def test_replay_pages_unique_ids_and_returns_the_retained_records(page, ids):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from reef.storage.scenario import record_items
+
+    with (
+        TemporaryDirectory() as directory,
+        pytest.MonkeyPatch.context() as patch,
+        closing(LocalTaskFileStore(Path(directory) / "tasks")) as files,
+        closing(SQLiteDataStore(None, files)) as data,
+    ):
+        records = ItemRecordStore(data, "acme", "math", data.scenario_generation("acme", "math"))
+        records.append_many([plain(f"r{i}") for i in range(10)])
+        wanted = [f"r{i}" for i in ids]
+        expected = {name: records.read("math", name) for name in wanted if int(name[1:]) < 10}
+        read = Mock(wraps=data.read_many)
+        patch.setattr(data, "read_many", read)
+        patch.setattr(record_items, "RECORD_PAGE_SIZE", page)
+        assert records.read_many("math", wanted) == expected
+        batches = [call.args[1] for call in read.call_args_list]
+        assert all(0 < len(batch) <= page for batch in batches)
+        assert [item for batch in batches for item in batch] == [f"math/{name}" for name in dict.fromkeys(wanted)]

@@ -6,23 +6,30 @@ owns start.json, its validated values, and the snapshot layout of saved starts.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import shutil
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from reef.core.weight_layout import ADAPTER_DIR
-from reef.storage.durable_files import read_json, write_json
+from reef.storage.durable_files import fsync_dir, read_json, write_json
 from reef.train.learning_rate import LearningRateScheduleState
 
 #: A start directory's description of the weights a later job continues from.
 START_STATE = "start.json"
-#: A published snapshot's note of the start that it came from, a JSON object ``{"start": <absolute path>}``. The
-#: snapshot's other files are the weights that serving loads; the rollout's Megatron checkpoint, with its optimizer
-#: state when the run saved it, stays in the save root while retention keeps it.
+#: A published snapshot's note of the start that it came from, a JSON object ``{"start": <absolute path>}`` and, when
+#: written under a component root, ``"root_id"`` and ``"relative_start"`` so another mount of the same root resolves
+#: it locally on import without mutating the note. The snapshot's other files are the weights that serving loads; the
+#: rollout's Megatron checkpoint, with its optimizer state when the run saved it, stays in the save root while retention
+#: keeps it.
 PUBLISHED_START = "reef-slime-start.json"
+#: Immutable identifier file created once per shared component save root.
+ROOT_ID_FILE = "reef-root-id.json"
 
 
 def check_objective_state(objective: str | None, algorithm_state: Mapping[str, Any], owner: str) -> None:
@@ -120,9 +127,85 @@ class SlimeStart:
         return self.algorithm_state if self.objective == objective else {}
 
 
-def write_published_start(artifact_dir: Path, start_dir: Path) -> None:
-    """Note in the snapshot ``artifact_dir`` the start ``start_dir`` that it came from (``PUBLISHED_START``)."""
-    write_json(artifact_dir / PUBLISHED_START, {"start": str(start_dir)})
+def read_root_id(root: Path) -> str | None:
+    """Return the non-empty ``root_id`` recorded in ``root / ROOT_ID_FILE``, or ``None`` if absent."""
+    value = read_json(root / ROOT_ID_FILE)
+    if value is None:
+        return None
+    root_id = value.get("root_id")
+    return root_id if isinstance(root_id, str) and root_id else None
+
+
+def ensure_root_id(root: Path) -> str:
+    """Return the persistent ``root_id`` of ``root``, creating ``ROOT_ID_FILE`` once if absent.
+
+    Serializes both the hard-link path and the non-hard-link fallback under the same lock file so concurrent callers
+    cannot replace an ID that another caller already returned.
+    """
+    existing = read_root_id(root)
+    if existing is not None:
+        return existing
+    import fcntl
+
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / ROOT_ID_FILE
+    lock_path = root / f".{ROOT_ID_FILE}.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o660)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        existing = read_root_id(root)
+        if existing is not None:
+            return existing
+        value = uuid.uuid4().hex
+        payload = json.dumps({"root_id": value}, allow_nan=False, separators=(",", ":"), sort_keys=True).encode(
+            "utf-8"
+        )
+        temp = root / f".{ROOT_ID_FILE}.{uuid.uuid4().hex}.tmp"
+        try:
+            descriptor = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            with os.fdopen(descriptor, "wb") as file:
+                file.write(payload)
+                file.flush()
+                os.fsync(file.fileno())
+            try:
+                os.link(temp, target)
+                fsync_dir(root)
+            except FileExistsError:
+                existing = read_root_id(root)
+                if existing is None:
+                    raise OSError(f"could not read {target} after concurrent creation") from None
+                return existing
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                    raise
+                existing = read_root_id(root)
+                if existing is not None:
+                    return existing
+                write_json(target, {"root_id": value})
+            return value
+        finally:
+            temp.unlink(missing_ok=True)
+    finally:
+        os.close(lock_fd)
+
+
+def write_published_start(
+    artifact_dir: Path,
+    start_dir: Path,
+    *,
+    root_id: str | None = None,
+    relative_start: str | None = None,
+) -> None:
+    """Note in the snapshot ``artifact_dir`` the start ``start_dir`` that it came from (``PUBLISHED_START``).
+
+    When both ``root_id`` and ``relative_start`` are supplied, also store them so another mount of the same component
+    root resolves the start locally on import without mutating the snapshot note.
+    """
+    note: dict[str, str] = {"start": str(start_dir)}
+    if root_id is not None and relative_start is not None:
+        note["root_id"] = root_id
+        note["relative_start"] = relative_start
+    write_json(artifact_dir / PUBLISHED_START, note)
 
 
 def published_start(artifact_dir: Path) -> str:
@@ -138,6 +221,26 @@ def published_start(artifact_dir: Path) -> str:
             f"{artifact_dir} is not a snapshot that a Slime component published: it has no {PUBLISHED_START}, "
             "which snapshots published before Reef wrote it also lack"
         )
+    return start
+
+
+def resolve_published_start(artifact_dir: Path, *, root: Path, root_id: str) -> str:
+    """Resolve the start recorded in ``artifact_dir / PUBLISHED_START`` against ``root`` when ``root_id`` matches.
+
+    Calls :func:`published_start` first to preserve the exact ``ValueError`` contract of
+    ``SlimeFacts.check_import_start``. Snapshots from another save root (different or missing ``root_id``) keep
+    their recorded ``"start"`` path unchanged so ``check_start_root`` still rejects them.
+    """
+    start = published_start(artifact_dir)
+    note = read_json(artifact_dir / PUBLISHED_START)
+    if note is not None and note.get("root_id") == root_id:
+        relative_value = note.get("relative_start")
+        if isinstance(relative_value, str) and relative_value:
+            rel = Path(relative_value)
+            if not rel.is_absolute() and bool(rel.parts) and ".." not in rel.parts:
+                candidate = root / rel
+                if candidate.is_relative_to(root):
+                    return str(candidate)
     return start
 
 
@@ -184,14 +287,16 @@ def write_rollout_start(
     schedule_state: LearningRateScheduleState | None,
     *,
     lora: bool,
+    component_root: Path | None = None,
 ) -> tuple[Path, Path]:
     """Write the saved rollout's start and return (start directory, artifact directory).
 
     The runner supplies a validated, non-symlink Hugging Face directory.
     Full-weight artifacts use that directory directly. LoRA artifacts copy its
     files into the start's ``release/adapter`` directory. The artifact directory also notes the start
-    (``write_published_start``), so a job can train from the snapshot. The start records the
-    supplied schedule and the rollout's objective state before returning.
+    (``write_published_start``), including ``root_id`` and ``relative_start`` when ``component_root`` contains
+    ``start_dir``, so a job on any mount of that root can train from the snapshot. The start records the supplied
+    schedule and the rollout's objective state before returning.
     """
     start_dir = starts_root / f"rollout_{rollout.rollout_id}"
     artifact_dir = hf_directory
@@ -199,7 +304,15 @@ def write_rollout_start(
         artifact_dir = start_dir / "release"
         shutil.rmtree(artifact_dir, ignore_errors=True)
         shutil.copytree(hf_directory, artifact_dir / ADAPTER_DIR)
-    write_published_start(artifact_dir, start_dir)
+    if component_root is not None and start_dir.is_relative_to(component_root):
+        write_published_start(
+            artifact_dir,
+            start_dir,
+            root_id=ensure_root_id(component_root),
+            relative_start=start_dir.relative_to(component_root).as_posix(),
+        )
+    else:
+        write_published_start(artifact_dir, start_dir)
     SlimeStart(
         rollout.rollout_id,
         rollout.objective,

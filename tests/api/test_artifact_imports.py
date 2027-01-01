@@ -6,9 +6,12 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.artifact_versions import ImportingComponent, dispatcher, inference, train
 from tests.support.coordination import memory_coordination
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
@@ -724,3 +727,21 @@ def test_an_import_of_a_commit_keeps_a_reference_and_downloads_no_weights(tmp_pa
             value.close()
 
     asyncio.run(run())
+
+
+# Fixes: d9b9188db
+@settings(max_examples=8, deadline=None)
+@given(st.from_regex("component-[a-z]{1,6}", fullmatch=True), st.from_regex("item-[0-9]{1,5}", fullmatch=True))
+def test_invalid_components_fail_before_any_item_or_source_read(component, item):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        value, _, _ = dispatcher(root)
+        try:
+            reader = CountingReader(root / "mem")
+            imports = ArtifactImports(ArtifactSources((reader,)), root / "imports")
+            with pytest.raises(ValueError, match=f"has no component '{component}'"):
+                imports.item_start(value, "acme", component, item)
+            assert not reader.read
+            assert not value.scenarios.has("acme")
+        finally:
+            value.close()

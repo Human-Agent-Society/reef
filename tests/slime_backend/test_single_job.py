@@ -42,7 +42,11 @@ def test_the_runner_of_a_job_starts_engines_only_for_a_job_that_rolls_out(
     runner_module = ModuleType("reef.train.slime_backend.runner")
     started = {}
 
-    def start_slime_runner(settings, job, directory, *, serving):
+    def publish(job_id, checkpoint):
+        pytest.fail("the publisher runs on a save, never during setup")
+
+    def start_slime_runner(settings, job, directory, *, serving, publish_checkpoint):
+        assert publish_checkpoint is publish
         started.update(settings=settings, job=job, directory=directory, serving=serving)
         return "the runner"
 
@@ -58,6 +62,7 @@ def test_the_runner_of_a_job_starts_engines_only_for_a_job_that_rolls_out(
         ray_address="127.0.0.1:6379",
         namespace="reef",
         train_timeout_seconds=60.0,
+        publish_checkpoint=publish,
     )
     assert runner == "the runner"
     assert (started["job"], started["directory"], started["serving"]) == (job, save.job_directory("a-job"), rolls_out)

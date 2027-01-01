@@ -15,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.serving import ServedArtifact
 from reef.evaluation.service import artifact_endpoint_server
@@ -223,6 +225,34 @@ def test_artifact_endpoint_returns_503_when_closed_before_stream_headers() -> No
             post_json(endpoint.url, {"stream": True})
         assert refused.value.code == 503 and "error" in json.loads(refused.value.read())
         assert events == ["close", "release"]
+
+
+# Fixes: 7f29b4ea0
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from(["artifact", "served_model"]), st.text(max_size=50), st.booleans(), st.integers(0, 1024))
+@example("artifact", "unfinished", True, 3)
+def test_cut_stream_closes_only_its_response_and_the_next_request_can_finish(kind, text, reset, position):
+    """After any split in the first event, an incomplete stream must fail the HTTP read."""
+    body = b"data: " + json.dumps({"text": text}, ensure_ascii=False).encode() + b"\n\n"
+    split = 1 + position % (len(body) - 1)
+    done = b"data: [DONE]\n\n"
+
+    async def cut():
+        yield body[:split]
+        yield body[split:]
+        if reset:
+            raise ConnectionResetError("engine disconnected")
+
+    async def complete():
+        yield body
+        yield done
+
+    with open_endpoint(kind) as endpoint:
+        answer_chunks(endpoint, cut)
+        with pytest.raises((http.client.IncompleteRead, ConnectionError)):
+            post_json(endpoint.url, {"stream": True})
+        answer_chunks(endpoint, complete)
+        assert post_json(endpoint.url, {"stream": True}) == (200, body + done)
 
 
 @pytest.mark.parametrize("kind", ["artifact", "served_model"])

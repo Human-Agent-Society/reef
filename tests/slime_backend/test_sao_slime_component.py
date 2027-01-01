@@ -490,6 +490,65 @@ def test_prepare_critic_args_starts_the_critic_from_an_init_checkpoint_until_it_
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
+    ("source", "has_optimizer", "load_optimizer_state", "use_checkpoint_scheduler", "disabled", "expected_override"),
+    [
+        ("save", True, None, False, False, True),
+        ("save", True, None, True, False, False),
+        ("save", True, None, False, True, False),
+        ("save", True, False, False, False, False),
+        ("init", True, None, False, False, True),
+        ("init", True, None, True, False, False),
+        ("init", True, None, False, True, False),
+    ],
+)
+def test_apply_critic_checkpoint_roots_overrides_scheduler_unless_checkpoint_scheduler_kept(
+    tmp_path,
+    source: str,
+    has_optimizer: bool,
+    load_optimizer_state: bool | None,
+    use_checkpoint_scheduler: bool,
+    disabled: bool,
+    expected_override: bool,
+) -> None:
+    from reef.storage.durable_files import write_json
+    from reef.train.slime_backend.reef_adapters.train_groups import apply_critic_checkpoint_roots
+    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
+
+    critic_save = tmp_path / "megatron-critic"
+    critic_init = tmp_path / "critic-init"
+    if source == "save":
+        (critic_save / "iter_0000003").mkdir(parents=True)
+        (critic_save / "latest_checkpointed_iteration.txt").write_text("3", encoding="utf-8")
+        write_json(
+            checkpoint_record_path(critic_save.parent, 3),
+            {
+                "version": 1,
+                "status": "COMPLETE",
+                "job_id": "job",
+                "rollout_id": 3,
+                "bytes": 1,
+                "reward": None,
+                "has_optimizer_state": has_optimizer,
+            },
+        )
+    else:
+        critic_init.mkdir()
+        (critic_init / "latest_checkpointed_iteration.txt").write_text("3", encoding="utf-8")
+
+    critic_args = critic_prep_args(
+        critic_save=str(critic_save),
+        critic_init=str(critic_init) if source == "init" else None,
+        reef_load_optimizer_state=load_optimizer_state,
+        override_opt_param_scheduler=False,
+        use_checkpoint_opt_param_scheduler=use_checkpoint_scheduler,
+        reef_override_opt_param_scheduler_disabled=disabled,
+    )
+    apply_critic_checkpoint_roots(critic_args)
+    assert critic_args.override_opt_param_scheduler is expected_override
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     ("record", "load_optimizer_state", "is_refused"),
     [
         ({"has_optimizer_state": True}, True, False),

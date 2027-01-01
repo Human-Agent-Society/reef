@@ -195,7 +195,8 @@ def job_slime_arguments(
     family's ``teacher-checkpoint``. ``ValueError`` or ``RuntimeError``: the family cannot run with the arguments.
     """
     name = family.loss_family
-    arguments = with_reference_model(job_arguments(settings, parameters.options))
+    job_options = normalize_native_options(parameters.options)
+    arguments = with_reference_model(job_arguments(settings, job_options))
     options = normalize_native_options(parameters.algorithm_options)
     flags = {f"{name}-{option}": value for option, value in options.items()}
     teacher_flags = {f"{name}-{option}": value for option, value in settings.teacher_options.items()}
@@ -220,6 +221,9 @@ def job_slime_arguments(
     # from all of them, the teacher engine's included.
     _, parser_arguments = family.parse_driver_options(family_arguments)
     args, retention = prepare_slime_arguments(parser_arguments, execution=settings.execution)
+    # native_arguments omits false booleans, so preserve an explicit per-job opt-out before startup resolves defaults.
+    if job_options.get("override-opt-param-scheduler") is False:
+        args.reef_override_opt_param_scheduler_disabled = True
     family_args, family_config = loss_family_arguments(args, family, family_arguments)
     return family_args, family_config, retention
 

@@ -46,7 +46,7 @@ class SegmentCompaction:
         return (
             (
                 items,
-                func.length(items.c.content_json),
+                self.database.item_content_bytes(),
                 and_(items.c.kind == "trajectory", items.c.content_json.is_not(None)),
             ),
             (nodes, nodes.c.body_bytes, nodes.c.entries_json.is_not(None)),
@@ -71,7 +71,7 @@ class SegmentCompaction:
             (
                 items,
                 items.c.sequence,
-                func.length(items.c.content_json),
+                self.database.item_content_bytes(),
                 self.database.is_inference() & items.c.content_json.is_not(None),
             ),
             (

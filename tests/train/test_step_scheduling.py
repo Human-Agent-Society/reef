@@ -4,6 +4,8 @@ from dataclasses import replace
 from itertools import batched, chain, product
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
@@ -134,3 +136,32 @@ def test_shuffle_is_replayable_across_backends_and_job_renumbering() -> None:
     for schedule, expected in ((slime_schedule, slime), (tinker_schedule, tinker)):
         assert schedule(reloaded, "sample", policy, step_size=8) == expected
         assert schedule(other, "sample", policy, step_size=8) != expected
+
+
+@pytest.mark.unit
+@given(st.integers(1, 100), st.lists(st.integers(0, 200), max_size=60))
+def test_packing_preserves_indices_and_only_oversized_singletons_exceed_capacity(limit, counts):
+    packs = pack_rollouts(counts, limit)
+    assert sorted(index for pack in packs for index in pack) == list(range(len(counts)))
+    assert [pack[0] for pack in packs] == sorted(pack[0] for pack in packs)
+    for pack in packs:
+        assert pack == sorted(pack)
+        assert len(pack) == 1 or sum(counts[index] for index in pack) <= limit
+
+
+@pytest.mark.unit
+@given(st.one_of(st.integers(max_value=-1), st.booleans(), st.floats()), st.integers(min_value=1))
+@example(-8, 12)
+def test_invalid_row_count_cannot_hide_in_a_comparison_set(count, other):
+    counts = [other, count, 6]
+    with pytest.raises(ValueError, match="token counts"):
+        pack_rollouts(counts, 10)
+    with pytest.raises(ValueError, match="token counts"):
+        plan_rollout_steps([0, 0, 1], StepScheduling(packing_length=10), step_size=1, token_counts=counts)
+
+
+@pytest.mark.unit
+@given(st.one_of(st.integers(max_value=0), st.booleans(), st.floats()))
+def test_empty_packing_still_checks_capacity(limit):
+    with pytest.raises(ValueError, match="packing_length"):
+        pack_rollouts([], limit)

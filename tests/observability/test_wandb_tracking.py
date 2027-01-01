@@ -4,9 +4,12 @@ import dataclasses
 import threading
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -169,17 +172,26 @@ def test_upload_checkpoints_reads_the_committed_snapshot_from_the_artifact_store
     assert uploaded.files == {"weights.txt": "w1"}
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("count", "failing", "logged"),
-    [(2, None, ["w1", "w2"]), (3, "w2", ["w1", "w3"])],
-    ids=["later-read-first", "failed-middle-upload"],
-)
-def test_the_checkpoints_of_one_job_are_logged_in_the_order_of_their_commits(
-    tmp_path: Path, count: int, failing: str | None, logged: list[str]
-) -> None:
-    """Two upload threads read the files of the checkpoints at once, but the versions of one artifact name are logged
-    in the order of the commits: also when a later checkpoint is read first, and when an upload between them fails."""
+# Fixes: ae4a92b43
+@pytest.mark.unit
+@settings(max_examples=16, deadline=None)
+@given(st.lists(st.booleans(), min_size=2, max_size=9))
+@example([False, False])
+@example([False, True, False])
+@example([True, False, False, False])
+@example([False, False, True])
+@example([True, False, True, True, False])
+def test_the_checkpoints_of_one_job_are_logged_in_the_order_of_their_commits(failures: list[bool]) -> None:
+    """Read the first checkpoint last. Every successful upload must appear once in commit order,
+    even across adjacent failures or failure of the first or last checkpoint."""
+    with TemporaryDirectory() as directory:
+        check_checkpoint_order(Path(directory), failures)
+
+
+def check_checkpoint_order(tmp_path: Path, failures: list[bool]) -> None:
+    count = len(failures)
+    failing = {f"w{i}" for i, fail in enumerate(failures, 1) if fail}
+    logged = [f"w{i}" for i, fail in enumerate(failures, 1) if not fail]
     checkpoints = []
     for number in range(1, count + 1):
         # One store for each checkpoint: a memory store keeps one snapshot.
@@ -201,20 +213,24 @@ def test_the_checkpoints_of_one_job_are_logged_in_the_order_of_their_commits(
                 assert first_read.wait(10)
             if text == f"w{count}":
                 last_read.set()
-            if text == failing:
+            if text in failing:
                 raise OSError("the checkpoint files could not be read")
 
     client = _StubClient()
     client.Artifact = GatedArtifact
     tracker = _tracker(client, upload_checkpoints=True)
-    for number in range(count):
-        tracker.record(dataclasses.replace(_event(commit_number=7 + number), checkpoint=checkpoints[number]))
-    # The last checkpoint is read while the first waits; no version may be logged before the first one.
-    assert last_read.wait(10)
-    time.sleep(0.2)
-    assert client.runs[0].artifacts == []
-    first_read.set()
-    tracker.close()
+    try:
+        for number, checkpoint in enumerate(checkpoints):
+            tracker.record(dataclasses.replace(_event(commit_number=7 + number), checkpoint=checkpoint))
+        assert last_read.wait(10)
+        # One of the two reader threads waits for first_read. The other must have
+        # finished all later reads and their completion callbacks before this sentinel runs.
+        assert tracker.upload_executor is not None
+        tracker.upload_executor.submit(lambda: None).result(timeout=10)
+        assert client.runs[0].artifacts == []
+    finally:
+        first_read.set()
+        tracker.close()
     assert [artifact.files["weights.txt"] for artifact in client.runs[0].artifacts] == logged
     assert tracker.upload_queues == {} and tracker.logging_names == set()
 
@@ -715,6 +731,69 @@ def test_initialize_run_releases_console_writes_and_disables_wandb_console(monke
     assert stdout.write == original_stdout_write
     assert stderr.write == original_stderr_write
     assert init_calls[0]["settings"] == {"console": "off"}
+
+
+# Fixes: 39edda0b9, 5e6bd2e6f
+@pytest.mark.unit
+@settings(max_examples=18, deadline=None)
+@given(
+    st.lists(st.sampled_from(["stdout", "stderr"]), unique=True),
+    st.lists(st.sampled_from(["math", "code", "writing", "reading"]), min_size=1, max_size=8),
+)
+@example(["stdout"], ["math", "code"])
+@example(["stderr"], ["math", "code"])
+@example(["stdout", "stderr"], ["math", "code"])
+@example([], ["math", "code", "math"])
+def test_initialization_detaches_the_console_before_any_run_and_keeps_it_detached(patched, scenarios):
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        check_console_writes(monkeypatch, patched, scenarios)
+
+
+def check_console_writes(monkeypatch, patched, scenarios):
+    """Simulate the two stream wrappers installed on SDK import, including a partially captured console."""
+    import io
+    import sys
+    from types import ModuleType
+
+    def capture(orig_write):
+        def write_with_callbacks(text):
+            callbacks.append(text)
+            return orig_write(text)
+
+        return write_with_callbacks
+
+    callbacks = []
+    streams = {name: io.StringIO() for name in ("stdout", "stderr")}
+    original = {name: stream.write for name, stream in streams.items()}
+    for name, stream in streams.items():
+        monkeypatch.setattr(sys, name, stream)
+        if name in patched:
+            stream.write = capture(stream.write)
+
+    class Client(_StubClient):
+        def init(self, **kwargs):
+            for stream in streams.values():
+                stream.write("initializing")
+            return super().init(**kwargs)
+
+    client = Client()
+    sdk = ModuleType("wandb")
+    sdk.init = client.init
+    lib = ModuleType("wandb.sdk.lib")
+    lib.console_capture = ModuleType("wandb.sdk.lib.console_capture")
+    monkeypatch.setitem(sys.modules, "wandb", sdk)
+    monkeypatch.setitem(sys.modules, "wandb.sdk.lib", lib)
+    tracker = WandbExperimentTracker(WandbSettings(enabled=True, mode="offline"), model=None, training_config={})
+    try:
+        for number, scenario in enumerate(scenarios, 7):
+            tracker.record(_event(scenario=scenario, commit_number=number))
+            assert {name: stream.write for name, stream in streams.items()} == original
+        runs = len(set(scenarios))
+        assert [call["settings"] for call in client.init_calls] == [{"console": "off"}] * runs
+        assert callbacks == []
+        assert all(stream.getvalue() == "initializing" * runs for stream in streams.values())
+    finally:
+        tracker.close()
 
 
 @pytest.mark.integration

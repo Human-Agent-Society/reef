@@ -12,6 +12,8 @@ from dataclasses import asdict, dataclass, replace
 from numbers import Integral, Real
 from typing import Any, Literal
 
+from reef.protocol.base import is_finite_number
+
 
 LearningRateDecayStyle = Literal["constant", "linear", "cosine"]
 
@@ -20,7 +22,7 @@ LEARNING_RATE_DECAY_STYLES: tuple[LearningRateDecayStyle, ...] = ("constant", "l
 
 
 def checked_learning_rate(value: object, name: str) -> float:
-    if not isinstance(value, Real) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+    if not isinstance(value, Real) or not is_finite_number(value) or value < 0:
         raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
     return float(value)
 
@@ -29,6 +31,14 @@ def checked_step_count(value: object, name: str) -> int:
     if not isinstance(value, Integral) or isinstance(value, bool) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
     return int(value)
+
+
+def interpolated_rate(low: float, peak: float, fraction: float) -> float:
+    """Interpolate from low to peak without rounding past the peak or missing it at the endpoint."""
+    # The rounded difference added back to low can overflow even when peak is finite.
+    if fraction == 1.0:
+        return peak
+    return min(peak, low + (peak - low) * fraction)
 
 
 @dataclass(frozen=True)
@@ -95,8 +105,7 @@ class LearningRateSchedule:
         """The rate of the optimizer step that follows ``completed_steps`` steps of this schedule."""
         if self.warmup_steps and completed_steps <= self.warmup_steps:
             warmup_fraction = completed_steps / self.warmup_steps
-            learning_rate_range = self.peak_learning_rate - self.initial_learning_rate
-            return self.initial_learning_rate + learning_rate_range * warmup_fraction
+            return interpolated_rate(self.initial_learning_rate, self.peak_learning_rate, warmup_fraction)
         if self.decay_style == "constant":
             return self.peak_learning_rate
         steps_since_warmup = completed_steps - self.warmup_steps
@@ -107,7 +116,7 @@ class LearningRateSchedule:
             decay_factor = 1.0 - decay_fraction
         else:
             decay_factor = 0.5 * (math.cos(math.pi * decay_fraction) + 1.0)
-        return self.min_learning_rate + decay_factor * (self.peak_learning_rate - self.min_learning_rate)
+        return interpolated_rate(self.min_learning_rate, self.peak_learning_rate, decay_factor)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

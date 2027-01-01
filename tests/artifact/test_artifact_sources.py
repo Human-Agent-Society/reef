@@ -22,6 +22,8 @@ import pytest
 from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 
 from reef.artifact.artifact import ArtifactSourceError
@@ -623,3 +625,54 @@ def test_a_model_is_a_directory_of_this_host_or_a_hugging_face_repository(tmp_pa
         with pytest.raises(ArtifactSourceError, match="is no directory on this host and no Hugging Face repository"):
             model_directory(model)
     assert len(calls) == 2
+
+
+# Fixes: a4518b4ce
+@pytest.mark.unit
+def test_streamed_s3_digest_is_independent_of_read_boundaries(s3):
+    """A short chunk is data and the empty chunk ends the object. Always release its stream."""
+    client, _ = s3
+
+    @settings(max_examples=30, deadline=None)
+    @given(st.binary(max_size=4096), st.integers(1, 257))
+    @example(b"", 1)
+    @example(b"abcdef" * 80, 7)
+    def check(payload, chunk):
+        client.objects = {"models/a/file": payload}
+        sizes = []
+
+        class ShortReads(io.BytesIO):
+            def read(self, size=-1):
+                assert 0 < size <= 1 << 20
+                sizes.append(size)
+                return super().read(min(size, chunk))
+
+        body = ShortReads(payload)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(client, "get_object", lambda **kwargs: {"Body": body})
+            files = S3Reader.from_config({}).open("s3://bucket/models/a")
+            assert files.sha256("file") == hashlib.sha256(payload).hexdigest()
+        assert len(sizes) == (len(payload) + chunk - 1) // chunk + 1
+        assert body.closed
+
+    check()
+
+
+# Fixes: d671b6218, a7f08cbb4
+@pytest.mark.unit
+def test_distinct_s3_keys_need_distinct_files_and_folders(s3):
+    client, _ = s3
+
+    @given(st.text("abcdefghijk", min_size=1, max_size=12), st.booleans(), st.booleans())
+    @example("file", False, False)
+    @example("folder", True, True)
+    def check(name, folder, normalize):
+        left, right = (name + "é", name + "e\u0301") if normalize else (name, name.upper())
+        first, second = (left + "/one", right + "/two") if folder else (left, right)
+        client.objects = {f"models/a/{first}": b"first", f"models/a/{second}": b"second"}
+        expected = "differ only by letter case or Unicode normalization" if folder else "multiple objects for file"
+        with pytest.raises(ValueError, match=expected):
+            S3Reader.from_config({}).open("s3://bucket/models/a")
+        assert client.downloads == []
+
+    check()

@@ -3,10 +3,13 @@
 import runpy
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import reef_client
 from aiohttp import web
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.served_app import Served
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "examples"
@@ -109,3 +112,22 @@ def test_client_reports_last_call_receipts_and_waits_for_the_new_version(
     assert all(request["chat_template_kwargs"] == {"enable_thinking": False} for request in requests)
     assert len(requests) == 4 * calls_per_run + (starts and script == "client.py")
     assert ("a new version serves: a2" in capsys.readouterr().out) == starts
+
+
+# Fixes: 3e5083f7e
+@pytest.mark.property
+@pytest.mark.parametrize("script", ["client.py", "agent.py"])
+@settings(max_examples=12, deadline=None)
+@given(polls=st.integers(0, 25), message=st.text("abcxyz", min_size=1, max_size=16))
+def test_clients_stop_at_the_first_startup_failure(script, polls, message):
+    answers = [status("starting", "a1")] * polls + [status("failed", "a1", message)]
+    stand_in = Mock()
+    stand_in.get.side_effect = answers
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(reef_client, "ReefClient", Mock(return_value=stand_in))
+        patch.setattr(time, "sleep", lambda seconds: None)
+        patch.setenv("REEF_TOKEN", "fixture")
+        with pytest.raises(SystemExit, match=message):
+            runpy.run_path(str(EXAMPLES / script), run_name="__main__")
+    assert stand_in.get.call_count == polls + 1
+    stand_in.inference_with_record.assert_not_called()

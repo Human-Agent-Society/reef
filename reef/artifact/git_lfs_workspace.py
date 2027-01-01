@@ -87,6 +87,19 @@ CONFIG_LOCK_FILE = "reef-config.lock"
 PENDING_FSYNC_FILE = ".reef-pending-fsync.json"
 #: The lock file of a local repository that serializes updates and replays of ``PENDING_FSYNC_FILE``.
 PENDING_FSYNC_LOCK_FILE = "reef-pending-fsync.lock"
+#: Characters that ``git ls-remote`` and ``git for-each-ref`` interpret as glob syntax.
+REF_GLOB_CHARS = frozenset("*?[\\")
+#: Local Git config entries written by ``git lfs install --local --skip-smudge``.
+EXPECTED_LFS_FILTERS: Mapping[str, str] = {
+    "filter.lfs.clean": "git-lfs clean -- %f",
+    "filter.lfs.smudge": "git-lfs smudge --skip -- %f",
+    "filter.lfs.process": "git-lfs filter-process --skip",
+    "filter.lfs.required": "true",
+}
+#: Hook files written by ``git lfs install --local --skip-smudge`` under ``core.hooksPath``.
+LFS_HOOKS = ("pre-push", "post-checkout", "post-commit", "post-merge")
+#: File beside ``core.hooksPath`` recording SHA-256 digests of the hooks written by ``git lfs install``.
+HOOK_DIGESTS_FILE = "reef-hooks.sha256.json"
 # Backend instances in one process can share a working directory.
 WORKSPACE_LOCKS: dict[Path, RLock] = {}
 FETCH_LOCKS: dict[Path, Lock] = {}
@@ -409,6 +422,126 @@ def read_local_git_config(git: GitClient, git_dir: Sequence[str], key: str) -> s
         if isinstance(exc.__cause__, subprocess.CalledProcessError) and exc.__cause__.returncode == 1:
             return ""
         raise
+
+
+def read_local_git_config_map(git: GitClient, *, cwd: Path) -> dict[str, str]:
+    """Return local Git config entries in the repository at ``cwd``, preserving case-sensitive subsection names.
+
+    ``git config --list`` already emits section and variable names in lowercase while keeping subsection casing intact.
+    """
+    output = git.run(("git", "config", "--local", "-z", "--list"), cwd=cwd)
+    values: dict[str, str] = {}
+    for entry in output.split("\0"):
+        if not entry:
+            continue
+        key, sep, value = entry.partition("\n")
+        values[key] = value if sep else ""
+    return values
+
+
+def hook_digests(hooks: Path) -> dict[str, str] | None:
+    """Return SHA-256 hex digests for every file in ``LFS_HOOKS`` under ``hooks``, or None when any is missing,
+    non-executable, or unreadable."""
+    digests: dict[str, str] = {}
+    for name in LFS_HOOKS:
+        path = hooks / name
+        if not path.is_file() or (os.name != "nt" and not os.access(path, os.X_OK)):
+            return None
+        try:
+            digests[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+    return digests
+
+
+def has_configured_lfs_clone(hooks: Path, local_config: Mapping[str, str]) -> bool:
+    """Return whether ``local_config`` and ``hooks`` already match ``git lfs install --local --skip-smudge``."""
+    if local_config.get("core.hookspath") != str(hooks):
+        return False
+    if not all(local_config.get(key) == value for key, value in EXPECTED_LFS_FILTERS.items()):
+        return False
+    try:
+        recorded = durable_files.read_json(hooks.with_name(HOOK_DIGESTS_FILE))
+    except (OSError, ValueError):
+        return False
+    if recorded is None:
+        return False
+    actual = hook_digests(hooks)
+    return actual is not None and recorded == actual
+
+
+def local_ref_patterns(names: Sequence[str]) -> tuple[list[str], set[str], list[str]] | None:
+    """Translate exact ``refs/...`` names and ``refs/.../*`` prefixes into ``git for-each-ref`` arguments.
+
+    Return ``(arguments, exact_refs, prefixes)`` when every entry can be served accurately with ``for-each-ref``,
+    and None otherwise so callers fall back to ``git ls-remote``.
+    """
+    arguments: list[str] = []
+    exact_refs: set[str] = set()
+    prefixes: list[str] = []
+    for name in names:
+        if not name.startswith("refs/"):
+            return None
+        if name.endswith("/*"):
+            prefix = name[:-1]
+            if any(char in REF_GLOB_CHARS for char in prefix):
+                return None
+            arguments.append(prefix)
+            prefixes.append(prefix)
+        elif name.endswith("/") or any(char in REF_GLOB_CHARS for char in name):
+            return None
+        else:
+            arguments.append(name)
+            exact_refs.add(name)
+    return list(dict.fromkeys(arguments)), exact_refs, prefixes
+
+
+def read_remote_refs(
+    git: GitClient,
+    repository: str,
+    names: Sequence[str],
+    *,
+    local_repository: Path | None,
+    cwd: Path | None = None,
+    source_error: bool = False,
+    timeout_s: float | None = None,
+) -> dict[str, str]:
+    """Read the object ID of each ref in ``repository`` matching ``names``, keyed by ref name.
+
+    When ``local_repository`` is set and every entry is an exact ``refs/...`` name or a ``refs/.../*`` prefix,
+    resolve relative ``local_repository`` paths to absolute paths and read directly with
+    ``git --git-dir <local_repository> for-each-ref``, filtering results to match ``git ls-remote`` semantics
+    (exact ref match rather than child prefix, recursive match for trailing ``/*``). Otherwise run ``git ls-remote``.
+    """
+    if not names:
+        return {}
+    query = local_ref_patterns(names) if local_repository is not None else None
+    if query is None:
+        output = git.run(
+            ("git", "ls-remote", repository, *names),
+            cwd=cwd,
+            source_error=source_error,
+            timeout_s=timeout_s,
+        )
+        return {name: commit for commit, name in (line.split() for line in output.splitlines())}
+    arguments, exact_refs, prefixes = query
+    git_dir = (
+        local_repository.absolute()
+        if local_repository is not None and not local_repository.is_absolute()
+        else local_repository
+    )
+    output = git.run(
+        ("git", "--git-dir", str(git_dir), "for-each-ref", "--format=%(objectname) %(refname)", *arguments),
+        cwd=cwd,
+        source_error=source_error,
+        timeout_s=timeout_s,
+    )
+    refs: dict[str, str] = {}
+    for line in output.splitlines():
+        commit, name = line.split()
+        if name in exact_refs or any(name.startswith(prefix) for prefix in prefixes):
+            refs[name] = commit
+    return refs
 
 
 def configure_local_repository_fsync(repository: Path, git: GitClient) -> None:
@@ -774,7 +907,8 @@ class GitWorkspace:
         if isinstance(repository, Path) and not repository.exists():
             initialize_local_repository(repository, self.client)
         #: The repository's directory when it is local (``local_directory``), else None.
-        self.local_repository = local_directory(self.repository)
+        local = local_directory(self.repository)
+        self.local_repository = None if local is None else local.absolute()
         self.lfs_objects = (
             self.clone_dir / ".git" / "lfs" / "objects"
             if self.local_repository is None
@@ -891,20 +1025,32 @@ class GitWorkspace:
             self.make_clone()
         # Keep LFS hooks separate from global hooks and hooks copied by Git templates.
         hooks = self.clone_dir / ".git" / "reef-hooks"
-        self.client.git("config", "--local", "core.hooksPath", str(hooks))
-        self.client.git("lfs", "install", "--local", "--skip-smudge")
-        try:
-            clean_filter = self.client.git("config", "--local", "--get", "filter.lfs.clean")
-        except ArtifactPublicationError:
-            clean_filter = ""
-        self.lfs_clean_configured = bool(clean_filter)
+        local_config = read_local_git_config_map(self.client, cwd=self.clone_dir)
+        configured = has_configured_lfs_clone(hooks, local_config)
+        if configured:
+            self.lfs_clean_configured = True
+        else:
+            self.client.git("config", "--local", "core.hooksPath", str(hooks))
+            self.client.git("lfs", "install", "--local", "--skip-smudge")
+            digests = hook_digests(hooks)
+            digest_file = hooks.with_name(HOOK_DIGESTS_FILE)
+            if digests is not None:
+                durable_files.write_json(digest_file, digests)
+            else:
+                digest_file.unlink(missing_ok=True)
+            try:
+                clean_filter = self.client.git("config", "--local", "--get", "filter.lfs.clean")
+            except ArtifactPublicationError:
+                clean_filter = ""
+            self.lfs_clean_configured = bool(clean_filter)
         # A publish indexes a staged tree that has no .gitattributes of Reef's own, so the LFS
         # patterns also live in the repository's attributes, which take precedence over the tree's.
         # RAW_ATTRIBUTES comes first so tree .gitattributes entries cannot rewrite bytes or run arbitrary
         # filters during checkout; file_changes uses a separate attributes dir without -filter for classification.
         if self.local_repository is not None:
             configure_local_repository_fsync(self.local_repository, self.client)
-            configure_local_repository_fsync(self.clone_dir / ".git", self.client)
+            if not configured or not all(local_config.get(key.lower()) == value for key, value in git_fsync_config()):
+                configure_local_repository_fsync(self.clone_dir / ".git", self.client)
         repository_attributes = self.clone_dir / ".git" / "info" / "attributes"
         durable_files.mkdir_durable(repository_attributes.parent.resolve())
         durable_files.write_text(repository_attributes, RAW_ATTRIBUTES + LFS_ATTRIBUTES)
@@ -1359,10 +1505,13 @@ class GitWorkspace:
     def ls_remote(self, *names: str) -> dict[str, str]:
         """The object ID of each remote ref that one of the full names or patterns ``names`` names, by ref name; a
         ref that does not exist is absent. One call reads them all; without a name, nothing is read."""
-        if not names:
-            return {}
-        output = self.client.git("ls-remote", "origin", *names)
-        return {name: commit for commit, name in (line.split() for line in output.splitlines())}
+        return read_remote_refs(
+            self.client,
+            "origin",
+            names,
+            local_repository=self.local_repository,
+            cwd=self.clone_dir,
+        )
 
     def cache_checkout(
         self,

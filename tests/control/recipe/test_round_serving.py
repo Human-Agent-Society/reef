@@ -7,9 +7,12 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.polling import became_true
 from tests.support.recipe_sources import tar_gz
 from tests.support.records import inference
@@ -465,3 +468,27 @@ def test_the_first_commit_that_bound_an_artifact_made_it() -> None:
             record = catalog.making_record(artifact)
             assert (record and record.commit_number) == number
             assert catalog.isolated_artifact(artifact) == (number in (1, 3))
+
+
+# Fixes: f28261168, 69fb31699
+@pytest.mark.integration
+@settings(max_examples=6, deadline=None)
+@given(st.sampled_from(("before_proposal", "after_proposal", "unchanged")), st.booleans())
+def test_a_training_choice_is_decided_against_the_active_artifact_at_decision_time(when, accepted):
+    with TemporaryDirectory() as directory:
+        run = RoundRun(Path(directory), WITH_TESTS)
+        try:
+            candidate = run.trained("candidate")
+            other = run.trained("other")
+            assert run.active() == run.root
+            if when == "before_proposal":
+                run.dispatcher.serving.activate("s", other)
+            run.propose(candidate)
+            if when == "after_proposal":
+                run.dispatcher.serving.activate("s", other)
+            assert run.active() == (run.root if when == "unchanged" else other)
+            run.end_trial(RoundCheckResult(candidate if accepted else None, "tests ended"))
+            expected = other if when != "unchanged" else candidate if accepted else run.root
+            assert run.active() == expected
+        finally:
+            run.close()

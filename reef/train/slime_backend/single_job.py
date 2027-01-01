@@ -14,24 +14,41 @@ when it runs.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+import json
+import logging
+import time
+from collections.abc import Callable, Mapping
+from copy import deepcopy
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
+from reef.core.training_jobs import SavedCheckpoint
 from reef.storage.data.training_job import TrainingJob
 from reef.train.learning_rate import LearningRateScheduleState
-from reef.train.local_jobs import LocalJobComponent
+from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES, OptionValue, slime_arguments
-from reef.train.slime_backend.checkpoints import SlimeStart
+from reef.train.slime_backend.checkpoints import (
+    PUBLISHED_START,
+    START_STATE,
+    SlimeStart,
+    published_start,
+    write_published_start,
+)
 from reef.train.slime_backend.dataset import save_root
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
+    CheckpointStorage,
+    RetentionSettings,
     checkpoint_record_path,
     megatron_iteration_path,
     saved_progress,
 )
 from reef.train.slime_backend.settings import SlimeSettings
+
+logger = logging.getLogger(__name__)
+CheckpointPublisher = Callable[[str, SavedCheckpoint], None]
 
 #: The directory of the starts under a save root, and the name of the start that holds the startup weights.
 STARTS_DIRECTORY = "reef-starts"
@@ -65,11 +82,14 @@ class SaveRoot:
 
     root: Path
     megatron_root: Path
+    hf_template: str | None = None
 
     @classmethod
     def of_options(cls, save_hf: str, megatron_root: str) -> SaveRoot:
         """The save root of the Slime options ``save-hf``, a checkpoint template, and ``save``."""
-        return cls(save_root(save_hf), Path(megatron_root).expanduser().resolve())
+        return cls(
+            save_root(save_hf), Path(megatron_root).expanduser().resolve(), str(Path(save_hf).expanduser().absolute())
+        )
 
     @property
     def base_start(self) -> Path:
@@ -96,6 +116,24 @@ class SaveRoot:
     def checkpoint_record(self, rollout_id: int) -> Path:
         """The backend's record of the saved rollout ``rollout_id``."""
         return checkpoint_record_path(self.root, rollout_id)
+
+    def publication_storage(self) -> CheckpointStorage:
+        """Open the catalog for a decision alone, without reserving space or reconciling unrelated saves."""
+        return CheckpointStorage(
+            RetentionSettings(),
+            hf_template=self.hf_template or str(self.root / "hf" / "{rollout_id}"),
+            megatron_root=self.megatron_root,
+        )
+
+    def retry_publication(
+        self, job_id: str, rollout_id: int, step: int, *, publish_checkpoint: CheckpointPublisher
+    ) -> None:
+        """Retry a recorded full-weight checkpoint without running workers or changing a terminal job result."""
+        publish_saved_checkpoint(self.publication_storage(), job_id, rollout_id, step, publish_checkpoint)
+
+    def abandon_publication(self, job_id: str, rollout_id: int, step: int) -> None:
+        """Release this pending export for retention after deciding it need not reach its destination."""
+        self.publication_storage().finish_publication(job_id, rollout_id, step, publish=None)
 
     def schedule_progress(self, rollout_id: int) -> dict[str, object]:
         """Return the exact counters to keep beside a weights-only export. Reject a missing native count."""
@@ -135,6 +173,69 @@ class SaveRoot:
         return self.base_start
 
 
+def check_publication_start(start: Path, expected: SlimeStart) -> None:
+    """Require the same training state, including JSON boolean and number types."""
+    actual = SlimeStart.read(start)
+    # Python equality treats a boolean as a count of zero or one.
+    if json.dumps(asdict(actual), sort_keys=True) != json.dumps(asdict(expected), sort_keys=True):
+        raise ValueError("the saved start disagrees with the publication")
+
+
+def publish_saved_checkpoint(
+    storage: CheckpointStorage,
+    job_id: str,
+    rollout_id: int,
+    step: int,
+    publish_checkpoint: Callable[[str, SavedCheckpoint], object],
+) -> None:
+    """Replay the same job checkpoint after a lost reply. A normal synchronous return acknowledges it."""
+
+    def publish(record: Mapping[str, Any]) -> None:
+        start = storage.root / STARTS_DIRECTORY / f"rollout_{rollout_id}"
+        export = storage.pair_paths(rollout_id)[0]
+        metadata = record["publication"]
+        schedule = record.get("schedule_state")
+        expected = SlimeStart(
+            rollout_id,
+            metadata["objective"],
+            metadata["algorithm_state"],
+            None if schedule is None else LearningRateScheduleState.from_dict(schedule),
+        )
+        # Keep the locked record independent of anything the publisher does to the metrics.
+        checkpoint = SavedCheckpoint(step, str(start), str(export), deepcopy(metadata["metrics"]))
+        saved = saved_checkpoints(storage.root / JOBS_DIRECTORY / job_id)
+        recorded = bool(saved and saved[-1].step >= step)
+        if recorded and saved[-1] != checkpoint:
+            raise ValueError(f"no matching saved checkpoint for job {job_id} step {step}")
+        if start.is_symlink() or (start / START_STATE).is_symlink() or (export / PUBLISHED_START).is_symlink():
+            raise ValueError("unsafe checkpoint start")
+
+        # A crash or cancellation can leave a complete pair without a job entry. Finish only
+        # missing start files in that case. Never change the terminal result or checkpoint list.
+        if not recorded:
+            if (start / START_STATE).exists():
+                check_publication_start(start, expected)
+            if not (export / PUBLISHED_START).exists():
+                write_published_start(export, start)
+        if published_start(export) != str(start):
+            raise ValueError(f"no matching saved checkpoint for job {job_id} step {step}")
+        # As in write_rollout_start, expose a new start only once the export points to it.
+        if not recorded and not (start / START_STATE).exists():
+            expected.write(start)
+        check_publication_start(start, expected)
+        before = time.monotonic()
+        try:
+            result = publish_checkpoint(job_id, checkpoint)
+            if result is not None:
+                raise TypeError("a synchronous checkpoint publisher must return None")
+        except Exception:
+            logger.exception("job %s step %d publication failed after %.3fs", job_id, step, time.monotonic() - before)
+            raise
+        logger.info("job %s step %d published in %.3fs", job_id, step, time.monotonic() - before)
+
+    storage.finish_publication(job_id, rollout_id, step, publish=publish)
+
+
 def saved_rollout_id(start: Path) -> int | None:
     """The rollout whose checkpoint the start directory ``start`` continues, or None for the startup weights."""
     return SlimeStart.read(start).rollout_id
@@ -154,12 +255,15 @@ def start_single_job(
     ray_address: str,
     namespace: str,
     train_timeout_seconds: float,
+    publish_checkpoint: CheckpointPublisher | None = None,
 ) -> LocalJobComponent:
     """Start the workers of ``job`` on the Ray cluster at ``ray_address`` and return its runner.
 
     ``arguments`` are ``single_job_arguments``. With ``rolls_out`` the job uses Slime's own rollout loop, and the
     runner starts the rollout engines that the arguments give GPUs. Without it the job trains samples, and the
     runner starts no engine. The caller drives the runner with ``start_jobs``, ``submit``, ``status`` and ``close``.
+    For full weights, ``publish_checkpoint(job_id, checkpoint)`` can durably copy each export. The caller
+    bounds its duration, handles cancellation and makes retries idempotent by job and step.
     """
     from reef.train.slime_backend.runner import start_slime_runner
 
@@ -170,4 +274,6 @@ def start_single_job(
         namespace=namespace,
         train_timeout_s=train_timeout_seconds,
     )
-    return start_slime_runner(settings, job, save.job_directory(job.job_id), serving=rolls_out)
+    return start_slime_runner(
+        settings, job, save.job_directory(job.job_id), serving=rolls_out, publish_checkpoint=publish_checkpoint
+    )

@@ -8,10 +8,13 @@ import threading
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.recipe_sources import tar_gz
 
 from reef.config.parsing import service_config_from_mapping
@@ -406,3 +409,29 @@ def test_a_recipe_names_only_objectives_of_the_backend_that_trains_its_target(tm
         read_recipe_directory(source_digest(data), {}, sources, {**components, "harness": frozenset({"another"})})
     # A backend that lists no names checks each job's objective itself.
     assert read_recipe_directory(source_digest(data), {}, sources, {"harness": None}).manifest.target == "harness"
+
+
+# Fixes: 5cd2b1311, 4a3e2c936
+@settings(max_examples=5, deadline=None)
+@given(st.from_regex("demo-[a-z]{1,8}", fullmatch=True), st.integers(1, 4))
+def test_rejected_starts_leave_the_name_free_but_deletion_retires_it(name, retries):
+    with TemporaryDirectory() as temporary:
+        app = assembly.build_app(deployment(Path(temporary)), environ={})
+
+        async def run():
+            async with TestClient(TestServer(app)) as client:
+                for i in range(retries):
+                    rejected = await client.post(
+                        "/reef/scenarios", headers=AUTH, json={"name": name, "recipe_run": {"source": f"{i:064x}"}}
+                    )
+                    assert rejected.status == 400 and "keeps no recipe source" in await rejected.text()
+                    assert (await (await client.get("/reef/scenarios", headers=AUTH)).json())["scenarios"] == []
+                created = await client.post("/reef/scenarios", headers=AUTH, json={"name": name})
+                assert created.status == 201
+                removed = await client.delete(f"/reef/scenarios/{name}", headers=AUTH)
+                assert removed.status == 200
+                for _ in range(retries):
+                    again = await client.post("/reef/scenarios", headers=AUTH, json={"name": name})
+                    assert again.status == 409 and "was deleted" in await again.text()
+
+        asyncio.run(run())

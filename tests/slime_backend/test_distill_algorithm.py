@@ -16,6 +16,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.trajectories import policy_trajectory
 
 from reef.core.trajectory.atif import source_record_id
@@ -332,3 +334,30 @@ def test_distillation_rejects_per_token_loss_with_skipped_response_tokens():
                 algorithm.validate_specific_args(args, "distillation")
         else:
             algorithm.validate_specific_args(args, "distillation")
+
+
+# Fixes: 5dee0a19e
+@pytest.mark.property
+@given(st.lists(st.one_of(st.none(), st.integers(1, 100)), min_size=1, max_size=8), st.integers(0, 2))
+@example([7, 20], 0)
+@example([7, None], 1)
+def test_distillation_accepts_only_complete_sampler_rows_and_full_token_denominators(scores, skipped):
+    payload = _payload(TEACHER_TOKENS)
+    [row] = payload["samples"]
+    samples = [
+        [f"i{i}", *row[1:3], [] if score is None else [-score / 100] * 3, *row[4:]] for i, score in enumerate(scores)
+    ]
+    payload.update(samples=samples, rollout_ids=list(range(len(scores))), external_step_sizes=[len(scores)])
+    algorithm = resolve_loss_family(TOY)
+    data = to_slime_rollout_data(payload, algorithm)
+    if None in scores:
+        assert "rollout_log_probs" not in data
+    else:
+        assert data["rollout_log_probs"] == [sample[3] for sample in samples]
+    args = SimpleNamespace(num_steps_per_rollout=1, calculate_per_token_loss=True)
+    algorithm.apply_driver_options(args, ToySettings(skip_response_tokens=skipped))
+    if skipped:
+        with pytest.raises(RuntimeError, match="cannot combine per-token loss with skipped response tokens"):
+            algorithm.validate_specific_args(args, "distillation")
+    else:
+        algorithm.validate_specific_args(args, "distillation")

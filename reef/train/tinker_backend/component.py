@@ -148,9 +148,12 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         #: Guards the writes of this process into ``base/``.
         self._base_lock = threading.Lock()
 
-    def start_jobs(self) -> None:
+    def start_jobs(self, *, resume_existing: bool = True) -> None:
         """Take ``state_dir`` for this process, then run the jobs: one process at a time runs a state directory's
-        jobs. Raise ``ValueError`` when another process holds it; a second call changes nothing."""
+        jobs. Raise ``ValueError`` when another process holds it; a second call changes nothing.
+
+        ``resume_existing`` is passed to ``LocalJobComponent.start_jobs``.
+        """
         if self._state_lock is not None:
             return
         lock = (self._root / ".lock").open("a")
@@ -160,7 +163,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
             lock.close()
             raise ValueError("Tinker state_dir is already owned by another runtime") from None
         self._state_lock = lock
-        super().start_jobs()
+        super().start_jobs(resume_existing=resume_existing)
 
     def start_at(self, directory: Path) -> TinkerCheckpoint | FreshStart:
         """The start that ``directory`` holds: a checkpoint manifest that ``facts.validated`` takes; else ``ValueError``.

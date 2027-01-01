@@ -56,6 +56,7 @@ from reef.artifact.git_lfs_workspace import (
     fsync_tree,
     git_fsync_config,
     local_directory,
+    read_remote_refs,
     removal,
     remove_workspace,
     same_file,
@@ -120,7 +121,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         with self._workspace.lock:
             self._workspace.open_repository()
         other = HUB_REFS if refs == REEF_REFS else REEF_REFS
-        if self._workspace.client.git("ls-remote", "origin", *other.patterns):
+        if self._workspace.ls_remote(*other.patterns):
             raise ArtifactSourceError(
                 f"artifact repository {self._workspace.repository} keeps its refs under {other.moving} and {other.fixed}; "
                 "configure the storage.artifact-backend refs that match it"
@@ -724,17 +725,23 @@ class GitLFSArtifactBackend(ArtifactBackend):
         """List registered scenarios from one ``ls-remote`` without acquiring any scenario workspace lock."""
         return tuple(sorted(set(self.persisted_registrations())))
 
+    def read_refs(self, *names: str, timeout_s: float | None = None) -> dict[str, str]:
+        """Read refs matching ``names`` from the configured repository without taking any scenario workspace lock."""
+        return read_remote_refs(
+            GitClient(self._work_dir / ".registration-check", self._git_config),
+            str(self._repository),
+            names,
+            local_repository=local_directory(str(self._repository)),
+            source_error=True,
+            timeout_s=timeout_s,
+        )
+
     def has_persisted_registration(self, scenario: str) -> bool:
         if isinstance(self._repository, Path) and not self._repository.exists():
             return False
         encoded = encoded_scenario(scenario)
         ref_name = self._refs.scenario(encoded)
-        output = GitClient(self._work_dir / ".registration-check", self._git_config).run(
-            ("git", "ls-remote", str(self._repository), ref_name),
-            source_error=True,
-            timeout_s=REGISTRATION_CHECK_TIMEOUT_SECONDS,
-        )
-        return bool(output)
+        return bool(self.read_refs(ref_name, timeout_s=REGISTRATION_CHECK_TIMEOUT_SECONDS))
 
     @property
     def archives_registrations(self) -> bool:
@@ -853,10 +860,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
         if previous is not None:
             named: set[str] = set()
             if repository_exists:
-                output = client.run(
-                    ("git", "ls-remote", str(self._repository), f"{self._refs.moving}contents/*"), source_error=True
-                )
-                named = {line.split()[0] for line in output.splitlines() if line}
+                named = set(self.read_refs(f"{self._refs.moving}contents/*").values())
             for marker in self._cache_dir.glob(f"*{DISCARDED_SUFFIX}"):
                 if marker.stat().st_mtime >= previous:
                     continue
@@ -874,22 +878,15 @@ class GitLFSArtifactBackend(ArtifactBackend):
         if isinstance(self._repository, Path) and not self._repository.exists():
             return False
         encoded = encoded_scenario(scenario)
-        output = GitClient(self._work_dir / ".registration-check", self._git_config).run(
-            ("git", "ls-remote", str(self._repository), self._refs.archived(encoded, "*")),
-            source_error=True,
-        )
-        return bool(output)
+        return bool(self.read_refs(self._refs.archived(encoded, "*")))
 
     def persisted_registrations(self) -> tuple[str, ...]:
         if isinstance(self._repository, Path) and not self._repository.exists():
             return ()
-        output = GitClient(self._work_dir / ".registration-check", self._git_config).run(
-            ("git", "ls-remote", str(self._repository), self._refs.scenario("*")),
-            source_error=True,
-        )
+        refs = self.read_refs(self._refs.scenario("*"))
         names = []
-        for line in output.splitlines():
-            encoded = line.split(self._refs.scenario(""))[-1].strip()
+        for ref_name in refs:
+            encoded = ref_name.split(self._refs.scenario(""))[-1].strip()
             if not encoded:
                 continue
             padded = encoded + "=" * (-len(encoded) % 4)

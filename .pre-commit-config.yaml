@@ -54,6 +54,12 @@ repos:
         entry: python .github/scripts/check_readme_i18n.py
         language: system
         pass_filenames: false
+      - id: property-links
+        name: Check links between historical fixes and generated tests
+        entry: python verification/history.py --check
+        language: system
+        pass_filenames: false
+        files: ^((tests|verification/retired)/.+\.py|verification/history\.py|docs/site/scripts/.*\.test\.mjs)$
       - id: test-layout
         name: Check test placement and installed-wheel selection
         entry: python .github/scripts/check_test_layout.py

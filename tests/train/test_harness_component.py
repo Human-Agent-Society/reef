@@ -59,14 +59,16 @@ from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.durable_files import read_json, write_json
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import TrainingArtifactLayout
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.backend import JobProgress
-from reef.train.harness_backend.component import OUTCOME_FILE, HarnessTrainingComponent
+from reef.train.harness_backend.component import OUTCOME_FILE, TREE_DIR, HarnessTrainingComponent
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.settings import HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
+from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE
 from reef.train.service.job_queue import cancel_scenario_job
 from reef.train.service.worker import TrainingJobWorker
 
@@ -186,6 +188,73 @@ def test_a_resumed_job_commits_its_settled_step_and_runs_no_second_step(tmp_path
         assert calls == [1]
     finally:
         restarted.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_directory", [True, False])
+def test_adopted_resumed_harness_outcome_rebases_checkpoint_path(tmp_path: Path, with_directory: bool) -> None:
+    calls: list[int] = []
+
+    def method(workspace, services):
+        calls.append(workspace.step)
+        return MARKER
+
+    component = component_of(tmp_path, method)
+    # Use a different jobs-root basename and mount depth than the original host's recorded path.
+    component.jobs_root = tmp_path / "hosts" / "b" / "custom-jobs-root"
+    job_dir = component.job_directory("one")
+    tree_dir = job_dir / TREE_DIR
+    PI_SEED.apply(MARKER).write(tree_dir)
+
+    host_a_dir = "/host-a/shared/jobs/one"
+    checkpoint: dict[str, str] = {"path": f"{host_a_dir}/{TREE_DIR}"}
+    if with_directory:
+        checkpoint["directory"] = host_a_dir
+    submitted = job(component, "one", start=seed_start(component, tmp_path))
+    write_json(
+        job_dir / JOB_FILE,
+        {
+            "scenario": submitted.scenario,
+            "start": submitted.start,
+            "data": {**submitted.data.to_dict(), "path": str(submitted.data.path), "task_paths": []},
+            "parameters": dict(submitted.parameters),
+            "component": submitted.component,
+        },
+    )
+    write_json(
+        job_dir / OUTCOME_FILE,
+        {
+            "steps": 1,
+            "harness": component.state_after(None)[1].to_json(),
+            "metrics": {"score": 1.0},
+            "checkpoint": checkpoint,
+            "error": None,
+        },
+    )
+
+    component.start_jobs(resume_existing=False)
+    try:
+        component.submit(submitted)
+        status = ended(component, "one")
+        assert status.state == "finished", status.error
+        assert calls == []
+        assert len(status.checkpoints) == 1
+        assert status.checkpoints[0].path == str(tree_dir)
+        assert status.checkpoints[0].artifact_path == str(tree_dir)
+        assert Path(status.checkpoints[0].artifact_path).is_dir()
+        recorded = read_json(job_dir / CHECKPOINTS_FILE)
+        assert recorded is not None
+        assert recorded["checkpoints"] == [
+            {
+                "step": 0,
+                "path": str(tree_dir),
+                "artifact_path": str(tree_dir),
+                "metrics": {"score": 1.0},
+                "directory": str(job_dir),
+            }
+        ]
+    finally:
+        component.close()
 
 
 @pytest.mark.integration
@@ -715,6 +784,80 @@ for _ in range(300):
         fast_runs = sorted(agent_dir.glob("fast-run-*"))
         assert fast_runs
         assert json.loads(fast_runs[0].read_text(encoding="utf-8"))["old_alive"] == []
+    finally:
+        kill_pids([pid for _, pid in recorded_runs(agent_dir)])
+        component.close()
+
+
+@pytest.mark.unit
+def test_cancelling_a_harness_job_after_writing_session_jsonl_leaves_record_dir_free_for_next_job(
+    tmp_path: Path,
+) -> None:
+    agent_dir = tmp_path / "eval-agent-session"
+    agent_dir.mkdir()
+    binary = agent_dir / "pi"
+    fast = agent_dir / "fast"
+    wrote_session = agent_dir / "wrote-session"
+    binary.write_text(
+        """#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+folder = pathlib.Path(__file__).parent
+session_dir = pathlib.Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
+session_dir.mkdir(parents=True, exist_ok=True)
+if (folder / "fast").exists():
+    prompt = sys.argv[-1]
+    package = pathlib.Path(sys.argv[sys.argv.index("-e") + 1])
+    rules_path = package / "rules.md"
+    event = {"type": "agent_end", "prompt": prompt, "rules": rules_path.read_text() if rules_path.exists() else ""}
+    (session_dir / "session.jsonl").write_text(json.dumps(event) + "\\n")
+    raise SystemExit(0)
+(session_dir / "session.jsonl").write_text(json.dumps({"type": "agent_end", "partial": True}) + "\\n")
+pid_tmp = folder / "wrote-session.tmp"
+pid_tmp.write_text(str(os.getpid()))
+os.replace(pid_tmp, folder / "wrote-session")
+record = folder / f"run-{time.time():.6f}-{os.getpid()}"
+for _ in range(300):
+    record.write_text(str(time.time()))
+    time.sleep(0.05)
+""",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    _, live = harness_jobs(
+        tmp_path,
+        lambda workspace, services: MARKER,
+        worker_executor=ExecutorSettings("uni", workers=1),
+        binary=str(binary),
+    )
+    component = live.harness_component
+    assert isinstance(component, HarnessTrainingComponent)
+    component.start_jobs()
+    try:
+        start = seed_start(component, tmp_path)
+        component.submit(job(component, "one", start=start))
+
+        def read_session_pid() -> int | None:
+            try:
+                text = wrote_session.read_text(encoding="utf-8").strip()
+            except OSError:
+                return None
+            return int(text) if text.isdigit() else None
+
+        first_pid = wait_for_value(
+            read_session_pid,
+            timeout_seconds=10.0,
+            interval_seconds=0.02,
+            message="evaluated agent process of job one never wrote session.jsonl",
+        )
+        component.cancel("one")
+        fast.write_text("go\n", encoding="utf-8")
+        component.submit(job(component, "two", start=start, previous="one"))
+        first = ended(component, "one", seconds=5.0)
+        second = ended(component, "two", seconds=10.0)
+        assert first.state == "failed" and first.error == "cancelled"
+        assert not process_alive(first_pid)
+        assert second.state == "finished", second.error
+        assert len(second.checkpoints) == 1
     finally:
         kill_pids([pid for _, pid in recorded_runs(agent_dir)])
         component.close()

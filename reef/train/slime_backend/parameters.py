@@ -50,6 +50,7 @@ SLIME_JOB_OPTIONS = frozenset(
         "lr-warmup-fraction",
         "lr-warmup-init",
         "override-opt-param-scheduler",
+        "use-checkpoint-opt-param-scheduler",
         "adam-beta1",
         "adam-beta2",
         "adam-eps",

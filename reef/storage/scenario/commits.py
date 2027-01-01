@@ -17,7 +17,7 @@ from typing import Any, Literal, get_args
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import RootSource, SnapshotRef, decode_snapshot_ref, encode_snapshot_ref
-from reef.protocol.base import ReefError
+from reef.protocol.base import ReefError, json_equal
 
 
 @dataclass(frozen=True)
@@ -382,7 +382,7 @@ class CommitRecord:
             "scenario": self.scenario,
             "commit_number": self.commit_number,
             "checkpoint": self.checkpoint,
-            "algorithm_state": self.algorithm_state,
+            "algorithm_state": deepcopy(self.algorithm_state),
             "record_progress": record_progress,
             "recorded_at": self.recorded_at,
         }
@@ -500,8 +500,8 @@ class CommitRecord:
             and self.isolated == other.isolated
             and self.component == other.component
             and self.components == other.components
-            and self.algorithm_state == other.algorithm_state
-            and self.metrics == other.metrics
+            and json_equal(self.algorithm_state, other.algorithm_state)
+            and json_equal(self.metrics, other.metrics)
         )
 
     def __eq__(self, other: object) -> bool:
@@ -600,7 +600,7 @@ def scenario_metadata_for(
             raise ValueError("scenario metadata component must be a non-empty string or None")
         metadata["component"] = component
     if algorithm_state is not None:
-        metadata["algorithm_state"] = dict(algorithm_state)
+        metadata["algorithm_state"] = deepcopy(dict(algorithm_state))
     if record_progress is not None:
         metadata["record_progress"] = {
             "high_water_sequence": record_progress.high_water_sequence,

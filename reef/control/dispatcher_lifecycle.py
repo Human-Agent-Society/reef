@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from collections.abc import Mapping
 from threading import Event, Lock
 from typing import Any
@@ -82,6 +83,13 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
 
         self.lease_lost = Event()
         self.round_loop: RoundLoop | None = None
+        self.preload_lock = Lock()
+        self.preload_pending: deque[str] = deque()
+        self.preload_pending_set: set[str] = set()
+        self.preload_deferred_set: set[str] = set()
+        self.preload_priority: deque[str] = deque()
+        self.preload_priority_set: set[str] = set()
+        self.preload_in_flight: str | None = None
 
     def control_lease_lost(self) -> None:
         """Another control instance took the lease: no local cycle of this instance runs or commits any more, and
@@ -303,38 +311,125 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
             for name in self.registry.unused_since(time.monotonic() - idle_seconds):
                 self.unload_if_idle(name)
 
+    def prioritize_preload(self, scenario: str) -> None:
+        """Move ``scenario`` ahead of remaining queued preload entries when it has not finished loading yet."""
+        with self.preload_lock:
+            if (
+                scenario in self.preload_pending_set
+                or scenario in self.preload_deferred_set
+                or scenario == self.preload_in_flight
+            ) and scenario not in self.preload_priority_set:
+                self.preload_priority.append(scenario)
+                self.preload_priority_set.add(scenario)
+
+    def next_preload_scenario(self) -> str | None:
+        """Pop the next scenario to preload, preferring scenarios requested while startup is in flight."""
+        with self.preload_lock:
+            kept_priority: deque[str] = deque()
+            while self.preload_priority:
+                scenario = self.preload_priority.popleft()
+                if scenario in self.preload_pending_set:
+                    self.preload_priority_set.discard(scenario)
+                    self.preload_pending_set.discard(scenario)
+                    self.preload_priority.extendleft(reversed(kept_priority))
+                    self.preload_in_flight = scenario
+                    return scenario
+                if scenario in self.preload_deferred_set:
+                    kept_priority.append(scenario)
+                else:
+                    self.preload_priority_set.discard(scenario)
+            self.preload_priority = kept_priority
+            while self.preload_pending:
+                scenario = self.preload_pending.popleft()
+                if scenario in self.preload_pending_set:
+                    self.preload_pending_set.discard(scenario)
+                    self.preload_in_flight = scenario
+                    return scenario
+            self.preload_in_flight = None
+            return None
+
     def preload_scenarios(self, scenarios: tuple[str, ...]) -> None:
         """Load each of ``scenarios`` and wake its workers, on the preload thread of a control process.
 
-        A scenario that finds no free load slot, because every loaded scenario has work, is tried again every
+        Scenarios requested through ``prioritize_preload`` while preload is running or waiting to retry move ahead
+        of the remaining background queue. Loading stops promptly once ``local_workers.closed`` is set. A scenario
+        that finds no free load slot, because every loaded scenario has work, is tried again every
         ``PRELOAD_RETRY_SECONDS`` until it loads, is deleted, or the dispatcher closes: its work, such as a recipe
         run, goes on without a request. At the limit, a load unloads only an idle scenario, so a retry stops no work.
         Any other failure is logged and stored as the scenario's preload error
-        (``ScenarioRegistry.record_preload_error``). The training status shows it in its own field, because a
-        scenario that does not load at start is a different failure from a training step that does not commit.
+        (``ScenarioRegistry.record_preload_error``). The training status shows it in its own field, because a scenario
+        that does not load at start is a different failure from a training step that does not commit.
         """
-        pending = scenarios
+        pending = tuple(dict.fromkeys(scenarios))
         retry = False
-        while pending:
-            deferred: list[str] = []
-            for scenario in pending:
-                try:
-                    # A retry loads a scenario that still exists; it never creates one that a person deleted since.
-                    current = self.registry.get_or_create(scenario, allow_implicit_creation=False if retry else None)
-                    if current is not None:
-                        # The requests that the last run did not finish train now.
-                        self.local_workers.wake(current)
-                except ScenarioCapacityFullError:
-                    if not retry:
-                        logger.info(
-                            "scenario %r is not preloaded yet: the service holds its limit of loaded scenarios",
-                            scenario,
+        try:
+            while pending:
+                if self.local_workers.closed.is_set():
+                    return
+                with self.preload_lock:
+                    self.preload_pending = deque(pending)
+                    self.preload_pending_set = set(pending)
+                    self.preload_deferred_set.clear()
+                    kept_priority = [name for name in self.preload_priority if name in self.preload_pending_set]
+                    self.preload_priority = deque(kept_priority)
+                    self.preload_priority_set = set(kept_priority)
+                deferred: list[str] = []
+                while not self.local_workers.closed.is_set():
+                    scenario = self.next_preload_scenario()
+                    if scenario is None:
+                        break
+                    deferred_current = False
+                    try:
+                        # A retry loads a scenario that still exists; it never creates one that a person deleted since.
+                        current = self.registry.get_or_create(
+                            scenario, allow_implicit_creation=False if retry else None
                         )
-                    deferred.append(scenario)
-                except Exception as exc:
-                    logger.exception("failed to preload scenario %r", scenario)
-                    self.registry.record_preload_error(scenario, f"{type(exc).__name__}: {exc}")
-            if not deferred or self.local_workers.closed.wait(PRELOAD_RETRY_SECONDS):
-                return
-            pending = tuple(deferred)
-            retry = True
+                        if current is not None:
+                            # The requests that the last run did not finish train now.
+                            self.local_workers.wake(current)
+                    except ScenarioCapacityFullError:
+                        deferred_current = True
+                        deferred.append(scenario)
+                        with self.preload_lock:
+                            if self.preload_in_flight == scenario:
+                                self.preload_in_flight = None
+                            self.preload_deferred_set.add(scenario)
+                        if not retry:
+                            logger.info(
+                                "scenario %r is not preloaded yet: the service holds its limit of loaded scenarios",
+                                scenario,
+                            )
+                    except Exception as exc:
+                        logger.exception("failed to preload scenario %r", scenario)
+                        self.registry.record_preload_error(scenario, f"{type(exc).__name__}: {exc}")
+                    finally:
+                        if not deferred_current:
+                            with self.preload_lock:
+                                if self.preload_in_flight == scenario:
+                                    self.preload_in_flight = None
+                                if scenario in self.preload_priority_set:
+                                    self.preload_priority_set.discard(scenario)
+                                    self.preload_priority = deque(
+                                        name for name in self.preload_priority if name != scenario
+                                    )
+                if not deferred:
+                    return
+                with self.preload_lock:
+                    self.preload_pending = deque(deferred)
+                    self.preload_pending_set = set(deferred)
+                    self.preload_deferred_set.clear()
+                    kept_priority = [name for name in self.preload_priority if name in self.preload_pending_set]
+                    self.preload_priority = deque(kept_priority)
+                    self.preload_priority_set = set(kept_priority)
+                if self.local_workers.closed.wait(PRELOAD_RETRY_SECONDS):
+                    return
+                pending = tuple(deferred)
+                retry = True
+        finally:
+            with self.preload_lock:
+                self.preload_pending.clear()
+                self.preload_pending_set.clear()
+                self.preload_deferred_set.clear()
+                self.preload_priority.clear()
+                self.preload_priority_set.clear()
+                self.preload_in_flight = None

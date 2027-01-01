@@ -431,6 +431,40 @@ def test_worker_role_controls_scheduler_restore_and_response_logits_on_startup(m
         assert seen == ([(worker.model, args)] if role == "actor" else [])
 
 
+@pytest.mark.unit
+def test_actor_init_wraps_super_init_with_aligned_optimizer_load(monkeypatch):
+    module = _load_train_actor(monkeypatch)
+    seen = []
+
+    @contextmanager
+    def record_aligned_load(args):
+        seen.append(("enter", args))
+        try:
+            yield
+        finally:
+            seen.append(("exit", args))
+
+    def fake_super_init(self, args, role, with_ref=False, with_opd_teacher=False):
+        seen.append(("super_init", role))
+        return 1
+
+    monkeypatch.setattr(module, "aligned_optimizer_load", record_aligned_load)
+    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "init", fake_super_init, raising=False)
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.opt_param_scheduler = Namespace(num_steps=0, step=lambda increment: None)
+    args = SlimeArguments(
+        offload_train=False,
+        train_env_vars={},
+        finetune=False,
+        no_load_optim=False,
+        override_opt_param_scheduler=True,
+        loss_family="sft",
+    )
+
+    assert actor.init(args, "actor") == 1
+    assert seen == [("enter", args), ("super_init", "actor"), ("exit", args)]
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("offload_train", [False, True])
 def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypatch, tmp_path, offload_train):

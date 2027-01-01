@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import random
 import sqlite3
@@ -14,12 +15,15 @@ from contextlib import closing
 from dataclasses import asdict, replace
 from itertools import batched
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from unittest.mock import Mock
 
 import pytest
 import sqlalchemy
 import sqlalchemy.event
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from sqlalchemy import func, select
 from tests.support.conversations import calls, conversation
 from tests.support.job_data import FixedBatches
@@ -305,30 +309,47 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
         assert (other.read("acme", "new") is not None) == isinstance(writer, SQLiteDataStore)
 
 
+def assert_sqlite_writer_excluded(store):
+    with closing(sqlite3.connect(store.engine.url.database, timeout=0)) as competing:
+        with pytest.raises(sqlite3.OperationalError) as locked:
+            competing.execute("BEGIN IMMEDIATE")
+        assert locked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+
+
 @pytest.mark.parametrize("bulk", [False, True])
 def test_a_delete_reports_an_item_that_another_write_replaced(open_durable_store, monkeypatch, bulk):
     with closing(open_durable_store()) as writer, closing(open_durable_store()) as other:
-        if isinstance(writer, SQLiteDataStore):
-            pytest.skip("SQLite runs one write transaction at a time")
+        sqlite = isinstance(writer, SQLiteDataStore)
         writer.create("acme", [trajectory("a"), trajectory("b")])
         deletes = writer.item_writes.item_deletes
         delete_rows = deletes.delete_rows
 
         def delete_after_successor(connection, owner, rows, *, permanent=False):
             monkeypatch.undo()
-            other.delete("acme", "a")
-            other.create("acme", [trajectory("a", "successor")])
+            if sqlite:
+                # BEGIN IMMEDIATE excludes a competing writer between selection and deletion.
+                assert_sqlite_writer_excluded(other)
+            else:
+                other.delete("acme", "a")
+                other.create("acme", [trajectory("a", "successor")])
             return delete_rows(connection, owner, rows, permanent=permanent)
 
         monkeypatch.setattr(deletes, "delete_rows", delete_after_successor)
-        if bulk:
+        if sqlite:
+            if bulk:
+                assert len(writer.delete_many("acme", ["a", "b"])) == 2
+            else:
+                assert writer.delete("acme", "a")
+            # Only after commit can the competing writer publish its successor.
+            other.create("acme", [trajectory("a", "successor")])
+        elif bulk:
             with pytest.raises(ItemNotFoundError, match="replaced item 'a'"):
                 writer.delete_many("acme", ["a", "b"])
         else:
             assert writer.delete("acme", "a") is False
         # The successor stays, and a refused request deletes nothing.
         assert other.read("acme", "a").content["steps"][0]["message"] == "successor"
-        assert other.read("acme", "b") is not None
+        assert (other.read("acme", "b") is None) == (sqlite and bulk)
 
 
 def test_concurrent_deletes_of_the_same_items_both_end(open_durable_store):
@@ -1696,27 +1717,34 @@ def test_the_record_watermarks_are_the_last_record_sequence_of_each_scenario(sto
     assert store.uses.record_watermarks("globex") == {}
 
 
-def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
-    """SQLite bounds the variables of one statement (32766 by default): an inserted row takes one for each column,
-    and a list of IDs one for each ID. The store sends the rows and the IDs of one call in bounded lists."""
-    task_files = LocalTaskFileStore(tmp_path / "task-files")
-    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
-        # The lower bound keeps the test short. A list of 500 IDs fits in a statement, and 500 rows do not.
-        for read_only in (False, True):
-            with store.transaction(read_only=read_only) as connection:
-                connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 600)
-        ids = [f"t{index:04d}" for index in range(610)]
-        created = store.create("acme", [trajectory(item_id) for item_id in ids])
-        assert [item.item_id for item in created] == ids
-        assert [item.sequence for item in created] == sorted(item.sequence for item in created)
-        assert [item.item_id for item in store.read_many("acme", ids)] == ids
-        patch = {"scenarios": {"math": "train"}, "trajectory_sets": ["large"]}
-        assert len(store.update("acme", ids, patch)) == len(ids)
-        assert [(found.name, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 610)]
-        # The totals of a call take several variables for each rollout.
-        store.create("acme", [rollout_call(index, 1, 0) for index in range(180)])
-        rollouts = [(index, 0) for index in range(610)]
-        assert len(store.call_totals.read("acme", "coding", "e1", rollouts)) == 180
+# Fixes: a4518b4ce
+@settings(max_examples=3, deadline=None)
+@given(st.integers(601, 740), st.integers(100, 220))
+@example(610, 180)
+def test_one_call_takes_more_items_than_one_statement_has_variables(number, rollouts_count) -> None:
+    """Bound parameters count once per ID in a lookup and once per column of every row in an insert."""
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        task_files = LocalTaskFileStore(tmp_path / "task-files")
+        with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
+            # The lower bound keeps the test short. A list of 500 IDs fits in a statement, and 500 rows do not.
+            for read_only in (False, True):
+                with store.transaction(read_only=read_only) as connection:
+                    connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 600)
+            ids = [f"t{index:04d}" for index in range(number)]
+            created = store.create("acme", [trajectory(item_id) for item_id in ids])
+            assert [item.item_id for item in created] == ids
+            assert [item.sequence for item in created] == sorted(item.sequence for item in created)
+            assert [item.item_id for item in store.read_many("acme", ids)] == ids
+            patch = {"scenarios": {"math": "train"}, "trajectory_sets": ["large"]}
+            assert len(store.update("acme", ids, patch)) == len(ids)
+            assert [(found.name, found.item_count) for found in store.sets("acme", "trajectory_set")] == [
+                ("large", number)
+            ]
+            # The totals of a call take several variables for each rollout.
+            store.create("acme", [rollout_call(index, 1, 0) for index in range(rollouts_count)])
+            rollouts = [(index, 0) for index in range(number)]
+            assert len(store.call_totals.read("acme", "coding", "e1", rollouts)) == rollouts_count
 
 
 def test_one_create_takes_calls_of_more_scenarios_than_one_statement_has_variables(tmp_path):
@@ -1838,36 +1866,42 @@ def test_concurrent_updates_of_one_item_keep_every_use(open_durable_store):
             assert len(store.read("acme", item_id).metadata["scenarios"]) == writers
 
 
-@pytest.mark.parametrize(
-    ("read", "expected"),
-    [
-        (lambda store: [store.read("acme", "coding/call-2").item_id], ["coding/call-2"]),
-        (
-            lambda store: [item.item_id for item in store.query("acme", ItemFilter(kind="record"))],
-            ["coding/call-1", "coding/call-2"],
-        ),
-        (
-            lambda store: sorted(store.record_links("acme", ["coding/call-1", "coding/call-2"])),
-            ["coding/call-1", "coding/call-2"],
-        ),
-    ],
-    ids=["read", "query", "record_links"],
-)
-def test_a_read_sees_one_snapshot_while_a_purge_commits(open_durable_store, monkeypatch, read, expected):
-    with closing(open_durable_store()) as store:
-        store.create("acme", calls(1, 2))
-        paths = TrajectoryNodes.paths
+# Fixes: 3568739c6
+@pytest.mark.parametrize("read", ["read", "query", "record_links", "read_many"])
+def test_a_read_sees_one_snapshot_while_a_purge_commits(open_durable_store, monkeypatch, read):
+    cases = itertools.count()
 
-        def paths_after_purge(self, connection, node_sequences, *columns):
-            # The leaf call-2 and its node go between the read's item rows and its node rows.
-            assert store.delete("acme", "coding/call-2")
-            assert store.deleted_items.purge("acme", "coding/call-2")
-            return paths(self, connection, node_sequences, *columns)
+    @settings(max_examples=3, deadline=None)
+    @given(st.integers(2, 8))
+    @example(2)
+    def check(depth):
+        owner = f"client-{next(cases)}"
+        with closing(open_durable_store()) as store:
+            items = calls(*range(1, depth + 1))
+            store.create(owner, items)
+            ids = [item.item_id for item in items]
+            paths = TrajectoryNodes.paths
 
-        with monkeypatch.context() as patch:
-            patch.setattr(TrajectoryNodes, "paths", paths_after_purge)
-            assert read(store) == expected
-        assert store.read("acme", "coding/call-2") is None
+            def paths_after_purge(self, connection, node_sequences, *columns):
+                # The leaf and its node go between the read's item rows and its node rows.
+                assert store.delete(owner, ids[-1])
+                assert store.deleted_items.purge(owner, ids[-1])
+                return paths(self, connection, node_sequences, *columns)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(TrajectoryNodes, "paths", paths_after_purge)
+                if read == "read":
+                    assert store.read(owner, ids[-1]).content == items[-1].content
+                elif read == "query":
+                    assert [i.item_id for i in store.query(owner, ItemFilter(kind="record"))] == ids
+                elif read == "record_links":
+                    assert sorted(store.record_links(owner, ids)) == sorted(ids)
+                else:
+                    assert [i.item_id for i in store.read_many(owner, ids[::-1])] == ids[::-1]
+            assert store.read(owner, ids[-1]) is None
+            assert store.read(owner, ids[-2]).content == items[-2].content
+
+    check()
 
 
 def test_a_create_reads_the_parents_of_its_calls_before_it_takes_the_lock(postgres_config, tmp_path, monkeypatch):
@@ -2257,18 +2291,27 @@ def test_a_directory_published_before_an_error_remains_eligible_for_cleanup(stor
         store.job_directories.job_directory(written[0])
 
 
-def test_a_private_job_directory_ends_with_its_store_and_a_shared_one_survives(tmp_path):
-    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files:
-        memory = SQLiteDataStore(None, files)
-        private = memory.job_directories.write(JobData("empty")).path
-        memory.close()
-        memory.close()
-        assert not private.exists()
+# Fixes: 7b7a910b3
+@settings(max_examples=5, deadline=None)
+@given(st.integers(0, 5), st.integers(1, 4))
+@example(0, 2)
+def test_a_private_job_directory_ends_with_its_store_and_a_shared_one_survives(size, closes) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        sample = policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0)
+        job = JobData("data", (sample,) * size)
+        with closing(LocalTaskFileStore(tmp_path / "tasks")) as files:
+            memory = SQLiteDataStore(None, files)
+            private = memory.job_directories.write(job).path
+            assert private.is_dir()
+            for _ in range(closes):
+                memory.close()
+            assert not private.exists()
 
-        with closing(SQLiteDataStore(tmp_path / "data", files)) as writer:
-            saved = writer.job_directories.write(JobData("empty")).to_dict()
-        with closing(SQLiteDataStore(tmp_path / "data", files)) as reader:
-            assert reader.job_directories.open(saved).read() == JobData("empty")
+            with closing(SQLiteDataStore(tmp_path / "data", files)) as writer:
+                saved = writer.job_directories.write(job).to_dict()
+            with closing(SQLiteDataStore(tmp_path / "data", files)) as reader:
+                assert reader.job_directories.open(saved).read() == job
 
 
 def test_simultaneous_first_uses_of_one_job_directory_keep_the_latest_time(open_durable_store):
@@ -2369,6 +2412,69 @@ def test_an_evaluation_call_links_to_the_calls_of_its_attempt_that_have_the_form
         with pytest.raises(ValueError, match=message):
             store.create("acme", [NewItem(changed.item_id, changed.content, metadata)])
     assert store.create("acme", [changed])[0].inserted
+
+
+# Fixes: ab22a8311
+def test_a_call_listing_advances_by_indexed_sequence_only_as_each_page_is_consumed(store, monkeypatch):
+    items = []
+    for index in range(7):
+        items.extend([rollout_call(0, 1, index), rollout_call(0, 1, index, scenario="elsewhere")])
+    # If every record belongs to e1, SQLite can legitimately choose the equally selective (owner, kind,
+    # sequence) index. Give it statistics on records of the same kind spread across many evaluations.
+    call, _ = evaluation_call(0, 1, 0)
+    store.create("acme", [evaluation_call_item("coding", "a1", f"other-{i}", call) for i in range(64)])
+    expected = store.create("acme", items)[::2]
+    if isinstance(store, SQLiteDataStore):
+        with store.transaction() as connection:
+            connection.exec_driver_sql("ANALYZE data_item")
+    query = store.query
+    starts = []
+    statements = []
+
+    @sqlalchemy.event.listens_for(store.engine, "before_cursor_execute")
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("SELECT") and "ORDER BY" in statement:
+            statements.append((statement, parameters))
+
+    @settings(max_examples=7, deadline=None)
+    @given(st.integers(1, 10))
+    @example(3)
+    def check(page_size):
+        starts.clear()
+        statements.clear()
+
+        def one_page(owner, item_filter, *, after, content):
+            assert item_filter.group == ("evaluation_id", "e1") and not content
+            starts.append(after)
+            return query(owner, item_filter, after=after, limit=page_size, content=content)
+
+        monkeypatch.setattr(store, "query", one_page)
+        calls = evaluation_call_items(store, "acme", "coding", "e1", content=False)
+        assert not starts
+        assert next(calls) == expected[0]
+        assert starts == [0]
+        assert list(calls) == list(expected[1:])
+        assert starts == [0, *(page[-1].sequence for page in batched(expected, page_size))]
+        assert len(statements) == len(starts)
+        # A literal JSON path makes the equality constraint match the expression in the installed index.
+        with store.transaction(read_only=True) as connection:
+            if store.engine.dialect.name == "postgresql":
+                definition = connection.scalar(
+                    sqlalchemy.text(
+                        "SELECT indexdef FROM pg_indexes WHERE schemaname = :schema AND indexname = 'data_item_by_evaluation_sequence'"
+                    ),
+                    {"schema": store.schema},
+                )
+                assert (
+                    "owner," in definition and "'evaluation_id'" in definition and definition.endswith(", sequence)")
+                )
+                assert all("'evaluation_id'" in statement for statement, _ in statements)
+            else:
+                for statement, parameters in statements:
+                    plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+                    assert any("data_item_by_evaluation_sequence" in row[-1] for row in plan), plan
+
+    check()
 
 
 def test_the_calls_of_one_rollout_leave_out_the_other_rollouts_of_the_evaluation(store):
@@ -2780,6 +2886,37 @@ def uses_of(store, scenario: str, after: int = 0, kind: str = "task") -> list[tu
     uses = store.uses.page("acme", scenario, kinds=(kind,), after=after, content=False)
     assert [use.sequence for use in uses] == sorted({use.sequence for use in uses}), "each use has its own sequence"
     return [(use.item.item_id, use.split, use.held_set) for use in uses]
+
+
+# Fixes: b5996e29b
+def test_a_task_with_no_benchmark_key_contributes_to_no_hold(store, tmp_path):
+    cases = itertools.count()
+
+    @settings(max_examples=4, deadline=None)
+    @given(st.lists(st.booleans(), min_size=2, max_size=6), st.sampled_from(["eval", "train"]))
+    @example([True, False], "eval")
+    def check(omitted, split):
+        suffix = next(cases)
+        scenario, benchmark = f"coding-{suffix}", f"math-{suffix}"
+        tasks = []
+        for i, missing in enumerate(omitted):
+            empty = benchmark_task(tmp_path, f"plain-{suffix}-{i}")
+            tasks.append(replace(empty, metadata={"kind": "task"}) if missing else empty)
+        member = benchmark_task(tmp_path, f"member-{suffix}", benchmark)
+        store.create("acme", [*tasks, member])
+        for task, missing in zip(tasks, omitted, strict=True):
+            metadata = store.read("acme", task.item_id).metadata
+            if missing:
+                assert "benchmarks" not in metadata
+        hold = store.holds.hold("acme", scenario, "benchmark", benchmark, split)
+        assert store.holds.of_scenario("acme", scenario) == (replace(hold, item_count=1),)
+        assert uses_of(store, scenario) == [(member.item_id, split, benchmark)]
+        moved = tasks[0].item_id
+        store.update("acme", [moved], {"benchmarks": [benchmark]})
+        assert store.holds.of_scenario("acme", scenario) == (replace(hold, item_count=2),)
+        assert uses_of(store, scenario) == [(member.item_id, split, benchmark), (moved, split, benchmark)]
+
+    check()
 
 
 def test_a_scenario_that_holds_a_benchmark_uses_its_tasks_without_a_write_to_them(store, tmp_path):
@@ -3856,23 +3993,39 @@ def test_concurrent_list_changes_of_one_item_lose_no_value(open_durable_store, t
         assert sorted(metadata["benchmarks"]) == sorted(metadata["tags"]) == sorted(names)
 
 
+# Fixes: 422ae5b61
 def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(open_durable_store):
     # A Reef before RFC #2047 made the tables of this version without ``data_set``. The version does not change, so
     # that Reef still opens the database beside this one.
-    with closing(open_durable_store()) as store:
-        store.create("acme", [trajectory("t1", trajectory_sets=["day-1"])])
-        schema = getattr(store, "schema", None)
-        prefix = f'"{schema}".' if schema else ""
-        with store.transaction() as connection:
-            connection.exec_driver_sql(f"DROP TABLE {prefix}data_set")
-    with closing(open_durable_store()) as store:
-        # The set of the item stays a name, with no stored object, and a new set gets its row.
-        assert [group.name for group in store.sets("acme", "trajectory_set")] == ["day-1"]
-        assert store.stored_sets.read("acme", "trajectory_set") == ()
-        assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
-        with store.transaction(read_only=True) as connection:
-            versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(13,)]
+    cases = itertools.count()
+
+    @settings(max_examples=3, deadline=None)
+    @given(st.integers(1, 6), st.text("abcdef", min_size=1, max_size=7))
+    @example(1, "day-1")
+    def check(number, name):
+        owner = f"client-{next(cases)}"
+        ids = [f"t{i + 1}" for i in range(number)]
+        with closing(open_durable_store()) as store:
+            store.create(owner, [trajectory(item_id, trajectory_sets=[name]) for item_id in ids])
+            schema = getattr(store, "schema", None)
+            prefix = f'"{schema}".' if schema else ""
+            with store.transaction() as connection:
+                connection.exec_driver_sql(f"DROP TABLE {prefix}data_set")
+        with closing(open_durable_store()) as store:
+            # The set of the item stays a name, with no stored object, and a new set gets its row.
+            assert [group.name for group in store.sets(owner, "trajectory_set")] == [name]
+            assert store.stored_sets.read(owner, "trajectory_set") == ()
+            created, fresh = store.stored_sets.create(owner, "trajectory_set", name=name)
+            assert fresh
+        with closing(open_durable_store()) as store:
+            assert store.stored_sets.read(owner, "trajectory_set") == (created,)
+            assert store.stored_sets.create(owner, "trajectory_set", name=name) == (created, False)
+            assert [item.item_id for item in store.query(owner, ItemFilter(trajectory_set=name))] == ids
+            with store.transaction(read_only=True) as connection:
+                versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+                assert versions.fetchall() == [(13,)]
+
+    check()
 
 
 def test_a_store_makes_the_table_of_the_segment_reclaims_in_a_database_that_lacks_it(open_durable_store):
@@ -6115,8 +6268,43 @@ def test_overlapping_purge_restore_and_delete_keep_live_nodes_readable(open_dura
     first, second, third = calls(1, 2, 3)
     with closing(open_durable_store()) as store:
         if isinstance(store, SQLiteDataStore):
-            pytest.skip("SQLite serializes write transactions")
-        check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third)
+            with closing(open_durable_store()) as other:
+                check_serialized_purge_and_restore(store, other, monkeypatch, first, second, third)
+        else:
+            check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third)
+
+
+def check_serialized_purge_and_restore(store, other, monkeypatch, first, second, third):
+    # SQLite excludes a second writer already at the first read of the deleted item. Exercise both commit orders.
+    lock = store.lock_scenarios
+
+    def check_write_lock(*args, **kwargs):
+        assert_sqlite_writer_excluded(other)
+        return lock(*args, **kwargs)
+
+    store.create("acme", [first, second, third])
+    for restore_first in (True, False):
+        assert store.delete("acme", first.item_id)
+        with monkeypatch.context() as patch:
+            probe = Mock(side_effect=check_write_lock)
+            patch.setattr(store, "lock_scenarios", probe)
+            if restore_first:
+                store.deleted_items.restore("acme", [first.item_id])
+            else:
+                assert store.deleted_items.purge("acme", first.item_id)
+            probe.assert_called()
+        if restore_first:
+            assert not other.deleted_items.purge("acme", first.item_id)
+            assert other.read("acme", first.item_id).content == first.content
+            assert node_counts(other) == (3, 5)
+        else:
+            with pytest.raises(ItemNotFoundError):
+                other.deleted_items.restore("acme", [first.item_id])
+            assert node_counts(other) == (3, 4)
+        assert [other.read("acme", item.item_id).content for item in (second, third)] == [
+            second.content,
+            third.content,
+        ]
 
 
 def check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third):
@@ -6330,3 +6518,303 @@ def test_restore_refuses_removed_or_replaced_deleted_row(store, monkeypatch):
     with pytest.raises(ItemConflictError, match="changed while it was being restored"):
         store.deleted_items.restore("acme", [first.item_id])
     assert store.read("acme", first.item_id) is None
+
+
+# Fixes: 7b7a910b3
+@settings(max_examples=5, deadline=None)
+@given(st.integers(10, 1000), st.integers(1, 100), st.booleans())
+def test_concurrent_registration_and_reuse_defeat_a_stale_job_expiry_scan(cutoff, delay, reverse):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        with (
+            closing(LocalTaskFileStore(root / "tasks")) as files,
+            closing(SQLiteDataStore(root / "data", files)) as first,
+            closing(SQLiteDataStore(root / "data", files)) as second,
+        ):
+            stores = (second, first) if reverse else (first, second)
+            ready = threading.Barrier(2)
+
+            def register(store, used_at):
+                ready.wait(timeout=30)
+                store.job_directories.uses.write_use("same-key", used_at)
+
+            with ThreadPoolExecutor(2) as pool:
+                writes = [
+                    pool.submit(register, store, tick)
+                    for store, tick in zip(stores, (cutoff - 1, cutoff + delay), strict=True)
+                ]
+                for write in writes:
+                    write.result(timeout=30)
+            uses = first.job_directories.uses
+            assert uses.unused_since(cutoff) == ()
+            assert uses.unused_since(cutoff + delay + 1) == ("same-key",)
+
+            patch.setattr(time, "time", lambda: cutoff - 1)
+            sample = policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0)
+            job = JobData("first", (sample,))
+            saved = first.job_directories.write(job)
+            scan = uses.unused_since
+            opened = []
+
+            def refresh_after_scan(tick):
+                expired = scan(tick)
+                assert expired == (saved.key,)
+                opened.append(second.job_directories.open(saved.to_dict()))
+                return expired
+
+            patch.setattr(time, "time", lambda: cutoff + delay)
+            patch.setattr(uses, "unused_since", refresh_after_scan)
+            assert first.job_directories.delete_unused(cutoff) == 0
+            assert opened[0].read() == job
+
+
+# Fixes: 650260b9a
+@settings(max_examples=10, deadline=None)
+@given(st.text("é数学猫δab", min_size=1, max_size=9))
+def test_restoring_after_archive_cannot_resurrect_a_unicode_scenario(suffix):
+    name = "数" + suffix
+    peer = name + "b"
+    with (
+        TemporaryDirectory() as root,
+        closing(LocalTaskFileStore(Path(root))) as files,
+        closing(SQLiteDataStore(None, files)) as database,
+    ):
+        database.create("acme", [trajectory("t", scenarios={name: "train", peer: "train"})])
+        database.delete("acme", "t")
+        database.delete_scenario("acme", name)
+        database.deleted_items.restore("acme", ["t"])
+        assert uses_of(database, name, kind="trajectory") == []
+        assert uses_of(database, peer, kind="trajectory") == [("t", "train", None)]
+
+
+# Fixes: cb7a75598
+@settings(max_examples=8, deadline=None)
+@given(st.integers(1, 5), st.integers(1, 4), st.sampled_from(["a", "猫", "🎯"]))
+def test_prune_can_reclaim_deleted_nodes_without_losing_older_live_rows(removed, kept, character):
+    with (
+        TemporaryDirectory() as root,
+        closing(LocalTaskFileStore(Path(root))) as files,
+        closing(SQLiteDataStore(None, files)) as database,
+    ):
+        live = [inference_record(f"keep-{i}", character * 128) for i in range(kept)]
+        database.create("acme", live)
+        cap = held_record_bytes(database)
+        expired = [inference_record(f"drop-{i}", character * 256) for i in range(removed)]
+        database.create("acme", expired)
+        database.delete_many("acme", [item.item_id for item in expired])
+        assert held_record_bytes(database) > cap
+        assert database.record_retention.prune(cap) == 0
+        assert database.deleted_items.page("acme") == ()
+        assert held_record_bytes(database) == cap
+        assert [database.read("acme", item.item_id).content for item in live] == [item.content for item in live]
+        assert database.record_retention.loss("acme", "coding") == RecordLoss()
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.integers(0, 4), st.integers(1, 4), st.integers(0, 3), st.sampled_from(["a", "海", "🦀"]))
+@example(0, 1, 0, "a")
+@example(1, 2, 1, "海")
+def test_pruning_charges_a_shared_parent_only_when_its_last_child_leaves(first, second, kept, character):
+    parent, children = shared_parent_and_children(first + second + kept, character * 128)
+    with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
+        store.create("acme", [parent, *children])
+        retention = store.record_retention
+        before = retention.held_bytes()
+        nodes, items = store.nodes_table, store.items_table
+        with store.transaction(read_only=True) as connection:
+            # The parent row can go immediately. Its node must survive while any child still needs it.
+            sizes = connection.execute(
+                select(retention.item_bytes(), nodes.c.body_bytes)
+                .join(nodes, items.c.sequence == nodes.c.node_sequence)
+                .order_by(items.c.sequence)
+            ).all()
+        assert len(sizes) == len(children) + 1
+        for dropped, batch in ((first, 1 + first), (first + second, second)):
+            survivors = sizes[1 + dropped :]
+            cap = sum(row + node for row, node in survivors) + (sizes[0][1] if survivors else 0)
+            assert retention.prune(cap) == batch
+            assert retention.held_bytes() == cap
+            assert retention.loss("acme", "coding").body_bytes == before - cap
+            assert node_counts(store) == (len(survivors) + bool(survivors), 2 * len(survivors))
+            for child in children[dropped:]:
+                assert store.read("acme", child.item_id).content == child.content
+
+
+def test_pruning_with_lifecycle_clears_cascaded_parent_count_after_concurrent_purge(store, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    parent, (child_inactive, child_live) = shared_parent_and_children(2, "p" * 4000)
+    first_live = inference_record("first-live", "f" * 500)
+    survivor = inference_record("survivor", "s" * 100)
+    # Put ``first_live`` before ``child_live`` so page 1 evicts ``first_live`` before ``child_inactive`` is purged.
+    store.create("acme", [parent, child_inactive, first_live, child_live, survivor])
+    store.deleted_items.lifecycle = Policy()
+    store.deleted_items.lifecycle.archive("acme", [child_inactive.item_id])
+
+    with store.transaction(read_only=True) as connection:
+        items, nodes = store.items_table, store.nodes_table
+        sizes_by_id = {
+            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+            for row in connection.execute(
+                select(
+                    items.c.item_id,
+                    func.length(items.c.content_json).label("row_bytes"),
+                    nodes.c.body_bytes.label("node_bytes"),
+                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+            ).mappings()
+        }
+
+    original_evict = store.record_retention.evict_records
+    purged_child = False
+
+    def evict_then_purge_inactive_child(owner, rows):
+        nonlocal purged_child
+        result = original_evict(owner, rows)
+        if not purged_child:
+            purged_child = True
+            assert store.deleted_items.purge("acme", child_inactive.item_id) is True
+        return result
+
+    monkeypatch.setattr(store.record_retention, "evict_records", evict_then_purge_inactive_child)
+    max_bytes = sizes_by_id[survivor.item_id]
+    # ``parent`` starts with one inactive child (``child_inactive``) and one live child (``child_live``).
+    # After ``first_live`` is evicted, purging ``child_inactive`` drops ``parent.record_count`` to 1 while
+    # ``data_deleted_item`` is empty; ``parent`` must not be wrongly promoted into ``inactive_only_bytes``.
+    evicted = store.record_retention.prune(max_bytes)
+
+    assert purged_child is True
+    assert evicted == 3
+    assert store.record_retention.held_bytes() == max_bytes
+    assert store.record_retention.prune(max_bytes) == 0
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [survivor.item_id]
+
+
+def test_pruning_with_lifecycle_drops_credit_after_concurrent_restore(store, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    restored = inference_record("restored", "r" * 4000)
+    first_live = inference_record("first-live", "f" * 500)
+    second_live = inference_record("second-live", "m" * 500)
+    survivor = inference_record("survivor", "s" * 100)
+    store.create("acme", [restored, first_live, second_live, survivor])
+    store.deleted_items.lifecycle = Policy()
+    store.deleted_items.lifecycle.archive("acme", [restored.item_id])
+
+    with store.transaction(read_only=True) as connection:
+        items, nodes = store.items_table, store.nodes_table
+        sizes_by_id = {
+            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+            for row in connection.execute(
+                select(
+                    items.c.item_id,
+                    func.length(items.c.content_json).label("row_bytes"),
+                    nodes.c.body_bytes.label("node_bytes"),
+                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+            ).mappings()
+        }
+
+    original_evict = store.record_retention.evict_records
+    did_restore = False
+
+    def evict_then_restore(owner, rows):
+        nonlocal did_restore
+        result = original_evict(owner, rows)
+        if not did_restore:
+            did_restore = True
+            store.deleted_items.restore("acme", [restored.item_id])
+        return result
+
+    monkeypatch.setattr(store.record_retention, "evict_records", evict_then_restore)
+    max_bytes = sizes_by_id[survivor.item_id]
+    store.record_retention.prune(max_bytes)
+
+    assert did_restore is True
+    assert store.record_retention.held_bytes() <= max_bytes
+    assert store.record_retention.prune(max_bytes) == 0
+
+
+def test_pruning_with_lifecycle_reconciles_external_sqlite_restore(tmp_path, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    data_dir = tmp_path / "data"
+    with (
+        closing(task_files),
+        closing(SQLiteDataStore(data_dir, task_files)) as store,
+        closing(SQLiteDataStore(data_dir, task_files)) as other,
+    ):
+
+        class Policy(ItemLifecycle):
+            """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+            def archive(self, owner, item_ids):
+                return store.deactivate_many(owner, item_ids)
+
+            def purge_at(self, item):
+                return None
+
+        restored = inference_record("restored", "r" * 4000)
+        first_live = inference_record("first-live", "f" * 500)
+        second_live = inference_record("second-live", "m" * 500)
+        survivor = inference_record("survivor", "s" * 100)
+        store.create("acme", [restored, first_live, second_live, survivor])
+        store.deleted_items.lifecycle = Policy()
+        store.deleted_items.lifecycle.archive("acme", [restored.item_id])
+
+        with store.transaction(read_only=True) as connection:
+            items, nodes = store.items_table, store.nodes_table
+            sizes_by_id = {
+                row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+                for row in connection.execute(
+                    select(
+                        items.c.item_id,
+                        func.length(items.c.content_json).label("row_bytes"),
+                        nodes.c.body_bytes.label("node_bytes"),
+                    ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+                ).mappings()
+            }
+
+        original_evict = store.record_retention.evict_records
+        did_restore = False
+
+        def evict_then_restore_externally(owner, rows):
+            nonlocal did_restore
+            result = original_evict(owner, rows)
+            if not did_restore:
+                did_restore = True
+                other.deleted_items.restore("acme", [restored.item_id])
+            return result
+
+        monkeypatch.setattr(store.record_retention, "evict_records", evict_then_restore_externally)
+        max_bytes = sizes_by_id[survivor.item_id]
+        store.record_retention.prune(max_bytes)
+
+        assert did_restore is True
+        assert store.record_retention.held_bytes() <= max_bytes
+        assert store.record_retention.prune(max_bytes) == 0
