@@ -5,17 +5,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import stat
 import subprocess
+from contextlib import redirect_stdout
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TypedDict, Unpack
 
 import pytest
 import yaml
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from tests.routing.routing_fakes import DOMAIN_LABELS, FakeRuntime, write_domain_classifier
 
@@ -35,6 +38,10 @@ LABELS = {
 
 @pytest.fixture
 def deployment_manifest(tmp_path: Path) -> Path:
+    return write_deployment_manifest(tmp_path)
+
+
+def write_deployment_manifest(tmp_path: Path) -> Path:
     """Two OPD Scenarios; target names that look like placeholders must stay literal."""
     manifest = {
         "schema_version": 2,
@@ -72,17 +79,21 @@ def deployment_manifest(tmp_path: Path) -> Path:
     return path
 
 
-def render(manifest: Path, output: Path, **settings: object) -> RoutingSnapshot:
+class RenderOptions(TypedDict, total=False):
+    sr_management_port: int
+    sr_cpus: float
+    selection_timeout_seconds: int
+    preview_max_concurrency: int
+    ready_timeout_seconds: float
+    image_build_timeout_seconds: float
+
+
+def render(manifest: Path, output: Path, **settings: Unpack[RenderOptions]) -> RoutingSnapshot:
     policy = RoutingDeploymentSettings(deployment_id="test-routing", **settings)
     return generate(manifest, output, ManagedRoutingRender(policy, "test-routing", "test-owner", "test-generation"))
 
 
-@pytest.mark.unit
-def test_each_scenario_becomes_a_native_recipe_behind_a_private_entrypoint(
-    deployment_manifest: Path, tmp_path: Path
-) -> None:
-    output = tmp_path / "generated"
-    render(deployment_manifest, output)
+def assert_private_recipes(output):
     router = yaml.safe_load((output / "router.yaml").read_text())
 
     assert "recipe_selection" not in router["global"]["router"]
@@ -142,81 +153,119 @@ def test_private_entrypoint_prefix_is_reserved_case_insensitively_for_every_sele
             RoutingSnapshot.from_mapping(manifest)
 
 
-@pytest.mark.unit
-def test_one_container_publishes_only_the_router_http_api_on_loopback(
-    deployment_manifest: Path, tmp_path: Path
-) -> None:
-    output = tmp_path / "managed"
-    snapshot = render(
-        deployment_manifest,
-        output,
-        sr_management_port=15053,
-        sr_cpus=2.5,
-        selection_timeout_seconds=7,
-        preview_max_concurrency=48,
-    )
-    compose = yaml.safe_load((output / "compose.yaml").read_text())
-    assert set(compose["services"]) == {"semantic-router"}
-    router = compose["services"]["semantic-router"]
-    assert router["image"] == "example/router@sha256:" + "a" * 64
-    assert router["labels"] == compose["networks"]["default"]["labels"] == LABELS
-    assert router["restart"] == "no" and router.get("network_mode") is None
-    # Only the HTTP API on host loopback; the router's gRPC and metrics ports stay inside the container.
-    assert router["ports"] == ["127.0.0.1:15053:8080"]
-    assert router["volumes"] == ["./router-config:/app/config"]
-    assert router["command"] == ["/app/config/config.yaml"]
-    assert router["environment"] == ["REEF_SR_MANAGEMENT_TOKEN", "REEF_SR_SELECTION_TOKEN"]
-    assert router["cpus"] == 2.5 and router["mem_limit"] == 4 * 1024**3
-    # /ready needs ready.read; the healthcheck names the token variable, never its value.
-    assert router["healthcheck"]["test"][0] == "CMD-SHELL"
-    assert '"$$REEF_SR_MANAGEMENT_TOKEN"' in router["healthcheck"]["test"][1]
-    assert router["healthcheck"]["test"][1].endswith("-H @- http://127.0.0.1:8080/ready")
-    mounted = yaml.safe_load((output / "router-config" / "config.yaml").read_text())
-    assert mounted == yaml.safe_load((output / "router.yaml").read_text())
-    assert RoutingSnapshot.load(output / "manifest.yaml").version == snapshot.version
-    assert {path.name for path in output.iterdir()} == {
-        "manifest.yaml",
-        "router.yaml",
-        "compose.yaml",
-        "router-config",
-    }
-    assert stat.S_IMODE(output.stat().st_mode) == 0o700
-    for path in output.rglob("*"):
-        assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600)
-    with pytest.raises(ValueError, match="new or empty"):
-        render(deployment_manifest, output)
-    # Selection and configuration use separate tokens, each with the least privilege.
-    services = mounted["global"]["services"]
-    assert services["management_api"] == {
-        "bind_address": "0.0.0.0",
-        "port": 8080,
-        "remote_exposure": True,
-        "auth": {
-            "mode": "bearer",
-            "tokens": [
-                {"env": "REEF_SR_MANAGEMENT_TOKEN", "role": "reef-policy"},
-                {"env": "REEF_SR_SELECTION_TOKEN", "role": "reef-selection"},
-            ],
-            "roles": {
-                "reef-policy": ["config.read", "config.write", "ready.read"],
-                "reef-selection": ["classify.invoke"],
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(
+    port=st.integers(1, 65535), quarters=st.integers(1, 32), timeout=st.integers(1, 300), capacity=st.integers(1, 4096)
+)
+@example(port=15053, quarters=10, timeout=7, capacity=48)
+@example(port=50053, quarters=16, timeout=10, capacity=32)
+def test_only_the_requested_loopback_listener_exposes_the_private_recipes(port, quarters, timeout, capacity):
+    with TemporaryDirectory() as temporary:
+        tmp_path = Path(temporary)
+        deployment_manifest = write_deployment_manifest(tmp_path)
+        output = tmp_path / "generated"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        output.symlink_to(outside, target_is_directory=True)
+        with pytest.raises(ValueError, match="symlink"):
+            render(deployment_manifest, output)
+        assert not list(outside.iterdir())
+        output.unlink()
+        snapshot = render(
+            deployment_manifest,
+            output,
+            sr_management_port=port,
+            sr_cpus=quarters / 4,
+            selection_timeout_seconds=timeout,
+            preview_max_concurrency=capacity,
+        )
+        assert_private_recipes(output)
+        frozen = {path: path.read_bytes() for path in output.rglob("*") if path.is_file()}
+        compose = yaml.safe_load((output / "compose.yaml").read_text())
+        assert set(compose["services"]) == {"semantic-router"}
+        router = compose["services"]["semantic-router"]
+        assert router["image"] == "example/router@sha256:" + "a" * 64
+        assert router["labels"] == compose["networks"]["default"]["labels"] == LABELS
+        assert router["restart"] == "no" and router.get("network_mode") is None
+        # Only the HTTP API on host loopback; the router's gRPC and metrics ports stay inside the container.
+        assert router["ports"] == [f"127.0.0.1:{port}:8080"]
+        assert router["volumes"] == ["./router-config:/app/config"]
+        assert router["command"] == ["/app/config/config.yaml"]
+        assert router["environment"] == ["REEF_SR_MANAGEMENT_TOKEN", "REEF_SR_SELECTION_TOKEN"]
+        assert router["cpus"] == quarters / 4 and router["mem_limit"] == 4 * 1024**3
+        # /ready needs ready.read; the healthcheck names the token variable, never its value.
+        assert router["healthcheck"]["test"][0] == "CMD-SHELL"
+        assert '"$$REEF_SR_MANAGEMENT_TOKEN"' in router["healthcheck"]["test"][1]
+        assert router["healthcheck"]["test"][1].endswith("-H @- http://127.0.0.1:8080/ready")
+        mounted = yaml.safe_load((output / "router-config" / "config.yaml").read_text())
+        assert mounted == yaml.safe_load((output / "router.yaml").read_text())
+        assert RoutingSnapshot.load(output / "manifest.yaml").version == snapshot.version
+        assert {path.name for path in output.iterdir()} == {
+            "manifest.yaml",
+            "router.yaml",
+            "compose.yaml",
+            "router-config",
+        }
+        assert stat.S_IMODE(output.stat().st_mode) == 0o700
+        for path in output.rglob("*"):
+            assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600)
+        with pytest.raises(ValueError, match="new or empty"):
+            render(deployment_manifest, output)
+        # Selection and configuration use separate tokens, each with the least privilege.
+        services = mounted["global"]["services"]
+        assert services["management_api"] == {
+            "bind_address": "0.0.0.0",
+            "port": 8080,
+            "remote_exposure": True,
+            "auth": {
+                "mode": "bearer",
+                "tokens": [
+                    {"env": "REEF_SR_MANAGEMENT_TOKEN", "role": "reef-policy"},
+                    {"env": "REEF_SR_SELECTION_TOKEN", "role": "reef-selection"},
+                ],
+                "roles": {
+                    "reef-policy": ["config.read", "config.write", "ready.read"],
+                    "reef-selection": ["classify.invoke"],
+                },
             },
-        },
-    }
-    assert services["api"]["routing_preview"] == {"request_timeout_seconds": 7, "max_concurrency": 48}
+        }
+        assert services["api"]["routing_preview"] == {"request_timeout_seconds": timeout, "max_concurrency": capacity}
+
+        assert {path: path.read_bytes() for path in output.rglob("*") if path.is_file()} == frozen
 
 
-@pytest.mark.unit
-def test_snapshot_tracks_router_settings_but_not_the_output_directory(
-    deployment_manifest: Path, tmp_path: Path
-) -> None:
-    first = render(deployment_manifest, tmp_path / "first")
-    moved = render(deployment_manifest, tmp_path / "moved")
-    wider = render(deployment_manifest, tmp_path / "wider", preview_max_concurrency=64)
-    slower = render(deployment_manifest, tmp_path / "slower", selection_timeout_seconds=20)
-    assert first.version == moved.version
-    # Preview worker limits are part of the frozen configuration; changing one needs a restart.
-    assert len({first.version, wider.version, slower.version}) == 3
+@pytest.mark.property
+@settings(max_examples=4, deadline=None)
+@given(
+    capacity=st.integers(33, 4096),
+    timeout=st.integers(11, 300),
+    ready=st.integers(121, 3600),
+    build=st.integers(3601, 10000),
+)
+@example(capacity=64, timeout=20, ready=240, build=7200)
+def test_moving_or_extending_build_time_preserves_every_file_but_runtime_limits_change_version(
+    capacity, timeout, ready, build
+):
+    with TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        source = write_deployment_manifest(root)
+        first = render(source, root / "base")
+        moved = render(source, root / "moved")
+        prepared = render(source, root / "prepared", image_build_timeout_seconds=float(build))
+        assert first.version == moved.version == prepared.version
+        for path in (root / "base").rglob("*"):
+            if path.is_file():
+                relative = path.relative_to(root / "base")
+                assert (
+                    path.read_bytes()
+                    == (root / "prepared" / relative).read_bytes()
+                    == (root / "moved" / relative).read_bytes()
+                )
+        wider = render(source, root / "wider", preview_max_concurrency=capacity)
+        slower = render(source, root / "slower", selection_timeout_seconds=timeout)
+        patient = render(source, root / "patient", ready_timeout_seconds=float(ready))
+        assert len({first.version, wider.version, slower.version, patient.version}) == 4
 
 
 RESOLVED_IMAGE = "sha256:" + "c" * 64
@@ -230,122 +279,156 @@ def without_image(manifest: Path) -> Path:
     return manifest
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("named", [True, False])
-def test_a_generation_runs_the_named_image_or_the_one_resolved_for_a_source_without_one(
-    deployment_manifest: Path, tmp_path: Path, named: bool
-) -> None:
-    named_image = json.loads(deployment_manifest.read_text())["deployment"]["semantic_router_image"]
-    source = deployment_manifest if named else without_image(deployment_manifest)
-    policy = RoutingDeploymentSettings(deployment_id="test-routing")
-    output = tmp_path / "generated"
-    snapshot = generate(
-        source, output, ManagedRoutingRender(policy, "test-routing", "test-owner", "test-generation", RESOLVED_IMAGE)
+QWEN_EXAMPLE = Path(__file__).resolve().parents[2] / "tutorials/semantic-router/qwen2.5"
+NAMED_IMAGE = "example/router@sha256:" + "a" * 64
+
+
+def offline_validation(monkeypatch, tmp_path):
+    from reef.deploy.routing import cli
+
+    def no_docker(*args: object, **kwargs: object) -> None:
+        pytest.fail("validate must not use Docker")
+
+    # Validation stays offline whether or not the source names the image: no CLI call, cache lookup or build.
+    for method in ("ensure_available", "run", "resolve_image", "build_image"):
+        monkeypatch.setattr(cli.DockerComposeRuntime, method, no_docker)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("REEF_TOKEN", "validate-test-token")
+
+    def validate(config):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            cli.main(["validate", "--config", str(config)])
+        assert not (tmp_path / "state").exists()
+        return json.loads(output.getvalue())
+
+    return validate
+
+
+@pytest.mark.integration
+def test_validation_and_both_renderers_agree_on_when_an_image_must_be_resolved(
+    deployment_manifest, tmp_path, monkeypatch
+):
+    validate = offline_validation(monkeypatch, tmp_path)
+    config = tmp_path / "reef.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "reef": {
+                    "host": "127.0.0.1",
+                    "tokens": ["${REEF_TOKEN:?}"],
+                    "routing_manifest": str(deployment_manifest),
+                    "routing_deployment": {"deployment_id": "validate-test"},
+                },
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
+            }
+        )
     )
-    # A named image stays; the resolved one fills only an omitted image.
-    expected = named_image if named else RESOLVED_IMAGE
+
+    external = RoutingDeploymentSettings(lifecycle="external")
+    policy = RoutingDeploymentSettings(deployment_id="validate-test")
+    managed = ManagedRoutingRender(policy, "validate-test", "test-owner", "test-generation", RESOLVED_IMAGE)
+    named = validate(config)
+    assert set(named) == {"valid", "snapshot_version", "docker_mutations"}
+    assert named["valid"] is True and named["docker_mutations"] == 0
+    assert named["snapshot_version"].startswith("sha256:")
+    rendered = render_external(deployment_manifest, tmp_path / "named.yaml", external)
+    assert rendered.semantic_router_image == NAMED_IMAGE and (tmp_path / "named.yaml").is_file()
+    assert_image(deployment_manifest, tmp_path / "named", managed, NAMED_IMAGE, named["snapshot_version"])
+
+    without_image(deployment_manifest)
+    assert validate(config) == {
+        "valid": True,
+        "snapshot_version": None,
+        "docker_mutations": 0,
+        "image_resolution_required": True,
+    }
+    with pytest.raises(ValueError, match="managed deployment"):
+        render_external(deployment_manifest, tmp_path / "omitted.yaml", external)
+    assert not (tmp_path / "omitted.yaml").exists()
+    with pytest.raises(ValueError, match="no image was resolved"):
+        render(deployment_manifest, tmp_path / "managed")
+    assert not (tmp_path / "managed").exists()
+    for image in ("router:latest", "sha256:" + "A" * 64, ""):
+        with pytest.raises(ValueError, match="image"):
+            ManagedRoutingRender(policy, "validate-test", "owner", "generation", image)
+    resolved = assert_image(deployment_manifest, tmp_path / "managed", managed, RESOLVED_IMAGE)
+    assert resolved.version != named["snapshot_version"]
+    assert validate(config)["snapshot_version"] is None
+
+
+def assert_image(source, output, managed, expected, version=None):
+    original = source.read_bytes()
+    snapshot = generate(source, output, managed)
     compose = yaml.safe_load((output / "compose.yaml").read_text())
     assert compose["services"]["semantic-router"]["image"] == expected
     generated = RoutingSnapshot.load(output / "manifest.yaml")
     assert generated.semantic_router_image == snapshot.semantic_router_image == expected
     # The generated version names the image that runs.
     assert generated.version == snapshot.version
-    assert yaml.safe_load(source.read_text())["deployment"].get("semantic_router_image") == (
-        named_image if named else None
-    )
+
+    if version is not None:
+        assert snapshot.version == version
+    assert source.read_bytes() == original
+    return snapshot
 
 
-QWEN_EXAMPLE = Path(__file__).resolve().parents[2] / "tutorials/semantic-router/qwen2.5"
-NAMED_IMAGE = "example/router@sha256:" + "a" * 64
+@pytest.mark.property
+@settings(max_examples=4, deadline=None)
+@given(
+    image=st.one_of(st.none(), st.binary(min_size=32, max_size=32).map(lambda value: "sha256:" + value.hex())),
+    student_port=st.integers(8103, 65535),
+)
+@example(image=None, student_port=8101)
+@example(image=NAMED_IMAGE, student_port=8101)
+@example(image=RESOLVED_IMAGE, student_port=8101)
+def test_qwen_checks_live_versions_after_reload_and_rejects_identical_or_foreign_generations(image, student_port):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+        # The example's check imports its sibling module hot_update.
+        monkeypatch.syspath_prepend(str(QWEN_EXAMPLE))
+        spec = importlib.util.spec_from_file_location("reef_tutorial_qwen_check", QWEN_EXAMPLE / "check.py")
+        if spec is None or spec.loader is None:
+            raise RuntimeError("the Qwen example's check is missing")
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        run = tmp_path / "run"
+        ports_and_revisions = {
+            "student_port": student_port,
+            "teacher_port": 8102,
+            "student_revision": "s",
+            "teacher_revision": "t",
+        }
+        check.write_manifests(argparse.Namespace(output_directory=run, image=image, **ports_and_revisions))
+        initial, updated = (run / "manifest.yaml").read_bytes(), (run / "manifest.updated.yaml").read_bytes()
+        # As reef serve renders them: startup resolves the image when the source omits one, and SIGHUP renders the
+        # updated source in the same deployment with the image that startup froze.
+        policy = RoutingDeploymentSettings(deployment_id="qwen-routing")
+        managed = ManagedRoutingRender(policy, "qwen-routing", "owner", "generation", image or RESOLVED_IMAGE)
+        serving = generate(run / "manifest.yaml", tmp_path / "generation", managed)
+        reloaded = generate(run / "manifest.updated.yaml", tmp_path / "candidate", managed)
+        generation = (tmp_path / "generation" / "manifest.yaml").read_bytes()
+        # A fresh check of the default (no image) and of a named image gets past its first check, with the versions
+        # that the owner's events report.
+        assert check.expected_versions(initial, updated, generation) == (serving.version, reloaded.version)
+        # A source that names another image than the generation runs is a different policy.
+        renamed = tmp_path / "renamed"
+        other_image = RESOLVED_IMAGE if image == NAMED_IMAGE else NAMED_IMAGE
+        check.write_manifests(argparse.Namespace(output_directory=renamed, image=other_image, **ports_and_revisions))
+        with pytest.raises(RuntimeError, match="fresh owner"):
+            check.expected_versions(
+                (renamed / "manifest.yaml").read_bytes(), (renamed / "manifest.updated.yaml").read_bytes(), generation
+            )
 
-
-@pytest.mark.unit
-@pytest.mark.parametrize("image", [None, NAMED_IMAGE, RESOLVED_IMAGE])
-def test_the_qwen_check_expects_the_versions_that_its_generation_renders(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image: str | None
-) -> None:
-    # The example's check imports its sibling module hot_update.
-    monkeypatch.syspath_prepend(str(QWEN_EXAMPLE))
-    spec = importlib.util.spec_from_file_location("reef_tutorial_qwen_check", QWEN_EXAMPLE / "check.py")
-    if spec is None or spec.loader is None:
-        raise RuntimeError("the Qwen example's check is missing")
-    check = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(check)
-    run = tmp_path / "run"
-    ports_and_revisions = {
-        "student_port": 8101,
-        "teacher_port": 8102,
-        "student_revision": "s",
-        "teacher_revision": "t",
-    }
-    check.write_manifests(argparse.Namespace(output_directory=run, image=image, **ports_and_revisions))
-    initial, updated = (run / "manifest.yaml").read_bytes(), (run / "manifest.updated.yaml").read_bytes()
-    # As reef serve renders them: startup resolves the image when the source omits one, and SIGHUP renders the
-    # updated source in the same deployment with the image that startup froze.
-    policy = RoutingDeploymentSettings(deployment_id="qwen-routing")
-    managed = ManagedRoutingRender(policy, "qwen-routing", "owner", "generation", image or RESOLVED_IMAGE)
-    serving = generate(run / "manifest.yaml", tmp_path / "generation", managed)
-    reloaded = generate(run / "manifest.updated.yaml", tmp_path / "candidate", managed)
-    generation = (tmp_path / "generation" / "manifest.yaml").read_bytes()
-    # A fresh check of the default (no image) and of a named image gets past its first check, with the versions
-    # that the owner's events report.
-    assert check.expected_versions(initial, updated, generation) == (serving.version, reloaded.version)
-    # A source that names another image than the generation runs is a different policy.
-    renamed = tmp_path / "renamed"
-    other_image = RESOLVED_IMAGE if image == NAMED_IMAGE else NAMED_IMAGE
-    check.write_manifests(argparse.Namespace(output_directory=renamed, image=other_image, **ports_and_revisions))
-    with pytest.raises(RuntimeError, match="fresh owner"):
-        check.expected_versions(
-            (renamed / "manifest.yaml").read_bytes(), (renamed / "manifest.updated.yaml").read_bytes(), generation
+        assert serving.version != reloaded.version
+        with pytest.raises(RuntimeError, match="fresh owner"):
+            check.expected_versions(initial, initial, generation)
+        with pytest.raises(RuntimeError, match="fresh owner"):
+            check.expected_versions(updated, initial, generation)
+        assert check.expected_versions(updated, initial, (tmp_path / "candidate" / "manifest.yaml").read_bytes()) == (
+            reloaded.version,
+            serving.version,
         )
-
-
-@pytest.mark.unit
-def test_the_image_build_timeout_bounds_preparation_only_and_leaves_the_generation_unchanged(
-    deployment_manifest: Path, tmp_path: Path
-) -> None:
-    default = render(deployment_manifest, tmp_path / "default")
-    longer_build = render(deployment_manifest, tmp_path / "longer-build", image_build_timeout_seconds=7200.0)
-    longer_ready = render(deployment_manifest, tmp_path / "longer-ready", ready_timeout_seconds=240.0)
-    assert longer_build.version == default.version != longer_ready.version
-    assert (tmp_path / "longer-build" / "compose.yaml").read_text() == (
-        tmp_path / "default" / "compose.yaml"
-    ).read_text()
-
-
-@pytest.mark.unit
-def test_a_source_without_an_image_renders_only_with_a_resolved_one(deployment_manifest: Path, tmp_path: Path) -> None:
-    source = without_image(deployment_manifest)
-    with pytest.raises(ValueError, match="no image was resolved"):
-        render(source, tmp_path / "generated")
-    assert not (tmp_path / "generated").exists()
-    policy = RoutingDeploymentSettings(deployment_id="test-routing")
-    for image in ("router:latest", "sha256:" + "A" * 64, ""):
-        with pytest.raises(ValueError, match="image"):
-            ManagedRoutingRender(policy, "test-routing", "owner", "generation", image)
-
-
-@pytest.mark.unit
-def test_an_external_router_needs_a_named_image_and_reef_never_builds_one(
-    deployment_manifest: Path, tmp_path: Path
-) -> None:
-    settings = RoutingDeploymentSettings(lifecycle="external")
-    rendered = render_external(deployment_manifest, tmp_path / "named.yaml", settings)
-    assert rendered.semantic_router_image is not None and (tmp_path / "named.yaml").exists()
-    with pytest.raises(ValueError, match="managed deployment"):
-        render_external(without_image(deployment_manifest), tmp_path / "omitted.yaml", settings)
-    assert not (tmp_path / "omitted.yaml").exists()
-
-
-@pytest.mark.unit
-def test_renderer_does_not_follow_output_symlinks(deployment_manifest: Path, tmp_path: Path) -> None:
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    link = tmp_path / "generated"
-    link.symlink_to(outside, target_is_directory=True)
-    with pytest.raises(ValueError, match="symlink"):
-        render(deployment_manifest, link)
-    assert list(outside.iterdir()) == []
 
 
 def policy_manifest(path: Path, classifier: dict[str, object] | None, **domain_rule: object) -> Path:
@@ -383,108 +466,106 @@ def policy_manifest(path: Path, classifier: dict[str, object] | None, **domain_r
     return path
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("code_rule_name", ["math_request", "algebra_request"])
-def test_keyword_options_and_domain_rules_become_native_signals_in_rule_order(
-    tmp_path: Path, code_rule_name: str
-) -> None:
-    classifier = write_domain_classifier(tmp_path / "vela-domain")
-    output = tmp_path / "generated"
-    snapshot = render(policy_manifest(tmp_path / "manifest.json", classifier, name=code_rule_name), output)
-    router = yaml.safe_load((output / "router.yaml").read_text())
-    recipes = {recipe["name"]: recipe["routing"] for recipe in router["recipes"]}
-    keyword_signals = [
-        ("teacher_requested", "OR", ["reef_teacher_required"], False),
-        ("any_words", "OR", ["urgenttrigger", "escalatetrigger"], False),
-        ("both_words", "AND", ["redflag", "escalate"], False),
-        ("exact_case", "OR", ["CaseSensitiveGate"], True),
-    ]
-    assert recipes["code-opd"]["signals"] == {
-        "keywords": [
-            {"name": name, "operator": operator, "keywords": keywords, "case_sensitive": case_sensitive}
-            for name, operator, keywords, case_sensitive in keyword_signals
-        ],
-        "domains": [{"name": code_rule_name, "mmlu_categories": ["math"]}],
-    }
-    decisions = recipes["code-opd"]["decisions"]
-    assert [(decision["name"], decision["rules"]["conditions"]) for decision in decisions] == [
-        ("teacher_requested", [{"type": "keyword", "name": "teacher_requested"}]),
-        ("any_words", [{"type": "keyword", "name": "any_words"}]),
-        ("both_words", [{"type": "keyword", "name": "both_words"}]),
-        ("exact_case", [{"type": "keyword", "name": "exact_case"}]),
-        (code_rule_name, [{"type": "domain", "name": code_rule_name}]),
-        ("default", []),
-    ]
-    # Earlier rules outrank later ones whatever their kind; every decision keeps one static target.
-    priorities = [decision["priority"] for decision in decisions]
-    assert priorities == sorted(priorities, reverse=True) and len(set(priorities)) == len(priorities)
-    for decision in decisions:
-        assert decision["algorithm"] == {"type": "static"} and len(decision["modelRefs"]) == 1
-    math_signal = {"name": "math_request", "mmlu_categories": ["math", "physics"]}
-    assert recipes["math-opd"]["signals"] == {"domains": [math_signal]}
-    catalog = router["global"]["model_catalog"]
-    assert catalog["system"] == {"domain_classifier": "/models/reef-domain"}
-    assert catalog["modules"]["classifier"]["domain"] == {
-        "enabled": True,
-        "model_ref": "domain_classifier",
-        "model_id": "/models/reef-domain",
-        "category_mapping_path": "/models/reef-domain/category_mapping.json",
-        "use_cpu": True,
-        "threshold": 0.5,
-        "fallback_category": "other",
-    }
-    # Every other learned module stays disabled.
-    assert catalog["modules"]["prompt_guard"]["enabled"] is False
-    assert catalog["modules"]["feedback_detector"]["enabled"] is False
-    assert catalog["modules"]["classifier"]["pii"] == {"model_ref": "", "model_id": "", "pii_mapping_path": ""}
-    assert router["global"]["router"]["learning"] == {"enabled": False}
-    # The router configuration names only the container path; the host directory appears in Compose alone.
-    assert str(classifier["model_directory"]) not in (output / "router.yaml").read_text()
-    service = yaml.safe_load((output / "compose.yaml").read_text())["services"]["semantic-router"]
-    assert service["volumes"] == ["./router-config:/app/config"] + [
-        {
-            "type": "bind",
-            "source": f"{classifier['model_directory']}/{name}",
-            "target": f"/models/reef-domain/{name}",
-            "read_only": True,
-            "bind": {"create_host_path": False},
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(
+    code_rule_name=st.from_regex(r"route_[a-z]{1,12}", fullmatch=True),
+    mount=st.text(alphabet="abc$-{}_", min_size=1, max_size=18),
+)
+@example(code_rule_name="math_request", mount="vela-domain")
+@example(code_rule_name="algebra_request", mount="vela-domain")
+@example(code_rule_name="math_request", mount="${REEF_TEST_COMPONENT}-$literal")
+def test_classifier_changes_add_only_the_declared_rules_models_and_read_only_mounts(code_rule_name, mount):
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        classifier = write_domain_classifier(tmp_path / ("classifier-" + mount))
+        output = tmp_path / "generated"
+        snapshot = render(policy_manifest(tmp_path / "manifest.json", classifier, name=code_rule_name), output)
+        router = yaml.safe_load((output / "router.yaml").read_text())
+        recipes = {recipe["name"]: recipe["routing"] for recipe in router["recipes"]}
+        keyword_signals = [
+            ("teacher_requested", "OR", ["reef_teacher_required"], False),
+            ("any_words", "OR", ["urgenttrigger", "escalatetrigger"], False),
+            ("both_words", "AND", ["redflag", "escalate"], False),
+            ("exact_case", "OR", ["CaseSensitiveGate"], True),
+        ]
+        assert recipes["code-opd"]["signals"] == {
+            "keywords": [
+                {"name": name, "operator": operator, "keywords": keywords, "case_sensitive": case_sensitive}
+                for name, operator, keywords, case_sensitive in keyword_signals
+            ],
+            "domains": [{"name": code_rule_name, "mmlu_categories": ["math"]}],
         }
-        for name in sorted(["config.json", "tokenizer.json", "model.safetensors", "category_mapping.json"])
-    ]
-    assert service["environment"] == [
-        "REEF_SR_MANAGEMENT_TOKEN",
-        "REEF_SR_SELECTION_TOKEN",
-        "HF_HUB_OFFLINE=1",
-        "TRANSFORMERS_OFFLINE=1",
-        "HF_DATASETS_OFFLINE=1",
-    ]
-    assert snapshot.domain_classifier is not None
-    assert RoutingSnapshot.load(output / "manifest.yaml").domain_classifier == snapshot.domain_classifier
+        decisions = recipes["code-opd"]["decisions"]
+        assert [(decision["name"], decision["rules"]["conditions"]) for decision in decisions] == [
+            ("teacher_requested", [{"type": "keyword", "name": "teacher_requested"}]),
+            ("any_words", [{"type": "keyword", "name": "any_words"}]),
+            ("both_words", [{"type": "keyword", "name": "both_words"}]),
+            ("exact_case", [{"type": "keyword", "name": "exact_case"}]),
+            (code_rule_name, [{"type": "domain", "name": code_rule_name}]),
+            ("default", []),
+        ]
+        # Earlier rules outrank later ones whatever their kind; every decision keeps one static target.
+        priorities = [decision["priority"] for decision in decisions]
+        assert priorities == sorted(priorities, reverse=True) and len(set(priorities)) == len(priorities)
+        for decision in decisions:
+            assert decision["algorithm"] == {"type": "static"} and len(decision["modelRefs"]) == 1
+        math_signal = {"name": "math_request", "mmlu_categories": ["math", "physics"]}
+        assert recipes["math-opd"]["signals"] == {"domains": [math_signal]}
+        catalog = router["global"]["model_catalog"]
+        assert catalog["system"] == {"domain_classifier": "/models/reef-domain"}
+        assert catalog["modules"]["classifier"]["domain"] == {
+            "enabled": True,
+            "model_ref": "domain_classifier",
+            "model_id": "/models/reef-domain",
+            "category_mapping_path": "/models/reef-domain/category_mapping.json",
+            "use_cpu": True,
+            "threshold": 0.5,
+            "fallback_category": "other",
+        }
+        # Every other learned module stays disabled.
+        assert catalog["modules"]["prompt_guard"]["enabled"] is False
+        assert catalog["modules"]["feedback_detector"]["enabled"] is False
+        assert catalog["modules"]["classifier"]["pii"] == {"model_ref": "", "model_id": "", "pii_mapping_path": ""}
+        assert router["global"]["router"]["learning"] == {"enabled": False}
+        # The router configuration names only the container path; the host directory appears in Compose alone.
+        assert str(classifier["model_directory"]) not in (output / "router.yaml").read_text()
+        service = yaml.safe_load((output / "compose.yaml").read_text())["services"]["semantic-router"]
+        assert service["volumes"] == ["./router-config:/app/config"] + [
+            {
+                "type": "bind",
+                "source": f"{classifier['model_directory']}/{name}".replace("$", "$$"),
+                "target": f"/models/reef-domain/{name}",
+                "read_only": True,
+                "bind": {"create_host_path": False},
+            }
+            for name in sorted(["config.json", "tokenizer.json", "model.safetensors", "category_mapping.json"])
+        ]
+        assert service["environment"] == [
+            "REEF_SR_MANAGEMENT_TOKEN",
+            "REEF_SR_SELECTION_TOKEN",
+            "HF_HUB_OFFLINE=1",
+            "TRANSFORMERS_OFFLINE=1",
+            "HF_DATASETS_OFFLINE=1",
+        ]
+        assert snapshot.domain_classifier is not None
+        assert RoutingSnapshot.load(output / "manifest.yaml").domain_classifier == snapshot.domain_classifier
 
-
-@pytest.mark.unit
-def test_classifier_mount_paths_keep_literal_dollars_for_compose(tmp_path: Path) -> None:
-    classifier = write_domain_classifier(tmp_path / "${REEF_TEST_COMPONENT}-$literal")
-    output = tmp_path / "generated"
-    snapshot = render(policy_manifest(tmp_path / "manifest.json", classifier), output)
-    service = yaml.safe_load((output / "compose.yaml").read_text())["services"]["semantic-router"]
-    assert snapshot.domain_classifier is not None
-    assert snapshot.domain_classifier.model_directory == classifier["model_directory"]
-    for volume in service["volumes"][1:]:
-        name = Path(volume["target"]).name
-        assert volume["source"] == f"{classifier['model_directory']}/{name}".replace("$", "$$")
-
-
-@pytest.mark.unit
-def test_a_manifest_without_a_classifier_keeps_every_learned_module_disabled(tmp_path: Path) -> None:
-    output = tmp_path / "generated"
-    render(policy_manifest(tmp_path / "manifest.json", None), output)
-    catalog = yaml.safe_load((output / "router.yaml").read_text())["global"]["model_catalog"]
-    assert set(catalog) == {"embeddings", "modules"}
-    assert catalog["modules"]["classifier"]["domain"] == {"model_ref": "", "model_id": "", "category_mapping_path": ""}
-    service = yaml.safe_load((output / "compose.yaml").read_text())["services"]["semantic-router"]
-    assert service["volumes"] == ["./router-config:/app/config"]
-    assert service["environment"] == ["REEF_SR_MANAGEMENT_TOKEN", "REEF_SR_SELECTION_TOKEN"]
+        assert snapshot.domain_classifier.model_directory == classifier["model_directory"]
+        output = tmp_path / "disabled"
+        disabled = render(policy_manifest(tmp_path / "manifest.json", None), output)
+        assert disabled.version != snapshot.version and disabled.domain_classifier is None
+        catalog = yaml.safe_load((output / "router.yaml").read_text())["global"]["model_catalog"]
+        assert set(catalog) == {"embeddings", "modules"}
+        assert catalog["modules"]["classifier"]["domain"] == {
+            "model_ref": "",
+            "model_id": "",
+            "category_mapping_path": "",
+        }
+        service = yaml.safe_load((output / "compose.yaml").read_text())["services"]["semantic-router"]
+        assert service["volumes"] == ["./router-config:/app/config"]
+        assert service["environment"] == ["REEF_SR_MANAGEMENT_TOKEN", "REEF_SR_SELECTION_TOKEN"]
+        assert str(classifier["model_directory"]) not in (output / "compose.yaml").read_text()
 
 
 def break_classifier(directory: Path, fault: str, classifier: dict[str, object]) -> dict[str, object]:
@@ -518,58 +599,111 @@ def break_classifier(directory: Path, fault: str, classifier: dict[str, object])
     return {**classifier, "files": files}
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("fault", "message"),
-    [
-        ("missing_directory", "existing directory without symlinks"),
-        ("symlinked_directory", "existing directory without symlinks"),
-        ("symlinked_file", "config.json cannot be read as a regular file without a symlink"),
-        ("fifo", "tokenizer.json must be a regular file"),
-        ("directory_as_file", "model.safetensors must be a regular file"),
-        ("missing_file", "category_mapping.json cannot be read"),
-        ("changed_weights", "model.safetensors does not match its sha256 digest"),
-        ("oversized_labels", "config.json is larger than"),
-    ],
-)
-def test_classifier_files_are_checked_on_the_host_before_any_file_is_written(
-    tmp_path: Path, fault: str, message: str
-) -> None:
-    directory = tmp_path / "vela-domain"
-    classifier = break_classifier(directory, fault, write_domain_classifier(directory))
-    output = tmp_path / "generated"
-    with pytest.raises(ValueError, match=message):
-        render(policy_manifest(tmp_path / "manifest.json", classifier), output)
-    assert not output.exists()
+def check_refusal_and_repair(root, manifest, reason, omit):
+    source = without_image(manifest) if omit else manifest
+    settings = ServiceSettings(
+        host="127.0.0.1",
+        tokens=("unit-token",),
+        routing_manifest=str(source),
+        routing_deployment=RoutingDeploymentSettings(deployment_id="validate-test"),
+    )
+    actions = []
+    controller = RoutingDeploymentController(
+        settings.routing_deployment, settings.routed_service(), FakeRuntime(actions), registry_root=root / "registry"
+    )
+    managed = ManagedRoutingRender(settings.routing_deployment, "validate-test", "owner", "generation", RESOLVED_IMAGE)
+    output = root / "candidate"
+    before = source.read_bytes()
+    with pytest.raises(ValueError, match=reason):
+        controller.validate_candidate()
+    with pytest.raises(ValueError, match=reason):
+        generate(source, output, managed)
+    assert not output.exists() and source.read_bytes() == before
+    # Repair the candidate in place. Neither failed check may poison a subsequent validation or render.
+    policy_manifest(source, write_domain_classifier(root / "repaired"))
+    if omit:
+        without_image(source)
+    version = controller.validate_candidate()
+    rendered = generate(source, output, managed)
+    assert version == (None if omit else rendered.version)
+    assert rendered.domain_classifier is not None and actions == []
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("labels", "mapping_labels", "rule", "message"),
-    [
-        (DOMAIN_LABELS, DOMAIN_LABELS[::-1], {}, "same order"),
-        (DOMAIN_LABELS, DOMAIN_LABELS[:-1], {}, "same order"),
-        (tuple(label for label in DOMAIN_LABELS if label != "other"), None, {}, "label 'other'"),
-        ((*DOMAIN_LABELS, "math"), None, {}, "repeats a label"),
-        (DOMAIN_LABELS, None, {"domains": ["astronomy"]}, "does not have"),
-        (DOMAIN_LABELS, None, {"domains": ["Math"]}, "does not have"),
-        # The router reports an unconfigured predicted label under its own name, which would match this rule.
-        (DOMAIN_LABELS, None, {"name": "physics", "domains": ["chemistry"]}, "named like a classifier label"),
-    ],
-    ids=["reordered", "shorter", "no_fallback", "repeated", "unknown", "other_case", "rule_named_like_label"],
-)
-def test_domain_labels_must_agree_between_the_classifier_files_and_the_rules(
-    tmp_path: Path,
-    labels: tuple[str, ...],
-    mapping_labels: tuple[str, ...] | None,
-    rule: dict[str, object],
-    message: str,
-) -> None:
-    classifier = write_domain_classifier(tmp_path / "vela-domain", labels, mapping_labels=mapping_labels)
-    output = tmp_path / "generated"
-    with pytest.raises(ValueError, match=message):
-        render(policy_manifest(tmp_path / "manifest.json", classifier, **rule), output)
-    assert not output.exists()
+FILE_FAILURES = {
+    "missing_directory": "existing directory without symlinks",
+    "symlinked_directory": "existing directory without symlinks",
+    "symlinked_file": "config.json cannot be read as a regular file without a symlink",
+    "fifo": "tokenizer.json must be a regular file",
+    "directory_as_file": "model.safetensors must be a regular file",
+    "missing_file": "category_mapping.json cannot be read",
+    "changed_weights": "model.safetensors does not match its sha256 digest",
+    "oversized_labels": "config.json is larger than",
+}
+
+
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(fault=st.sampled_from(tuple(FILE_FAILURES)), omit=st.booleans(), mount=st.text(alphabet="abc$-", max_size=9))
+@example(fault="missing_directory", omit=False, mount="")
+@example(fault="symlinked_directory", omit=False, mount="")
+@example(fault="symlinked_file", omit=False, mount="")
+@example(fault="fifo", omit=False, mount="")
+@example(fault="directory_as_file", omit=False, mount="")
+@example(fault="missing_file", omit=False, mount="")
+@example(fault="changed_weights", omit=False, mount="")
+@example(fault="oversized_labels", omit=False, mount="")
+@example(fault="changed_weights", omit=True, mount="")
+def test_damaged_classifier_files_block_validation_and_render_until_repaired(fault, omit, mount):
+    with TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        directory = root / ("vela-domain" + mount)
+        classifier = break_classifier(directory, fault, write_domain_classifier(directory))
+        source = policy_manifest(root / "manifest.json", classifier)
+        check_refusal_and_repair(root, source, FILE_FAILURES[fault], omit)
+
+
+LABEL_FAILURES = {
+    "reordered": "same order",
+    "shorter": "same order",
+    "no_fallback": "label 'other'",
+    "repeated": "repeats a label",
+    "unknown": "does not have",
+    "other_case": "does not have",
+    "rule_named_like_label": "named like a classifier label",
+}
+
+
+@pytest.mark.property
+@settings(max_examples=7, deadline=None)
+@given(labels=st.permutations(DOMAIN_LABELS), fault=st.sampled_from(tuple(LABEL_FAILURES)), omit=st.booleans())
+@example(labels=DOMAIN_LABELS, fault="reordered", omit=False)
+@example(labels=DOMAIN_LABELS, fault="shorter", omit=False)
+@example(labels=DOMAIN_LABELS, fault="no_fallback", omit=False)
+@example(labels=DOMAIN_LABELS, fault="repeated", omit=False)
+@example(labels=DOMAIN_LABELS, fault="unknown", omit=False)
+@example(labels=DOMAIN_LABELS, fault="other_case", omit=False)
+@example(labels=DOMAIN_LABELS, fault="rule_named_like_label", omit=False)
+def test_inconsistent_classifier_labels_or_rules_must_be_repaired_before_publication(labels, fault, omit):
+    labels = tuple(labels)
+    mapping = None
+    rule = {}
+    if fault == "reordered":
+        mapping = labels[::-1]
+    elif fault == "shorter":
+        mapping = labels[:-1]
+    elif fault == "no_fallback":
+        labels = tuple(label for label in labels if label != "other")
+    elif fault == "repeated":
+        labels = (*labels, "math")
+    elif fault in ("unknown", "other_case"):
+        rule = {"domains": ["astronomy" if fault == "unknown" else "Math"]}
+    else:
+        rule = {"name": "physics", "domains": ["chemistry"]}
+    with TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        classifier = write_domain_classifier(root / "classifier", labels, mapping_labels=mapping)
+        source = policy_manifest(root / "manifest.json", classifier, **rule)
+        check_refusal_and_repair(root, source, LABEL_FAILURES[fault], omit)
 
 
 @pytest.mark.integration
@@ -676,59 +810,6 @@ def test_directly_made_routing_values_keep_their_definitions() -> None:
                 ManagedRoutingRender(policy, deployment, owner, generation)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("named", [True, False])
-def test_the_documented_validate_command_reads_a_public_configuration_without_docker(
-    deployment_manifest: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    named: bool,
-) -> None:
-    from reef.deploy.routing import cli
-
-    def no_docker(*args: object, **kwargs: object) -> None:
-        pytest.fail("validate must not use Docker")
-
-    # Validation stays offline whether or not the source names the image: no CLI call, cache lookup or build.
-    for method in ("ensure_available", "run", "resolve_image", "build_image"):
-        monkeypatch.setattr(cli.DockerComposeRuntime, method, no_docker)
-    if not named:
-        without_image(deployment_manifest)
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    monkeypatch.setenv("REEF_TOKEN", "validate-test-token")
-    config = tmp_path / "reef.yaml"
-    config.write_text(
-        yaml.safe_dump(
-            {
-                "reef": {
-                    "host": "127.0.0.1",
-                    "tokens": ["${REEF_TOKEN:?}"],
-                    "routing_manifest": str(deployment_manifest),
-                    "routing_deployment": {"deployment_id": "validate-test"},
-                },
-                "inference": {"upstream_url": "http://127.0.0.1:8101"},
-            }
-        )
-    )
-    cli.main(["validate", "--config", str(config)])
-    result = json.loads(capsys.readouterr().out)
-    if named:
-        # Unchanged for a named image: the version a start with this configuration renders.
-        assert set(result) == {"valid", "snapshot_version", "docker_mutations"}
-        assert result["snapshot_version"].startswith("sha256:")
-    else:
-        # The version names the image that only a start resolves; validation reports that instead of guessing.
-        assert result == {
-            "valid": True,
-            "snapshot_version": None,
-            "docker_mutations": 0,
-            "image_resolution_required": True,
-        }
-    assert result["valid"] is True and result["docker_mutations"] == 0
-    assert not (tmp_path / "state").exists()
-
-
 TUTORIALS = Path(__file__).resolve().parents[2] / "tutorials/semantic-router"
 
 
@@ -741,83 +822,23 @@ def routed_reef_yaml(script: Path) -> str:
     return "\n".join(lines[start : lines.index("YAML", start) + 1]) + "\n"
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("script", ["qwen2.5/run.sh", "opd/run.sh"])
-def test_the_routed_reef_yaml_of_each_tutorial_passes_the_validate_command(
-    deployment_manifest: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    script: str,
-) -> None:
-    from reef.deploy.routing import cli
-
-    def no_docker(*args: object, **kwargs: object) -> None:
-        pytest.fail("validate must not use Docker")
-
-    for method in ("ensure_available", "run", "resolve_image", "build_image"):
-        monkeypatch.setattr(cli.DockerComposeRuntime, method, no_docker)
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    (run_dir / "manifest.yaml").write_bytes(deployment_manifest.read_bytes())
-    # The environment that each script exports before it starts reef serve.
-    for name in ("QWEN_RUN_DIR", "OPD_ROUTING_RUN_DIR"):
-        monkeypatch.setenv(name, str(run_dir))
-    for name in ("REEF_TOKEN", "ROUTER_TOKEN"):
-        monkeypatch.setenv(name, "tutorial-test-token")
-    monkeypatch.setenv("ROUTER_RECORD_DIR", str(run_dir / "records"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    # The script's own heredoc, with the values that its earlier steps compute; set -u refuses any other variable.
-    subprocess.run(
-        [
-            "bash",
-            "-c",
-            (
-                "set -eu; run_dir=$1 deployment_id=tutorial-test reef_port=18900 sr_port=50999 student_port=18101 "
-                'STUDENT_BRIDGE_PORT=18101; eval "$(cat)"'
-            ),
-            "render",
-            str(run_dir),
-        ],
-        input=routed_reef_yaml(TUTORIALS / script),
-        text=True,
-        check=True,
-    )
-    cli.main(["validate", "--config", str(run_dir / "reef.yaml")])
-    assert json.loads(capsys.readouterr().out)["valid"] is True
-
-
-@pytest.mark.unit
-def test_validate_checks_a_source_without_an_image_as_fully_as_a_render(tmp_path: Path) -> None:
-    classifier = write_domain_classifier(tmp_path / "vela-domain")
-    manifest = policy_manifest(tmp_path / "manifest.json", classifier)
-    without_image(manifest)
-    (tmp_path / "vela-domain" / "model.safetensors").write_text("other weights")
-    settings = ServiceSettings(
-        host="127.0.0.1",
-        tokens=("unit-token",),
-        routing_manifest=str(manifest),
-        routing_deployment=RoutingDeploymentSettings(deployment_id="validate-test"),
-    )
-    actions: list[str] = []
-    controller = RoutingDeploymentController(
-        settings.routing_deployment,
-        settings.routed_service(),
-        FakeRuntime(actions),
-        registry_root=tmp_path / "registry",
-    )
-    with pytest.raises(ValueError, match="sha256 digest"):
-        controller.validate_candidate()
-    assert actions == []
-
-
 # Fixes: 9f8f91054
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(st.sampled_from(["qwen2.5", "opd"]), st.lists(st.integers(10000, 60000), unique=True, min_size=3, max_size=3))
-def test_tutorial_configs_keep_the_requested_ports_and_accept_them_as_reef_settings(script, ports):
+@example("qwen2.5", [18900, 50999, 18101])
+@example("opd", [18900, 50999, 18101])
+def test_tutorial_heredocs_round_trip_ports_through_offline_validation_and_generation(script, ports):
     reef, management, student = ports
-    with TemporaryDirectory() as directory:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        source = root / "manifest.yaml"
+        write_deployment_manifest(root).rename(source)
+        validate = offline_validation(patch, root)
+        for name in ("QWEN_RUN_DIR", "OPD_ROUTING_RUN_DIR"):
+            patch.setenv(name, directory)
+        patch.setenv("ROUTER_TOKEN", "tutorial-test-token")
+        patch.setenv("ROUTER_RECORD_DIR", str(root / "records"))
         subprocess.run(
             ["bash", "-eu", "-s"],
             input=routed_reef_yaml(TUTORIALS / script / "run.sh"),
@@ -838,3 +859,9 @@ def test_tutorial_configs_keep_the_requested_ports_and_accept_them_as_reef_setti
         assert configured.port == reef
         assert mapping["reef"]["routing_deployment"]["sr_management_port"] == management
         assert mapping["inference"]["upstream_url"] == f"http://127.0.0.1:{student}"
+
+        result = validate(root / "reef.yaml")
+        snapshot = render(source, root / "managed", sr_management_port=management)
+        assert result == {"valid": True, "snapshot_version": snapshot.version, "docker_mutations": 0}
+        service = yaml.safe_load((root / "managed" / "compose.yaml").read_text())["services"]["semantic-router"]
+        assert service["ports"] == [f"127.0.0.1:{management}:8080"]
