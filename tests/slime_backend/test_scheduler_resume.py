@@ -514,6 +514,7 @@ def test_aligned_optimizer_load_wraps_chained_optimizers_and_restores_on_error(r
         model_module.load_checkpoint = fake_load
         optim_module = types.ModuleType("megatron.core.optimizer")
         optim_module.param_group_identifier_keys = MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS
+        monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils", SimpleNamespace(model=model_module))
         monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.model", model_module)
         monkeypatch.setitem(sys.modules, "megatron.core.optimizer", optim_module)
 
@@ -564,6 +565,7 @@ def install_fake_megatron_override_loader(monkeypatch, saved_opt: dict, saved_sc
     model_module.load_checkpoint = fake_load
     optim_module = types.ModuleType("megatron.core.optimizer")
     optim_module.param_group_identifier_keys = MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS
+    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils", SimpleNamespace(model=model_module))
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.model", model_module)
     monkeypatch.setitem(sys.modules, "megatron.core.optimizer", optim_module)
     return model_module, fake_load

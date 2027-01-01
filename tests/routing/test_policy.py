@@ -1798,3 +1798,27 @@ def test_prepare_recovers_even_when_the_configured_candidate_is_broken(keyword):
         finally:
             owner.registry.release()
             owner.release_control_directory()
+
+
+@settings(deadline=None, max_examples=8)
+@given(st.integers(1, 32))
+def test_a_bad_replacement_retires_the_cached_journal_even_if_its_stamp_returns(padding):
+    from types import SimpleNamespace
+
+    from reef.routing.managed import policy
+
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as patch:
+        store = PolicyStateStore(Path(folder) / "policy.json")
+        valid = json.dumps({"committed": COMMITTED}) + " " * padding
+        store.path.write_text(valid)
+        stat_file = policy.os.stat
+
+        def coarse_stat(path):
+            return SimpleNamespace(st_mtime_ns=1, st_ctime_ns=1, st_ino=1, st_size=stat_file(path).st_size)
+
+        patch.setattr(policy, "os", SimpleNamespace(stat=coarse_stat))
+        assert store.load().committed is not None
+        for bad in ("[", "!" * len(valid)):
+            store.path.write_text(bad)
+            with pytest.raises(ValueError):
+                store.load()
