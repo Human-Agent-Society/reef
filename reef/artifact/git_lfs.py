@@ -862,6 +862,12 @@ class GitLFSArtifactBackend(ArtifactBackend):
             else:
                 entry.unlink(missing_ok=True)
 
+    def reclaim_local_checkouts(self) -> None:
+        """Trim only this host's checkouts, without fetching refs or reclaiming shared content."""
+        markers = self._cache_dir / ".checkouts"
+        if os.name != "nt" and markers.is_dir():
+            trim_checkouts(markers)
+
     def reclaim_discarded(self) -> None:
         """Reclaim cold checkouts and free what discarded content holds on this host.
 
@@ -876,9 +882,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
         sweep, and a cache entry stays until the sweep after the one that follows its discard. A remote
         repository keeps its objects: its server decides when an object with no ref goes.
         """
-        markers = self._cache_dir / ".checkouts"
-        if os.name != "nt" and markers.is_dir():
-            trim_checkouts(markers)
+        self.reclaim_local_checkouts()
         previous, self.reclaimed_at = self.reclaimed_at, time.time()
         client = GitClient(self._work_dir / ".registration-check", self._git_config)
         repository_exists = not (isinstance(self._repository, Path) and not self._repository.exists())
