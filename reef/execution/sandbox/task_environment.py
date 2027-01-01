@@ -101,15 +101,23 @@ def reap_service_trial_sandboxes(owner: str) -> None:
     """Try the optional provider only when a service has exclusive use of the deployment directory."""
     try:
         import httpx
-        from e2b import SandboxException
+        from e2b import AuthenticationException, SandboxException, ServiceBusyException
 
         from reef.execution.sandbox.e2b.trial import reap_trial_sandboxes
     except ImportError as error:
         logging.getLogger(__name__).warning("Cannot check E2B trial sandboxes without the provider: %s", error)
         return
+    # The SDK maps 401 and 503 to independent exceptions outside the SandboxException hierarchy.
     try:
         reap_trial_sandboxes(owner)
-    except (SandboxException, httpx.HTTPError, OSError, ValueError) as exc:
+    except (
+        AuthenticationException,
+        ServiceBusyException,
+        SandboxException,
+        httpx.HTTPError,
+        OSError,
+        ValueError,
+    ) as exc:
         logging.getLogger(__name__).warning("Could not list E2B trial sandboxes for %s: %s", owner, exc)
 
 
