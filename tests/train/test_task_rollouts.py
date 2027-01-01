@@ -11,14 +11,17 @@ from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.evaluation.policy import PolicyModel, RolloutRequest
-from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError
+from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError, TaskRolloutRunner
 from reef.protocol.samples import TaskSample
 from reef.protocol.samples.generator import TaskRollout
 from reef.train import task_rollouts
@@ -445,3 +448,58 @@ def test_deadline_groups_share_a_template_and_do_not_build_skipped_tasks(
         completed = runner.run_rollouts(requests, group_size=2, admit_next=lambda: next(decisions))
     assert builds == [first]
     assert [result.task_path for result in completed] == [first] * 4
+
+
+@pytest.mark.unit
+@settings(deadline=None)
+@given(st.integers(2, 4), st.integers(1, 7), st.booleans())
+@example(2, 1, False)
+@example(2, 3, True)
+def test_an_admitted_group_keeps_its_slot_through_remote_builds(group_size, deadline, prepared_second):
+    built, started, checked_at = [], [], []
+
+    async def build(path, slots):
+        async with slots:
+            built.append(path.name)
+            await asyncio.sleep(0)
+            return ""
+
+    async def run(path):
+        started.append(path.name)
+        await asyncio.sleep(0)
+        return replace(rollout((), ()), task_path=path)
+
+    def admit():
+        # Each rollout takes one tick. Environment builds do not advance the clock.
+        checked_at.append(len(started))
+        return len(started) < deadline
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        runner = TaskRolloutRunner(
+            scenario="s",
+            model=None,
+            reef_url=None,
+            is_reporting=False,
+            is_unrecorded=True,
+            work_dir=root / "work",
+            lab=CallingLab((), NumberedChat()),
+            environment="e2b",
+            concurrency=1,
+        )
+        patch.setattr(runner, "build_task_environment", build)
+        patch.setattr(runner, "builds_environment_first", lambda path: not prepared_second or path.name != "B")
+        patch.setattr(runner, "run_async", run)
+        requests = []
+        for name in "ABC":
+            path = root / name
+            path.mkdir()
+            (path / "task.toml").touch()
+            requests.extend([RolloutRequest(runner.harness, None, str(path))] * group_size)
+        completed = runner.run_rollouts(requests, group_size=group_size, admit_next=admit)
+
+    admitted = "ABC"[: (deadline + group_size - 1) // group_size]
+    assert started == [name for name in admitted for _ in range(group_size)]
+    assert [result.task_path.name for result in completed] == started
+    assert built == [name for name in admitted if not prepared_second or name != "B"]
+    assert checked_at == [group_size * i for i in range(1, min(len(admitted), 2) + 1)]

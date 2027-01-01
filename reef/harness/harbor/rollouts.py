@@ -561,7 +561,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         On a remote environment (``REMOTE_TASK_ENVIRONMENTS``), a task directory that two or more requests name
         gets one ``TaskLab.build_environment`` first, which holds one slot, and the task's rollouts start when it
         ends. So they never build the task's environment at the same time, which E2B refuses: it cancels all but one
-        build of a template. Rollouts of other tasks do not wait for it. A failed build is tried once more, since a
+        build of a template. Without an admission cutoff, other tasks can use slots while copies wait for a build.
+        With a cutoff, admitted requests reserve their slots through the build so later groups cannot jump the queue.
+        A failed build is tried once more, since a
         sandbox create can fail for a moment while the template is fine. When the second build fails too, no rollout
         of the task runs: each comes back as an infrastructure failure with the build's error. Docker needs no build
         first: Harbor builds one Docker image at a time. Two calls that run the same task at once can still build its
@@ -613,17 +615,24 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                 if task_path not in build_task_paths:
                     results[index] = await self.run_async(task_path)
                     return
-                if task_path not in builds:
-                    # With a cutoff, start the build only once the task has a slot. The build already
-                    # holds that slot. Other requests for the same template wait outside the pool.
-                    builds[task_path] = asyncio.create_task(
-                        self.build_task_environment(task_path, asyncio.Semaphore(1))
-                    )
-                    await builds[task_path]
+                if admit_next is not None:
+                    # Every admitted request keeps its slot until completion, even when another request
+                    # owns the build. The shared build runs in its owner's slot, so it never waits for us.
+                    if task_path not in builds:
+                        builds[task_path] = asyncio.create_task(
+                            self.build_task_environment(task_path, asyncio.Semaphore(1))
+                        )
+                    results[index] = await run_built(task_path, await builds[task_path])
+                    return
 
+            # Eager builds use the shared semaphore themselves, so wait for them outside the pool.
             build_error = await builds[task_path]
+            async with slots:
+                results[index] = await run_built(task_path, build_error)
+
+        async def run_built(task_path: Path, build_error: str) -> TaskRollout:
             if build_error:
-                results[index] = TaskRollout(
+                return TaskRollout(
                     task_path=task_path,
                     name=task_path.name,
                     rollout_id=uuid.uuid4().hex,
@@ -635,9 +644,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                     report_agent_record_ids=(),
                     trial_uri=None,
                 )
-            else:
-                async with slots:
-                    results[index] = await self.run_async(task_path)
+            return await self.run_async(task_path)
 
         with contextlib.nullcontext() if self.policy_model is None else self.shared_capture_proxy():
             # The builds start once the capture proxy runs, so a proxy that does not start leaves no build behind.
