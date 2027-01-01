@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import multiprocessing
 import os
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -134,18 +136,85 @@ def test_a_stale_attempt_cannot_replace_a_commit_or_publish_under_another_name(a
         verify_checkpoint(elsewhere)
 
 
-@pytest.mark.parametrize("operation", ["fsync", "link"])
-def test_failure_at_publication_leaves_no_marker_or_temporary(attempt: Path, monkeypatch, operation: str) -> None:
-    (attempt / "w").write_bytes(b"w")
+def check_retry_after_interruption(attempt: Path, manifest: CheckpointManifest, *, linked: bool) -> None:
+    # A reader can observe the link even if the writer never reported success.
+    if linked:
+        assert verify_checkpoint(attempt) == manifest
+        with pytest.raises(FileExistsError):
+            write_checkpoint_atomic(attempt, manifest)
+    else:
+        with pytest.raises(ValueError, match=r"manifest\.json"):
+            verify_checkpoint(attempt)
+        write_checkpoint_atomic(attempt, manifest)
+    assert verify_checkpoint(attempt) == manifest
+
+
+@pytest.mark.parametrize("failure", ["file sync", "directory sync before link", "link", "directory sync after link"])
+def test_publication_failure_preserves_visible_markers(attempt: Path, monkeypatch, failure: str) -> None:
+    weights = attempt / "w"
+    weights.write_bytes(b"w")
+    manifest = checkpoint(shard("w", b"w"))
+    marker = attempt / "manifest.json"
+    sync = os.fsync
+    linked = failure == "directory sync after link"
 
     def fail(*args, **kwargs):
-        assert not (attempt / "manifest.json").exists()
-        raise OSError("publish failed")
+        assert marker.exists() == linked
+        raise OSError(errno.EIO, "injected publication failure")
 
-    monkeypatch.setattr(os, operation, fail)
-    with pytest.raises(OSError, match="publish failed"):
-        write_checkpoint_atomic(attempt, checkpoint(shard("w", b"w")))
-    assert list(attempt.iterdir()) == [attempt / "w"]
+    def sync_until_failure(fd):
+        if os.path.samestat(os.fstat(fd), attempt.stat()):
+            boundary = "directory sync after link" if marker.exists() else "directory sync before link"
+        else:
+            boundary = "file sync"
+        if boundary == failure:
+            fail()
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        if failure == "link":
+            patch.setattr(os, "link", fail)
+        else:
+            patch.setattr(os, "fsync", sync_until_failure)
+        with pytest.raises(OSError, match="injected publication failure"):
+            write_checkpoint_atomic(attempt, manifest)
+
+    assert set(attempt.iterdir()) == ({weights, marker} if linked else {weights})
+    check_retry_after_interruption(attempt, manifest, linked=linked)
+
+
+def exit_at_link(attempt: Path, manifest: CheckpointManifest, linked: bool) -> None:
+    link = os.link
+
+    def stop(*args, **kwargs):
+        if linked:
+            link(*args, **kwargs)
+        os._exit(23)  # Skip the writer's finally block.
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "link", stop)
+        write_checkpoint_atomic(attempt, manifest)
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["before-link", "after-link"])
+def test_writer_exit_leaves_a_temporary_name_that_readers_ignore(attempt: Path, linked: bool) -> None:
+    (attempt / "w").write_bytes(b"w")
+    manifest = checkpoint(shard("w", b"w"))
+    writer = multiprocessing.get_context("spawn").Process(target=exit_at_link, args=(attempt, manifest, linked))
+    writer.start()
+    try:
+        writer.join(timeout=30)
+        assert writer.exitcode == 23
+    finally:
+        if writer.is_alive():
+            writer.kill()
+            writer.join(timeout=10)
+        writer.close()
+
+    (temporary,) = attempt.glob(".manifest.*.tmp")
+    if linked:
+        assert temporary.samefile(attempt / "manifest.json")
+    check_retry_after_interruption(attempt, manifest, linked=linked)
 
 
 @pytest.mark.parametrize("entry", ["step", "attempt", "nested", "shard", "marker"])
