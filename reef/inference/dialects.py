@@ -794,11 +794,14 @@ class MessagesCall(ConvertedCall):
 
 
 class ResponsesCall(ConvertedCall):
-    """A call to the OpenAI Responses API. ``event_count`` numbers the events of its stream."""
+    """A call to the OpenAI Responses API. ``event_count`` numbers emitted events. ``finished`` holds
+    completed items waiting for an earlier output index. ``next_output`` is the first index not yet emitted."""
 
     def __init__(self, handler: InferenceHandler, payload: Mapping[str, Any], *, model_name: str | None) -> None:
         super().__init__(handler, payload, model_name=model_name)
         self.event_count = 0
+        self.next_output = 0
+        self.finished: dict[int, dict[str, Any]] = {}
         if named := sorted(key for key in RESPONSES_REFUSED if payload.get(key)):
             raise refused(f"it cannot take the field {named[0]!r}")
         items = payload.get("input")
@@ -841,6 +844,8 @@ class ResponsesCall(ConvertedCall):
 
     async def convert(self, litellm: ModuleType, exchange: ChatExchange, *, stream: bool) -> Any:
         self.event_count = 0
+        self.next_output = 0
+        self.finished.clear()
         fields = {
             key: value for key, value in self.payload.items() if key in RESPONSES_CONVERTED and value is not None
         }
@@ -876,9 +881,26 @@ class ResponsesCall(ConvertedCall):
         if fields.get("item", {}).get("type") == "reasoning":
             # Codex does not read an item without its summary, which LiteLLM leaves out while it is empty.
             fields["item"].setdefault("summary", [])
+        if fields["type"] == "response.output_item.done":
+            # LiteLLM finishes tools before the message. Clients such as Codex append each item as it arrives.
+            index = fields["output_index"]
+            if type(index) is not int or index < self.next_output or index in self.finished:
+                raise ValueError("a finished output item needs a unique non-negative output index")
+            self.finished[index] = fields
+            frames = []
+            while self.next_output in self.finished:
+                frames.append(self.numbered_frame(self.finished.pop(self.next_output)))
+                self.next_output += 1
+            return tuple(frames)
+        if fields["type"] == "response.completed" and self.finished:
+            raise ValueError("a Responses stream completed with a missing output item")
+        return (self.numbered_frame(fields),)
+
+    def numbered_frame(self, fields: dict[str, Any]) -> bytes:
+        """Number in emission order, including events held by ``event_frames``."""
         fields["sequence_number"] = self.event_count
         self.event_count += 1
-        return (event_bytes(fields),)
+        return event_bytes(fields)
 
     def error_frame(self, message: str) -> bytes:
         return event_bytes(
