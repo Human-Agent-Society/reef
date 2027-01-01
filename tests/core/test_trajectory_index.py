@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from tests.support.conversations import conversation, turn
 
@@ -390,3 +390,36 @@ def test_changing_only_the_billing_header_keeps_the_parent_and_each_calls_raw_sy
     steps = make_trajectory(records).trajectory["steps"]
     assert [step["source"] for step in steps] == ["system", "user", "agent", "user", "agent", "user", "agent"]
     assert steps[0]["message"] == "Be brief.\nStay on topic."
+
+
+@pytest.mark.unit
+@settings(max_examples=12, deadline=None)
+@given(
+    parts=st.lists(st.text(alphabet="abc 海", min_size=1, max_size=5), min_size=2, max_size=4), reverse=st.booleans()
+)
+@example(parts=["a", "b"], reverse=False)
+@example(parts=["a", "b"], reverse=True)
+def test_linked_anthropic_calls_keep_their_own_system_spelling_without_a_header(parts, reverse):
+    blocks = [{"type": "text", "text": text} for text in parts]
+    header = {"type": "text", "text": "x-anthropic-billing-header: one"}
+    systems = [[header, *blocks], "".join(parts), blocks]
+    if reverse:
+        systems = [systems[1], systems[2], systems[0]]
+    messages = [USER]
+    records = []
+    for i, system in enumerate(systems):
+        reply = {"role": "assistant", "content": [{"type": "text", "text": str(i)}]}
+        body = {"messages": messages, "system": system, "response": {"type": "message", **reply}}
+        records.append(AgentRecord(str(i), "math", RequestType.INFERENCE, body, float(i)))
+        messages = [*messages, reply, USER]
+    with (
+        TemporaryDirectory() as root,
+        closing(SQLiteDataStore(None, LocalTaskFileStore(Path(root) / "tasks"))) as store,
+    ):
+        store.create("math", [record_item(record) for record in records])
+        assert stored_trajectory(store, "2") == ("0", "1", "2")
+        for record in records:
+            saved = store.read("math", f"math/{record.agent_record_id}").content["payload"]
+            assert saved == record.payload
+            restored = replace(record, payload=saved)
+            assert make_trajectory([restored]).trajectory["steps"] == make_trajectory([record]).trajectory["steps"]

@@ -303,13 +303,10 @@ def atif_reply(
             if key not in (shape.message_field, shape.system_field, "tools", "response")
         }
     }
-    system = payload.get("system")
-    if (
-        shape.provider == ANTHROPIC
-        and isinstance(system, list)
-        and len(strip_billing_header_blocks(system)) != len(system)
-    ):
-        call["request"]["system"] = system
+    # The prefix index treats "ab" and separate "a", "b" blocks as equal. Either
+    # spelling can follow a billing header, and the engine renders them differently.
+    if shape.provider == ANTHROPIC and shape.system_field == "system":
+        call["request"]["system"] = payload["system"]
     if "response" in payload:
         response = payload["response"]
         messages = reply_messages(response) or []
