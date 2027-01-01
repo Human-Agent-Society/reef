@@ -194,6 +194,6 @@ def test_each_worker_holds_its_local_copy_of_the_task_until_the_trial_exits(name
                 raise RuntimeError("trial failed")
         assert not held
         if pinned:
-            artifacts.candidate_task_for_digest.assert_called_once_with("s", name, digest)
+            artifacts.candidate_task_for_digest.assert_called_once_with("s", name, digest, stored=False)
         else:
-            artifacts.candidate_task_version.assert_called_once_with("s", name)
+            artifacts.candidate_task_version.assert_called_once_with("s", name, stored=False)
