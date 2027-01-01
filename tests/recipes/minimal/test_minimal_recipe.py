@@ -54,7 +54,7 @@ def environment(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name, value)
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
     """A Python block is a run of lines of a module, a YAML block a run of lines of a deployment file or manifest, and
     a Dockerfile block a run of lines of the recipe's Dockerfile."""
@@ -77,7 +77,7 @@ def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
                 assert any(holds(lines, stripped_lines(block)) for lines in files), f"{guide.name}:\n{block}"
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_the_clients_call_only_what_the_pinned_reef_client_has() -> None:
     """The example's scripts run with the reef-client that Reef pins: each method that they call exists."""
     from reef_client import ReefClient
@@ -88,13 +88,13 @@ def test_the_clients_call_only_what_the_pinned_reef_client_has() -> None:
         assert all(callable(getattr(ReefClient, name)) for name in called)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_client_sends_runs_until_one_job_s_worth_has_passed() -> None:
     job_samples = read_recipe_manifest(RECIPE).config["job_samples"]
     assert f"RUNS_OF_A_JOB = {job_samples}" in CLIENT.read_text(encoding="utf-8")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("example", [EXAMPLE, SLIME_EXAMPLE], ids=["tinker", "slime"])
 def test_the_example_keeps_recipe_directories_and_gives_the_rounds_its_address(environment, example) -> None:
     settings = service_config_from_mapping(load_deployment(example))
@@ -104,7 +104,7 @@ def test_the_example_keeps_recipe_directories_and_gives_the_rounds_its_address(e
     assert settings.training_backend == example.parent.name
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_reef_serve_print_config_reads_the_example(monkeypatch, tmp_path, capsys, environment) -> None:
     def must_not_run(*args: object, **kwargs: object) -> None:
         pytest.fail("--print-config must not download models or start processes")

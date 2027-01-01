@@ -679,7 +679,7 @@ def test_schedule_keeps_comparison_sets_and_handles_epochs():
         )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_sample_longer_than_the_models_context_window_is_left_out_before_the_steps(component, client, objective):
     # Tinker refuses a whole step for one row whose targets exceed the model's context window, and a long multi-turn
     # rollout can have such a row.
@@ -718,7 +718,7 @@ def rewarded_sample(
     return sample if segment is None else sample.with_training(segment=segment)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("oversized_index", [0, 1])
 def test_a_partially_fitting_multi_segment_attempt_is_left_out_atomically(component, client, oversized_index):
     partial_attempt = tuple(
@@ -757,7 +757,7 @@ def test_a_partially_fitting_multi_segment_attempt_is_left_out_atomically(compon
     assert len(client.calls) == 1, "a job whose only multi-segment attempt overflows trains nothing"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("oversized_index", [0, 1])
 def test_a_partially_fitting_multi_segment_attempt_drops_before_tttd_comparison_sets(
     component, client, oversized_index
@@ -1392,7 +1392,7 @@ def fake_tinker_sdk(*, close_error: Exception | None = None):
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(("save_interval", "steps"), [(None, [3]), (1, [1, 2, 3])])
 def test_a_finished_job_closes_its_session_as_success(tmp_path, monkeypatch, save_interval, steps):
     from reef.train.tinker_backend.client import TinkerSDKClient
@@ -1415,7 +1415,7 @@ def test_a_finished_job_closes_its_session_as_success(tmp_path, monkeypatch, sav
     assert closed[:1] == ["success"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("save_interval", [None, 1])
 def test_a_job_with_saved_weights_finishes_when_session_close_fails(tmp_path, monkeypatch, caplog, save_interval):
     from reef.train.tinker_backend.client import TinkerSDKClient
@@ -1437,7 +1437,7 @@ def test_a_job_with_saved_weights_finishes_when_session_close_fails(tmp_path, mo
     assert "the session finish did not answer" in caplog.text
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_served_tinker_endpoint_returns_upstream_status_and_reason(tmp_path):
     import httpx
 

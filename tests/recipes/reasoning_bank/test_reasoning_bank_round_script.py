@@ -548,7 +548,7 @@ def test_the_time_of_a_call_covers_each_part_of_it(monkeypatch: pytest.MonkeyPat
             model.ask("Extract.")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_last_run_of_a_round_ends_before_reef_stops_the_script() -> None:
     script = (RECIPE / "src" / "run.py").read_text()
     seconds = dict(re.findall(r"^(ROUND_SECONDS|RUN_SECONDS) = (\d+)$", script, re.MULTILINE))

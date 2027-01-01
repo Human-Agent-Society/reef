@@ -56,7 +56,7 @@ def test_the_quickstart_s_config_trains_one_job_of_four_demonstrated_answers(ree
     assert {name: job.parameters[name] for name in ("objective", *asked)} == {"objective": "sdft", **asked}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_quickstart_keeps_recipe_directories_and_gives_the_rounds_its_address(monkeypatch) -> None:
     monkeypatch.setenv("REEF_TOKEN", "test-token")
     settings = service_config_from_mapping(load_deployment(QUICKSTART / "serve.yaml"))

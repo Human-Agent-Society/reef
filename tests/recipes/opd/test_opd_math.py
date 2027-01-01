@@ -655,7 +655,7 @@ def test_the_routing_tutorial_waits_until_the_artifact_of_its_reports_serves(
         routing_driver["await_update"](client, history, ["report-left-out", "report-taken"], 60)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_routing_tutorial_waits_until_the_student_serves_before_calling_infer(
     routing_driver, tmp_path, monkeypatch
 ) -> None:
@@ -783,7 +783,7 @@ def test_the_routing_tutorial_waits_until_the_student_serves_before_calling_infe
         server.server_close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_routing_tutorial_serves_the_example_deployment_and_trains_four_samples_a_job(
     tmp_path, monkeypatch
 ) -> None:

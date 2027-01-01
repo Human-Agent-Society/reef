@@ -110,7 +110,7 @@ async def proxied_client(tmp_path, path: str, upstream) -> AsyncIterator[tuple[T
                 yield client, dispatcher
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_service_rejects_missing_scenario_and_inference_accept(dispatcher_stack) -> None:
     service = RequestHandling(
         dispatcher_stack.enter_context(
@@ -128,7 +128,7 @@ def test_service_rejects_missing_scenario_and_inference_accept(dispatcher_stack)
         )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_report_first_request_registers_the_scenarios_root_snapshot(dispatcher_stack) -> None:
     backend = InMemoryRepositoryBackend.factory()
     dispatcher = dispatcher_stack.enter_context(
@@ -146,7 +146,7 @@ def test_report_first_request_registers_the_scenarios_root_snapshot(dispatcher_s
     assert backend("math").current() == dispatcher.lifecycle.registry.get_or_create("math").repository.current_artifact
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_failed_registration_returns_service_unavailable_and_does_not_leave_runtime(
     dispatcher_stack, tmp_path
 ) -> None:
@@ -170,7 +170,7 @@ def test_failed_registration_returns_service_unavailable_and_does_not_leave_runt
     assert dispatcher.lifecycle.registry.get_optional("math") is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_inference_payload_is_recorded_without_reef_body_fields(dispatcher_stack, tmp_path) -> None:
     dispatcher = dispatcher_stack.enter_context(serving_dispatcher(tmp_path))
     commit_saved_version(dispatcher, "chat", "v1", tmp_path)
@@ -201,7 +201,7 @@ def test_inference_payload_is_recorded_without_reef_body_fields(dispatcher_stack
     assert record.artifact_id == scenario.serving_artifact_id()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_call_keeps_no_record_and_returns_no_training_block(dispatcher_stack, tmp_path) -> None:
     async def backend(artifact: InferenceArtifact, path: str, payload: dict) -> dict:
         # An engine handler may still return a training block; serving never passes it on.
@@ -231,7 +231,7 @@ def test_a_rollout_call_keeps_no_record_and_returns_no_training_block(dispatcher
     assert "training" not in records[0].payload["response"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -> None:
     first_chunk = b'data: {"choices":[{"delta":{"content":"hello"}}]}\r\n\n'
     final_chunk = b"data: [DONE]\n\r"
@@ -309,7 +309,7 @@ def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_anthropic_stream_attaches_receipt_only_after_record_is_stored(tmp_path) -> None:
     content = b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n\n'
     stop = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
@@ -350,7 +350,7 @@ def test_anthropic_stream_attaches_receipt_only_after_record_is_stored(tmp_path)
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("tail", ["closed", "done", "open"])
 def test_responses_stream_is_forwarded_and_attaches_its_receipt_to_response_completed(tmp_path, tail) -> None:
     delta = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
@@ -393,7 +393,7 @@ def test_responses_stream_is_forwarded_and_attaches_its_receipt_to_response_comp
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_sse_without_terminal_event_has_no_receipt_and_is_recorded_incomplete(tmp_path) -> None:
     content = b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
 
@@ -439,7 +439,7 @@ def serving_weight_dispatcher(tmp_path, *, training: bool = False) -> Dispatcher
     return dispatcher
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_aborted_inference_restarts_before_recording(dispatcher_stack, tmp_path) -> None:
     """A backend ``abort`` finish reason retries; only the completed response is recorded."""
     calls = []
@@ -621,7 +621,7 @@ def post_stream(dispatcher, handler, path: str, *, expect_failure: bool = False)
     return asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("path", "record_response", "frames", "record_before_terminal", "serves_weights"),
     [
@@ -652,7 +652,7 @@ def test_aborted_stream_has_no_receipt_and_is_recorded_incomplete(
         assert recorded["stream_delivery"]["error"] == "upstream engine aborted the generation"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_aborted_non_sse_stream_has_no_receipt_header(tmp_path) -> None:
     body = json.dumps(chat_stream_record("abort")).encode()
     handler = StreamRecordHandler(
@@ -670,7 +670,7 @@ def test_aborted_non_sse_stream_has_no_receipt_header(tmp_path) -> None:
         assert recorded["stream_delivery"]["error"] == "upstream engine aborted the generation"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("record_before_terminal", [True, False], ids=["record-before-terminal", "record-with-stream"])
 def test_finished_stream_keeps_its_receipt_and_drops_the_training_block(tmp_path, record_before_terminal) -> None:
     handler = StreamRecordHandler(
@@ -687,7 +687,7 @@ def test_finished_stream_keeps_its_receipt_and_drops_the_training_block(tmp_path
         assert "error" not in recorded["stream_delivery"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("finish_reason", ["stop", "abort"])
 def test_stream_receipt_waits_for_capture_finalization(tmp_path, finish_reason) -> None:
     handler = FinalizingStreamHandler(chat_stream_record(finish_reason))
@@ -700,7 +700,7 @@ def test_stream_receipt_waits_for_capture_finalization(tmp_path, finish_reason) 
         assert (record.agent_record_id.encode() in body) is (finish_reason == "stop")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("frames", "capture", "failure", "stall", "error"),
     [
@@ -738,7 +738,7 @@ def test_failed_stream_breaks_the_client_response_without_retrying(
         assert error in delivery["error"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "failure", [b'data: {"choices":[{"finish_reason":"abort"}]}\n\n', b"event: error\ndata: {}\n\n"]
 )
@@ -753,7 +753,7 @@ def test_an_opaque_stream_failure_has_no_receipt_even_with_a_terminal_frame(tmp_
         assert record.payload["response"]["complete"] is False
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("same_chunk", [True, False])
 def test_data_after_a_terminal_frame_does_not_receive_a_success_receipt(tmp_path, same_chunk) -> None:
     frames = (*CHAT_STREAM_FRAMES, b'event: error\ndata: {"error":"capture failed"}\n\n')
@@ -769,7 +769,7 @@ def test_data_after_a_terminal_frame_does_not_receive_a_success_receipt(tmp_path
         assert record.payload["response"]["stream_delivery"]["complete"] is False
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("same_chunk", [True, False])
 @pytest.mark.parametrize("tail", [b"data: [DO", b'event: error\ndata: {"error":"ignored tail"}\n\n'])
 def test_opaque_proxy_completion_is_independent_of_trailing_chunk_boundaries(tmp_path, same_chunk, tail) -> None:
@@ -783,7 +783,7 @@ def test_opaque_proxy_completion_is_independent_of_trailing_chunk_boundaries(tmp
         assert record.payload["response"]["complete"] is True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_engine_that_aborts_twice_is_a_conflict_and_nothing_is_recorded(tmp_path) -> None:
     calls = []
 
@@ -806,7 +806,7 @@ def test_an_engine_that_aborts_twice_is_a_conflict_and_nothing_is_recorded(tmp_p
         assert not dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_default_local_artifact_root_is_cleaned_up_with_repository(tmp_path) -> None:
     import gc
 
@@ -822,7 +822,7 @@ def test_default_local_artifact_root_is_cleaned_up_with_repository(tmp_path) -> 
     assert not local_root.exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None:
     class FailingBackend(InMemoryRepositoryBackend):
         def publish(self, candidate, *, expected_parent, advance_head=True):
@@ -854,7 +854,7 @@ def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None
         assert list((tmp_path / "local").rglob("*")) == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("component", ["harness", "weights"])
 def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_runs_as_a_tag(
     tmp_path, component

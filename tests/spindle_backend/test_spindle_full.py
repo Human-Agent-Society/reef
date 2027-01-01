@@ -126,7 +126,7 @@ def train(component, start=None):
     return status
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_base_is_a_reference_to_the_base_revision_and_a_job_from_it_starts_fresh(
     component, client, exporter, objective
 ):
@@ -152,7 +152,7 @@ def test_the_base_is_a_reference_to_the_base_revision_and_a_job_from_it_starts_f
     assert client.starts[-1] == saved
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_new_base_commit_replaces_the_base_reference_in_the_state_dir(tmp_path, client, exporter):
     # The deployment restarts with a later commit of the same repo in its config.
     first = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter)
@@ -169,7 +169,7 @@ def test_a_new_base_commit_replaces_the_base_reference_in_the_state_dir(tmp_path
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_import_is_a_full_parameter_manifest_or_the_bases_files(component, client, hub, tmp_path):
     full = TinkerCheckpoint(MODEL, None, "tinker://f/state", "tinker://f/sampler", service=SPINDLE)
     full.write(tmp_path / "full")
@@ -202,7 +202,7 @@ def test_an_import_is_a_full_parameter_manifest_or_the_bases_files(component, cl
         TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "base-root"))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_train_from_takes_a_manifest_or_the_base(component, tmp_path):
     TinkerCheckpoint(MODEL, None, "tinker://f/state", "tinker://f/sampler", service=SPINDLE).write(tmp_path / "full")
     assert Path(component.import_start(tmp_path / "full")).parent == component.state_dir / "imported"
@@ -215,7 +215,7 @@ def test_train_from_takes_a_manifest_or_the_base(component, tmp_path):
         component.import_start(reference)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_component_trains_the_repo_of_its_base_on_a_spindle_deployment(tmp_path, client):
     with pytest.raises(ValueError, match="not the repo of the base"):
         SpindleFullTrainingComponent("other/model", settings(tmp_path), client, Exporter())
@@ -225,7 +225,7 @@ def test_the_component_trains_the_repo_of_its_base_on_a_spindle_deployment(tmp_p
         settings(tmp_path, base=f"hf://{MODEL}@main")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_spindles_sampler_serves_the_base_as_the_base_model_and_a_snapshot_by_its_sampler(client, tmp_path):
     runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE, weight_kind="model")
     lora_runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE)
@@ -249,7 +249,7 @@ def test_spindles_sampler_serves_the_base_as_the_base_model_and_a_snapshot_by_it
         lora_runtime.shutdown()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_sdk_client_creates_a_full_parameter_model_and_restores_only_full_parameter_checkpoints(
     tmp_path, monkeypatch
 ):
@@ -318,7 +318,7 @@ class FailedLoad:
         raise RuntimeError("no engine")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_checkpoint_that_does_not_load_still_ends_the_session(tmp_path, monkeypatch) -> None:
     ended = []
     info = SimpleNamespace(base_model=MODEL, is_lora=False, lora_rank=None)
@@ -381,7 +381,7 @@ class SessionHolder:
         yield SimpleNamespace(models=SimpleNamespace(get_info=get_info))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_pinned_sdk_accepts_the_full_parameter_client_that_reef_builds(monkeypatch) -> None:
     tinker = pytest.importorskip("tinker")
     model_data = tinker.types.ModelData(model_name=MODEL)
@@ -399,7 +399,7 @@ def test_the_pinned_sdk_accepts_the_full_parameter_client_that_reef_builds(monke
     assert isinstance(trainer, tinker.TrainingClient) and trainer.model_id == "model-7"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("unload_error", [None, "timeout", "fatal status", "expired result", "failed request"])
 def test_a_new_model_without_a_description_is_unloaded(monkeypatch, unload_error) -> None:
     tinker = pytest.importorskip("tinker")
@@ -432,7 +432,7 @@ def test_a_new_model_without_a_description_is_unloaded(monkeypatch, unload_error
     assert sent == [("/api/v1/create_model", None), ("/api/v1/unload_model", "model-7")]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_deployment_trains_on_spindle_and_serves_through_its_sampler() -> None:
     assert isinstance(training_deployment_for("spindle_full"), SpindleFullDeployment)
     options = {
@@ -448,7 +448,7 @@ def test_the_deployment_trains_on_spindle_and_serves_through_its_sampler() -> No
     assert (serving["type"], serving["base_url"], serving["parameterization"]) == ("tinker", SPINDLE, "full")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_export_commits_exactly_the_checkpoints_weights_and_the_bases_tokenizer(tmp_path, monkeypatch):
     assert checkpoint_directory("tinker://model-7/weights/step-2") == "step-2/model-7"
     with pytest.raises(ValueError, match="no Spindle checkpoint path"):
@@ -504,7 +504,7 @@ def test_the_export_commits_exactly_the_checkpoints_weights_and_the_bases_tokeni
         upload(str(tmp_path / "volume"), "step-3/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-3")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_spindle_deployment_takes_its_model_from_its_base(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("TINKER_API_KEY", "spindle-key")
     options = {"state-dir": str(tmp_path / "state"), "base-url": SPINDLE, "base": BASE, "release-repo": RELEASES}
@@ -516,7 +516,7 @@ def test_a_spindle_deployment_takes_its_model_from_its_base(tmp_path, monkeypatc
         resolve_deployment_config({**raw, "inference": {"model-path": MODEL}}, None, tmp_path / "other.yaml")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_checkpoint_upload_caches_base_files_on_volume_and_cleans_staging(tmp_path, monkeypatch) -> None:
     volume = tmp_path / "volume"
     checkpoint = volume / "step-2" / "model-7"
@@ -557,7 +557,7 @@ def test_checkpoint_upload_caches_base_files_on_volume_and_cleans_staging(tmp_pa
     assert any((volume / BASE_CACHE_DIR).rglob(BASE_CACHE_READY))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_checkpoint_upload_reloads_its_volume_before_it_reads_a_checkpoint(tmp_path, monkeypatch) -> None:
     import sys
 
@@ -596,7 +596,7 @@ def test_checkpoint_upload_reloads_its_volume_before_it_reads_a_checkpoint(tmp_p
     assert reloads == [("checkpoints", "research")]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_modal_exporter_reuses_session_and_resets_on_modal_error(tmp_path, monkeypatch) -> None:
     import sys
 
@@ -665,7 +665,7 @@ def test_modal_exporter_reuses_session_and_resets_on_modal_error(tmp_path, monke
     assert (state["runs"], state["exits"]) == (2, 2)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_spindle_component_close_resources_closes_exporter(tmp_path, client) -> None:
     closed = []
 

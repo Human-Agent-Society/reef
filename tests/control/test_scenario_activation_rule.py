@@ -51,7 +51,7 @@ def opened(repository: ArtifactBackend, records: Path) -> Iterator[ScenarioRegis
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("settings", "rule", "effective"),
     [

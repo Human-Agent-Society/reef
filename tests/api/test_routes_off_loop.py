@@ -13,7 +13,7 @@ from tests.support.artifact_versions import dispatcher as artifact_dispatcher
 from reef.control.api.app import create_app
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_catalog_read_waiting_for_the_scenario_lock_leaves_the_loop_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

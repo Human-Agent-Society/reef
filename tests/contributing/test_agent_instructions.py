@@ -28,7 +28,7 @@ def tracked_files() -> list[str]:
     return [name for name in listed.split("\0") if name and (REPO_ROOT / name).exists()]
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_repository_has_no_other_agent_instructions() -> None:
     # The trees under tests/ are data of the harness tests.
     found = {name for name in tracked_files() if INSTRUCTION_NAME.search(name) and not name.startswith("tests/")}
@@ -36,7 +36,7 @@ def test_the_repository_has_no_other_agent_instructions() -> None:
     assert not (REPO_ROOT / "tests" / "AGENTS.md").exists()
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_root_instructions_are_small_and_their_links_work() -> None:
     root = REPO_ROOT / "AGENTS.md"
     text = root.read_text(encoding="utf-8")

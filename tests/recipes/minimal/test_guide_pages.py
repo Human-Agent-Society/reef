@@ -9,7 +9,7 @@ from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_each_python_block_of_write_an_algorithm_is_code_of_the_repository():
     page = (REPO_ROOT / "docs" / "developer-guide" / "write-an-algorithm.rst").read_text(encoding="utf-8")
     modules = [

@@ -184,7 +184,7 @@ def _post_codex_stream(client: TestClient) -> Any:
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_codex_deployment_reads_web_search_call_and_reef_keeps_the_raw_item(
     relay_stores: tuple[Coordination, SQLiteScenarioStorage]
 ) -> None:
@@ -219,7 +219,7 @@ def test_codex_deployment_reads_web_search_call_and_reef_keeps_the_raw_item(
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_non_codex_deployment_reads_the_raw_item(relay_stores: tuple[Coordination, SQLiteScenarioStorage]) -> None:
     async def run() -> None:
         coordination, storage = relay_stores
@@ -263,7 +263,7 @@ async def relay(
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "failure",
     [
@@ -320,7 +320,7 @@ class FailingStreamHandler(ScriptedStreamHandler):
         return InferenceStream(status=200, headers={"content-type": "text/event-stream"}, chunks=chunks())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "failure", [aiohttp.ClientPayloadError("the engine broke off"), ConnectionResetError("the engine reset")]
 )
@@ -375,7 +375,7 @@ CAPTURED_ABORT = EndedStreamHandler(
 )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("cut", [ConnectionResetError("reset"), asyncio.CancelledError()])
 @pytest.mark.parametrize(
     ("handler", "client_records_cut", "recorded"),
@@ -417,7 +417,7 @@ def test_a_stream_that_the_client_cuts_is_recorded_unless_the_client_records_it(
         assert {name: record[name] for name in recorded} == recorded
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "failure",
     [ReefError("record refused"), ServiceUnavailableError("record store down")],

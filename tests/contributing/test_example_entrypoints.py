@@ -29,7 +29,7 @@ REEF_EVAL_EXAMPLE_DIRS = (
 )
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("example_dir", REEF_EVAL_EXAMPLE_DIRS, ids=lambda path: path.name)
 def test_reef_eval_examples_declare_their_runtime_dependency(example_dir: Path) -> None:
     project = tomllib.loads((example_dir / "pyproject.toml").read_text(encoding="utf-8"))["project"]
@@ -47,7 +47,7 @@ def test_reef_eval_examples_declare_their_runtime_dependency(example_dir: Path) 
         assert requirements["harbor"].specifier.contains(harbor_version), str(requirements["harbor"])
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("example", "recipe", "task_name", "expected_tasks", "expected_tags", "expected_lab", "expected_model"),
     [
@@ -214,7 +214,7 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
         ]
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_tttd_entrypoint_rejects_an_unknown_task(monkeypatch) -> None:
     reef_eval = ModuleType("reef_eval")
     reef_eval.Lab = object
@@ -225,7 +225,7 @@ def test_tttd_entrypoint_rejects_an_unknown_task(monkeypatch) -> None:
         runpy.run_path(str(EXAMPLE_DIRS["tttd"] / "run.py"))
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("example", ["basic", "sao", "tttd"])
 def test_entrypoint_fails_when_harbor_reports_an_error(monkeypatch, example) -> None:
     deleted: list[str] = []
@@ -263,7 +263,7 @@ class _Environment:
         return SimpleNamespace(return_code=0, stdout="", stderr="")
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_basic_harness_runs_inference_and_preserves_its_receipt(monkeypatch) -> None:
     agent_module, _ = load_harness(monkeypatch, "basic")
 
@@ -289,7 +289,7 @@ def test_basic_harness_runs_inference_and_preserves_its_receipt(monkeypatch) -> 
     assert (context.n_input_tokens, context.n_output_tokens) == (3, 1)
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("states", "failure"),
     [(["pending", "starting", "ready"], None), (["starting", "failed"], "inference did not start: no GPU is free")],
@@ -339,7 +339,7 @@ def test_basic_harness_waits_for_inference_after_it_creates_the_scenario(monkeyp
     assert requests == [("POST", "/reef/scenarios"), *[("GET", status_path)] * len(states)]
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_sao_harness_scores_and_reports_every_rollout(monkeypatch) -> None:
     agent_module, _ = load_harness(monkeypatch, "sao")
     monkeypatch.setattr(agent_module, "ROLLOUTS", 2)
@@ -390,7 +390,7 @@ def test_sao_harness_scores_and_reports_every_rollout(monkeypatch) -> None:
     assert (context.n_input_tokens, context.n_output_tokens) == (9, 2)
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_sao_harness_accepts_each_bundled_symbolic_gold_answer(monkeypatch) -> None:
     agent_module, _ = load_harness(monkeypatch, "sao")
 
@@ -398,7 +398,7 @@ def test_sao_harness_accepts_each_bundled_symbolic_gold_answer(monkeypatch) -> N
         assert agent_module.answers_equal(gold, gold.strip("$"))
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("example", ["basic", "sao"])
 def test_harbor_result_posts_verifier_reward_to_its_exact_receipts(monkeypatch, example) -> None:
     _, report_module = load_harness(monkeypatch, example)

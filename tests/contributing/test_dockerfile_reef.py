@@ -40,7 +40,7 @@ def run_instructions(text: str) -> list[str]:
     return instructions
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_editable_install_upgrades_installed_opentelemetry_packages() -> None:
     steps = run_instructions(DOCKERFILE.read_text(encoding="utf-8"))
     install_steps = [step for step in steps if "pip install --no-cache-dir" in step and " -e ." in step]
@@ -68,7 +68,7 @@ def test_editable_install_upgrades_installed_opentelemetry_packages() -> None:
     ), f"expected editable install to upgrade ${pkg_var} in lockstep: {editable_cmds}"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_build_verifies_ray_dashboard_agent_and_startup() -> None:
     steps = run_instructions(DOCKERFILE.read_text(encoding="utf-8"))
     help_indices = [idx for idx, step in enumerate(steps) if step == "reef serve --help > /dev/null"]

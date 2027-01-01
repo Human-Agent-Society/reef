@@ -75,7 +75,7 @@ def directory_source(manifest: bytes = MANIFEST, files: Mapping[str, bytes] | No
 RUNS = "/reef/scenarios/a/recipe-runs"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
     source = directory_source()
@@ -130,7 +130,7 @@ def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_recipe_run_that_fails_a_check_is_refused(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
 
@@ -181,7 +181,7 @@ def test_a_recipe_run_that_fails_a_check_is_refused(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_one_request_creates_a_scenario_and_starts_a_run_and_a_refused_run_creates_none(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
     source = directory_source()
@@ -228,7 +228,7 @@ def test_one_request_creates_a_scenario_and_starts_a_run_and_a_refused_run_creat
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("exists", [False, True])
 def test_no_other_run_starts_between_the_check_of_a_request_and_its_run(tmp_path: Path, monkeypatch, exists) -> None:
     """Another caller tries to start a run right before this request starts its own. The request holds the
@@ -274,7 +274,7 @@ def test_no_other_run_starts_between_the_check_of_a_request_and_its_run(tmp_path
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("missing", "setting"), [("recipe_api_url", "reef.recipe-api-url"), ("recipe_sources", "reef.recipe-sources")]
 )
@@ -305,7 +305,7 @@ def test_a_deployment_that_cannot_run_a_round_refuses_the_start_of_a_run(
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("sandbox", [None, {"provider": "e2b", "e2b_template": "reef-recipe-round"}])
 @pytest.mark.parametrize(
     ("source", "reason"),
@@ -348,7 +348,7 @@ def test_a_recipe_that_a_sandbox_of_its_own_cannot_run_does_not_start(
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_run_start_names_a_source_and_holds_a_directory() -> None:
     directory = RecipeDirectory(RecipeManifest.parse(yaml.safe_load(MANIFEST)), None)
     assert RecipeRunStart("a" * 64, directory).directory is directory
@@ -359,7 +359,7 @@ def test_a_run_start_names_a_source_and_holds_a_directory() -> None:
         RecipeRunStart("a" * 64, {"name": "demo"})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_recipe_that_trains_an_undeclared_component_does_not_run(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
     source = directory_source(MANIFEST.replace(b"version:", b"target: harness\nversion:"))
@@ -379,7 +379,7 @@ def test_a_recipe_that_trains_an_undeclared_component_does_not_run(tmp_path: Pat
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_recipe_sources_take_either_form_of_a_reference_and_a_bad_one_stops_startup_first(tmp_path: Path) -> None:
     # A class reference as a string parses like the module-and-config form.
     named = service_config_from_mapping({"reef": {"recipe_sources": "reef.control.recipe.sources:DirectorySources"}})
@@ -394,7 +394,7 @@ def test_recipe_sources_take_either_form_of_a_reference_and_a_bad_one_stops_star
     assert opened == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_recipe_names_only_objectives_of_the_backend_that_trains_its_target(tmp_path: Path) -> None:
     sources = DirectorySources(tmp_path / "sources")
     manifest = MANIFEST.replace(b"version:", b"target: harness\nversion:").replace(

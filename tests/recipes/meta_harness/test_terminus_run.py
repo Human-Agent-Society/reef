@@ -98,7 +98,7 @@ def _stub(tmp_path: Path) -> str:
     return str(binary)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_run_reaches_the_runner_with_the_tree_and_leaves_no_residue(tmp_path: Path) -> None:
     descriptor = get_adapter("terminus")
     files = render(TREE)
@@ -122,7 +122,7 @@ def test_a_run_reaches_the_runner_with_the_tree_and_leaves_no_residue(tmp_path: 
     assert result.residue == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_run_carries_no_host_environment_beyond_the_descriptor(tmp_path: Path) -> None:
     # The reason the dataset location cannot be a host variable: run_task
     # keeps only PATH, SYSTEMROOT, TMPDIR and the descriptor's host_env from
@@ -142,7 +142,7 @@ def test_the_run_carries_no_host_environment_beyond_the_descriptor(tmp_path: Pat
     assert leaked.read_text() == ""
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_the_run_root_is_under_the_home_directory_on_macos_only_and_removed(
     tmp_path: Path, home: Path, monkeypatch, platform: str
@@ -185,7 +185,7 @@ class RecordingSandbox(BwrapExecutor):
         raise ProgramLaunchError("recorded, not run")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_run_on_e2b_gets_neither_the_local_docker_context_nor_the_macos_root(
     tmp_path: Path, home: Path, monkeypatch
 ) -> None:
@@ -205,7 +205,7 @@ def test_a_run_on_e2b_gets_neither_the_local_docker_context_nor_the_macos_root(
     assert not (home / ".reef").exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_run_keeps_the_services_docker_settings(tmp_path: Path, home: Path, monkeypatch) -> None:
     # HOME is relocated, so without these the docker CLI finds neither
     # colima's context nor the compose plugin in the service's ~/.docker.
@@ -226,7 +226,7 @@ def test_the_run_keeps_the_services_docker_settings(tmp_path: Path, home: Path, 
     assert result.trajectory[0]["docker"] == service
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("sandbox", [BwrapExecutor, SeatbeltExecutor])
 def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path, sandbox) -> None:
     # terminus isolates runs in Harbor's container, which cannot nest in
@@ -243,7 +243,7 @@ def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path
         )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_extension_cannot_reach_a_local_process(tmp_path: Path) -> None:
     descriptor = get_adapter("terminus")
     files = render({**TREE, "extensions/agent.py": "class Agent: pass\n"})
@@ -251,7 +251,7 @@ def test_an_extension_cannot_reach_a_local_process(tmp_path: Path) -> None:
         run_task(descriptor, files, "hello-world", binary="must-never-be-launched")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "egress,credentials,message",
     [

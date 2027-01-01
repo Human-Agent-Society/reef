@@ -98,7 +98,7 @@ def artifact_directory(tmp_path: Path, checkpoint: TinkerCheckpoint = CHECKPOINT
     return directory
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_adapter_at_the_sampler_path_is_downloaded_converted_and_then_cached(tmp_path, sdk):
     weights = TinkerSamplerWeights(tmp_path / "cache", api_key="key", project_id="p")
     files = weights.weight_files(artifact_directory(tmp_path), "adapter")
@@ -113,7 +113,7 @@ def test_the_adapter_at_the_sampler_path_is_downloaded_converted_and_then_cached
     assert sdk.requested == [CHECKPOINT.sampler_path]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_artifact_the_weights_cannot_give_is_refused(tmp_path, sdk, monkeypatch):
     weights = TinkerSamplerWeights(tmp_path / "cache", api_key="key")
     with pytest.raises(ReefError, match="serves as an adapter, not as full weights"):
@@ -141,7 +141,7 @@ def test_the_serving_side_reads_the_sampler_of_a_whole_manifest():
         TinkerArtifact.from_dict({**manifest.to_dict(), "schema_version": 2})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("fail", [False, True])
 def test_sampler_export_uses_the_configured_session_and_closes_it(tmp_path, sdk, monkeypatch, fail):
     class DownloadError(Exception):
@@ -173,7 +173,7 @@ def test_sampler_export_uses_the_configured_session_and_closes_it(tmp_path, sdk,
     assert sdk.closed == ["errored" if fail else "success"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_download_succeeds_with_warning_when_session_close_fails(tmp_path, sdk, monkeypatch, caplog):
     def fail_close(self, status):
         self.sdk.closed.append(status)

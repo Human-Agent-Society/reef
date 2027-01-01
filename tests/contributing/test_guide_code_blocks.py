@@ -45,7 +45,7 @@ ENVIRONMENT = {
 }
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_python_protocol_examples_run_independently_without_site_packages() -> None:
     page = (REPO_ROOT / "docs/reference/python-protocols.rst").read_text(encoding="utf-8")
     examples = code_blocks(page, "python")
@@ -71,7 +71,7 @@ def loaded(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Servic
     return service_config_from_mapping(config)
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
     """A Python block is a run of lines of a module, and a YAML block a run of lines of a YAML file."""
     for language, (directories, pattern) in SOURCES.items():
@@ -87,7 +87,7 @@ def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
                 assert any(holds(lines, stripped_lines(block)) for lines in files), f"{guide.name}:\n{block}"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_point(monkeypatch, tmp_path) -> None:
     settings = loaded("weights.yaml", monkeypatch, tmp_path)
 
@@ -112,7 +112,7 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
     assert settings.record_database_url == ENVIRONMENT["REEF_RECORD_DATABASE_URL"]
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_harness_deployment_names_an_adapter_and_a_cloud_sandbox_class(monkeypatch, tmp_path) -> None:
     settings = loaded("harness.yaml", monkeypatch, tmp_path)
     harness = settings.harness_settings

@@ -212,7 +212,7 @@ def worked(tmp_path):
     worker.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_queued_job_runs_on_the_worker_and_reports_its_checkpoints_through_the_queue(worked):
     queue, component, worker = worked
     view = JobQueueComponent(StepFacts(), queue)
@@ -246,7 +246,7 @@ def test_a_queued_job_runs_on_the_worker_and_reports_its_checkpoints_through_the
         view.status("unknown")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_training_service_checks_a_job_before_it_enters_the_queue(worked, tmp_path):
     queue, _component, _worker = worked
     view = JobQueueComponent(StepFacts(), queue)
@@ -271,7 +271,7 @@ def test_the_training_service_checks_a_job_before_it_enters_the_queue(worked, tm
     assert "boom" in failed.error and failed.metrics == {"reached": "start"}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_check_that_could_not_run_is_no_refusal_and_the_next_submit_asks_again(worked):
     queue, component, _worker = worked
     view = JobQueueComponent(StepFacts(), queue)
@@ -292,7 +292,7 @@ def test_a_check_that_could_not_run_is_no_refusal_and_the_next_submit_asks_again
     assert len(component.checked) > attempts
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_check_worker_drops_a_check_that_control_stopped_asking_for(tmp_path):
     queue = memory_coordination(lease_seconds=30).work_queue
     component = StepComponent(tmp_path / "jobs")
@@ -322,7 +322,7 @@ def test_the_check_worker_drops_a_check_that_control_stopped_asking_for(tmp_path
     component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_item_of_another_release_is_one_failed_job_and_the_next_job_runs(worked):
     queue, _component, _worker = worked
     view = JobQueueComponent(StepFacts(), queue)
@@ -354,7 +354,7 @@ def test_a_job_item_of_another_release_is_one_failed_job_and_the_next_job_runs(w
     assert wait_for(lambda: view.status("next"), "finished").checkpoints
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_waits_unsubmitted_while_no_training_service_answers(tmp_path):
     queue = memory_coordination(lease_seconds=30).work_queue
     view = JobQueueComponent(StepFacts(), queue)
@@ -365,7 +365,7 @@ def test_a_job_waits_unsubmitted_while_no_training_service_answers(tmp_path):
     assert len(queue.items(CHECKS_QUEUE)) == 1 and not queue.items(JOBS_QUEUE)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_control_names_the_snapshot_of_a_start_and_the_training_service_resolves_it(tmp_path):
     view = JobQueueComponent(StepFacts(), memory_coordination().work_queue)
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
@@ -404,7 +404,7 @@ def test_control_names_the_snapshot_of_a_start_and_the_training_service_resolves
     component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_resolved_job_materializes_only_start_files_without_backend_current(tmp_path):
     tree = tmp_path / "tree"
     tree.mkdir()
@@ -465,7 +465,7 @@ def test_resolved_job_materializes_only_start_files_without_backend_current(tmp_
         component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_training_service_answers_the_remote_check_of_an_artifact(worked):
     queue, _component, _worker = worked
     view = JobQueueComponent(StepFacts(), queue, answer_seconds=WAIT_SECONDS)
@@ -474,7 +474,7 @@ def test_the_training_service_answers_the_remote_check_of_an_artifact(worked):
         view.check_remote_artifact({"path": "lost"})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_remote_check_without_a_training_service_ends_as_an_artifact_error():
     queue = memory_coordination(lease_seconds=30).work_queue
     view = JobQueueComponent(StepFacts(), queue, answer_seconds=0.1)
@@ -484,7 +484,7 @@ def test_a_remote_check_without_a_training_service_ends_as_an_artifact_error():
     assert [item.state for item in queue.items(CHECKS_QUEUE)] == ["failed"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_cancelled_job_fails_and_the_worker_owns_the_component(tmp_path):
     queue = memory_coordination(lease_seconds=30).work_queue
     component = StepComponent(tmp_path / "jobs")
@@ -507,7 +507,7 @@ def test_a_cancelled_job_fails_and_the_worker_owns_the_component(tmp_path):
     assert component.closed_count == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("paused", ["checkpoint", "recreated-checkpoint", "records"])
 def test_replacement_outputs_survive_when_the_first_worker_resumes(tmp_path, monkeypatch, paused):
     queue = memory_coordination(lease_seconds=30).work_queue
@@ -578,7 +578,7 @@ def test_replacement_outputs_survive_when_the_first_worker_resumes(tmp_path, mon
             backend.contents.materialize(paused_content)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_worker_that_continues_a_job_reports_each_checkpoint_step_once(tmp_path):
     queue = memory_coordination(lease_seconds=30).work_queue
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json(), serial_key="s"))
@@ -651,7 +651,7 @@ class HeldSteps(StepComponent):
         return result
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "takeover", ["cancel", "cancel-after-takeover", "cancel-after-loss", "same-worker", "shared-directory"]
 )
@@ -728,7 +728,7 @@ def test_only_a_control_cancellation_stops_the_current_local_run(tmp_path, monke
             other.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("claim_later", [False, True])
 def test_a_remote_takeover_stops_only_the_run_in_the_first_jobs_directory(tmp_path, monkeypatch, claim_later):
     queue = memory_coordination(lease_seconds=30).work_queue
@@ -783,7 +783,7 @@ def noted_row_locks(monkeypatch: pytest.MonkeyPatch, queue: Any) -> list[str]:
     return locked
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("outcome", "is_released"),
     [
@@ -872,7 +872,7 @@ def test_an_ended_attempt_releases_its_finished_run_only_when_no_job_can_use_it(
         worker.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_release_that_fails_runs_again_and_does_not_stop_another_job(tmp_path, monkeypatch, caplog):
     queue = memory_coordination(lease_seconds=30).work_queue
     for job_id in ("j1", "j2"):
@@ -913,7 +913,7 @@ def test_a_release_that_fails_runs_again_and_does_not_stop_another_job(tmp_path,
         worker.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("max_attempts", "has_run_scope", "state", "expected"),
     [(1, True, "failed", ["j1"]), (1, False, "failed", ["j1"]), (2, True, "finished", [])],
@@ -965,7 +965,7 @@ def test_a_queue_outage_keeps_the_finished_run_until_no_attempt_can_use_it(
         worker.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_adopted", [False, True])
 def test_a_job_that_is_retried_just_before_the_worker_locks_its_row_runs_on(tmp_path, monkeypatch, is_adopted):
     queue = memory_coordination(lease_seconds=30).work_queue
@@ -1010,7 +1010,7 @@ def test_a_job_that_is_retried_just_before_the_worker_locks_its_row_runs_on(tmp_
         worker.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_cancel_during_the_first_record_upload_discards_its_files(tmp_path, monkeypatch):
     queue = memory_coordination(lease_seconds=30).work_queue
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
@@ -1049,7 +1049,7 @@ def test_cancel_during_the_first_record_upload_discards_its_files(tmp_path, monk
         worker.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("failed_release_count", [0, 1])
 def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fails_the_job(
     tmp_path, monkeypatch, failed_release_count
@@ -1107,7 +1107,7 @@ def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fai
     worker.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_control_reads_a_jobs_progress_and_records_from_the_store_and_asks_for_an_archive(tmp_path):
     """Control reads no directory of the training service: the worker copies the running job's progress into the
     job's item and stores the ended job's record files, and the training service archives its own directories."""
@@ -1152,7 +1152,7 @@ def test_control_reads_a_jobs_progress_and_records_from_the_store_and_asks_for_a
     worker.stop()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_an_archive_waits_while_the_scenario_is_busy_and_fails_after_another_error(tmp_path, monkeypatch):
     queue = memory_coordination(lease_seconds=30).work_queue
     component = StepComponent(tmp_path / "jobs")
@@ -1195,7 +1195,7 @@ def test_an_archive_waits_while_the_scenario_is_busy_and_fails_after_another_err
     component.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_sweep_discards_the_stored_checkpoints_of_an_ended_job_that_no_commit_took(worked):
     queue, _component, worker = worked
     backend = worker.backends("s")
@@ -1348,7 +1348,7 @@ def test_a_discard_that_fails_leaves_no_clone_of_the_deleted_scenario(
     assert backends.local_scenarios() == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_reachable", [True, False], ids=("scenario exists", "artifact store away"))
 def test_a_job_fails_with_the_error_of_its_store(
     is_reachable: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1398,7 +1398,7 @@ class LosingQueue:
         raise WorkLeaseLostError(f"job {item_id} is no longer held by {worker_id}")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_content_that_a_worker_stored_and_could_not_record_goes_with_the_jobs_item(tmp_path):
     """The item names the content before the worker stores it, so the sweep finds content that no progress entry
     names: of a job that was cancelled while the worker stored its checkpoint."""
@@ -1449,7 +1449,7 @@ class FailingBackends(TestArtifactBackend):
         return self.backends(scenario)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_sweep_of_the_others(
     tmp_path, monkeypatch
 ):
@@ -1500,7 +1500,7 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     assert sweep(ended_at + 101) == 0 and sweep(ended_at + 201) == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_sweep_deletes_the_ended_items_of_a_queue_that_this_reef_does_not_have():
     """An earlier Reef left them. An item that has not ended stays, and nothing reads it."""
     queue = memory_coordination(lease_seconds=600).work_queue
@@ -1514,7 +1514,7 @@ def test_the_sweep_deletes_the_ended_items_of_a_queue_that_this_reef_does_not_ha
     assert [item.id for item in queue.items("samples")] == ["waits"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_sweep_keeps_the_ended_job_of_a_request_that_no_commit_consumed(tmp_path, monkeypatch):
     """Control can still record the job of a pending request, so its item and its stored checkpoint stay."""
     stores = registered_backends(tmp_path / "artifacts")
@@ -1562,7 +1562,7 @@ class UnansweringQueue:
         return getattr(self.queue, name)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("store", ["answers", "fails"])
 def test_each_sweep_frees_the_storage_of_discarded_content(store, tmp_path):
     """A discard deletes only the content's name; control's sweep frees its files, also when the items stay."""
@@ -1582,7 +1582,7 @@ def test_each_sweep_frees_the_storage_of_discarded_content(store, tmp_path):
     assert reclaimed == [True]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_check_of_a_scenario_waits_for_the_archive_of_the_scenario_before_it(tmp_path):
     """An archive never moves the directory of a scenario that was created again under the name: the queue gives
     the checks and the archives of one scenario out one at a time, in order, to whichever worker asks."""
@@ -1602,7 +1602,7 @@ def test_a_job_check_of_a_scenario_waits_for_the_archive_of_the_scenario_before_
     assert queue.take(CHECKS_QUEUE, "instance-2", ["training_check:steps"]).id == check.id
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_sweep_opens_no_artifact_store_for_a_job_that_stored_nothing(tmp_path):
     class NoStore(TestArtifactBackend):
         def build_backend(self, scenario: str):
@@ -1615,7 +1615,7 @@ def test_the_sweep_opens_no_artifact_store_for_a_job_that_stored_nothing(tmp_pat
     assert discard_ended_content(queue, NoStore(), ended_before=ended_at + 1, give_up_before=0.0) == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_listed_job_carries_its_parameters_request_data_and_times(tmp_path):
     queue = memory_coordination(lease_seconds=300).work_queue
     request = TrainingRequest("prefer tests", "session-1", "artifact-1", id="r1", parameters={"learning_rate": 1e-5})
@@ -1690,7 +1690,7 @@ def job_event(job_id: str | None) -> TrainingExperimentEvent:
     return TrainingExperimentEvent(context, context.source_artifacts, {}, "committed", training_job_id=job_id)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_control_writes_the_run_that_records_a_job_into_the_jobs_item():
     queue = memory_coordination().work_queue
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json(), serial_key="s"))
@@ -1718,7 +1718,7 @@ def test_control_writes_the_run_that_records_a_job_into_the_jobs_item():
         JobExperimentRecorder(recorder, queue)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_job_has_no_experiment_when_the_tracker_has_no_run():
     queue = memory_coordination().work_queue
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json(), serial_key="s"))
@@ -1727,7 +1727,7 @@ def test_a_job_has_no_experiment_when_the_tracker_has_no_run():
     assert scenario_jobs(queue, "s")[0]["experiment"] is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_is_queued(worked):
     queue, _component, worker = worked
     # The jobs stay queued: only the checks are answered.
@@ -1758,7 +1758,7 @@ def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_
     assert requests.cancel("missing") is None
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_unended_jobs_of_a_scenario_are_read_without_its_ended_jobs_and_cancelled_together(monkeypatch):
     queue = memory_coordination().work_queue
     payloads = {job_id: JobPayload.of(job(job_id)) for job_id in ("ended", "running", "queued", "elsewhere")}
@@ -1794,7 +1794,7 @@ def test_the_unended_jobs_of_a_scenario_are_read_without_its_ended_jobs_and_canc
     assert cancel_scenario_jobs(queue, "s") == 0
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_discard_ended_content_filters_final_states_without_payloads(tmp_path, monkeypatch):
     from reef.core.work.queue import FINAL_STATES
 

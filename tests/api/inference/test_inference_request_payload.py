@@ -100,7 +100,7 @@ def post(client: TestClient, body: dict[str, Any]) -> Any:
     return client.post("/v1/chat/completions", json=body, headers={"x-reef-scenario": SCENARIO})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("stream", [False, True])
 def test_the_engine_receives_and_the_record_holds_the_body_that_the_handler_gives(
     tmp_path: Path, stream: bool
@@ -124,7 +124,7 @@ def test_the_engine_receives_and_the_record_holds_the_body_that_the_handler_give
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_body_that_the_handler_refuses_answers_400_without_a_record(tmp_path: Path) -> None:
     handler = FixedSamplingHandler()
 
@@ -139,7 +139,7 @@ def test_a_body_that_the_handler_refuses_answers_400_without_a_record(tmp_path: 
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("input_value", ["Look up Paris", [{"role": "user", "content": "Look up Paris"}]])
 def test_a_recorded_responses_tool_call_trains(tmp_path: Path, input_value: str | list[dict[str, str]]) -> None:
     completion = {
@@ -235,7 +235,7 @@ def published_client(tmp_path: Path, handler: InferenceHandler) -> TestClient:
     return TestClient(TestServer(app))
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("route", ["buffered", "stream", "attempt"])
 def test_the_call_gets_the_serving_config_that_request_payload_received(tmp_path: Path, route: str) -> None:
     handler = ConfigRecordingHandler()
@@ -272,7 +272,7 @@ def resent_by_pi(content: list[dict[str, Any]]) -> dict[str, Any]:
     return {"role": "assistant", "content": blocks}
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("stream", [False, True])
 def test_pi_thinking_blocks_round_trip_as_reasoning_not_text(tmp_path: Path, stream: bool) -> None:
     """Three-turn regression for #3307: thinking blocks carry a non-empty signature so pi keeps them as thinking."""

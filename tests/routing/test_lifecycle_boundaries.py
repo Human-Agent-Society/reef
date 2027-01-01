@@ -27,7 +27,7 @@ from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingC
 from reef.routing.managed.registry import DeploymentOwnership
 from reef.routing.managed.settings import RoutingDeploymentSettings
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.unit
 
 
 def deployment_config(directory: Path, *, managed: bool = False) -> Path:

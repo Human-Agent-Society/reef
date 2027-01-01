@@ -31,7 +31,7 @@ def training_dispatcher(
     return dispatcher, component
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("runtime_shares", "component_shares"),
     [(False, True), (True, False)],
@@ -51,7 +51,7 @@ def test_training_binds_to_one_scenario_when_either_side_cannot_share(
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_shared_runtime_trains_each_scenario_on_the_one_training_component(tmp_path) -> None:
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
     dispatcher, component = training_dispatcher(tmp_path, runtime, shares_scenarios=True)

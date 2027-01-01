@@ -1069,7 +1069,7 @@ def test_read_changes_falls_back_when_server_rejects_payload_field():
     ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("raw_error", "expected"),
     [

@@ -103,7 +103,7 @@ def _rendered(root: Path) -> dict[str, str]:
     return files
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_harbor_validates_the_trial_the_runner_builds(tmp_path: Path) -> None:
     from harbor.models.trial.config import TaskConfig, TrialConfig
 
@@ -127,7 +127,7 @@ def test_harbor_validates_the_trial_the_runner_builds(tmp_path: Path) -> None:
     assert config.extra_instruction_paths == [tmp_path / "root" / "terminus/AGENTS.md"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_harbor_resolves_both_skill_roots_the_tree_renders(tmp_path: Path) -> None:
     from harbor.skills import resolve_skills
 
@@ -139,7 +139,7 @@ def test_harbor_resolves_both_skill_roots_the_tree_renders(tmp_path: Path) -> No
     assert len(resolved) == 2
 
 
-@pytest.mark.property
+@pytest.mark.unit
 def test_every_admitted_knob_is_a_real_terminus_2_argument() -> None:
     import inspect
 
@@ -167,7 +167,7 @@ CALL_KWARGS = {
 }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "served",
     ["qwen/qwen3-coder", "deepseek/deepseek-chat", "openai/gpt-4o-mini", "gemma4:26b", "anthropic/claude-sonnet-4"],
@@ -197,7 +197,7 @@ def test_terminus_2_sends_the_served_model_and_the_trees_arguments_to_the_bound_
     assert "custom_llm_provider" not in body
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("served", "listed"), [("openai/gpt-4o-mini", True), ("deepseek/deepseek-chat", True), ("qwen/qwen3-coder", False)]
 )
@@ -220,7 +220,7 @@ def test_terminus_2_reads_the_context_limit_under_the_served_name(tmp_path: Path
             get_model_info(served)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_extension_must_remain_a_terminus_agent(monkeypatch) -> None:
     from reef_terminus.tree import ENVIRONMENT_ENV, TerminusTreeError
 

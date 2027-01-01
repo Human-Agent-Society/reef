@@ -1669,7 +1669,7 @@ def test_a_request_that_the_scenario_cannot_run_is_refused_before_any_rollout(
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_rollout_settles_its_evaluation_when_its_state_changes_and_not_for_a_lease_or_progress(
     tmp_path: Path, monkeypatch
 ) -> None:

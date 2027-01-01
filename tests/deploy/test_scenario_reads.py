@@ -43,7 +43,7 @@ def settings(tmp_path: Path, **overrides: object) -> ServiceSettings:
     return ServiceSettings(**values)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -> None:
     deployment = settings(tmp_path)
     request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
@@ -111,7 +111,7 @@ def test_standalone_reader_exports_stored_trajectory_after_reopen(tmp_path: Path
         assert trajectory["extra"]["reef"]["records"][0]["agent_record_id"] == "eval:0:0:1:0"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_status_of_a_running_evaluation_reads_only_the_rollouts_that_changed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -205,7 +205,7 @@ def test_the_status_of_a_running_evaluation_reads_only_the_rollouts_that_changed
         assert cursors[-2] == cursors[-3]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_status_does_not_mix_progress_from_two_ends_of_an_evaluation(tmp_path: Path) -> None:
     deployment = settings(tmp_path)
     request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
@@ -269,7 +269,7 @@ def test_open_lists_registered_scenarios_lazily_without_touching_missing_repo(
         assert not registered_missing_db.exists()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_from_dispatcher_borrows_stores_and_reads_scenarios(tmp_path: Path) -> None:
     deployment = settings(tmp_path, artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "memory"}})
     request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
@@ -301,7 +301,7 @@ def test_from_dispatcher_borrows_stores_and_reads_scenarios(tmp_path: Path) -> N
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_plain_scenario_reads_requires_open_or_from_dispatcher_to_list(tmp_path: Path) -> None:
     storage = SQLiteScenarioStorage(tmp_path / "records")
     with closing(ScenarioReads(storage, storage.data)) as reads:
@@ -312,7 +312,7 @@ def test_plain_scenario_reads_requires_open_or_from_dispatcher_to_list(tmp_path:
             reads.list_scenarios()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_scenario_reads_rejects_mismatched_registry_and_non_bool_ownership(tmp_path: Path) -> None:
     first = build_dispatcher(
         settings(tmp_path / "first", artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "first"}}),

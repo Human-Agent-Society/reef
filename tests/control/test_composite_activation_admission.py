@@ -74,7 +74,7 @@ def _step(scenario: Scenario, component: str) -> str:
     return scenario.repository.require_current_artifact().revision
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_local_cycle_clears_only_the_errors_it_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The weights worker's failure stays in the status while a harness cycle runs after the wake."""
     dispatcher = _dispatcher(tmp_path)
@@ -106,7 +106,7 @@ def test_a_local_cycle_clears_only_the_errors_it_recorded(tmp_path: Path, monkey
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_activating_a_held_harness_artifact_leaves_held_admission_closed(tmp_path: Path) -> None:
     """The activation binds the held harness to the weights that serve now, so it loads nothing."""
     harness = ComponentJobs(HARNESS, tmp_path / "candidates")
@@ -137,7 +137,7 @@ def test_activating_a_held_harness_artifact_leaves_held_admission_closed(tmp_pat
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_failed_activation_record_leaves_the_active_artifact_and_a_retry_completes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -174,7 +174,7 @@ def test_a_failed_activation_record_leaves_the_active_artifact_and_a_retry_compl
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_weights_start_the_training_component_refuses_is_refused_before_anything_changes(tmp_path: Path) -> None:
     """The training component imports the snapshot as the next job's start; one it cannot train from refuses the
     new start before any record lands, and serving stays as it was."""
@@ -231,7 +231,7 @@ class PinnedSource(DirectorySource):
 
 
 # Fixes: d7bede585
-@pytest.mark.property
+@pytest.mark.unit
 @settings(max_examples=5, deadline=None)
 @given(st.text("abc漢字. 9", min_size=1, max_size=32))
 @example("harness imported")
@@ -310,7 +310,7 @@ def check_imported_component(tmp_path: Path, contents: str):
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_served_harness_binds_the_weights_served_now_and_leaves_the_active_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

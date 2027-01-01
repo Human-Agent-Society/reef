@@ -140,7 +140,7 @@ def test_a_first_job_binds_the_deployments_one_training_also_after_a_restart(dis
         second.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_one_of_two_scenarios_that_bind_at_the_same_time_holds_the_training() -> None:
     component = UploadComponent([], DefaultStart())
     slot = TrainingSlot(StubInferenceRuntime(shared_by_training_scenarios=False), component.facts.name)

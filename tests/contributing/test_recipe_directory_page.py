@@ -64,7 +64,7 @@ def example_manifest(root: Path, text: str) -> RecipeManifest:
     return read_recipe_manifest(root)
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_page_names_every_key_and_action() -> None:
     RecipeManifest.parse(EVERY_KEY)
     for section in (None, *SECTIONS):
@@ -79,7 +79,7 @@ def test_the_page_names_every_key_and_action() -> None:
     assert [action for action in sorted(RECIPE_ACTIONS) if f"``{action}``" not in page()] == []
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_manifests_of_the_page_are_accepted(tmp_path: Path) -> None:
     smallest, full = code_blocks(page(), "yaml")
     assert example_manifest(tmp_path / "smallest", smallest).tests is None
@@ -91,7 +91,7 @@ def test_the_manifests_of_the_page_are_accepted(tmp_path: Path) -> None:
         check_report_body({}, schema)
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_page_names_every_keyword_and_limit_of_a_report_schema() -> None:
     for keyword in (*CHECKED_KEYWORDS, *ANNOTATIONS):
         assert f"``{keyword}``" in page()
@@ -99,7 +99,7 @@ def test_the_page_names_every_keyword_and_limit_of_a_report_schema() -> None:
     assert limits in page()
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_page_names_what_a_script_finds(tmp_path: Path) -> None:
     manifest = example_manifest(tmp_path, code_blocks(page(), "yaml")[1])
     summary = RoundSummary(0, "kept")
@@ -135,7 +135,7 @@ class StandInRound:
         return {"evaluation_id": "e", "state": "finished", "error": None, "mean_score": self.score}
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("score, activate", [(0.7, "new"), (0.6, None), (None, None)])
 def test_the_tests_of_the_page_serve_only_a_better_candidate(monkeypatch, tmp_path: Path, score, activate) -> None:
     script = code_blocks(page(SCRIPTS), "python")[1]

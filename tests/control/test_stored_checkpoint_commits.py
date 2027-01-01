@@ -292,7 +292,7 @@ def test_a_delete_during_the_upload_of_an_import_leaves_no_content_and_no_clone(
         assert not [path for path in (tmp_path / "control" / "work").iterdir() if not path.name.startswith(".")]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_commit_that_fails_after_the_snapshot_is_stored_commits_once_also_after_a_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -339,7 +339,7 @@ def test_a_commit_that_fails_after_the_snapshot_is_stored_commits_once_also_afte
             backend.contents.materialize("job-2:1")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_control_commits_stored_content_by_name_and_reads_none_of_it_to_check_it(tmp_path: Path) -> None:
     """The training service checks a checkpoint before it stores it (``TrainingJobWorker``), so control runs no check
     on stored content and makes none of it local: content that the component's check would refuse commits here."""

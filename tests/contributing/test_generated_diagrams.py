@@ -12,7 +12,7 @@ import pytest
 ASSETS = Path(__file__).resolve().parents[2] / "docs" / "assets"
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("script", sorted(path.name for path in ASSETS.glob("render_*.py")))
 def test_a_diagram_is_the_output_of_its_script(tmp_path: Path, script: str) -> None:
     copy = tmp_path / "docs" / "assets"

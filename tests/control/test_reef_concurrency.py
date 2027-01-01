@@ -88,7 +88,7 @@ def poll_jobs_quickly(dispatcher: Dispatcher) -> None:
             worker.poll_seconds = 0.01
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_activate_requires_the_observed_head(tmp_path) -> None:
     initial = tmp_path / "initial"
     initial.mkdir()
@@ -107,7 +107,7 @@ def test_activate_requires_the_observed_head(tmp_path) -> None:
     assert repository.current_artifact == advanced
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_concurrent_requests_train_and_commit_exactly_once_each(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = CountingComponent(tmp_path / "checkpoints")
@@ -147,7 +147,7 @@ def test_concurrent_requests_train_and_commit_exactly_once_each(tmp_path, monkey
         assert (head / "model.txt").read_text() == f"w{total}"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
     with closing(
         assemble_dispatcher(
@@ -193,7 +193,7 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
 
 
 # Fixes: a4518b4ce
-@pytest.mark.property
+@pytest.mark.unit
 @settings(max_examples=3, deadline=None)
 @given(st.lists(st.permutations(("desired", "sets", "publish")), min_size=1, max_size=5))
 @example([("desired", "sets", "publish")] * 15)

@@ -14,7 +14,7 @@ from reef.deploy.recipe_cli import pack_recipe_directory
 RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "basic" / "recipe"
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_recipe_runs_on_a_deployment_without_components(tmp_path: Path) -> None:
     data = pack_recipe_directory(RECIPE)
     sources = DirectorySources(tmp_path)

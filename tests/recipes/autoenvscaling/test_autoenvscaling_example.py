@@ -31,7 +31,7 @@ def deployment(name: str) -> dict[str, Any]:
     return found
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("name", "objective", "algorithms", "rollouts"),
     [
@@ -60,7 +60,7 @@ def test_each_config_trains_a_built_in_algorithm_and_calibrates_with_the_agent_o
     }
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_both_backends_train_the_same_agent_on_the_same_seeds() -> None:
     slime, tinker = run_config("config.json"), run_config("config-tinker.json")
     harbor, rollout = slime["job_parameters"]["harbor"], tinker["job_parameters"]["rollout"]
@@ -70,7 +70,7 @@ def test_both_backends_train_the_same_agent_on_the_same_seeds() -> None:
         assert slime[key] == tinker[key]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_whole_job_is_one_optimizer_step() -> None:
     tinker = run_config("config-tinker.json")
     rollouts = tinker["job_parameters"]["rollout"]["rollouts_per_task"]
@@ -83,7 +83,7 @@ def test_a_whole_job_is_one_optimizer_step() -> None:
     assert int(options["global-batch-size"]) == tasks * rollouts
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_slime_deployment_fits_one_node_and_one_context_window() -> None:
     serve = deployment("serve.yaml")
     parameters = run_config("config.json")["job_parameters"]

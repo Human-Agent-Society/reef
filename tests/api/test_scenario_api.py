@@ -60,7 +60,7 @@ def test_implicit_creation_off_resolves_only_created_scenarios(dispatcher_stack,
     assert created is not None and registry.get_or_create("code-repair") is created
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tmp_path) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path))
 
@@ -357,7 +357,7 @@ def test_delete_scenario_refuses_names_that_are_paths(dispatcher_stack) -> None:
             value.lifecycle.delete_scenario(name)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_delete_scenario_over_http(dispatcher_stack) -> None:
     dispatcher = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
@@ -390,7 +390,7 @@ def test_delete_scenario_over_http(dispatcher_stack) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_scenario_names_its_model_when_it_is_created(dispatcher_stack, tmp_path) -> None:
     async def run() -> None:
         dispatcher = dispatcher_stack.enter_context(
@@ -419,7 +419,7 @@ def test_a_scenario_names_its_model_when_it_is_created(dispatcher_stack, tmp_pat
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends_model(tmp_path) -> None:
     live = LiveObjects(runtime=StubInferenceRuntime(), training=StubTrainingComponent().facts)
     dispatcher = assemble_dispatcher(
@@ -437,7 +437,7 @@ def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_provider_deployment_without_a_model_creates_only_scenarios_that_name_one(tmp_path) -> None:
     proxy = InferenceProxyRuntime(base_url="http://provider.example")
     dispatcher = assemble_dispatcher(
@@ -472,7 +472,7 @@ class ModelFacts(StubFacts):
         return DefaultStart(inputs={**self.default_start_inputs, MODEL_INPUT: model})
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_fixed_runtime_accepts_its_explicit_model_without_providing_a_training_default(
     dispatcher_stack, tmp_path
 ) -> None:
@@ -506,7 +506,7 @@ class ModelRuntime(StubInferenceRuntime):
         return True
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("runtime_serves_models", [False, True])
 def test_a_deployment_that_trains_each_scenarios_model_starts_a_scenario_from_the_model_that_it_names(
     tmp_path, runtime_serves_models
@@ -537,7 +537,7 @@ def test_a_deployment_that_trains_each_scenarios_model_starts_a_scenario_from_th
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_deployment_without_an_engine_starts_a_scenario_from_the_model_that_it_names(tmp_path) -> None:
     # With ``inference.backend: none``, the trainer trains the scenario's model and no engine serves any model,
     # so none can differ from the scenario's.
@@ -557,7 +557,7 @@ def test_a_deployment_without_an_engine_starts_a_scenario_from_the_model_that_it
         dispatcher.close()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_scenario_limits_answer_409_and_503_over_http(dispatcher_stack, tmp_path) -> None:
     dispatcher = dispatcher_stack.enter_context(
         assemble_dispatcher(

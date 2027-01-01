@@ -370,7 +370,7 @@ def test_the_method_receives_the_served_model_binding(tmp_path: Path) -> None:
     assert list(received[0]) == ["served"]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_the_served_binding_targets_the_scenario_evaluation_route() -> None:
     """Told where Reef answers inference, runs sample the snapshot the scenario serves through it."""
     environ = {"REEF_UPSTREAM_URL": "http://upstream.test"}

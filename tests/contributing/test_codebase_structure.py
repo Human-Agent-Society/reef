@@ -70,12 +70,12 @@ def repository(tmp_path: Path, structure: ModuleType) -> Path:
     return tmp_path
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_page_and_the_diagrams_agree_with_the_code(structure: ModuleType) -> None:
     assert structure.check(REPO_ROOT) == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_tree_that_agrees_with_its_page_passes(structure: ModuleType, repository: Path) -> None:
     assert structure.check(repository) == []
 
@@ -105,12 +105,12 @@ def nested_repository(repository: Path, structure: ModuleType) -> Path:
     return repository
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_nested_http_adapters_can_import_lower_domains(structure: ModuleType, nested_repository: Path) -> None:
     assert structure.check(nested_repository) == []
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("source", "target"),
     [
@@ -132,7 +132,7 @@ def test_nested_http_ownership_keeps_reverse_edges_in_the_cycle_graph(
     assert ".api" in error
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_nested_http_adapter_labels_fit_their_diagram_boxes(structure: ModuleType, nested_repository: Path) -> None:
     page = structure.read_structure((nested_repository / structure.PAGE).read_text())
     for theme in structure.DIAGRAMS:
@@ -144,7 +144,7 @@ def test_nested_http_adapter_labels_fit_their_diagram_boxes(structure: ModuleTyp
         assert min(map(int, widths)) >= label_width
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("source", "statement", "owner", "adapter"),
     [
@@ -168,7 +168,7 @@ def test_domain_imports_of_nested_http_adapters_remain_upward(
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repository: Path) -> None:
     write(repository / "reef/__init__.py", '"""Reef."""\ndef load():\n    import recipes.sao\n')
     write(repository / "reef/execution/__init__.py", '"""Workers."""\n')
@@ -192,7 +192,7 @@ def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repo
     assert sum(error.startswith("Reef package dependency cycle:") for error in errors) == 1
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_stale_diagram_is_reported(structure: ModuleType, repository: Path) -> None:
     write(repository / structure.PAGE, PAGE.replace("the HTTP process.", "the HTTP process of each service."))
     reworded = structure.check(repository)
@@ -210,7 +210,7 @@ def test_a_stale_diagram_is_reported(structure: ModuleType, repository: Path) ->
     ]
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_a_page_with_a_missing_layer_or_a_malformed_line_is_refused(structure: ModuleType) -> None:
     with pytest.raises(structure.PageFormatError, match="must have the headings ### Entry, ### Control"):
         structure.read_structure(PAGE.replace("### Control\n", ""))
@@ -246,7 +246,7 @@ def package_names(directory: Path) -> set[str]:
     return {path.name for path in directory.iterdir() if (path / "__init__.py").is_file()}
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_each_service_declares_its_queues_in_the_designated_contract_module() -> None:
     from reef.core.work.catalog import QUEUES
 
@@ -269,20 +269,20 @@ def test_each_service_declares_its_queues_in_the_designated_contract_module() ->
         assert all(queues[name] is contract for name, contract in expected.items()), service
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 def test_the_sql_package_has_one_subpackage_for_each_store() -> None:
     storage = REPO_ROOT / "reef/storage"
     assert package_names(storage / "sql") == package_names(storage) - {"sql"}
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("engine", ["sglang", "vllm"])
 def test_each_serving_engine_has_a_module_for_each_role(engine: str) -> None:
     modules = {path.stem for path in (REPO_ROOT / "reef/inference/engines" / engine).glob("*.py")}
     assert ENGINE_ROLES - modules == set()
 
 
-@pytest.mark.acceptance
+@pytest.mark.unit
 @pytest.mark.parametrize("backend", ["slime_backend", "tinker_backend"])
 def test_each_weight_backend_has_a_module_for_each_role(backend: str) -> None:
     directory = REPO_ROOT / "reef/train" / backend
