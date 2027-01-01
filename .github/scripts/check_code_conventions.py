@@ -191,86 +191,108 @@ def broad_argument(argument: ast.expr) -> bool:
     return isinstance(argument, ast.Name) and argument.id in {"Exception", "BaseException"}
 
 
-def broad_suppressions(scope: ast.AST, inherited: dict[str, str]) -> Iterator[ast.Call]:
-    """Follow contextlib imports in one scope, retaining only aliases visible to each nested scope."""
+def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
+    """Track possible contextlib aliases in execution order, deferring only function and generator bodies."""
+    delayed: list[ast.AST] = []
+
+    def bind(names: set[str], name: str) -> None:
+        names.difference_update((name, f"{name}.suppress"))
+
+    def scan(nodes: Iterable[ast.AST], names: set[str], local_imports: set[str] | None) -> Iterator[ast.Call]:
+        for node in nodes:
+            if isinstance(node, (ast.If, ast.IfExp)):
+                yield from scan([node.test], names, local_imports)
+                # Each branch starts with the same bindings. Either branch can leave an alias live.
+                positive = names.copy()
+                imports = None if local_imports is None else local_imports.copy()
+                yield from scan(node.body if isinstance(node, ast.If) else [node.body], positive, imports)
+                yield from scan(node.orelse if isinstance(node, ast.If) else [node.orelse], names, local_imports)
+                names.update(positive)
+                if local_imports is not None and imports:
+                    local_imports.update(imports)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                # Decorators and defaults see the enclosing bindings, even in a class.
+                if not isinstance(node, ast.Lambda):
+                    yield from scan(node.decorator_list, names, local_imports)
+                yield from scan([node.args], names, local_imports)
+                if not isinstance(node, ast.Lambda):
+                    if node.returns:
+                        yield from scan([node.returns], names, local_imports)
+                    bind(names, node.name)
+                delayed.append(node)
+            elif isinstance(node, ast.ClassDef):
+                yield from scan([*node.decorator_list, *node.bases, *node.keywords], names, local_imports)
+                # Methods close over the enclosing function or module, outside this class namespace.
+                yield from scan(node.body, names.copy(), None)
+                bind(names, node.name)
+            elif isinstance(node, ast.GeneratorExp):
+                # Only the outermost iterable is evaluated when a generator expression is created.
+                yield from scan([node.generators[0].iter], names, local_imports)
+                delayed.append(node)
+            elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+                yield from broad_suppressions(node, names)
+            elif isinstance(node, ast.AnnAssign) and node.value is None:
+                if (
+                    local_imports is not None
+                    and isinstance(node.target, ast.Name)
+                    and node.target.id not in local_imports
+                ):
+                    # A local annotation shadows an outer name, but does not replace a local import.
+                    bind(names, node.target.id)
+                yield from scan([node.annotation], names, local_imports)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                yield from scan([node.iter], names, local_imports)
+                empty = names.copy()
+                yield from scan([node.target, *node.body], names, local_imports)
+                names.update(empty)
+                yield from scan(node.orelse, names, local_imports)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign)):
+                # Python evaluates the right side before binding targets, unlike AST field order.
+                if node.value is not None:
+                    yield from scan([node.value], names, local_imports)
+                yield from scan(
+                    (child for child in ast.iter_child_nodes(node) if child is not node.value), names, local_imports
+                )
+            elif isinstance(node, (ast.ImportFrom, ast.Import)):
+                for alias in node.names:
+                    name = alias.asname or alias.name.split(".")[0]
+                    bind(names, name)
+                    if local_imports is not None:
+                        local_imports.add(name)
+                    if isinstance(node, ast.Import) and alias.name == "contextlib":
+                        names.add(f"{name}.suppress")
+                    elif isinstance(node, ast.ImportFrom) and node.module == "contextlib" and alias.name == "suppress":
+                        names.add(name)
+            else:
+                if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    bind(names, node.id)
+                elif isinstance(node, ast.ExceptHandler) and node.name:
+                    bind(names, node.name)
+                elif (
+                    isinstance(node, ast.Call)
+                    and any(broad_argument(argument) for argument in node.args)
+                    and ast.unparse(node.func) in names
+                ):
+                    yield node
+                yield from scan(ast.iter_child_nodes(node), names, local_imports)
+
     names = inherited.copy()
-    nested = []
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         # The enclosing scope has already evaluated the signature.
         for parameter in ast.iter_child_nodes(scope.args):
             if isinstance(parameter, ast.arg):
-                names.pop(parameter.arg, None)
-        pending: list[ast.AST] = [scope.body] if isinstance(scope, ast.Lambda) else list(reversed(scope.body))
-    elif isinstance(scope, ast.ClassDef):
-        pending = list(reversed(scope.body))
+                bind(names, parameter.arg)
+        yield from scan([scope.body] if isinstance(scope, ast.Lambda) else scope.body, names, set())
+    elif isinstance(scope, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+        for index, generator in enumerate(scope.generators):
+            if index or not isinstance(scope, ast.GeneratorExp):
+                yield from scan([generator.iter], names, None)
+            yield from scan([generator.target, *generator.ifs], names, None)
+        yield from scan([scope.key, scope.value] if isinstance(scope, ast.DictComp) else [scope.elt], names, None)
     else:
-        pending = list(ast.iter_child_nodes(scope))[::-1]
-    if isinstance(scope, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
-        # Each iterable is evaluated before binding its target, and the result expression comes last.
-        pending = [child for child in pending if not isinstance(child, ast.comprehension)]
-        for generator in reversed(scope.generators):
-            pending.extend(reversed(generator.ifs))
-            pending.extend((generator.target, generator.iter))
-    while pending:
-        node = pending.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-            # Decorators, bases and defaults see the current bindings, even inside a class.
-            # Only the body has a fresh scope. Bind the defined name after its signature.
-            nested.append(node)
-            if not isinstance(node, ast.Lambda):
-                pending.append(ast.Name(id=node.name, ctx=ast.Store()))
-                pending.extend(node.decorator_list)
-            if isinstance(node, ast.ClassDef):
-                pending.extend(node.bases)
-                pending.extend(node.keywords)
-            else:
-                pending.extend(node.args.defaults)
-                pending.extend(value for value in node.args.kw_defaults if value is not None)
-                pending.extend(
-                    arg.annotation
-                    for arg in ast.iter_child_nodes(node.args)
-                    if isinstance(arg, ast.arg) and arg.annotation is not None
-                )
-                if not isinstance(node, ast.Lambda) and node.returns is not None:
-                    pending.append(node.returns)
-            continue
-        if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
-            nested.append(node)
-            continue
-        if isinstance(node, ast.AnnAssign) and node.value is None:
-            pending.append(node.annotation)
-            continue
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign, ast.For, ast.AsyncFor)):
-            # Python evaluates the right side before binding targets, unlike AST field order.
-            value = node.iter if isinstance(node, (ast.For, ast.AsyncFor)) else node.value
-            pending.extend(reversed([child for child in ast.iter_child_nodes(node) if child is not value]))
-            if value is not None:
-                pending.append(value)
-            continue
-        if isinstance(node, (ast.ImportFrom, ast.Import)):
-            for alias in node.names:
-                name = alias.asname or alias.name.split(".")[0]
-                names.pop(name, None)
-                if isinstance(node, ast.Import) and alias.name == "contextlib":
-                    names[name] = f"{name}.suppress"
-                elif isinstance(node, ast.ImportFrom) and node.module == "contextlib" and alias.name == "suppress":
-                    names[name] = name
-        elif isinstance(node, ast.arg):
-            names.pop(node.arg, None)
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            names.pop(node.id, None)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            names.pop(node.name, None)
-        elif (
-            isinstance(node, ast.Call)
-            and any(broad_argument(argument) for argument in node.args)
-            and ast.unparse(node.func) in names.values()
-        ):
-            yield node
-        pending.extend(reversed(list(ast.iter_child_nodes(node))))
-    # Methods resolve free names in the enclosing function or module, outside the class namespace.
-    for child in nested:
-        yield from broad_suppressions(child, inherited if isinstance(scope, ast.ClassDef) else names)
+        yield from scan(ast.iter_child_nodes(scope), names, None)
+    for child in delayed:
+        yield from broad_suppressions(child, names)
 
 
 def inspect_source(source: str, path: str) -> list[Finding]:
@@ -283,7 +305,7 @@ def inspect_source(source: str, path: str) -> list[Finding]:
         if name not in TECHNICAL_NAMES and UNCOMMON_WORDS & {word.lower() for word in WORD_BOUNDARY.split(name)}:
             found.append((line, "uncommon-word", name))
     if "suppress" in source:
-        suppressors = {"suppress": "suppress", "contextlib": "contextlib.suppress"}
+        suppressors = {"suppress", "contextlib.suppress"}
         found.extend(
             (call.lineno, "broad-except", ast.unparse(call)) for call in broad_suppressions(tree, suppressors)
         )

@@ -95,6 +95,8 @@ def test_a_break_of_a_convention_is_found(policy: ModuleType, source: str, rule:
         "message = '# noqa'",
         "with suppress(OSError, ValueError): pass",
         "with suppress(*[OSError, ValueError]): pass",
+        "from contextlib import suppress as ignore\ndef run():\n    ignore: object\n    ignore(Exception)",
+        "from contextlib import suppress as ignore\ndef later(): ignore(Exception)\nignore = None",
         "from contextlib import suppress as ignore\n[ignore(Exception) for ignore in callbacks]",
         (
             "def cleanup():\n    from contextlib import suppress as ignore\n    with ignore(OSError): pass\n"
@@ -174,3 +176,40 @@ def test_suppression_uses_the_alias_before_a_signature_or_target_binds_it(policy
     findings = policy.inspect_source(source, "reef/example.py")
     expected = [] if error == "OSError" else [call]
     assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "body",
+    [
+        "items = [ignore(Exception) for item in (1,)]\nignore = None",
+        "for ignore in callbacks: pass\nignore(Exception)",
+        "class Holder:\n    value = ignore(Exception)\nignore = None",
+        "def run():\n    from contextlib import suppress as ignore\n    ignore: object\n    ignore(Exception)",
+        "if enabled:\n    ignore = print\nelse:\n    ignore(Exception)",
+        "ignore(Exception) if enabled else (ignore := print)",
+        "(ignore := print) if enabled else ignore(Exception)",
+    ],
+)
+def test_eager_suppressions_see_the_binding_at_the_call(policy, body):
+    source = "from contextlib import suppress as ignore\n" + body
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == ["ignore(Exception)"]
+
+
+@pytest.mark.unit
+@given(left=st.booleans(), right=st.booleans(), broad=st.sampled_from(["Exception", "BaseException"]))
+def test_branch_aliases_are_independent_until_the_branches_join(policy, left, right, broad):
+    call = f"ignore({broad})"
+    source = (
+        "def run(enabled):\n"
+        "    from contextlib import suppress as ignore\n"
+        "    if enabled:\n"
+        f"        {'ignore = print' if left else call}\n"
+        "    else:\n"
+        f"        {'ignore = print' if right else call}\n"
+        f"    {call}\n"
+    )
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = [line for line, rebound in [(4, left), (6, right), (7, left and right)] if not rebound]
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == expected
