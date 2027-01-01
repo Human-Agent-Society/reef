@@ -92,7 +92,10 @@ def unique_fields(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
 
 
 def parse_manifest(data: bytes) -> CheckpointManifest:
-    value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    try:
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    except RecursionError as exc:
+        raise ValueError("excessive nesting in checkpoint manifest") from exc
     if not isinstance(value, dict) or not isinstance(value.get("files"), list):
         raise ValueError("expected a checkpoint manifest with a list of files")
     try:
@@ -148,7 +151,10 @@ def write_checkpoint_atomic(attempt_dir: Path, manifest: CheckpointManifest) -> 
     The temporary file and the marker share a directory. As for a local training job's result, a hard link
     publishes a complete file atomically without overwriting another writer's result.
     """
-    data = json.dumps(asdict(manifest), separators=(",", ":"), allow_nan=False).encode("utf-8")
+    try:
+        data = json.dumps(asdict(manifest), separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except RecursionError as exc:
+        raise ValueError("excessive nesting in checkpoint manifest") from exc
     if len(data) > MAX_MANIFEST_BYTES:
         raise ValueError("checkpoint manifest exceeds 16 MiB")
     with directory(attempt_dir) as root:

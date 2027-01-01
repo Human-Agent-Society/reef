@@ -215,3 +215,26 @@ def test_a_marker_cannot_name_two_job_ids_or_exceed_the_size_limit(attempt: Path
         stream.truncate(16 * 1024 * 1024 + 1)
     with pytest.raises(ValueError, match="16 MiB"):
         verify_checkpoint(attempt)
+
+
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_excessive_nesting_is_invalid(attempt: Path, operation: str) -> None:
+    (attempt / "w").write_bytes(b"a")
+    manifest = replace(checkpoint(shard("w", b"a")), metadata={"state": []})
+    marker = attempt / "manifest.json"
+    depth = 10_000
+    if operation == "read":
+        # Build the wire format directly so the local encoder cannot reject it first.
+        data = json.dumps(asdict(manifest) | {"metadata": {"state": "nested"}})
+        marker.write_text(data.replace('"nested"', "[" * depth + "null" + "]" * depth))
+        with pytest.raises(ValueError):
+            verify_checkpoint(attempt)
+    else:
+        # The frozen manifest can still contain a list that grows after construction.
+        state = manifest.metadata["state"]
+        for _ in range(depth):
+            state.append([])
+            state = state[0]
+        with pytest.raises(ValueError):
+            write_checkpoint_atomic(attempt, manifest)
+        assert not marker.exists()
