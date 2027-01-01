@@ -591,10 +591,10 @@ def test_batched_full_vocab_and_topk_divergences_use_constant_collectives(monkey
     assert ops == [dist.ReduceOp.MAX, dist.ReduceOp.SUM, dist.ReduceOp.SUM]
 
 
-_BATCH_LENGTHS = st.lists(st.integers(0, 6), min_size=1, max_size=6).filter(any)
+BATCH_LENGTHS = st.lists(st.integers(0, 6), min_size=1, max_size=6).filter(any)
 
 
-def _check_batch_divergence(
+def check_batch_divergence(
     lengths: list[int], chunk_size: int, divergence: str, seed: int, *, with_sampled: bool
 ) -> None:
     import sys
@@ -635,7 +635,7 @@ def _check_batch_divergence(
 
 
 @pytest.mark.property
-@given(lengths=_BATCH_LENGTHS, chunk_size=st.integers(0, 10), divergence=st.sampled_from(_DIVERGENCES))
+@given(lengths=BATCH_LENGTHS, chunk_size=st.integers(0, 10), divergence=st.sampled_from(_DIVERGENCES))
 @example(lengths=[2, 0, 2, 1], chunk_size=3, divergence="forward")
 @example(lengths=[0, 4, 1], chunk_size=0, divergence="reverse")
 @example(lengths=[1, 2, 0], chunk_size=7, divergence="jsd")
@@ -643,7 +643,7 @@ def _check_batch_divergence(
 def test_full_vocabulary_divergences_cut_rows_across_samples_and_keep_values_and_gradients(
     lengths: list[int], chunk_size: int, divergence: str
 ) -> None:
-    _check_batch_divergence(lengths, chunk_size, divergence, 17, with_sampled=False)
+    check_batch_divergence(lengths, chunk_size, divergence, 17, with_sampled=False)
 
 
 @pytest.mark.unit
@@ -693,7 +693,7 @@ def test_unlimited_chunk_size_reads_at_most_the_longest_sample_rows_at_once(monk
 
 
 @pytest.mark.property
-@given(lengths=_BATCH_LENGTHS, chunk_size=st.integers(0, 10), divergence=st.sampled_from(_DIVERGENCES))
+@given(lengths=BATCH_LENGTHS, chunk_size=st.integers(0, 10), divergence=st.sampled_from(_DIVERGENCES))
 @example(lengths=[2, 0, 2, 1], chunk_size=3, divergence="forward")
 @example(lengths=[2, 1, 0], chunk_size=1, divergence="reverse")
 @example(lengths=[0, 3, 3], chunk_size=0, divergence="jsd")
@@ -701,7 +701,7 @@ def test_unlimited_chunk_size_reads_at_most_the_longest_sample_rows_at_once(monk
 def test_full_vocabulary_divergences_with_sampled_matches_values_and_gradients(
     lengths: list[int], chunk_size: int, divergence: str
 ) -> None:
-    _check_batch_divergence(lengths, chunk_size, divergence, 23, with_sampled=True)
+    check_batch_divergence(lengths, chunk_size, divergence, 23, with_sampled=True)
 
 
 @pytest.mark.unit
@@ -816,10 +816,10 @@ def test_split_response_rows_matches_per_sample_slicing_and_allocates_one_logits
 
     with pytest.MonkeyPatch.context() as patch:
         install_cpu_batch_adapters(patch)
-        _check_split_response_rows(layout, temperature, extra_padding)
+        check_split_response_rows(layout, temperature, extra_padding)
 
 
-def _check_split_response_rows(layout: list[tuple[int, int]], temperature: float, extra_padding: int) -> None:
+def check_split_response_rows(layout: list[tuple[int, int]], temperature: float, extra_padding: int) -> None:
     from argparse import Namespace
 
     from torch.utils._python_dispatch import TorchDispatchMode

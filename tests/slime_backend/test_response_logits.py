@@ -251,10 +251,10 @@ def test_cp1_response_only_logits_match_full_values_and_gradients(
     padding: int,
 ) -> None:
     with pytest.MonkeyPatch.context() as patch, torch.random.fork_rng(devices=[]):
-        _check_cp1_step(patch, loss_type, mode, prompt, mask, padding)
+        check_cp1_step(patch, loss_type, mode, prompt, mask, padding)
 
 
-def _check_cp1_step(
+def check_cp1_step(
     monkeypatch: pytest.MonkeyPatch,
     loss_type: str,
     mode: tuple[bool, bool, float],
