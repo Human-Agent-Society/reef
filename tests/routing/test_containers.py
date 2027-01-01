@@ -28,8 +28,6 @@ import pytest
 import yaml
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.routing.routing_fakes import routing_manifest
-from tests.support.polling import written_pid
 
 from reef.routing.managed.containers import (
     BUILD_RECIPE_LABEL,
@@ -51,6 +49,8 @@ from reef.routing.managed.docker_compose import DockerComposeRuntime
 from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
 from reef.routing.managed.renderer import MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV, ManagedRoutingRender, generate
 from reef.routing.managed.settings import RoutingDeploymentSettings
+from tests.routing.routing_fakes import routing_manifest
+from tests.support.polling import written_pid
 
 
 @pytest.fixture

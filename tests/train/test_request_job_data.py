@@ -10,8 +10,6 @@ from typing import Any
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.harbor_tasks import task_for
-from tests.support.samples import open_sample_store
 
 from reef.control.trainers.request_job_data import (
     REQUEST_BATCH_SAMPLES,
@@ -28,6 +26,8 @@ from reef.protocol.training.job_data import JobData
 from reef.storage.data.items import NewItem
 from reef.storage.data.job_data import job_data_key
 from reef.storage.scenario.samples import SampleStore
+from tests.support.harbor_tasks import task_for
+from tests.support.samples import open_sample_store
 
 TRAJECTORY = TrajectorySample({"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1}]})
 

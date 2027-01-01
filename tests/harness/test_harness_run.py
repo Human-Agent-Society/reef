@@ -130,9 +130,7 @@ npm_cache = Path(os.environ.get("npm_config_cache", Path.home() / ".npm"))
 # A file nothing declared: the residue scan must report it.
 (config_dir.parent / "stray.txt").write_text("leak\\n")
 print(json.dumps({"type": "text", "sessionID": "ses_01", "part": {"messageID": "msg_03", "type": "text", "text": "reef-ok"}}))
-""".replace(
-    "OPENCODE_TABLES", repr(OPENCODE_TABLES)
-)
+""".replace("OPENCODE_TABLES", repr(OPENCODE_TABLES))
 
 CODEX_FAKE = """\
 #!/usr/bin/env python3

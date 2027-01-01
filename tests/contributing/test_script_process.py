@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+
 from tests.support import script_process
 from tests.support.script_process import run_script
 
@@ -142,3 +143,27 @@ def test_import_path_precedence_and_customizations_do_not_leak_between_children(
             timeout=30,
         )
         assert (clean.returncode, clean.stdout, clean.stderr) == (0, "1 None\n", "")
+
+
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(
+    st.text("ab01_-", min_size=1, max_size=8),
+    st.text("cd23_-", min_size=1, max_size=8),
+)
+@example("real_dir", "link_dir")
+def test_symlinked_script_resolves_sys_path_like_python(target_name: str, link_name: str) -> None:
+    """Symlinked script paths put the resolved script directory on sys.path[0], matching Python."""
+    env = {"PATH": os.environ["PATH"], "PYTHONPATH": os.environ.get("PYTHONPATH", "")}
+    program = "import sys; print(sys.argv[0], sys.path[0])"
+    with TemporaryDirectory() as root:
+        target_dir = Path(root) / target_name
+        target_dir.mkdir()
+        script = target_dir / "entry.py"
+        script.write_text(program)
+        link_dir = Path(root) / link_name
+        link_dir.symlink_to(target_dir, target_is_directory=True)
+        linked_script = link_dir / "entry.py"
+        ours = run_script([str(linked_script)], env=env, timeout=30)
+        theirs = in_interpreter([str(linked_script)], env)
+        assert (ours.returncode, ours.stdout, ours.stderr) == (theirs.returncode, theirs.stdout, theirs.stderr)

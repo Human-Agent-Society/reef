@@ -17,19 +17,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_backend_plugin import TestArtifactBackend
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
-from tests.support.polling import wait_until
-from tests.support.queue_transport import expire_lease
-from tests.support.runtime_stubs import (
-    DeclaredFacts,
-    RunningEngines,
-    StubInferenceRuntime,
-    StubTrainingComponent,
-    live_objects,
-)
-from tests.support.serving import Engines, publish_loaded, take_inference_owner
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import RepositoryBackend
@@ -74,6 +61,19 @@ from reef.protocol.base import MessageError
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.artifact_backend_plugin import TestArtifactBackend
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.polling import wait_until
+from tests.support.queue_transport import expire_lease
+from tests.support.runtime_stubs import (
+    DeclaredFacts,
+    RunningEngines,
+    StubInferenceRuntime,
+    StubTrainingComponent,
+    live_objects,
+)
+from tests.support.serving import Engines, publish_loaded, take_inference_owner
 
 STATUS = "/reef/scenarios/math/inference/status"
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}

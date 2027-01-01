@@ -9,9 +9,6 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.inference import wait_for_inference
-from tests.support.runtime_stubs import StubInferenceRuntime, live_objects, served_weights_live
 
 from reef.artifact.artifact import Artifact, ArtifactError, ArtifactPublicationError
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -31,6 +28,9 @@ from reef.protocol.records import RequestType
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.types.results import TrainingCommit
+from tests.support.coordination import memory_coordination
+from tests.support.inference import wait_for_inference
+from tests.support.runtime_stubs import StubInferenceRuntime, live_objects, served_weights_live
 
 #: The longest wait for a part of a proxied stream. It only ends a test that would hang: the order in which the
 #: upstream writes and the test reads proves when the proxy forwards. On a busy machine one frame can take more
@@ -939,10 +939,9 @@ def test_http_app_closes_dispatcher_only_when_requested(monkeypatch, close_dispa
 
 
 def test_a_report_references_only_the_last_call_of_each_trajectory() -> None:
-    from tests.support.conversations import conversation
-
     from reef.protocol.records import AgentRecord
     from reef.protocol.reports import ReportValidationError
+    from tests.support.conversations import conversation
 
     with closing(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()

@@ -74,9 +74,9 @@ def item_from_row(row: RowMapping) -> WorkItem:
     )
 
 
-def queue_operation[
-    S: SQLWorkPart, **P, R
-](operation: Callable[Concatenate[S, P], R],) -> Callable[Concatenate[S, P], R]:
+def queue_operation[S: SQLWorkPart, **P, R](
+    operation: Callable[Concatenate[S, P], R],
+) -> Callable[Concatenate[S, P], R]:
     """Abort the enclosing request even if its callback catches a pre-SQL validation failure."""
 
     @wraps(operation)

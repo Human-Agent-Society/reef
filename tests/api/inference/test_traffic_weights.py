@@ -16,10 +16,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
-from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import create_app
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
@@ -31,6 +27,10 @@ from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import full_weight_name
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.serving import wait_for_serving
 
 HEADERS = {"x-reef-scenario": "math"}
 #: The model name of each row of the retry tests, by (engine, artifact): the full-weight name of the runtime load that

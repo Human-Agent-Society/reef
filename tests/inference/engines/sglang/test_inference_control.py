@@ -5,7 +5,6 @@ import time
 from pathlib import Path
 
 import pytest
-from tests.support.polling import wait_until
 
 from reef.execution.executor.base import ExecutorLaunch, WorkerSpec
 from reef.execution.executor.delegating import DelegatingExecutor
@@ -13,6 +12,7 @@ from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
 from reef.inference.engines.control import EngineControl
 from reef.inference.engines.sglang.config import SGLangSettings
+from tests.support.polling import wait_until
 
 pytestmark = pytest.mark.skipif(os.environ.get("REEF_TEST_RAY") != "1", reason="opt-in real Ray integration")
 

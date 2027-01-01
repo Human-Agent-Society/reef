@@ -10,20 +10,6 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.component_deployment import (
-    AUTH,
-    HARNESS_REQUEST,
-    Deployment,
-    job_state,
-    scenario_status,
-    settled,
-    starts,
-    train,
-    trained_counts,
-)
-from tests.support.recipe_sources import tar_gz
-from tests.support.round_scripts import bearer
-from tests.support.samples import store_older_samples
 
 from reef.artifact.sources import DirectorySource
 from reef.control.dispatcher import Dispatcher
@@ -41,6 +27,20 @@ from reef.harness.tree.tree import HarnessTree
 from reef.protocol.samples import TrajectorySample
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.component_deployment import (
+    AUTH,
+    HARNESS_REQUEST,
+    Deployment,
+    job_state,
+    scenario_status,
+    settled,
+    starts,
+    train,
+    trained_counts,
+)
+from tests.support.recipe_sources import tar_gz
+from tests.support.round_scripts import bearer
+from tests.support.samples import store_older_samples
 
 ROUND = "/reef/scenarios/s/rounds/v1"
 #: The objective of a round's train action for each target.

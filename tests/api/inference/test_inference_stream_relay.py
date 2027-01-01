@@ -27,8 +27,6 @@ from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.provider_protocol import frame_data
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import ServiceUnavailableError
@@ -50,6 +48,8 @@ from reef.protocol.base import ReefError
 from reef.protocol.records import RequestType
 from reef.storage.coordination.store import Coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
 #: One OpenRouter web search item, in the shape the OpenRouter SDK documents:
 #: the action already matches OpenAI's ``web_search_call.action``.

@@ -12,11 +12,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_versions import ImportingComponent, dispatcher, inference, train
-from tests.support.coordination import memory_coordination
-from tests.support.hugging_face_hub import COMMIT, MemoryHub
-from tests.support.runtime_stubs import StubFacts, live_objects
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import ArtifactPublicationError, ArtifactSourceError, training_starts_of
 from reef.artifact.base_root import BASE_FILE, BaseRoot, read_base_root
@@ -40,6 +35,11 @@ from reef.core.errors import CommitPendingError, ResourceConflictError, Scenario
 from reef.core.snapshot import ItemIdentity
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
+from tests.support.artifact_versions import ImportingComponent, dispatcher, inference, train
+from tests.support.coordination import memory_coordination
+from tests.support.hugging_face_hub import COMMIT, MemoryHub
+from tests.support.runtime_stubs import StubFacts, live_objects
+from tests.support.serving import wait_for_serving
 
 
 def weights(directory: Path, content: bytes = b"w9") -> Path:

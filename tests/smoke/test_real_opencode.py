@@ -16,8 +16,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.harness_render import write_layer
-from tests.support.openai_stub import MODEL, StubOpenAI
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
@@ -25,6 +23,8 @@ from reef.harness.runs.run import run_task
 from reef.harness.sync import layer_install
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
+from tests.support.harness_render import write_layer
+from tests.support.openai_stub import MODEL, StubOpenAI
 
 REAL_OPENCODE = os.environ.get("REEF_REAL_OPENCODE_BINARY", "")
 

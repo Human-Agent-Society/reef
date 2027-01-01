@@ -13,14 +13,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from tests.support.harness_render import native_json, native_tool
-
 from reef.harness.adapters import get_adapter
 from reef.harness.runners.native import serve, serve_types
 from reef.harness.runners.native.serve import Server
 from reef.harness.runners.native.serve_types import HARNESS_SNAPSHOT_FILE
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
+from tests.support.harness_render import native_json, native_tool
 
 SCENARIO = "serve-demo"
 

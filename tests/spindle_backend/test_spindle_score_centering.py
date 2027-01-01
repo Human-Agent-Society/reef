@@ -8,8 +8,6 @@ import urllib.error
 import urllib.request
 
 import pytest
-from tests.support.job_data import job_data_ref
-from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
 
 from reef.core.errors import DeployConfigError
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
@@ -28,6 +26,8 @@ from reef.train.tinker_backend.objectives.losses import UNTRAINED_LOGPROB, Cross
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import ScoreCentering
+from tests.support.job_data import job_data_ref
+from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
 
 CENTERING = ScoreCentering(top_k=2, min_tail_mass=1e-6, weight_low=1.0, weight_high=1.0)
 HEADS = {"topk_indices": [[7, 3, 4], [8, 1, 2]], "topk_log_probs": [[-0.1, -2.5, -3.0], [-0.2, -2.0, -4.0]]}

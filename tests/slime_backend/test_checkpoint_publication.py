@@ -14,10 +14,6 @@ from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.support.job_data import job_data_ref
-from tests.support.slime_component import FakeTrainGroup, checkpoint_storage, finished
-from tests.support.slime_stack import Stack, batch_for, parameters
-
 from reef.plugins.training_backend import SaveRoot, TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
@@ -35,6 +31,9 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorageError,
     RetentionSettings,
 )
+from tests.support.job_data import job_data_ref
+from tests.support.slime_component import FakeTrainGroup, checkpoint_storage, finished
+from tests.support.slime_stack import Stack, batch_for, parameters
 
 
 @pytest.mark.integration

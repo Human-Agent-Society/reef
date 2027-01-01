@@ -20,10 +20,9 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-from reef_terminus.tree import TerminusTreeError, instruction_paths, load_tree, skill_roots, terminus_kwargs
-
 from reef.harness.adapters.descriptor import ADAPTER_FILE, AdapterDescriptor
 from reef.harness.adapters.descriptor_parser import load_descriptor
+from reef_terminus.tree import TerminusTreeError, instruction_paths, load_tree, skill_roots, terminus_kwargs
 
 
 def descriptor() -> AdapterDescriptor:
