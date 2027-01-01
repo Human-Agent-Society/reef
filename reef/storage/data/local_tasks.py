@@ -5,7 +5,6 @@ Split out from ``reef.storage.data.tasks`` with zero back-references.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import logging
@@ -370,12 +369,12 @@ class LocalTaskFileStore(TaskFileStore):
     @contextmanager
     def publication(self) -> Iterator[None]:
         self.directory.mkdir(parents=True, exist_ok=True)
-        with directory_lock(self.directory, fcntl.LOCK_SH):
+        with directory_lock(self.directory):
             yield
 
     @contextmanager
     def hold(self, path: Path) -> Iterator[None]:
-        with directory_lock(path.parent, fcntl.LOCK_SH):
+        with directory_lock(path.parent):
             if not path.is_dir():
                 raise TaskStoreError(f"the task file store no longer holds {path}")
             yield
@@ -479,7 +478,9 @@ class LocalTaskFileStore(TaskFileStore):
         trash = self.directory / ".trash" / uuid.uuid4().hex
         trash.parent.mkdir(exist_ok=True)
         try:
-            with directory_lock(target, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            with directory_lock(target, exclusive=True, wait=False) as locked:
+                if not locked:
+                    return False
                 target.rename(trash)
         except FileNotFoundError:
             return False
@@ -497,7 +498,9 @@ class LocalTaskFileStore(TaskFileStore):
         deleted = 0
         # A shared publisher lock spans both resolution and SQL commit. An exclusive sweep takes its
         # snapshot only after those commits, even across processes using the same task store.
-        with directory_lock(self.directory, fcntl.LOCK_EX):
+        with directory_lock(self.directory, exclusive=True) as locked:
+            if not locked:
+                return 0
             for retired in (self.directory / ".trash").glob("*"):
                 try:
                     remove_task_tree(retired)
@@ -542,11 +545,18 @@ class LocalTaskFileStore(TaskFileStore):
 
 
 @contextmanager
-def directory_lock(path: Path, mode: int) -> Iterator[None]:
+def directory_lock(path: Path, *, exclusive: bool = False, wait: bool = True) -> Iterator[bool]:
+    """Allow ordinary use without flock, but decline every removal on those systems."""
+    try:
+        import fcntl
+    except ImportError:
+        yield False
+        return
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(descriptor, mode)
-        yield
+        fcntl.flock(descriptor, mode if wait else mode | fcntl.LOCK_NB)
+        yield True
     finally:
         os.close(descriptor)
 
