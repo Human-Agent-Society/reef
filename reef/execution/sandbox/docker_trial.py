@@ -8,13 +8,17 @@ from harbor.environments.docker.docker import DockerEnvironment
 class DockerTrialEnvironment(DockerEnvironment):
     """Run Harbor's idle command under Docker's init so it receives SIGTERM during Compose teardown.
 
-    Keep task and run overrides in charge of their own process tree. Adding this as a user Compose file
-    would also change Harbor's capability checks for a single-container environment.
+    Task and run overrides stay in charge of their own process tree. Apply the overlay only while starting
+    the container. Harbor classifies a task with an extra Compose file as a multi-service task when it
+    sets up credentials and decides whether SSH is available.
     """
 
-    @property
-    def _docker_compose_paths(self) -> list[Path]:
-        paths = super()._docker_compose_paths
-        if not self._is_windows_container and not self._uses_compose:
-            paths.append(Path(__file__).with_name("docker-init.yaml"))
-        return paths
+    async def start(self, force_build: bool) -> None:
+        if self._is_windows_container or self._uses_compose:
+            await super().start(force_build)
+            return
+        self.extra_docker_compose_paths.append(Path(__file__).with_name("docker-init.yaml"))
+        try:
+            await super().start(force_build)
+        finally:
+            self.extra_docker_compose_paths.pop()

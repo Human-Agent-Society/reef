@@ -79,14 +79,14 @@ class RuntimeEndpoint:
             raise ValueError("base_url must be non-empty")
         if not inference_timeout_s > 0:
             raise ValueError("inference_timeout_s must be positive")
-        self._base_url = base_url.rstrip("/")
+        self.endpoint_url = base_url.rstrip("/")
         self.inference_timeout_s = inference_timeout_s
 
     @property
     def base_url(self) -> str:
         """The endpoint URL that the constructor got, without a trailing slash. A runtime whose engines move
         overrides it."""
-        return self._base_url
+        return self.endpoint_url
 
     @property
     def model_path(self) -> str:

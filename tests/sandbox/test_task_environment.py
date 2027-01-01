@@ -1239,8 +1239,11 @@ def test_separate_verifier_sharing_environment_dir_with_different_resources_buil
 
 @pytest.mark.parametrize("compose", [None, "task", "run"])
 @pytest.mark.parametrize("prebuilt", [False, True])
-def test_only_default_docker_trials_get_an_init_process(tmp_path: Path, compose: str | None, prebuilt: bool) -> None:
+def test_only_default_docker_trials_get_an_init_process(
+    monkeypatch, tmp_path: Path, compose: str | None, prebuilt: bool
+) -> None:
     import yaml
+    from harbor.environments.docker.docker import DockerEnvironment
     from harbor.environments.factory import EnvironmentFactory
     from harbor.models.environment_type import EnvironmentType
     from harbor.models.task.config import EnvironmentConfig
@@ -1261,8 +1264,14 @@ def test_only_default_docker_trials_get_an_init_process(tmp_path: Path, compose:
         task_env_config=EnvironmentConfig(),
         extra_docker_compose=[extra] if compose == "run" else [],
     )
-    env._use_prebuilt = prebuilt
-    paths = env._docker_compose_paths
+    paths = []
+
+    async def start(self, force_build):
+        self._use_prebuilt = not force_build
+        paths.extend(self._docker_compose_paths)
+
+    monkeypatch.setattr(DockerEnvironment, "start", start)
+    asyncio.run(env.start(force_build=not prebuilt))
     assert env._uses_compose == bool(compose)
     assert [yaml.safe_load(path.read_text()) for path in paths if path.name == "docker-init.yaml"] == (
         [] if compose else [{"services": {"main": {"init": True}}}]
