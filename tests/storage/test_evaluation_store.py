@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import json
+import time
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.schema import DropTable
+from tests.support.coordination import memory_coordination
 
+from reef.control.assembly import assemble_dispatcher
 from reef.control.evaluation_progress import evaluation_stop_reason
+from reef.control.scenario.live_objects import LiveObjects
 from reef.core.artifact_selection import validate_component_name
 from reef.core.errors import ScenarioDeletedError
 from reef.core.evaluation.collection import EvaluationCollection
@@ -17,6 +23,9 @@ from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyM
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
 from reef.core.labels import check_labels
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.storage.data import store as data_module
+from reef.storage.data.item_kinds import task_partition
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStart,
@@ -26,6 +35,7 @@ from reef.storage.scenario.evaluations import (
     StoredEvaluation,
 )
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 REQUEST = ArtifactEvaluationRequest("r1", "weights", harness={"name": "terminus-2"}, rollouts_per_task=2)
 RESULT = PolicyEvaluation(
@@ -582,3 +592,81 @@ def test_evaluation_fail_sanitizes_error_text(open_durable_storage, raw_error, e
         assert failed.state == "failed" and failed.error == expected
         stored = evaluations.read("e1")
         assert stored is not None and stored.error == expected
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_an_unloaded_evaluation_keeps_its_pinned_files_after_purge(storage, tmp_path, monkeypatch, state):
+    monkeypatch.setattr(data_module, "TASK_FILES_TTL_SECONDS", -1.0)
+    task = tmp_path / "add"
+    task.mkdir()
+    data = storage.data_store
+    (item,) = data.create("owner", [NewItem("add", task, {"kind": "task"})])
+    request = replace(REQUEST, task_names=("add",), task_digests=(item.digest,))
+    with closing(storage.open("math")) as session:
+        session.evaluations.create(evaluation_id="e1", owner="service", request=request, created_at=10, state=state)
+    assert data.delete("owner", "add")
+    assert data.deleted_items.purge("owner", "add")
+    data.maintain()
+    assert data.task_path(item).is_dir()
+    with closing(storage.open("math")) as session:
+        session.evaluations.fail("e1", error="cancelled", finished_at=20)
+    data.maintain()
+    assert not data.task_files.contains(task_partition("owner"), item.digest, "add")
+
+
+@pytest.mark.parametrize("end", ["failed", "finished"])
+def test_evaluation_task_pins_match_the_work_sweep_cutoff(storage, monkeypatch, end):
+    digest = "1" * 64
+    request = replace(REQUEST, task_names=("add",), task_digests=(digest,))
+    storage.work_retention_seconds = 45 * 86400
+    with closing(storage.open("math")) as session:
+        session.evaluations.create(evaluation_id="e1", owner="service", request=request, created_at=10)
+        if end == "failed":
+            session.evaluations.fail("e1", error="cancelled", finished_at=20)
+        else:
+            session.evaluations.finish("e1", result=RESULT, finished_at=20)
+    now = 20 + storage.work_retention_seconds
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert storage.pinned_task_digests() == {digest}
+    now += 1
+    assert storage.pinned_task_digests() == set()
+
+
+@pytest.mark.integration
+@settings(deadline=None, max_examples=6)
+@given(days=st.integers(31, 120), failed=st.booleans())
+def test_task_files_survive_the_configured_evaluation_retry_window_then_expire(days, failed):
+    with TemporaryDirectory() as directory:
+        storage = SQLiteScenarioStorage(Path(directory) / "records")
+        data = storage.data_store
+        with assemble_dispatcher(
+            live=LiveObjects(data_store=data),
+            scenario_storage=storage,
+            coordination=memory_coordination(),
+            work_retention_seconds=days * 86400,
+        ):
+            task = Path(directory) / "add"
+            task.mkdir()
+            (item,) = data.create("owner", [NewItem("add", task, {"kind": "task"})])
+            request = replace(REQUEST, task_names=("add",), task_digests=(item.digest,))
+            ended = int(time.time())
+            with closing(storage.open("math")) as session:
+                session.evaluations.create(evaluation_id="e1", owner="service", request=request, created_at=ended - 1)
+                if failed:
+                    session.evaluations.fail("e1", error="timeout", finished_at=ended)
+                else:
+                    session.evaluations.finish("e1", result=RESULT, finished_at=ended)
+            assert data.delete("owner", "add")
+            assert data.deleted_items.purge("owner", "add")
+            with pytest.MonkeyPatch.context() as patch:
+                now = ended
+                patch.setattr(time, "time", lambda: now)
+                data.maintain()
+                now += days * 86400
+                data.maintain()
+                assert data.task_path_for_digest("owner", item.digest).is_dir()
+                now += 1
+                data.maintain()
+                now += data_module.TASK_FILES_TTL_SECONDS + 1
+                data.maintain()
+                assert not data.task_files.contains(task_partition("owner"), item.digest, "add")

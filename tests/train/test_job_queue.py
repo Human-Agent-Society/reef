@@ -7,13 +7,16 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.coordination import memory_coordination
 from tests.support.git_lfs import fake_git_lfs
@@ -29,6 +32,7 @@ from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import GitLFSContents
 from reef.artifact.git_lfs_workspace import remove_workspace
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.data_access import maintain_training_data
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_requests import ScenarioTrainingRequests
@@ -48,6 +52,8 @@ from reef.observability.base import ExperimentTracker, TrainingExperimentContext
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.data import store as data_module
+from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -1759,6 +1765,93 @@ def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_
 
 
 @pytest.mark.unit
+@settings(max_examples=9, deadline=None)
+@given(st.sampled_from(["queued", "assigned", "running"]), st.integers(2, 10000))
+@example("queued", 2)
+@example("running", 50)
+def test_open_jobs_survive_a_sweep_after_the_directory_ttl(state, age):
+    with (
+        TemporaryDirectory() as root,
+        closing(memory_coordination()) as coordination,
+        closing(LocalTaskFileStore()) as files,
+        closing(SQLiteDataStore(Path(root), files, job_directory_ttl_seconds=1)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        clock = time.time()
+        patch.setattr(time, "time", lambda: clock)
+        queue = coordination.work_queue
+        patch.setattr(data_module, "TASK_FILES_TTL_SECONDS", 0.0)
+        task = Path(root) / "sample"
+        task.mkdir()
+        (item,) = store.create("owner", [NewItem("sample", task, {"kind": "task"})])
+        task_path = store.task_path(item)
+        sample = TaskSample(task_path, files=store.item_task_files(item))
+        data = store.job_directories.write(JobData("data", (sample,)))
+        payload = JobPayload.of(replace(job("j"), data=data))
+        queue.append(NewWork(JOBS_QUEUE, "j", "s", job_kind("steps"), payload.to_json()))
+        if state != "queued":
+            queue.take(JOBS_QUEUE, "w", [job_kind("steps")])
+        if state == "running":
+            queue.start(JOBS_QUEUE, "j", "w")
+        directory = data.path
+        assert store.delete("owner", "sample")
+        assert store.deleted_items.purge("owner", "sample")
+        clock += age
+        maintain_training_data(store, queue)
+        assert data.read().data_id == "data"
+        assert task_path.is_dir()
+        queue.cancel(JOBS_QUEUE, "j", "stopped")
+        if not queue.read(JOBS_QUEUE, "j").final:
+            queue.finish(JOBS_QUEUE, "j", "w", {"metrics": {}})
+        clock += age
+        maintain_training_data(store, queue)
+        assert not directory.exists()
+        assert not task_path.exists()
+
+
+@pytest.mark.unit
+@settings(max_examples=6, deadline=None)
+@given(delay=st.integers(2, 10000), shared_key=st.booleans())
+@example(delay=2, shared_key=False)
+@example(delay=2, shared_key=True)
+def test_an_open_job_cannot_expire_while_renewing_another_job(delay, shared_key):
+    with (
+        TemporaryDirectory() as root,
+        closing(memory_coordination()) as coordination,
+        closing(LocalTaskFileStore()) as files,
+        closing(SQLiteDataStore(Path(root), files, job_directory_ttl_seconds=1)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        clock = time.time()
+        patch.setattr(time, "time", lambda: clock)
+        queue = coordination.work_queue
+        sample = policy_trajectory("s-j", (1, 2, 3), (1, 1), (-0.1, -0.2), 1.0, artifact_id="v1")
+        directories = []
+        for count, name in enumerate(("a", "b"), 1):
+            data = store.job_directories.write(JobData(name, (sample,) * count))
+            payload = JobPayload.of(replace(job(name), data=data))
+            if shared_key:
+                # Two ordered encodings may have the same canonical key but distinct directory leases.
+                physical = payload.data.get("directory_key", data.key)
+                payload = replace(payload, data={**payload.data, "key": "a" * 64, "directory_key": physical})
+            queue.append(NewWork(JOBS_QUEUE, name, "s", job_kind("steps"), payload.to_json()))
+            directories.append(data.path)
+        stale = store.job_directories.write(JobData("stale", (sample,) * 3)).path
+        clock += delay
+        renew = store.job_directories.open
+
+        def slow_renewal(reference):
+            nonlocal clock
+            clock += delay
+            return renew(reference)
+
+        patch.setattr(store.job_directories, "open", slow_renewal)
+        maintain_training_data(store, queue)
+        assert all(directory.is_dir() for directory in directories)
+        assert not stale.exists()
+
+
+@pytest.mark.unit
 def test_the_unended_jobs_of_a_scenario_are_read_without_its_ended_jobs_and_cancelled_together(monkeypatch):
     queue = memory_coordination().work_queue
     payloads = {job_id: JobPayload.of(job(job_id)) for job_id in ("ended", "running", "queued", "elsewhere")}
@@ -1811,3 +1904,56 @@ def test_discard_ended_content_filters_final_states_without_payloads(tmp_path, m
     now = time.time()
     assert discard_ended_content(queue, backends, ended_before=now, give_up_before=now) == ()
     assert calls == [((JOBS_QUEUE,), {"states": FINAL_STATES, "payload": False})]
+
+
+@pytest.mark.unit
+@settings(max_examples=6, deadline=None)
+@given(delay=st.integers(3, 10000), during_queue_read=st.booleans())
+@example(delay=3, during_queue_read=True)
+@example(delay=3, during_queue_read=False)
+def test_a_job_queued_after_the_snapshot_survives_a_long_sweep(delay, during_queue_read):
+    with (
+        TemporaryDirectory() as root,
+        closing(memory_coordination()) as coordination,
+        closing(LocalTaskFileStore()) as files,
+        closing(SQLiteDataStore(Path(root), files, job_directory_ttl_seconds=2)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        clock = time.time()
+        patch.setattr(time, "time", lambda: clock)
+        queue = coordination.work_queue
+        sample = policy_trajectory("s-j", (1, 2, 3), (1, 1), (-0.1, -0.2), 1.0, artifact_id="v1")
+
+        def submit(name, count):
+            data = store.job_directories.write(JobData(name, (sample,) * count))
+            payload = JobPayload.of(replace(job(name), data=data))
+            queue.append(NewWork(JOBS_QUEUE, name, "s", job_kind("steps"), payload.to_json()))
+            return data.path
+
+        original = submit("original", 1)
+        stale = store.job_directories.write(JobData("stale", (sample,) * 3)).path
+        clock += delay
+        arrivals = []
+        owner, method = (queue, "items") if during_queue_read else (store.job_directories, "open")
+        operation = getattr(owner, method)
+
+        def slow_snapshot_or_renewal(*args, **kwargs):
+            nonlocal clock
+            result = operation(*args, **kwargs)
+            if not arrivals:
+                clock += 1
+                arrivals.append(submit("late", 2))
+                clock += delay
+            return result
+
+        patch.setattr(owner, method, slow_snapshot_or_renewal)
+        maintain_training_data(store, queue)
+        assert queue.read(JOBS_QUEUE, "late").state == "queued"
+        assert arrivals[0].is_dir()
+        assert original.is_dir()
+        assert not stale.exists()
+        queue.cancel(JOBS_QUEUE, "late", "stopped")
+        clock += delay
+        maintain_training_data(store, queue)
+        assert not arrivals[0].exists()
+        assert original.is_dir()
