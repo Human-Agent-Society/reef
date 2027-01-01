@@ -462,6 +462,8 @@ def atif_agent(tools: Any, provider: str) -> dict[str, Any]:
         function = tool_function(tool, provider) if isinstance(tool, Mapping) else None
         if function is None:
             others.append({"index": index, "tool": tool})
+        elif provider == OPENAI_CHAT:
+            definitions.append(dict(tool))
         else:
             definitions.append({"type": "function", "function": function})
     agent: dict[str, Any] = {"tool_definitions": definitions}
@@ -486,8 +488,7 @@ def tool_function(tool: Mapping[str, Any], provider: str) -> dict[str, Any] | No
         inner = tool.get("function")
         if not isinstance(inner, Mapping):
             return None
-        function = {"name": inner.get("name"), "parameters": inner.get("parameters")}
-        tool = inner
+        return dict(inner)
     if function["parameters"] is None:
         # A tool without parameters has none in its schema either, as a chat template expects.
         function.pop("parameters")
@@ -506,7 +507,7 @@ def provider_tools(agent: Mapping[str, Any], provider: str) -> Any:
         elif provider == OPENAI_RESPONSES:
             tool = {"type": "function", "name": function.get("name"), "parameters": function.get("parameters")}
         else:
-            tool = {"type": "function", "function": dict(function)}
+            tool = dict(definition)
         if provider != OPENAI_CHAT and "description" in function:
             tool["description"] = function["description"]
         tools.append(tool)

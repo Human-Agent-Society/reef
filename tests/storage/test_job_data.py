@@ -5,8 +5,11 @@ import shutil
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.job_data import FixedBatches
 from tests.support.trajectories import policy_trajectory
 
@@ -568,3 +571,45 @@ def test_the_reference_of_a_job_names_the_modalities_of_its_data(tmp_path):
         replace(images, kind="task")
     with pytest.raises(ValueError, match="that holds text"):
         replace(text, modalities=frozenset({"image"}))
+
+
+@settings(deadline=None)
+@given(st.permutations(["path", "content", "append"]))
+def test_tool_order_survives_a_record_trajectory_and_batched_job(keys):
+    from reef.core.trajectory.atif import make_trajectory
+    from reef.protocol.records import AgentRecord, RequestType
+    from reef.storage.data.item_kinds import copied_record
+    from reef.storage.data.items import NewItem
+    from reef.storage.scenario.record_items import record_item
+
+    args = dict.fromkeys(keys, "hi")
+    schema = {"type": "object", "properties": {key: {"type": "string"} for key in args}}
+    function = {"name": "write", "description": "Write", "parameters": schema, "strict": False}
+    tools = [{"type": "function", "function": function}]
+    call = {
+        "id": "c",
+        "type": "function",
+        "function": {"name": "write", "arguments": json.dumps(args, separators=(",", ":"))},
+    }
+    reply = {"role": "assistant", "tool_calls": [call]}
+    payload = {
+        "messages": [{"role": "user", "content": "go"}],
+        "tools": tools,
+        "response": {"choices": [{"message": reply}]},
+    }
+    record = AgentRecord("i1", "s", RequestType.INFERENCE, payload, 1.0, artifact_id="a")
+    with (
+        TemporaryDirectory() as root,
+        closing(SQLiteDataStore(None, LocalTaskFileStore(Path(root) / "tasks"))) as store,
+    ):
+        item = record_item(record)
+        store.create("owner", [item])
+        stored = store.read("owner", item.item_id)
+        trajectory = make_trajectory([copied_record(stored.item_id, stored.content, "s", "s")]).trajectory
+        store.create("owner", [NewItem("t", trajectory, {"kind": "trajectory"})])
+        sample = TrajectorySample(store.read("owner", "t").content)
+        job = store.job_directories.write_batches("job", FixedBatches(((sample,),)), workers=2)
+        assert job.key == job_data_key(JobData("job", (sample,)))
+        trained = job.read().samples[0].trajectory
+        assert json.dumps(trained["agent"]["tool_definitions"]) == json.dumps(tools)
+        assert list(trained["steps"][-1]["tool_calls"][0]["arguments"]) == list(args)
