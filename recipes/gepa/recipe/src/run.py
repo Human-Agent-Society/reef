@@ -37,12 +37,11 @@ from evaluations import (
     rollouts_of,
     score_of,
 )
+from harness import RULES_FILE, check_components, evolved_paths, with_texts
 from model import Model, ModelRefusedError, ModelUnavailableError, SettingsError
 from reef_client import ReefClientError
 from reef_client.recipe import Evaluation, Reef
 from reflection import extract_new_text, render_prompt
-
-from harness import RULES_FILE, check_components, evolved_paths, with_texts
 
 #: The state keys: the index, the tasks of both benchmarks, and the last reply of the model. ``candidate-<n>`` and
 #: ``proposal-<n>`` hold one candidate and the record of one reflection.

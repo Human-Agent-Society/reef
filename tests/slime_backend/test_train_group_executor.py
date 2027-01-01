@@ -4,12 +4,12 @@ from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
-from tests.support.executor_helpers import AttachedTestGroup
 
 from reef.execution.executor.base import Executor, ExecutorFuture, resolve
 from reef.execution.executor.failure import ExecutorFailureListener
 from reef.train.slime_backend.reef_adapters import train_groups
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
+from tests.support.executor_helpers import AttachedTestGroup
 
 
 class _Worker:
@@ -305,6 +305,7 @@ def test_create_train_groups_validates_actor_weight_sync_override_before_launchi
     make_group, tmp_path, monkeypatch: pytest.MonkeyPatch, overrides, refusal
 ) -> None:
     import yaml
+
     from tests.support.slime_component import install_slime_parser_stubs
 
     install_slime_parser_stubs()
@@ -372,6 +373,7 @@ def test_create_train_groups_resolves_default_scheduler_override_after_role_over
     expected_critic: tuple[bool, bool],
 ) -> None:
     import yaml
+
     from tests.support.slime_component import install_slime_parser_stubs
 
     install_slime_parser_stubs()

@@ -32,12 +32,11 @@ from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
 torch = pytest.importorskip("torch")
 
-from tests.support.distill_cpu import FakeActor
-
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_objective_paths
 from reef.train.slime_backend.objectives.opsd import worker as opsd_worker
 from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import scheduler_samples_to_restore
+from tests.support.distill_cpu import FakeActor
 
 
 class _StubTimer:

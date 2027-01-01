@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
@@ -11,6 +10,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
 
 
 def _dispatcher() -> Dispatcher:

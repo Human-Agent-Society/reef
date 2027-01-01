@@ -16,6 +16,7 @@ import pytest
 from aiohttp import web
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+
 from tests.support.served_app import Served
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes/sao/examples/imo_answerbench"
@@ -312,7 +313,7 @@ def test_progress_counts_training_that_served_since_start(kinds: list[str], prio
     before = artifacts(*history)
     after = artifacts(*["waits"] * pending, "trained", *kinds, *history)
     active = f"a{pending}"
-    statuses = [ready("a0"), ready(active, "loading"), ready(f"a{pending+1}"), ready(active)]
+    statuses = [ready("a0"), ready(active, "loading"), ready(f"a{pending + 1}"), ready(active)]
     added = 1 + kinds.count("trained")
     with pytest.MonkeyPatch.context() as patch, redirect_stdout(StringIO()) as output:
         driver = progress(patch, {"artifacts": [before, after], "inference/status": statuses})

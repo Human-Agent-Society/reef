@@ -241,7 +241,7 @@ def test_cursor_snapshots_replay_only_pending_work_with_the_right_worker_counter
         assert (reader.sample_group_index, reader.sample_index) == (count, 2 * count)
         pending = {}
         for i, done in enumerate(completed):
-            key = f"e{i//3}-c{i%3}"
+            key = f"e{i // 3}-c{i % 3}"
             if done:
                 assert reader.finish_prompt(key, status="completed").status == "completed"
             else:
@@ -298,7 +298,7 @@ def test_legacy_task_record_omits_cursor_and_drops_stale_tracking_metadata(tmp_p
         }
         groups = reader.get_samples(2)
         assert [(s.prompt, s.group_index, s.index) for group in groups for s in group] == [
-            (f"t{1+i//2}", i // 2, i) for i in range(4)
+            (f"t{1 + i // 2}", i // 2, i) for i in range(4)
         ]
         assert reader.cursor_snapshot() is None
         assert reader.finish_prompt("e0-c0", status="completed") is None

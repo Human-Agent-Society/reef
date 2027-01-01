@@ -16,7 +16,6 @@ from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
 from reef.protocol.base import JsonValue, require_integer
 
-
 #: Finish reasons of an engine reply that stopped inside its output: the token limit, or an abort. A tool
 #: parser announces a call once it reads the name, so a reply cut this way can have a streamed tool call that
 #: the parse of the whole text keeps no closed call for.

@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-
-from tests.support.chat_templates import CharTemplate
-
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler, TinkerSamplers
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient, TinkerModelClients
-
+from tests.support.chat_templates import CharTemplate
 
 MODEL = "Qwen/Qwen3-8B"
 

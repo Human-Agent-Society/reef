@@ -9,10 +9,6 @@ from itertools import product
 from pathlib import Path
 
 import pytest
-from tests.support.job_data import job_data_ref
-from tests.support.scenario_roots import refusal
-from tests.support.slime_launch import MODEL, deployment_config, settings_of
-from tests.support.slime_stack import worker_args
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -27,6 +23,10 @@ from reef.train.slime_backend.arguments import startup_architecture_arguments
 from reef.train.slime_backend.component import MODEL_FILE
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.launch import SlimeDeployment, component_factory
+from tests.support.job_data import job_data_ref
+from tests.support.scenario_roots import refusal
+from tests.support.slime_launch import MODEL, deployment_config, settings_of
+from tests.support.slime_stack import worker_args
 
 FULL: dict = {}
 LORA = {"megatron-lora-rank": 8, "megatron-lora-target-modules": ["linear_qkv", "linear_proj"]}

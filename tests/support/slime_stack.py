@@ -17,15 +17,14 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import Checkpoi
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.support.job_data import job_data_ref
-from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
-from tests.support.trajectories import policy_trajectory
-
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.train.learning_rate import LearningRateSchedule
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY
 from reef.train.slime_backend.runner import SlimeJobRunner
+from tests.support.job_data import job_data_ref
+from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
+from tests.support.trajectories import policy_trajectory
 
 
 def worker_args(tmp_path: Path, **overrides: object) -> SlimeArguments:

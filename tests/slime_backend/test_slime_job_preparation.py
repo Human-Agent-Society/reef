@@ -8,11 +8,6 @@ from pathlib import Path
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.chat_templates import CharTemplate
-from tests.support.conversations import conversation
-from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PgAlgorithm
-from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.trajectories import policy_trajectory
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import rendered_job_data
@@ -23,6 +18,11 @@ from reef.train.slime_backend.objectives.loss_families import resolve_loss_famil
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
+from tests.support.chat_templates import CharTemplate
+from tests.support.conversations import conversation
+from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PgAlgorithm
+from tests.support.objectives import SLIME_ALGORITHMS
+from tests.support.trajectories import policy_trajectory
 
 SFT_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:SampleSftObjective"
 TWO_EPOCH_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:TwoEpochObjective"

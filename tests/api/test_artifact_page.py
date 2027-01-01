@@ -18,14 +18,6 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import UNCHANGED, HarnessJobs, harness_jobs
-from tests.support.harness_service import (
-    catalog,
-    create_harness_scenario,
-    harness_dispatcher,
-    train_request,
-    wait_for_rows,
-)
 
 from reef.control.api.app import create_app
 from reef.control.api.pages.artifact import build_artifact_page, served_step
@@ -35,6 +27,14 @@ from reef.control.operations.harness import before_artifact_id, result_of
 from reef.control.scenario.scenario import Scenario
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree.tree import HarnessTree, TreePatch
+from tests.support.harness_jobs import UNCHANGED, HarnessJobs, harness_jobs
+from tests.support.harness_service import (
+    catalog,
+    create_harness_scenario,
+    harness_dispatcher,
+    train_request,
+    wait_for_rows,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

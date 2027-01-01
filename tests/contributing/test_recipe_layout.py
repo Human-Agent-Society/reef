@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.cookbook import cookbook_files
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from tests.support.cookbook import cookbook_files
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -84,9 +84,9 @@ def test_a_catalog_recipe_has_a_runnable_manifest_and_documented_examples(recipe
     headings = [line.removeprefix("## ") for line in text.splitlines() if line.startswith("## ")]
     assert [heading for heading in headings if heading in README_HEADINGS] == list(README_HEADINGS)
     results = text.split("\n## Results\n", 1)[1].split("\n## ", 1)[0]
-    assert (
-        "](" in results or "][" in results or "No measured results" in results
-    ), "link each result, or write: No measured results."
+    assert "](" in results or "][" in results or "No measured results" in results, (
+        "link each result, or write: No measured results."
+    )
 
     # The script runs in a container of its image, which has reef_client and neither Reef nor the cookbook.
     for path in sorted((recipe / "recipe").rglob("*.py")):

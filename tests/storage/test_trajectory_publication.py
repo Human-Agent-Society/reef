@@ -1,0 +1,246 @@
+"""A PostgreSQL work item and its trajectory groups commit on one connection (RFC #1525)."""
+
+from contextlib import ExitStack, closing
+from dataclasses import replace
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from reef.artifact.sources import ArtifactSources
+from reef.control.data_access import DataAccess
+from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, MAX_ITEMS_PER_CREATE
+from reef.core.work.queue import NewWork
+from reef.data.client import RemoteWorkQueue
+from reef.data.worker import DataImport
+from reef.plugins.data_store import (
+    ItemConflictError,
+    ItemFilter,
+    LocalTaskFileStore,
+    NewItem,
+    PostgresDataStore,
+    SetRevisionConflictError,
+    SQLiteDataStore,
+    TrajectoryPublisher,
+    TrajectoryReceipt,
+)
+from reef.plugins.work_queue import WorkLeaseLostError
+from reef.storage.sql import trajectory_publication
+from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from tests.support.trajectory_uploads import atif, trajectory_lines
+
+
+@pytest.fixture
+def publishers(postgres_config, tmp_path):
+    """Independent engines for writer and observer. The data and coordination schemas differ."""
+    url, schema = postgres_config
+    with ExitStack() as stack:
+        files = stack.enter_context(closing(LocalTaskFileStore(tmp_path)))
+
+        def open_publisher():
+            store = stack.enter_context(closing(PostgresDataStore(url, files, schema=f"{schema}_data")))
+            database = stack.enter_context(closing(PostgresCoordinationDatabase(url, schema=schema)))
+            return TrajectoryPublisher(store, SQLWorkQueue(database, lease_seconds=60, default_attempts=3))
+
+        yield open_publisher(), open_publisher()
+
+
+def trajectory(name, *sets):
+    return NewItem(name, atif(name), {"kind": "trajectory", "trajectory_sets": list(sets or ["out"])})
+
+
+def take(queue, *, owner="acme", now=None):
+    queue.append(NewWork("produce", "job", "math", "generate", {"owner": owner}), now=now)
+    item = queue.take("produce", "worker", ["generate"], now=now)
+    assert item is not None
+    return item
+
+
+def visible(publisher, name="out"):
+    return tuple(
+        (item.item_id, item.sequence, item.digest)
+        for item in publisher.store.query("acme", ItemFilter(trajectory_set=name), content=False)
+    )
+
+
+def test_sqlite_cannot_publish_under_a_claim(tmp_path):
+    with (
+        closing(SQLiteCoordinationDatabase(tmp_path)) as database,
+        closing(LocalTaskFileStore(tmp_path / "files")) as files,
+        closing(SQLiteDataStore(tmp_path, files)) as store,
+    ):
+        queue = SQLWorkQueue(database)
+        assert not TrajectoryPublisher.supported(store, queue)
+        with pytest.raises(ValueError, match="same PostgreSQL database"):
+            TrajectoryPublisher(store, queue)
+
+
+def test_remote_or_distinct_postgres_connections_are_refused(publishers, monkeypatch):
+    first, other = publishers
+    with (
+        closing(RemoteWorkQueue("http://127.0.0.1", token="fixture")) as remote,
+        pytest.raises(ValueError, match="same PostgreSQL database"),
+    ):
+        TrajectoryPublisher(first.store, remote)
+    engine = other.queue.database.engine
+    monkeypatch.setattr(engine, "url", engine.url.set(database="elsewhere"))
+    with pytest.raises(ValueError, match="same PostgreSQL database"):
+        TrajectoryPublisher(first.store, other.queue)
+
+
+@pytest.mark.parametrize("worker", ["worker", "replacement"])
+def test_takeover_prevents_publication_even_when_the_worker_id_is_reused(publishers, worker):
+    first, other = publishers
+    old = take(first.queue)
+    renewed = first.queue.extend_lease(old.queue, old.id, old.worker_id, claim=old)
+    later = renewed.lease_expires_at + 1
+    assert other.queue.maintenance.requeue_expired(now=later)
+    current = other.queue.take(old.queue, worker, [old.kind], now=later)
+    assert current.attempt_count > old.attempt_count
+    with pytest.raises(WorkLeaseLostError):
+        first.publish("acme", old, 0, [trajectory("stale")])
+    receipt = other.publish("acme", current, 0, [trajectory("current")])
+    other.queue.finish(current.queue, current.id, worker, {}, claim=current, now=later)
+    with pytest.raises(WorkLeaseLostError):
+        first.publish("acme", old, 1, [trajectory("stale")])
+    assert first.receipts("acme", old) == (receipt,)
+    assert receipt.items == visible(first) and receipt.items[0][0] == "current"
+
+
+def test_recovery_skips_the_locked_work_item_and_sees_the_group_after_commit(publishers, monkeypatch):
+    first, other = publishers
+    claim = take(first.queue)
+    later = claim.lease_expires_at + 1
+    write = first.store.item_writes.write_creates
+
+    existing = NewItem("a", atif("a"), {"kind": "trajectory"})
+    first.store.create("acme", [existing])
+
+    def during_publication(*args, **kwargs):
+        result = write(*args, **kwargs)
+        # requeue_expired uses SKIP LOCKED. A second connection cannot take the item between check and commit.
+        assert other.queue.maintenance.requeue_expired(now=later) == ()
+        assert other.queue.read(claim.queue, claim.id) == claim
+        assert visible(other) == other.receipts("acme", claim) == ()
+        # Even a reused trajectory with no sets or scenario marks must keep its version until the receipt commits.
+        with other.store.transaction() as connection:
+            items = other.store.items_table.c
+            assert (
+                connection.scalar(select(items.sequence).where(items.item_id == "a").with_for_update(skip_locked=True))
+                is None
+            )
+        return result
+
+    monkeypatch.setattr(first.store.item_writes, "write_creates", during_publication)
+    receipt = first.publish("acme", claim, 0, [existing, trajectory("b")])
+    assert other.queue.maintenance.requeue_expired(now=later)
+    next_claim = other.queue.take(claim.queue, "next", [claim.kind], now=later)
+    assert receipt.items[1:] == visible(other)
+    assert other.publish("acme", next_claim, 0, [existing, trajectory("b")]) == receipt
+    assert receipt.worker_id == claim.worker_id and receipt.attempt == claim.attempt_count
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_lease_expiry_before_or_during_a_group_leaves_no_data_or_receipt(publishers, monkeypatch, before):
+    first, other = publishers
+    claim = take(first.queue)
+    times = iter([claim.lease_expires_at + 1] if before else [claim.created_at, claim.lease_expires_at + 1])
+    monkeypatch.setattr(trajectory_publication, "server_time", lambda connection: next(times))
+    with pytest.raises(WorkLeaseLostError):
+        first.publish("acme", claim, 0, [trajectory("a")])
+    assert other.queue.read(claim.queue, claim.id) == claim
+    assert visible(other) == other.receipts("acme", claim) == ()
+
+
+def test_a_failed_commit_and_a_content_conflict_preserve_the_previous_items(publishers):
+    first, other = publishers
+    claim = take(first.queue)
+    (prior,) = first.store.create("acme", [trajectory("shared", "out", "unrelated")])
+    tables = first.queue.database.tables
+    # Fail on COMMIT, after the data and receipt writes. There is no counter with ID zero.
+    with first.store.transaction() as connection:
+        name = connection.dialect.identifier_preparer.format_table
+        connection.exec_driver_sql(
+            f"ALTER TABLE {name(first.table)} ADD CONSTRAINT fail_commit FOREIGN KEY (group_number) "
+            f"REFERENCES {name(tables.sequence)} (id) DEFERRABLE INITIALLY DEFERRED"
+        )
+    with pytest.raises(IntegrityError):
+        first.publish("acme", claim, 0, [trajectory("new")])
+    different = replace(trajectory("shared"), content={**atif("shared"), "agent": {"name": "other"}})
+    with pytest.raises(ItemConflictError):
+        first.publish("acme", claim, 1, [trajectory("new"), different])
+    assert other.receipts("acme", claim) == ()
+    assert visible(other) == visible(other, "unrelated") == (("shared", prior.sequence, prior.digest),)
+    assert other.queue.read(claim.queue, claim.id) == claim
+    receipt = other.publish("acme", claim, 1, [trajectory("shared"), trajectory("new")])
+    assert receipt.items == visible(first)
+    assert visible(first, "unrelated") == (receipt.items[0],)
+
+
+def test_publication_requires_the_stored_owner_a_bounded_batch_and_current_sets(publishers):
+    first, other = publishers
+    claim = take(first.queue)
+    with pytest.raises(ValueError, match="owner"):
+        first.publish("another", replace(claim, payload={"owner": "another"}), 0, [trajectory("x")])
+    for invalid in ([], [trajectory("a")] * (MAX_ITEMS_PER_CREATE + 1), [NewItem("x", {}, {"kind": "artifact"})]):
+        with pytest.raises(ValueError, match="trajectories"):
+            first.publish("acme", claim, 0, invalid)
+    with pytest.raises(SetRevisionConflictError):
+        first.publish("acme", claim, 0, [trajectory("x")], expected_instance_ids={"trajectory_set": {"out": "old"}})
+    assert visible(other) == other.receipts("acme", claim) == ()
+
+
+def test_lost_acknowledgement_and_cancel_recover_original_versions_without_recreating_deleted_items(
+    publishers, tmp_path, monkeypatch
+):
+    first, other = publishers
+    source = tmp_path / "input"
+    source.mkdir()
+    (source / "a.jsonl").write_bytes(trajectory_lines("a", "b"))
+    items = [trajectory("a"), trajectory("b")]
+    payload = {"owner": "acme", "uri": source.as_uri(), "metadata": items[0].metadata}
+    first.queue.append(NewWork(DATA_QUEUE, "upload", "acme", DATA_IMPORT_KIND, payload))
+    claim = first.queue.take(DATA_QUEUE, "worker", [DATA_IMPORT_KIND])
+    job = DataImport(DataAccess(first.store, first.queue, None), ArtifactSources.from_setting(()))
+
+    def lose_response(*args, **kwargs):
+        raise InterruptedError
+
+    monkeypatch.setattr(first.queue, "append_progress", lose_response)
+    with pytest.raises(InterruptedError):
+        job.run(claim)
+    cancelled = other.queue.cancel(DATA_QUEUE, claim.id, "stopped")
+    assert cancelled.cancelled and not cancelled.progress
+    (receipt,) = other.receipts("acme", cancelled)
+    assert receipt == TrajectoryReceipt(0, "worker", claim.attempt_count, visible(other))
+    assert [name for name, _, _ in receipt.items] == ["a", "b"]
+    assert other.receipts("another", cancelled) == ()
+    other.store.delete("acme", "a")
+    other.store.deleted_items.purge("acme", "a")
+    other.store.replace_trajectory("acme", "b", {**atif("b"), "agent": {"name": "updated"}})
+    assert other.publish("acme", claim, 0, items) == receipt
+    edited = replace(items[0], content={**atif("a"), "agent": {"name": "changed"}})
+    for changed in (items[::-1], [trajectory("a", "other"), items[1]], [edited, items[1]], items[:1]):
+        with pytest.raises(ItemConflictError):
+            other.publish("acme", claim, 0, changed)
+    with pytest.raises(WorkLeaseLostError):
+        other.publish("acme", claim, 1, items)
+    assert len(visible(first)) == 1 and visible(first)[0][2] != receipt.items[1][2]
+    assert first.receipts("acme", cancelled) == (receipt,)
+
+
+def test_retention_forgets_the_old_incarnation_only(publishers):
+    first, other = publishers
+    claim = take(first.queue)
+    a, b = [first.publish("acme", claim, n, [trajectory(str(n))]) for n in range(2)]
+    assert other.receipts("acme", claim, limit=1) == (a,)
+    assert other.receipts("acme", claim, after=a.group_number) == (b,)
+    ended = first.queue.cancel(claim.queue, claim.id, "done")
+    assert first.queue.maintenance.delete_final(finished_before=ended.ended_at + 1) == 1
+    current = take(other.queue)
+    assert current.created_sequence != claim.created_sequence
+    assert other.receipts("acme", claim) == other.receipts("acme", current) == ()
+    with pytest.raises(WorkLeaseLostError):
+        first.publish("acme", claim, 0, [trajectory("0")])
+    assert other.publish("acme", current, 0, [trajectory("new")]).items[0][0] == "new"

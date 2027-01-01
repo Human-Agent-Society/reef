@@ -17,11 +17,6 @@ from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.support import slime_stack
-from tests.support.job_data import job_data_ref
-from tests.support.slime_component import finished
-from tests.support.slime_stack import Stack, batch_for
-
 from reef.plugins.training_backend import SaveRoot
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
@@ -36,6 +31,10 @@ from reef.train.slime_backend.objectives.native import (
 )
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
+from tests.support import slime_stack
+from tests.support.job_data import job_data_ref
+from tests.support.slime_component import finished
+from tests.support.slime_stack import Stack, batch_for
 
 OBJECTIVE = "slime_dataset"
 FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
@@ -622,7 +621,7 @@ def test_dataset_input_offset_is_applied_once(per_epoch, epochs, interval, offse
             assert metrics["rollout_id"] == total - offset - 1
         saved = stack.component.saved(directory)
         assert [(c.step, Path(c.path).name) for c in saved] == [
-            (step, f"rollout_{step-offset-1}") for step in checkpoints
+            (step, f"rollout_{step - offset - 1}") for step in checkpoints
         ]
         assert [c.metrics["rollout/raw_reward"] for c in saved] == [0.25] * len(saved)
         assert stack.group.train_calls == [(i, f"rollout-data-{i}") for i in range(total - offset)]

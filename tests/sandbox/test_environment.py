@@ -15,11 +15,11 @@ import pytest
 from harbor.environments.base import BaseEnvironment, ExecResult
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.cancellation import cancel_twice
 
 from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
 from reef.execution.sandbox.environment import ExecutorEnvironment, run_sync
 from reef.execution.sandbox.process import LocalExecutor, ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
+from tests.support.cancellation import cancel_twice
 
 
 def test_harbor_lifecycle_commands_and_file_transfers(tmp_path: Path) -> None:

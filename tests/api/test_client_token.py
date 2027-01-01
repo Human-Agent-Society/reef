@@ -9,8 +9,6 @@ import time
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -22,6 +20,8 @@ from reef.data.app import create_data_app
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
 #: The operations that a client token opens. A new operation stays closed until the route table opens it.
 CLIENT_OPERATIONS = frozenset(

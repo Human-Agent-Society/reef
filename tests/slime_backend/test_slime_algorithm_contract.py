@@ -16,7 +16,6 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.objectives import SLIME_ALGORITHMS
 
 from reef.train.slime_backend.objectives.base import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm, module_level_names
 from reef.train.slime_backend.objectives.loss_families import (
@@ -27,6 +26,7 @@ from reef.train.slime_backend.objectives.loss_families import (
     resolve_loss_family,
     resolve_objective_paths,
 )
+from tests.support.objectives import SLIME_ALGORITHMS
 
 
 class _Group:

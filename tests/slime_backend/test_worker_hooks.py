@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
 from tests.support.objectives import SLIME_ALGORITHMS
 
 torch = pytest.importorskip("torch")
@@ -354,10 +355,9 @@ def test_policy_gradient_hook_replaces_only_worker_globals(
 
 @pytest.mark.integration
 def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.train.slime_backend.objectives.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY, term
     from tests.support.distill_cpu import install_cpu_batch_adapters
     from tests.support.slime_launch import sao_args
-
-    from reef.train.slime_backend.objectives.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY, term
 
     install_cpu_batch_adapters(monkeypatch)
     loss = sys.modules["slime.backends.megatron_utils.loss"]
