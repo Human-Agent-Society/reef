@@ -347,8 +347,11 @@ def test_all_long_reply_shapes_stay_within_the_cpu_budget_and_leave_the_next_tas
     accepted = designer_module.task_files(reply(1))
     for shape, text in HOSTILE_REPLIES.items():
         began = time.process_time()
-        with contextlib.suppress(designer_module.ReplyRefusedError):
+        try:
             files = designer_module.task_files(text)
+        except designer_module.ReplyRefusedError:
+            files = None
+        else:
             assert files == designer_module.task_files(text)
         assert time.process_time() - began < 20, shape
         assert designer_module.task_files(reply(1)) == accepted, shape
