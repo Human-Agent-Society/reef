@@ -179,7 +179,9 @@ For file datasets, ``best_reward`` ranks checkpoints by ``rollout/trained_reward
 rollout with at least one planned token with loss contributes once, even when its segments span
 several ranks. Removed, fully masked and omitted samples cannot change the score. The metric
 ``rollout/trained_rollouts`` counts these outcomes. Slime's ``rollout/raw_reward`` remains the
-whole-batch diagnostic. Workers predating the trained metrics still use their reported reward.
+whole-batch diagnostic. If a save is interrupted, the driver restores the diagnostic and the trained
+score separately. Older journals keep their single reported reward. Workers predating the trained
+metrics still use their reported reward.
 Harbor task jobs continue to use verifier scores.
 
 The input step alone cannot restore the learning rate. For a standalone runner, keep the result of

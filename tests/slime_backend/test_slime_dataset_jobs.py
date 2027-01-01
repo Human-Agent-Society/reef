@@ -360,6 +360,69 @@ def interrupt_and_resume(tmp_path, reward, *, lost_reply):
         restarted.component.close()
 
 
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(
+    raw=st.none() | st.integers(-4, 4),
+    trained=st.integers(-4, 4),
+    pending=st.booleans(),
+    legacy=st.booleans(),
+)
+@example(raw=0.0, trained=0.5, pending=True, legacy=False)
+@example(raw=0.5, trained=0.0, pending=False, legacy=False)
+@example(raw=None, trained=0.5, pending=False, legacy=False)
+@example(raw=0.25, trained=0.5, pending=True, legacy=True)
+def test_a_local_dataset_save_restores_each_reward_without_a_publication_hook(raw, trained, pending, legacy):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        set_dataset_args(patch)
+        root = Path(directory).resolve()
+        stack, _, group = dataset_stack(root, rollouts_per_epoch=2)
+        diagnostics = {} if raw is None else {"rollout/raw_reward": raw}
+        if not legacy:
+            diagnostics.update({"rollout/trained_reward": trained, "rollout/trained_rollouts": 3})
+        stack.group.rank_metrics = [diagnostics]
+        job = dataset_job(stack, "job-0")
+        path = stack.component.job_directory("job-0")
+        path.mkdir(parents=True)
+
+        def interrupt(*args, **kwargs):
+            raise OSError("local save interrupted")
+
+        try:
+            with pytest.MonkeyPatch.context() as failure:
+                if pending:
+                    failure.setattr(stack.storage, "complete", interrupt)
+                else:
+                    failure.setattr(stack.component, "record_rollout", interrupt)
+                with pytest.raises(OSError, match="local save interrupted"):
+                    stack.component.run(job, path)
+        finally:
+            stack.component.close()
+
+        if legacy:
+            journal = read_json(path / ROLLOUT_FILE)
+            journal.pop("reward_metrics", None)
+            write_json(path / ROLLOUT_FILE, journal)
+
+        restarted = Stack(
+            root,
+            start_rollout_id=2,
+            loss_family=FAMILY,
+            rollout_group=group,
+            storage=stack.storage,
+            loss_family_override="slime",
+        )
+        try:
+            metrics = restarted.component.run(job, path)
+            assert not restarted.group.train_calls
+            (checkpoint,) = restarted.component.saved(path)
+            assert checkpoint.metrics == {"resumed": 1, **diagnostics}
+            assert {key: value for key, value in metrics.items() if key.startswith("rollout/")} == diagnostics
+            assert read_json(stack.storage._record_path(1))["reward"] == (raw if legacy else trained)
+        finally:
+            restarted.component.close()
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(("failing_call", "started"), [("sync", None), ("generate", {"rollout_id": 0, "step": 1})])
 def test_a_job_records_its_first_rollout_before_it_generates(
