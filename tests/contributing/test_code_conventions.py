@@ -1169,3 +1169,37 @@ run()
     findings = policy.inspect_source(source, "reef/example.py")
     expected = [line for line, active in [(9, outer), (11, inner), (12, local)] if active]
     assert [f.line for f in findings if f.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@given(
+    expression=st.sampled_from(
+        [
+            "[(disable := print) for item in (1,)]",
+            "{(disable := print) for item in (1,)}",
+            "{item: (disable := print) for item in (1,)}",
+            "list((disable := print) for item in (1,))",
+            "[item for item in (1,) if (disable := print)]",
+            "[[(disable := print) for x in (1,)] for item in (1,)]",
+            "lambda value=(disable := print): value",
+            "def nested(value=(disable := print)): pass",
+        ]
+    ),
+    global_write=st.booleans(),
+)
+def test_only_enclosing_expression_bindings_can_replace_global_callees(policy, expression, global_write):
+    action = expression if global_write else "[lambda: (disable := print) for disable in (1,)]"
+    source = f"""from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+def configure():
+    global disable
+    {action}
+configure()
+disable()
+ignore(Exception)
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == (
+        [10] if global_write else []
+    )

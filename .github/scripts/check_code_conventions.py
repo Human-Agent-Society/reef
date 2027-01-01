@@ -296,13 +296,28 @@ def lexical_bindings(body: list[ast.stmt]) -> tuple[set[str], set[str]]:
         part = pending.pop()
         if isinstance(part, ast.Global):
             declared.update(part.names)
-        elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            pending.append(part.args)
+            if not isinstance(part, ast.Lambda):
+                bound.add(part.name)
+                pending.extend(part.decorator_list)
+                if part.returns:
+                    pending.append(part.returns)
+        elif isinstance(part, ast.ClassDef):
             bound.add(part.name)
+            pending.extend([*part.decorator_list, *part.bases, *part.keywords])
+        elif isinstance(part, ast.comprehension):
+            # Only the iteration target is private. Assignment expressions bind outside.
+            pending.extend([part.iter, *part.ifs])
         elif isinstance(part, (ast.Import, ast.ImportFrom)):
             bound.update(name for name, _ in suppression_imports(part))
         elif isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
             bound.add(part.id)
-        elif not isinstance(part, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        else:
+            if isinstance(part, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and part.name:
+                bound.add(part.name)
+            if isinstance(part, ast.MatchMapping) and part.rest:
+                bound.add(part.rest)
             pending.extend(ast.iter_child_nodes(part))
     return bound, declared
 
