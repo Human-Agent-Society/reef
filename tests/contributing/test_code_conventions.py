@@ -238,3 +238,80 @@ def test_bare_annotation_evaluates_the_attribute_or_subscript_target(policy, ali
     findings = policy.inspect_source(source, "reef/example.py")
     expected = [] if error == "KeyError" else [call]
     assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected
+
+
+@pytest.mark.property
+@given(
+    alias=st.sampled_from(["ignore", "quiet", "handle"]),
+    error=st.sampled_from(["Exception", "BaseException", "OSError"]),
+    branch=st.sampled_from(
+        [
+            "while enabled: NAME = print",
+            "enabled and (NAME := print)",
+            "enabled or (NAME := print)",
+            "try: pass\nexcept OSError: NAME = print",
+            "try: run()\nexcept OSError: pass\nelse: NAME = print",
+            "match value:\n    case [NAME]: pass",
+        ]
+    ),
+)
+def test_optional_rebinding_preserves_the_skipped_path(policy, alias, error, branch):
+    call = f"{alias}({error})"
+    source = f"from contextlib import suppress as {alias}\n{branch.replace('NAME', alias)}\n{call}"
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == (
+        [] if error == "OSError" else [call]
+    )
+
+
+@pytest.mark.property
+@pytest.mark.parametrize(
+    "body",
+    [
+        "match value:\n    case ignore: ignore(Exception)",
+        "match value:\n    case [*ignore] if ignore(Exception): pass",
+        "match value:\n    case {**ignore}: ignore(Exception)",
+        "match value:\n    case ignore: pass\nignore(Exception)",
+        "match value:\n    case ignore if enabled: pass\n    case _: ignore(Exception)",
+        "while True:\n    ignore = print\n    break\nignore(Exception)",
+        "(ignore := print) and enabled\nignore(Exception)",
+        "while (ignore := get_callback()): break\nignore(Exception)",
+        "try: ignore = print\nexcept OSError: ignore = print\nignore(Exception)",
+        "try: pass\nfinally: ignore = print\nignore(Exception)",
+    ],
+)
+def test_unconditional_bindings_hide_the_suppressor(policy, body):
+    findings = policy.inspect_source("from contextlib import suppress as ignore\n" + body, "reef/example.py")
+    assert not [finding for finding in findings if finding.rule == "broad-except"]
+
+
+@pytest.mark.property
+@given(
+    class_import=st.booleans(),
+    body=st.sampled_from(
+        ["items = [ignore(Exception) for item in values]", "class Inner:\n        item = ignore(Exception)"]
+    ),
+)
+def test_class_bindings_apply_to_the_first_iterable_but_skip_nested_bodies(policy, class_import, body):
+    outer, inner = "from contextlib import suppress as ignore", "ignore = print"
+    if class_import:
+        outer, inner = inner, outer
+    source = f"{outer}\nclass Holder:\n    {inner}\n    {body}\n    items = [item for item in ignore(Exception)]"
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = len(source.splitlines()) if class_import else len(source.splitlines()) - 1
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == [expected]
+
+
+@pytest.mark.unit
+@given(group=st.booleans(), error=st.sampled_from(["Exception", "BaseException", "ValueError"]))
+def test_only_group_handlers_can_see_an_earlier_handler_import(policy, group, error):
+    keyword = "except*" if group else "except"
+    source = f"""ignore = print
+try: run()
+{keyword} ValueError: from contextlib import suppress as ignore
+{keyword} OSError: ignore({error})
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
+        [4] if group and error != "ValueError" else []
+    )
