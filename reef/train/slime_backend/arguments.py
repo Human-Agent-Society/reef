@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from reef.core.config import interpolate_config
@@ -63,6 +64,7 @@ SLIME_PATH_OPTIONS = frozenset(
         "critic-save",
         "custom-config-path",
         "dump-details",
+        "eval-config",
         "hf-checkpoint",
         "load",
         "load-debug-rollout-data",
@@ -78,6 +80,7 @@ SLIME_PATH_OPTIONS = frozenset(
         "save-debug-rollout-data",
         "save-debug-train-data",
         "save-hf",
+        "sglang-config",
         "tensorboard-dir",
         "update-weight-disk-dir",
         "wandb-dir",
@@ -89,7 +92,9 @@ SLIME_NAMED_PATHS_OPTION = "eval-prompt-data"
 
 def absolute_path(path: str) -> str:
     """``path`` with ``~`` expanded and, when relative, joined to this process's working directory."""
-    return os.path.abspath(os.path.expanduser(path))
+    expanded = os.path.expanduser(path)
+    # The kernel must follow symlinks before interpreting any subsequent parent component.
+    return str(Path(expanded).absolute())
 
 
 def slime_options(settings: Mapping[str, Any]) -> dict[str, OptionValue]:

@@ -11,13 +11,17 @@ from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.evaluation.policy import PolicyModel, RolloutRequest
-from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError
+from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError, TaskRolloutRunner
 from reef.protocol.samples import TaskSample
 from reef.protocol.samples.generator import TaskRollout
 from reef.train import task_rollouts
@@ -356,23 +360,146 @@ def test_a_step_deadline_is_a_positive_finite_number_of_seconds(deadline: float)
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("step_deadline_seconds", "tasks_run"), [(None, 3), (15.0, 2), (5.0, 1)])
-def test_no_batch_of_tasks_starts_after_the_step_deadline(
+def test_no_new_task_starts_after_the_step_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step_deadline_seconds: float | None, tasks_run: int
 ) -> None:
     clock = [0.0]
-    monkeypatch.setattr(task_rollouts.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(task_rollouts, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     chat = NumberedChat()
     with ChatEndpoint(chat) as endpoint:
         runner, _ = training_runner(tmp_path, endpoint, CallingLab((), chat))
 
-        def run_for_ten_seconds(requests: list[RolloutRequest]) -> list[TaskRollout]:
-            clock[0] += 10.0
-            return [replace(rollout((), ()), task_path=Path(request.task)) for request in requests]
+        async def run_for_five_seconds(task_path: Path) -> TaskRollout:
+            clock[0] += 5.0
+            return replace(rollout((), ()), task_path=task_path)
 
-        monkeypatch.setattr(runner, "run_rollouts", run_for_ten_seconds)
+        monkeypatch.setattr(runner, "run_async", run_for_five_seconds)
         tasks = [TaskSample(tmp_path / f"task-{index}") for index in range(3)]
+        for task in tasks:
+            task.task_path.mkdir()
+            (task.task_path / "task.toml").touch()
         settings = RolloutSettings(rollouts_per_task=2, concurrency=2, step_deadline_seconds=step_deadline_seconds)
         executed, rollouts = run_task_batches(runner, tasks, settings)
 
     assert executed == tasks[:tasks_run]
     assert [rollout.task_path for rollout in rollouts] == [task.task_path for task in executed for _ in range(2)]
+
+
+@pytest.mark.unit
+def test_a_free_slot_starts_the_next_group_while_a_slow_rollout_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = NumberedChat()
+    with ChatEndpoint(chat) as endpoint:
+        runner, first = training_runner(tmp_path, endpoint, CallingLab((), chat))
+        second = tmp_path / "next"
+        second.mkdir()
+        (second / "task.toml").touch()
+        next_started = asyncio.Event()
+        started: list[Path] = []
+
+        async def run(task_path: Path) -> TaskRollout:
+            started.append(task_path)
+            if len(started) == 1:
+                await asyncio.wait_for(next_started.wait(), timeout=3)
+            if task_path == second:
+                next_started.set()
+            return replace(rollout((), ()), task_path=task_path)
+
+        monkeypatch.setattr(runner, "run_async", run)
+        tasks = [TaskSample(first), TaskSample(second)]
+        settings = RolloutSettings(rollouts_per_task=3, concurrency=2, step_deadline_seconds=30)
+        executed, rollouts = run_task_batches(runner, tasks, settings)
+    assert executed == tasks
+    assert started == [first] * 3 + [second] * 3
+    assert [result.task_path for result in rollouts] == started
+
+
+@pytest.mark.unit
+def test_deadline_groups_share_a_template_and_do_not_build_skipped_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = NumberedChat()
+    with ChatEndpoint(chat) as endpoint:
+        runner, first = training_runner(tmp_path, endpoint, CallingLab((), chat))
+        second = tmp_path / "skipped"
+        second.mkdir()
+        (second / "task.toml").touch()
+        builds: list[Path] = []
+
+        async def build(task_path: Path, slots: asyncio.Semaphore) -> str:
+            async with slots:
+                builds.append(task_path)
+                await asyncio.sleep(0)
+                return ""
+
+        async def run(task_path: Path) -> TaskRollout:
+            return replace(rollout((), ()), task_path=task_path)
+
+        monkeypatch.setattr(runner, "run_async", run)
+        monkeypatch.setattr(runner, "build_task_environment", build)
+        monkeypatch.setattr(runner, "builds_environment_first", lambda path: True)
+        decisions = iter([True, False])
+        requests = [
+            RolloutRequest(runner.harness, runner.policy_model, str(path))
+            for path in (first, first, second)
+            for _ in range(2)
+        ]
+        completed = runner.run_rollouts(requests, group_size=2, admit_next=lambda: next(decisions))
+    assert builds == [first]
+    assert [result.task_path for result in completed] == [first] * 4
+
+
+@pytest.mark.unit
+@settings(deadline=None)
+@given(st.integers(2, 4), st.integers(1, 7), st.booleans())
+@example(2, 1, False)
+@example(2, 3, True)
+def test_an_admitted_group_keeps_its_slot_through_remote_builds(group_size, deadline, prepared_second):
+    built, started, checked_at = [], [], []
+
+    async def build(path, slots):
+        async with slots:
+            built.append(path.name)
+            await asyncio.sleep(0)
+            return ""
+
+    async def run(path):
+        started.append(path.name)
+        await asyncio.sleep(0)
+        return replace(rollout((), ()), task_path=path)
+
+    def admit():
+        # Each rollout takes one tick. Environment builds do not advance the clock.
+        checked_at.append(len(started))
+        return len(started) < deadline
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        runner = TaskRolloutRunner(
+            scenario="s",
+            model=None,
+            reef_url=None,
+            is_reporting=False,
+            is_unrecorded=True,
+            work_dir=root / "work",
+            lab=CallingLab((), NumberedChat()),
+            environment="e2b",
+            concurrency=1,
+        )
+        patch.setattr(runner, "build_task_environment", build)
+        patch.setattr(runner, "builds_environment_first", lambda path: not prepared_second or path.name != "B")
+        patch.setattr(runner, "run_async", run)
+        requests = []
+        for name in "ABC":
+            path = root / name
+            path.mkdir()
+            (path / "task.toml").touch()
+            requests.extend([RolloutRequest(runner.harness, None, str(path))] * group_size)
+        completed = runner.run_rollouts(requests, group_size=group_size, admit_next=admit)
+
+    admitted = "ABC"[: (deadline + group_size - 1) // group_size]
+    assert started == [name for name in admitted for _ in range(group_size)]
+    assert [result.task_path.name for result in completed] == started
+    assert built == [name for name in admitted if not prepared_second or name != "B"]
+    assert checked_at == [group_size * i for i in range(1, min(len(admitted), 2) + 1)]

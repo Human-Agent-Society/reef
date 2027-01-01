@@ -76,11 +76,23 @@ and ask Z3 for a violation of the joint postcondition. A model, an unknown resul
 fails the check. Each model is an atomic transition with mathematical integers or real-valued clock readings. The tests in
 the right column compare Reef behavior with concrete expectations.
 
+A pull request link identifies the proposed implementation and the revision containing its companion
+tests. Read that row as a conditional claim about the linked design. These proofs run independently
+of those patches. At the reference revision `6b3e27707`, automatic notifications are in memory,
+Git LFS checkout expiry uses a two-sweep grace period, and Responses frames are numbered on arrival.
+The linked journaling, reader leases and completion buffer require their respective patches.
+
 | Model | Claim and assumptions | Concrete checks under tests/ |
 | --- | --- | --- |
 | Rollout packing | Positive limits and non-negative input counts preserve capacity. Only a newly opened singleton can be oversized. | train/test_step_scheduling.py |
 | Remainder policy | Given a whole-step prefix and a Euclidean remainder, dropping the tail preserves at least one full step and precisely the prefix before shuffling. | train/test_training_invariants.py |
 | Scenario append | An accepted append advances one slot. Replays and conflicts leave the prior prefix intact. Payload identity follows the store's equivalence relation. | control/test_commit_properties.py |
+| [Lost reply (#3583)](https://github.com/Human-Agent-Society/reef/pull/3583) | With one writer, an unmarked lost reply can cause a conflict at the occupied slot. Marking the operation before append and reloading under the store lock ensures the next attempt uses a free slot. | control/test_reef_concurrency.py and control/test_commit_properties.py |
+| [Snapshot publication (#3583)](https://github.com/Human-Agent-Society/reef/pull/3583) | For immutable uploads with no head advance, excluding readers from append through sequence advance prevents mixed reads. Removing that exclusion admits a counterexample. | control/test_reef_concurrency.py |
+| [Stopped suffix (#3581)](https://github.com/Human-Agent-Society/reef/pull/3581) | With retained templates, a cancelled item or a retry marker holds every unstarted position until resume. | control/test_evaluation_properties.py |
+| Job takeover | With a stable identity, a run lock and a durable result before release, each successful run consumes its claim once and adoption preserves submission order. A crash before writing the result is excluded. | train/test_local_job_properties.py |
+| [Automatic evaluation (#3584)](https://github.com/Human-Agent-Society/reef/pull/3584) | For an eligible SQL publication with a stable revision, a transactional journal and retained start key ensure that either a trigger is pending or exactly one admission exists. In-memory delivery lacks these guarantees. | control/test_new_artifacts.py and api/test_artifact_evaluations_settings.py |
+| [Checkout lifetime (#3585)](https://github.com/Human-Agent-Society/reef/pull/3585) | POSIX shared and exclusive locks on the same validated marker inode exclude retirement through the final pinned read. Stale descriptors admit a counterexample without revalidation. | artifact/test_reef_git_lfs.py |
 | Retry admission | Every ready or blocked item is accounted for. A cap decrease cannot increase existing excess. | control/test_evaluation_properties.py |
 | Worker return | Returning a claim leaves the failed-attempt count unchanged. Capacity deferrals are a subset of returns. | storage/test_work_queue_properties.py |
 | Log rebasing | A fitting prefix and at most one terminal marker stay within the limit after removing a previous marker. | execution/test_attempt_properties.py |
@@ -91,6 +103,12 @@ the right column compare Reef behavior with concrete expectations.
 | Endpoint retirement | A due stop stays due after clock rollback. One queue timestamp bounds a deferred retry by both backoff and the remaining deadline. | control/test_serving_worker_properties.py |
 | Record eviction | With unique positive sequences and rows locked through deletion, replaying a scanned eviction cannot remove a replacement or charge twice. | storage/test_lifecycle_properties.py |
 | Shared trajectories | With disjoint releases and no intervening writes, paging and release order preserve total bytes charged when the last reference leaves. | storage/test_data_store.py |
+| [Process log (#3557)](https://github.com/Human-Agent-Society/reef/pull/3557) | Absolute offset zero includes earlier starts. Recording the launch size and seeking relative to it excludes the old prefix. With append-only output and serialized drains, each nonempty read reduces the initial backlog. | deploy/test_process_executors.py |
+| [Trial cleanup (#3566)](https://github.com/Human-Agent-Society/reef/pull/3566) | When services share a lease file, an exclusive startup sweep cannot overlap a serving replica. The locks may have a gap before a replica acquires its shared lease. | deploy/test_service_properties.py |
+| [Decoded stop strings (#3563)](https://github.com/Human-Agent-Society/reef/pull/3563) | Before the first eligible match, `StopBuffer.feed` in `reef/inference/engines/vllm/chat.py` holds up to the longest stop length minus one characters. Holding one fewer can leak a future match. | inference/engines/vllm/test_vllm_chat_capture.py |
+| Responses numbering | Each emitted frame consumes one sequence number. Numbering alone permits out-of-order output indices. | inference/test_dialects.py |
+| [Responses item order (#3338)](https://github.com/Human-Agent-Society/reef/pull/3338) | For unique completed item indices, inserting into `finished` and draining from `next_output` preserves a contiguous prefix. The pending set contains exactly the received indices beyond it. | inference/test_dialects.py |
+| [Repeated prompts (#3567)](https://github.com/Human-Agent-Society/reef/pull/3567) | Automatic links to the oldest identical request add at most one retry per distinct length on a new path. Newest-copy selection at `6b3e27707` violates the bound on three identical requests. | core/test_trajectory_index.py |
 | Tool announcements | For path-independent matches, the earliest path for each prefix stays optimal under skip and take transitions. | inference/test_chat_stream.py |
 
 [Validator checks](../tests/core/test_state_invariants.py) enumerate 320 work-state tuples and

@@ -28,6 +28,7 @@ from reef.core.trainer_stores import TrainerStores
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
+from reef.storage.scenario.automatic import PENDING_EVALUATIONS
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
@@ -344,6 +345,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         return SQLCommitHistory(
             self,
             COMMIT_TABLE,
+            pending=self.state_storage().open(PENDING_EVALUATIONS),
             label=f"{self._database}#scenario_commit",
             durable=self._database != ":memory:",
         )
@@ -421,6 +423,10 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             observers,
             task_import,
         )
+
+    @property
+    def journals_automatic_evaluations(self) -> bool:
+        return self.durable
 
     @property
     def durable(self) -> bool:

@@ -144,7 +144,7 @@ class RolloutSettings(HarborSettings):
     """``HarborSettings`` of a component that runs a fixed number of rollouts of each task before it trains.
 
     Values: every value of ``HarborSettings`` with ``rollouts_per_task``, an int of at least 2, the group of one task.
-    ``step_deadline_seconds`` is a positive finite number, the seconds after which no further batch of tasks starts
+    ``step_deadline_seconds`` is a positive finite number, the seconds after which no further task starts
     (``run_task_batches``), or None for no limit.
     Purpose: Tinker makes it from its ``rollout`` job parameter; ``run_train_tasks`` runs it.
     """
@@ -547,40 +547,31 @@ def run_task_batches(
 ) -> tuple[list[TaskSample], list[TaskRollout]]:
     """Run ``settings.rollouts_per_task`` rollouts of each task with ``runner``, in task order.
 
-    Without ``settings.step_deadline_seconds``, all rollouts run as one batch. With it, the tasks run in batches of
-    ``concurrency // rollouts_per_task`` tasks (at least one). When the deadline has passed after a batch, the rest of
-    the tasks do not run, and a warning names how many were skipped. Output: the tasks that ran, and their rollouts,
-    ``rollouts_per_task`` contiguous rollouts for each task in the same order. Failures of ``runner`` propagate.
+    Each free slot starts the next rollout. With ``settings.step_deadline_seconds``, check the deadline
+    before starting a new task after the first. The tasks that ran and their rollouts come back in task order,
+    ``rollouts_per_task`` contiguous rollouts for each. Failures of ``runner`` propagate.
     """
-
-    def task_requests(batch: Sequence[TaskSample]) -> list[RolloutRequest]:
-        return [
-            RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
-            for task in batch
-            for _ in range(settings.rollouts_per_task)
-        ]
-
+    requests = [
+        RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
+        for task in tasks
+        for _ in range(settings.rollouts_per_task)
+    ]
     if settings.step_deadline_seconds is None:
-        return list(tasks), runner.run_rollouts(task_requests(tasks))
-    step_deadline = time.monotonic() + settings.step_deadline_seconds
-    group_batch = max(1, settings.concurrency // settings.rollouts_per_task)
-    executed_tasks: list[TaskSample] = []
-    completed: list[TaskRollout] = []
-    for start_index in range(0, len(tasks), group_batch):
-        if executed_tasks and time.monotonic() >= step_deadline:
-            skipped = len(tasks) - start_index
-            logger.warning(
-                "Harbor step deadline (%.2fs) reached after %d/%d tasks; skipping %d remaining tasks",
-                settings.step_deadline_seconds,
-                len(executed_tasks),
-                len(tasks),
-                skipped,
-            )
-            break
-        batch_tasks = list(tasks[start_index : start_index + group_batch])
-        completed.extend(runner.run_rollouts(task_requests(batch_tasks)))
-        executed_tasks.extend(batch_tasks)
-    return executed_tasks, completed
+        return list(tasks), runner.run_rollouts(requests)
+    deadline = time.monotonic() + settings.step_deadline_seconds
+    completed = runner.run_rollouts(
+        requests, group_size=settings.rollouts_per_task, admit_next=lambda: time.monotonic() < deadline
+    )
+    count = len(completed) // settings.rollouts_per_task
+    if count < len(tasks):
+        logger.warning(
+            "Harbor step deadline (%.2fs) reached after %d/%d tasks; skipping %d remaining tasks",
+            settings.step_deadline_seconds,
+            count,
+            len(tasks),
+            len(tasks) - count,
+        )
+    return list(tasks[:count]), completed
 
 
 def task_group(

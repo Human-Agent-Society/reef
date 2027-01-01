@@ -7,6 +7,7 @@ from aiohttp import web
 
 from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.operations.samples import MAX_SAMPLES_PER_PAGE, list_samples
+from reef.core.http.payload import query_int
 from reef.core.http.web import add_public_route
 from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 
@@ -16,8 +17,8 @@ def register_sample_reads(app: web.Application, *, records: DispatcherRecords) -
 
     async def samples(request: web.Request) -> web.Response:
         try:
-            after = int(request.query.get("after", "0"))
-            limit = int(request.query.get("limit", str(MAX_SAMPLES_PER_PAGE)))
+            after = query_int(request, "after", 0)
+            limit = query_int(request, "limit", MAX_SAMPLES_PER_PAGE)
         except ValueError:
             raise ValueError("after and limit must be integers") from None
         kind = request.query.get("kind")

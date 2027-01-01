@@ -29,6 +29,7 @@ from reef.protocol.base import ReefError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
+from reef.storage.scenario.automatic import PENDING_EVALUATIONS
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
@@ -403,6 +404,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
         return SQLCommitHistory(
             self,
             ScopedTable(self._database.commit_table, scope={"storage_id": self.storage_id}),
+            pending=self.state_storage().open(PENDING_EVALUATIONS),
             label=f"postgres://{self._database.schema}/record-store/{self.storage_id}/commits",
             durable=True,
         )
@@ -495,6 +497,10 @@ class PostgresScenarioStorage(ItemScenarioStorage):
         except BaseException:
             self._database.close()
             raise
+
+    @property
+    def journals_automatic_evaluations(self) -> bool:
+        return self.durable
 
     @property
     def durable(self) -> bool:

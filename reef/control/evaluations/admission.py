@@ -58,6 +58,10 @@ from reef.storage.scenario.evaluations import EvaluationRecipeCall, StoredEvalua
 logger = logging.getLogger(__name__)
 
 
+class MissingEvaluationTasksError(ReefError, ValueError):
+    """An import can supply the missing tasks. A manual request still gets a validation error."""
+
+
 def inputs_digest(tasks: Mapping[str, str], collection: EvaluationCollection | None) -> str:
     """Fingerprint all eligible tasks before sampling. Preserve benchmark order and overlaps.
 
@@ -403,14 +407,16 @@ class EvaluationAdmission:
         try:
             stored, tasks = collection_tasks(self.data.require_store(), owner, name)
         except (DataStoreUnavailableError, CollectionNotFoundError) as exc:
-            raise ValueError(str(exc)) from exc
+            raise MissingEvaluationTasksError(str(exc)) from exc
         benchmarks = tuple(
             (benchmark, in_split)
             for benchmark, item_ids in tasks.items()
             if (in_split := tuple(item_id for item_id in item_ids if item_id in held))
         )
         if not benchmarks:
-            raise ValueError(f"the eval split of the imported tasks holds no task of the collection {name!r}")
+            raise MissingEvaluationTasksError(
+                f"the eval split of the imported tasks holds no task of the collection {name!r}"
+            )
         return EvaluationCollection(name, stored.average, benchmarks)
 
     def item_harness(
@@ -677,7 +683,7 @@ class EvaluationAdmission:
         )
         unknown = sorted(set(requested) - held.keys())
         if unknown:
-            raise ValueError(f"{source} holds no tasks {unknown}")
+            raise MissingEvaluationTasksError(f"{source} holds no tasks {unknown}")
         if settings.collection is None:
             collection = None
             names = requested or tuple(held)
@@ -686,7 +692,7 @@ class EvaluationAdmission:
             collection_names = collection.task_names()
             names = tuple(name for name in held if name in collection_names)
         if not names:
-            raise ValueError(f"{source} holds no task to evaluate on")
+            raise MissingEvaluationTasksError(f"{source} holds no task to evaluate on")
         if expected_inputs_digest is not None:
             actual = inputs_digest({name: held[name] for name in names}, collection)
             if actual != expected_inputs_digest:

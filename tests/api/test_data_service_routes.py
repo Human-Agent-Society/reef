@@ -7,6 +7,7 @@ import asyncio
 import gzip
 import io
 import json
+import os
 import tarfile
 import time
 from pathlib import Path
@@ -427,6 +428,34 @@ def test_an_artifacts_files_list_and_download_and_the_jobs_of_a_scenario_read_fr
         assert (await client.get("/reef/scenarios/nothing/jobs", headers=AUTH)).status == 404
 
     served(dispatcher, check)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+def test_download_retains_the_checkout_until_aiohttp_opens_the_file(tmp_path, monkeypatch):
+    from reef.artifact.git_lfs_cache import pin_checkout
+
+    entry = tmp_path / ("a" * 40)
+    entry.mkdir()
+    (entry / "model").write_bytes(b"weights")
+    monkeypatch.setattr("reef.control.operations.scenario_files.artifact_directory", lambda *args: pin_checkout(entry))
+    prepare = web.FileResponse.prepare
+
+    async def delayed(response, request):
+        # Between returning the response and opening the download, other readers evict cold snapshots.
+        await asyncio.sleep(0)
+        for revision in ("b", "c"):
+            newer = tmp_path / (revision * 40)
+            newer.mkdir()
+            pin_checkout(newer)
+        return await prepare(response, request)
+
+    monkeypatch.setattr(web.FileResponse, "prepare", delayed)
+
+    async def check(client: TestClient) -> None:
+        response = await client.get("/reef/scenarios/s/artifacts/id/files?path=model", headers=AUTH)
+        assert response.status == 200 and await response.read() == b"weights"
+
+    served(dispatcher_for(tmp_path, live=upload_live()), check)
 
 
 def test_a_base_root_lists_and_downloads_its_base_file(tmp_path: Path) -> None:
