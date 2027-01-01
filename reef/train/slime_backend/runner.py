@@ -963,6 +963,9 @@ class SlimeJobRunner(SlimeJobs):
                 # checkpoints under the ``best_reward`` retention policy.
                 raw_reward = rollout_metrics.get("rollout/raw_reward")
                 reported = raw_reward if raw_reward is not None else rollout_metrics.get("rollout/rewards")
+                if task_reward is None:
+                    # Keep the full-batch diagnostic. Older workers only report that mean.
+                    reported = rollout_metrics.get("rollout/trained_reward", reported)
                 reward = None if reported is None else float(reported)
                 protected = set() if self.loaded_rollout_id is None else {self.loaded_rollout_id}
                 with self.storage.admit(rollout_id=rollout_id, active_rollouts=protected) as storage_plan:

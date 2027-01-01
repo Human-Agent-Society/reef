@@ -589,6 +589,8 @@ def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: l
         "num_microbatches": [1],
         "global_batch_sizes": [2],
         "raw_reward": [0.0] * raw_reward_count,
+        "partition": [0],
+        "rollout_ids": [10],
     }
     base = module.ReefMegatronTrainRayActor.__mro__[1]
     monkeypatch.setattr(base, "_get_rollout_data", lambda self, ref: dict(rank_data), raising=False)
@@ -599,7 +601,10 @@ def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: l
 
     def all_reduce(tensor, group):
         reduced_groups.append(group)
-        tensor += torch.tensor(other_rank)
+        # The second sample was assigned to the other rank. Any tail was dropped.
+        tensor += torch.tensor(
+            other_rank + [0, 0, 0, 1, int(any(other_rank_mask)), 11] + [0] * (3 * (raw_reward_count - 2))
+        )
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)

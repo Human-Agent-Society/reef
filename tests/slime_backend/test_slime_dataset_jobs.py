@@ -780,3 +780,101 @@ def test_native_rollouts_require_an_actor_only_and_whole_steps(prompts, repeats,
             algorithm.validate_backend_args(args)
     else:
         algorithm.validate_backend_args(args)
+
+
+@pytest.mark.integration
+def test_dataset_retention_scores_only_rollouts_that_train(tmp_path, dataset_args, monkeypatch):
+    pytest.importorskip("slime")
+    from slime.data.batch_builder import BatchBuilder
+    from slime.utils.types import Sample
+
+    from reef.train.slime_backend.reef_adapters.batches import rank_reward_rows, trained_reward_metrics
+
+    builder = BatchBuilder(
+        SimpleNamespace(
+            custom_reward_post_process_path=None,
+            custom_convert_samples_to_train_data_path=None,
+            reward_key=None,
+            advantage_estimator="grpo",
+            rewards_normalization=False,
+        )
+    )
+    reports = []
+    for removed in (0.0, 1.0):
+        # Two active segments of one rollout, one removed, one fully masked, a second live
+        # outcome and one sample that the custom plan drops. Ranks use different local order.
+        samples = [
+            Sample(
+                index=i,
+                rollout_id=rid,
+                tokens=[1, 2],
+                response_length=1,
+                reward=score,
+                remove_sample=i == 1,
+                loss_mask=[int(i != 3)],
+            )
+            for i, (rid, score) in enumerate([(5, 1.0), (7, removed), (5, 1.0), (9, removed), (6, 0.0), (8, removed)])
+        ]
+        data = builder.convert(samples)
+        ranks = []
+        for partition in ([3, 0, 4], [2, 1]):
+            rank = {
+                "raw_reward": data["raw_reward"],
+                "rollout_ids": [data["rollout_ids"][i] for i in partition],
+                "partition": partition,
+                "micro_batch_indices": [list(reversed(range(len(partition))))],
+            }
+            ranks.append(rank_reward_rows(rank, [sum(data["loss_masks"][i]) for i in partition]))
+        reduced = [sum(pair) for pair in zip(*ranks, strict=True)]
+        metrics = trained_reward_metrics(reduced, data["raw_reward"], 5)
+        assert metrics == {"rollout/trained_reward": 0.5, "rollout/trained_rollouts": 2}
+        reports.append({"rollout/raw_reward": sum(data["raw_reward"]) / len(samples), **metrics})
+    stack, _, _ = dataset_stack(tmp_path, rollouts_per_epoch=len(reports))
+    metrics_by_rollout = iter(reports)
+    monkeypatch.setattr(stack.group, "async_pop_metrics", lambda: [next(metrics_by_rollout)])
+    try:
+        stack.component.submit(dataset_job(stack, "job-0", save_interval=1))
+        status = finished(stack.component, "job-0")
+        assert status.state == "finished", status.error
+        assert [checkpoint.metrics["rollout/raw_reward"] for checkpoint in status.checkpoints] == [2 / 6, 5 / 6]
+        assert [read_json(stack.storage._record_path(i))["reward"] for i in range(2)] == [0.5, 0.5]
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
+def test_dataset_source_spans_multiple_epochs_and_rejects_invalid_counts(tmp_path, make_dataset_source):
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text('{"input":"a","label":"a"}\n{"input":"b","label":"b"}\n')
+    write_json(tmp_path / DATASET_FILE, {"job_id": "job-0", "path": str(prompts), "skip_rollouts": 0, "token": "a"})
+    source = make_dataset_source(tmp_path, rollout_batch_size=2)
+    for count in (-1, True, 0.5):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            source.get_samples(count)
+    assert source.get_samples(0) == []
+    groups = source.get_samples(7)
+    assert [group[0].label for group in groups] == list("abababa")
+    assert [sample.index for group in groups for sample in group] == list(range(14))
+    assert source.get_samples(1)[0][0].label == "b"
+
+
+@pytest.mark.property
+@given(st.lists(st.tuples(st.integers(0, 6), st.booleans(), st.booleans()), max_size=30))
+def test_reward_ignores_untrained_rows_and_segment_multiplicity(rows):
+    from reef.train.slime_backend.reef_adapters.batches import rank_reward_rows, trained_reward_metrics
+
+    # Ensure the generated step always has one active rollout. Give each rollout one distinct outcome.
+    samples = [(0, True, True), *rows]
+    selected = [i for i, (_, planned, _) in enumerate(samples) if planned]
+    rewards = [rid / 8 if active else -20.0 for rid, _, active in samples]
+    rank = {
+        "raw_reward": rewards,
+        "rollout_ids": [rid for rid, _, _ in samples],
+        "partition": list(range(len(samples))),
+        "micro_batch_indices": [selected[::2], selected[1::2]],
+    }
+    local = rank_reward_rows(rank, [int(active) for _, _, active in samples])
+    metrics = trained_reward_metrics(local, rewards, len(selected))
+    eligible = {rid for rid, planned, active in samples if planned and active}
+    assert metrics["rollout/trained_rollouts"] == len(eligible)
+    assert metrics["rollout/trained_reward"] == pytest.approx(sum(eligible) / (8 * len(eligible)))
