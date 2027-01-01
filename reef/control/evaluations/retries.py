@@ -174,7 +174,7 @@ def plan_rerun(
 
 
 class RolloutAdmission:
-    """Partition a RerunSelection for run_again and apply_admission.
+    """Partition a RerunSelection for the durable rerun plan.
 
     Each selected rollout occurs once, in waiting or runnable. The first selected rollout
     of each task missing a finished required template is its template source. Those tasks

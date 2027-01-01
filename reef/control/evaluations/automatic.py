@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
 from reef.control.evaluations.admission import EvaluationAdmission, MissingEvaluationTasksError, ModelNotReadyError
+from reef.control.evaluations.reruns import PENDING_RERUNS, RELEASED_AUTOMATIC, AutomaticOwnership
 from reef.core.errors import RequestStatusError, ServiceUnavailableError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
@@ -29,7 +30,6 @@ logger = logging.getLogger(__name__)
 
 #: The wait before a new artifact whose scenario has not loaded its model yet is tried again, in seconds.
 MODEL_RETRY_SECONDS = 10.0
-RELEASED_AUTOMATIC = "released-automatic-evaluations"
 
 
 class NewArtifacts(CommitObserver):
@@ -64,30 +64,21 @@ class NewArtifacts(CommitObserver):
         self.queue.put(None)
 
 
-class AutomaticEvaluations:
+class AutomaticEvaluations(AutomaticOwnership):
     """Evaluates each new artifact with its scenario's settings, cancels superseded automatic evaluations, and
     finishes queue cleanup for those cancels.
 
     The EvaluationAdmission in admission accepts new evaluations. Its ScenarioAccess, stored as access,
     supplies the settings store and locks the scenario during catalog reads.
 
-    Values: ``automatic_lock`` guards the three maps that follow. Each map's keys are ``(scenario, component)``, and
-    its values are sets of evaluation IDs. ``automatic_evaluations`` holds the automatic evaluations that may still
-    run. ``pending_cancel_cleanup`` holds the cancelled ones whose queue items may still need a cancel.
-    ``unresolved_cancels`` holds the ones whose cancel failed and whose state Reef could not read afterwards. A key
-    can map to an empty set.
-
-    Purpose: ``ArtifactEvaluations`` runs ``read_new_artifacts`` on its reader thread, and calls
-    ``release_automatic_ownership`` when an operator resumes or retries an evaluation.
+    Purpose: ``ArtifactEvaluations`` runs ``read_new_artifacts`` on its reader thread. Rerun settlement
+    releases automatic ownership when an operator resumes or retries an evaluation.
     """
 
     def __init__(self, admission: EvaluationAdmission) -> None:
+        super().__init__()
         self.admission = admission
         self.access = admission.access
-        self.automatic_lock = threading.Lock()
-        self.automatic_evaluations: dict[tuple[str, str], set[str]] = {}
-        self.pending_cancel_cleanup: dict[tuple[str, str], set[str]] = {}
-        self.unresolved_cancels: dict[tuple[str, str], set[str]] = {}
 
     def pending(self, scenario: str) -> list[NewArtifact]:
         """Read one journal without loading its scenario. A damaged entry cannot hide later entries."""
@@ -398,17 +389,6 @@ class AutomaticEvaluations:
                         self.automatic_evaluations.pop(key, None)
         return pending_cleanup, cleaned_up
 
-    def release_automatic_ownership(self, scenario: str, component: str, evaluation_id: str) -> None:
-        """Drop ``evaluation_id`` from automatic tracking once an operator explicitly resumes or retries it."""
-        key = (scenario, component)
-        with self.automatic_lock:
-            for mapping in (self.automatic_evaluations, self.pending_cancel_cleanup, self.unresolved_cancels):
-                entries = mapping.get(key)
-                if entries is not None:
-                    entries.discard(evaluation_id)
-                    if not entries:
-                        mapping.pop(key, None)
-
     def supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
         """Cancel older queued or running automatic evaluations of the same component."""
         _, component = accepted.request.evaluated_artifact()
@@ -467,6 +447,9 @@ class AutomaticEvaluations:
                     if candidate.recipe_call is not None or candidate.request.component != component:
                         continue
                     if candidate.created_at > accepted.created_at:
+                        continue
+                    # Even an in-memory store records an operator's plan before reopening a run.
+                    if current.store.states.open(PENDING_RERUNS).state_document(evaluation_id) is not None:
                         continue
                     if (
                         self.access.registry.storage.journals_automatic_evaluations

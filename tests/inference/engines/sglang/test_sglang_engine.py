@@ -11,6 +11,7 @@ import threading
 import types
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import contextmanager
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import combinations
@@ -18,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.inference.engines.sglang import engine as engine_module
@@ -33,10 +34,10 @@ from reef.inference.engines.sglang.plugin import (
 )
 
 
-@pytest.fixture
-def engine():
+@contextmanager
+def serving_engine(config):
     """Run the actor's HTTP client against a loopback SGLang protocol peer."""
-    actor = ReefSGLangEngine(SGLangSettings("model", 1, 1, 1), rank=0)
+    actor = ReefSGLangEngine(config, rank=0)
     actor.requests = []
     actor.accepts_update = True
     actor.disconnect = False
@@ -72,16 +73,10 @@ def engine():
             actor.http_session.close()
 
 
-@pytest.mark.unit
-def test_engine_extension_preserves_version_and_adapter_unload_requests(engine) -> None:
-    assert engine.set_runtime_load_id("deployment:2") == {"success": True}
-    assert engine.load_lora_adapter_from_disk("adapter", "/release/adapter") == {"success": True}
-    assert engine.unload_lora_adapter("adapter") == {"success": True}
-    assert engine.requests == [
-        ("update_weight_version", {"new_version": "deployment:2", "abort_all_requests": False}),
-        ("load_lora_adapter", {"lora_name": "adapter", "lora_path": "/release/adapter"}),
-        ("unload_lora_adapter", {"lora_name": "adapter"}),
-    ]
+@pytest.fixture
+def engine():
+    with serving_engine(SGLangSettings("model", 1, 1, 1)) as actor:
+        yield actor
 
 
 @pytest.mark.integration
@@ -295,6 +290,7 @@ def hook_registry_module() -> types.ModuleType:
         path = Path(directory, "srt", "plugins", "hook_registry.py")
         if path.is_file():
             spec = importlib.util.spec_from_file_location("sglang_hook_registry", path)
+            assert spec is not None and spec.loader is not None
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             return module
@@ -316,7 +312,7 @@ def hook_registry_module() -> types.ModuleType:
             return
 
     module = types.ModuleType("hook_registry")
-    module.HookRegistry, module.HookType = HookRegistry, HookType
+    vars(module).update(HookRegistry=HookRegistry, HookType=HookType)
     return module
 
 
@@ -413,7 +409,7 @@ def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             self.cache.clear()
             return True
 
-    contents = {
+    contents: dict[str, dict[str, object]] = {
         "runtime_context": {"get_serving": lambda: serving},
         "managers.scheduler_components": {},
         "managers.scheduler_components.weight_updater": {
@@ -445,8 +441,7 @@ def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
 
 
-@pytest.fixture
-def scheduler(monkeypatch: pytest.MonkeyPatch):
+def installed_scheduler(monkeypatch: pytest.MonkeyPatch):
     """An SGLang scheduler with its weight updater, after both parts of the plugin changed their classes."""
     sglang = sglang_classes(monkeypatch)
     install_runtime_load_id_updates()
@@ -454,6 +449,11 @@ def scheduler(monkeypatch: pytest.MonkeyPatch):
     # SGLang's ``load_plugins`` applies the hooks after it ran the plugin.
     sglang.HookRegistry.apply_hooks()
     return sglang.Scheduler()
+
+
+@pytest.fixture
+def scheduler(monkeypatch):
+    return installed_scheduler(monkeypatch)
 
 
 def pause(mode: str) -> SimpleNamespace:
@@ -512,7 +512,7 @@ def test_paused_updates_balance_exactly_one_session_per_weight_push(scheduler) -
         for release in (False, True):
             start = len(updater.calls)
             scheduler.pause_generation(pause("retract"))
-            expected = [("pause", "retract"), ("begin", "all")]
+            expected: list[tuple[str, str | None]] = [("pause", "retract"), ("begin", "all")]
             for _ in range(size):
                 version += 1
                 current = f"engine:{version}"
@@ -560,45 +560,42 @@ def test_hook_installation_is_atomic_for_every_incomplete_sglang_api(
                 assert dict(vars(hooked)) == before
 
 
-@pytest.mark.unit
-def test_weight_update_session_defers_to_the_caller_and_to_older_sglang(scheduler) -> None:
-    updater = scheduler.weight_updater
-    # A caller that opened its own session keeps it: SGLang refuses a second
-    # one, and closing someone else's would end it early.
-    assert updater.begin_weight_update(SimpleNamespace(selector="target")).success is True
-    with sglang_plugin._weight_update_session(updater):
-        pass
-    assert updater.calls == [("begin", "target")]
-    assert updater._session == "target"
-    # The same holds while generation is paused, and the resume leaves the caller's session open.
-    scheduler.pause_generation(pause("retract"))
-    assert updater.update_weights_from_distributed(update("engine:2")).success is True
-    scheduler.continue_generation(SimpleNamespace())
-    assert updater._session == "target"
-    assert updater.end_weight_update(SimpleNamespace()).success is True
-    updater.calls.clear()
-
-    # An SGLang predating the two-phase protocol has neither method.
-    with sglang_plugin._weight_update_session(object()):
-        pass
-
-    # A failing update still closes the session it opened.
-    with pytest.raises(RuntimeError, match="broadcast failed"), sglang_plugin._weight_update_session(updater):
-        raise RuntimeError("broadcast failed")
-    assert updater.calls == [("begin", "all"), ("end", None)]
-    assert updater._session is None
-
-
-@pytest.mark.unit
-def test_a_session_that_sglang_refused_to_open_does_not_end_the_callers_next_one(scheduler) -> None:
-    updater = scheduler.weight_updater
-    # SGLang refuses "all", which the plugin asks for, when the draft model takes no update.
-    updater.refused_selector = "all"
-    scheduler.pause_generation(pause("retract"))
-    assert updater.update_weights_from_distributed(update("engine:1")).success is False
-    assert updater.begin_weight_update(SimpleNamespace(selector="target")).success is True
-    scheduler.continue_generation(SimpleNamespace())
-    assert updater._session == "target"
+@pytest.mark.property
+@settings(deadline=None, max_examples=8)
+@given(st.lists(st.booleans(), min_size=1, max_size=6))
+@example([False, True])
+def test_a_refusal_cannot_transfer_ownership_of_the_next_session_even_after_recovery(tensors):
+    with pytest.MonkeyPatch.context() as patch:
+        scheduler = installed_scheduler(patch)
+        updater = scheduler.weight_updater
+        updater.refused_selector = "all"
+        scheduler.pause_generation(pause("retract"))
+        assert not updater.update_weights_from_distributed(update("engine:2")).success
+        assert updater._session is None and scheduler.serving.weight_version == "engine:1"
+        assert updater.begin_weight_update(SimpleNamespace(selector="target")).success
+        scheduler.continue_generation(SimpleNamespace())
+        assert updater._session == "target"
+        updater.calls.clear()
+        with sglang_plugin._weight_update_session(updater):
+            assert updater._session == "target"
+        assert not updater.calls
+        scheduler.pause_generation(pause("retract"))
+        expected = [("pause", "retract")]
+        for version, tensor in enumerate(tensors, 2):
+            push = updater.update_weights_from_tensor if tensor else updater.update_weights_from_distributed
+            assert push(update(f"engine:{version}")).success
+            expected.append(("tensor" if tensor else "distributed", f"engine:{version}"))
+        scheduler.continue_generation(SimpleNamespace())
+        assert updater.calls == [*expected, ("continue", None)] and updater._session == "target"
+        assert updater.end_weight_update(SimpleNamespace()).success
+        updater.refused_selector = None
+        updater.calls.clear()
+        with pytest.raises(RuntimeError, match="broadcast failed"), sglang_plugin._weight_update_session(updater):
+            raise RuntimeError("broadcast failed")
+        assert updater.calls == [("begin", "all"), ("end", None)] and updater._session is None
+        assert updater.update_weights_from_distributed(update("engine:99")).success
+        assert updater.calls[-3:] == [("begin", "all"), ("distributed", "engine:99"), ("end", None)]
+        assert updater._session is None and scheduler.serving.weight_version == "engine:99"
 
 
 @pytest.mark.property
@@ -616,85 +613,78 @@ def test_a_session_flag_of_an_earlier_sglang_also_marks_the_callers_session(sche
     assert updater._session is None
 
 
-@pytest.mark.unit
-def test_colocated_retract_queue_is_idle_only_for_paused_gpu_operations(scheduler) -> None:
-    suspended = scheduler.waiting_queue = [object(), object()]
-
-    scheduler.pause_generation(pause("in_place"))
-    assert scheduler.is_fully_idle() is False
-
-    scheduler.pause_generation(pause("retract"))
-    assert scheduler.is_fully_idle(ignore_waiting=False) is True
-    assert scheduler.idle_checks[-1] == (False, True)
-    assert scheduler.waiting_queue is suspended
-    # A health check asks SGLang what its caller asked, by name and by position.
-    assert scheduler.is_fully_idle(for_health_check=True) is False
-    assert scheduler.is_fully_idle(True, False) is False
-    assert scheduler.idle_checks[-2:] == [(True, False), (True, False)]
-
-    scheduler.continue_generation(SimpleNamespace())
-    assert scheduler.is_fully_idle() is False
-
-    scheduler.pause_error = True
-    with pytest.raises(RuntimeError, match="pause failed"):
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(waiting=st.integers(0, 6), pending=st.integers(0, 6), legacy=st.booleans())
+@example(waiting=2, pending=0, legacy=False)
+@example(waiting=0, pending=1, legacy=True)
+def test_retraction_preserves_both_queues_across_gpu_activity_and_failed_idle_checks(waiting, pending, legacy):
+    with pytest.MonkeyPatch.context() as patch:
+        scheduler = installed_scheduler(patch)
+        if legacy:
+            del scheduler.weight_updater
+        suspended = scheduler.waiting_queue = [object() for _ in range(waiting)]
+        requests = scheduler.grammar_manager.grammar_queue = [
+            SimpleNamespace(grammar=Future()) for _ in range(pending)
+        ]
+        original = suspended.copy(), requests.copy()
+        idle = not (pending or waiting)
+        scheduler.pause_generation(pause("in_place"))
+        assert scheduler.is_fully_idle() is idle and scheduler.flush_cache() is idle
+        scheduler.cache["prefix"] = "kv"
         scheduler.pause_generation(pause("retract"))
-    assert scheduler.is_fully_idle() is False
-
-    scheduler.pause_error = False
-    scheduler.pause_generation(pause("retract"))
-    scheduler.gpu_busy = True
-    assert scheduler.is_fully_idle() is False
-    assert scheduler.waiting_queue is suspended
-
-
-@pytest.mark.unit
-def test_retract_flush_preserves_pending_grammar_and_gpu_guards(scheduler) -> None:
-    # An SGLang whose scheduler has no weight updater pauses and flushes in the same way.
-    del scheduler.weight_updater
-    request = SimpleNamespace(grammar=Future())
-    queue = scheduler.grammar_manager.grammar_queue = [request]
-    scheduler.pause_generation(pause("in_place"))
-    assert scheduler.flush_cache() is False
-    scheduler.pause_generation(pause("retract"))
-    scheduler.gpu_busy = True
-    assert scheduler.flush_cache() is False
-    assert scheduler.cache
-    scheduler.gpu_busy = False
-    assert scheduler.flush_cache() is True
-    assert not scheduler.cache
-    assert scheduler.grammar_manager.grammar_queue is queue
-    assert not request.grammar.done()
-
-    scheduler.idle_error = True
-    with pytest.raises(RuntimeError, match="idle check failed"):
-        scheduler.is_fully_idle()
-    assert scheduler.grammar_manager.grammar_queue is queue
-    scheduler.idle_error = False
-    scheduler.continue_generation(SimpleNamespace())
-    assert scheduler.is_fully_idle() is False
-    assert queue == [request]
-    request.grammar.set_result("compiled grammar")
-    assert request.grammar.result() == "compiled grammar"
+        assert scheduler.is_fully_idle(ignore_waiting=False)
+        assert scheduler.idle_checks[-1] == (False, True)
+        assert scheduler.is_fully_idle(for_health_check=True) is (not waiting)
+        assert scheduler.is_fully_idle(True, False) is (not waiting)
+        assert scheduler.idle_checks[-2:] == [(True, False), (True, False)]
+        scheduler.gpu_busy = True
+        assert not scheduler.is_fully_idle() and not scheduler.flush_cache() and scheduler.cache
+        scheduler.gpu_busy = False
+        assert scheduler.flush_cache() and not scheduler.cache
+        scheduler.idle_error = True
+        with pytest.raises(RuntimeError, match="idle check failed"):
+            scheduler.is_fully_idle()
+        scheduler.idle_error = False
+        assert scheduler.grammar_manager.grammar_queue is requests and scheduler.waiting_queue is suspended
+        scheduler.continue_generation(SimpleNamespace())
+        assert scheduler.is_fully_idle() is idle
+        scheduler.pause_error = True
+        with pytest.raises(RuntimeError, match="pause failed"):
+            scheduler.pause_generation(pause("retract"))
+        assert scheduler.is_fully_idle() is idle
+        assert (suspended, requests) == original
+        for request in requests:
+            assert not request.grammar.done()
+            request.grammar.set_result("compiled grammar")
+            assert request.grammar.result() == "compiled grammar"
 
 
 # Fixes: 85a14def0
-@pytest.mark.unit
-@given(st.lists(st.text("abc0123456789", min_size=1, max_size=8), min_size=1, max_size=5), st.booleans())
-def test_disk_adapter_loads_need_no_distributed_request_schema(names, dashed):
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(
+    st.lists(
+        st.tuples(st.text("abc0123456789", min_size=1, max_size=8), st.text("abc0123456789", min_size=1, max_size=8)),
+        min_size=1,
+        max_size=5,
+    ),
+    st.booleans(),
+)
+@example([("adapter", "adapter")], True)
+def test_disk_adapters_load_and_unload_by_wire_name_without_the_distributed_schema(names, dashed):
     option = "enable-lora" if dashed else "enable_lora"
     config = SGLangSettings("model", 1, 1, 1, options={option: True})
-    assert config.options["enable_lora"] is True
-    assert config.options["disable_radix_cache"] is True
-    calls = []
-    with pytest.MonkeyPatch.context() as changes:
+    assert config.options["enable_lora"] is True and config.options["disable_radix_cache"] is True
+    with pytest.MonkeyPatch.context() as changes, serving_engine(config) as actor:
         changes.setitem(sys.modules, "sglang.srt.managers.io_struct", types.ModuleType("io_struct"))
-        actor = ReefSGLangEngine(config, rank=0)
-        changes.setattr(actor, "_make_request", lambda endpoint, body: calls.append((endpoint, body)))
-        try:
-            for i, name in enumerate(names):
-                actor.load_lora_adapter_from_disk(name, f"/release/{i}")
-        finally:
-            actor.http_session.close()
-    assert calls == [
-        ("load_lora_adapter", {"lora_name": name, "lora_path": f"/release/{i}"}) for i, name in enumerate(names)
-    ]
+        assert actor.set_runtime_load_id("deployment:2") == {"success": True}
+        expected = [("update_weight_version", {"new_version": "deployment:2", "abort_all_requests": False})]
+        for name, folder in names:
+            path = f"/release/{folder}"
+            assert actor.load_lora_adapter_from_disk(name, path) == {"success": True}
+            expected.append(("load_lora_adapter", {"lora_name": name, "lora_path": path}))
+        for name, _ in reversed(names):
+            assert actor.unload_lora_adapter(name) == {"success": True}
+            expected.append(("unload_lora_adapter", {"lora_name": name}))
+        assert actor.requests == expected

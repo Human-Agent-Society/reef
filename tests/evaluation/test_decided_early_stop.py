@@ -217,7 +217,8 @@ def make_harness_eval(
         sandbox="docker",
         **{"stop_when_decided": True, **request_options},
     )
-    store = SQLiteScenarioDatabase().evaluation_store()
+    database = SQLiteScenarioDatabase()
+    store = database.evaluation_store()
     store.create(
         evaluation_id=evaluation_id,
         owner="owner-1",
@@ -229,7 +230,7 @@ def make_harness_eval(
     scenario = SimpleNamespace(
         name="s1",
         activation_rule=EvaluatedActivation(min_mean_score=min_mean_score, min_scored_share=min_scored_share),
-        store=SimpleNamespace(evaluations=store),
+        store=SimpleNamespace(evaluations=store, states=database.state_storage()),
     )
     for index in range(queued_count):
         queue.append(first_rollout_work(evaluation_id, index))
