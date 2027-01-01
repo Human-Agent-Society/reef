@@ -485,11 +485,11 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     names.clear()
                 else:
                     yield from alternatives([[], iteration], names, local_imports)
-                exits = loop_exits.pop()
+                jumps = loop_exits.pop()
                 if not forever:
-                    names.update(exits.get("continue", set()))
+                    names.update(jumps.get("continue", set()))
                     yield from scan(node.orelse, names, local_imports)
-                names.update(exits.get("break", set()))
+                names.update(jumps.get("break", set()))
             elif isinstance(node, (ast.Break, ast.Continue)) and loop_exits:
                 # Leaving finally cancels a pending exception. Carry the bindings
                 # to the innermost loop exit, bypassing its else only for break.
