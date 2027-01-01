@@ -42,6 +42,13 @@
     "credentials": []
   },
   {
+    "operation": "data.post_sync",
+    "method": "POST",
+    "path": "/reef/namespaces/{owner}/data/sync",
+    "access": "manage",
+    "credentials": []
+  },
+  {
     "operation": "data.post_create_trajectories",
     "method": "POST",
     "path": "/reef/namespaces/{owner}/data/trajectories",

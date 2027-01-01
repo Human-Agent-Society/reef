@@ -92,13 +92,13 @@ def queue_section(queue: QueueContract) -> list[str]:
     lines.append(f"- **Added by:** {service_links(queue.producers)}")
     lines.append(f"- **Run by:** {service_links(queue.consumers)}")
     lines.append("")
-    for kind in queue.kinds:
-        lines.extend(kind_section(kind))
     if queue.metadata:
         lines.append("Metadata keys:")
         lines.append("")
         lines.extend(f"- ``{key}``: {text}" for key, text in queue.metadata.items())
         lines.append("")
+    for kind in queue.kinds:
+        lines.extend(kind_section(kind))
     return lines
 
 

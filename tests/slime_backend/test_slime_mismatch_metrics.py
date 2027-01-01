@@ -14,8 +14,6 @@ from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture(scope="module")
 def policy_functions(patched_slime):
@@ -67,11 +65,16 @@ def policy_functions(patched_slime):
 
 
 # Fixes: 0c0a9aff7, db334c2a9
+@pytest.mark.property
 @settings(max_examples=10, deadline=None)
-@given(gap=st.floats(min_value=0.0, max_value=3.0))
-@example(gap=math.log(4))
-@example(gap=1e-6)
-def test_mismatch_metrics_keep_the_policy_gradient_without_tis(policy_functions, gap):
+@given(
+    gap=st.floats(min_value=0.0, max_value=3.0),
+    active=st.sampled_from([[1, 0], [0, 1], [1, 1]]),
+    advantage=st.integers(-4, 4),
+)
+@example(gap=math.log(4), active=[1, 0], advantage=1)
+@example(gap=1e-6, active=[1, 0], advantage=1)
+def test_mismatch_metrics_keep_the_policy_gradient_without_tis(policy_functions, gap, active, advantage):
     """The reported gap is a measurement with no fixed tolerance. Diagnostics do not change the update."""
     readme = (Path(__file__).resolve().parents[2] / "docker/README.md").read_text()
     assert "train/train_rollout_logprob_abs_diff" in readme
@@ -82,7 +85,7 @@ def test_mismatch_metrics_keep_the_policy_gradient_without_tis(policy_functions,
     cases = [
         (tis_function, reducer_path, diagnostics, use_tis)
         for tis_function, reducer_path in (("icepop_function", None), ("reject_every_token", "reduce_with_masks"))
-        for diagnostics, use_tis in ((False, False), (True, False), (False, True))
+        for diagnostics, use_tis in ((False, False), (True, False), (False, True), (True, True))
     ]
     for tis_function, reducer_path, diagnostics, use_tis in cases:
         if use_tis and gap < 1.0:
@@ -105,23 +108,28 @@ def test_mismatch_metrics_keep_the_policy_gradient_without_tis(policy_functions,
             tis_clip=2.0,
         )
         batch = {
-            "advantages": [torch.ones(2)],
+            "advantages": [torch.full((2,), float(advantage))],
             "log_probs": [torch.full((2,), -torch.log(torch.tensor(2.0)))],
             "rollout_log_probs": [torch.full((2,), -math.log(2.0) - gap)],
             "response_lengths": [2],
             "total_lengths": [3],
             "unconcat_tokens": [torch.tensor([0, 0, 0])],
-            "loss_masks": [torch.tensor([1, 0])],
-            "rollout_mask_sums": [torch.tensor(1)],
+            "loss_masks": [torch.tensor(active)],
+            "rollout_mask_sums": [torch.tensor(sum(active))],
         }
         logits = torch.zeros((2, 2), requires_grad=True)
         reducer = namespace["get_sum_of_sample_mean"]([3], [2], batch["loss_masks"])
         loss, metrics = namespace["policy_loss_function"](args, batch, logits, reducer)
         loss.backward()
 
-        expected_gradient = torch.zeros((2, 2)) if use_tis else torch.tensor([[-0.5, 0.5], [0.0, 0.0]])
+        expected_gradient = (
+            torch.zeros((2, 2))
+            if use_tis
+            else advantage * torch.tensor(active)[:, None] * torch.tensor([-0.5, 0.5]) / sum(active)
+        )
         torch.testing.assert_close(logits.grad, expected_gradient)
-        assert loss.item() == pytest.approx(0 if use_tis else -1)
+        assert loss.item() == pytest.approx(0 if use_tis else -advantage)
+        assert batch["loss_masks"][0].tolist() == active
         if not use_tis:
             assert metrics["train_rollout_logprob_abs_diff"].item() == pytest.approx(gap, abs=2e-7)
         if diagnostics or use_tis:

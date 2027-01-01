@@ -19,12 +19,13 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
-from reef.core.activation import ActivationRule
+from reef.core.activation import MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.evaluation.selection import VersionScores
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from tests.support.coordination import memory_coordination
@@ -51,26 +52,32 @@ def opened(repository: ArtifactBackend, records: Path) -> Iterator[ScenarioRegis
         dispatcher.close()
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("settings", "rule", "effective"),
-    [
-        (ScenarioSettings(), AlwaysActivate, ALWAYS),
-        (ScenarioSettings(activation=NEVER), NeverActivate, NEVER),
-    ],
-)
-def test_the_rule_of_a_scenario(
-    tmp_path: Path, settings: ScenarioSettings, rule: type[ActivationRule], effective: dict[str, object]
-) -> None:
+@pytest.mark.integration
+def test_activation_choices_survive_restart_and_stay_local_to_each_scenario(tmp_path: Path) -> None:
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    with opened(repository, tmp_path / "records") as registry:
-        assert type(registry.activation_rule(settings)) is rule
-        assert dict(registry.effective_activation(settings)) == effective
-        # Stored settings count from the scenario's registration on, so it exists first.
-        registry.get_or_create("s")
-        registry.storage.write_settings("s", settings)
-    with opened(repository, tmp_path / "records") as registry:
-        assert type(registry.get_or_create("s").activation_rule) is rule
+    records = tmp_path / "records"
+    names = ("accept", "review")
+    # Two names share a repository and SQLite directory. Reversing one rule must never change its neighbor.
+    for enabled in ((True, False), (False, False), (False, True), (True, True)):
+        with opened(repository, records) as registry:
+            for name, auto in zip(names, enabled, strict=True):
+                settings = ScenarioSettings() if auto else ScenarioSettings(activation=NEVER)
+                assert type(registry.activation_rule(settings)) is (AlwaysActivate if auto else NeverActivate)
+                assert dict(registry.effective_activation(settings)) == (ALWAYS if auto else NEVER)
+                assert registry.get_or_create(name) is not None
+                registry.storage.write_settings(name, settings)
+        with opened(repository, records) as registry:
+            for name, auto in zip(names, enabled, strict=True):
+                # Creation defaults cannot replace the setting of an already registered scenario.
+                scenario = registry.get_or_create(name, activation=NEVER if auto else ALWAYS)
+                assert scenario is not None
+                rule = scenario.activation_rule
+                assert type(rule) is (AlwaysActivate if auto else NeverActivate)
+                for component in (None, "weights", "harness"):
+                    assert rule.activates(MadeArtifact(component)) is auto
+                for score in (0.0, 1.0):
+                    scores = RolloutScores.by_task(["task"], [RolloutScore(score)])
+                    assert rule.accepts(VersionScores(scores)) is auto
 
 
 def native_dispatcher(tmp_path: Path) -> tuple[Dispatcher, HarnessJobs]:
@@ -188,7 +195,9 @@ def test_a_stored_rule_that_reef_refuses_activates_nothing_until_a_person_sets_a
             assert (await settings())["effective_activation"] == ALWAYS
 
     try:
-        scenario = restarted.lifecycle.registry.get_or_create("agents")
+        loaded = restarted.lifecycle.registry.get_or_create("agents")
+        assert loaded is not None
+        scenario = loaded
         assert type(scenario.activation_rule) is NeverActivate
         run_step(scenario, jobs, "second")
         made = str(catalog(scenario)[0]["artifact_id"])

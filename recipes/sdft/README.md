@@ -155,7 +155,7 @@ The keys of `algorithm_options` that a reader changes. Each is the Slime flag `s
 | `teacher` | string | `self` | Who scores the student's response. `self` is SDFT's method: a copy of the weights that the training workers start with. |
 | `teacher-update-rate` | number, 0 to 1 | `0.01` | How far the self-teacher moves toward the student before it scores the samples of a job. `0` freezes it. |
 | `top-k` | integer | `0` | The token IDs of each position that the loss compares. `0` is SDFT's method: the whole vocabulary. |
-| `importance-sampling-cap` | number | `2.0` | The largest importance weight; `0` turns the weights off. The weight compares the trainer with the sampler when every sample records the sampler's log-probabilities, and with the job's start weights otherwise. |
+| `importance-sampling-cap` | number | `2.0` | The largest importance weight. `0` turns the weights off. Each row uses its recorded sampler log-probabilities when available. Only a row missing them uses the job's start weights. Score centering with importance sampling requires recorded values on every row. |
 | `skip-response-tokens` | integer | `0` | The first response tokens that the loss leaves out. With a value above 0, training refuses `calculate-per-token-loss`. |
 
 The self-teacher lives in the training workers. A job that continues the one before with the same parameters trains on

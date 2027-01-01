@@ -9,10 +9,10 @@ checks. The kernels are pinned in ``test_distill_parity.py``.
 from __future__ import annotations
 
 import ast
+from argparse import Namespace
 from dataclasses import dataclass, replace
 from itertools import product
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -81,58 +81,47 @@ def _payload(teacher_tokens: list[Any], sample_weight: Any = 1.0, **overrides: A
     return {"samples": [row], "rollout_ids": [0], "external_step_sizes": [1], "loss": "toydistill", **overrides}
 
 
-@pytest.mark.unit
-def test_flags_carry_the_family_prefix_and_land_on_args_under_distill_names(toy_family) -> None:
-    settings, remaining = toy_family.parse_driver_options(
-        [
-            "--toydistill-teacher=self",
-            "--toydistill-divergence=jsd",
-            "--toydistill-top-k=0",
-            "--toydistill-teacher-update-rate=0.02",
-            "--toydistill-importance-sampling-cap=2",
-            "--toydistill-skip-response-tokens=3",
-            "--toydistill-jsd-beta=0.3",
-            "--lr=1",
-        ]
-    )
-
+@pytest.mark.property
+@given(st.integers(1, 99), st.integers(0, 12), st.integers(1, 8))
+@example(30, 3, 2)
+def test_reordered_flags_overwrite_every_distillation_setting_and_preserve_other_arguments(beta, skipped, cap):
+    toy_family = resolve_loss_family(TOY)
+    options = [
+        "--toydistill-teacher=self",
+        "--toydistill-divergence=jsd",
+        "--toydistill-top-k=0",
+        "--toydistill-teacher-update-rate=0.02",
+        f"--toydistill-importance-sampling-cap={cap}",
+        f"--toydistill-skip-response-tokens={skipped}",
+        f"--toydistill-jsd-beta={beta / 100}",
+        "--lr=1",
+    ]
+    settings, remaining = toy_family.parse_driver_options(options)
+    assert toy_family.parse_driver_options(options[::-1]) == (settings, remaining)
     assert settings == ToySettings(
         teacher="self",
         divergence="jsd",
         top_k=0,
         teacher_update_rate=0.02,
-        importance_sampling_cap=2.0,
-        skip_response_tokens=3,
-        jsd_beta=0.3,
+        importance_sampling_cap=float(cap),
+        skip_response_tokens=skipped,
+        jsd_beta=beta / 100,
     )
     assert remaining == ["--lr=1"]
-    args = SimpleNamespace()
+    args = Namespace()
     toy_family.apply_driver_options(args, settings)
     assert args.loss_family == "toydistill"
-    assert settings_from_args(args) == DistillAlgorithmSettings(
-        teacher="self",
-        divergence="jsd",
-        top_k=0,
-        teacher_update_rate=0.02,
-        teacher_checkpoint="/models/teacher",
-        importance_sampling_cap=2.0,
-        skip_response_tokens=3,
-        jsd_beta=0.3,
-    )
-    assert settings_from_args(args).exact
+    stamped = settings_from_args(args)
+    assert stamped == DistillAlgorithmSettings(**vars(settings))
+    assert stamped.exact and stamped.teacher_checkpoint == "/models/teacher"
 
-    # The recipe's own defaults apply when the driver passes no flags.
-    defaults = SimpleNamespace()
-    toy_family.apply_driver_options(defaults, None)
-    assert settings_from_args(defaults) == DistillAlgorithmSettings(**vars(ToySettings()))
-    assert (defaults.distill_teacher, defaults.distill_divergence, defaults.distill_top_k) == (
-        "separate",
-        "reverse",
-        32,
-    )
+    # A later job reuses the driver's namespace but supplies no options.
+    toy_family.apply_driver_options(args, None)
+    assert settings_from_args(args) == DistillAlgorithmSettings(**vars(ToySettings()))
+    assert (args.distill_teacher, args.distill_divergence, args.distill_top_k) == ("separate", "reverse", 32)
     assert toy_family.bind(settings) is toy_family
     with pytest.raises(TypeError, match="ToySettings"):
-        toy_family.bind(SimpleNamespace())
+        toy_family.bind(Namespace())
 
 
 @pytest.mark.integration
@@ -161,7 +150,7 @@ def test_flags_carry_the_family_prefix_and_land_on_args_under_distill_names(toy_
     ],
 )
 def test_worker_rejects_a_corrupted_driver_setting(toy_family, name: str, value: Any) -> None:
-    args = SimpleNamespace()
+    args = Namespace()
     toy_family.apply_driver_options(args, ToySettings())
     pristine = settings_from_args(args)
     assert pristine == DistillAlgorithmSettings(**vars(ToySettings()))
@@ -188,7 +177,7 @@ def test_distillation_requires_one_step_and_trainer_probabilities_after_driver_p
     for loss, use_rollout, steps in product(
         ("custom_loss", "policy_loss", "sft_loss"), (False, True), (None, 1, 2, 4)
     ):
-        args = SimpleNamespace(loss_type=loss, use_rollout_logprobs=use_rollout, num_steps_per_rollout=steps)
+        args = Namespace(loss_type=loss, use_rollout_logprobs=use_rollout, num_steps_per_rollout=steps)
         toy_family.apply_driver_options(args, None)
         if loss != "custom_loss":
             error = "loss-type custom_loss"
@@ -206,7 +195,7 @@ def test_distillation_requires_one_step_and_trainer_probabilities_after_driver_p
 @pytest.mark.property
 def test_selecting_the_support_with_the_student_needs_zero_dropout(toy_family):
     for source, top_k, attention, hidden in product(("student", "teacher"), (0, 1, 8), (0.0, 0.1), (0.0, 0.1)):
-        args = SimpleNamespace(
+        args = Namespace(
             loss_type="custom_loss",
             use_rollout_logprobs=False,
             num_steps_per_rollout=1,
@@ -221,34 +210,8 @@ def test_selecting_the_support_with_the_student_needs_zero_dropout(toy_family):
             toy_family.validate_backend_args(args)
 
 
-@pytest.mark.unit
-def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) -> None:
-    sample = _sample()
-
-    row = toy_family.shape_sample_row(sample)
-
-    expected = [source_record_id(sample), STUDENT_TOKENS, STUDENT_LOSS_MASK, STUDENT_LOG_PROBS, 0.0, TEACHER_TOKENS]
-    # A sample without a weight of its own carries 1; a recipe's weight rides along.
-    assert row == [*expected, 1.0]
-    assert toy_family.shape_sample_row(sample.with_training(distill_sample_weight=0))[6] == 0.0
-    data = to_slime_rollout_data(_payload(TEACHER_TOKENS, sample_weight=0.5), resolve_loss_family(TOY))
-    assert data["loss"] == "toydistill"
-    assert data["tokens"] == [STUDENT_TOKENS]
-    assert data["response_lengths"] == [3]
-    assert data["rollout_log_probs"] == [STUDENT_LOG_PROBS]
-    assert data["teacher_tokens"] == [TEACHER_TOKENS]
-    assert data["distill_sample_weights"] == [0.5]
-    assert toy_family.rollout_data_keys[:2] == ("teacher_tokens", "distill_sample_weights")
-    assert "rollout_log_probs" not in toy_family.external_batch_keys
-    assert set(toy_family.external_batch_keys) >= {
-        "distill_sample_weights",
-        "distill_teacher_log_probs",
-    }
-    assert set(toy_family.rollout_log_skip_keys) >= {"teacher_tokens", "distill_teacher_topk_ids"}
-
-
 @pytest.mark.property
-def test_distillation_uses_trainer_probabilities_if_any_row_is_missing(toy_family):
+def test_distillation_keeps_partial_sampler_values_only_in_its_own_columns(toy_family):
     for count in range(1, 5):
         for recorded in product((False, True), repeat=count):
             rows = []
@@ -266,6 +229,30 @@ def test_distillation_uses_trainer_probabilities_if_any_row_is_missing(toy_famil
                 assert data["rollout_log_probs"] == [STUDENT_LOG_PROBS] * count
             else:
                 assert "rollout_log_probs" not in data
+            if any(recorded) and not all(recorded):
+                assert data["distill_sampler_present"] == list(recorded)
+                assert data["distill_sampler_log_probs"] == [
+                    STUDENT_LOG_PROBS if present else [0.0] * 3 for present in recorded
+                ]
+            else:
+                assert "distill_sampler_present" not in data and "distill_sampler_log_probs" not in data
+
+
+@pytest.mark.property
+def test_mixed_distillation_requires_finite_sampler_values_for_the_full_response(toy_family):
+    row = toy_family.shape_sample_row(_sample())
+    malformed = [[0.0] * count for count in (1, 2, 4)]
+    for index in range(3):
+        for invalid in (float("inf"), float("-inf"), float("nan")):
+            values = [0.0, -0.5, -1.0]
+            values[index] = invalid
+            malformed.append(values)
+    for values in malformed:
+        for index in (0, 1):
+            rows = [[*row[:3], values if i == index else [], *row[4:]] for i in (0, 1)]
+            payload = _payload(TEACHER_TOKENS, samples=rows, rollout_ids=[0, 1], external_step_sizes=[2])
+            with pytest.raises(ValueError, match=f"sample {index}"):
+                to_slime_rollout_data(payload, toy_family)
 
 
 @pytest.mark.property
@@ -304,8 +291,8 @@ def test_the_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_respo
         to_slime_rollout_data(_payload(TEACHER_TOKENS, advantages=[1.0]), resolve_loss_family(TOY))
 
 
-@pytest.mark.unit
-def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
+@pytest.mark.integration
+def test_the_base_never_registers_a_family_or_imports_adapters_even_on_cold_start() -> None:
     # The base is backend machinery: recipes build their families on it,
     # and it stays family-blind toward reef_adapters like the rest of the backend contract.
     package = Path(__file__).resolve().parents[2] / "reef" / "train" / "slime_backend" / "objectives" / "distill"
@@ -322,12 +309,30 @@ def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
     with pytest.raises(Exception, match="unsupported Slime loss family 'distill'"):
         resolve_loss_family("distill")
 
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys\n"
+                "from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithmSettings\n"
+                "assert DistillAlgorithmSettings\n"
+                "assert not any('reef_adapters' in key for key in sys.modules)\n"
+                "assert not {'torch','slime','ray'} & sys.modules.keys()\n"
+            ),
+        ],
+        check=True,
+    )
+
 
 @pytest.mark.property
 def test_distillation_rejects_per_token_loss_with_skipped_response_tokens():
     algorithm = ToyAlgorithm()
     for per_token, skip in product((True, False), (0, 1, 2, 8)):
-        args = SimpleNamespace(num_steps_per_rollout=1, calculate_per_token_loss=per_token)
+        args = Namespace(num_steps_per_rollout=1, calculate_per_token_loss=per_token)
         algorithm.apply_driver_options(args, ToySettings(skip_response_tokens=skip))
         if per_token and skip:
             with pytest.raises(RuntimeError, match="cannot combine per-token loss with skipped response tokens"):
@@ -337,24 +342,51 @@ def test_distillation_rejects_per_token_loss_with_skipped_response_tokens():
 
 
 # Fixes: 5dee0a19e
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.lists(st.one_of(st.none(), st.integers(1, 100)), min_size=1, max_size=8), st.integers(0, 2))
 @example([7, 20], 0)
+@example([1, 2, 3], 0)
 @example([7, None], 1)
 def test_distillation_accepts_only_complete_sampler_rows_and_full_token_denominators(scores, skipped):
     payload = _payload(TEACHER_TOKENS)
-    [row] = payload["samples"]
+    algorithm = resolve_loss_family(TOY)
+    sample = _sample()
+    row = algorithm.shape_sample_row(sample)
+    assert (
+        row
+        == payload["samples"][0]
+        == [source_record_id(sample), STUDENT_TOKENS, STUDENT_LOSS_MASK, STUDENT_LOG_PROBS, 0.0, TEACHER_TOKENS, 1.0]
+    )
+    assert algorithm.shape_sample_row(sample.with_training(distill_sample_weight=0))[6] == 0.0
+
+    weights = [(i + 1) / 2 for i in range(len(scores))]
     samples = [
-        [f"i{i}", *row[1:3], [] if score is None else [-score / 100] * 3, *row[4:]] for i, score in enumerate(scores)
+        [f"i{i}", *row[1:3], [] if score is None else [-score / 100] * 3, *row[4:6], weights[i]]
+        for i, score in enumerate(scores)
     ]
     payload.update(samples=samples, rollout_ids=list(range(len(scores))), external_step_sizes=[len(scores)])
-    algorithm = resolve_loss_family(TOY)
     data = to_slime_rollout_data(payload, algorithm)
+    assert data["loss"] == "toydistill" and data["response_lengths"] == [3] * len(scores)
+    assert data["tokens"] == [STUDENT_TOKENS] * len(scores)
+    assert data["teacher_tokens"] == [TEACHER_TOKENS] * len(scores)
+    assert data["distill_sample_weights"] == weights
+    assert algorithm.rollout_data_keys[:2] == ("teacher_tokens", "distill_sample_weights")
+    assert "rollout_log_probs" not in algorithm.external_batch_keys
+    assert set(algorithm.external_batch_keys) >= {
+        "distill_sample_weights",
+        "distill_teacher_log_probs",
+    }
+    assert set(algorithm.rollout_log_skip_keys) >= {"teacher_tokens", "distill_teacher_topk_ids"}
     if None in scores:
         assert "rollout_log_probs" not in data
     else:
         assert data["rollout_log_probs"] == [sample[3] for sample in samples]
-    args = SimpleNamespace(num_steps_per_rollout=1, calculate_per_token_loss=True)
+    # Repair every missing score and reverse the wire order before a second dispatch.
+    repaired = [[s[0], s[1], s[2], s[3] or STUDENT_LOG_PROBS, *s[4:]] for s in reversed(samples)]
+    fixed = to_slime_rollout_data({**payload, "samples": repaired}, algorithm)
+    assert fixed["rollout_log_probs"] == [s[3] for s in repaired]
+    assert fixed["distill_sample_weights"] == weights[::-1]
+    args = Namespace(num_steps_per_rollout=1, calculate_per_token_loss=True)
     algorithm.apply_driver_options(args, ToySettings(skip_response_tokens=skipped))
     if skipped:
         with pytest.raises(RuntimeError, match="cannot combine per-token loss with skipped response tokens"):

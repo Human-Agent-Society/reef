@@ -24,7 +24,7 @@ from reef.core.trajectory.atif_calls import (
 )
 from reef.core.trajectory.payloads import patch_of, patched
 from reef.core.trajectory.rendering import normalize_tool_call
-from reef.protocol.base import canonical_json
+from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.images import has_image_content
 from tests.support.conversations import conversation
@@ -180,7 +180,8 @@ def test_tool_arguments_that_cannot_be_read_or_written_stay_as_their_text(argume
     trajectory = make_trajectory([record]).trajectory
     assert trajectory["steps"][-1]["tool_calls"][0]["arguments"] == {"raw_arguments": arguments}
     canonical_json(trajectory).encode()
-    assert provider_payload(atif_call(payload)) == payload
+    call = atif_call(payload)
+    assert call is not None and provider_payload(call) == payload
     assert normalize_tool_call(tool_call)["function"]["arguments"] == {}
 
 
@@ -201,7 +202,8 @@ def test_openai_chat_elements_tolerates_malformed_tool_calls_and_function(messag
     record = AgentRecord("r", "s", RequestType.INFERENCE, payload, 1.0, artifact_id="a1")
     trajectory = make_trajectory([record]).trajectory
     canonical_json(trajectory).encode()
-    assert provider_payload(atif_call(payload)) == payload
+    call = atif_call(payload)
+    assert call is not None and provider_payload(call) == payload
 
 
 def test_fallback_record_is_distinguishable_from_an_empty_reply() -> None:
@@ -374,7 +376,7 @@ def test_a_payload_without_a_message_list_has_no_atif_call() -> None:
 
 def test_patches_restore_json_exactly_after_storage_without_editing_the_input() -> None:
     # Include values equal in Python but distinct on the wire, and keys that also name patch operations.
-    values = [None, False, 0, True, 1, 1.0, "二", [], [1, 2], [1, 2, 3], {}, {"-": True}, {"=": None}]
+    values: list[JsonValue] = [None, False, 0, True, 1, 1.0, "二", [], [1, 2], [1, 2, 3], {}, {"-": True}, {"=": None}]
     values.extend([{"a": 1, "b": [1, {"c": value}]} for value in values])
     values.append({"a": 1, "b": [1, {"c": 2}], "d": True})
     for original, rendered in product(values, repeat=2):
@@ -527,7 +529,7 @@ def test_a_chat_reply_gives_its_reasoning_field_as_the_reasoning_of_its_step() -
 @pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
 def test_a_trajectory_holds_once_a_reply_that_the_agent_resends_with_its_reasoning(field: str) -> None:
     question = {"role": "user", "content": "Read"}
-    first = {
+    first: dict[str, object] = {
         "messages": [question],
         "response": {
             "choices": [
@@ -535,7 +537,7 @@ def test_a_trajectory_holds_once_a_reply_that_the_agent_resends_with_its_reasoni
             ]
         },
     }
-    second = {
+    second: dict[str, object] = {
         "messages": [
             question,
             # An agent sends the reasoning back as ``reasoning_content``, whichever field the engine wrote.
@@ -754,7 +756,7 @@ def test_a_trajectory_holds_once_each_item_of_a_responses_reply_that_the_agent_r
         {"type": "custom_tool_call", "call_id": "c2", "name": "apply_patch", "input": "*** Begin Patch"},
     ]
     done = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}]
-    payloads = (
+    payloads: tuple[dict[str, object], ...] = (
         {"input": [question], "response": {"object": "response", "status": "completed", "output": output}},
         {"input": [question, *output], "response": {"object": "response", "status": "completed", "output": done}},
     )
@@ -1012,19 +1014,28 @@ def test_a_trajectory_checks_the_shape_of_each_message_once(monkeypatch: pytest.
     assert len(checked) == 12 + 4
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     names=st.sampled_from([("instructions",), ("system",), ("system", "instructions")]),
     parts=st.lists(st.text(max_size=10), max_size=3),
 )
 @example(names=("instructions",), parts=["Stable"])
-def test_billing_normalization_preserves_the_raw_provider_fields(names, parts):
-    blocks = [{"type": "text", "text": text} for text in ("x-anthropic-billing-header: one", *parts)]
+def test_billing_changes_stay_private_to_each_call_and_leave_the_shared_atif_steps_identical(names, parts):
+    blocks = [{"type": "text", "text": text} for text in parts]
     payload = {
         "messages": [{"role": "user", "content": "Read"}],
         "response": {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "OK"}]},
         **{name: blocks if i == 0 else "other" for i, name in enumerate(names)},
     }
-    call = atif_call(payload)
-    assert call is not None
-    assert provider_payload(call) == payload
+    clean = atif_call(payload)
+    assert clean is not None
+    for i, value in enumerate(("one", "two")):
+        system = blocks.copy()
+        system.insert(i, {"type": "text", "text": f"x-anthropic-billing-header: {value}"})
+        actual = {**payload, names[0]: system}
+        original = canonical_json(actual)
+        call = atif_call(actual)
+        assert call is not None and call.shape == clean.shape
+        assert call.entries == clean.entries and call.reply == clean.reply
+        assert canonical_json(provider_payload(call)) == canonical_json(actual) == original
+    assert provider_payload(clean) == payload

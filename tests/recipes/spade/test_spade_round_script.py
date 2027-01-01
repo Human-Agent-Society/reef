@@ -10,6 +10,7 @@ import json
 import random
 import re
 import runpy
+import sys
 import threading
 import time
 import tomllib
@@ -75,10 +76,10 @@ def designer_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
     """``designer.py`` of the script."""
     monkeypatch.syspath_prepend(str(RECIPE / "src"))
     for name in ("designer", "experience"):
-        monkeypatch.delitem(importlib.sys.modules, name, raising=False)
+        monkeypatch.delitem(sys.modules, name, raising=False)
     yield importlib.import_module("designer")
     for name in ("designer", "experience"):
-        importlib.sys.modules.pop(name, None)
+        sys.modules.pop(name, None)
 
 
 # --------------------------------------------------------------------------------------------- the prompts and replies
@@ -116,7 +117,8 @@ def with_key(key: str, value: object) -> str:
 
 
 def with_file(section: str, path: str, text: object) -> str:
-    return reply(1, **{section: {**SOUND[section], path: text}})
+    changes: dict[str, Any] = {section: {**SOUND[section], path: text}}
+    return reply(1, **changes)
 
 
 def with_dockerfile(text: str) -> str:
@@ -199,23 +201,46 @@ REFUSED_REPLIES = {
 }
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(("text", "holds"), SOUND_REPLIES.values(), ids=SOUND_REPLIES)
-def test_a_sound_reply_becomes_a_harbor_task(
-    text: str, holds: dict[str, str], designer_module: ModuleType, tmp_path: Path
-) -> None:
-    files = designer_module.task_files(text)
-    assert files.items() >= holds.items()
-    path = designer_module.write_task(files, tmp_path, generation=3, index=7, skill="repair", difficulty="easy")
-    assert path.name == "harbor-00003-007-repair"
-    assert {name: (path / name).read_text(encoding="utf-8") for name in files} == files
-    assert tomllib.loads((path / "task.toml").read_text(encoding="utf-8")) == {
-        "version": "1.0",
-        "metadata": {"generation": 3, "step": 0, "index": 7, "skill": "repair", "difficulty": "easy"},
-        "agent": {"timeout_sec": 900},
-        "verifier": {"timeout_sec": 300, "user": "root"},
-        "environment": {"cpus": 1, "memory_mb": 2048, "storage_mb": 2048, "gpus": 0, "network_mode": "no-network"},
-    }
+@pytest.mark.integration
+def test_all_accepted_reply_forms_round_trip_through_harbor_and_keep_their_task_identity(
+    designer_module: ModuleType, tmp_path: Path
+):
+    from harbor.models.task.task import Task
+
+    for variant, (text, holds) in SOUND_REPLIES.items():
+        files = designer_module.task_files(text)
+        assert files.items() >= holds.items(), variant
+        root = tmp_path / variant
+        for generation, index, skill in ((3, 7, "repair"), (0, 0, None), (123, 99, "repair")):
+            path = designer_module.write_task(
+                files, root, generation=generation, index=index, skill=skill, difficulty="easy"
+            )
+            expected = f"harbor-{generation:05}-{index:03}" + (f"-{skill}" if skill else "")
+            assert path.name == expected
+            roundtrip = {
+                file.relative_to(path).as_posix(): file.read_text()
+                for file in path.rglob("*")
+                if file.is_file() and file.name != "task.toml"
+            }
+            assert roundtrip == files
+            assert designer_module.content_hash(roundtrip) == designer_module.content_hash(files)
+            assert Task(path).config.environment.cpus == 1
+            metadata = {"generation": generation, "step": 0, "index": index, "difficulty": "easy"}
+            if skill:
+                metadata["skill"] = skill
+            assert tomllib.loads((path / "task.toml").read_text(encoding="utf-8")) == {
+                "version": "1.0",
+                "metadata": metadata,
+                "agent": {"timeout_sec": 900},
+                "verifier": {"timeout_sec": 300, "user": "root"},
+                "environment": {
+                    "cpus": 1,
+                    "memory_mb": 2048,
+                    "storage_mb": 2048,
+                    "gpus": 0,
+                    "network_mode": "no-network",
+                },
+            }
 
 
 @pytest.mark.property
@@ -240,8 +265,10 @@ def test_two_tasks_with_one_content_hash_differ_only_in_the_hint(designer_module
         distinct.add(digest)
 
 
-@pytest.mark.unit
-def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: ModuleType) -> None:
+@pytest.mark.property
+def test_comments_and_continuations_cannot_supply_a_missing_instruction_but_a_repair_can(
+    designer_module: ModuleType,
+) -> None:
     def errors(dockerfile: str) -> str:
         with pytest.raises(designer_module.ReplyRefusedError) as refused:
             designer_module.task_files(with_dockerfile(dockerfile))
@@ -252,18 +279,35 @@ def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: Module
     assert "Dockerfile" in errors("FROM ubuntu:24.04\nRUN apt-get install tmux\n\\")
     assert "needs FROM" in errors("RUN apt-get install tmux \\\nFROM ubuntu:24.04\n")
 
+    for spaces in ("", " ", "   "):
+        for eol in ("\n", "\r\n"):
+            comment = f"FROM ubuntu:24.04{eol}{spaces}# RUN apt-get install tmux{eol}"
+            assert "does not install tmux" in errors(comment)
+            repaired = designer_module.task_files(with_dockerfile(comment + f"RUN apt-get install tmux{eol}"))
+            assert "RUN apt-get install tmux" in repaired["environment/Dockerfile"].splitlines()
 
-@pytest.mark.unit
-def test_the_block_of_a_reply_is_the_one_that_a_single_pattern_finds(designer_module: ModuleType) -> None:
+
+@pytest.mark.property
+def test_fence_scanning_agrees_with_the_reference_for_structured_and_random_fences(
+    designer_module: ModuleType,
+) -> None:
     # One pattern can find the block in one search, but its time grows with the square of the reply.
     block = re.compile(
         r"^[ \t]*```[^\n{]*(?:\r?\n)?[ \t]*(\{.*?\})[ \t]*(?:\r?\n)?[ \t]*```", re.DOTALL | re.MULTILINE
     )
     pieces = ("```", "```json", "{", "}", "\n", "\r\n", " ", "\t", "a", "`")
+    from itertools import chain, product
+
     draw = random.Random(7)
     found = 0
-    for _ in range(20_000):
-        text = "".join(draw.choices(pieces, k=draw.randrange(4, 16)))
+    samples = ("".join(draw.choices(pieces, k=draw.randrange(4, 16))) for _ in range(20_000))
+    structured = (
+        "".join((opening, sep, "{", payload, "}", sep, closing))
+        for opening, sep, payload, closing in product(
+            ("", "```", "```json"), ("", " ", "\n", "\r\n"), pieces, ("```", "")
+        )
+    )
+    for text in chain(samples, structured):
         expected = block.search(text)
         start = designer_module.BLOCK_START.search(text)
         end = None if start is None else designer_module.BLOCK_END.search(text, start.end())
@@ -296,14 +340,21 @@ HOSTILE_REPLIES = {
 }
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("text", HOSTILE_REPLIES.values(), ids=HOSTILE_REPLIES)
-def test_the_parse_of_a_long_reply_takes_little_time(text: str, designer_module: ModuleType) -> None:
-    began = time.process_time()
-    with contextlib.suppress(designer_module.ReplyRefusedError):
-        designer_module.task_files(text)
-    # Each takes less than a second of CPU. A parse in the square of the length takes minutes.
-    assert time.process_time() - began < 20
+@pytest.mark.property
+def test_all_long_reply_shapes_stay_within_the_cpu_budget_and_leave_the_next_task_parseable(
+    designer_module: ModuleType,
+) -> None:
+    accepted = designer_module.task_files(reply(1))
+    for shape, text in HOSTILE_REPLIES.items():
+        began = time.process_time()
+        try:
+            files = designer_module.task_files(text)
+        except designer_module.ReplyRefusedError:
+            files = None
+        else:
+            assert files == designer_module.task_files(text)
+        assert time.process_time() - began < 20, shape
+        assert designer_module.task_files(reply(1)) == accepted, shape
 
 
 @pytest.mark.property
@@ -322,8 +373,8 @@ def test_task_files_reject_path_collisions_in_either_order(designer_module: Modu
         siblings = [prefix + "a/b", prefix + "a/c"]
         files = designer_module.task_files(reply(1, tests={**SOUND["tests"], **dict.fromkeys(siblings, "x")}))
         assert all(files["tests/" + path] == "x" for path in siblings)
-    for paths in permutations(("a/b/c", "a/B")):
-        text = reply(1, tests={**SOUND["tests"], **dict.fromkeys(paths, "x")})
+    for nested in permutations(("a/b/c", "a/B")):
+        text = reply(1, tests={**SOUND["tests"], **dict.fromkeys(nested, "x")})
         with pytest.raises(designer_module.ReplyRefusedError, match="twice"):
             designer_module.task_files(text)
 
@@ -542,6 +593,7 @@ def test_the_tasks_of_the_eval_split_do_not_train(start: Callable[..., Rounds]) 
     assert [(entry["split"], entry["score"]) for entry in report["proposals"]] == [("eval", None)] * 2
     assert report["experience"] == [] and "nothing recorded yet" in rounds.designer.prompts[-1]
     store = rounds.dispatcher.data.store
+    assert store is not None
     items = [item.item_id for item in store.query(SCENARIO, ItemFilter(kind="task"), content=False)]
     assert store.uses.splits(SCENARIO, SCENARIO, items) == {item: {"eval"} for item in items} and len(items) == 4
 
@@ -637,7 +689,7 @@ def test_a_version_that_does_not_load_ends_the_plays_with_the_hint_with_its_reas
     rounds.runtime.load_error = StartupFailedError("the weights are broken")
     rounds.step()
     failed = rounds.dispatcher.coordination.serving_requests.current_request
-    wait_until(lambda: failed(SCENARIO).state == "failed")
+    wait_until(lambda: (request := failed(SCENARIO)) is not None and request.state == "failed")
     # The test does not wait for the version (``settle``).
     rounds.runtime.loads.clear()
     rounds.step()
@@ -687,7 +739,7 @@ def test_a_play_with_the_hint_that_gave_no_reward_runs_again(
     start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     evaluate = recipe_evaluations.evaluate
-    refused = []
+    refused: list[str] = []
 
     def refusing(dispatcher, evaluations, credential, body):
         if body["key"].startswith("hint-") and not refused:
@@ -1011,6 +1063,7 @@ def test_an_attempt_after_a_stop_makes_each_task_job_and_evaluation_once(
         [(arm, name) for arm in ("oracle", "nop") for name in (FIRST, SECOND, THIRD)]
         + [("hint", FIRST), ("hint", SECOND)]
     )
+    assert rounds.dispatcher.data.store is not None
     owned = rounds.dispatcher.data.store.query(SCENARIO, ItemFilter(kind="task"), content=False)
     assert sorted(task_name(item.item_id) for item in owned) == sorted([FIRST, SECOND, THIRD, FIRST, SECOND])
     assert [entry["score"] for entry in rounds.report(0)["proposals"]] == [0.75, 0.5, None]
@@ -1024,7 +1077,8 @@ def test_an_attempt_after_a_stop_makes_each_task_job_and_evaluation_once(
 def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) -> None:
     # Each character takes 12 bytes of JSON.
     grin = "\U0001f600"
-    refused = [chat(reply(port, **{grin * 5000: "x"})) for port in range(3)]
+    extra: dict[str, Any] = {grin * 5000: "x"}
+    refused = [chat(reply(port, **extra)) for port in range(3)]
     accepted = [chat(reply(port, instruction=f"{port} {grin * 3000}")) for port in range(3)]
     too_long = chat(reply(99, instruction="\x00" * 200_000))
     with OutsideModel(*refused, *accepted, too_long) as model:
@@ -1088,8 +1142,8 @@ def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
     assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
-@pytest.mark.unit
-def test_the_example_trains_and_plays_with_one_agent() -> None:
+@pytest.mark.integration
+def test_the_training_example_fits_one_batch_and_uses_the_same_agent_for_every_hint() -> None:
     config = json.loads((EXAMPLE / "config.json").read_text())
     rollout = config["job_parameters"]["rollout"]
     assert rollout["agent"]["name"] == "terminus-2"
@@ -1098,3 +1152,11 @@ def test_the_example_trains_and_plays_with_one_agent() -> None:
     # One optimizer step takes the rollouts of whole tasks, and a job fills it.
     options = yaml.safe_load((EXAMPLE / "serve.yaml").read_text())["training"]["options"]
     assert options["batch-size"] == config["job_tasks"] * rollout["rollouts_per_task"]
+
+    from reef.control.recipe.directory import check_config_keys
+    from reef.core.recipe_rounds.manifest import read_recipe_manifest
+
+    manifest = read_recipe_manifest(RECIPE)
+    check_config_keys(manifest, config)
+    assert config["job_tasks"] > 0 and rollout["rollouts_per_task"] > 0
+    assert config["count"] % config["job_tasks"] == 0

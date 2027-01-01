@@ -6,6 +6,7 @@ import json
 import re
 import sys
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock
@@ -61,6 +62,28 @@ def test_service_docs_regenerate_both_files_and_refuse_a_stale_sibling_without_c
         assert {k: f.read_bytes() for k, f in files.items()} == expected
         monkeypatch.setattr(sys, "argv", ["check_service_reference.py"])
         assert reference.main() == 0
+
+
+@pytest.mark.property
+def test_queue_metadata_precedes_every_item_subsection(reference: ModuleType) -> None:
+    for queue in QUEUES:
+        plain = reference.queue_section(replace(queue, metadata={}))
+        assert "Metadata keys:" not in plain
+        headings = [f"``{kind.kind}`` items" for kind in queue.kinds]
+        start = plain.index(headings[0])
+        assert [line for line in plain if line in headings] == headings
+        for metadata in (queue.metadata, {"z_field": "Last key.", "a_field": "First key."}):
+            lines = reference.queue_section(replace(queue, metadata=metadata))
+            if not metadata:
+                assert lines == plain
+                continue
+            assert lines.count("Metadata keys:") == 1
+            assert lines[:start] == plain[:start]
+            assert lines[lines.index(headings[0]) :] == plain[start:]
+            for key, text in metadata.items():
+                entry = f"- ``{key}``: {text}"
+                assert lines.count(entry) == 1
+                assert lines.index("Metadata keys:") < lines.index(entry) < lines.index(headings[0])
 
 
 @pytest.mark.integration

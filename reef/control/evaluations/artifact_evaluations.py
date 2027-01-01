@@ -32,17 +32,18 @@ import hashlib
 import json
 import logging
 import threading
+import time
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import Literal, cast
 
 from reef.control.dispatcher_settings import DispatcherSettings
-from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
+from reef.control.evaluation_progress import evaluation_stop_reason
 from reef.control.evaluations.admission import EvaluationAdmission
-from reef.control.evaluations.automatic import RELEASED_AUTOMATIC, AutomaticEvaluations, NewArtifacts
+from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifacts
+from reef.control.evaluations.reruns import COMPLETED_RERUNS, PENDING_RERUNS, RerunPlan, operation_key
 from reef.control.evaluations.retries import RolloutAdmission, plan_rerun
-from reef.control.evaluations.scheduling import apply_admission
 from reef.control.scenario.scenario import Scenario
 from reef.core.evaluation.requests import (
     ArtifactEvaluationSettings,
@@ -52,9 +53,7 @@ from reef.core.evaluation.requests import (
 )
 from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.labels import check_labels
-from reef.core.work.evaluation import DECIDED_STOP_BYPASS_METADATA, EVALUATIONS_QUEUE, item_position, rollout_of
-from reef.core.work.inference import SERVING_QUEUE
-from reef.core.work.queue import NewWork, WorkItem
+from reef.core.work.evaluation import EVALUATIONS_QUEUE, item_position, rollout_of
 from reef.execution.sandbox.task_environment import package_capabilities
 from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
 from reef.storage.scenario.evaluations import (
@@ -99,6 +98,7 @@ class ArtifactEvaluations:
         self.queue = admission.queue
         self.reader: threading.Thread | None = None
         self.automatic = AutomaticEvaluations(admission)
+        self.results.automatic = self.automatic
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
@@ -254,16 +254,16 @@ class ArtifactEvaluations:
         """
         with self.access.locked(scenario) as current:
             stored = current.store.evaluations.read(evaluation_id)
-            if stored is None or stored.state == "finished":
-                return stored
-            if stored.state == "failed":
-                if evaluation_stop_reason(stored) == "cancelled":
-                    preparation = self.reads.preparation(evaluation_id)
-                    if preparation is not None and not preparation.final:
-                        self.queue.cancel(SERVING_QUEUE, preparation.id, CANCELLED_ERROR)
-                    self.results.cancel_rollouts(scenario, current.store.evaluations, stored)
-                return stored
-            return self.results.cancel_active(scenario, current.store.evaluations, evaluation_id)
+            if stored is None:
+                return None
+            journal = current.store.states.open(PENDING_RERUNS)
+            pending = RerunPlan.read(journal, evaluation_id)
+            if pending is None:
+                return self.results.cancel_stored(scenario, current.store.evaluations, stored)
+            # Supersede the rerun before cancelling any item. Recovery must finish cancellation,
+            # even if control stops before the first queue write or halfway through cleanup.
+            plan = replace(pending, cancelled=True)
+            return self.results.start_rerun(current, stored, plan)
 
     def run_again(
         self,
@@ -288,7 +288,8 @@ class ArtifactEvaluations:
         resumes = operation == "resume"
         if resumes and timed_out:
             raise ValueError("only a retry can select timed-out rollouts")
-        changes = {} if changes is None else changes
+        changes = dict(changes or {})
+        receipt = operation_key(evaluation_id, changes.pop("operation_id")) if "operation_id" in changes else None
         if set(changes) - {"max_concurrent_rollouts"}:
             raise ValueError("a retry or a resume of an evaluation can change only max_concurrent_rollouts")
         if expected_attempts is not None and (
@@ -316,6 +317,26 @@ class ArtifactEvaluations:
                 # ``replace`` checks the new limit before any change, so that a refused one changes nothing.
                 limit = cast(int | None, changes["max_concurrent_rollouts"])
                 request = replace(request, max_concurrent_rollouts=limit)
+            identity = [operation, changes, dict(expected_attempts or {}), timed_out]
+            fingerprint = hashlib.sha256(
+                json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            conflict = "operation_id was already used for a different evaluation rerun"
+            if receipt is not None:
+                completed = current.store.states.open(COMPLETED_RERUNS).state_document(receipt)
+                if completed is not None:
+                    if completed != fingerprint:
+                        raise EvaluationStateConflictError(conflict)
+                    return stored
+            pending = RerunPlan.read(current.store.states.open(PENDING_RERUNS), evaluation_id)
+            if pending is not None:
+                if pending.receipt == receipt and pending.fingerprint == fingerprint:
+                    # A resume of unstarted positions can have no queue change to wake the reader.
+                    self.results.settle_after(scenario, evaluation_id, self.queue.current_time())
+                    return self.results.finish_rerun(current, stored, pending)
+                if receipt is not None and pending.receipt == receipt:
+                    raise EvaluationStateConflictError(conflict)
+                raise EvaluationStateConflictError("an earlier retry or resume is still pending")
             # Each rollout's payload repeats the harness: the reads of all the items leave the payloads out, as
             # ``cancel`` and ``settle`` do. Only a rollout that runs again gives its payload, read by its ID.
             items = self.reads.rollouts(evaluation_id, scenario, payload=False)
@@ -350,10 +371,12 @@ class ArtifactEvaluations:
                 has_preparation=preparation is not None,
             )
             if selection is None:
+                if receipt is not None:
+                    current.store.states.open(COMPLETED_RERUNS).write_state_document(key=receipt, document=fingerprint)
                 self.results.settle_changed(scenario, evaluation_id)
                 return stored
 
-            # Read the shared settings and one payload per missing template before any durable change.
+            # Validate retained sources before journaling their IDs. Never persist a second copy of the harness.
             again = selection.rollouts
             first = self.queue.read(EVALUATIONS_QUEUE, again[0].id) if again else None
             if again and first is None:
@@ -366,102 +389,39 @@ class ArtifactEvaluations:
                 limit=request.max_concurrent_rollouts,
                 waits_for_server=preparation is not None and (ended or not preparation.final),
             )
-            template_work_items: list[NewWork | WorkItem] = []
+            new_templates: list[str] = []
+            template_attempts: dict[str, int] = {}
             for item in admission.template_sources:
                 template = templates.get(item_position(item.id)[1])
                 if template is not None:
-                    template_work_items.append(template)
-                    continue
-                source = (
-                    first if first is not None and first.id == item.id else self.queue.read(EVALUATIONS_QUEUE, item.id)
-                )
-                if source is None:
-                    raise EvaluationStateConflictError(lost_error)
-                template_work_items.append(template_work(rollout_of(source)))
-
-            # A replay of the automatic start must never reclaim a run taken over by an operator.
-            # Keep the release across restarts, before making any of the operator's work runnable.
-            if start_store is not None:
-                start_id = start_store.start_ids([evaluation_id]).get(evaluation_id, "")
-                if (
-                    start_id.startswith(AUTOMATIC_START_PREFIX)
-                    and self.access.registry.storage.journals_automatic_evaluations
-                ):
-                    current.store.states.open(RELEASED_AUTOMATIC).write_state_document(
-                        key=evaluation_id, document="true"
-                    )
-            # Change the evaluation and its items.
-            if request.max_concurrent_rollouts != stored.request.max_concurrent_rollouts:
-                # The settles that follow read the new limit from the store.
-                stored = evaluations.limit_rollouts(evaluation_id, request.max_concurrent_rollouts)
-                logger.info(
-                    "evaluation %s of %s runs at most %s rollouts at once",
-                    evaluation_id,
-                    scenario,
-                    request.max_concurrent_rollouts,
-                )
-            for item_id, key, value in selection.marks:
-                written = self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, key, value)
-                if key == DECIDED_STOP_BYPASS_METADATA and written is None:
-                    raise EvaluationStateConflictError(lost_error)
-            # An ended evaluation runs before its rollouts change, so the settle that follows each change sees it
-            # running.
-            reopened = evaluations.reopen(evaluation_id) if ended else stored
-            if start_store is not None and first_work_json is not None:
-                self.publish_pending_start(
-                    start_store, evaluation_id, first_work_json, bypass_decided_stop=selection.bypass_decided_stop
-                )
-            if ended and preparation is not None:
-                # Retry the same serving item under a fresh lease. Mark the selected rollouts as waiting
-                # until settlement sees the new endpoint, even if the old endpoint was already ready.
-                self.queue.retry(SERVING_QUEUE, preparation.id)
-            apply_admission(self.queue, admission, template_work_items)
-            # Transfer ownership out of automatic tracking under this lock so supersession cannot cancel it.
-            if reopened.request.component is not None:
-                self.automatic.release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
+                    template_attempts[template.id] = template.attempt_count
+                else:
+                    if (first is None or item.id != first.id) and self.queue.read(EVALUATIONS_QUEUE, item.id) is None:
+                        raise EvaluationStateConflictError(lost_error)
+                    new_templates.append(item.id)
+            start_id = start_store.start_ids([evaluation_id]).get(evaluation_id, "") if start_store else ""
+            plan = RerunPlan(
+                created_at=time.time(),
+                receipt=receipt,
+                fingerprint=fingerprint,
+                limit=request.max_concurrent_rollouts,
+                marks=selection.marks,
+                bypass_decided_stop=selection.bypass_decided_stop,
+                pending_start=first_work_json is not None,
+                release_automatic=start_id.startswith(AUTOMATIC_START_PREFIX)
+                and self.access.registry.storage.journals_automatic_evaluations,
+                preparation=preparation.attempt_count if ended and preparation is not None else None,
+                new_templates=tuple(new_templates),
+                templates=template_attempts,
+                waiting={item.id: item.attempt_count for item in admission.waiting},
+                runnable={item.id: item.attempt_count for item in admission.runnable},
+            )
+            reopened = self.results.start_rerun(current, stored, plan)
         action = "resumes" if resumes else "retries"
         logger.info("evaluation %s of %s %s %d rollouts", evaluation_id, scenario, action, len(again))
         # The settle starts the rollouts that never started, and ends an evaluation that has only waiting rollouts.
         self.results.settle_changed(scenario, evaluation_id)
         return reopened
-
-    def publish_pending_start(
-        self,
-        start_store: KeyedEvaluationStore,
-        evaluation_id: str,
-        first_work_json: str,
-        *,
-        bypass_decided_stop: bool,
-    ) -> None:
-        """Append the first work item of a keyed start that a cancel stopped before its publication
-        (``KeyedEvaluationStore.pending_start``), and mark the start complete in ``start_store``.
-
-        ``first_work_json`` is the stored ``NewWork`` of that item. With ``bypass_decided_stop``, an item of the
-        evaluations queue also gets ``DECIDED_STOP_BYPASS_METADATA``. When that write fails or finds no item, the
-        item is cancelled with ``CANCELLED_ERROR``, the start stays pending, and the write's error or an
-        ``EvaluationStateConflictError`` propagates.
-        """
-        first_work = NewWork(**json.loads(first_work_json))
-        self.queue.append(first_work)
-        if bypass_decided_stop and first_work.queue == EVALUATIONS_QUEUE:
-
-            def _cancel_unbypassed() -> None:
-                try:
-                    self.queue.cancel_items(EVALUATIONS_QUEUE, [first_work.id], CANCELLED_ERROR)
-                except Exception as cancel_exc:
-                    logger.warning("could not cancel pending-start item %s: %s", first_work.id, cancel_exc)
-
-            try:
-                written = self.queue.write_metadata(
-                    EVALUATIONS_QUEUE, first_work.id, DECIDED_STOP_BYPASS_METADATA, True
-                )
-            except Exception:
-                _cancel_unbypassed()
-                raise
-            if written is None:
-                _cancel_unbypassed()
-                raise EvaluationStateConflictError(f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts")
-        start_store.complete_start(evaluation_id)
 
     def configure(self, scenario: str, changes: Mapping[str, object]) -> dict[str, object]:
         """Store how Reef evaluates and activates each new artifact of ``scenario``, and return each changed
@@ -499,7 +459,7 @@ class ArtifactEvaluations:
         if settings.benchmark is not None:
             raise ValueError("an automatic evaluation runs the eval split, so it names no benchmark")
         self.admission.check_policy_inputs(settings)
-        if settings.expected_inputs_digest is not None:
+        if settings.expected_inputs_digest is not None or settings.expected_collection_revision is not None:
             self.admission.evaluated_tasks(
                 current.name, settings.task_names, settings, self.admission.eval_split(current)
             )

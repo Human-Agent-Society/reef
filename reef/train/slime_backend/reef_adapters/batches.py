@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
+from statistics import mean
 from typing import Any
 
 import ray
@@ -73,6 +75,44 @@ def rank_step_counts(
         tokens = [loss_token_counts[index] for index in samples]
         counts += [len(samples), tokens.count(0), sum(tokens)]
     return counts
+
+
+def rank_reward_rows(data: Mapping[str, Any], tokens: Sequence[int]) -> list[int]:
+    """The contributions of this rank by original sample position, for the step counts' sum across ranks.
+
+    Each triple holds the number of uses, the number with loss, and the rollout ID. Slime sends
+    the whole raw reward vector to each rank, and partitions IDs and masks in the rank's local order.
+    A sample a custom plan leaves out contributes nothing.
+    """
+    rows = [0] * (3 * len(data["raw_reward"]))
+    for batch in data["micro_batch_indices"]:
+        for local in batch:
+            position = 3 * data["partition"][local]
+            rows[position] += 1
+            rows[position + 1] += int(tokens[local] > 0)
+            rows[position + 2] += data["rollout_ids"][local]
+    return rows
+
+
+def trained_reward_metrics(rows: Sequence[int], rewards: Sequence[float], planned: int) -> dict[str, float]:
+    """Score each planned rollout with at least one token with loss once, even when its segments span ranks."""
+    outcomes: dict[int, float] = {}
+    seen = 0
+    for index, reward in enumerate(rewards):
+        uses, active, rollout = rows[3 * index : 3 * index + 3]
+        if not uses:
+            continue
+        if uses != 1:
+            raise RuntimeError(f"Slime planned sample {index} more than once")
+        seen += 1
+        if not active:
+            continue
+        value = float(reward)
+        if not math.isfinite(value) or outcomes.setdefault(rollout, value) != value:
+            raise RuntimeError(f"Slime rollout {rollout} requires a consistent finite reward")
+    if seen != planned or not outcomes:
+        raise RuntimeError(f"Slime scored {seen} planned samples, expected {planned} with at least one active rollout")
+    return {"rollout/trained_reward": mean(outcomes.values()), "rollout/trained_rollouts": len(outcomes)}
 
 
 def check_step_counts(step_counts: Sequence[int], global_batch_sizes: Sequence[int]) -> None:

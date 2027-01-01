@@ -16,9 +16,12 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import combinations
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from reef_client.recipe import ScriptState
 
 from recipes.beta.continual_envs.recipe.src import service as service_module
@@ -392,8 +395,8 @@ class LimitedState(ScriptState):
         self.values.pop(key, None)
 
 
-@pytest.mark.unit
-def test_a_progress_above_the_limit_of_one_value_is_saved_whole_or_not_at_all() -> None:
+@pytest.mark.property
+def test_every_interrupted_write_can_restart_and_replace_the_last_complete_document() -> None:
     state = LimitedState()
     assert ProgressStore(state).load() == {}
     # Quotes take the most room: each one is two characters of JSON, and each of them two bytes in the piece. The
@@ -418,6 +421,17 @@ def test_a_progress_above_the_limit_of_one_value_is_saved_whole_or_not_at_all() 
         else:
             ProgressStore(state).save(large)
         assert ProgressStore(state).load() == (small if allowed < needed else large)
+
+        state.writes_left = writes
+        ProgressStore(state).save(large)
+        assert ProgressStore(state).load() == large
+        state.writes_left = allowed
+        try:
+            ProgressStore(state).save(small)
+        except ConnectionError:
+            assert ProgressStore(state).load() == large
+        else:
+            assert ProgressStore(state).load() == small
 
 
 @pytest.mark.property
@@ -753,23 +767,32 @@ def test_the_attempt_after_a_stop_proposes_the_trained_artifact_again(start: Cal
 # ------------------------------------------------------------------------------------------------------- the config
 
 
-@pytest.mark.unit
-def test_a_task_names_only_the_sessions_of_its_run(tmp_path: Path) -> None:
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(
+    folders=st.lists(st.sampled_from(["folder-a", "folder-b", "other"]), min_size=1, unique=True),
+    data=st.binary(max_size=256),
+)
+@example(folders=["folder-b", "other", "folder-a"], data=b"\xff\x00")
+def test_source_names_are_deduplicated_in_first_use_order_and_keep_binary_task_data(folders, data) -> None:
     task = replace(
         task_for("one", "folder-a", 9001),
-        files={**task_for("one", "folder-a", 9001).files, "data/raw.bin": b"\xff\x00"},
+        files={**task_for("one", "folder-a", 9001).files, "data/raw.bin": data},
         metadata={"difficulty": "hard"},
-        source_agent_record_ids=("folder-b", "other", "folder-a"),
+        source_agent_record_ids=tuple(folders),
     )
-    directory = write_harbor_task(task, tmp_path)
-    name_source_records(directory, {"folder-a": ["shared", "a-report"], "folder-b": ["shared", "b-report"]})
-    named = ("shared", "b-report", "a-report")
-    assert read_harbor_task(directory) == replace(task, source_agent_record_ids=named)
-    # Neither names a source.
-    for text in ('version = "1.0"\n', "not = [toml"):
-        (directory / "task.toml").write_text(text)
-        name_source_records(directory, {})
-        assert (directory / "task.toml").read_text() == text
+    with TemporaryDirectory() as folder:
+        tmp_path = Path(folder)
+        directory = write_harbor_task(task, tmp_path)
+        name_source_records(directory, {"folder-a": ["shared", "a-report"], "folder-b": ["shared", "b-report"]})
+        known = [name[-1] + "-report" for name in folders if name != "other"]
+        named = ("shared", *known) if known else ()
+        assert read_harbor_task(directory) == replace(task, source_agent_record_ids=named)
+        # Neither names a source.
+        for text in ('version = "1.0"\n', "not = [toml"):
+            (directory / "task.toml").write_text(text)
+            name_source_records(directory, {})
+            assert (directory / "task.toml").read_text() == text
 
 
 class Trickle(BaseHTTPRequestHandler):
@@ -805,22 +828,25 @@ def trickle_port(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
     server.server_close()
 
 
-@pytest.mark.unit
-def test_a_slow_answer_ends_at_the_deadline_of_its_call(trickle_port: int) -> None:
+@pytest.mark.integration
+def test_each_slow_reply_releases_its_timer_and_the_same_service_can_fetch_again(trickle_port: int) -> None:
     before = signal.getsignal(signal.SIGALRM)
     url = f"http://127.0.0.1:{trickle_port}"
+    service = service_module.GenerationService(url, "token")
     for path in ("200", "404", "headers"):
         started = time.monotonic()
         with pytest.raises(service_module.ServiceDownError, match="no complete answer after"):
-            service_module.GenerationService(url, "token").fetch(f"{url}/{path}", {})
+            service.fetch(f"{url}/{path}", {})
         assert time.monotonic() - started < 10
-    assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+        assert service.fetch(f"{url}/whole", {})[0] == 200
+        assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
 
 
-@pytest.mark.unit
-def test_the_deadline_of_a_call_covers_every_address_of_its_host(
+@pytest.mark.integration
+def test_a_slow_address_exhausts_one_request_budget_and_new_calls_can_recover(
     trickle_port: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    previous = signal.getsignal(signal.SIGALRM)
     connected = []
 
     class FirstAddressHangs(socket.socket):
@@ -842,19 +868,35 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(
     found.pop(0)
     assert service.fetch(f"{url}/whole", {})[0] == 200
 
+    assert connected == ["192.0.2.1", "127.0.0.1"]
+    assert signal.getsignal(signal.SIGALRM) is previous
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
 
-@pytest.mark.unit
-def test_the_digests_of_a_download_are_those_of_reef(tmp_path: Path) -> None:
-    task = write_harbor_task(task_for("one", "a-report", 9001), tmp_path)
-    for path in ("a-b", "a/b"):
-        (task / path).parent.mkdir(exist_ok=True)
-        (task / path).write_text(path)
-    (task / "a-b").chmod(0o755)
-    digest = task_directory_digest(task)
-    assert service_module.directory_digests(task) == (digest.hexdigest(), digest.content.hexdigest())
-    (task / "link").symlink_to("a-b")
-    with pytest.raises(ValueError, match="not a file"):
-        service_module.directory_digests(task)
+
+@pytest.mark.property
+@settings(max_examples=16, deadline=None)
+@given(blob=st.binary(max_size=100))
+def test_tree_digests_match_reef_after_edits_link_rejection_and_restoration(blob) -> None:
+    with TemporaryDirectory() as folder:
+        tmp_path = Path(folder)
+        task = write_harbor_task(task_for("one", "a-report", 9001), tmp_path)
+        for path in ("a-b", "a/b"):
+            (task / path).parent.mkdir(exist_ok=True)
+            (task / path).write_text(path)
+        (task / "a-b").chmod(0o755)
+        digest = task_directory_digest(task)
+        assert service_module.directory_digests(task) == (digest.hexdigest(), digest.content.hexdigest())
+        (task / "link").symlink_to("a-b")
+        with pytest.raises(ValueError, match="not a file"):
+            service_module.directory_digests(task)
+
+        (task / "link").unlink()
+        (task / "a-b").write_bytes(b"\x00" + blob)
+        changed = task_directory_digest(task)
+        assert service_module.directory_digests(task) == (changed.hexdigest(), changed.content.hexdigest())
+        assert changed.hexdigest() != digest.hexdigest()
+        (task / "a-b").write_text("a-b")
+        assert service_module.directory_digests(task) == (digest.hexdigest(), digest.content.hexdigest())
 
 
 @pytest.mark.integration

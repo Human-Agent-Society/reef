@@ -279,7 +279,13 @@ For Slime jobs that train recorded samples with OpenClaw-RL, SDFT, OPD, OPSD or 
 ``1`` when the job has multiple optimizer steps. Each step needs fresh policy or teacher scores. Reef rejects
 a rollout that would reuse those scores across steps before training starts.
 
-Result: ``GET /reef/scenarios/demo/jobs`` lists each job's ``checkpoints`` by ``step``.
+The jobs listing at ``GET /reef/scenarios/demo/jobs`` orders checkpoints by step. Control publishes each step
+once, including steps that first appear when a job finishes or fails. A continuing job advances its training
+start only when it publishes a new highest step. For example, if step 8 appears before step 4, step 4 still
+gets an artifact and metrics. It branches from the highest earlier step available below 4 or from the job's
+original start. It stays inactive until explicitly selected. Step 8 keeps its original parent and remains the
+training start. Jobs with an explicit ``train_from`` keep their usual activation rules and leave the training
+start unchanged.
 
 Slime retention keeps the checkpoint that the next job starts from. A job fails when its checkpoint does not fit:
 

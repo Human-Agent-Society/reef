@@ -26,10 +26,9 @@ from tests.support.slime_component import checkpoint_storage, finished
 from tests.support.slime_driver import new_service, stub_slime_parser
 from tests.support.slime_stack import Stack, batch_for, worker_args
 
-pytestmark = pytest.mark.unit
-
 
 # Fixes: 329919315, b1bb5c886
+@pytest.mark.property
 @settings(deadline=None, max_examples=12)
 @given(st.integers(0, 6), st.booleans())
 @example(0, False)
@@ -65,6 +64,9 @@ def test_driver_handoff_only_after_the_owner_is_idle_and_a_waiter_still_needs_it
             if cancel and polls == busy_polls:
                 (folder / RESULT_FILE).touch()
             owner.hand_over_idle_driver()
+            if polls < busy_polls:
+                assert owner.idle_driver is idle
+                stops.assert_not_called()
             polls += 1
 
         patch.setattr(component, "time", SimpleNamespace(sleep=poll))
@@ -84,9 +86,23 @@ def test_driver_handoff_only_after_the_owner_is_idle_and_a_waiter_still_needs_it
             owner.stop_idle_driver()
             owner.drop_driver_lock()
             other.drop_driver_lock()
+        assert not owner.is_driver_requested()
+        assert (owner.root / component.DRIVER_REQUEST_FILE).read_bytes() == b""
+        # A completed or cancelled handoff must leave exactly one slot available again.
+        retry = component.open_lock_file(lock)
+        contender = component.open_lock_file(lock)
+        try:
+            assert owner.take_driver_lock(retry) is not None
+            assert other.take_driver_lock(contender) is None
+        finally:
+            os.close(retry)
+            os.close(contender)
+            owner.drop_driver_lock()
+            other.drop_driver_lock()
 
 
 # Fixes: eba33dac6, f9e4fd1c4
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(st.integers(1, 10), st.integers(1, 4), st.integers(1, 5), st.booleans())
 @example(7, 2, 3, True)
@@ -95,7 +111,7 @@ def test_checkpoint_cadence_counts_optimizer_steps_and_keeps_the_partial_tail(co
         root = Path(directory)
         stack = Stack(root, global_batch_size=width, lora=lora)
         with closing(stack.component), closing(SQLiteDataStore(None, LocalTaskFileStore())) as store:
-            ref = store.job_directories.write(batch_for(0, rewards=(1.0,) * count))
+            ref = store.job_directories.write(batch_for(0, rewards=tuple(float(i) for i in range(count))))
             job = TrainingJob(
                 "job", "slime", stack.start, ref, {"objective": "sft", "save_interval": interval}, scenario="s"
             )
@@ -111,6 +127,9 @@ def test_checkpoint_cadence_counts_optimizer_steps_and_keeps_the_partial_tail(co
             for i, checkpoint in enumerate(status.checkpoints):
                 artifact = Path(checkpoint.artifact_path)
                 assert published_start(artifact) == checkpoint.path
+                begin = i * width * interval
+                end = min(count, begin + width * interval)
+                assert stack.storage.completed_record(job.job_id, i)["reward"] == (begin + end - 1) / 2
                 if lora:
                     assert artifact == Path(checkpoint.path) / "release"
                     assert {path.name for path in artifact.iterdir()} == {ADAPTER_DIR, PUBLISHED_START}
@@ -119,9 +138,13 @@ def test_checkpoint_cadence_counts_optimizer_steps_and_keeps_the_partial_tail(co
             assert [sum(call["external_step_sizes"]) for call in stack.processor.calls] == [
                 min(width * interval, count - offset) for offset in range(0, count, width * interval)
             ]
+            assert [size for batch in stack.processor.calls for size in batch["external_step_sizes"]] == [
+                min(width, count - i) for i in range(0, count, width)
+            ]
 
 
 # Fixes: 091d64994
+@pytest.mark.property
 @settings(deadline=None, max_examples=18)
 @given(st.integers(0, 1000), st.integers(0, 10))
 @example(0, 2)
@@ -139,6 +162,7 @@ def test_resuming_an_older_rollout_preserves_newer_checkpoints(selected, delta):
                 native.mkdir(parents=True)
                 (native.parent / "latest_checkpointed_iteration.txt").write_text(str(index))
                 storage.record_saved("prior", index, reward=None, schedule_state=None)
+        records = {i: storage.completed_record("prior", i) for i in {selected, latest}}
         load_start_checkpoint(args, selected, False)
         assert (args.load, args.ckpt_step, args.start_rollout_id) == (args.save, selected, selected + 1)
         assert not args.finetune and not args.no_load_rng and args.no_load_optim
@@ -152,3 +176,7 @@ def test_resuming_an_older_rollout_preserves_newer_checkpoints(selected, delta):
             assert status.metrics["rollout_id"] == latest + 1
             assert SlimeStart.read(Path(status.checkpoints[0].path)).rollout_id == latest + 1
             assert (root / "megatron" / f"iter_{latest:07d}").is_dir()
+            assert [index for index, _ in stack.group.train_calls] == [latest + 1]
+            for index, before in records.items():
+                assert storage.completed_record("prior", index) == before
+                assert all(asset.exists() for asset in storage.required_assets(index))

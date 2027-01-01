@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -49,6 +49,7 @@ class StepJobs(StubTrainingComponent):
             self.started.set()
             assert self.resume.wait(10), "the test did not release the cycle"
         step = len(self.submitted)
+        assert self.checkpoint_root is not None
         path = self.checkpoint_root / f"{job.data.data_id.replace(':', '-')}-{step}"
         path.mkdir(parents=True)
         (path / "model.txt").write_text(f"step {step}", encoding="utf-8")
@@ -114,10 +115,16 @@ def trained(dispatcher: Dispatcher, name: str, step: int) -> Scenario:
     return current
 
 
-@pytest.mark.unit
-def test_idle_scenario_unloads_and_loads_again_with_its_history(tmp_path) -> None:
+@pytest.mark.integration
+def test_reloading_after_each_step_preserves_artifacts_records_and_training_progress(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
     try:
+        for index in (1, 2):
+            dispatcher.records.accept_records(scored_pair("math", index))
+        pending = dispatcher.lifecycle.registry.require("math")
+        assert pending.trainer.trains and not pending.trainer.holds_waiting_work()
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
+        assert loaded_names(dispatcher) == []
         before = trained(dispatcher, "math", 1)
         artifacts = before.snapshot_queries.snapshot_rows(before.commit_number)
 
@@ -131,96 +138,91 @@ def test_idle_scenario_unloads_and_loads_again_with_its_history(tmp_path) -> Non
         assert after is not None and after is not before
         assert after.commit_number == 3
         assert after.snapshot_queries.snapshot_rows(after.commit_number) == artifacts
-        assert [row["agent_record_id"] for row in dispatcher.records.read_records("math")["records"]] == ["i1", "r1"]
+        assert [row["agent_record_id"] for row in dispatcher.records.read_records("math")["records"]] == [
+            "i1",
+            "r1",
+            "i2",
+            "r2",
+        ]
         # The reloaded scenario trains on, with a new local worker.
-        trained(dispatcher, "math", 2)
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_records_that_no_request_trains_do_not_keep_a_scenario_loaded(tmp_path) -> None:
-    dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
-    try:
-        for index in (1, 2):
-            dispatcher.records.accept_records(scored_pair("math", index))
-        current = dispatcher.lifecycle.registry.require("math")
-        assert current.trainer.trains and not current.trainer.holds_waiting_work()
+        second = trained(dispatcher, "math", 2)
+        assert second is after
         wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
-        assert loaded_names(dispatcher) == []
-        # No job trained them, and a request of the reloaded scenario trains.
-        trained(dispatcher, "math", 1)
+        resumed = dispatcher.lifecycle.registry.get_or_create("math", allow_implicit_creation=False)
+        assert resumed is not None and resumed.commit_number == 6
+        assert [row["agent_record_id"] for row in dispatcher.records.read_records("math")["records"]] == [
+            "i1",
+            "r1",
+            "i2",
+            "r2",
+        ]
+        assert len(resumed.store.history()) == 6
     finally:
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_idle_unload_runs_after_the_configured_idle_time(tmp_path) -> None:
+@pytest.mark.integration
+def test_publishing_does_not_keep_idle_scenarios_loaded_or_lose_their_records(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, idle_unload_seconds=0.05)
     try:
-        dispatcher.records.accept_record(scored_pair("math", 1)[0])
-        wait_until(lambda: loaded_names(dispatcher) == [])
-        assert dispatcher.lifecycle.registry.get_or_create("math", allow_implicit_creation=False) is not None
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_publishing_serving_requests_is_not_a_use_of_the_scenario(tmp_path) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    try:
-        dispatcher.lifecycle.registry.get_or_create("math")
-        after_last_use = time.monotonic()
-        assert dispatcher.lifecycle.publisher is not None and dispatcher.lifecycle.publisher.held
-        publish_loaded(dispatcher.lifecycle.publisher)
-        # The idle unload reads this. The publisher runs each second, so its read must not count as a use.
-        assert dispatcher.lifecycle.registry.unused_since(after_last_use) == ("math",)
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_scenario_with_a_queued_request_stays_loaded(tmp_path, monkeypatch) -> None:
-    dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
-    try:
-        # The load wakes a worker. None of its cycles trains, so the request stays queued.
-        monkeypatch.setattr(dispatcher.lifecycle.local_workers, "cycles_run", lambda: False)
         current = dispatcher.lifecycle.registry.get_or_create("math")
-        assert current is not None and current.training_requests is not None
-        assert not current.trainer.holds_waiting_work()
-        current.training_requests.file(TrainingRequest.from_json(train_body(), request_id="request-1"))
-        current.refresh_requests()
-
-        # The trainer holds the request, so the refusal does not come from a lock that a cycle holds.
-        assert current.trainer.holds_waiting_work()
-        assert not dispatcher.lifecycle.scenario_is_idle(current)
-        assert not dispatcher.lifecycle.unload_if_idle("math")
-        assert loaded_names(dispatcher) == ["math"]
+        assert current is not None
+        use = current.operations.start("ingest/write")
+        try:
+            dispatcher.records.accept_record(scored_pair("math", 1)[0])
+            cutoff = time.monotonic()
+            publisher = dispatcher.lifecycle.publisher
+            assert publisher is not None and publisher.held
+            publish_loaded(publisher)
+            assert dispatcher.lifecycle.registry.unused_since(cutoff) == ("math",)
+            assert not dispatcher.lifecycle.unload_if_idle("math")
+        finally:
+            use.finish(succeeded=True)
+        wait_until(lambda: loaded_names(dispatcher) == [])
+        reloaded = dispatcher.lifecycle.registry.get_or_create("math", allow_implicit_creation=False)
+        assert reloaded is not None and reloaded is not current
+        assert [row["agent_record_id"] for row in dispatcher.records.read_records("math")["records"]] == ["i1"]
     finally:
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_scenario_with_a_running_job_stays_loaded(tmp_path) -> None:
+@pytest.mark.integration
+def test_queued_work_keeps_its_instance_until_the_running_job_commits(tmp_path, monkeypatch):
     backend = StepJobs(tmp_path / "candidates")
     dispatcher = make_dispatcher(tmp_path, backend=backend)
     try:
         backend.block = True
-        dispatcher.lifecycle.registry.get_or_create("math")
-        dispatcher.records.accept_request("math", train_body())
+        registry = dispatcher.lifecycle.registry
+        with monkeypatch.context() as patch:
+            patch.setattr(dispatcher.lifecycle.local_workers, "cycles_run", lambda: False)
+            current = registry.get_or_create("math")
+            assert current is not None and current.training_requests is not None
+            assert not current.trainer.holds_waiting_work()
+            current.training_requests.file(TrainingRequest.from_json(train_body(), request_id="request-1"))
+            current.refresh_requests()
+            assert current.trainer.holds_waiting_work()
+            assert not dispatcher.lifecycle.scenario_is_idle(current)
+            assert not dispatcher.lifecycle.unload_if_idle("math")
+            assert loaded_names(dispatcher) == ["math"]
+        dispatcher.records.accept_request("math", train_body(), request_id="request-2")
         assert backend.started.wait(10)
-
-        assert not dispatcher.lifecycle.unload_if_idle("math")
+        assert not dispatcher.lifecycle.unload_if_idle("math") and registry.require("math") is current
+        backend.resume.set()
+        wait_until(lambda: current.commit_number == 6 and not current.trainer.holds_waiting_work(), timeout_seconds=30)
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
+        assert len(backend.submitted) == 2 and not loaded_names(dispatcher)
+        assert registry.get_or_create("math").commit_number == 6
     finally:
         backend.resume.set()
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_scenario_stays_loaded_until_the_round_loop_closes_its_recipe_runs(tmp_path) -> None:
+@pytest.mark.integration
+def test_recipe_rounds_and_inflight_locks_delay_eviction_until_every_owner_is_done(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path)
     try:
         # The test writes the runs and rounds itself: the dispatcher's loop must not step them.
+        assert dispatcher.lifecycle.round_loop is not None
         dispatcher.lifecycle.round_loop.stop()
         current = dispatcher.lifecycle.registry.get_or_create("math")
         assert current is not None
@@ -236,13 +238,25 @@ def test_scenario_stays_loaded_until_the_round_loop_closes_its_recipe_runs(tmp_p
         assert not dispatcher.lifecycle.unload_if_idle("math")
         with dispatcher.lifecycle.registry.lock_for("math"):
             rounds.advance(record, "decided")
-        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for lock in (
+                dispatcher.lifecycle.registry.lock_for("math"),
+                dispatcher.lifecycle.local_workers.cycle_lock("math"),
+            ):
+                with lock:
+                    assert pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2) is False
+                    assert loaded_names(dispatcher) == ["math"]
+            wait_until(lambda: pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2))
+        assert not loaded_names(dispatcher)
+        resumed = dispatcher.lifecycle.registry.get_or_create("math")
+        assert resumed is not None and resumed is not current
+        assert not scenario_recipe_runs(resumed).need_steps()
     finally:
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_preload_loads_a_scenario_once_a_load_slot_frees(tmp_path, monkeypatch) -> None:
+@pytest.mark.integration
+def test_preload_retries_only_after_an_active_measurement_releases_capacity(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(dispatcher_lifecycle, "PRELOAD_RETRY_SECONDS", 0.05)
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_loaded_scenarios=1))
     try:
@@ -251,102 +265,112 @@ def test_preload_loads_a_scenario_once_a_load_slot_frees(tmp_path, monkeypatch) 
         busy = dispatcher.lifecycle.registry.get_or_create("a")
         assert busy is not None
         measurement = busy.operations.start("ingest/write")
+        assert not dispatcher.lifecycle.unload_if_idle("a")
+        with pytest.raises(ScenarioCapacityFullError) as conflict:
+            dispatcher.lifecycle.registry.get_or_create("b")
+        assert conflict.value.retry_after_seconds > 0
+        refused = Event()
+        registry = dispatcher.lifecycle.registry
+        original = registry.get_or_create
+
+        def attempt(*args, **kwargs):
+            try:
+                return original(*args, **kwargs)
+            except ScenarioCapacityFullError:
+                refused.set()
+                raise
+
+        monkeypatch.setattr(registry, "get_or_create", attempt)
         preload = Thread(target=dispatcher.lifecycle.preload_scenarios, args=(("b",),), daemon=True)
         preload.start()
-        time.sleep(0.2)
+        assert refused.wait(10) and preload.is_alive()
         assert loaded_names(dispatcher) == ["a"]
 
         measurement.finish(succeeded=True)
         preload.join(10)
         assert not preload.is_alive() and loaded_names(dispatcher) == ["b"]
+        assert registry.get_or_create("b", allow_implicit_creation=False) is not None
+        assert [r["scenario"] for r in dispatcher.scenarios.list()] == ["a", "b"]
     finally:
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_load_limit_unloads_the_least_recently_used_idle_scenario(tmp_path) -> None:
-    dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_loaded_scenarios=2))
-    try:
-        dispatcher.lifecycle.registry.get_or_create("a")
-        dispatcher.lifecycle.registry.get_or_create("b")
-        dispatcher.lifecycle.registry.get_or_create("a")  # Now the last use of "b" is older than that of "a".
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(st.lists(st.sampled_from(["a", "b", "c"]), min_size=1, max_size=6))
+@example(["a", "b", "a", "c"])
+def test_load_pressure_evicts_only_the_oldest_and_registration_limits_persist(order):
+    from unittest.mock import patch
 
-        dispatcher.lifecycle.registry.get_or_create("c")
+    with TemporaryDirectory() as root:
+        tmp_path = Path(root)
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        dispatcher = make_dispatcher(
+            tmp_path, admission=ScenarioLimits(max_loaded_scenarios=2, max_scenarios=3), storage=storage
+        )
+        registry = dispatcher.lifecycle.registry
+        try:
+            recent = []
+            registered = set()
+            for name in [*order, "a", "b", "c"]:
+                assert registry.get_or_create(name) is not None
+                if name in recent:
+                    recent.remove(name)
+                recent = [*recent[-1:], name]
+                registered.add(name)
+                assert loaded_names(dispatcher) == sorted(recent)
+                assert [row["scenario"] for row in dispatcher.scenarios.list()] == sorted(registered)
+            wait_until(lambda: dispatcher.lifecycle.unload_if_idle("c"))
+            backend = registry.factory.backend_factory
+            with patch.object(backend, "has_registration", wraps=backend.has_registration) as lookup:
+                assert registry.get_or_create("c", allow_implicit_creation=False) is not None
+                assert lookup.call_count == 1
+            with pytest.raises(ScenarioLimitReachedError, match=r"reef\.max-scenarios"):
+                registry.get_or_create("overflow")
+            with pytest.raises(ScenarioLimitReachedError):
+                dispatcher.lifecycle.create_scenario("overflow")
+            assert not dispatcher.scenarios.has("overflow")
+            assert storage.read_settings("overflow") == ScenarioSettings()
+            assert [row["scenario"] for row in dispatcher.scenarios.list()] == ["a", "b", "c"]
+        finally:
+            dispatcher.close()
 
-        assert loaded_names(dispatcher) == ["a", "c"]
-        assert [row["scenario"] for row in dispatcher.scenarios.list()] == ["a", "b", "c"]
-    finally:
-        dispatcher.close()
 
-
-@pytest.mark.unit
-def test_full_service_refuses_a_load_when_no_scenario_is_idle(tmp_path) -> None:
-    dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_loaded_scenarios=1))
-    try:
-        busy = dispatcher.lifecycle.registry.get_or_create("a")
-        assert busy is not None
-        measurement = busy.operations.start("ingest/write")
-        assert not dispatcher.lifecycle.unload_if_idle("a")
-
-        with pytest.raises(ScenarioCapacityFullError) as refused:
-            dispatcher.lifecycle.registry.get_or_create("b")
-
-        assert refused.value.retry_after_seconds > 0
-        assert loaded_names(dispatcher) == ["a"]
-        measurement.finish(succeeded=True)
-        assert dispatcher.lifecycle.registry.get_or_create("b") is not None
-        assert loaded_names(dispatcher) == ["b"]
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_concurrent_loads_share_the_load_limit(tmp_path) -> None:
+@pytest.mark.integration
+def test_concurrent_contenders_share_the_limit_and_a_later_load_can_use_the_slot(tmp_path):
     class SlowLoads(ScenarioLimits):
-        """The built-in admission, with a delay. The delay lets a second load run at the same time as the first."""
-
         def admit_load(self, scenario: str, *, loaded: tuple[LoadedScenario, ...]) -> LoadAdmission:
             admission = super().admit_load(scenario, loaded=loaded)
             time.sleep(0.05)
             return admission
 
     dispatcher = make_dispatcher(tmp_path, admission=SlowLoads(max_loaded_scenarios=1))
+    registry = dispatcher.lifecycle.registry
+    ready = Barrier(3)
 
-    def load(name: str) -> None:
-        # Timing decides which load is refused. The test checks only the limit.
-        with suppress(ScenarioCapacityFullError):
-            dispatcher.lifecycle.registry.get_or_create(name)
+    def load(name):
+        ready.wait(timeout=5)
+        try:
+            return registry.get_or_create(name)
+        except ScenarioCapacityFullError as exc:
+            assert exc.retry_after_seconds > 0
+            return None
 
     try:
-        threads = [Thread(target=load, args=(name,)) for name in ("a", "b")]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            outcomes = list(pool.map(load, ("a", "b", "c")))
+        (winner,) = loaded_names(dispatcher)
+        assert registry.require(winner) in outcomes
 
-        assert len(loaded_names(dispatcher)) == 1
-    finally:
-        dispatcher.close()
+        def admit_next():
+            try:
+                return registry.get_or_create("next") is not None
+            except ScenarioCapacityFullError:
+                return False
 
-
-@pytest.mark.unit
-def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) -> None:
-    storage = SQLiteScenarioStorage(tmp_path / "records")
-    dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_scenarios=1), storage=storage)
-    try:
-        dispatcher.lifecycle.registry.get_or_create("a")
-        # A worker of the dispatcher can hold a lock of the scenario for a moment, and it is then not idle.
-        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("a"))
-
-        # A registered scenario loads again. The limit counts registrations, not loads.
-        assert dispatcher.lifecycle.registry.get_or_create("a") is not None
-        with pytest.raises(ScenarioLimitReachedError, match=r"reef\.max-scenarios"):
-            dispatcher.lifecycle.registry.get_or_create("b")
-        with pytest.raises(ScenarioLimitReachedError):
-            dispatcher.lifecycle.create_scenario("b")
-
-        assert not dispatcher.scenarios.has("b")
-        assert storage.read_settings("b") == ScenarioSettings()
+        wait_until(admit_next)
+        assert loaded_names(dispatcher) == ["next"]
+        assert dispatcher.scenarios.has(winner)
     finally:
         dispatcher.close()
 
@@ -372,28 +396,8 @@ def test_admission_limits_apply_at_capacity_and_evict_the_oldest_first() -> None
             assert admission.candidates == (tuple(map(str, range(count))) if count >= limit else ())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("held_lock", ["registry", "cycle"])
-def test_unload_returns_without_waiting_for_scenario_locks(tmp_path, held_lock) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    try:
-        dispatcher.lifecycle.registry.get_or_create("math")
-        if held_lock == "registry":
-            lock = dispatcher.lifecycle.registry.lock_for("math")
-        else:
-            lock = dispatcher.lifecycle.local_workers.cycle_lock("math")
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            with lock:
-                assert pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2) is False
-                assert loaded_names(dispatcher) == ["math"]
-            wait_until(lambda: pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2))
-        assert loaded_names(dispatcher) == []
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_registry_skips_list_registrations_when_admission_ignores_count(
+@pytest.mark.integration
+def test_admission_reads_registration_counts_only_when_the_policy_needs_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_scenarios=None))
@@ -455,33 +459,10 @@ def test_registry_skips_list_registrations_when_admission_ignores_count(
         registry.get_or_create("epsilon")
         assert subclass_counts == [2, 0]
         assert list_calls == 3
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_get_or_create_existing_unloaded_scenario_skips_duplicate_has_registration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    try:
-        registry = dispatcher.lifecycle.registry
-        registry.get_or_create("math")
-        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
-
-        has_calls = 0
-        original_has = registry.factory.backend_factory.has_registration
-
-        def counting_has(scenario: str, **kwargs):
-            nonlocal has_calls
-            has_calls += 1
-            return original_has(scenario, **kwargs)
-
-        monkeypatch.setattr(registry.factory.backend_factory, "has_registration", counting_has)
-        loaded = registry.get_or_create("math", allow_implicit_creation=False)
-        assert loaded is not None
-        # Only directory.has() checks registration; _resolve() skips the duplicate call.
-        assert has_calls == 1
+        for name in ("alpha", "gamma", "delta", "epsilon"):
+            wait_until(partial(dispatcher.lifecycle.unload_if_idle, name))
+            assert registry.get_or_create(name, allow_implicit_creation=False) is not None
+        assert list_calls == 3 and subclass_counts == [2, 0] and seen_counts == [1]
     finally:
         dispatcher.close()
 
@@ -505,9 +486,11 @@ def test_publication_never_refreshes_a_scenarios_idle_time(size, cycles):
             dispatcher.close()
 
 
-@pytest.mark.unit
-@given(failures=st.integers(1, 8))
-def test_a_transient_idle_check_failure_does_not_retire_the_worker(failures):
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.integers(1, 8), st.integers(1, 4))
+@example(8, 1)
+def test_maintenance_recovers_each_failed_name_without_skipping_its_neighbors(failures, neighbors):
     from types import SimpleNamespace
 
     from sqlalchemy.exc import OperationalError
@@ -516,13 +499,16 @@ def test_a_transient_idle_check_failure_does_not_retire_the_worker(failures):
 
     def unload(name):
         attempts.append(name)
-        if name == "busy":
+        if name == "busy" and attempts.count(name) <= failures:
             raise OperationalError("SELECT", {}, OSError("database offline"))
 
+    names = ["busy", *[f"idle-{i}" for i in range(neighbors)]]
     worker = SimpleNamespace(
-        registry=SimpleNamespace(unused_since=lambda _: ("busy", "idle")),
-        local_workers=SimpleNamespace(closed=SimpleNamespace(wait=lambda _: len(attempts) >= 2 * failures)),
+        registry=SimpleNamespace(unused_since=lambda _: tuple(names)),
+        local_workers=SimpleNamespace(
+            closed=SimpleNamespace(wait=lambda _: len(attempts) >= len(names) * (failures + 1))
+        ),
         unload_if_idle=unload,
     )
     dispatcher_lifecycle.DispatcherLifecycle.run_idle_unload(worker, 1, 1)
-    assert attempts == ["busy", "idle"] * failures
+    assert attempts == names * (failures + 1)
