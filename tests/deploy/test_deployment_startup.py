@@ -10,10 +10,10 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.polling import WAIT_SECONDS, wait_until
 
 from reef.cli import main as cli_main
 from reef.deploy import orchestrator
+from tests.support.polling import WAIT_SECONDS, wait_until
 
 
 def _write_stack(path: Path, run_dir: Path) -> None:

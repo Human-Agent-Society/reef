@@ -23,7 +23,7 @@ def test_every_rollout_must_have_an_eligible_call_before_the_step_trains(stale, 
     reports, records = [], {}
     for i, old in enumerate([*stale, False]):
         call, report = f"c{i}", f"r{i}"
-        records[call] = {"artifact_id": f"v{3-lag}" if old else "v4"}
+        records[call] = {"artifact_id": f"v{3 - lag}" if old else "v4"}
         records[report] = {"payload": {"metadata": dict(grid, step=0, group=0, rollout=i)}}
         reports.append({"agent_record_id": report, "sequence": i + 1, "score": i, "references": [call]})
     state = {"versions": [f"v{i}" for i in range(4)]}

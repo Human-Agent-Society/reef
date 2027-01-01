@@ -14,7 +14,6 @@ from urllib.parse import quote
 import httpx
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.queue_transport import expire_lease, headers, queue_server, remote
 
 from reef.control.workers.serving import QueueStartupReporter
 from reef.core.http.data import task_incarnation, task_response, utc_time
@@ -26,6 +25,7 @@ from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.data.sync import data_sync_key
+from tests.support.queue_transport import expire_lease, headers, queue_server, remote
 
 KIND = "training_job:tinker"
 

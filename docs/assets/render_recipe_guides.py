@@ -149,10 +149,13 @@ def loop_figure(theme: str, fonts, cards, label: str, title: str, subtitle: str,
         start_x = source_x + card_width if right else source_x
         if source_row == target_row:
             end_x = target_x if right else target_x + card_width
-            points, head = f"M{start_x} {middle_y} L{end_x} {middle_y}", (
-                end_x,
-                middle_y,
-                "right" if right else "left",
+            points, head = (
+                f"M{start_x} {middle_y} L{end_x} {middle_y}",
+                (
+                    end_x,
+                    middle_y,
+                    "right" if right else "left",
+                ),
             )
         else:
             end_x = target_x + card_width / 2

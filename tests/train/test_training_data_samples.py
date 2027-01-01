@@ -7,8 +7,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.trajectories import policy_trajectory, recorded_trajectory
 
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import (
@@ -26,6 +24,8 @@ from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories, trajectory_groups
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
+from tests.support.objectives import SLIME_ALGORITHMS
+from tests.support.trajectories import policy_trajectory, recorded_trajectory
 
 
 def captured_trajectory(record_id="inference-1", reward=1.0):

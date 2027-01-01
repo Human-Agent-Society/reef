@@ -18,9 +18,6 @@ from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.support.runtime_stubs import RunningEngines
-from tests.support.stub_engine import bare_worker
-
 from reef.core.weight_layout import WeightFiles
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
@@ -36,6 +33,8 @@ from reef.inference.engines.vllm.service import VLLMInferenceService
 from reef.inference.engines.vllm.worker import VLLMWorker
 from reef.inference.engines.worker import EngineSlots, EngineWorker
 from reef.inference.serving import AdapterServingRuntime
+from tests.support.runtime_stubs import RunningEngines
+from tests.support.stub_engine import bare_worker
 
 
 @dataclass(frozen=True)

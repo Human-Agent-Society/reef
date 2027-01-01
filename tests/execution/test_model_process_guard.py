@@ -10,9 +10,9 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from tests.support.polling import wait_until
 
 from reef.execution.executor.process_guard import DEPLOYMENT_ENV, _directory, retire
+from tests.support.polling import wait_until
 
 
 @pytest.mark.parametrize("forced", [False, True])

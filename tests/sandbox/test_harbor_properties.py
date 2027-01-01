@@ -12,12 +12,12 @@ from unittest.mock import Mock, patch
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.e2b_trials import VERIFIER_IMAGE, prepared_image
 
 from reef.execution.sandbox.harbor_cli import failure_output, harbor_command, harbor_environment
 from reef.execution.sandbox.modal.executor import ModalSession
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.task_environment import environment_config
+from tests.support.e2b_trials import VERIFIER_IMAGE, prepared_image
 
 
 # Fixes: 630853196, 08e04ef6a, 724dfd089, 6f236ceb1

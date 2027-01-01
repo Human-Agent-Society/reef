@@ -19,8 +19,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from tests.support.harness_jobs import harness_backend, head_of
-
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness.policy import NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
@@ -38,6 +36,7 @@ from reef.train.harness_backend.multimodal import MultimodalSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import Trace, Workspace
 from reef.train.types.results import TrainingCommit
+from tests.support.harness_jobs import harness_backend, head_of
 
 #: What marks the plan call's prompt, the first of a request's calls.
 PLAN_MARKER = '"needs_tool": true or false'

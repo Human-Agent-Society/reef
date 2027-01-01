@@ -17,7 +17,6 @@ from urllib.request import Request, urlopen
 
 import pytest
 import yaml
-from tests.support.polling import WAIT_SECONDS, reef_server_url, wait_until
 
 import reef
 from reef.cli import main
@@ -26,6 +25,7 @@ from reef.core.errors import DeployConfigError
 from reef.deploy import orchestrator
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import assemble_provider_processes
+from tests.support.polling import WAIT_SECONDS, reef_server_url, wait_until
 
 
 @pytest.fixture

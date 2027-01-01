@@ -45,6 +45,7 @@ def tensorize_external_fields(data: dict[str, Any], extra_dtypes: Mapping[str, s
     lists.
     """
     import torch
+
     from reef.train.slime_backend.reef_adapters.worker_hooks import resolve_tensor_dtype
 
     dtypes = {"advantages": torch.float32, "returns": torch.float32}

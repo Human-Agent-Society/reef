@@ -7,9 +7,9 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.verifier import CALLS_FILE, MAX_CALLS_FILE_BYTES, append_verifier_call
-from tests.support.rollout_worker import rollout
 
 from reef.evaluation.service.calls import MAX_VERIFIER_BYTES, verifier_output
+from tests.support.rollout_worker import rollout
 
 
 @pytest.mark.property

@@ -10,10 +10,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from tests.support.records import inference, report
-from tests.support.round_scripts import REPLY, ServedReef, accept_reports, registered_trajectories, run_round
 
 from reef.core.trajectory.rendering import TeacherRequest
+from tests.support.records import inference, report
+from tests.support.round_scripts import REPLY, ServedReef, accept_reports, registered_trajectories, run_round
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 OPD = REPO_ROOT / "recipes" / "opd"

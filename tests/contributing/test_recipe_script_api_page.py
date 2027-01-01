@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 import reef_client.recipe as script_api
+
 from tests.support.guide_code_blocks import code_blocks
 
 PAGE = Path(__file__).resolve().parents[2] / "docs" / "reference" / "recipe-script-api.rst"

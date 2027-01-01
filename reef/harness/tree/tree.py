@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
-
 #: The most bytes of one path segment: the longest file name of the common file systems.
 MAX_SEGMENT_BYTES = 255
 #: The most bytes of one path. It is far below the longest path of Linux, 4096 bytes, which also counts the directory

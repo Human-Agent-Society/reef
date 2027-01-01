@@ -23,7 +23,6 @@ from reef.storage.sql.scenario.evaluations import (
 from reef.storage.sql.scenario.samples import stage_record_log_table, stage_record_table
 from reef.storage.sql.scenario.state_documents import state_document_table
 
-
 PG_MAX_IDENTIFIER_LENGTH = 63
 COLLIDING_TEST_SCHEMA = "reef_test_498e8fd85af74bffbc6c6a76b9918872"
 CREATE_INDEX_RE = re.compile(r"CREATE (?:UNIQUE )?INDEX (\S+)")
@@ -77,10 +76,10 @@ def test_postgres_index_names_fit_and_do_not_collide() -> None:
             names = compiled_index_names(metadata)
             assert names, f"Expected indexes for {group}"
             for name in names:
-                assert (
-                    len(name) <= PG_MAX_IDENTIFIER_LENGTH
-                ), f"{group} index name exceeds {PG_MAX_IDENTIFIER_LENGTH} chars in schema {schema!r}: {name!r}"
+                assert len(name) <= PG_MAX_IDENTIFIER_LENGTH, (
+                    f"{group} index name exceeds {PG_MAX_IDENTIFIER_LENGTH} chars in schema {schema!r}: {name!r}"
+                )
             duplicates = {name for name in names if names.count(name) > 1}
-            assert (
-                not duplicates
-            ), f"{group} index name collision in schema {schema!r}: {sorted(duplicates)} (all: {sorted(names)})"
+            assert not duplicates, (
+                f"{group} index name collision in schema {schema!r}: {sorted(duplicates)} (all: {sorted(names)})"
+            )

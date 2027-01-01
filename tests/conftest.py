@@ -94,10 +94,9 @@ def dispatcher_stack() -> Iterator[ExitStack]:
 @pytest.fixture
 def idle_dispatcher(tmp_path):
     """Give service tests real dependencies without starting workers or opening a network listener."""
-    from tests.support.coordination import memory_coordination
-
     from reef.control.assembly import assemble_dispatcher
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+    from tests.support.coordination import memory_coordination
 
     with assemble_dispatcher(
         scenario_storage=SQLiteScenarioStorage(),

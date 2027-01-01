@@ -7,8 +7,6 @@ from threading import Event
 
 import pytest
 from sqlalchemy.exc import OperationalError
-from tests.support.polling import wait_until
-from tests.support.queue_transport import queue_server, remote
 
 from reef.core.work.data import DATA_IMPORT_KIND
 from reef.core.work.queue import NewWork
@@ -16,6 +14,8 @@ from reef.storage.coordination import clock
 from reef.storage.coordination.clock import HostClock
 from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from tests.support.polling import wait_until
+from tests.support.queue_transport import queue_server, remote
 
 
 @pytest.mark.property

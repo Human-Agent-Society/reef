@@ -8,8 +8,6 @@ from dataclasses import replace
 from itertools import product
 
 import pytest
-from tests.support.coordination import memory_coordination
-from tests.support.job_data import job_data_ref
 
 from reef.core.messages import Message
 from reef.core.training_jobs import SavedCheckpoint
@@ -46,6 +44,8 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.service.job_queue import listed_checkpoints
+from tests.support.coordination import memory_coordination
+from tests.support.job_data import job_data_ref
 
 
 def training_job(**fields) -> TrainingJob:

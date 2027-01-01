@@ -10,9 +10,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.polling import WAIT_SECONDS, wait_until
 
 from reef.execution.processes import ProcessRequest, ProcessScope, ProcessScopeClosedError
+from tests.support.polling import WAIT_SECONDS, wait_until
 
 
 def request(tmp_path: Path, source: str, **changes: object) -> ProcessRequest:

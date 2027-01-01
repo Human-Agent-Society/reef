@@ -10,10 +10,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from tests.support.runtime_stubs import StubTrainingComponent
-
 from reef.core.training_jobs import JobStatus
 from reef.storage.data.training_job import TrainingJob
+from tests.support.runtime_stubs import StubTrainingComponent
 
 
 def task_name(item_id: str) -> str:

@@ -20,13 +20,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_jobs
-from tests.support.harness_service import create_harness_scenario, harness_dispatcher
-from tests.support.records import recorded_call, report
-from tests.support.script_process import run_script
-from tests.support.served_app import Served
-from tests.support.serving import wait_for_serving
-from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
@@ -46,6 +39,13 @@ from reef.harness.adapters import get_adapter
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord
+from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_jobs
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher
+from tests.support.records import recorded_call, report
+from tests.support.script_process import run_script
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
+from tests.support.slow_model import SLOW_PARTS, slow_model
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "reasoning_bank" / "recipe"

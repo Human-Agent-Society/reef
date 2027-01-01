@@ -9,10 +9,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.job_data import job_data_ref
-from tests.support.polling import wait_until
-from tests.support.training_deployment import LocalFacts
-from tests.support.trajectories import policy_trajectory
 
 from reef.core.training_jobs import SavedCheckpoint
 from reef.protocol.training.job_data import JobData
@@ -20,6 +16,10 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train import local_jobs
 from reef.train.component import JobFailedWithMetricsError
+from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_until
+from tests.support.training_deployment import LocalFacts
+from tests.support.trajectories import policy_trajectory
 
 
 class RecordingJobs(local_jobs.LocalJobComponent):

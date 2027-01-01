@@ -16,6 +16,30 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.serve import CapturedTurn
 from reef_client.sse import SSEAccumulator
+
+from reef.core.work.evaluation import (
+    AGENT_CALLS_METADATA,
+    EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
+    TASK_TEMPLATE_KIND,
+    EvaluationRollout,
+    agent_calls_kept,
+    template_item_id,
+)
+from reef.core.work.queue import NewWork
+from reef.evaluation.service import artifact_endpoint
+from reef.evaluation.service.calls import ModelCallRefusal, PendingCalls, RolloutCalls, verifier_output
+from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+from reef.evaluation.service.task_templates import DockerfileTemplateBuilder
+from reef.evaluation.service.template_worker import TaskTemplateWorker
+from reef.evaluation.service.worker import EvaluationRolloutWorker, run_while_held
+from reef.execution.workers import ItemFailedError, WorkerStoppedError
+from reef.protocol.base import ReefError
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from tests.support.coordination import memory_coordination
 from tests.support.provider_streams import STREAMS
 from tests.support.rollout_worker import (
@@ -53,30 +77,6 @@ from tests.support.rollout_worker import (
     scripted_provider,
     timed_turn,
 )
-
-from reef.core.work.evaluation import (
-    AGENT_CALLS_METADATA,
-    EVALUATION_ROLLOUT_KIND,
-    EVALUATIONS_QUEUE,
-    FAILURE_CAUSE_METADATA,
-    TASK_TEMPLATE_KIND,
-    EvaluationRollout,
-    agent_calls_kept,
-    template_item_id,
-)
-from reef.core.work.queue import NewWork
-from reef.evaluation.service import artifact_endpoint
-from reef.evaluation.service.calls import ModelCallRefusal, PendingCalls, RolloutCalls, verifier_output
-from reef.evaluation.service.endpoints import LocalCandidateEndpoints
-from reef.evaluation.service.task_templates import DockerfileTemplateBuilder
-from reef.evaluation.service.template_worker import TaskTemplateWorker
-from reef.evaluation.service.worker import EvaluationRolloutWorker, run_while_held
-from reef.execution.workers import ItemFailedError, WorkerStoppedError
-from reef.protocol.base import ReefError
-from reef.protocol.evaluation.scores import RolloutScore
-from reef.storage.coordination.work_queue import WorkLeaseLostError
-from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
-from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 @pytest.mark.property
@@ -969,7 +969,6 @@ def test_attempt_histories_preserve_each_outcome_and_reject_unknown_indices(scor
 @pytest.mark.integration
 def test_reopened_queue_preserves_attempt_clocks_and_causes_across_four_workers(tmp_path: Path) -> None:
     from contextlib import closing
-    from tests.support.rollout_worker import SandboxErrorLab
 
     from reef.core.work.evaluation import (
         ATTEMPTS_METADATA,
@@ -978,6 +977,7 @@ def test_reopened_queue_preserves_attempt_clocks_and_causes_across_four_workers(
         rollout_attempts,
         sandbox_requeue_metadata,
     )
+    from tests.support.rollout_worker import SandboxErrorLab
 
     path = tmp_path / "coordination"
     with closing(SQLiteCoordinationDatabase(path)) as database:

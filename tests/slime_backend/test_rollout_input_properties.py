@@ -9,8 +9,6 @@ from unittest.mock import Mock, patch
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.chat_templates import CharTemplate
-from tests.support.request_training import atif
 
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.protocol.samples import TaskSample, TrajectorySample
@@ -27,6 +25,8 @@ from reef.train.slime_backend.objectives.loss_families import resolve_loss_famil
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, HarborSettings
+from tests.support.chat_templates import CharTemplate
+from tests.support.request_training import atif
 
 pytestmark = pytest.mark.unit
 limit = st.one_of(st.none(), st.integers(1, 40))
@@ -164,9 +164,8 @@ def test_sft_trains_every_assistant_token_even_if_reward_is_absent_or_null(answe
 @settings(max_examples=10, deadline=None)
 @given(st.lists(st.from_regex("[a-z]{1,8}", fullmatch=True), min_size=1, max_size=5, unique=True))
 def test_rollout_manifest_names_tasks_through_their_job_mount(names):
-    from tests.support.slime_stack import Stack
-
     from reef.protocol.samples import TaskFiles
+    from tests.support.slime_stack import Stack
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -200,6 +199,7 @@ def test_rollout_manifest_names_tasks_through_their_job_mount(names):
 def test_failed_builds_are_shared_within_a_group_and_retried_between_groups(outcomes):
     import asyncio
     from types import SimpleNamespace
+
     from reef.train.slime_backend.rollouts import HarborRolloutSession
 
     builds = []

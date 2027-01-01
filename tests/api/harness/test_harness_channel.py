@@ -12,6 +12,13 @@ from threading import Event
 
 import pytest
 from aiohttp.test_utils import TestClient
+
+from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
+from reef.harness.adapters import get_adapter
+from reef.harness.adapters.descriptor import DescriptorError
+from reef.harness.adapters.descriptor_parser import load_descriptor
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
 from tests.api.harness.harness_channel import (
     HEADERS,
     PATCHES,
@@ -25,13 +32,6 @@ from tests.api.harness.harness_channel import (
 from tests.support.harness_jobs import changed_rules
 from tests.support.harness_render import descriptor_data, write_descriptor
 from tests.support.harness_service import job_backend
-
-from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
-from reef.harness.adapters import get_adapter
-from reef.harness.adapters.descriptor import DescriptorError
-from reef.harness.adapters.descriptor_parser import load_descriptor
-from reef.harness.tree.render import render_tree
-from reef.harness.tree.tree import HarnessTree, TreePatch
 
 TREE_V1 = HarnessTree(changed_rules("marker rules\n"))
 TREE_V2 = HarnessTree(changed_rules("marker marker rules\n"))
