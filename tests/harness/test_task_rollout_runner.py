@@ -23,7 +23,11 @@ from reef.core.tasks.harbor import HarborTask, write_harbor_task
 from reef.core.tasks.split import TaskSplit, read_split_manifest
 from reef.core.work.images import PreparedImage
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT, HARBOR_MODAL_ENVIRONMENT
+from reef.execution.sandbox.task_environment import (
+    HARBOR_DOCKER_ENVIRONMENT,
+    HARBOR_E2B_ENVIRONMENT,
+    HARBOR_MODAL_ENVIRONMENT,
+)
 from reef.harness.capture import CaptureObserver, TaggedStore, call_answered
 from reef.harness.harbor.rollouts import (
     DEFAULT_AGENT,
@@ -246,7 +250,10 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
     call = lab.calls[0]
     assert call["task_path"] == task_path and call["key"] == ran.rollout_id
     assert call["tags"] == {"task": "t1", "rollout": ran.rollout_id, "arm": "hint"}
-    assert call["overrides"] == {"environment": {"type": "docker"}, "extra_instructions": ["Count with ls | wc -l.\n"]}
+    assert call["overrides"] == {
+        "environment": {"type": "docker", "import_path": HARBOR_DOCKER_ENVIRONMENT},
+        "extra_instructions": ["Count with ls | wc -l.\n"],
+    }
     agent = call["agent"]
     assert agent["name"] == "terminus-2" and agent["model_name"] == "openai/qwen3.8:27b"
     assert agent["kwargs"]["api_base"].startswith("http://127.0.0.1:") and agent["kwargs"]["api_base"].endswith("/v1")
