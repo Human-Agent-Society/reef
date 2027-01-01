@@ -13,12 +13,15 @@ import copy
 import json
 import socket
 import struct
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 import reef.routing.preview as routing_preview
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
@@ -869,3 +872,73 @@ def test_settings_never_show_the_token_and_wait_out_the_routers_write_allowance(
     assert TOKEN not in repr(settings)
     assert settings.preview_url == "http://127.0.0.1:8080" + PREVIEW_PATH
     assert settings.http_timeout_seconds == 7 + routing_preview.RESPONSE_WRITE_ALLOWANCE_SECONDS == 12
+
+
+def test_the_preview_encodes_the_conversation_off_the_event_loop(monkeypatch):
+    from reef.routing import preview
+
+    on_loop = threading.get_ident()
+    threads = []
+    build = preview.preview_body
+
+    def capture(scenario, payload):
+        threads.append(threading.get_ident())
+        return build(scenario, payload)
+
+    monkeypatch.setattr(preview, "preview_body", capture)
+    decision, calls = select_once(json_reply(selection_reply("chat-opd", "default", "chat-student", method="static")))
+    assert isinstance(decision, RoutingDecision) and len(calls) == 1
+    assert len(threads) == 1 and threads[0] != on_loop
+
+
+@settings(max_examples=8, deadline=None)
+@given(cancellations=st.integers(1, 4), fail=st.booleans())
+def test_cancelled_selection_drains_the_builder_before_returning(cancellations, fail):
+    release = threading.Event()
+    finished = threading.Event()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+
+        def build(scenario, payload):
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                assert release.wait(10)
+                if fail:
+                    raise ValueError("conversion failed")
+                return b"{}"
+            finally:
+                finished.set()
+
+        reply = json_reply(selection_reply("chat-opd", "default", "chat-student", method="static"))
+        async with fake_router(reply) as (router, url), started(url) as client:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(routing_preview, "preview_body", build)
+                task = asyncio.create_task(client.select(ROUTING, CHAT, request_payload()))
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    for _ in range(cancellations):
+                        task.cancel()
+                        await asyncio.sleep(0)
+                        assert not task.done()
+                finally:
+                    release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert finished.is_set() and not router.requests
+
+    asyncio.run(run())
+
+
+@settings(max_examples=8, deadline=None)
+@given(st.text(min_size=1, max_size=17), st.integers(min_value=2**64, max_value=2**90))
+def test_batched_preview_preserves_exact_json_and_yields_between_messages(text, number):
+    payload = {"messages": [{"role": "user", "content": [(text * 4096)[:4096], number]}] * 80}
+    expected = {"model": routing_preview.scenario_entrypoint(CHAT.name), **payload}
+    yields = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(routing_preview.time, "sleep", yields.append)
+        body = routing_preview.preview_body(CHAT, payload)
+    assert body == json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode()
+    assert len(yields) >= 2 and not any(yields)
