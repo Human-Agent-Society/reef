@@ -265,7 +265,9 @@ terminal failure or with no space to start workers, use the same ``SaveRoot.of_o
   If the job entry is missing, Reef can restore missing start files and metrics. It checks the rollout,
   objective, algorithm state, schedule and native sample counts before and after the transfer. A mismatch
   keeps the export pinned. Restore the original state before retrying. The retry preserves the job's
-  checkpoint list and result.
+  checkpoint list and result. On a shared save root, the export marker records the root ID so a worker
+  can finish the save on another mount even before the start link exists. Keep the root ID file when
+  moving the save. An older marker without a root ID needs the original path or a matching start link.
 - Only if the export is no longer needed, call ``root.abandon_publication(job_id, rollout_id, step)``. This
   records abandonment before allowing eviction. Neither operation can interrupt a publisher already running.
 

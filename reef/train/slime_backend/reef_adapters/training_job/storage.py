@@ -23,6 +23,7 @@ from typing import Any
 from reef.core.errors import InternalError
 from reef.storage.durable_files import fsync_dir, mkdir_durable, read_json, write_json, write_text
 from reef.train.local_jobs import RESULT_FILE
+from reef.train.slime_backend.checkpoints import read_root_id
 
 POLICIES = {"latest", "best_reward"}
 Inventory = tuple[list[dict[str, Any]], list[str]]
@@ -224,9 +225,17 @@ def write_hf_export_marker(output_dir: Path, rollout_id: int) -> None:
     """
     sync_hf_export_dir(output_dir)
     fsync_dir(output_dir.parent)
+    directory = output_dir.resolve()
+    # A crash can leave a receipt before the worker has written the start link.
+    root_id = read_root_id(directory.parent.parent)
     write_json(
         output_dir / HF_COMPLETE_MARKER,
-        {"version": 1, "rollout_id": rollout_id, "directory": str(output_dir.resolve())},
+        {
+            "version": 1,
+            "rollout_id": rollout_id,
+            "directory": str(directory),
+            **({"root_id": root_id} if root_id is not None else {}),
+        },
     )
 
 
@@ -241,13 +250,28 @@ def hf_export_complete(output_dir: Path, rollout_id: int, *, written_at: Path | 
         payload = read_json(marker)
     except (OSError, ValueError):
         return False
+    if (
+        payload is None
+        or type(payload.get("version")) is not int
+        or payload.get("version") != 1
+        or type(payload.get("rollout_id")) is not int
+        or payload.get("rollout_id") != rollout_id
+        or not isinstance(payload.get("directory"), str)
+    ):
+        return False
+    directory = output_dir.resolve()
+    if "root_id" not in payload:
+        # A legacy marker needs the writer's exact path, possibly from a validated start link.
+        return payload["directory"] == str(directory if written_at is None else written_at)
+    root = directory.parent.parent
+    root_id = read_root_id(root)
+    original = Path(payload["directory"])
     return (
-        payload is not None
-        and type(payload.get("version")) is int
-        and payload.get("version") == 1
-        and type(payload.get("rollout_id")) is int
-        and payload.get("rollout_id") == rollout_id
-        and payload.get("directory") == str(output_dir.resolve() if written_at is None else written_at)
+        root_id is not None
+        and payload["root_id"] == root_id
+        and original.is_absolute()
+        and ".." not in original.parts
+        and original.parts[-2:] == directory.parts[-2:]
     )
 
 

@@ -250,7 +250,12 @@ def publish_saved_checkpoint(
         if not recorded:
             check_publication_start(start, export, expected, allow_missing=True)
             if not (export / PUBLISHED_START).exists():
-                write_published_start(export, start)
+                write_published_start(
+                    export,
+                    start,
+                    root_id=read_root_id(storage.root),
+                    relative_start=start.relative_to(storage.root).as_posix(),
+                )
             if not (start / START_STATE).exists():
                 expected.write(start)
         check_publication_start(start, export, expected)
