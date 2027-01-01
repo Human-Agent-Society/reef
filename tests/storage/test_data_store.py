@@ -56,7 +56,14 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data import store as data_module
-from reef.storage.data.item_kinds import TaskFilesReference, json_digest, record_digest, run_call_id, task_partition
+from reef.storage.data.item_kinds import (
+    TaskFilesReference,
+    copied_record,
+    json_digest,
+    record_digest,
+    run_call_id,
+    task_partition,
+)
 from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
@@ -6929,3 +6936,12 @@ def test_pruning_with_lifecycle_reconciles_external_sqlite_restore(tmp_path, mon
         assert did_restore is True
         assert store.record_retention.held_bytes() <= max_bytes
         assert store.record_retention.prune(max_bytes) == 0
+
+
+@pytest.mark.parametrize("explicit", [None, "new"])
+def test_prior_record_payloads_keep_their_original_artifact_fallback_and_digest(explicit):
+    content = {**record_content("legacy"), "artifact_id": explicit, "payload": {"artifact_id": "fallback"}}
+    before = canonical_json(content)
+    record = copied_record("coding/legacy", content, "coding", "destination")
+    assert record.artifact_id == (explicit or "fallback")
+    assert canonical_json(content) == before
