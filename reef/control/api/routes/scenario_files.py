@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 from aiohttp import web
 
@@ -16,6 +17,8 @@ from reef.core.errors import MissingResourceError, ScenarioNotFoundError
 from reef.core.http.auth import holds_download_signature, holds_service_token, signed_download_url
 from reef.core.http.web import add_public_route
 from reef.train.service.job_queue import scenario_job, scenario_jobs, scenario_requests
+
+ARTIFACT_FILE = web.ResponseKey("artifact_file", Path)
 
 
 def register_scenario_file_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -50,7 +53,10 @@ def register_scenario_file_routes(app: web.Application, *, request_handling: Req
             )
             return web.json_response(listing, headers={"Cache-Control": "no-store"})
         file = await asyncio.to_thread(artifact_file, dispatcher, scenario, artifact_id, component, path)
-        return web.FileResponse(file, headers={"Content-Disposition": f'attachment; filename="{file.name}"'})
+        response = web.FileResponse(file, headers={"Content-Disposition": f'attachment; filename="{file.name}"'})
+        # aiohttp copies the path to a plain Path and opens it later in prepare().
+        response[ARTIFACT_FILE] = file
+        return response
 
     async def jobs(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
