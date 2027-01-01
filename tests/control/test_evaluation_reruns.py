@@ -320,7 +320,7 @@ def test_startup_retries_a_failed_rerun_scan_with_no_queue_rows(read, outages):
             monkeypatch.setattr("reef.control.evaluations.results.DUE_SETTLE_RETRY_SECONDS", 0.02)
             control.open()
             try:
-                wait_until(lambda: len(rows(control.queue)) == 1, timeout_seconds=5)
+                wait_until(lambda: len(rows(control.queue)) == 1)
             finally:
                 control.close()
             assert len(attempts) == outages + 1
