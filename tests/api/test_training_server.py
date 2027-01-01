@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
+from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -92,7 +93,7 @@ LOCAL_TRAINING_BACKEND = "tests.support.training_deployment:LocalDeployment"
 
 
 def service_settings(**overrides) -> ServiceSettings:
-    values = {
+    values: dict[str, Any] = {
         "host": "0.0.0.0",
         "port": 8900,
         "tokens": ("token",),
@@ -149,7 +150,7 @@ def test_loaded_service_config_keeps_handler_options_independent_of_port_interpo
                 assert args.inference_handler_config == ({"tool_call_parser": parser} if parser else {})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "config_name",
     [
@@ -158,7 +159,7 @@ def test_loaded_service_config_keeps_handler_options_independent_of_port_interpo
         "recipes/openclawrl/examples/openclawrl/serve.yaml",
     ],
 )
-def test_cookbook_configs_launch_internal_service_from_reef_settings(
+def test_example_stacks_reload_service_tokens_and_keep_training_budgets_in_native_flags(
     config_name: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -183,32 +184,28 @@ def test_cookbook_configs_launch_internal_service_from_reef_settings(
     # A deployment file holds no recipe: its scenarios mount theirs.
     assert "recipe" not in config["reef"]
 
+    monkeypatch.setenv("REEF_TOKEN", "rotated-token")
+    reloaded = load_deployment(config_path)
+    assert service_config_from_mapping(reloaded).tokens == ("rotated-token",)
+    assert args.tokens == ("test-token",)
+    if "openclawrl" in config_name:
+        from reef.execution.executor.arguments import native_arguments
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "relative_path",
-    # example-owned stacks (the openclawrl config lives with its example, like recipes/tttd/examples/tttd/serve.yaml)
-    (example_owned("recipes/openclawrl/examples/openclawrl/serve.yaml"),),
-)
-def test_training_configs_make_checkpoint_budget_mandatory(relative_path, monkeypatch) -> None:
-    monkeypatch.setenv("REEF_TOKEN", "test-token")
-    from tests.support.config_helpers import load_deployment
+        retention = config["training"]["checkpoint_retention"]
+        command = native_arguments(config["reef"]["training_backend_options"])
 
-    from reef.execution.executor.arguments import native_arguments
-
-    config = load_deployment(PROJECT_ROOT / relative_path)
-    retention = config["training"]["checkpoint_retention"]
-    command = " ".join(native_arguments(config["reef"]["training_backend_options"]))
-
-    assert retention["max_storage_fraction"] == 0.8
-    assert retention["min_free_space_fraction"] == 0.1
-    assert retention["policy"] == "latest"
-    assert "--reef-checkpoint-max-storage-fraction=0.8" in command
-    assert "--reef-checkpoint-min-free-space-fraction=0.1" in command
+        assert retention["max_storage_fraction"] == 0.8
+        assert retention["min_free_space_fraction"] == 0.1
+        assert retention["policy"] == "latest"
+        assert "--reef-checkpoint-max-storage-fraction=0.8" in command
+        assert "--reef-checkpoint-min-free-space-fraction=0.1" in command
+        assert native_arguments(reloaded["reef"]["training_backend_options"]) == command
 
 
-@pytest.mark.unit
-def test_build_dispatcher_builds_the_training_component(dispatcher_stack, monkeypatch, tmp_path) -> None:
+@pytest.mark.integration
+def test_building_a_harness_service_never_overwrites_the_live_weight_training_component(
+    dispatcher_stack, monkeypatch, tmp_path
+) -> None:
     backend = {}
 
     def factory(config, *, context):
@@ -238,43 +235,50 @@ def test_build_dispatcher_builds_the_training_component(dispatcher_stack, monkey
         "context": RepositoryBackendContext(work_dir=Path("/state/work"), cache_dir=Path("/state/cache")),
     }
 
-
-@pytest.mark.unit
-def test_build_dispatcher_builds_the_harness_component(stub_repository, tmp_path) -> None:
+    assert dispatcher.live.harness_component is None
     # A harness deployment trains no weights.
     settings = {"adapter": "pi", "state_dir": str(tmp_path / "state")}
-    with build(tmp_path, harness_settings=settings, training_backend=None) as dispatcher:
+    with build(tmp_path / "second", harness_settings=settings, training_backend=None) as other:
         # The dispatcher's live objects hold the jobs queue's view; the training workers hold the component that the
         # service built.
-        assert isinstance(dispatcher.live.harness_component, JobQueueComponent)
-        (harness,) = dispatcher.job_components
+        assert isinstance(other.live.harness_component, JobQueueComponent)
+        (harness,) = other.job_components
         assert isinstance(harness, HarnessTrainingComponent)
+        assert other.live.training_component is None
+    assert dispatcher.live.training_component is queued
+    assert dispatcher.job_components == (component,)
 
 
-@pytest.mark.unit
-def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured_inference_handler() -> None:
+@pytest.mark.property
+def test_slime_deployment_and_serving_keep_their_cluster_model_and_handler_independent() -> None:
     from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
     from reef.deploy.server.serving import serving_runtime_config
     from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 
-    settings = service_settings(
-        training_backend="slime",
-        inference_backend="sglang",
-        inference_num_gpus=1,
-        tensor_parallel_size=1,
-        inference_remote={"url": "http://inference:8000"},
-        inference_handler_factory="reef.plugins.inference_runtime:SGLangInferenceHandler",
-        inference_handler_config={"tool_call_parser": "qwen25"},
-    )
     backend = training_deployment_for("slime")
-
-    config = backend.component_config(dataclasses.asdict(settings))
-    assert (config["ray_address"], config["namespace"]) == ("ray-head:6379", "reef")
-    assert config["settings"]["model_path"] == "/models/demo"
-    serving = serving_runtime_config(settings, backend, ArtifactFormat("full"))
-    assert serving["inference_handler_factory"] is SGLangInferenceHandler
-    assert serving["inference_handler_config"] == {"tool_call_parser": "qwen25"}
+    for namespace, model, port, parser in product(
+        ("reef", "other"), ("/models/demo", "/models/second"), (6379, 6380), ("qwen25", "custom-parser")
+    ):
+        address = f"ray-head:{port}"
+        settings = service_settings(
+            ray_address=address,
+            ray_namespace=namespace,
+            model_path=model,
+            training_backend="slime",
+            inference_backend="sglang",
+            inference_num_gpus=1,
+            tensor_parallel_size=1,
+            inference_remote={"url": "http://inference:8000"},
+            inference_handler_factory="reef.plugins.inference_runtime:SGLangInferenceHandler",
+            inference_handler_config={"tool_call_parser": parser},
+        )
+        config = backend.component_config(dataclasses.asdict(settings))
+        assert (config["ray_address"], config["namespace"]) == (address, namespace)
+        assert config["settings"]["model_path"] == model
+        serving = serving_runtime_config(settings, backend, ArtifactFormat("full"))
+        assert serving["inference_handler_factory"] is SGLangInferenceHandler
+        assert serving["inference_handler_config"] == {"tool_call_parser": parser}
 
 
 class HeldJobComponent(StubTrainingComponent):
@@ -311,9 +315,9 @@ class AdapterInference(StubInferenceRuntime):
         return super().serve(artifact.materialize())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("per_scenario_adapters", [False, True], ids=["shared-weights", "per-scenario-adapters"])
-def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter(
+def test_each_of_two_completed_jobs_updates_status_and_serves_a_different_checkpoint(
     tmp_path, monkeypatch, per_scenario_adapters
 ) -> None:
     synchronization_timeout_seconds = 30
@@ -356,33 +360,41 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
             assert "last_drain_at" not in idle and "checkpoint_storage" not in idle
             assert ("adapter_runtime_load_id" in idle) is per_scenario_adapters
 
-            file_request(dispatcher, "math")
-            running = await wait_for(client, finished_jobs=0, running=True)
-            # The training service hands the queued job to the component on its own thread.
-            deadline = time.monotonic() + synchronization_timeout_seconds
-            while not component.submitted and time.monotonic() < deadline:
-                await asyncio.sleep(0.01)
-            (job,) = component.submitted
-            assert running["training_jobs"] == [
-                {
-                    "job_id": job.job_id,
-                    # Control's trainer names the root snapshot; the component got its own start of it.
-                    "start": running["training_jobs"][0]["start"],
-                    "checkpoints_handled": 0,
-                    "train_from": None,
-                    "backend": "stub",
-                }
-            ]
+            for count in range(2):
+                file_request(dispatcher, "math")
 
-            component.finish_jobs()
-            finished = await wait_for(client, finished_jobs=1, running=False)
-            # The status names the artifact that serves the scenario: the job's checkpoint, once it is active.
-            (active,) = [row["artifact_id"] for row in dispatcher.artifacts.list_artifacts("math") if row["active"]]
-            assert finished["served_artifact_id"] == active != idle["served_artifact_id"]
-            if per_scenario_adapters:
-                assert finished["adapter_runtime_load_id"] == "adapter:math:w1"
-            else:
-                assert "adapter_runtime_load_id" not in finished
+                running = await wait_for(client, finished_jobs=count, running=True)
+                # The training service hands the queued job to the component on its own thread.
+                deadline = time.monotonic() + synchronization_timeout_seconds
+                while len(component.submitted) <= count and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                assert len(component.submitted) == count + 1
+                job = component.submitted[-1]
+                assert running["training_jobs"] == [
+                    {
+                        "job_id": job.job_id,
+                        # Control's trainer names the root snapshot; the component got its own start of it.
+                        "start": running["training_jobs"][0]["start"],
+                        "checkpoints_handled": 0,
+                        "train_from": None,
+                        "backend": "stub",
+                    }
+                ]
+
+                component.finish_jobs()
+                finished = await wait_for(client, finished_jobs=count + 1, running=False)
+                # The status names the artifact that serves the scenario: the job's checkpoint, once it is active.
+                (active,) = [
+                    row["artifact_id"] for row in dispatcher.artifacts.list_artifacts("math") if row["active"]
+                ]
+                assert finished["served_artifact_id"] == active != idle["served_artifact_id"]
+                if per_scenario_adapters:
+                    assert finished["adapter_runtime_load_id"] == f"adapter:math:w{count+1}"
+                else:
+                    assert "adapter_runtime_load_id" not in finished
+
+                idle = finished
+            assert len({job.job_id for job in component.submitted}) == 2
 
     try:
         asyncio.run(run())
@@ -442,9 +454,11 @@ def test_stack_graceful_shutdown_ignores_deliberate_child_termination(tmp_path: 
                 process.kill()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group lifecycle")
-def test_stack_shutdown_terminates_descendants_after_the_service_leader_exits(tmp_path: Path, monkeypatch) -> None:
+def test_shutdown_reaps_a_leader_removes_its_pid_and_can_run_again_after_its_child_exits(
+    tmp_path: Path, monkeypatch
+) -> None:
     from reef.deploy.process import ProcessWorker as _Stack
 
     run_dir = tmp_path / "stack"
@@ -483,12 +497,17 @@ subprocess.Popen([sys.executable, "-c", {child_code!r}])
         stack.start()
         leader = stack._procs["service"]
         child_pid = written_pid(child_ready)
+        marker = stack._pid_file("service")
+        assert int(marker.read_text()) == leader.pid
         assert leader.wait(timeout=5) == 0
         assert os.getpgid(child_pid) == leader.pid
 
         stack.shutdown(grace=2)
 
         assert child_stopped.read_text() == str(int(signal.SIGTERM))
+        assert not marker.exists()
+        stack.shutdown(grace=0)
+        assert not marker.exists() and leader.returncode == 0
     finally:
         group = stack._process_groups.get("service")
         if group is not None:
@@ -556,41 +575,39 @@ def test_stack_shutdown_refuses_a_reused_process_group_id(tmp_path: Path, monkey
             assert signals == []
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("returncode", "signal_during_poll", "exit_code"),
-    [
-        # Any unexpected child exit is a failure.
-        (0, False, 1),
-        (1, False, 1),
-        # A signal that arrives after the watchdog began its polling pass, before shutdown made the child exit.
-        (-signal.SIGTERM, True, 0),
-    ],
-)
-def test_the_watchdog_fails_on_an_unexpected_child_exit_only(
-    tmp_path: Path, returncode: int, signal_during_poll: bool, exit_code: int
-) -> None:
+@pytest.mark.property
+def test_watchdog_distinguishes_requested_shutdown_for_every_exit_class(tmp_path: Path) -> None:
+
     from reef.deploy.stack import _Stack
     from reef.execution.executor.uniproc import UniProcExecutor
 
-    stack = _Stack({}, [{"name": "service"}], tmp_path, 60, tmp_path / "serve.yaml")
+    def run(returncode, signal_during_poll) -> None:
+        observed = []
+        stack = _Stack({}, [{"name": "service"}], tmp_path, 60, tmp_path / "serve.yaml")
 
-    class Worker:
-        def status(self):
-            if signal_during_poll:
-                stack._stopping.set()
-            return {"service": returncode}
+        class Worker:
+            def status(self):
+                observed.append(returncode)
+                if signal_during_poll:
+                    stack._stopping.set()
+                return {"service": returncode}
 
-        def read_log(self, *args):
-            return "", 0
+            def read_log(self, *args):
+                return "", 0
 
-    stack._executors["service"] = UniProcExecutor.from_workers([Worker()])
+        stack._executors["service"] = UniProcExecutor.from_workers([Worker()])
 
-    try:
-        stack._watchdog()
-        assert stack.exit_code == exit_code
-    finally:
-        stack._executors["service"].shutdown()
+        try:
+            stack._watchdog()
+            assert stack.exit_code == int(not signal_during_poll)
+            assert stack._stopping.is_set()
+            stack._watchdog()
+            assert observed == [returncode]
+        finally:
+            stack._executors["service"].shutdown()
+
+    for returncode, signal_during_poll in product((0, 1, 127, -signal.SIGTERM, -signal.SIGINT), (False, True)):
+        run(returncode, signal_during_poll)
 
 
 @pytest.mark.integration
@@ -621,21 +638,22 @@ def test_stack_installs_signal_handlers_before_starting_watchdog(tmp_path: Path,
     assert started == [True]
 
 
-@pytest.mark.unit
-def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_both_shutdown_signals_interrupt_a_locked_wait_without_deadlock(tmp_path: Path) -> None:
     # Isolate the real signal and non-reentrant Event lock: a regression must
     # time out a child process, not leave the pytest runner deadlocked.
     program = textwrap.dedent(
         """
         import signal
         import threading
+        import sys
         from pathlib import Path
         from reef.deploy import stack as orchestrator
 
         class InterruptDuringWait(threading.Event):
             def wait(self, timeout=None):
                 with self._cond:
-                    signal.raise_signal(signal.SIGINT)
+                    signal.raise_signal(getattr(signal, sys.argv[1]))
                 return super().wait(0)
 
         class Watcher:
@@ -653,61 +671,74 @@ def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> Non
         assert stack._stopping.is_set()
         """
     )
-    result = subprocess.run(
-        [sys.executable, "-c", program], cwd=tmp_path, capture_output=True, text=True, timeout=15, check=False
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stderr.count("received signal, shutting down") == 1
+    for name in ("SIGINT", "SIGTERM"):
+        result = subprocess.run(
+            [sys.executable, "-c", program, name],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stderr.count("received signal, shutting down") == 1
 
 
-@pytest.mark.unit
-def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.integration
+def test_every_pair_of_shutdown_signals_interrupts_the_remaining_grace_period(tmp_path: Path, monkeypatch) -> None:
     from reef.deploy import stack as stack_module
     from reef.execution.executor.uniproc import UniProcExecutor
 
-    stack = stack_module._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
-    handlers = {}
-    stopped = []
-    monkeypatch.setattr(stack_module.signal, "signal", lambda signum, handler: handlers.setdefault(signum, handler))
+    def run(first, second) -> None:
+        with monkeypatch.context() as patch:
+            stack = stack_module._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
+            handlers = {}
+            stopped = []
+            patch.setattr(stack_module.signal, "signal", lambda signum, handler: handlers.setdefault(signum, handler))
 
-    class Watcher:
-        def start(self):
-            handlers[signal.SIGINT](signal.SIGINT, None)
+            class Watcher:
+                def start(self):
+                    handlers[first](first, None)
 
-        def join(self, timeout):
-            pass
+                def join(self, timeout):
+                    pass
 
-    class Worker:
-        def request_stop(self):
-            stopped.append("requested")
+            class Worker:
+                def request_stop(self):
+                    stopped.append("requested")
 
-        def tree_alive(self):
-            handlers[signal.SIGINT](signal.SIGINT, None)
-            return True
+                def tree_alive(self):
+                    handlers[second](second, None)
+                    return True
 
-        def shutdown(self, grace):
-            stopped.append(grace)
+                def shutdown(self, grace):
+                    stopped.append(grace)
 
-        def read_log(self, name, offset):
-            return "", offset
+                def read_log(self, name, offset):
+                    return "", offset
 
-    def unexpected_wait(seconds):
-        pytest.fail("the second signal should skip the remaining grace period")
+            def unexpected_wait(seconds):
+                pytest.fail("the second signal should skip the remaining grace period")
 
-    monkeypatch.setattr(stack_module.threading, "Thread", lambda **kwargs: Watcher())
-    stack.block()
-    # Restore real threads before the executor creates its RPC worker.
-    monkeypatch.undo()
-    monkeypatch.setattr(stack_module.time, "sleep", unexpected_wait)
-    stack._executors["service"] = UniProcExecutor.from_workers([Worker()])
-    stack.shutdown(grace=30)
+            patch.setattr(stack_module.threading, "Thread", lambda **kwargs: Watcher())
+            stack.block()
+            # Restore real threads before the executor creates its RPC worker.
+            patch.undo()
+            patch.setattr(stack_module.time, "sleep", unexpected_wait)
+            stack._executors["service"] = UniProcExecutor.from_workers([Worker()])
+            stack.shutdown(grace=30)
 
-    assert stopped == ["requested", 0]
+            assert stopped == ["requested", 0]
+
+    for first, second in product((signal.SIGINT, signal.SIGTERM), repeat=2):
+        run(first, second)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("config_path", [example_owned("recipes/opd/examples/math/serve.yaml")])
-def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, config_path) -> None:
+def test_changing_the_teacher_path_leaves_the_adapter_and_learner_configuration_alone(
+    monkeypatch, config_path
+) -> None:
     from tests.support.config_helpers import load_deployment
 
     from reef.execution.executor.arguments import native_arguments
@@ -730,6 +761,14 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     # Each job carries the training hyperparameters; the deployment sets the adapter.
     assert native_arguments(parameters["options"]).count("--rollout-temperature=1.0") == 1
     assert "--megatron-lora-rank=128" in flags
+
+    monkeypatch.setenv("OPD_TEACHER_PATH", "/models/second-teacher")
+    second = load_deployment(PROJECT_ROOT / config_path)
+    changed = service_config_from_mapping(second)
+    assert (changed.teacher_model_path, changed.teacher_num_gpus) == ("/models/second-teacher", 2)
+    assert changed.model_path == args.model_path
+    assert native_arguments(second["reef"]["training_backend_options"]) == flags
+    assert args.teacher_model_path == "/models/qwen3-32b"
 
 
 #: A service whose SIGTERM cleanup takes a second: it writes ``service.stopped`` only if the grace period lasts.
