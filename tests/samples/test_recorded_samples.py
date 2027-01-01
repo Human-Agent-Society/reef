@@ -5,14 +5,14 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from tests.support.chat_templates import ROLES, CharTemplate
-from tests.support.conversations import conversation, turn
 
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.report_context import ReportContext
+from tests.support.chat_templates import ROLES, CharTemplate
+from tests.support.conversations import conversation, turn
 
 
 @pytest.mark.integration

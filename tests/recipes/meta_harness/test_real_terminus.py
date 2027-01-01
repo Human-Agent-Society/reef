@@ -20,11 +20,11 @@ from pathlib import Path
 
 import pytest
 from reef_terminus.trajectory import TrialReader
-from tests.support.harness_render import write_rendered
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.tree import HarnessTree
+from tests.support.harness_render import write_rendered
 
 MODEL = os.environ.get("REEF_REAL_TERMINUS_MODEL", "")
 TASK = os.environ.get("REEF_REAL_TERMINUS_TASK", "")

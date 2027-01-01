@@ -8,9 +8,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.harbor_tasks import task_for
-from tests.support.samples import sample_store
-from tests.support.task_split import write_split_manifest
 
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.tasks.split import TaskSplit, TaskSplitError
@@ -21,6 +18,9 @@ from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.task_import import TaskImport, TaskImportError
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.harbor_tasks import task_for
+from tests.support.samples import sample_store
+from tests.support.task_split import write_split_manifest
 
 IMAGE = bytes(range(256))
 

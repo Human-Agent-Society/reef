@@ -7,8 +7,6 @@ import asyncio
 
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.runtime_stubs import RecordingComponent
-from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_trajectories
 
 from reef.control.scenario.live_objects import LiveObjects
 from reef.evaluation.harness.settings import EvaluationSettings
@@ -17,6 +15,8 @@ from reef.storage.data.training_job import TrainingJob
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.harness_backend.methods import BUILTIN_METHODS
 from reef.train.harness_backend.settings import HarnessJobSettings
+from tests.support.runtime_stubs import RecordingComponent
+from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_trajectories
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 #: A method that is no built-in one, by its reference.

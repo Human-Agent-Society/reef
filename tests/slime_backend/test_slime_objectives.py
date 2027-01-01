@@ -8,8 +8,6 @@ from collections.abc import Mapping
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.grouped_pg import PgAlgorithm
-from tests.support.objectives import SLIME_ALGORITHMS
 
 from reef.core.plugins import PluginConfigError, class_reference
 from reef.protocol.training.job_data import JobData
@@ -32,6 +30,8 @@ from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
+from tests.support.grouped_pg import PgAlgorithm
+from tests.support.objectives import SLIME_ALGORITHMS
 
 
 class ExampleObjective(SftAlgorithm):

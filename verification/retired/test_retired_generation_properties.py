@@ -123,7 +123,7 @@ def test_unsaved_candidates_are_offered_again_after_the_last_attempt(generation:
     for publication in publications:
         assert not delivered(worker, publication, {"request_id": "start"})
     # Now the next generation really did keep those tasks.
-    pending[f"offered/{generation+1:05d}"] = offer
+    pending[f"offered/{generation + 1:05d}"] = offer
     settle(worker, generation + 2)
     for publication in publications:
         assert delivered(worker, publication, {"request_id": "start"})

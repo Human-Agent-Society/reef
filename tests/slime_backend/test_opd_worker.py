@@ -16,6 +16,11 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from reef.train.slime_backend.objectives.distill import objective
+from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_KEYS
+from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG
+from reef.train.slime_backend.objectives.opd import worker
+from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm, OpdSettings
 from tests.support.distill_cpu import install_cpu_batch_adapters
 from tests.support.distill_worker_cpu import (
     assert_same_loss,
@@ -23,12 +28,6 @@ from tests.support.distill_worker_cpu import (
     top_k_loss_inputs,
     two_step_teacher_passes,
 )
-
-from reef.train.slime_backend.objectives.distill import objective
-from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_KEYS
-from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG
-from reef.train.slime_backend.objectives.opd import worker
-from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm, OpdSettings
 
 TOP_K_KEYS = TEACHER_BATCH_KEYS[1:]
 CHECKPOINT = "/models/teacher"

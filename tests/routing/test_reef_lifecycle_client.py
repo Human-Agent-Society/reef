@@ -16,7 +16,6 @@ from socketserver import ThreadingUnixStreamServer
 from types import SimpleNamespace
 
 import pytest
-from tests.support.polling import wait_until
 
 import reef.routing.managed.reef_lifecycle_client as client_module
 from reef.routing.managed.reef_lifecycle_client import (
@@ -27,6 +26,7 @@ from reef.routing.managed.reef_lifecycle_client import (
     UnixHTTPConnection,
     lifecycle_status,
 )
+from tests.support.polling import wait_until
 
 
 def status_json(revision: int = -1, **changes: object) -> dict[str, object]:

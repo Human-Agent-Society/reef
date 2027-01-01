@@ -18,31 +18,6 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import (
-    COMPONENT,
-    MODEL,
-    PI_FAKE,
-    PI_SEED,
-    UNCHANGED,
-    HarnessJobs,
-    build_harness_backend,
-    changed_rules,
-    deployed_live,
-    harness_backend,
-    harness_component,
-    harness_jobs,
-    head_of,
-    job_policy,
-    job_settings,
-    make_pi_binary,
-    marker_score,
-    objects_of,
-    rebuilt_live,
-    traced,
-)
-from tests.support.harness_service import backend_step, create_harness_scenario, harness_dispatcher, run_step
-from tests.support.strategies import resolve_task_scorer
-from tests.support.trajectories import recorded_trajectory
 
 from reef.artifact.artifact import Artifact
 from reef.control.api.app import create_app
@@ -74,6 +49,31 @@ from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.types.results import TrainingCommit
+from tests.support.harness_jobs import (
+    COMPONENT,
+    MODEL,
+    PI_FAKE,
+    PI_SEED,
+    UNCHANGED,
+    HarnessJobs,
+    build_harness_backend,
+    changed_rules,
+    deployed_live,
+    harness_backend,
+    harness_component,
+    harness_jobs,
+    head_of,
+    job_policy,
+    job_settings,
+    make_pi_binary,
+    marker_score,
+    objects_of,
+    rebuilt_live,
+    traced,
+)
+from tests.support.harness_service import backend_step, create_harness_scenario, harness_dispatcher, run_step
+from tests.support.strategies import resolve_task_scorer
+from tests.support.trajectories import recorded_trajectory
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 #: The models a scorer receives in a run worker's tests: the deployment's served model alone.

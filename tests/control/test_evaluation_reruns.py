@@ -13,8 +13,6 @@ from threading import Event
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.polling import wait_until
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations
@@ -35,6 +33,8 @@ from reef.core.work.queue import NewWork
 from reef.storage.scenario.evaluations import EvaluationStart, EvaluationStateConflictError
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.state_documents import SQLStateStore
+from tests.support.polling import wait_until
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 @pytest.fixture

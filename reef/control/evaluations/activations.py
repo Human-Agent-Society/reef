@@ -10,13 +10,15 @@ from contextlib import closing, contextmanager
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from reef.control.evaluations.reruns import PENDING_RERUNS
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
+from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.core.errors import CommitPendingError, InternalError, ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, harness_item
 from reef.protocol.base import ReefError
-from reef.storage.scenario.evaluations import EvaluationSource, EvaluationStore
+from reef.storage.scenario.evaluations import EvaluationSource, EvaluationStore, StoredEvaluation
 from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)
@@ -186,6 +188,21 @@ class EvaluationActivations:
             if entry not in entries:
                 entries.append(entry)
 
+    def ready_markers(self, current: Scenario) -> tuple[StoredEvaluation, ...]:
+        """Under the scenario lock, defer markers whose scores an accepted rerun can still replace.
+
+        A failed reopen leaves the old marker intact. Keep it for recovery, including when another
+        evaluation of the same artifact is eligible to activate or clear superseded markers.
+        """
+        pending = current.store.evaluations.pending_activations()
+        if not pending:
+            return ()
+        reruns = set(current.store.states.open(PENDING_RERUNS).state_document_keys())
+        ready = tuple(stored for stored in pending if stored.evaluation_id not in reruns)
+        if len(ready) != len(pending):
+            self.reconcile_later(current.name)
+        return ready
+
     def clear_pending_activation(
         self, scenario: str, evaluation_id: str | None, finished_at: float | None = None
     ) -> None:
@@ -194,6 +211,9 @@ class EvaluationActivations:
             return
         try:
             with self.access.locked(scenario) as current:
+                if current.store.states.open(PENDING_RERUNS).state_document(evaluation_id) is not None:
+                    self.reconcile_later(scenario)
+                    return
                 current.store.evaluations.clear_activation_pending(evaluation_id, finished_at)
         except InternalError:
             raise
@@ -227,10 +247,7 @@ class EvaluationActivations:
         validated = False
         try:
             with self.access.locked(scenario) as current:
-                pending = {
-                    (stored.evaluation_id, stored.finished_at)
-                    for stored in current.store.evaluations.pending_activations()
-                }
+                pending = {(stored.evaluation_id, stored.finished_at) for stored in self.ready_markers(current)}
                 still_tracked = [entry for entry in tracked if entry in pending]
                 with self.due_settles_lock:
                     current_entries = self.pending_activation_evaluations.get(activation_key, [])
@@ -239,6 +256,7 @@ class EvaluationActivations:
                         self.pending_activation_evaluations[activation_key] = kept
                     else:
                         self.pending_activation_evaluations.pop(activation_key, None)
+                        self.activation_commit_numbers.pop(activation_key, None)
                 if not still_tracked:
                     return
                 validated = True
@@ -460,7 +478,7 @@ class EvaluationActivations:
                     if active_commit is not None and active_commit != commit_number:
                         return
                 evaluations = current.store.evaluations
-                for stored in evaluations.pending_activations():
+                for stored in self.ready_markers(current):
                     artifact_id, stored_component = stored.request.evaluated_artifact()
                     if stored_component != component or stored.finished_at is None:
                         continue
@@ -522,7 +540,7 @@ class EvaluationActivations:
                         continue
                 with self.access.locked(scenario) as current:
                     evaluations = current.store.evaluations
-                    for stored in evaluations.pending_activations():
+                    for stored in self.ready_markers(current):
                         artifact_id, component = stored.request.evaluated_artifact()
                         if current.artifact_catalog.isolated_artifact(artifact_id) or (
                             harness_item(stored.request.harness) is not None
@@ -557,7 +575,7 @@ class EvaluationActivations:
                     with self.access.locked(scenario) as current:
                         still_pending = any(
                             stored.evaluation_id == evaluation_id and stored.finished_at == finished_at
-                            for stored in current.store.evaluations.pending_activations()
+                            for stored in self.ready_markers(current)
                         )
                         if stopped is not None and stopped.is_set():
                             return

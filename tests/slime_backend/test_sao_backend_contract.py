@@ -81,6 +81,7 @@ def test_dense_attention_freeze_is_explicit_and_critic_only():
     import copy
     import re
     from itertools import product
+
     from reef.train.slime_backend.objectives.sao.algorithm import CRITIC_ATTENTION_PARAM_PATTERN
 
     sao = resolve_loss_family(SAO)

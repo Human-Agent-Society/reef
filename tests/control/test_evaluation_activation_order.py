@@ -121,7 +121,9 @@ class FakeScenario:
         self.name = name
         self.commit_by_artifact = commit_by_artifact
         self.active_by_component = active_by_component
-        self.store = SimpleNamespace(evaluations=evaluations)
+        self.reruns: dict[str, str] = {}
+        reruns = SimpleNamespace(state_document_keys=self.reruns.keys, state_document=self.reruns.get)
+        self.store = SimpleNamespace(evaluations=evaluations, states=SimpleNamespace(open=lambda name: reruns))
         self.activation = SimpleNamespace(handle=lambda event: Activate(event.artifact_id))
         self.artifact_catalog = SimpleNamespace(
             isolated_artifact=self.isolated_artifact,
@@ -295,6 +297,24 @@ def test_reconcile_chooses_newest_commit_independently_of_store_and_finish_order
             assert target.activated == [("s", "a3", "weights")]
             assert evaluations.pending == {}
             assert not activations.due_activations
+
+
+@pytest.mark.unit
+def test_a_valid_activation_does_not_retire_a_pending_rerun_of_the_same_artifact() -> None:
+    evaluations = FakeEvaluations()
+    current = FakeScenario("s", {("a", "weights"): 1}, {}, evaluations)
+    target = ActivationScenario(current)
+    activations = target.results().activations
+    request = make_request("a")
+    current.reruns["interrupted"] = "pending"
+    blocked = FakePending("interrupted", 1.0, request)
+    evaluations.pending[blocked.evaluation_id] = blocked
+    evaluations.pending["sibling"] = FakePending("sibling", 2.0, request)
+
+    activations.reconcile_pending_activations()
+    assert target.activated == [("s", "a", "weights")]
+    assert evaluations.pending == {"interrupted": blocked}
+    assert set(activations.reconcile_at) == {"s"}
 
 
 @pytest.mark.unit

@@ -8,7 +8,6 @@ import math
 import statistics
 from pathlib import Path
 
-
 RESULTS_DIR = Path(__file__).resolve().parent
 
 

@@ -1392,8 +1392,9 @@ out of new evaluations and training.
        with that ID return 409. To select newly failed attempts, use a fresh ID.
 
 Control records the selected attempts and concurrency limit before changing the evaluation. After a restart it
-finishes any pending retry or resume before settling the evaluation. A later cancellation supersedes an unfinished
-operation. Control logs the number and age of pending operations on startup. Recovery requires the original queue
+finishes any pending retry or resume before settling the evaluation. While the operation is pending, control
+defers any activation based on the previous scores. A later cancellation supersedes an unfinished operation.
+Control logs the number and age of pending operations on startup. Recovery requires the original queue
 rows. If retention removed one, check the recovery error, cancel the pending operation and start a new evaluation.
 
 **Response:** 202 with the fields of `Start an evaluation`_. A replay returns the current state.
