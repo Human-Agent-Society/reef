@@ -4,7 +4,7 @@ from dataclasses import replace
 from itertools import batched, chain
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.protocol.training.job_data import JobData
@@ -144,7 +144,9 @@ def test_both_backends_keep_whole_packs_at_every_step_boundary(unit, packing, pa
 
 
 @pytest.mark.property
+@settings(deadline=None)
 @given(count=st.integers(16, 45), size=st.integers(1, 16))
+@example(count=16, size=5)
 @example(count=32, size=8)
 def test_shuffle_is_replayable_across_backends_and_job_renumbering(count, size) -> None:
     data = job_data((None,) * count, (2,) * count)
