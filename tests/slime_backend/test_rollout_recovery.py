@@ -19,6 +19,8 @@ pytest.importorskip("slime")
 from slime.utils import dp_schedule, misc
 
 from reef.inference.engines.sglang import worker as sglang_worker
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
+from reef.train.slime_backend.preparation import to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters import batches
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
@@ -250,6 +252,7 @@ def test_the_artifact_id_follows_each_sample_through_partial_multi_step_partitio
                 "producing_artifact_ids": artifacts,
             }
         )
+        assert len(packed) == 2
         for rank, fields in enumerate(packed):
             expected = ids[: sizes[0]][rank::2] + ids[sizes[0] :][rank::2]
             assert fields["partition"] == expected
@@ -276,6 +279,35 @@ def _manager_for_schedule(monkeypatch: pytest.MonkeyPatch, *, global_batch_size:
         reef_rollout_tensor_dtypes={},
     )
     return batches.TrainingBatchProcessor(args, {"dp_size": 2})
+
+
+@pytest.mark.property
+@settings(max_examples=16, deadline=None)
+@given(st.lists(st.booleans(), min_size=0, max_size=7))
+@example([False, True])
+def test_distillation_sampler_rows_follow_noncontiguous_rank_partitions(flags):
+    with pytest.MonkeyPatch.context() as patch:
+        family = SdftAlgorithm()
+        recorded_rows = [True, False, *flags]
+        size = len(recorded_rows)
+        manager = _manager_for_schedule(patch, global_batch_size=size, keys=family.rollout_data_keys)
+        manager.tensor_dtypes = dict(family.rollout_tensor_dtypes)
+        rows = []
+        for number, recorded in enumerate(recorded_rows, 1):
+            tokens = [0, *range(number)]
+            probabilities = [-float(number)] * number if recorded else []
+            rows.append([f"s{number}", tokens, [1] * number, probabilities, 1.0, tokens, 1.0])
+        payload = {"loss": "sdft", "samples": rows, "rollout_ids": list(range(size)), "external_step_sizes": [size]}
+        packed = manager.prepare_external_train_data(to_slime_rollout_data(payload, family))
+        assert len(packed) == 2
+        for rank, fields in enumerate(packed):
+            assert fields["partition"] == list(range(rank, size, 2))
+            assert "rollout_log_probs" not in fields
+            for local, index in enumerate(fields["partition"]):
+                values = fields["distill_sampler_log_probs"][local]
+                assert values.dtype == torch.float32
+                assert fields["distill_sampler_present"][local] == bool(rows[index][3])
+                assert values.tolist() == (rows[index][3] or [0.0] * (index + 1))
 
 
 @pytest.mark.property

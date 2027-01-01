@@ -762,7 +762,8 @@ process: the subclass names only its factory.
    * - ``TrainingComponent.submit(job)``, ``status(job_id)``, ``cancel(job_id)``
      - Yes
      - The training service runs a job, polls it, and stops it
-     - ``status`` returns a ``JobStatus`` with the state and the saved checkpoints
+     - ``status`` returns a ``JobStatus`` with the state and the saved checkpoints in increasing step order.
+       A new checkpoint can appear before one reported on an earlier poll. The last poll must include all steps.
    * - ``TrainingComponent.accepted_job(job_id)``
      - No
      - Before control's trainer submits a job
@@ -802,6 +803,38 @@ process: the subclass names only its factory.
      - The backend's own default parameters of a job of that kind. Reef puts them under the job's parameters, so
        a job's parameters name every value that trains it, and leaves them out of the job's ID. The default
        declares none
+
+For work that survives a worker restart, subclass ``RecoverableTrainingComponent``. Give every
+worker that can recover the same attempts a stable, non-secret ``run_scope``. Upgrade control,
+Data and all workers sharing a coordination database before enabling the component. The database
+adds a ``training_stop`` table. Existing local components need no change. A worker without access
+to the coordination store cannot enable this protocol.
+
+The jobs worker records a ``TrainingAttempt`` before calling ``submit_attempt(job, attempt)``.
+Use its job ID, creation sequence and attempt number together in the backend's namespace.
+A handoff within one scope leaves the run available for adoption. On success Reef clears
+only the completed attempt's dispatch and requests stops for its predecessors. This releases
+any run the successor left behind when it started fresh. If the successor adopts the run,
+transfer ownership atomically so a predecessor's stop cannot reach the successor. Fence late
+submissions and continue reporting status by job ID.
+
+Cancellation ends the queue item immediately. It also makes the possible dispatches due for
+``stop_attempt(attempt)``, even after queue retention. This call can race submission and repeat
+after success. Block any delayed submission, stop the attempt and release its resources before
+returning ``True``. Return ``False`` on uncertainty. Use a bounded backend timeout. Failures retry
+after one second, doubling to a minute.
+
+On a checkpoint refusal during training, the jobs worker requests a durable stop and logs
+the start of a five-second wait. If the stop worker confirms termination in time, the jobs
+worker collects the attempt's records. Keep them available to ``job_records`` after releasing
+resources. Otherwise the job fails with the refusal and a message that records were skipped,
+freeing the training slot. Stop delivery continues independently until confirmed, including
+after worker replacement. Late confirmation does not add records to the failed job.
+
+The health counters ``training_stops_pending`` and ``training_stops_repeated`` exclude running
+jobs whose stop has yet to be requested. To retire a backend scope, first stop submitting new
+work to it. Finish or cancel every outstanding job while a compatible worker is still running.
+Then wait for ``training_stops_pending`` to reach zero before stopping the last compatible worker.
 
 The arguments and results:
 
@@ -1723,6 +1756,21 @@ hosts must all reach the same ones.
 Reef keeps the records, commits and settings of the scenarios (``storage.record-backend``) and the data items
 (``storage.data-store``) in its own SQLite or PostgreSQL storage; no class of a deployment takes their place.
 
+A use change in SQLite or PostgreSQL also replaces one opaque token per affected owner and scenario in
+``data_sync_revision``. The transaction writes these rows last in sorted order, after taking its ordinary
+scenario and item locks. Each row holds only the scope, token and change time. Archiving the scenario removes
+the row. The existing sync queue remains the fast path.
+
+Each control checks up to 64 loaded scopes per watcher round. A sweep starts every five seconds or on
+the next round after a longer sweep finishes. A successful local wake advances only that control's in-memory
+cursor to the token it read. Failure leaves the token eligible next sweep. Debug logs report delivery age and
+retries separately from write outcomes. Reloading reads current data and restarting can repeat the wake.
+
+The new table is created on open and needs no backfill. Upgrade all writers and controls before relying on
+recovery. An older binary leaves the rows intact but does not update them. After a mixed rollout or rollback,
+use `Request a data sync <../reference/http-api-data-items.rst#post-reef-namespaces-owner-data-sync>`__
+for affected loaded scenarios once every writer and control has upgraded.
+
 The artifact backend is the store that an object store such as S3 or GCS replaces. Its members:
 
 .. list-table::
@@ -2084,7 +2132,10 @@ holds a queue item (RFC #1525). The producer must name the data owner in the wor
    and digest. Page by passing the last group number as ``after``. Work retention deletes the receipts with the
    work item. A new item with the same ID starts with no receipts.
 
-The worker prepares content and any segments before taking locks. One transaction locks the work row, checks
+The worker stages content and any segments before taking locks. Segmented creates, replacements and
+publications take the segment table lock before the owner and scenario advisory locks. This lets reclamation
+wait for a writer without blocking another writer that holds an advisory lock the first writer needs.
+On one connection the publisher locks the newly staged segment rows against reclamation and checks the backing files. It then locks the work row, checks
 the stored owner, creation sequence, worker, attempt and lease, then takes the ordinary data write locks. It
 rechecks expiry before commit. A lost claim raises ``WorkLeaseLostError`` and rolls back the new rows and
 receipt. An expiry sweep skips a locked row and can retry after publication. Finish, progress and file writes

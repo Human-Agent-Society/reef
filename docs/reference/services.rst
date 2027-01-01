@@ -387,6 +387,7 @@ Run one training job on the named training component, and record each checkpoint
 Metadata keys:
 
 - ``stored_content``: A list of strings: the names of the content that the training worker stored, or was about to store, for the job's checkpoints. The worker and control's sweep of ended jobs read it.
+- ``record_uploads``: An object mapping attempt numbers to uploading, stored or absent. Training registers each upload before storing it. The terminal claim selects the stored records or explicit absence. Control discards unselected uploads when the job expires.
 - ``progress``: An object or null: what the training component reports about the running job (TrainingComponent.job_progress). The training worker writes it; control reads it as the progress of the running harness step.
 - ``experiment``: An object {tracker, project, entity, run_id, url}: the experiment run that records the job. Control writes it when its tracker records a commit of the job; the job listing reads it.
 - ``failed_metrics``: An object: the metrics that the training component reported for a failed job, since a failed item has no result. Control reads them with the job's status.

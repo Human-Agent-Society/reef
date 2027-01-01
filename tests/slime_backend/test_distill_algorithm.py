@@ -248,7 +248,7 @@ def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) ->
 
 
 @pytest.mark.property
-def test_distillation_uses_trainer_probabilities_if_any_row_is_missing(toy_family):
+def test_distillation_keeps_partial_sampler_values_only_in_its_own_columns(toy_family):
     for count in range(1, 5):
         for recorded in product((False, True), repeat=count):
             rows = []
@@ -266,6 +266,23 @@ def test_distillation_uses_trainer_probabilities_if_any_row_is_missing(toy_famil
                 assert data["rollout_log_probs"] == [STUDENT_LOG_PROBS] * count
             else:
                 assert "rollout_log_probs" not in data
+            if any(recorded) and not all(recorded):
+                assert data["distill_sampler_present"] == list(recorded)
+                assert data["distill_sampler_log_probs"] == [
+                    STUDENT_LOG_PROBS if present else [0.0] * 3 for present in recorded
+                ]
+            else:
+                assert "distill_sampler_present" not in data and "distill_sampler_log_probs" not in data
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("invalid", [[0.0], [0.0, float("nan"), -1.0], [float("inf"), 0.0, 0.0]])
+def test_mixed_distillation_requires_finite_sampler_values_for_the_full_response(toy_family, invalid):
+    row = toy_family.shape_sample_row(_sample())
+    rows = [[*row[:3], recorded, *row[4:]] for recorded in ([], invalid)]
+    payload = _payload(TEACHER_TOKENS, samples=rows, rollout_ids=[0, 1], external_step_sizes=[2])
+    with pytest.raises(ValueError, match="sample 1"):
+        to_slime_rollout_data(payload, toy_family)
 
 
 @pytest.mark.property
