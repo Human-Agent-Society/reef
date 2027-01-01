@@ -18,6 +18,7 @@ from multiprocessing.connection import Connection, wait
 from time import monotonic
 from typing import Any
 
+from reef.core.errors import InternalError
 from reef.execution.executor.base import ExecutorFuture, SubmittingExecutor, check_rank, remaining_time, resolve_class
 from reef.execution.executor.failure import ExecutorFailure, FailureState
 from reef.execution.executor.uniproc import ConcurrentExecutorFuture, shutdown_worker
@@ -100,7 +101,7 @@ def _worker_main(connection: Connection, spec_data: bytes, cuda_visible_devices:
 # -- Owner side ------------------------------------------------------------
 
 
-class DisconnectedError(RuntimeError):
+class DisconnectedError(InternalError, RuntimeError):
     """Raised when a worker pipe disconnects or hits EOF before sending a reply."""
 
 
