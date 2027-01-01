@@ -286,11 +286,13 @@ class TrajectoryBuilder:
                 self.entries = self.entries[: -len(self.last_replies)]
                 shared = asked
         if dialect != provider:
-            # Only the comparison used native messages. Map its prefix back to the converted
-            # prompt and compute shape flags for the messages we actually keep.
-            shared = converted_prefix_length(record.payload, comparing, shared, request)
+            # Only the comparison used native messages. Compute shape flags for the full
+            # converted request we keep for the next comparison.
+            added_provider, added = converted_suffix(record.payload, comparing, shared, request)
             matched = 0
-        self.entries.extend(message_entry(message, provider, copied=True) for message in request[shared:])
+        else:
+            added_provider, added = provider, request[shared:]
+        self.entries.extend(message_entry(message, added_provider, copied=True) for message in added)
         if reason is not None:
             responses = [message for message in responses if has_output(message)]
         reply = [message_entry(message, provider, copied=False) for message in responses]
@@ -478,29 +480,30 @@ def has_output(message: Mapping[str, Any]) -> bool:
     )
 
 
-def converted_prefix_length(
+def converted_suffix(
     payload: Mapping[str, Any],
     native: Sequence[Mapping[str, Any]],
     shared: int,
     converted: Sequence[Mapping[str, Any]],
-) -> int:
-    """How many converted messages the shared native prefix occupies when leaving fallback.
+) -> tuple[str, Sequence[Mapping[str, Any]]]:
+    """The part of the converted prompt to append after leaving native fallback.
 
-    Trim the unshared suffix from the message list. A top-level system message or instructions
-    already belong to the prefix whenever it is nonempty.
+    Drop a converted prefix only if its messages survived conversion of the full request intact.
+    Conversion can merge across the boundary, for example when a new instruction extends the
+    leading system message. In that case convert just the new native messages, preserving even
+    repeated instructions. The native messages already include the top-level instruction.
     """
     if not shared:
-        return 0
+        return OPENAI_CHAT, converted
     if shared == len(native):
-        return len(converted)
-    field = "messages" if "messages" in payload else "input"
-    messages = payload.get(field)
-    suffix = len(native) - shared
-    if not isinstance(messages, list) or len(messages) == suffix:
-        # Only the system message is shared.
-        return 1
-    prefix = {**payload, field: messages[:-suffix]}
-    return len(training_exchange(prefix)[1])
+        return OPENAI_CHAT, []
+    field, system = ("messages", "system") if "messages" in payload else ("input", "instructions")
+    base = {**payload, system: None}
+    dialect, prefix, _, _ = training_exchange({**base, field: native[:shared]})
+    if dialect == OPENAI_CHAT and prefix == converted[: len(prefix)]:
+        return OPENAI_CHAT, converted[len(prefix) :]
+    dialect, suffix, _, _ = training_exchange({**base, field: native[shared:]})
+    return dialect, suffix
 
 
 def training_exchange(

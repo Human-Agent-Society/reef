@@ -1,8 +1,9 @@
 """An imported conversation can alternate between shared conversion and native projection."""
 
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from reef.core.chat_requests import LATER_SYSTEM_MESSAGE
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.records import AgentRecord, RequestType
 
@@ -71,3 +72,73 @@ def test_a_partial_resend_across_fallback_removes_only_the_converted_reply():
     assert [step["message"] for step in steps] == ["Read", "Checking", "Stop", "Done"]
     assert steps[1]["is_copied_context"]
     assert not any(step.get("tool_calls") for step in steps)
+
+
+@settings(deadline=None, max_examples=24)
+@given(
+    responses=st.booleans(),
+    initial=st.integers(0, 3),
+    extra=st.lists(st.sampled_from(["NEW RULE", "Initial", "S", "\n\ncontinued", "Ω"]), min_size=1, max_size=3),
+    boundary=st.sampled_from(["after_system", "after_user", "different_questions"]),
+)
+def test_leaving_fallback_keeps_only_new_content_when_system_messages_merge(responses, initial, extra, boundary):
+    # The top-level system field may be the only shared message. A different user
+    # question in the earlier request makes the shared prefix a strict prefix of both.
+    common = [{"role": "system", "content": "Initial"}] * initial
+    if boundary == "after_user":
+        common.append({"role": "user", "content": "Shared question"})
+    old = list(common)
+    if boundary == "different_questions" or not old:
+        old.append({"role": "user", "content": "Old question"})
+    new = [
+        *common,
+        *({"role": "system", "content": text} for text in extra),
+        {"role": "user", "content": "New question"},
+    ]
+    if responses:
+        first = {
+            "instructions": "S",
+            "input": old,
+            "response": {"training": {"response_message": {"role": "assistant", "content": "Earlier"}}},
+        }
+        second = {
+            "instructions": "S",
+            "input": new,
+            "response": {
+                "output": [
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}
+                ]
+            },
+        }
+    else:
+        first = {
+            "system": "S",
+            "messages": old,
+            "response": {
+                "type": "message",
+                "content": [{"type": "redacted_thinking", "data": "hidden"}, {"type": "text", "text": "Earlier"}],
+            },
+        }
+        second = {
+            "system": "S",
+            "messages": new,
+            "response": {"type": "message", "content": [{"type": "text", "text": "Done"}]},
+        }
+    records = [
+        AgentRecord(f"r{turn}", "s", RequestType.INFERENCE, payload, float(turn))
+        for turn, payload in enumerate((first, second))
+    ]
+    steps = make_trajectory(records).trajectory["steps"]
+    added = (
+        [("user", f"{LATER_SYSTEM_MESSAGE}\n{text}") for text in extra]
+        if boundary == "after_user"
+        else [("system", "\n\n".join(extra))]
+    )
+    assert [(step["source"], step["message"]) for step in steps] == [
+        ("system", "S"),
+        *((msg["role"], msg["content"]) for msg in old),
+        ("agent", "Earlier"),
+        *added,
+        ("user", "New question"),
+        ("agent", "Done"),
+    ]
