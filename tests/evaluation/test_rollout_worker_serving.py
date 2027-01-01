@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -310,10 +310,11 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
     assert EVALUATIONS_CONTRACT.work_kind(TASK_TEMPLATE_KIND) is TASK_TEMPLATE_KIND_CONTRACT
 
 
-@pytest.mark.property
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("change", "message"),
     [
+        ({}, "scenario must be a non-empty string"),
         ({"scenario": None}, "scenario must be a non-empty string"),
         ({"task_index": -1}, "task_index must be an integer from 0"),
         ({"agent": None}, "exactly one of agent and tree"),
@@ -334,9 +335,23 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
         ({"task_digest": "abc"}, "task_digest must be a files digest"),
     ],
 )
-def test_a_payload_that_is_not_a_rollout_raises_message_error(change, message):
+def test_an_invalid_rollout_exhausts_the_worker_retry_budget_without_reaching_the_endpoint(change, message):
+    value = rollout()
+    payload = {**value.to_json(), **change}
+    if not change:
+        del payload["scenario"]
     with pytest.raises(MessageError, match=re.escape(message)):
-        EvaluationRollout.from_json({**rollout().to_json(), **change})
+        EvaluationRollout.from_json(payload)
+
+    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, payload))
+    worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
+    for attempt, state in enumerate(("queued", "failed"), start=1):
+        assert worker.run_once()
+        item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+        assert item.state == state and message in item.error, (attempt, item)
+        assert item.result is None and item.payload == payload
+    assert not worker.run_once()
 
 
 @pytest.mark.property
@@ -351,20 +366,6 @@ def test_a_missing_key_of_a_rollout_or_a_bad_result_raises_message_error_and_not
         RolloutResult.from_json({"score": 1.0, "rewards": [1.0]})
     with pytest.raises(MessageError, match=PREPARED_IMAGES_RESULT):
         TaskTemplateResult.from_json({PREPARED_IMAGES_RESULT: [PREPARED_ENTRY, PREPARED_ENTRY]})
-
-
-@pytest.mark.integration
-def test_a_malformed_rollout_payload_is_retried_until_its_attempts_run_out():
-    # The workers fail no error for good by its type (``permanent_errors``), and a bad payload is no exception.
-    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
-    payload = {key: value for key, value in rollout().to_json().items() if key != "scenario"}
-    queue.append(NewWork(EVALUATIONS_QUEUE, rollout().item_id(), "s", EVALUATION_ROLLOUT_KIND, payload))
-    worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
-    assert worker.run_once() is True
-    item = queue.read(EVALUATIONS_QUEUE, rollout().item_id())
-    assert item.state == "queued" and "scenario must be a non-empty string" in item.error
-    assert worker.run_once() is True
-    assert queue.read(EVALUATIONS_QUEUE, rollout().item_id()).state == "failed"
 
 
 @pytest.mark.property
@@ -535,27 +536,28 @@ def test_the_cutoff_of_the_rollouts_does_not_wait_for_the_stop_of_the_template_w
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("on_stop", "finish_timeout_s", "message"),
-    [
-        ("drain", None, "on_stop must be one of requeue, finish, not 'drain'"),
-        ("requeue", 60.0, "finish_timeout_s needs on_stop: finish"),
-        ("finish", 0.0, "finish_timeout_s is a number of seconds above 0"),
-        ("finish", math.inf, "finish_timeout_s is a number of seconds above 0"),
-        # Longer than a timer can wait, and an int too large for a float.
-        ("finish", math.nextafter(threading.TIMEOUT_MAX, math.inf), "at most"),
-        ("finish", 10**400, "at most"),
-    ],
-)
-def test_a_worker_refuses_an_unknown_stop_and_a_timeout_that_it_cannot_keep(on_stop, finish_timeout_s, message):
-    with pytest.raises(ValueError, match=message):
-        ServedWorker(
-            memory_coordination().work_queue,
-            UnreachableEndpoints(),
-            worker_id="w",
-            on_stop=on_stop,
-            finish_timeout_s=finish_timeout_s,
-        )
+def test_worker_shutdown_policy_and_timer_limits_agree_for_every_stop_mode():
+    invalid = (-1, 0.0, True, "1", math.nan, math.inf, math.nextafter(threading.TIMEOUT_MAX, math.inf), 10**400)
+    valid = (math.nextafter(0.0, 1.0), 1, 60.0, threading.TIMEOUT_MAX)
+    with closing(memory_coordination()) as coordination:
+
+        def build(mode, seconds):
+            return ServedWorker(
+                coordination.work_queue, UnreachableEndpoints(), worker_id="w", on_stop=mode, finish_timeout_s=seconds
+            )
+
+        for seconds in (None, *valid, *invalid):
+            with pytest.raises(ValueError, match="on_stop must be one of requeue, finish, not 'drain'"):
+                build("drain", seconds)
+        for seconds in (*valid, *invalid):
+            with pytest.raises(ValueError, match="finish_timeout_s needs on_stop: finish"):
+                build("requeue", seconds)
+        for seconds in invalid:
+            with pytest.raises(ValueError, match="finish_timeout_s is a number of seconds above 0 and at most"):
+                build("finish", seconds)
+        build("requeue", None)
+        for seconds in (None, *valid):
+            build("finish", seconds)
 
 
 @pytest.mark.property

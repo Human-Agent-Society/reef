@@ -76,22 +76,37 @@ def test_sao_backend_contract_rejects_objective_drift(args, message) -> None:
     family.validate_backend_args(valid)
 
 
-@pytest.mark.integration
-def test_dense_attention_freeze_is_explicit_and_critic_only() -> None:
+@pytest.mark.property
+def test_dense_attention_freeze_is_explicit_and_critic_only():
     import copy
+    import re
+    from itertools import product
+    from reef.train.slime_backend.objectives.sao.algorithm import CRITIC_ATTENTION_PARAM_PATTERN
 
     sao = resolve_loss_family(SAO)
-    actor = sao_backend_args(num_experts=0, freeze_params_name_list=None, only_train_params_name_list=None)
-    options, remaining = sao.parse_specific_options(["--sao-freeze-critic-attention"])
-    assert remaining == []
-    sao.apply_driver_options(actor, options)
-    critic = copy.deepcopy(actor)
-    sao.configure_critic_args(critic)
-    assert critic.freeze_params_name_list == ["self_attention"]
-    assert actor.freeze_params_name_list is None
-    critic.only_train_params_name_list = ["linear_fc"]
-    with pytest.raises(ValueError, match="conflicts"):
+    for experts, explicit in product((0, 1, 8), (False, True)):
+        actor = sao_backend_args(num_experts=experts, freeze_params_name_list=None, only_train_params_name_list=None)
+        options, remaining = sao.parse_specific_options(["--sao-freeze-critic-attention"] if explicit else [])
+        assert remaining == []
+        sao.apply_driver_options(actor, options)
+        critic = copy.deepcopy(actor)
         sao.configure_critic_args(critic)
+        assert actor.freeze_params_name_list is None
+        if explicit or experts:
+            assert critic.freeze_params_name_list == [CRITIC_ATTENTION_PARAM_PATTERN] == ["self_attention"]
+            pattern = critic.freeze_params_name_list[0]
+            assert re.search(pattern, "decoder.layers.0.self_attention.linear_qkv.weight")
+            assert not re.search(pattern, "decoder.layers.0.mlp.router.weight")
+        else:
+            assert not critic.freeze_params_name_list
+        restricted = copy.deepcopy(actor)
+        restricted.only_train_params_name_list = ["linear_fc"]
+        if explicit:
+            with pytest.raises(ValueError, match="conflicts"):
+                sao.configure_critic_args(restricted)
+        else:
+            sao.configure_critic_args(restricted)
+            assert restricted.only_train_params_name_list == ["linear_fc"] and not restricted.freeze_params_name_list
 
 
 @pytest.mark.property

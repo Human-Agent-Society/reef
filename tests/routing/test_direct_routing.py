@@ -403,6 +403,10 @@ def test_routed_rollout_calls_are_refused_before_selection(tmp_path: Path, manag
             assert "x-reef-agent-record-id" not in headers
             assert service.dispatcher.scenarios.list() == ()
 
+            accepted, _, _ = await service.chat(REQUEST)
+            assert accepted == 200
+            assert len(service.router.selections) == len(service.provider.received) == 1
+
     asyncio.run(run())
 
 
@@ -927,16 +931,23 @@ def test_startup_fails_when_a_readiness_preview_is_unusable(tmp_path: Path) -> N
 
 
 @pytest.mark.property
-@pytest.mark.parametrize("status", [400, 403, 409, 413, 429, 502, 503, 504])
-def test_every_routing_failure_status_has_an_http_answer(status: int) -> None:
-    error = RoutingRequestError("message", code="routing_code", status=status)
-    translated = translate_error(error)
-    assert translated is not None and translated.status == status
-    assert json.loads(translated.text)["error"]["code"] == "routing_code"
-    # A model route keeps the text that model clients read.
-    answered = translate_model_error(error)
-    assert answered is not None and answered.status == status
-    assert answered.text == "routing_code: message"
+def test_every_routing_failure_status_has_an_http_answer() -> None:
+    from reef.routing.manifest import PREVIEW_BODY_LIMIT_BYTES
+
+    allowed = {400, 401, 403, 409, 412, 413, 429, 502, 503, 504}
+    for status in range(400, 600):
+        if status not in allowed:
+            with pytest.raises(ValueError, match="routing error status"):
+                RoutingRequestError("message", code="routing_code", status=status)
+            continue
+        error = RoutingRequestError("message", code="routing_code", status=status)
+        assert error.max_body_bytes == (PREVIEW_BODY_LIMIT_BYTES if status == 413 else None)
+        translated = translate_error(error)
+        assert translated is not None and translated.status == status
+        assert json.loads(translated.text)["error"]["code"] == "routing_code"
+        answered = translate_model_error(error)
+        assert answered is not None and answered.status == status
+        assert answered.text == "routing_code: message"
 
 
 def control_file(tmp_path: Path, **fields: object) -> Path:

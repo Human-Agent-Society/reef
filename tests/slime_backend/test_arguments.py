@@ -50,16 +50,20 @@ def slime_args(**overrides):
     return SlimeArguments(**values)
 
 
-@pytest.mark.integration
-def test_reef_slime_argument_hook_owns_only_reef_options() -> None:
-    parser = add_reef_slime_arguments(argparse.ArgumentParser())
-
-    args = parser.parse_args(["--megatron-to-hf-mode=bridge", "--megatron-lora-rank=4", "--use-critic"])
-
-    assert args.megatron_to_hf_mode == "bridge"
-    assert args.megatron_lora_rank == 4
-    assert args.use_critic is True
-    assert args.reef_executor_backend == "auto"
+@pytest.mark.property
+def test_reef_slime_argument_hook_owns_only_reef_options():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--native", default="unused")
+    add_reef_slime_arguments(parser)
+    for rank, critic, joined in product((1, 4, 8), (False, True), (True, False)):
+        flags = ["--megatron-to-hf-mode=bridge", "--native=preserved"]
+        flags.extend([f"--megatron-lora-rank={rank}"] if joined else ["--megatron-lora-rank", str(rank)])
+        if critic:
+            flags.append("--use-critic")
+        args, remaining = parser.parse_known_args([*flags, "--unowned=pass-through"])
+        assert args.megatron_to_hf_mode == "bridge" and args.megatron_lora_rank == rank
+        assert bool(args.use_critic) == critic and args.reef_executor_backend == "auto"
+        assert args.native == "preserved" and remaining == ["--unowned=pass-through"]
 
 
 @pytest.mark.integration
@@ -88,6 +92,10 @@ def test_finalize_arguments_chains_user_hooks_and_enables_explicit_critic() -> N
     # Every optimizer step passes Reef's learning-rate hook, which runs the user's hook first.
     assert args.custom_megatron_before_train_step_hook_path == REEF_BEFORE_TRAIN_STEP_HOOK_PATH
     assert args.reef_chained_before_train_step_hook_path == "custom.before_step"
+    # A second projection must preserve the original user hooks rather than chaining Reef into itself.
+    before = vars(args).copy()
+    finalize_reef_slime_args(args, ["--use-critic", "--megatron-lora-rank=8"])
+    assert vars(args) == before
 
 
 @pytest.mark.property
@@ -104,21 +112,23 @@ def test_finalizing_critic_flags_is_idempotent_and_respects_residency() -> None:
         assert vars(args) == saved
 
 
-@pytest.mark.integration
-def test_loss_family_projection_uses_public_slime_primitives() -> None:
-    # The driver stamps a recipe family's reference beside its name.
-    sao = slime_args(loss_family="sao", loss_family_ref=SLIME_ALGORITHMS["sao"])
-    configure_reef_loss_args(sao)
-    assert sao.advantage_estimator == "cispo"
-    assert sao.compute_advantages_and_returns is True
+@pytest.mark.property
+def test_family_projection_preserves_user_keys_and_activates_only_the_expected_primitives():
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
-    topk = slime_args(loss_family="openclawrl", loss_family_ref="openclawrl")
-    configure_reef_loss_args(topk)
-    assert topk.compute_advantages_and_returns is True
-
-    neutral = slime_args(loss_family="sft")
-    configure_reef_loss_args(neutral)
-    assert not hasattr(neutral, "compute_advantages_and_returns")
+    for family in ("sao", "openclawrl", "sft"):
+        spec = resolve_loss_family(family)
+        for ref in (family, SLIME_ALGORITHMS[family]):
+            args = slime_args(loss_family=family, loss_family_ref=ref, custom_rollout_data_keys=("user",))
+            configure_reef_loss_args(args)
+            assert args.custom_rollout_data_keys == ("user", *spec.rollout_data_keys)
+            assert args.advantage_estimator == ("cispo" if family == "sao" else "grpo")
+            assert getattr(args, "compute_advantages_and_returns", None) is (None if family == "sft" else True)
+            if family == "sft":
+                assert not hasattr(args, "compute_advantages_and_returns")
+            first = vars(args).copy()
+            configure_reef_loss_args(args)
+            assert vars(args) == first
 
 
 def component_args(**overrides):
@@ -191,21 +201,8 @@ def test_slime_args_refuse_what_the_training_component_cannot_run(overrides, ref
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("mode", "transport", "refusal"),
-    [
-        ("full", "nccl", None),
-        ("delta", "disk", None),
-        ("full", "disk", "update_weight_transport='nccl' (got 'disk')"),
-        ("full", "gloo", "update_weight_transport='nccl' (got 'gloo')"),
-        ("delta", "nccl", "update_weight_mode='delta') requires update_weight_transport='disk' (got 'nccl')"),
-        ("delta", "gloo", "update_weight_mode='delta') requires update_weight_transport='disk' (got 'gloo')"),
-    ],
-)
-@pytest.mark.parametrize("rollout_num_gpus", [0, 2])
-def test_prepare_slime_arguments_validates_weight_sync_mode_and_transport(
-    monkeypatch: pytest.MonkeyPatch, mode: str, transport: str, refusal: str | None, rollout_num_gpus: int
-) -> None:
+@pytest.mark.parametrize("mode", ["delta", "full"])
+def test_prepare_slime_arguments_validates_weight_sync_mode_and_transport(monkeypatch, mode):
     from reef.train.slime_backend.reef_adapters import startup
 
     def fake_parse(arguments):
@@ -228,17 +225,32 @@ def test_prepare_slime_arguments_validates_weight_sync_mode_and_transport(
     defaults = SlimeArguments()
     assert (defaults.update_weight_mode, defaults.update_weight_transport) == ("full", "nccl")
     monkeypatch.setattr(startup, "parse_slime_args", fake_parse)
-    argv = [
-        f"--update-weight-mode={mode}",
-        f"--update-weight-transport={transport}",
-        f"--rollout-num-gpus={rollout_num_gpus}",
-    ]
-    if refusal is None:
-        args, _ = startup.prepare_slime_arguments(argv, execution={"training": "ray"})
-        assert (args.update_weight_mode, args.update_weight_transport) == (mode, transport)
-    else:
-        with pytest.raises(ValueError, match=re.escape(refusal)):
-            startup.prepare_slime_arguments(argv, execution={"training": "ray"})
+
+    # Transport constraints apply independently of whether rollout engines start.
+    required = {"full": "nccl", "delta": "disk"}[mode]
+    for transport, count in product(("nccl", "disk", "gloo"), (0, 2)):
+        argv = [
+            f"--update-weight-mode={mode}",
+            f"--update-weight-transport={transport}",
+            f"--rollout-num-gpus={count}",
+        ]
+        if transport == required:
+            args, _ = startup.prepare_slime_arguments(argv, execution={"training": "ray"})
+            assert (args.update_weight_mode, args.update_weight_transport, args.rollout_num_gpus) == (
+                mode,
+                transport,
+                count,
+            )
+        else:
+            message = f"update_weight_transport='{required}' (got '{transport}')"
+            with pytest.raises(ValueError, match=re.escape(message)) as refusal:
+                startup.prepare_slime_arguments(argv, execution={"training": "ray"})
+            if mode == "delta":
+                assert "update_weight_mode='delta') requires" in str(refusal.value)
+            # Repair only transport. Neither a prior invalid call nor the GPU count changes the accepted mode.
+            argv[1] = f"--update-weight-transport={required}"
+            args, _ = startup.prepare_slime_arguments(argv, execution={"training": "ray"})
+            assert (args.update_weight_mode, args.update_weight_transport) == (mode, required)
 
 
 @pytest.mark.integration
@@ -357,42 +369,48 @@ def test_an_offloaded_trainer_without_a_cpu_copy_refuses_expandable_segments(tra
     validate_training_worker_environment(component_args(**trainer), {name: corrected})
 
 
-@pytest.mark.integration
-def test_the_refusal_names_the_train_env_vars_that_reach_the_workers() -> None:
+@pytest.mark.property
+def test_allocator_refusals_report_only_active_worker_settings_after_overrides():
     from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 
-    trainer = component_args(
-        offload_train=True, train_env_vars={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}, **NO_CPU_COPY
-    )
-    with pytest.raises(
-        ValueError,
-        match=re.escape(
-            "(PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True in --train-env-vars, "
-            "SLIME_ENABLE_EXPANDABLE_SEGMENTS=1 in the environment)"
-        ),
+    # An explicit safe setting overrides an unsafe inherited value for that variable only.
+    cuda, slime = "PYTORCH_CUDA_ALLOC_CONF", "SLIME_ENABLE_EXPANDABLE_SEGMENTS"
+    cuda_options = ("max_split_size_mb:512", "expandable_segments:True")
+    for inherited, inherited_slime, override, override_slime in product(
+        cuda_options, ("0", "1"), (None, *cuda_options), (None, "0", "1")
     ):
-        validate_training_worker_environment(
-            trainer, {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512", "SLIME_ENABLE_EXPANDABLE_SEGMENTS": "1"}
-        )
-    # Slime's --train-env-vars go over the environment.
-    trainer.train_env_vars = {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512"}
-    validate_training_worker_environment(trainer, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
+        environment = {cuda: inherited, slime: inherited_slime}
+        worker = {name: value for name, value in ((cuda, override), (slime, override_slime)) if value is not None}
+        trainer = component_args(offload_train=True, train_env_vars=worker, **NO_CPU_COPY)
+        expected = []
+        for key, unsafe in ((cuda, "expandable_segments:True"), (slime, "1")):
+            if worker.get(key, environment[key]) == unsafe:
+                source = "--train-env-vars" if key in worker else "the environment"
+                expected.append(f"{key}={unsafe} in {source}")
+        if expected:
+            with pytest.raises(ValueError) as exc:
+                validate_training_worker_environment(trainer, environment)
+            assert f"({', '.join(expected)})" in str(exc.value)
+        else:
+            validate_training_worker_environment(trainer, environment)
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("environ", EXPANDABLE_SEGMENTS_ENVIRONMENTS)
-def test_a_trainer_that_keeps_its_weights_keeps_expandable_segments(environ) -> None:
+@pytest.mark.property
+def test_a_trainer_that_keeps_its_weights_keeps_expandable_segments():
     from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 
-    # The trainer stays on the GPU.
-    validate_training_worker_environment(component_args(rollout_num_gpus=2, **NO_CPU_COPY), environ)
-    # The trainer sleeps, but every page keeps its CPU copy.
-    validate_training_worker_environment(component_args(use_critic=True, offload_train=True), environ)
-    # An offloaded trainer keeps the allocator settings that do not turn them on.
-    validate_training_worker_environment(
-        component_args(offload_train=True, **NO_CPU_COPY),
-        {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512", "SLIME_ENABLE_EXPANDABLE_SEGMENTS": "0"},
-    )
+    safe = {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512", "SLIME_ENABLE_EXPANDABLE_SEGMENTS": "0"}
+    for offload, gradient, parameter in product((False, True), repeat=3):
+        trainer = component_args(
+            offload_train=offload, disable_grad_buffers_cpu_backup=gradient, disable_param_buffers_cpu_backup=parameter
+        )
+        for env in EXPANDABLE_SEGMENTS_ENVIRONMENTS:
+            if offload and (gradient or parameter):
+                with pytest.raises(ValueError, match="expandable segments"):
+                    validate_training_worker_environment(trainer, env)
+            else:
+                validate_training_worker_environment(trainer, env)
+        validate_training_worker_environment(trainer, safe)
 
 
 @pytest.mark.integration

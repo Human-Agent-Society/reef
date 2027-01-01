@@ -272,43 +272,34 @@ def test_a_run_that_fails_with_metrics_reports_them(tmp_path, make_component):
 
 
 @pytest.mark.integration
-def test_resubmitting_a_job_id_runs_it_once(tmp_path, make_component):
+@pytest.mark.parametrize("start_first", [False, True])
+def test_duplicate_submissions_before_during_and_after_execution_run_exactly_once(
+    tmp_path, make_component, start_first
+):
     component = make_component(tmp_path, gated=True)
-    component.start_jobs()
+    if start_first:
+        component.start_jobs()
     component.submit(training_job("a"))
+    component.submit(training_job("a"))
+    if not start_first:
+        component.start_jobs()
+    wait_until(lambda: component.runs == ["a"])
     component.submit(training_job("a"))
     component.gate.set()
     wait_ended(component, "a")
+    finished = component.status("a")
     component.submit(training_job("a"))
     component.submit(training_job("b"))
     wait_ended(component, "b")
-
     assert component.runs == ["a", "b"]
-
-
-@pytest.mark.integration
-def test_job_submitted_before_start_jobs_runs_once(tmp_path, make_component):
-    component = make_component(tmp_path)
-    component.submit(training_job("a"))
-    component.start_jobs()
-    wait_ended(component, "a")
-    component.submit(training_job("b"))
-    wait_ended(component, "b")
-
-    assert component.runs == ["a", "b"]
-
-
-@pytest.mark.integration
-def test_status_of_an_unknown_job_raises_key_error(tmp_path, make_component):
-    component = make_component(tmp_path)
-
-    with pytest.raises(KeyError):
-        component.status("missing")
+    assert component.status("a") == finished
 
 
 @pytest.mark.integration
 def test_rejected_job_raises_and_records_nothing(tmp_path, make_component):
     component = make_component(tmp_path)
+    with pytest.raises(KeyError):
+        component.status("missing")
     component.start_jobs()
 
     with pytest.raises(ValueError, match="cannot train"):
@@ -322,6 +313,10 @@ def test_rejected_job_raises_and_records_nothing(tmp_path, make_component):
     component.submit(training_job("b"))
     wait_ended(component, "b")
     assert component.runs == ["b"]
+    for absent in ("a", "missing"):
+        with pytest.raises(KeyError):
+            component.status(absent)
+        assert not (component.job_directory(absent) / JOB_FILE).exists()
 
 
 @pytest.mark.integration

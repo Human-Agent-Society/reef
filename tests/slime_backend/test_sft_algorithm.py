@@ -29,34 +29,26 @@ def rendered_job() -> JobData:
 
 
 @pytest.mark.integration
-def test_algorithm_trains_every_batch_without_advantages_and_allows_several_epochs() -> None:
-    signal = SftAlgorithm().prepare_job(rendered_job(), {"steps": 2})
-
-    assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
-    assert signal.metrics == {"steps": 3, "samples": 1}
-    SftAlgorithm().validate_scheduling(StepScheduling(epochs=3))
-    # Another recipe selects the algorithm for a job by its name.
-    assert type(resolve_objective("sft")) is SftAlgorithm
-
-
-@pytest.mark.integration
-def test_slime_payload_trains_the_target_tokens_without_log_probs() -> None:
-    payload = prepare_slime_job(
-        rendered_job(),
-        "sft",
-        {},
-        StepScheduling(),
-        step_size=1,
-    ).payload
-
-    assert payload is not None
-    assert payload["loss"] == "sft"
-    assert "advantages" not in payload
-    data = to_slime_rollout_data(payload, resolve_loss_family("sft"))
-    target_length = len(ANSWER)
-    assert data["response_lengths"] == [target_length]
-    assert data["loss_masks"] == [[1] * target_length]
-    assert "rollout_log_probs" not in data
+def test_sft_repeats_rendered_targets_but_advances_objective_state_once_per_job():
     family = resolve_loss_family("sft")
-    assert isinstance(family, SftAlgorithm)
-    assert family.loss_type == "sft_loss"
+    assert isinstance(family, SftAlgorithm) and family.loss_type == "sft_loss"
+    assert type(resolve_objective("sft")) is SftAlgorithm
+    state = {"steps": 2}
+    for epochs in (1, 3, 2):
+        scheduling = StepScheduling(epochs=epochs)
+        family.validate_scheduling(scheduling)
+        job = rendered_job()
+        signal = family.prepare_job(job, state)
+        next_step = state["steps"] + 1
+        assert (signal.action, signal.advantages) == ("train", None)
+        assert signal.metrics == {"steps": next_step, "samples": 1}
+        prepared = prepare_slime_job(job, "sft", state, scheduling, step_size=1)
+        assert prepared.next_algorithm_state == signal.next_algorithm_state == {"steps": next_step}
+        state = prepared.next_algorithm_state
+        payload = prepared.payload
+        assert payload is not None and payload["loss"] == "sft" and "advantages" not in payload
+        data = to_slime_rollout_data(payload, family)
+        assert data["rollout_ids"] == list(range(epochs))
+        assert data["response_lengths"] == [len(ANSWER)] * epochs
+        assert data["loss_masks"] == [[1] * len(ANSWER)] * epochs
+        assert "rollout_log_probs" not in data

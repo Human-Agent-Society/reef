@@ -169,70 +169,59 @@ def test_global_named_backup_is_rekeyed_to_its_own_backup_tensors(slime_modules:
     assert all(backup[name] is tensor for name, tensor in backup_before.items())
 
 
-@pytest.mark.integration
-def test_vp_stages_keys_pass_through_and_win(slime_modules: types.ModuleType) -> None:
-    from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_backup_to_vp_stages
-
-    already_local, kept = torch.ones(2, 2), torch.ones(1)
-    backup = {
-        "decoder.final_layernorm.weight": torch.zeros(2, 2),
-        "vp_stages.1.decoder.final_layernorm.weight": already_local,
-        "vp_stages.0.some.other.entry": kept,
-    }
-
-    rekeyed = rekey_backup_to_vp_stages(slime_args(), model_chunks(), backup)
-
-    assert set(rekeyed) == {"vp_stages.1.decoder.final_layernorm.weight", "vp_stages.0.some.other.entry"}
-    assert rekeyed["vp_stages.1.decoder.final_layernorm.weight"] is already_local
-    assert rekeyed["vp_stages.0.some.other.entry"] is kept
-
-
-@pytest.mark.integration
-def test_missing_globals_are_skipped_not_fabricated(slime_modules: types.ModuleType) -> None:
+@pytest.mark.property
+def test_rekeying_preserves_sparse_backups_and_prefers_local_tensors(slime_modules):
     from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_backup_to_vp_stages
 
     model = model_chunks()
-    global_name = "decoder.layers.2.mlp.router.expert_bias"
-    backup = {global_name: actor_backup(model)[global_name]}
+    global_weights = actor_backup(model)
+    extra = "vp_stages.0.some.other.entry"
+    for local_name, global_name in EXPECTED_BACKUP_NAMES.items():
+        original = global_weights[global_name]
+        winner = torch.ones_like(original)
+        # A lone global entry must produce only its own mapped key. A competing local
+        # tensor takes precedence regardless of dictionary insertion order.
+        sparse = rekey_backup_to_vp_stages(slime_args(), model, {global_name: original})
+        assert set(sparse) == {local_name} and sparse[local_name] is original
+        for reverse in (False, True):
+            entries = [(local_name, winner), (global_name, original), (extra, torch.ones(1))]
+            backup = dict(reversed(entries) if reverse else entries)
+            result = rekey_backup_to_vp_stages(slime_args(), model, backup)
+            assert set(result) == {extra, local_name}
+            assert result[extra] is backup[extra] and result[local_name] is winner
 
-    rekeyed = rekey_backup_to_vp_stages(slime_args(), model, backup)
 
-    assert set(rekeyed) == {"vp_stages.1.decoder.layers.0.mlp.router.expert_bias"}
-    assert rekeyed["vp_stages.1.decoder.layers.0.mlp.router.expert_bias"] is backup[global_name]
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("change", ["drops_the_last_weight", "swaps_the_first_two_weights"])
-def test_a_slime_enumeration_that_no_longer_matches_the_model_fails(
-    slime_modules: types.ModuleType, monkeypatch: pytest.MonkeyPatch, change: str
-) -> None:
+@pytest.mark.property
+def test_rekey_detects_weight_loss_and_permutations_anywhere_in_the_pipeline(slime_modules, monkeypatch):
     from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_backup_to_vp_stages
 
     model = model_chunks()
     backup = actor_backup(model)
-    slime_order = list(named_params_and_buffers(slime_args(), model))
-    if change == "drops_the_last_weight":
-        changed_order = slime_order[:-1]
-        expected = "hold 11 parameters and expert_bias buffers, but Slime's global enumeration names 10 weights"
-    else:
-        # The same count and equal values: only the tensor objects show that the order changed.
-        assert torch.equal(slime_order[0][1], slime_order[1][1])
-        changed_order = [slime_order[1], slime_order[0], *slime_order[2:]]
-        expected = (
-            "local weight 'vp_stages.0.decoder.layers.0.self_attention.linear_qkv.to_wrap.weight' and Slime's global "
-            "weight 'module.module.decoder.layers.0.self_attention.linear_qkv.adapter.linear_in.weight' are different"
-        )
-
-    def changed_enumeration(
-        args: types.SimpleNamespace, chunks: list[torch.nn.Module]
-    ) -> Iterator[tuple[str, torch.Tensor]]:
-        return iter(changed_order)
-
-    monkeypatch.setattr(slime_modules, "named_params_and_buffers", changed_enumeration)
-
-    with pytest.raises(RuntimeError) as error:
-        rekey_backup_to_vp_stages(slime_args(), model, backup)
-    assert expected in str(error.value)
+    weights = list(named_params_and_buffers(slime_args(), model))
+    local_names = list(EXPECTED_BACKUP_NAMES)
+    assert torch.equal(weights[0][1], weights[1][1])
+    enumerated = list(weights)
+    monkeypatch.setattr(slime_modules, "named_params_and_buffers", lambda args, model: iter(enumerated))
+    for i in range(len(weights)):
+        enumerated[:] = weights
+        del enumerated[i]
+        with pytest.raises(
+            RuntimeError,
+            match="hold 11 parameters and expert_bias buffers, but Slime's global enumeration names 10 weights",
+        ):
+            rekey_backup_to_vp_stages(slime_args(), model, backup)
+        # Even equal-valued tensors are different weights, including across pipeline stages.
+        for j in range(i + 1, len(weights)):
+            enumerated[:] = weights
+            enumerated[i], enumerated[j] = weights[j], weights[i]
+            with pytest.raises(RuntimeError) as exc:
+                rekey_backup_to_vp_stages(slime_args(), model, backup)
+            assert f"local weight {local_names[i]!r} and Slime's global weight {weights[j][0]!r} are different" in str(
+                exc.value
+            )
+    enumerated[:] = weights
+    repaired = rekey_backup_to_vp_stages(slime_args(), model, backup)
+    assert all(repaired[local] is backup[key] for local, key in EXPECTED_BACKUP_NAMES.items())
 
 
 @pytest.mark.integration

@@ -13,6 +13,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -163,11 +164,11 @@ def test_only_a_retracting_pause_clears_the_prefix_cache_and_does_so_after_the_p
     ]
 
 
-@pytest.mark.integration
+@pytest.mark.property
 @pytest.mark.parametrize("kind", ["dataclass", "struct"])
 def test_server_options_keep_only_the_fields_of_either_server_args_kind(monkeypatch, kind):
     """SGLang 0.5.21 made ServerArgs a msgspec Struct; earlier versions declare a dataclass. Both name their fields."""
-    names = (
+    fields = (
         "model_path",
         "host",
         "port",
@@ -179,21 +180,37 @@ def test_server_options_keep_only_the_fields_of_either_server_args_kind(monkeypa
         "gpu_id_step",
         "mem_fraction_static",
     )
-    if kind == "dataclass":
-        server_args = dataclasses.make_dataclass(
-            "ServerArgs", [(name, object, dataclasses.field(default=None)) for name in names]
-        )
-    else:
-        server_args = type("ServerArgs", (), {"__struct_fields__": names})
-    module = types.ModuleType("sglang.srt.server_args")
-    module.ServerArgs = server_args  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(engine_module, "local_gpu_id", lambda gpu: gpu)
-    config = SGLangSettings("model", 1, 1, 1, options={"mem_fraction_static": 0.5, "not_a_server_arg": 1})
-    options = ReefSGLangEngine(config, 0)._server_options("10.0.0.1:5000", 30000, None, "10.0.0.1")
-    assert set(options) <= set(names)
-    assert "not_a_server_arg" not in options
-    assert (options["mem_fraction_static"], options["tp_size"], options["port"]) == (0.5, 1, 30000)
+    # Drop each field independently. A missing SDK field must not affect any remaining option.
+    for omitted in (None, *fields):
+        names = tuple(name for name in fields if name != omitted)
+        if kind == "dataclass":
+            server_args = dataclasses.make_dataclass(
+                "ServerArgs", [(name, object, dataclasses.field(default=None)) for name in names]
+            )
+        else:
+            server_args = type("ServerArgs", (), {"__struct_fields__": names})
+        module = types.ModuleType("sglang.srt.server_args")
+        module.ServerArgs = server_args  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        for size in (1, 2, 4):
+            config = SGLangSettings(
+                "model", size, size, size, options={"mem_fraction_static": 0.5, "not_a_server_arg": 1}
+            )
+            options = ReefSGLangEngine(config, 0)._server_options("10.0.0.1:5000", 30000, None, "[::1]")
+            expected = {
+                "model_path": "model",
+                "host": "::1",
+                "port": 30000,
+                "nccl_port": None,
+                "dist_init_addr": "10.0.0.1:5000",
+                "tp_size": size,
+                "pp_size": 1,
+                "base_gpu_id": 0,
+                "gpu_id_step": 1,
+                "mem_fraction_static": 0.5,
+            }
+            assert options == {key: expected[key] for key in names}
 
 
 @pytest.mark.integration
@@ -445,104 +462,100 @@ def update(version: str, **fields: object) -> SimpleNamespace:
     return SimpleNamespace(weight_version=version, **fields)
 
 
-@pytest.mark.integration
-def test_scheduler_refuses_stale_deltas_and_opens_a_session_for_each_weight_push(scheduler) -> None:
-    updater = scheduler.weight_updater
-    scheduler.serving.weight_version = "engine:7"
-    stale = updater.update_weights_from_disk(update("engine:6", load_format="delta"))
-    cross_incarnation = updater.update_weights_from_disk(update("previous:99", load_format="delta"))
-    assert stale.success is False
-    assert "refusing stale delta" in stale.message
-    assert cross_incarnation.success is False
-    assert updater.calls == []
-
-    assert updater.update_weights_from_disk(update("engine:7", load_format="delta")).success is True
-    assert updater.update_weights_from_tensor(update("engine:8")).success is True
-    assert updater.update_weights_from_distributed(update("engine:9")).success is True
-    # The disk load needs no session. The two updates that assert one are
-    # wrapped in begin -> update -> end, the sequence Slime's single-call form
-    # omits and SGLang refuses without.
-    assert updater.calls == [
-        ("disk", "engine:7"),
-        ("begin", "all"),
-        ("tensor", "engine:8"),
-        ("end", None),
-        ("begin", "all"),
-        ("distributed", "engine:9"),
-        ("end", None),
-    ]
-    assert updater._session is None
-    assert scheduler.serving.weight_version == "engine:9"
-
-
-@pytest.mark.integration
-def test_paused_weight_update_reuses_one_session_across_all_buckets(scheduler) -> None:
-    scheduler.pause_generation(pause("retract"))
-    for bucket in range(4):
-        scheduler.weight_updater.update_weights_from_distributed(update(f"engine:{bucket}"))
-    scheduler.continue_generation(SimpleNamespace())
-    assert scheduler.weight_updater.calls == [
-        ("pause", "retract"),
-        ("begin", "all"),
-        *[("distributed", f"engine:{bucket}") for bucket in range(4)],
-        ("end", None),
-        ("continue", None),
-    ]
-    assert scheduler.weight_updater._session is None
-
-
-@pytest.mark.integration
-def test_a_memory_release_closes_the_session_of_a_paused_weight_update_first(scheduler) -> None:
-    updater = scheduler.weight_updater
-    scheduler.pause_generation(pause("retract"))
-    updater.update_weights_from_distributed(update("engine:1"))
-    assert updater._session == "all"
-    updater.release_memory_occupation(SimpleNamespace())
-    scheduler.continue_generation(SimpleNamespace())
-    # The release ends the session that the plugin opened, and the resume does not end it again.
-    assert updater.calls == [
-        ("pause", "retract"),
-        ("begin", "all"),
-        ("distributed", "engine:1"),
-        ("end", None),
-        ("release", None),
-        ("continue", None),
-    ]
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("owner", "missing", "install"),
-    [
-        ("SchedulerWeightUpdaterManager", "update_weights_from_tensor", install_runtime_load_id_updates),
-        ("Scheduler", "continue_generation", install_colocated_retract_offload),
-    ],
-)
-def test_an_sglang_without_a_hooked_method_gets_none_of_the_hooks_that_work_with_it(
-    monkeypatch: pytest.MonkeyPatch, owner: str, missing: str, install
+@pytest.mark.property
+@pytest.mark.parametrize("with_release", [False, True])
+def test_sglang_only_applies_current_or_newer_deltas_and_balances_each_weight_push(
+    monkeypatch: pytest.MonkeyPatch, with_release: bool
 ) -> None:
     sglang = sglang_classes(monkeypatch)
-    hooked = vars(sglang)[owner]
-    delattr(hooked, missing)
-    before = dict(vars(hooked))
-    # SGLang logs the error of a plugin and starts.
-    with pytest.raises(AttributeError, match=missing):
-        install()
-    sglang.HookRegistry.apply_hooks()
-    assert dict(vars(hooked)) == before
-
-
-@pytest.mark.integration
-def test_an_sglang_without_a_memory_release_gets_the_hooks_of_the_weight_updates(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sglang = sglang_classes(monkeypatch)
-    del sglang.SchedulerWeightUpdaterManager.release_memory_occupation
+    if not with_release:
+        del sglang.SchedulerWeightUpdaterManager.release_memory_occupation
     install_runtime_load_id_updates()
     sglang.HookRegistry.apply_hooks()
-    updater = sglang.SchedulerWeightUpdaterManager()
-    assert updater.update_weights_from_tensor(update("engine:2")).success is True
-    assert updater.calls == [("begin", "all"), ("tensor", "engine:2"), ("end", None)]
+    scheduler = sglang.Scheduler()
+    updater = scheduler.weight_updater
+    # A delta must be ordered numerically in the same engine lifetime, even across a digit boundary.
+    for sequence in (1, 7, 9, 10, 99, 100):
+        version = f"engine:{sequence}"
+        scheduler.serving.weight_version = version
+        updater.calls.clear()
+        for invalid in (f"engine:{sequence - 1}", f"previous:{sequence + 1}"):
+            result = updater.update_weights_from_disk(update(invalid, load_format="delta"))
+            assert not result.success and "refusing stale delta" in result.message
+            assert updater.calls == [] and scheduler.serving.weight_version == version
+
+        newer, tensor, distributed = (f"engine:{sequence + n}" for n in (1, 2, 3))
+        assert updater.update_weights_from_disk(update(version, load_format="delta")).success
+        assert updater.update_weights_from_disk(update(newer, load_format="delta")).success
+        assert updater.update_weights_from_tensor(update(tensor)).success
+        assert updater.update_weights_from_distributed(update(distributed)).success
+        assert updater.calls == [
+            ("disk", version),
+            ("disk", newer),
+            ("begin", "all"),
+            ("tensor", tensor),
+            ("end", None),
+            ("begin", "all"),
+            ("distributed", distributed),
+            ("end", None),
+        ]
+        assert updater._session is None and scheduler.serving.weight_version == distributed
+
+
+@pytest.mark.property
+def test_paused_updates_balance_exactly_one_session_per_weight_push(scheduler) -> None:
+    updater = scheduler.weight_updater
+    version = 0
+    for size in range(1, 6):
+        for release in (False, True):
+            start = len(updater.calls)
+            scheduler.pause_generation(pause("retract"))
+            expected = [("pause", "retract"), ("begin", "all")]
+            for _ in range(size):
+                version += 1
+                current = f"engine:{version}"
+                assert updater.update_weights_from_distributed(update(current)).success
+                assert updater._session == "all"
+                expected.append(("distributed", current))
+            expected.append(("end", None))
+            if release:
+                updater.release_memory_occupation(SimpleNamespace())
+                assert updater._session is None
+                expected.append(("release", None))
+            scheduler.continue_generation(SimpleNamespace())
+            assert updater.calls[start:] == [*expected, ("continue", None)]
+            assert updater._session is None
+            assert scheduler.serving.weight_version == current
+
+
+@pytest.mark.property
+@pytest.mark.parametrize(
+    ("owner", "required", "install"),
+    [
+        (
+            "SchedulerWeightUpdaterManager",
+            ("update_weights_from_disk", "update_weights_from_distributed", "update_weights_from_tensor"),
+            install_runtime_load_id_updates,
+        ),
+        ("Scheduler", ("pause_generation", "continue_generation", "is_fully_idle"), install_colocated_retract_offload),
+    ],
+)
+def test_hook_installation_is_atomic_for_every_incomplete_sglang_api(
+    monkeypatch: pytest.MonkeyPatch, owner: str, required: tuple[str, ...], install
+) -> None:
+    for count in range(1, len(required) + 1):
+        for missing in combinations(required, count):
+            with monkeypatch.context() as modules:
+                sglang = sglang_classes(modules)
+                hooked = vars(sglang)[owner]
+                for method in missing:
+                    delattr(hooked, method)
+                before = dict(vars(hooked))
+                with pytest.raises(AttributeError) as refused:
+                    install()
+                assert all(method in str(refused.value) for method in missing)
+                sglang.HookRegistry.apply_hooks()
+                assert dict(vars(hooked)) == before
 
 
 @pytest.mark.integration

@@ -81,12 +81,20 @@ def test_absent_and_invalid_component_manifests() -> None:
     assert snapshot_components(None) is None
     assert snapshot_components({"runtime_load_id": "inc:1"}) is None
 
-    with pytest.raises(KeyError):
-        SnapshotComponents({WEIGHTS: ComponentEntry("w1")}).relative_path("config")
-    with pytest.raises(ValueError, match="one artifact ID"):
-        SnapshotComponents({WEIGHTS: ComponentEntry("w1"), HARNESS: ComponentEntry("w1")})
-    with pytest.raises(ValueError, match="directory name"):
-        SnapshotComponents({"../escape": ComponentEntry("x")})
+    for names in permutations((WEIGHTS, HARNESS, "tools")):
+        entries = {name: ComponentEntry(f"a{i}") for i, name in enumerate(names)}
+        with pytest.raises(KeyError):
+            SnapshotComponents(entries).relative_path("config")
+        for index, name in enumerate(names):
+            other = names[index - 1]
+            damaged = {**entries, name: entries[other]}
+            with pytest.raises(ValueError, match="one artifact ID"):
+                SnapshotComponents(damaged)
+            wire = {key: {"artifact_id": entry.artifact_id} for key, entry in damaged.items()}
+            with pytest.raises(ValueError, match="one artifact ID"):
+                snapshot_components({COMPONENTS_METADATA_KEY: wire})
+        with pytest.raises(ValueError, match="directory name"):
+            SnapshotComponents({**entries, "../escape": ComponentEntry("x")})
     with pytest.raises(ValueError, match="at least one"):
         SnapshotComponents({})
 

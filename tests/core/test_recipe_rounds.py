@@ -125,6 +125,13 @@ def test_a_report_schema_that_reef_cannot_check_in_full_is_refused(tmp_path, sch
     with pytest.raises(RecipeManifestError, match=r"report names report\.schema\.json") as error:
         read_report_schema(directory, manifest)
     assert message in str(error.value)
+    # A broken submission must not poison the next schema read in the same directory.
+    valid = {"type": "object", "required": ["score"], "properties": {"score": {"type": "number"}}}
+    (directory / "report.schema.json").write_text(json.dumps(valid))
+    recovered = read_report_schema(directory, manifest)
+    check_report_body({"score": 0}, recovered)
+    with pytest.raises(ReportValidationError, match="score must be a number"):
+        check_report_body({"score": "0"}, recovered)
 
 
 @pytest.mark.integration
@@ -203,8 +210,15 @@ def test_a_manifest_reads_every_section(tmp_path):
 )
 def test_a_manifest_refuses_a_value_out_of_format(tmp_path, change, message):
     old, new = change
+    directory = recipe_directory(tmp_path)
+    path = directory / "recipe.yml"
+    original = read_recipe_manifest(directory)
+    assert old in MANIFEST
+    path.write_text(MANIFEST.replace(old, new, 1))
     with pytest.raises(RecipeManifestError, match=re.escape(message)):
-        read_recipe_manifest(recipe_directory(tmp_path, MANIFEST.replace(old, new, 1)))
+        read_recipe_manifest(directory)
+    path.write_text(MANIFEST)
+    assert read_recipe_manifest(directory) == original
 
 
 @pytest.mark.integration

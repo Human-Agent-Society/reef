@@ -17,27 +17,30 @@ def entry(artifact_id: str, phase: str, at: float, detail: str | None = None, es
     }
 
 
-@pytest.mark.integration
-def test_reports_become_the_phases_of_their_artifact() -> None:
-    entries = [
+@pytest.mark.property
+def test_startup_steps_ignore_other_artifacts_at_every_insertion_point() -> None:
+    from itertools import combinations
+
+    own = [
         entry("a", "prepare", 11.0, "Quantizing to NVFP4"),
-        entry("b", "start", 12.0, "another artifact"),
         entry("a", "start", 20.0, "Waiting for a B200"),
         entry("a", "start", 25.0, "Downloading weights", 400.0),
         entry("a", "prepare", 26.0, "late"),
     ]
-    progress = [StartupReport.from_json(stored) for stored in entries]
-    assert [report.to_json() for report in progress] == entries
-
-    running = reported_steps(progress, "a", 10.0, None)
-    assert running == StartupSteps(
-        (StartupStep("prepare", 10.0, 20.0, "Quantizing to NVFP4"), StartupStep("start", 20.0, None, "late")),
-        None,
-    )
-    ended = reported_steps(progress[:4], "a", 10.0, 30.0)
-    assert ended.steps[-1] == StartupStep("start", 20.0, 30.0, "Downloading weights")
-    assert ended.estimate_seconds == 400.0
-    assert reported_steps(progress, "c", 10.0, None).steps == (StartupStep("prepare", 10.0),)
+    first = StartupStep("prepare", 10.0, 20.0, "Quantizing to NVFP4")
+    for final in (False, True):
+        current = own[:3] if final else own
+        end = 30.0 if final else None
+        last = StartupStep("start", 20.0, end, "Downloading weights" if final else "late")
+        expected = StartupSteps((first, last), 400.0 if final else None)
+        for left, right in combinations(range(len(current) + 2), 2):
+            entries = list(current)
+            entries.insert(left, entry("b", "prepare", 10.0, "setup"))
+            entries.insert(right, entry("b", "start", 12.0, "another artifact", 99.0))
+            progress = [StartupReport.from_json(stored) for stored in entries]
+            assert [report.to_json() for report in progress] == entries
+            assert reported_steps(progress, "a", 10.0, end) == expected
+            assert reported_steps(progress, "c", 10.0, None).steps == (StartupStep("prepare", 10.0),)
 
 
 @pytest.mark.property

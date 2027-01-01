@@ -2,13 +2,16 @@
 
 import hashlib
 import json
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
+from tests.support.coordination import memory_coordination
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.messages import EmptyMessage
 from reef.core.serving import ServedArtifact
+from reef.core.work.catalog import QUEUES, queue_index
 from reef.core.work.inference import (
     INFERENCE_OWNER_CONTRACT,
     INFERENCE_OWNER_QUEUE,
@@ -30,7 +33,7 @@ from reef.core.work.inference import (
     ServeResult,
     StartupReport,
 )
-from reef.core.work.queue import WorkItem
+from reef.core.work.queue import NewWork, WorkItem
 from reef.execution.workers import SERVICE_NAMES
 from reef.protocol.base import MessageError
 
@@ -59,12 +62,18 @@ def item(kind: str, payload: dict, *, result: dict | None = None, progress: tupl
 @pytest.mark.integration
 def test_a_serve_payload_keeps_the_json_of_a_request_a_redeploy_and_a_withdrawal() -> None:
     assert ServePayload(REQUEST).to_json() == OLD_SERVE
-    redeploy = ServePayload(replace(REQUEST, redeploy=17))
-    assert redeploy.to_json() == {**OLD_SERVE, "redeploy": 17} and redeploy.redeploy == 17
-    # Recovery copies the payload without its redeploy number, as ``without_redeploy`` did.
-    assert redeploy.without_redeploy().to_json() == OLD_SERVE
+    for number in (1, 17, 2**32):
+        for aliases in ((), ("artifact-1",), ("one", "two")):
+            request = replace(REQUEST, aliases=aliases)
+            redeploy = ServePayload(replace(request, redeploy=number))
+            expected = {**OLD_SERVE, "aliases": list(aliases)}
+            assert redeploy.to_json() == {**expected, "redeploy": number} and redeploy.redeploy == number
+            saved = SERVE_KIND_CONTRACT.payload_of(item(SERVING_KIND, redeploy.to_json()))
+            assert saved == redeploy
+            cleared = saved.without_redeploy()
+            assert cleared.to_json() == expected and cleared.without_redeploy() == cleared
     assert WITHDRAWAL.to_json() == {} and WITHDRAWAL.without_redeploy() == WITHDRAWAL
-    for payload in (ServePayload(REQUEST), redeploy, WITHDRAWAL):
+    for payload in (ServePayload(REQUEST), WITHDRAWAL):
         assert SERVE_KIND_CONTRACT.payload_of(item(SERVING_KIND, payload.to_json())) == payload
     # A request that stored no serving_config serves with the deployment's values.
     legacy = {key: value for key, value in OLD_SERVE.items() if key != "serving_config"}
@@ -72,15 +81,38 @@ def test_a_serve_payload_keeps_the_json_of_a_request_a_redeploy_and_a_withdrawal
 
 
 @pytest.mark.integration
-def test_serve_results_and_startup_reports_keep_their_json() -> None:
-    routes = {"active": SERVED.to_json(), "artifact-1": SERVED.to_json()}
-    assert ServeResult({"active": SERVED, "artifact-1": SERVED}).to_json() == routes
-    assert ServeResult({}).to_json() == {}
-    stored = {"startup": {"artifact_id": "a", "phase": "start", "detail": None, "estimate_seconds": 4.5, "at": 12.0}}
-    finished = item(SERVING_KIND, OLD_SERVE, result=routes, progress=(stored,))
-    assert SERVE_KIND_CONTRACT.result_of(finished) == ServeResult({"active": SERVED, "artifact-1": SERVED})
-    assert SERVE_KIND_CONTRACT.progress_of(finished) == (StartupReport("a", "start", None, 4.5, 12.0),)
-    assert StartupReport("a", "start", None, 4.5, 12.0).to_json() == stored
+def test_startup_reports_and_final_routes_survive_the_serving_queue_in_order() -> None:
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        for count, aliases in enumerate(((), ("active",), ("active", "artifact-1"))):
+            key = f"serve-{count}"
+            queue.append(NewWork(SERVING_QUEUE, key, "math", SERVING_KIND, OLD_SERVE))
+            claim = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND])
+            reports = []
+            for index, phase in enumerate(("prepare", "start", "load")):
+                detail = None if phase == "start" else phase
+                started = 11.0 + index
+                report = StartupReport("a", phase, detail, 4.5, started)
+                stored = {
+                    "startup": {
+                        "artifact_id": "a",
+                        "phase": phase,
+                        "detail": detail,
+                        "estimate_seconds": 4.5,
+                        "at": started,
+                    }
+                }
+                assert report.to_json() == stored
+                queue.append_progress(SERVING_QUEUE, key, "worker", stored, number=index)
+                reports.append(report)
+                assert SERVE_KIND_CONTRACT.progress_of(queue.read(SERVING_QUEUE, key)) == tuple(reports)
+            result = ServeResult(dict.fromkeys(aliases, SERVED))
+            routes = {alias: SERVED.to_json() for alias in aliases}
+            assert result.to_json() == routes
+            queue.finish(SERVING_QUEUE, key, "worker", routes, claim=claim)
+            finished = queue.read(SERVING_QUEUE, key)
+            assert SERVE_KIND_CONTRACT.result_of(finished) == result
+            assert SERVE_KIND_CONTRACT.progress_of(finished) == tuple(reports)
 
 
 @pytest.mark.integration
@@ -107,7 +139,7 @@ def test_a_stop_and_a_candidate_keep_their_json() -> None:
     assert ServeArtifactResult.from_json({"served": None}) == ServeArtifactResult(None)
 
 
-@pytest.mark.property
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("message", "stored", "error"),
     [
@@ -131,9 +163,32 @@ def test_a_stop_and_a_candidate_keep_their_json() -> None:
         (StartupReport, {"startup": {"artifact_id": "a", "phase": "load", "detail": 3, "at": 1}}, "detail must be"),
     ],
 )
-def test_a_malformed_stored_object_raises_a_message_error(message, stored, error) -> None:
-    with pytest.raises(MessageError, match=error):
-        message.from_json(stored)
+def test_a_bad_serving_message_fails_at_its_queue_boundary(message, stored, error) -> None:
+    kind = {
+        ScheduledStop: STOP_SERVING_KIND,
+        ServeArtifactRequest: SERVE_ARTIFACT_KIND,
+        ServeArtifactResult: SERVE_ARTIFACT_KIND,
+    }.get(message, SERVING_KIND)
+    contract = SERVING_CONTRACT.work_kind(kind)
+    payload = stored
+    reader = contract.payload_of
+    if message in (ServeResult, ServeArtifactResult, StartupReport):
+        payload = OLD_SERVE if kind == SERVING_KIND else ServeArtifactRequest(SELECTION, "weights").to_json()
+        reader = contract.progress_of if message == StartupReport else contract.result_of
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        queue.append(NewWork(SERVING_QUEUE, "item", "math", kind, payload))
+        claim = queue.take(SERVING_QUEUE, "worker", [kind])
+        if message == StartupReport:
+            queue.append_progress(SERVING_QUEUE, "item", "worker", stored, number=0)
+        elif message in (ServeResult, ServeArtifactResult):
+            queue.finish(SERVING_QUEUE, "item", "worker", stored, claim=claim)
+        saved = queue.read(SERVING_QUEUE, "item")
+        with pytest.raises(MessageError, match=error) as raised:
+            reader(saved)
+        with pytest.raises(MessageError, match=error) as direct:
+            message.from_json(stored)
+        assert str(raised.value) == str(direct.value)
 
 
 @pytest.mark.integration
@@ -149,3 +204,15 @@ def test_the_contracts_name_each_kind_and_real_services() -> None:
     assert owner.payload is EmptyMessage and owner.result is EmptyMessage
     for contract in (SERVING_CONTRACT, INFERENCE_OWNER_CONTRACT):
         assert set(contract.producers) | set(contract.consumers) <= set(SERVICE_NAMES)
+    catalog = queue_index(QUEUES)
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        assert catalog[SERVING_QUEUE] is SERVING_CONTRACT
+        contract = catalog[INFERENCE_OWNER_QUEUE].work_kind(INFERENCE_OWNER_QUEUE)
+        assert contract is owner
+        request = contract.new_work(INFERENCE_OWNER_QUEUE, "owner", "math", INFERENCE_OWNER_QUEUE, EmptyMessage())
+        queue.append(request)
+        claimed = queue.take(INFERENCE_OWNER_QUEUE, "worker", [INFERENCE_OWNER_QUEUE])
+        assert contract.payload_of(claimed) == EmptyMessage()
+        queue.finish(INFERENCE_OWNER_QUEUE, "owner", "worker", {}, claim=claimed)
+        assert contract.result_of(queue.read(INFERENCE_OWNER_QUEUE, "owner")) == EmptyMessage()

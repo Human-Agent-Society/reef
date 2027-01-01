@@ -587,22 +587,23 @@ def models_overlay(binding: ModelBinding) -> dict:
     return dict(binding.config_overlays(get_adapter("pi")))["models"]
 
 
-@pytest.mark.integration
-def test_a_pi_tree_carries_the_bindings_reply_budget_as_a_number() -> None:
-    """pi falls back to 16384 tokens for a model its config does not size, which a reasoning model spends on its
-    reasoning alone; Reef writes the binding's budget instead, and JSON needs it to stay a number."""
+@pytest.mark.property
+def test_pi_tree_serializes_the_effective_reply_budget_as_an_integer() -> None:
     binding = ModelBinding(base_url="http://127.0.0.1:8901", model="anthropic/claude-sonnet-5", api_key="tok")
-    models = models_overlay(binding)
-    assert models["providers"]["reef"]["models"][0] == {
-        "id": "anthropic/claude-sonnet-5",
-        "contextWindow": DEFAULT_CONTEXT_WINDOW,
-        "maxTokens": 32000,
-    }
     assert binding.max_output_tokens is None and binding.reply_tokens == 32000
-
-    smaller = models_overlay(replace(binding, max_output_tokens=8000))
-    assert smaller["providers"]["reef"]["models"][0]["maxTokens"] == 8000
-
+    for budget in (None, 1, 8000, 31999, 32000, 32001, 128001):
+        configured = replace(binding, max_output_tokens=budget)
+        env = {} if budget is None else {"REEF_MAX_OUTPUT_TOKENS": str(budget)}
+        from_env = binding.with_env_limits(env)
+        wire = json.loads(json.dumps(models_overlay(configured)))
+        assert wire == models_overlay(from_env)
+        (model,) = wire["providers"]["reef"]["models"]
+        assert model == {
+            "id": binding.model,
+            "contextWindow": DEFAULT_CONTEXT_WINDOW,
+            "maxTokens": 32000 if budget is None else budget,
+        }
+        assert type(model["maxTokens"]) is int
     for bad in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="max_output_tokens"):
             replace(binding, max_output_tokens=bad)

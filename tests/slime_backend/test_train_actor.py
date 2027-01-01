@@ -20,6 +20,7 @@ from argparse import Namespace
 from contextlib import contextmanager, nullcontext
 from enum import Enum
 from functools import wraps
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -149,17 +150,13 @@ def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
     return module
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("attempts", "expected_updates"),
-    [((), 0), ((True, False), 1), ((True, True), 2), ((False, False), 0), ((None,), None)],
-)
-def test_actor_reports_successful_optimizer_attempts(monkeypatch, attempts, expected_updates):
+@pytest.mark.property
+def test_actor_reports_successful_optimizer_attempts(monkeypatch):
     from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
     from reef.train.slime_backend.reef_adapters.worker_hooks import apply_learning_rate_schedule
 
     module = _load_train_actor(monkeypatch)
-    monkeypatch.setattr(module, "drain_worker_metrics", lambda: {"_reef_optimizer_updates": 999})
+
     base = module.ReefMegatronTrainRayActor.__mro__[1]
     optimizer = types.SimpleNamespace(param_groups=[{"lr": 0.0}])
 
@@ -174,20 +171,41 @@ def test_actor_reports_successful_optimizer_attempts(monkeypatch, attempts, expe
     monkeypatch.setattr(base, "train_actor", train, raising=False)
     actor = object.__new__(module.ReefMegatronTrainRayActor)
     actor.args = types.SimpleNamespace(
-        reef_learning_rate_schedule_state=LearningRateScheduleState(
-            LearningRateSchedule("warmup", 0.002, warmup_steps=2)
-        ).to_dict(),
+        loss_family="sft",
+        loss_type="sft_loss",
+        reef_learning_rate_schedule_state=None,
         reef_chained_before_train_step_hook_path=None,
     )
+    actor.train_parallel_config = {"dp_size": 2, "cp_size": 1}
+    layout = actor.parallel_layout()
+    assert layout == actor.train_parallel_config
+    layout["dp_size"] = 3
+    assert actor.train_parallel_config["dp_size"] == 2
+    schedule = LearningRateScheduleState(LearningRateSchedule("warmup", 0.002, warmup_steps=2)).to_dict()
+    actor.set_learning_rate_schedule({"learning_rate_schedule_state": schedule})
+    assert actor.args.reef_learning_rate_schedule_state == schedule
+    assert actor.pop_metrics() == {"train/loss": 0.5}
+    monkeypatch.setattr(module, "drain_worker_metrics", lambda: {"_reef_optimizer_updates": 999})
     actor.model = []
     actor.opt_param_scheduler = types.SimpleNamespace(num_steps=0)
 
-    if expected_updates is None:
-        with pytest.raises(RuntimeError, match="without running the learning-rate schedule hook"):
+    # Run successive rollouts on one actor. Every accepted step counts once regardless
+    # of its sample count, even if the first or last attempt in the rollout was skipped.
+    for length in range(5):
+        for attempts in product((False, True), repeat=length):
             actor.train_actor(0, {})
-    else:
+            assert actor.pop_metrics() == {"_reef_optimizer_updates": sum(attempts)}, attempts
+            assert actor.pop_metrics() == {}
+    actor.set_learning_rate_schedule({"learning_rate_schedule_state": None})
+    assert actor.args.reef_learning_rate_schedule_state is None
+    assert (actor.args.loss_family, actor.args.loss_type) == ("sft", "sft_loss")
+    attempts = (True,)
+    actor.train_actor(1, {})
+    assert actor.pop_metrics() == {}
+    actor.set_learning_rate_schedule({"learning_rate_schedule_state": schedule})
+    attempts = (None,)
+    with pytest.raises(RuntimeError, match="without running the learning-rate schedule hook"):
         actor.train_actor(0, {})
-        assert actor.pop_metrics() == {"_reef_optimizer_updates": expected_updates}
     assert actor.pop_metrics() == {}
 
 
@@ -325,16 +343,20 @@ def test_full_weight_save_delegates_without_reopening_slimes_timer(monkeypatch: 
     def base_save_model(self, rollout_id, force_sync=False):
         with _StubTimer().context("save_model"):
             saved.append((rollout_id, force_sync))
+            if len(saved) == 1:
+                raise OSError("interrupted")
 
     monkeypatch.setattr(base, "save_model", base_save_model, raising=False)
     actor = object.__new__(module.ReefMegatronTrainRayActor)
     actor.args = Namespace(debug_rollout_only=False)
     actor.opt_param_scheduler = None
 
+    with pytest.raises(OSError, match="interrupted"):
+        actor.save_model(7, force_sync=True)
     actor.save_model(7, force_sync=True)
-
-    assert saved == [(7, True)]
-    assert _StubTimer.started == ["save_model"]
+    actor.save_model(8)
+    assert saved == [(7, True), (7, True), (8, False)]
+    assert _StubTimer.started == ["save_model"] * len(saved)
 
 
 @pytest.mark.integration
@@ -374,24 +396,39 @@ def test_save_persists_scheduler_samples_before_native_publication(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("role, samples, expected", [("actor", 49, 49), ("actor", 0, 0), ("critic", 49, 0)])
-def test_fresh_export_actor_uses_only_its_explicit_scheduler_progress(monkeypatch, role, samples, expected):
+def test_worker_role_controls_scheduler_restore_and_response_logits_on_startup(monkeypatch):
     module = _load_train_actor(monkeypatch)
-    actor = object.__new__(module.ReefMegatronTrainRayActor)
-    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "init", lambda *args, **kwargs: 1, raising=False)
-    scheduler = Namespace(num_steps=0)
-    scheduler.step = lambda increment: setattr(scheduler, "num_steps", scheduler.num_steps + increment)
-    actor.opt_param_scheduler = scheduler
-    args = SlimeArguments(
-        offload_train=False,
-        train_env_vars={},
-        finetune=True,
-        no_load_optim=True,
-        reef_startup_scheduler_samples=samples,
-        loss_family="sft",
-    )
-    assert actor.init(args, role) == 1
-    assert scheduler.num_steps == expected
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    def initialize(self, args, role, **kwargs):
+        self.model = [torch.nn.Linear(2, 1)]
+        self.opt_param_scheduler = Namespace(num_steps=0)
+
+        def step(increment):
+            self.opt_param_scheduler.num_steps += increment
+
+        self.opt_param_scheduler.step = step
+        return 1
+
+    monkeypatch.setattr(base, "init", initialize, raising=False)
+    seen = []
+    monkeypatch.setattr(module, "install_response_only_logits", lambda model, args: seen.append((model, args)) or 1)
+    for role, samples in product(("critic", "actor"), (0, 1, 49, 1024)):
+        args = SlimeArguments(
+            offload_train=False,
+            train_env_vars={},
+            finetune=True,
+            no_load_optim=True,
+            reef_startup_scheduler_samples=samples,
+            loss_family="sft",
+            attention_backend="auto",
+        )
+        worker = object.__new__(module.ReefMegatronTrainRayActor)
+        seen.clear()
+        assert worker.init(args, role) == 1
+        assert worker.opt_param_scheduler.num_steps == (samples if role == "actor" else 0)
+        assert seen == ([(worker.model, args)] if role == "actor" else [])
 
 
 @pytest.mark.integration
@@ -462,84 +499,41 @@ def test_an_offloaded_worker_checks_its_own_environment_before_it_builds_the_mod
 
 
 @pytest.mark.integration
-def test_the_worker_reports_its_parallel_layout_and_only_its_own_metrics(monkeypatch) -> None:
-    module = _load_train_actor(monkeypatch)
-    worker = object.__new__(module.ReefMegatronTrainRayActor)
-    worker.train_parallel_config = {"dp_size": 2, "cp_size": 1}
-
-    layout = worker.parallel_layout()
-
-    assert layout == worker.train_parallel_config
-    assert layout is not worker.train_parallel_config
-    assert worker.pop_metrics() == {"train/loss": 0.5}
-
-
-@pytest.mark.integration
-def test_an_actor_switches_to_a_jobs_learning_rate_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("enabled", [False, True])
+def test_checkpoint_roles_isolate_live_adapters_and_restore_the_resume_step(monkeypatch, enabled):
     module = _load_train_actor(monkeypatch)
     actor = object.__new__(module.ReefMegatronTrainRayActor)
-    actor.args = types.SimpleNamespace(loss_family="sft", loss_type="sft_loss", reef_learning_rate_schedule_state=None)
-    schedule_state = {"schedule": {"name": "rl"}, "completed_steps": 4}
-
-    actor.set_learning_rate_schedule({"learning_rate_schedule_state": schedule_state})
-    assert actor.args.reef_learning_rate_schedule_state == schedule_state
-    # The actor keeps the loss family that it started with.
-    assert (actor.args.loss_family, actor.args.loss_type) == ("sft", "sft_loss")
-    actor.set_learning_rate_schedule({"learning_rate_schedule_state": None})
-    assert actor.args.reef_learning_rate_schedule_state is None
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("tag", ["ref", "distill_teacher", "actor"])
-@pytest.mark.parametrize("enabled", [True, False])
-def test_external_checkpoint_clears_the_adapter_only_for_the_reference(monkeypatch, tag, enabled):
-    module = _load_train_actor(monkeypatch)
-    actor = object.__new__(module.ReefMegatronTrainRayActor)
-    actor.args = types.SimpleNamespace()
-    actor.model = object()
-    calls = []
-    base = module.ReefMegatronTrainRayActor.__mro__[1]
-    monkeypatch.setattr(
-        base, "load_other_checkpoint", lambda self, role, path: calls.append(("load", role)), raising=False
-    )
-    monkeypatch.setattr(module, "megatron_lora_enabled", lambda args: enabled)
-    monkeypatch.setattr(module, "zero_megatron_lora_adapters", lambda model: calls.append(("zero", model)))
-    actor.weights_backuper = types.SimpleNamespace(backup=lambda role: calls.append(("backup", role)))
-    actor.load_other_checkpoint(tag, "/teacher")
-    expected = [("load", tag)]
-    # A teacher loads with ``load_frozen_checkpoint`` and keeps the adapters of its own checkpoint.
-    if enabled and tag == "ref":
-        expected += [("zero", actor.model), ("backup", tag)]
-    assert calls == expected
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("enabled", [True, False])
-def test_a_frozen_checkpoint_loads_with_its_own_step_and_without_the_trained_adapters(monkeypatch, enabled):
-    module = _load_train_actor(monkeypatch)
-    actor = object.__new__(module.ReefMegatronTrainRayActor)
-    # The actor resumed rollout 7 of its own checkpoint.
     actor.args = types.SimpleNamespace(ckpt_step=7)
-    actor.model = object()
-    calls = []
+    actor.model = torch.tensor([4.0])
+    backups = {}
+    actor.weights_backuper = types.SimpleNamespace(backup=lambda tag: backups.update({tag: actor.model.clone()}))
+
+    def load(self, tag, path):
+        if path == "/missing":
+            assert self.args.ckpt_step is None
+            raise FileNotFoundError(path)
+        if path == "/frozen":
+            assert self.args.ckpt_step is None
+            # A frozen base checkpoint contains no adapter tensors.
+        else:
+            assert self.args.ckpt_step == 7
+            self.model.fill_(9.0)
+        self.weights_backuper.backup(tag)
+
     base = module.ReefMegatronTrainRayActor.__mro__[1]
-    monkeypatch.setattr(
-        base,
-        "load_other_checkpoint",
-        lambda self, role, path: calls.append(("load", role, path, self.args.ckpt_step)),
-        raising=False,
-    )
+    monkeypatch.setattr(base, "load_other_checkpoint", load, raising=False)
     monkeypatch.setattr(module, "megatron_lora_enabled", lambda args: enabled)
-    monkeypatch.setattr(module, "zero_megatron_lora_adapters", lambda model: calls.append(("zero", model)))
-    actor.weights_backuper = types.SimpleNamespace(backup=lambda role: calls.append(("backup", role)))
-
-    actor.load_frozen_checkpoint("opsd_anchor", "/models/base")
-
-    # The adapters are zero before the load, so a base model stays without them and a checkpoint with adapters
-    # loads its own. The load names no step, and the actor keeps the step that it resumed.
-    zeroed = [("zero", actor.model)] if enabled else []
-    assert calls == [*zeroed, ("load", "opsd_anchor", "/models/base", None)]
+    monkeypatch.setattr(module, "zero_megatron_lora_adapters", lambda model: model.zero_())
+    for tag in ("actor", "ref", "distill_teacher"):
+        actor.load_other_checkpoint(tag, "/checkpoint")
+        assert backups[tag].item() == (0.0 if enabled and tag == "ref" else 9.0)
+    actor.load_frozen_checkpoint("opsd_anchor", "/frozen")
+    assert backups["opsd_anchor"].item() == (0.0 if enabled else 9.0)
     assert actor.args.ckpt_step == 7
+    with pytest.raises(FileNotFoundError):
+        actor.load_frozen_checkpoint("unavailable", "/missing")
+    assert actor.args.ckpt_step == 7 and "unavailable" not in backups
+    assert backups["actor"].item() == backups["distill_teacher"].item() == 9.0
 
 
 def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: list[int], raw_reward_count: int = 2):
@@ -602,18 +596,20 @@ def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch
     assert reduced_groups == ["dp"]
 
 
-@pytest.mark.integration
-def test_a_step_plan_that_drops_converted_samples_trains_with_a_warning(monkeypatch, caplog) -> None:
-    # Slime's build_dp_schedule drops the rollouts after the last full step by design, for example when a rollout
-    # function returns a rollout count that is not a multiple of the step. The job must not fail for it.
+@pytest.mark.property
+def test_step_plan_reports_exactly_the_number_of_converted_samples_it_drops(monkeypatch, caplog):
     module = _load_train_actor(monkeypatch)
-
     with caplog.at_level("WARNING", logger=module.__name__):
-        loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1], raw_reward_count=3)
-
-    assert loaded["global_batch_sizes"] == [2]
-    assert "trains 2 of its 3 samples, in steps of [2] rollouts" in caplog.text
-    assert loaded[module.DROPPED_SAMPLES_KEY].item() == 1
+        for converted in range(2, 9):
+            caplog.clear()
+            groups = []
+            loaded = load_on_rank_zero(monkeypatch, module, groups, other_rank_mask=[1], raw_reward_count=converted)
+            assert groups == ["dp"] and loaded["global_batch_sizes"] == [2]
+            assert loaded[module.DROPPED_SAMPLES_KEY].item() == converted - 2
+            if converted > 2:
+                assert f"trains 2 of its {converted} samples, in steps of [2] rollouts" in caplog.text
+            else:
+                assert "step plan" not in caplog.text
 
 
 @pytest.mark.integration
@@ -665,17 +661,6 @@ def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
 
     assert logged[0]["rollout/dropped_samples"] == 1.0
     assert logged[0]["rollout/step"] == 7
-
-
-@pytest.mark.integration
-def test_a_step_plan_that_trains_every_converted_sample_logs_nothing(monkeypatch, caplog) -> None:
-    module = _load_train_actor(monkeypatch)
-
-    with caplog.at_level("WARNING", logger=module.__name__):
-        loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1])
-
-    assert "step plan" not in caplog.text
-    assert loaded[module.DROPPED_SAMPLES_KEY].item() == 0
 
 
 @pytest.mark.integration
@@ -1027,40 +1012,3 @@ def test_actor_init_resolves_attention_for_its_rank_before_starting_megatron(
         worker.init(args, "actor")
         assert events == [("query", device), ("init", expected, "0" if fa2 else None)]
         assert args.attention_backend == expected and type(args.attention_backend) is type(backend)
-
-
-@pytest.mark.integration
-def test_actor_init_installs_response_only_logits_only_for_actor(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = _load_train_actor(monkeypatch)
-    seen: list[tuple[object, object]] = []
-    monkeypatch.setattr(
-        module,
-        "install_response_only_logits",
-        lambda model, args: seen.append((model, args)) or 1,
-    )
-    base = module.ReefMegatronTrainRayActor.__mro__[1]
-    fake_model = [object()]
-
-    def fake_init(self, args, role, **_kwargs):
-        self.args = args
-        self.model = fake_model
-        self.opt_param_scheduler = None
-        return
-
-    monkeypatch.setattr(base, "init", fake_init, raising=False)
-    monkeypatch.setattr(module, "_loss_family_hook", lambda _args, _name: None)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    args = types.SimpleNamespace(
-        offload_train=False,
-        train_env_vars={},
-        attention_backend="auto",
-        megatron_lora_rank=0,
-    )
-
-    critic = object.__new__(module.ReefMegatronTrainRayActor)
-    critic.init(args, "critic")
-    assert seen == []
-
-    actor = object.__new__(module.ReefMegatronTrainRayActor)
-    actor.init(args, "actor")
-    assert seen == [(fake_model, args)]

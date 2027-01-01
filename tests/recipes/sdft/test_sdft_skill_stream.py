@@ -136,15 +136,21 @@ def test_a_stage_runs_the_recipe_with_the_settings_of_the_experiment(
     assert stream.run_config(2)["job_parameters"]["options"]["lr-decay-iters"] == 11
 
 
-@pytest.mark.integration
-def test_the_stage_starts_from_the_last_export_of_the_scenario_before(stream, tmp_path: Path) -> None:
+@pytest.mark.property
+def test_stage_ignores_incomplete_exports_and_resumes_at_the_highest_numeric_step(stream, tmp_path: Path) -> None:
+    exports = tmp_path / "checkpoints" / "reef-scenarios" / "skill-stream-sdft-tooluse-0123456789ab" / "hf"
+    (exports / "10.tmp").mkdir(parents=True)
     with pytest.raises(FileNotFoundError, match="did not train"):
         stream.latest_export(tmp_path)
-    # Slime trains a scenario in a save root of its own, scenario_save_root, whose module needs Ray.
-    exports = tmp_path / "checkpoints" / "reef-scenarios" / "skill-stream-sdft-tooluse-0123456789ab" / "hf"
-    for name in ("9", "10", "10.tmp"):
-        (exports / name).mkdir(parents=True)
-    assert stream.latest_export(tmp_path) == exports / "10"
+    latest = 0
+    for step in (9, 10, 1, 99, 100, 89, 999, 1000, 11):
+        pending = exports / f"{step}.tmp"
+        pending.mkdir(exist_ok=True)
+        if latest:
+            assert stream.latest_export(tmp_path) == exports / str(latest)
+        pending.rename(exports / str(step))
+        latest = max(step, latest)
+        assert stream.latest_export(tmp_path) == exports / str(latest)
 
 
 @pytest.mark.integration
@@ -242,13 +248,8 @@ def test_a_stage_trains_one_job_for_each_step_and_ends_with_the_last_version_ser
 
 
 @pytest.mark.integration
-def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(skills, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(skills, "SERVICE_URL", "http://127.0.0.1:1")
-    with pytest.raises(RuntimeError, match="is gone or rejects"):
-        skills.wait_for_artifact(None, 60)
-    monkeypatch.setattr(skills, "serving_status", lambda: {"state": "ready", "artifact_id": "v1"})
-    with pytest.raises(TimeoutError, match="no artifact after v1"):
-        skills.wait_for_artifact("v1", -1)
+def test_artifact_wait_retries_only_until_the_new_version_serves(skills, exercise_artifact_wait) -> None:
+    exercise_artifact_wait(skills)
 
 
 @pytest.fixture
@@ -322,16 +323,26 @@ def test_the_harness_ends_a_stage_whose_step_cannot_train(
 def test_the_task_s_containers_get_the_client_token_and_not_the_service_token(
     stream, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    commands = []
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    from reef.cli import main as cli_main
+
+    monkeypatch.setenv("REEF_TOKEN", TOKEN)
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
 
     def run(command, **_):
-        commands.append(command)
-        return SimpleNamespace(stdout="reef-client.token\n")
+        assert command[:4] == ["docker", "exec", f"{stream.CONTAINER}-s", "reef"]
+        with redirect_stdout(StringIO()) as output:
+            cli_main(command[4:])
+        return SimpleNamespace(stdout=output.getvalue())
 
     monkeypatch.setattr(subprocess, "run", run)
-    assert stream.client_token("s", "s-sdft-tooluse") == "reef-client.token"
-    assert commands[0][3:7] == ["reef", "token", "create", "s-sdft-tooluse"]
     for task in stream.STAGES:
+        scenario = f"s-sdft-{task}"
+        assert stream.client_token("s", scenario) == client_token_for(
+            TOKEN, ClientCredential(scenario, 1000 + 7 * 86400)
+        )
         text = (EXAMPLE / "harbor" / task / "environment" / "docker-compose.yaml").read_text()
         tokens = [service["environment"]["REEF_TOKEN"] for service in yaml.safe_load(text)["services"].values()]
         assert tokens == ["${REEF_CLIENT_TOKEN}"] * 2

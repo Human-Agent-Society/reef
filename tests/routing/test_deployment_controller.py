@@ -30,6 +30,7 @@ from tests.routing.routing_fakes import (
     ControllerCase,
     FakeEvents,
     FakeRuntime,
+    controller_case,
     opened,
     routing_manifest,
 )
@@ -111,18 +112,34 @@ def test_first_opening_publishes_the_verified_runtime_while_closed(case: Control
 def test_no_opening_until_the_router_runtime_is_active_ready_and_consistent(
     case: ControllerCase, clock: SteppingClock, change: dict[str, object]
 ) -> None:
+    initial = {name: getattr(case.management, name) for name in change}
     for name, value in change.items():
         setattr(case.management, name, value)
     with pytest.raises(RoutingReadinessTimeoutError):
         case.controller.wait_ready()
     assert "control:activate" not in case.actions and "control:open" not in case.actions
+    for name, value in initial.items():
+        setattr(case.management, name, value)
+    case.controller.ready_deadline = time.monotonic() + 30
+    case.controller.wait_ready()
+    assert case.controller.state == "ready"
+    assert case.actions.count("control:open") == 1
 
 
-def test_a_router_running_another_document_is_fatal(case: ControllerCase) -> None:
-    case.management.etag = '"' + "0" * 64 + '"'
+def test_only_the_router_running_the_local_document_can_commit_and_open(case: ControllerCase) -> None:
+    document = case.controller.directory / "router.yaml"
+    original = document.read_bytes()
+    document.write_bytes(original + b"# new generation\n")
     with pytest.raises(RoutingDeploymentError, match="configuration"):
         case.controller.wait_ready()
+    assert case.controller.policy_store.load().committed is None
+    assert not case.control.publications and not case.control.accepting
     assert "control:open" not in case.actions
+
+    document.write_bytes(original)
+    case.controller.wait_ready()
+    assert case.controller.committed_policy().runtime_hash == RUNTIME_HASH
+    assert case.control.accepting and case.actions.count("control:open") == 1
 
 
 def test_a_failed_readiness_preview_is_retried_until_the_deadline(case: ControllerCase, clock: SteppingClock) -> None:
@@ -136,20 +153,33 @@ def test_a_failed_readiness_preview_is_retried_until_the_deadline(case: Controll
     assert case.controller.state == "ready"
 
 
-def test_bounded_recovery_closes_before_remove_and_opens_new_container_ids(case: ControllerCase) -> None:
+def test_recovery_spends_one_restart_per_live_container_failure_and_ignores_late_events(case: ControllerCase) -> None:
     opened(case)
-    # As ``prepare`` leaves it.
     case.controller.semantic_router_image = "sha256:" + "c" * 64
-    previous_ids = case.controller.container_ids.copy()
-    case.runtime.streams[-1].pending.append(ContainerEvent("router-0", "die"))
-    case.controller.tick()
-    assert case.controller.state == "ready"
-    assert case.controller.restart_count == 1
-    assert previous_ids.isdisjoint(case.controller.container_ids)
-    assert case.actions.index("control:close") < case.actions.index("remove") < case.actions.index("start")
-    assert case.actions.index("start") < case.actions.index("control:open")
-    # Recovery starts the frozen generation: it resolves no image.
-    assert "resolve" not in case.actions
+    retired = set()
+    for restart in (1, 2):
+        (previous,) = case.controller.container_ids
+        retired.add(previous)
+        start = len(case.actions)
+        case.runtime.streams[-1].pending.append(ContainerEvent(previous, "die"))
+        case.controller.tick()
+        actions = case.actions[start:]
+        assert case.controller.state == "ready"
+        assert case.controller.container_ids.isdisjoint(retired)
+        assert (
+            actions.index("control:close")
+            < actions.index("remove")
+            < actions.index("start")
+            < actions.index("control:open")
+        )
+        assert "resolve" not in actions
+        for old in sorted(retired):
+            case.runtime.streams[-1].pending.append(ContainerEvent(old, "die"))
+            case.controller.tick()
+        assert case.controller.restart_count == case.actions.count("start") == restart
+    with pytest.raises(RoutingDeploymentError, match="budget"):
+        case.controller.recover("third-failure")
+    assert case.controller.restart_count == case.actions.count("start") == 2
 
 
 def test_recovery_publishes_a_changed_runtime_hash_before_reopening(case: ControllerCase) -> None:
@@ -207,39 +237,41 @@ def test_repeated_readiness_failures_count_as_router_failure(case: ControllerCas
     assert "control:open" not in case.actions
 
 
-def test_late_old_container_event_does_not_restart_replacement(case: ControllerCase) -> None:
-    opened(case)
-    case.controller.recover("first-failure")
-    case.runtime.streams[-1].pending.append(ContainerEvent("router-0", "die"))
-    case.controller.tick()
-    assert case.controller.restart_count == 1
-
-
-def test_restart_budget_never_resets_between_successful_recoveries(case: ControllerCase) -> None:
-    opened(case)
-    case.controller.recover("first-failure")
-    case.controller.recover("second-failure")
-    with pytest.raises(RoutingDeploymentError, match="budget"):
-        case.controller.recover("third-failure")
-    assert case.controller.restart_count == 2
-    assert case.actions.count("start") == 2
-
-
-def test_unknown_mutation_is_not_retried(case: ControllerCase) -> None:
-    case.runtime.start_error = ContainerCommandError("unknown create", outcome_unknown=True)
-    with pytest.raises(RoutingDeploymentError, match="unknown"):
-        case.controller.recover("router-failure")
-    assert case.controller.restart_count == 1
-    assert case.actions.count("start") == 1
-    assert "control:open" not in case.actions
+@pytest.mark.parametrize("fault", ["unknown", "refused", "unhealthy"])
+def test_router_failures_spend_only_the_allowed_restart_budget(
+    tmp_path: Path, clock: SteppingClock, fault: str
+) -> None:
+    for budget in range(1, 5):
+        with controller_case(tmp_path / str(budget)) as case:
+            case.controller.policy = replace(case.controller.policy, max_restarts=budget)
+            case.controller.ready_deadline = clock.now + 1
+            opened(case)
+            unknown = fault == "unknown"
+            if fault == "unhealthy":
+                case.runtime.healthy_after_start = False
+            else:
+                case.runtime.start_error = ContainerCommandError("failed create", outcome_unknown=unknown)
+            with pytest.raises(RoutingDeploymentError, match="unknown" if unknown else "budget"):
+                case.controller.recover("router-failure")
+            charged = 1 if unknown else budget
+            assert case.controller.restart_count == case.actions.count("start") == charged
+            assert case.actions.count("remove") == charged
+            assert not case.control.accepting and "control:open" not in case.actions
+            events = (case.controller.directory / "lifecycle-events.jsonl").read_text().splitlines()
+            restarts = [e["restarts"] for e in map(json.loads, events) if e["state"] == "recovering"]
+            assert restarts == list(range(1, charged + 1))
 
 
 def test_pending_record_finalization_blocks_recovery(case: ControllerCase, clock: SteppingClock) -> None:
     case.control.pending_writes = 1
     with pytest.raises(RoutingDeploymentError, match="finalization"):
         case.controller.recover("router-failure")
-    assert "start" not in case.actions
+    assert "remove" not in case.actions and "start" not in case.actions
     assert "control:open" not in case.actions
+    case.control.pending_writes = 0
+    case.controller.recover("record-finalized")
+    assert case.controller.state == "ready"
+    assert case.actions.index("remove") < case.actions.index("start") < case.actions.index("control:open")
 
 
 def test_drain_waits_for_admitted_requests_then_forces_them(case: ControllerCase, clock: SteppingClock) -> None:
@@ -331,11 +363,22 @@ def test_a_recovery_status_read_cut_short_by_the_readiness_deadline_is_a_readine
     assert "control:open" not in case.actions
 
 
-def test_stop_during_readiness_never_reopens_acceptance(case: ControllerCase) -> None:
+@pytest.mark.parametrize("phase", ["startup", "recovery"])
+def test_operator_stop_during_readiness_never_reopens_acceptance(case: ControllerCase, phase: str) -> None:
+    if phase == "recovery":
+        opened(case)
     case.management.stop_on_ready = case.controller
-    with pytest.raises(InterruptedError):
-        case.controller.wait_ready()
-    assert "control:open" not in case.actions
+    if phase == "startup":
+        with pytest.raises(InterruptedError):
+            case.controller.wait_ready()
+    else:
+        case.controller.recover("router-failure")
+    assert case.controller.stop_requested and not case.controller.failed
+    assert "control:open" not in case.actions and not case.control.accepting
+    case.controller.shutdown()
+    assert case.controller.cleanup_complete and not case.controller.failed
+    assert case.actions.count("control:stop") == 1
+    assert case.actions[-1] == "control:stop"
 
 
 def test_stop_before_tick_never_starts_recovery(case: ControllerCase) -> None:
@@ -707,18 +750,48 @@ def test_a_diagnostic_write_failure_leaves_a_healthy_deployment_serving(
 
 
 def test_generation_mismatch_never_opens(case: ControllerCase) -> None:
+    original = case.control.generation
     case.control.generation = "stale-generation"
     with pytest.raises(RoutingDeploymentError, match="mismatch"):
         case.controller.wait_ready()
     assert "control:open" not in case.actions
+    case.control.generation = original
+    case.controller.wait_ready()
+    assert case.controller.state == "ready" and case.actions.count("control:open") == 1
 
 
-def test_shutdown_is_idempotent_and_stops_control_after_cleanup(case: ControllerCase) -> None:
+@pytest.mark.parametrize("fault", ["none", "response", "storage", "diagnostics"])
+def test_shutdown_releases_the_deployment_once_even_after_a_failure(
+    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fault: str
+) -> None:
+    opened(case)
+    if fault == "diagnostics":
+
+        def fail_event(*args: object, **kwargs: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(case.controller, "event", fail_event)
+    elif fault != "none":
+        request = case.control.request
+
+        def fail_status(action=None, **options):
+            if action is None:
+                if fault == "response":
+                    raise ValueError("bad response")
+                raise OSError("storage failure")
+            return request(action, **options)
+
+        monkeypatch.setattr(case.control, "request", fail_status)
+
     case.controller.shutdown()
     case.controller.shutdown()
-    assert case.controller.cleanup_complete
-    assert case.actions.count("remove") == 1
-    assert case.actions.index("remove") < case.actions.index("control:stop")
+    assert case.controller.failed is (fault != "none")
+    assert case.controller.cleanup_complete and not case.control.accepting
+    assert case.actions.count("remove") == case.actions.count("control:stop") == 1
+    assert case.actions.index("control:close") < case.actions.index("remove") < case.actions.index("control:stop")
+    assert case.controller.registry.lock_descriptor is None
+    with DeploymentRegistry("unit-routing", root=tmp_path / "registry") as successor:
+        assert successor.load() == case.controller.ownership
 
 
 def test_disconnected_stream_cannot_open_initial_acceptance(case: ControllerCase) -> None:
@@ -733,7 +806,10 @@ def test_event_reader_shutdown_failure_does_not_skip_resource_cleanup(case: Cont
     case.controller.shutdown()
     assert case.controller.failed
     assert case.controller.cleanup_complete
-    assert "remove" in case.actions and "control:stop" in case.actions
+    case.controller.shutdown()
+    assert case.actions.count("remove") == case.actions.count("control:stop") == 1
+    assert case.actions.index("remove") < case.actions.index("control:stop")
+    assert case.controller.registry.lock_descriptor is None
 
 
 def test_partial_prepare_failure_keeps_lock_until_safe_cleanup(
@@ -933,39 +1009,6 @@ def test_a_failed_image_build_fails_preparation_before_any_resource_changes(
     assert controller.registry.lock_descriptor is None
 
 
-def test_readiness_failure_consumes_budget_even_without_opening(case: ControllerCase, clock: SteppingClock) -> None:
-    case.runtime.healthy_after_start = False
-    with pytest.raises(RoutingDeploymentError, match="budget"):
-        case.controller.recover("router-failure")
-    assert case.controller.restart_count == 2
-    assert case.actions.count("start") == 2
-    assert "control:open" not in case.actions
-
-
-@pytest.mark.parametrize("failure", [ValueError("bad response"), OSError("storage failure")])
-def test_unexpected_drain_error_still_removes_containers_and_stops_child(
-    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, failure: Exception
-) -> None:
-    def fail_drain(*, recovery: bool) -> None:
-        raise failure
-
-    monkeypatch.setattr(case.controller, "drain", fail_drain)
-    case.controller.shutdown()
-    assert case.controller.failed and case.controller.cleanup_complete
-    assert "remove" in case.actions and "control:stop" in case.actions
-    assert case.controller.registry.lock_descriptor is None
-
-
-def test_shutdown_diagnostics_error_cannot_skip_cleanup(case: ControllerCase, monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail_event(*args: object, **kwargs: object) -> None:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(case.controller, "event", fail_event)
-    case.controller.shutdown()
-    assert case.controller.failed and case.controller.cleanup_complete
-    assert "remove" in case.actions and "control:stop" in case.actions
-
-
 def test_child_loss_during_recovery_does_not_spend_second_restart(
     case: ControllerCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -979,14 +1022,6 @@ def test_child_loss_during_recovery_does_not_spend_second_restart(
     with pytest.raises(RoutingDeploymentError, match="REEF lifecycle unavailable"):
         case.controller.recover("router-failure")
     assert case.actions.count("start") == 1
-    assert "control:open" not in case.actions
-
-
-def test_operator_stop_during_recovery_is_not_a_failure(case: ControllerCase) -> None:
-    case.management.stop_on_ready = case.controller
-    case.controller.recover("router-failure")
-    assert case.controller.stop_requested
-    assert not case.controller.failed
     assert "control:open" not in case.actions
 
 
@@ -1012,22 +1047,33 @@ def test_control_directory_release_removes_only_its_socket(case: ControllerCase,
 
 
 def test_invalid_candidate_cannot_touch_an_existing_generation(
-    case: ControllerCase, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import reef.routing.managed.deployment_controller as controller_module
+    actions: list[str] = []
+    controller = preparing_controller(tmp_path, monkeypatch, FakeRuntime(actions), None)
+    previous = controller.registry.read_owner()
+    assert previous is not None and previous.generation == "previous"
 
-    def invalid_candidate() -> str:
-        raise ValueError("invalid routing candidate")
+    source = Path(str(controller.service.routing_manifest))
+    valid = source.read_bytes()
+    manifest = json.loads(valid)
+    del manifest["targets"]["teacher"]
+    source.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="teacher"):
+        controller.prepare()
+    assert not actions and controller.registry.lock_descriptor is None
+    assert controller.registry.read_owner() == previous
 
-    case.controller.service = ServiceSettings(
-        host="127.0.0.1", tokens=("test-token",), routing_manifest="invalid.yaml"
-    ).routed_service()
-    monkeypatch.setattr(controller_module.sys, "platform", "linux")
-    monkeypatch.setattr(case.controller, "validate_candidate", invalid_candidate)
-    before = case.actions.copy()
-    with pytest.raises(ValueError, match="candidate"):
-        case.controller.prepare()
-    assert case.actions == before
+    source.write_bytes(valid)
+    try:
+        controller.prepare()
+        current = controller.registry.load()
+        assert current is not None and current.owner_id == previous.owner_id
+        assert current.generation != previous.generation
+        assert actions.count("remove") == 1
+    finally:
+        controller.shutdown()
+        controller.release_control_directory()
 
 
 @pytest.mark.parametrize("inference_timeout_s", [6.0, 300.0])

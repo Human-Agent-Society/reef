@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections import Counter
+from itertools import combinations
 from pathlib import Path
 
 import pytest
@@ -125,48 +126,25 @@ def test_a_session_key_keeps_a_conversation_on_one_bucket() -> None:
 
 @pytest.mark.property
 def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload() -> None:
-    first = {
-        "system": [
-            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=aaaa1111;"},
-            {"type": "text", "text": "be brief"},
-        ],
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    second = {
-        "system": [
-            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=bbbb2222;"},
-            {"type": "text", "text": "be brief"},
-        ],
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    original = copy.deepcopy(first)
-    expected = conversation_bucket("math", {"system": "be brief", "messages": [{"role": "user", "content": "hi"}]})
-    assert conversation_bucket("math", first) == conversation_bucket("math", second) == expected
-    assert first == original
-
-    only_header = {
-        "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"}],
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    assert conversation_bucket("math", only_header) == conversation_bucket("math", chat("hi"))
-
-    with_fallback = {
-        "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"}],
-        "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}],
-    }
-    assert conversation_bucket("math", with_fallback) == conversation_bucket(
-        "math", {"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]}
-    )
-
-    mixed = {
-        "system": [
-            "ignored",
-            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"},
-            {"type": "text", "text": "be brief"},
-        ],
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    assert conversation_bucket("math", mixed) == expected
+    # Insert one or two transient blocks in every position. Removing them should recover the
+    # same conversation, including when the system text came from a fallback message.
+    header = "x-anthropic-billing-header: cc_version=1.0; cch="
+    for system in ([], [{"type": "text", "text": "be brief"}], ["ignored", {"type": "text", "text": "be brief"}]):
+        for messages in (chat("hi")["messages"], [{"role": "system", "content": "fallback"}, *chat("hi")["messages"]]):
+            plain = {"messages": messages}
+            if system:
+                plain["system"] = "be brief"
+            expected = conversation_bucket("math", plain)
+            for count in (1, 2):
+                for positions in combinations(range(len(system) + count), count):
+                    for suffix in ("aaaa1111", "bbbb2222"):
+                        blocks = list(system)
+                        for index in positions:
+                            blocks.insert(index, {"type": "text", "text": f"{header}{suffix};"})
+                        payload = {"system": blocks, "messages": messages}
+                        original = copy.deepcopy(payload)
+                        assert conversation_bucket("math", payload) == expected
+                        assert payload == original
 
     # Match dialects.py: exact case, no whitespace trimming, string system untouched.
     for kept in (
@@ -188,12 +166,13 @@ def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload()
 
 
 @pytest.mark.property
-def test_conversations_split_near_the_weights() -> None:
-    weights = TrafficWeights({"a": 90, "b": 10})
-    buckets = [conversation_bucket("math", chat(f"user {n}")) for n in range(5000)]
-    counts = Counter(weights.artifact_for(bucket) for bucket in buckets if bucket is not None)
-    assert sum(counts.values()) == 5000
-    assert 0.08 < counts["b"] / 5000 < 0.12
+def test_every_traffic_split_tracks_its_share_of_conversations() -> None:
+    counts = Counter(conversation_bucket("math", chat(f"user {n}")) for n in range(5000))
+    assert set(counts) == set(range(BUCKET_COUNT))
+    for percent in range(BUCKET_COUNT + 1):
+        split = TrafficWeights({"a": 100 - percent, "b": percent})
+        actual = sum(n for bucket, n in counts.items() if split.artifact_for(bucket) == "b")
+        assert abs(actual / 5000 - percent / 100) < 0.02, percent
 
 
 @pytest.mark.integration

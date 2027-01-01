@@ -145,6 +145,12 @@ def test_an_environment_selects_the_image_of_its_own_directory_and_source_image(
     assert select_prepared_image(images, task, task / "tests", images[1].image) is None
     assert select_prepared_image(images, task, task / "steps" / "build", None) is None
 
+    from itertools import permutations
+
+    for order in permutations(images):
+        for expected in images:
+            assert select_prepared_image(order, linked, task / expected.directory, expected.image) == expected
+
     # A digest shared by two sources in one directory cannot select between them.
     shared = prepared_images_from_json([ENTRY, {**ENTRY, "source_image": source}])
     assert select_prepared_image(shared, task, task / "environment", IMAGE) is None

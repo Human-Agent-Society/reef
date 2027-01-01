@@ -126,11 +126,25 @@ def test_score_centering_keeps_sampler_heads_aligned_with_the_trained_tokens():
     assert other["sampler_topk_token_ids"].rows[-2:] == ((7, 3), (8, 1))
 
 
-@pytest.mark.integration
-def test_a_trained_token_with_a_narrower_head_is_refused():
-    row = TokenRow((1, 7), (1,), (-0.1,), 1.0, ((7,),), ((-0.1,),))
-    with pytest.raises(ValueError, match="reads 2 sampler log probabilities per trained token"):
-        ScoreCenteredLoss(CENTERING).inputs([row], [], kl_coef=0.0)
+@pytest.mark.property
+def test_a_short_sampler_head_is_fatal_exactly_at_a_trained_position():
+    loss = ScoreCenteredLoss(CENTERING)
+    for position in range(3):
+        for width in (0, 1, 2, 3):
+            heads = tuple((7, 4, 3)[:width] if i == position else (7, 4) for i in range(3))
+            scores = tuple((-0.1, -1.2, -2.1)[: len(head)] for head in heads)
+            for trained in (0, 1):
+                mask = tuple(trained if i == position else 1 for i in range(3))
+                row = TokenRow((1, 7, 7, 7), mask, (-0.1,) * 3, 1.0, heads, scores)
+                if trained and width < 2:
+                    with pytest.raises(ValueError, match="reads 2 sampler log probabilities per trained token"):
+                        loss.inputs([row], [], kl_coef=0.0)
+                else:
+                    (inputs,) = loss.inputs([row], [], kl_coef=0.0)
+                    assert inputs["weights"] == list(mask)
+                    assert inputs["sampler_topk_token_ids"].rows == tuple(
+                        (7, 4) if active else (0, 0) for active in mask
+                    )
 
 
 @pytest.mark.integration

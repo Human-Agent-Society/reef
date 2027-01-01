@@ -9,6 +9,7 @@ They transitively import ``ray`` and ``torch`` and touch no GPU.
 from __future__ import annotations
 
 import logging
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,20 @@ def test_sao_parser_converts_rows_and_preserves_masks_and_source_fields() -> Non
     assert converted["rollout_ids"] == [0, 1, 2]
     assert "advantages" not in converted
 
+    # A valid training mask selects a nonempty subset of actions. All other action tokens
+    # can be present but excluded from loss, while observation tokens must never train.
+    family = resolve_loss_family(SAO)
+    for bits in product((0, 1), repeat=6):
+        action, loss = list(bits[:3]), list(bits[3:])
+        payload = _payload([_sao_row("control"), _sao_row("candidate", action_mask=action, loss_mask=loss)])
+        if any(loss) and all(a or not b for a, b in zip(action, loss, strict=True)):
+            result = to_slime_rollout_data(payload, family)
+            assert result["loss_masks"] == [[1, 1, 1], loss]
+            assert result["action_masks"] == [[1, 1, 1], action]
+        else:
+            with pytest.raises(ValueError, match=r"at least one (response|action) token|not an action token"):
+                to_slime_rollout_data(payload, family)
+
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
@@ -119,10 +134,7 @@ def test_sao_parser_converts_rows_and_preserves_masks_and_source_fields() -> Non
     [
         (_sao_row()[:-1], "SAO sample 0 must be"),
         (_sao_row(action_mask=[1, 1]), "action_mask length"),
-        # Skip-observation GAE gives a token that is no action zero advantage: refuse rather than waste gradient.
-        (_sao_row(action_mask=[1, 0, 1]), "not an action token"),
         (_sao_row(loss_mask=[], action_mask=[], log_probs=[]), "empty loss_mask"),
-        (_sao_row(loss_mask=[0, 0, 0]), "at least one response token"),
         (_sao_row(log_probs=[-0.1, -0.2]), "rollout_log_probs length"),
         (_sao_row(tokens=[1, 2, 3]), "at least one prompt token"),
     ],
@@ -130,22 +142,30 @@ def test_sao_parser_converts_rows_and_preserves_masks_and_source_fields() -> Non
 def test_sao_parser_rejects_a_malformed_row(row, message) -> None:
     with pytest.raises(ValueError, match=message):
         to_slime_rollout_data(_payload([row]), resolve_loss_family(SAO))
+    with pytest.raises(ValueError, match=message.replace("sample 0", "sample 1")):
+        to_slime_rollout_data(_payload([_sao_row("valid"), row]), resolve_loss_family(SAO))
 
 
-@pytest.mark.integration
-def test_sao_parser_requires_rollout_ids_for_every_sample() -> None:
-    with pytest.raises(ValueError, match="rollout_ids length"):
-        to_slime_rollout_data(_payload([_sao_row("a"), _sao_row("b")], rollout_ids=[0]), resolve_loss_family(SAO))
-
-
-@pytest.mark.integration
-def test_sao_row_artifacts_must_match_the_shared_producing_artifacts() -> None:
-    payload = {
-        **_payload([_sao_row(producing_artifact_id="artifact-1")]),
-        "producing_artifact_ids": ["artifact-2"],
-    }
-    with pytest.raises(ValueError, match="row artifact IDs do not match"):
-        to_slime_rollout_data(payload, resolve_loss_family(SAO))
+@pytest.mark.property
+def test_sao_provenance_and_rollout_ids_follow_each_row():
+    family = resolve_loss_family(SAO)
+    for count in range(1, 5):
+        artifacts = [f"artifact-{i}" if i % 2 == 0 else None for i in range(count)]
+        rows = [_sao_row(str(i), producing_artifact_id=artifact) for i, artifact in enumerate(artifacts)]
+        for length in range(6):
+            payload = _payload(rows, rollout_ids=list(range(length)))
+            if length != count:
+                with pytest.raises(ValueError, match="rollout_ids length"):
+                    to_slime_rollout_data(payload, family)
+                continue
+            payload["producing_artifact_ids"] = artifacts
+            result = to_slime_rollout_data(payload, family)
+            assert result["producing_artifact_ids"] == artifacts and result["rollout_ids"] == list(range(count))
+            for i in range(count):
+                wrong = [*artifacts]
+                wrong[i] = "wrong"
+                with pytest.raises(ValueError, match="row artifact IDs do not match"):
+                    to_slime_rollout_data({**payload, "producing_artifact_ids": wrong}, family)
 
 
 class SaoStack:
@@ -413,20 +433,27 @@ def critic_prep_args(**overrides):
     return SlimeArguments(**values)
 
 
-@pytest.mark.integration
-def test_prepare_critic_args_pins_the_critic_lambda() -> None:
+@pytest.mark.property
+def test_preparing_a_critic_separates_actor_and_critic_lambda():
     from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
     from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
 
-    args = critic_prep_args()
-    configure_critic_args_hook(args)
-    critic_args = prepare_critic_args(args)
-
-    # Role-separated lambda policy: adaptive lambda off, lambd = critic lambda.
-    assert critic_args.sao_length_adaptive_lambda is False
-    assert critic_args.lambd == 1.0
-    # The actor args are untouched.
-    assert (args.sao_length_adaptive_lambda, args.lambd) == (True, 0.95)
+    family = resolve_loss_family(SAO)
+    for adaptive, actor, critic in product((False, True), (0.0, 0.95, 1.0), (0.0, 0.5, 1.0)):
+        options = ["--sao-length-adaptive-lambda", "--sao-lambda-alpha", "2.0"] if adaptive else []
+        settings, native = family.parse_driver_options(
+            [*options, "--loss-type", "policy_loss", f"--sao-critic-lambda={critic}"]
+        )
+        assert native == ["--loss-type", "policy_loss"]
+        args = critic_prep_args(lambd=actor)
+        family.apply_driver_options(args, settings)
+        assert args.sao_lambda_alpha == (2.0 if adaptive else 1.5)
+        configure_critic_args_hook(args)
+        prepared = prepare_critic_args(args)
+        assert prepared.sao_length_adaptive_lambda is False and prepared.lambd == critic
+        assert (args.sao_length_adaptive_lambda, args.lambd) == (adaptive, actor)
+        family.apply_driver_options(args, None)
+        assert (args.sao_length_adaptive_lambda, args.sao_lambda_alpha) == (False, 1.5)
 
 
 @pytest.mark.integration
@@ -505,79 +532,48 @@ def test_the_next_job_on_a_live_critic_is_refused_as_in_a_new_driver(
             prepare()
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(("critic_lr", "expected"), [(5e-6, 5e-6), (None, 1e-6)])
-def test_the_critic_learning_rate_defaults_to_the_policys(critic_lr, expected) -> None:
+@pytest.mark.property
+def test_the_critic_learning_rate_defaults_to_the_policys():
     from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
     from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
 
-    args = critic_prep_args(critic_lr=critic_lr, lr=1e-6)
-    configure_critic_args_hook(args)
+    for rate, override in product((1e-6, 3e-5, 0.001), (None, 5e-6, 1e-4)):
+        policy = critic_prep_args(critic_lr=override, lr=rate)
+        configure_critic_args_hook(policy)
+        first = prepare_critic_args(policy)
+        expected = rate if override is None else override
+        assert first.lr == expected
+        first.lr = 0.0
+        assert prepare_critic_args(policy).lr == expected and policy.lr == rate
 
-    assert prepare_critic_args(args).lr == expected
-    assert args.lr == 1e-6  # the actor keeps the policy lr
 
-
-@pytest.mark.integration
-def test_prepare_critic_args_keeps_lora_for_the_critic() -> None:
-    """A LoRA actor's critic trains adapters on the same frozen base.
-
-    The critic is the policy's size; without adapters it would train every
-    parameter and could not sit beside a LoRA actor of the same model.
-    """
+@pytest.mark.property
+def test_critic_uses_the_requested_adapter_or_unwraps_the_original_provider():
     from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
     from reef.train.slime_backend.reef_adapters.slime_arguments import REEF_MODEL_PROVIDER_PATH
     from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
 
-    # The state finalize_reef_slime_args leaves for a LoRA actor: alpha
-    # defaulted, Reef's provider installed, the user's provider chained.
-    args = critic_prep_args(
-        megatron_lora_rank=32,
-        megatron_lora_alpha=32,
-        megatron_lora_dropout=0.0,
-        megatron_lora_target_modules=["linear_qkv", "linear_fc1"],
-        custom_model_provider_path=REEF_MODEL_PROVIDER_PATH,
-        reef_chained_model_provider_path=None,
-    )
-    configure_critic_args_hook(args)
-    critic_args = prepare_critic_args(args)
-
-    assert critic_args.megatron_lora_rank == 32
-    assert critic_args.megatron_lora_alpha == 32
-    assert critic_args.megatron_lora_target_modules == ["linear_qkv", "linear_fc1"]
-    assert critic_args.custom_model_provider_path == REEF_MODEL_PROVIDER_PATH
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("provider", [None, "recipes.sao.examples.servelearnbench.long_context.provide_model"])
-def test_prepare_critic_args_without_lora_preserves_the_user_provider(provider) -> None:
-    from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
-    from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
-
-    args = critic_prep_args(megatron_lora_rank=0, custom_model_provider_path=provider)
-    configure_critic_args_hook(args)
-    critic_args = prepare_critic_args(args)
-
-    assert critic_args.megatron_lora_rank == 0
-    assert critic_args.megatron_lora_alpha is None
-    assert critic_args.custom_model_provider_path == provider
-    assert args.custom_model_provider_path == provider
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("provider", [None, "my.provider:build"])
-def test_prepare_critic_args_without_lora_unwraps_only_the_reef_provider(provider) -> None:
-    from reef.train.slime_backend.reef_adapters.slime_arguments import REEF_MODEL_PROVIDER_PATH
-    from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
-
-    args = critic_prep_args(
-        custom_model_provider_path=REEF_MODEL_PROVIDER_PATH,
-        reef_chained_model_provider_path=provider,
-    )
-    critic_args = prepare_critic_args(args)
-
-    assert critic_args.custom_model_provider_path == provider
-    assert args.custom_model_provider_path == REEF_MODEL_PROVIDER_PATH
+    for rank, provider in product(
+        (0, 8, 32), (None, "my.provider:build", "recipes.sao.examples.servelearnbench.long_context.provide_model")
+    ):
+        # Disabled adapters can arrive with Reef still wrapping the provider of a previous job.
+        for wrapped in (False, True) if not rank else (True,):
+            original = REEF_MODEL_PROVIDER_PATH if wrapped else provider
+            args = critic_prep_args(
+                megatron_lora_rank=rank,
+                megatron_lora_alpha=rank or None,
+                megatron_lora_dropout=0.0,
+                megatron_lora_target_modules=["linear_qkv", "linear_fc1"],
+                custom_model_provider_path=original,
+                reef_chained_model_provider_path=provider if wrapped else None,
+            )
+            configure_critic_args_hook(args)
+            critic = prepare_critic_args(args)
+            assert critic.megatron_lora_rank == rank and critic.megatron_lora_alpha == (rank or None)
+            assert critic.custom_model_provider_path == (REEF_MODEL_PROVIDER_PATH if rank else provider)
+            if rank:
+                assert critic.megatron_lora_target_modules == ["linear_qkv", "linear_fc1"]
+            assert args.custom_model_provider_path == original
 
 
 @pytest.mark.integration

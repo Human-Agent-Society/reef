@@ -200,26 +200,33 @@ def test_native_rollouts_accept_exactly_the_divisors_of_the_sample_count(prompts
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("rank_metrics", "expected_reward"),
-    [
-        ({"rollout/rewards": 0.3}, 0.3),
-        ({"rollout/raw_reward": None, "rollout/rewards": 0.3}, 0.3),
-        # A reported 0 is a reward. A missing reward is none: 0 would rank the checkpoint among the scored ones.
-        ({"rollout/raw_reward": 0.0}, 0.0),
-        ({"rollout/rewards": 0.0}, 0.0),
-        ({"train/pg_loss": -0.1}, None),
-    ],
-)
-def test_a_checkpoint_keeps_the_reward_that_its_rollout_reported(
-    tmp_path, dataset_args, rank_metrics, expected_reward
-) -> None:
-    stack, _, _ = dataset_stack(tmp_path)
-    stack.group.rank_metrics = [rank_metrics]
+def test_a_checkpoint_keeps_the_reward_that_its_rollout_reported(tmp_path, dataset_args, monkeypatch):
+    # Vary raw and fallback rewards within a single job, so stale rank metrics cannot
+    # leak into a later save. A raw zero wins even over a nonzero fallback.
+    reports = [
+        {"rollout/rewards": 0.3},
+        {"rollout/raw_reward": None, "rollout/rewards": 0.3},
+        {"rollout/raw_reward": 0.0, "rollout/rewards": 0.7},
+        {"rollout/rewards": 0.0},
+        {"train/pg_loss": -0.1},
+        {"rollout/raw_reward": -0.5, "rollout/rewards": 0.9},
+    ]
+    stack, _, _ = dataset_stack(tmp_path, rollouts_per_epoch=len(reports))
+    metrics = iter(reports)
+    monkeypatch.setattr(stack.group, "async_pop_metrics", lambda: [next(metrics)])
     try:
-        stack.component.submit(dataset_job(stack, "job-0"))
-        assert finished(stack.component, "job-0").state == "finished"
-        assert read_json(stack.storage._record_path(1))["reward"] == expected_reward
+        stack.component.submit(dataset_job(stack, "job-0", save_interval=1))
+        status = finished(stack.component, "job-0")
+        assert status.state == "finished", status.error
+        assert len(status.checkpoints) == len(reports)
+        assert [read_json(stack.storage._record_path(i))["reward"] for i in range(len(reports))] == [
+            0.3,
+            0.3,
+            0.0,
+            0.0,
+            None,
+            -0.5,
+        ]
     finally:
         stack.component.close()
 

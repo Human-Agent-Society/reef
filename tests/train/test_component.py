@@ -344,7 +344,11 @@ class DataFacts(TrainingBackendFacts):
 @pytest.mark.parametrize(
     ("member", "value", "message"),
     [
-        ("shares_scenarios", "yes", "Broken.shares_scenarios must be a bool"),
+        *(
+            (field, value, f"Broken.{field} must be a bool")
+            for field in ("shares_scenarios", "concurrent_jobs", "trains_scenario_models")
+            for value in (0, 1, None, "yes")
+        ),
         ("builtin_algorithms", frozenset({"pkg:Name"}), "Broken.builtin_algorithms must be None or a frozenset"),
         ("name", "", "Broken.name must be a non-empty string"),
         ("artifact_format", "full", "Broken.artifact_format must be an ArtifactFormat"),
@@ -352,11 +356,12 @@ class DataFacts(TrainingBackendFacts):
         ("algorithm_backend", "", "Broken.algorithm_backend must be None or a non-empty string"),
     ],
 )
-def test_facts_whose_data_member_is_outside_its_domain_are_refused_where_they_enter(member, value, message):
-    DataFacts().check_data()
+def test_every_backend_fact_is_checked_on_both_entry_paths(member, value, message):
     broken = type("Broken", (DataFacts,), {member: value})
-    with pytest.raises(TypeError, match=message):
-        TrainingArtifactLayout(broken())
+    for validate in (lambda facts: facts.check_data(), TrainingArtifactLayout):
+        validate(DataFacts())
+        with pytest.raises(TypeError, match=message):
+            validate(broken())
 
 
 @pytest.mark.property
@@ -364,9 +369,12 @@ def test_facts_whose_data_member_is_outside_its_domain_are_refused_where_they_en
     "member", ["name", "artifact_format", "shares_scenarios", "concurrent_jobs", "builtin_algorithms", "start_files"]
 )
 def test_facts_must_declare_every_required_member(monkeypatch, member):
-    monkeypatch.delattr(DataFacts, member)
-    with pytest.raises(TypeError, match=f"DataFacts sets no data member {member}"):
-        TrainingArtifactLayout(DataFacts())
+    with monkeypatch.context() as patch:
+        patch.delattr(DataFacts, member)
+        for validate in (lambda facts: facts.check_data(), TrainingArtifactLayout):
+            with pytest.raises(TypeError, match=f"DataFacts sets no data member {member}"):
+                validate(DataFacts())
+    TrainingArtifactLayout(DataFacts())
 
 
 @pytest.mark.property

@@ -95,12 +95,20 @@ def test_opd_scores_the_sampled_reply_even_when_text_cannot_reproduce_it(
 @pytest.mark.integration
 def test_algorithm_trains_every_job_and_refuses_a_job_without_samples() -> None:
     algorithm = resolve_objective(OPD)
-    signal = algorithm.prepare_job(student_job(text_call()), {"steps": 2})
+    batch = student_job(text_call())
+    signal = algorithm.prepare_job(batch, {"steps": 2})
 
     assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
     assert signal.metrics == {"steps": 3, "samples": 1}
     with pytest.raises(ValueError, match="OPD requires student rollouts"):
-        algorithm.prepare_job(JobData("math:data:2"), {"steps": 3})
+        algorithm.prepare_job(JobData("math:data:2"), signal.next_algorithm_state)
+    rendered, left = rendered_job_data(batch, CharTemplate())
+    assert not left
+    retry = prepare_slime_job(rendered, OPD, signal.next_algorithm_state, StepScheduling(), step_size=1)
+    assert retry.next_algorithm_state == {"steps": 4}
+    assert retry.payload is not None
+    data = to_slime_rollout_data(retry.payload, resolve_loss_family(OPD))
+    assert data["teacher_tokens"] == data["tokens"]
 
 
 @pytest.mark.integration

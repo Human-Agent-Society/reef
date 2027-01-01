@@ -75,23 +75,29 @@ def on_path(monkeypatch):
     return apply
 
 
-@pytest.mark.integration
-def test_a_version_probe_makes_only_the_adapters_directories(tmp_path: Path, monkeypatch) -> None:
-    """opencode's config text names the root too; the probe fills it in and makes no directory of it."""
+@pytest.mark.property
+def test_each_probe_creates_exactly_its_declared_state_under_its_own_root(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
-    root = tmp_path / "probe"
-    root.mkdir()
-    env = version_probe_env(get_adapter("opencode"), root)
-    assert env["XDG_DATA_HOME"] == str(root / "xdg-data") and (root / "xdg-cache" / "npm").is_dir()
-    assert env["OPENCODE_CONFIG_CONTENT"] == f'{{"plugin": ["{root}/plugin"]}}'
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["probe"]
-    assert sorted(path.name for path in root.iterdir()) == [
-        "opencode",
-        "xdg-cache",
-        "xdg-config",
-        "xdg-data",
-        "xdg-state",
-    ]
+    for name in BUILTIN_ADAPTERS:
+        descriptor = get_adapter(name)
+        root = tmp_path / name
+        root.mkdir()
+        env = version_probe_env(descriptor, root)
+        assert version_probe_env(descriptor, root) == env
+        expected = {
+            root / parent
+            for directory in descriptor.writable_paths
+            for parent in (Path(directory), *Path(directory).parents)
+            if parent != Path(".")
+        }
+        assert set(root.rglob("*")) == expected
+        assert all(path.is_dir() for path in expected)
+        assert all("{root}" not in value for value in env.values())
+        if name == "opencode":
+            assert env["XDG_DATA_HOME"] == str(root / "xdg-data") and (root / "xdg-cache" / "npm").is_dir()
+            assert env["OPENCODE_CONFIG_CONTENT"] == f'{{"plugin": ["{root}/plugin"]}}'
+            assert {p.name for p in root.iterdir()} == {"opencode", "xdg-cache", "xdg-config", "xdg-data", "xdg-state"}
+    assert {path.name for path in tmp_path.iterdir()} == set(BUILTIN_ADAPTERS)
 
 
 @pytest.mark.property
@@ -117,20 +123,26 @@ def test_vendor_prefixes_are_distinct_for_every_bundled_adapter_under_either_roo
         assert prefixes == {name: root / name for name in BUILTIN_ADAPTERS}
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("installed", [None, "0.1.0", "10.84.2999", "0.84.2-beta", "10.84.2"])
-def test_missing_or_mismatched_pi_installs_the_pin_once_and_reuses_it(tmp_path, on_path, installed) -> None:
-    """A version must match the whole pin, including both word boundaries."""
+@pytest.mark.property
+def test_only_the_exact_pi_version_is_reused_across_probes(tmp_path, on_path) -> None:
     prefix = tmp_path / "prefix"
     binary = prefix / "node_modules/.bin/pi"
-    if installed is not None:
-        _write_executable(binary, f"#!/bin/sh\necho {installed}\n")
     log = tmp_path / "npm.log"
     on_path(_npm_shim(tmp_path, log, installs=binary))
-
-    for _ in range(2):
-        assert resolve_binary(get_adapter("pi"), prefix=prefix) == str(binary)
-        assert log.read_text(encoding="utf-8").splitlines() == ["install", "--prefix", str(prefix), PI_PIN]
+    version = PI_PIN.rsplit("@", 1)[1]
+    expected = []
+    for installed in (
+        None,
+        "0.1.0",
+        *(f"{left}{version}{right}" for left in ("", "pi ", "1", "v") for right in ("", " release", "999", "-beta")),
+    ):
+        if installed is not None:
+            _write_executable(binary, f"#!/bin/sh\necho {installed}\n")
+        if installed is None or version not in installed.split():
+            expected.extend(["install", "--prefix", str(prefix), PI_PIN])
+        for _ in range(2):
+            assert resolve_binary(get_adapter("pi"), prefix=prefix) == str(binary)
+            assert log.read_text(encoding="utf-8").splitlines() == expected
 
 
 @pytest.mark.integration

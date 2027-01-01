@@ -380,26 +380,29 @@ def test_continuity_is_preserved_after_drop_when_batch_missing_or_already_stored
 
 
 @pytest.mark.integration
-def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, item, flusher, monkeypatch):
+def test_failed_inflight_flush_reopens_capacity_and_persists_one_cut_marker(queue, item, flusher, monkeypatch):
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 4)
     log = work_logs.AttemptLog(queue, item)
-    for idx in range(6):
+    original = queue.logs.append
+
+    def drop_upload(*args, **kwargs):
+        monkeypatch.setattr(queue.logs, "append", original)
+        for idx in range(2, 6):
+            log.add(make_log_record(f"line-{idx}"))
+        raise ValueError("dropped in flight")
+
+    monkeypatch.setattr(queue.logs, "append", drop_upload)
+    for idx in range(2):
         log.add(make_log_record(f"line-{idx}"))
-    assert [line.number for line in log.pending] == [0, 1, 2, 3, 4]
-    assert log.pending[-1].message == "the log was cut after 4 lines"
-
-    # Simulate lines 0 and 1 having been detached into an in-flight batch that is then dropped.
-    with log.lock:
-        log.pending = log.pending[2:]
-        log.rebase_pending_locked(0)
-    assert [line.number for line in log.pending] == [0, 1]
-    assert all("was cut" not in line.message for line in log.pending)
+    log.flush(force=True)
     assert log.count == 2
-
     for idx in range(3):
         log.add(make_log_record(f"after-rewind-{idx}"))
-    assert [line.number for line in log.pending] == [0, 1, 2, 3, 4]
-    assert log.pending[-1].message == "the log was cut after 4 lines"
+    log.flush(force=True)
+    stored = queue.logs.read("jobs", item.id, item.attempt_count)
+    assert [(line.number, line.message) for line in stored] == list(
+        enumerate(["line-2", "line-3", "after-rewind-0", "after-rewind-1", "the log was cut after 4 lines"])
+    )
 
 
 @pytest.mark.integration
@@ -433,26 +436,16 @@ def test_rebase_at_max_log_lines_writes_cut_marker(queue, item, flusher, monkeyp
 
 
 @pytest.mark.integration
-def test_attempt_log_sanitizes_messages_and_keeps_length_bound(queue, item, flusher):
+def test_attempt_log_persists_sanitized_text_across_every_escape_boundary(queue, item, flusher):
     log = work_logs.AttemptLog(queue, item)
-    messages = [
-        "",
-        "   \n\t",
-        "line. ",
-        "bad\x00record",
-        "caf\udce9",
-        "x" * (work_logs.MAX_LOG_MESSAGE - 2) + "\x00\udce9",
-    ]
-    for message in messages:
+    limit = work_logs.MAX_LOG_MESSAGE
+    samples = [("", "no message"), ("  \n\t", "no message"), ("line. ", "line.")]
+    for original, escaped in (("\x00", r"\x00"), ("\udce9", r"\udce9"), ("\x00\udce9", r"\x00\udce9")):
+        for remaining in range(len(escaped) + 2):
+            prefix = "é" * (limit - remaining)
+            samples.append((prefix + original + "x", prefix + (escaped + "x")[:remaining]))
+    for message, _ in samples:
         log.add(make_log_record(message))
     log.flush(force=True)
-    stored = queue.logs.read("jobs", item.id, item.attempt_count, after=-1, limit=10)
-    assert [line.message for line in stored[:5]] == [
-        "no message",
-        "no message",
-        "line.",
-        "bad\\x00record",
-        "caf\\udce9",
-    ]
-    assert len(stored[5].message) == work_logs.MAX_LOG_MESSAGE
-    assert "\x00" not in stored[5].message and stored[5].message.endswith("\\x")
+    stored = queue.logs.read("jobs", item.id, item.attempt_count, after=-1, limit=len(samples) + 1)
+    assert [line.message for line in stored] == [expected for _, expected in samples]

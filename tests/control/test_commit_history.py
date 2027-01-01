@@ -206,100 +206,115 @@ def test_each_operation_names_its_artifact_exactly() -> None:
         replace(sample_record(), activated=True)
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_the_active_artifact_is_the_last_activation_in_the_log() -> None:
     creation = SnapshotRef("base", None)
     made = replace(sample_record(commit_number=1, checkpoint=True), activated=True)
     held = sample_record(commit_number=2, checkpoint=True, snapshot_label="w2")
     nothing = replace(sample_record(commit_number=3), snapshot=made.snapshot)
-    assert active_snapshot((), creation) == creation
-    assert active_snapshot((made,), creation) == made.snapshot
-    assert made.to_dict()["activated"] is True and "activated" not in held.to_dict()
-    assert CommitRecord.from_dict(made.to_dict()) == made
-    # An artifact the rule did not activate, a step that made nothing and a new training start activate nothing.
+    from itertools import product
+
     start = operation_record("train_from", 4, "base")
-    assert active_snapshot((made, held, nothing, start), creation) == made.snapshot
-    activation = operation_record("activate", 5, held.snapshot.revision, snapshot=held.snapshot)
-    assert active_snapshot((made, held, nothing, start, activation), creation) == held.snapshot
-    back = operation_record("activate", 6, "base", snapshot=creation)
-    assert active_snapshot((made, held, nothing, start, activation, back), creation) == creation
-    # A training step that makes and activates an artifact afterwards is the newest activation.
+    activate = operation_record("activate", 5, held.snapshot.revision, snapshot=held.snapshot)
+    rollback = operation_record("activate", 6, "base", snapshot=creation)
     newest = replace(sample_record(commit_number=7, checkpoint=True, snapshot_label="w7"), activated=True)
-    assert active_snapshot((made, held, activation, back, newest), creation) == newest.snapshot
+    assert made.to_dict()["activated"] is True and "activated" not in held.to_dict()
+    assert active_snapshot((), creation) == creation
+
+    # None means the entry must leave the serving head alone, even if it made another checkpoint.
+    changes = (
+        (made, made.snapshot),
+        (held, None),
+        (nothing, None),
+        (start, None),
+        (activate, held.snapshot),
+        (rollback, creation),
+        (newest, newest.snapshot),
+    )
+    for include in product((True, False), repeat=len(changes)):
+        expected = creation
+        records = []
+        for keep, (record, selected) in zip(include, changes, strict=True):
+            if keep:
+                restored = CommitRecord.from_dict(record.to_dict())
+                assert restored == record
+                records.append(restored)
+                if selected is not None:
+                    expected = selected
+        assert active_snapshot(tuple(records), creation) == expected, include
 
 
-@pytest.mark.integration
-def test_commit_history_retry_is_idempotent_but_conflicting_step_is_rejected(open_history) -> None:
-    log = open_history()
-    original = sample_record(commit_number=1)
-    retry = CommitRecord.from_dict({**original.to_dict(), "recorded_at": original.recorded_at + 1})
-
-    log.append(original)
-    log = open_history()
-    log.append(retry)
-    second = sample_record(commit_number=2, snapshot_label="w2")
-    log.append(second)
-    log.append(retry)
-
-    assert log.records() == (original, second)
-    with pytest.raises(CommitHistoryError, match="conflicts"):
-        log.append(sample_record(commit_number=1, snapshot_label="different"))
-
-
-@pytest.mark.integration
-def test_history_rejects_filling_a_gap_behind_the_last_record(open_history) -> None:
-    history = open_history()
-    first = sample_record(commit_number=1)
-    third = sample_record(commit_number=3, snapshot_label="w3")
-    history.append(first)
-    history.append(third)
-    with pytest.raises(CommitHistoryError, match="precedes existing commit 3"):
-        history.append(sample_record(commit_number=2, snapshot_label="w2"))
-    assert open_history().records() == (first, third)
+@pytest.mark.property
+def test_sqlite_history_replays_and_conflicts_are_consistent_across_writers(open_history) -> None:
+    writers = (open_history(), open_history())
+    expected = []
+    for number in range(1, 6):
+        writer = writers[number % 2]
+        original = sample_record(commit_number=number, snapshot_label=f"w{number}")
+        writer.append(original)
+        expected.append(original)
+        reader = open_history()
+        # Every existing position can be retried, even from another connection after newer commits.
+        for record in reversed(expected):
+            retry = CommitRecord.from_dict({**record.to_dict(), "recorded_at": record.recorded_at + 1})
+            reader.append(retry)
+            with pytest.raises(CommitHistoryError, match="conflicts"):
+                writers[(number + 1) % 2].append(
+                    sample_record(commit_number=record.commit_number, snapshot_label="different")
+                )
+        assert reader.records() == writers[0].records() == writers[1].records() == tuple(expected)
 
 
-@pytest.mark.integration
-def test_rolled_back_history_allows_another_writer_to_reuse_the_number(open_history) -> None:
+@pytest.mark.property
+def test_writers_cannot_backfill_any_gap_below_the_last_commit(open_history) -> None:
+    writer, second = open_history(), open_history()
+    expected = []
+    previous = 0
+    for number in (1, 3, 6, 10, 15):
+        record = sample_record(commit_number=number, snapshot_label=f"w{number}")
+        writer.append(record)
+        expected.append(record)
+        for missing in range(previous + 1, number):
+            with pytest.raises(CommitHistoryError, match=f"precedes existing commit {number}"):
+                second.append(sample_record(commit_number=missing))
+        assert open_history().records() == tuple(expected)
+        previous = number
+
+
+@pytest.mark.property
+def test_rolled_back_batches_can_be_replaced_by_another_writer(open_history) -> None:
     first, second = open_history(), open_history()
-    abandoned = sample_record(commit_number=1)
-    with pytest.raises(RuntimeError, match="interrupted"), first.locked():
-        first.append(abandoned)
-        assert first.records() == (abandoned,)
-        raise RuntimeError("interrupted")
+    committed = []
+    for count in range(1, 5):
+        abandoned = [sample_record(commit_number=len(committed) + index + 1) for index in range(count)]
+        with pytest.raises(RuntimeError, match="interrupted"), first.locked():
+            for record in abandoned:
+                first.append(record)
+            assert first.records() == tuple(committed + abandoned)
+            raise RuntimeError("interrupted")
 
-    assert first.records() == second.records() == ()
-    committed = sample_record(commit_number=1, snapshot_label="replacement")
-    second.append(committed)
-    assert first.records() == (committed,)
-    with pytest.raises(CommitHistoryError, match="conflicts"):
-        first.append(abandoned)
-
-
-@pytest.mark.integration
-def test_commit_history_reads_the_appends_of_another_writer(open_history) -> None:
-    first = open_history()
-    second = open_history()
-    first.append(sample_record(commit_number=1))
-    assert len(first.records()) == 1
-
-    second.append(sample_record(commit_number=2, snapshot_label="w2"))
-    # The first writer's cache stops at commit 1, but the append still sees commit 2.
-    with pytest.raises(CommitHistoryError, match="conflicts"):
-        first.append(sample_record(commit_number=2, snapshot_label="other"))
-    first.append(sample_record(commit_number=3, snapshot_label="w3"))
-
-    assert [record.commit_number for record in first.records()] == [1, 2, 3]
-    assert second.records() == first.records()
+        assert first.records() == second.records() == tuple(committed)
+        for record in abandoned:
+            replacement = sample_record(commit_number=record.commit_number, snapshot_label="replacement")
+            second.append(replacement)
+            committed.append(replacement)
+            with pytest.raises(CommitHistoryError, match="conflicts"):
+                first.append(record)
+        assert first.records() == open_history().records() == tuple(committed)
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_commit_record_holds_json_values() -> None:
-    record = replace(sample_record(), algorithm_state={"path": ("a",)}, metrics={1: {"set": ()}})
-    assert record.algorithm_state == {"path": ["a"]}
-    assert record.metrics == {"1": {"set": []}}
-    assert CommitRecord.from_dict(record.to_dict()) == record
-    with pytest.raises(CommitHistoryError, match="JSON values"):
-        replace(sample_record(), metrics={"ids": {"a"}})
+    for size in range(6):
+        state = {"path": tuple(chr(ord("a") + n) for n in range(size))}
+        metrics = {1: {"set": tuple(range(size))}}
+        record = replace(sample_record(), algorithm_state=state, metrics=metrics)
+        assert record.algorithm_state == json.loads(json.dumps(state))
+        assert record.metrics == json.loads(json.dumps(metrics))
+        assert CommitRecord.from_dict(record.to_dict()) == record
+    for field in ("algorithm_state", "metrics"):
+        with pytest.raises(CommitHistoryError, match="JSON values"):
+            replace(sample_record(), **{field: {"ids": {"a"}}})
 
 
 @pytest.mark.property

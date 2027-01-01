@@ -114,8 +114,13 @@ def test_opsd_driver_options_travel_from_argv_onto_args() -> None:
     )
     assert (args.distill_anchor_weight, args.distill_success_reward_threshold) == (0.25, 0.5)
 
-    defaults = SimpleNamespace()
+    # A subsequent job's default options must reset the anchor and all shared distillation fields.
+    defaults = args
     family.apply_driver_options(defaults, None)
+    stamped = {
+        key.removeprefix("distill_"): value for key, value in vars(defaults).items() if key.startswith("distill_")
+    }
+    assert OpsdSettings(**stamped) == OpsdSettings()
     # The defaults of the method: the forward KL on the teacher's 64 highest ids with a bucket for the rest, no
     # importance weight, a self-teacher that moves by 1% for each step, the weights of the start as the anchor, and
     # a tenth of the weight for an attempt with the full score.

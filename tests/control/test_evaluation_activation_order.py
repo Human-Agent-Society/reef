@@ -214,150 +214,87 @@ def make_request(artifact_id: str, component: str = "weights") -> ArtifactEvalua
     return ArtifactEvaluationRequest(artifact_id, component, harness={"name": "terminus-2"})
 
 
-@pytest.mark.integration
-def test_older_commit_finishing_later_does_not_replace_newer_commit() -> None:
-    evaluations = FakeEvaluations()
-    scenario = FakeScenario(
-        "s",
-        {("a1", "weights"): 1, ("a2", "weights"): 2},
-        {},
-        evaluations,
-    )
-    target = ActivationScenario(scenario)
-    results = target.results()
+@pytest.mark.property
+def test_activation_follows_the_newest_eligible_commit_of_each_component() -> None:
+    from itertools import permutations
 
-    # Commit 2 finishes and activates first.
-    req2 = make_request("a2")
-    assert results.end(scenario, "ev2", req2, result=passing_result()) is True  # type: ignore[arg-type]
-    results.activations.remember_activation_commit("s", req2, 2)
-    results.activations.activate("s", req2)
-    scenario.active_by_component["weights"] = 2
-
-    # Commit 1 finishes later: both end() and activate() reject it.
-    req1 = make_request("a1")
-    assert results.end(scenario, "ev1", req1, result=passing_result()) is False  # type: ignore[arg-type]
-    results.activations.remember_activation_commit("s", req1, 1)
-    results.activations.activate("s", req1)
-
-    assert target.activated == [("s", "a2", "weights")]
-    assert ("ev1", False) in evaluations.finished_flags
-
-
-@pytest.mark.integration
-def test_older_commit_activation_does_not_supersede_newer_waiting_commit() -> None:
-    evaluations = FakeEvaluations()
-    scenario = FakeScenario(
-        "s",
-        {("a1", "weights"): 1, ("a2", "weights"): 2},
-        {},
-        evaluations,
-    )
-    target = ActivationScenario(scenario)
-    target.pending_on.add("a2")
-    activations = EvaluationActivations(target.access, target.serving, Lock())
-
-    req1 = make_request("a1")
-    req2 = make_request("a2")
-    # Commit 2 finishes earlier (finished_at=100) and waits on CommitPendingError.
-    evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
-    activations.remember_pending_activation("s", req2, "ev2", 100.0)
-    activations.remember_activation_commit("s", req2, 2)
-    activations.activate("s", req2)
-    assert ("s", "weights", "a2") in activations.due_activations
-
-    # Commit 1 finishes later (finished_at=200) and activates immediately.
-    evaluations.pending["ev1"] = FakePending("ev1", 200.0, req1)
-    activations.remember_pending_activation("s", req1, "ev1", 200.0)
-    activations.remember_activation_commit("s", req1, 1)
-    activations.activate("s", req1)
-
-    # Commit 2 must remain queued and its durable marker must stay pending.
-    assert ("s", "weights", "a2") in activations.due_activations
-    assert "ev2" in evaluations.pending
-    assert "ev1" not in evaluations.pending
-
-    # Retrying commit 2 activates it cleanly.
-    retry = activations.due_activations.pop(("s", "weights", "a2"))
-    activations.remember_activation_commit("s", retry[0], retry[4])
-    activations.activate("s", retry[0], tries=retry[1], order=retry[3])
-    assert target.activated == [("s", "a2", "weights"), ("s", "a1", "weights"), ("s", "a2", "weights")]
-    assert "ev2" not in evaluations.pending
+    commits = {("w1", "weights"): 1, ("w2", "weights"): 2, ("h3", "harness"): 3, ("h4", "harness"): 4}
+    for order in permutations(commits):
+        evaluations = FakeEvaluations()
+        scenario = FakeScenario("s", commits, {}, evaluations)
+        target = ActivationScenario(scenario)
+        results = target.results()
+        expected = {}
+        activated = []
+        for artifact, component in order:
+            request = make_request(artifact, component)
+            number = commits[artifact, component]
+            newer = number > expected.get(component, 0)
+            evaluation = f"ev-{artifact}"
+            assert results.end(scenario, evaluation, request, result=passing_result()) is newer
+            assert evaluations.finished_flags[-1] == (evaluation, newer)
+            results.activations.remember_activation_commit("s", request, number)
+            results.activations.activate("s", request)
+            if newer:
+                expected[component] = number
+                activated.append(("s", artifact, component))
+            assert target.activated == activated, order
+            assert scenario.active_by_component == expected
 
 
-@pytest.mark.integration
-def test_newer_commit_activation_supersedes_older_waiting_commit() -> None:
-    evaluations = FakeEvaluations()
-    scenario = FakeScenario(
-        "s",
-        {("a1", "weights"): 1, ("a2", "weights"): 2},
-        {},
-        evaluations,
-    )
-    target = ActivationScenario(scenario)
-    target.pending_on.add("a1")
-    activations = EvaluationActivations(target.access, target.serving, Lock())
+@pytest.mark.property
+def test_only_newer_pending_activations_survive_an_intervening_commit() -> None:
+    from itertools import permutations
 
-    req1 = make_request("a1")
-    req2 = make_request("a2")
-    evaluations.pending["ev1"] = FakePending("ev1", 200.0, req1)
-    activations.remember_pending_activation("s", req1, "ev1", 200.0)
-    activations.remember_activation_commit("s", req1, 1)
-    activations.activate("s", req1)
-    assert ("s", "weights", "a1") in activations.due_activations
+    for waiting, current in permutations((1, 2, 3), 2):
+        for first, second in ((100.0, 200.0), (200.0, 100.0)):
+            evaluations = FakeEvaluations()
+            commits = {(f"a{i}", "weights"): i for i in (waiting, current)}
+            scenario = FakeScenario("s", commits, {}, evaluations)
+            target = ActivationScenario(scenario)
+            target.pending_on.add(f"a{waiting}")
+            activations = EvaluationActivations(target.access, target.serving, Lock())
+            key = ("s", "weights", f"a{waiting}")
+            for number, finished in ((waiting, first), (current, second)):
+                request = make_request(f"a{number}")
+                event = f"ev{number}"
+                evaluations.pending[event] = FakePending(event, finished, request)
+                activations.remember_pending_activation("s", request, event, finished)
+                activations.remember_activation_commit("s", request, number)
+                activations.activate("s", request)
+                if number == waiting:
+                    assert key in activations.due_activations
 
-    # Even with an earlier finished_at, commit 2 supersedes commit 1.
-    evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
-    activations.remember_pending_activation("s", req2, "ev2", 100.0)
-    activations.remember_activation_commit("s", req2, 2)
-    activations.activate("s", req2)
-
-    assert activations.due_activations == {}
-    assert evaluations.pending == {}
-
-
-@pytest.mark.integration
-def test_commit_order_is_independent_per_component() -> None:
-    evaluations = FakeEvaluations()
-    scenario = FakeScenario(
-        "s",
-        {("w2", "weights"): 2, ("h3", "harness"): 3},
-        {"weights": 2, "harness": 1},
-        evaluations,
-    )
-    target = ActivationScenario(scenario)
-    results = target.results()
-
-    req_w = make_request("w2", "weights")
-    results.activations.remember_activation_commit("s", req_w, 2)
-    results.activations.activate("s", req_w)
-    req_h = make_request("h3", "harness")
-    assert results.end(scenario, "ev-h", req_h, result=passing_result()) is True  # type: ignore[arg-type]
-    results.activations.remember_activation_commit("s", req_h, 3)
-    results.activations.activate("s", req_h)
-
-    assert target.activated == [("s", "w2", "weights"), ("s", "h3", "harness")]
+            attempts = [waiting, current]
+            if waiting > current:
+                assert set(evaluations.pending) == {f"ev{waiting}"}
+                retry = activations.due_activations.pop(key)
+                activations.remember_activation_commit("s", retry[0], retry[4])
+                activations.activate("s", retry[0], tries=retry[1], order=retry[3])
+                attempts.append(waiting)
+            assert scenario.active_by_component == {"weights": max(waiting, current)}
+            assert target.activated == [("s", f"a{i}", "weights") for i in attempts]
+            assert not evaluations.pending and not activations.due_activations
 
 
-@pytest.mark.integration
-def test_reconcile_pending_activations_activates_newest_commit_first() -> None:
-    evaluations = FakeEvaluations()
-    scenario = FakeScenario(
-        "s",
-        {("a1", "weights"): 1, ("a2", "weights"): 2},
-        {},
-        evaluations,
-    )
-    target = ActivationScenario(scenario)
-    activations = EvaluationActivations(target.access, target.serving, Lock())
+@pytest.mark.property
+def test_reconcile_chooses_newest_commit_independently_of_store_and_finish_order() -> None:
+    from itertools import permutations
 
-    # Commit 1 has a newer finished_at than commit 2.
-    evaluations.pending["ev1"] = FakePending("ev1", 500.0, make_request("a1"))
-    evaluations.pending["ev2"] = FakePending("ev2", 100.0, make_request("a2"))
-
-    activations.reconcile_pending_activations()
-
-    assert target.activated == [("s", "a2", "weights")]
-    assert evaluations.pending == {}
+    commits = {(f"a{i}", "weights"): i for i in range(1, 4)}
+    for insertion in permutations(range(1, 4)):
+        for finish in permutations((100.0, 200.0, 500.0)):
+            evaluations = FakeEvaluations()
+            target = ActivationScenario(FakeScenario("s", commits, {}, evaluations))
+            activations = EvaluationActivations(target.access, target.serving, Lock())
+            for i in insertion:
+                key = f"ev{i}"
+                evaluations.pending[key] = FakePending(key, finish[i - 1], make_request(f"a{i}"))
+            activations.reconcile_pending_activations()
+            activations.reconcile_pending_activations()
+            assert target.activated == [("s", "a3", "weights")]
+            assert evaluations.pending == {}
+            assert not activations.due_activations
 
 
 @pytest.mark.integration
@@ -641,20 +578,21 @@ def test_activate_checks_active_commit_under_scenario_lock() -> None:
     assert lock_depth == 0
 
 
-@pytest.mark.integration
-def test_delayed_supersession_cleanup_skips_after_restore() -> None:
-    evaluations = FakeEvaluations()
-    scenario = FakeScenario(
-        "s",
-        {("a1", "weights"): 1, ("a2", "weights"): 2, ("a3", "weights"): 3},
-        {"weights": 1},
-        evaluations,
-    )
-    target = ActivationScenario(scenario)
-    activations = EvaluationActivations(target.access, target.serving, Lock())
-
-    # Active commit is 1 after rollback, so delayed cleanup for commit 3 must keep commit 2's marker.
-    evaluations.pending["ev2"] = FakePending("ev2", 200.0, make_request("a2"))
-    activations.clear_older_pending_activations("s", "weights", 300.0, commit_number=3)
-
-    assert "ev2" in evaluations.pending
+@pytest.mark.property
+def test_delayed_cleanup_removes_superseded_markers_only_for_the_current_head() -> None:
+    commits = {(f"a{i}", "weights"): i for i in range(1, 4)}
+    for active in range(1, 4):
+        for promoted in range(1, 4):
+            evaluations = FakeEvaluations()
+            target = ActivationScenario(FakeScenario("s", commits, {"weights": active}, evaluations))
+            activations = EvaluationActivations(target.access, target.serving, Lock())
+            evaluations.pending["h"] = FakePending("h", 1.0, make_request("h", "harness"))
+            survivors = {"h"}
+            for i in range(1, 4):
+                for finished in (200, 300, 400):
+                    key = f"ev-{i}-{finished}"
+                    evaluations.pending[key] = FakePending(key, float(finished), make_request(f"a{i}"))
+                    if active != promoted or (i, finished) > (promoted, 300):
+                        survivors.add(key)
+            activations.clear_older_pending_activations("s", "weights", 300.0, commit_number=promoted)
+            assert set(evaluations.pending) == survivors

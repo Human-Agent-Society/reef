@@ -259,21 +259,20 @@ def test_a_multi_turn_sample_holds_plain_numbers_and_shares_no_list_with_its_cal
 
 
 @pytest.mark.property
-@pytest.mark.parametrize("drift", range(3, 11))
-def test_the_realign_threshold_counts_from_the_first_token_that_differs(drift: int) -> None:
-    """The first call has 2 prompt tokens and 9 output tokens, and the second prompt first differs at ``drift``."""
-    history = list(range(100, 111))
-    rewritten = [*history[:drift], 7, *history[drift + 1 :]]
-    turns = [_turn("i1", history, [1] * 9, [-0.1] * 9), _turn("i2", [*rewritten, 5], [1], [-0.4])]
-
-    sample = make_multi_turn_policy_trajectory(
-        turns, 1.0, source_agent_record_id="r1", realign_threshold=len(history) - drift
-    )
-
-    assert sample is not None and sample.training["tokens"] == [*rewritten, 5]
-    assert (
-        make_multi_turn_policy_trajectory(
-            turns, 1.0, source_agent_record_id="r1", realign_threshold=len(history) - drift - 1
-        )
-        is None
-    )
+def test_realignment_depends_on_the_first_difference_even_if_later_tokens_change() -> None:
+    for length in range(4, 13):
+        history = list(range(100, 100 + length))
+        previous = _turn("i1", history, [1] * (length - 2), [-0.1] * (length - 2))
+        for drift in range(3, length):
+            for width in {1, length - drift}:
+                rewritten = [*history[:drift], *([7] * width), *history[drift + width :], 5]
+                turns = [previous, _turn("i2", rewritten, [1], [-0.4])]
+                required = length - drift
+                for threshold in (required - 1, required, required + 1):
+                    sample = make_multi_turn_policy_trajectory(
+                        turns, 1.0, source_agent_record_id="r1", realign_threshold=threshold
+                    )
+                    if threshold < required:
+                        assert sample is None, (length, drift, width)
+                    else:
+                        assert sample is not None and sample.training["tokens"] == rewritten

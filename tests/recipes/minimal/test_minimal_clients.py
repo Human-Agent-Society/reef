@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 import reef_client
+from aiohttp import web
+from tests.support.served_app import Served
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "examples"
 
@@ -17,48 +19,12 @@ def status(state: str, artifact_id: str, error: str | None = None) -> dict[str, 
 @pytest.mark.integration
 @pytest.mark.parametrize("script", ["client.py", "agent.py"])
 @pytest.mark.parametrize("starts", [True, False])
-def test_a_client_waits_until_the_new_version_serves(monkeypatch, capsys, script: str, starts: bool) -> None:
+def test_client_reports_last_call_receipts_and_waits_for_the_new_version(
+    monkeypatch, capsys, script: str, starts: bool
+) -> None:
     last = status("ready", "a2") if starts else status("failed", "a2", "no GPU is free")
     # The first version starts and serves; the second is asked for, starts, and serves or fails.
     statuses = [status("starting", "a1"), status("ready", "a1"), status("ready", "a1"), status("starting", "a2"), last]
-    reports = []
-
-    class StandInClient:
-        """Answers each question correctly, and gives the statuses above one after another."""
-
-        def __init__(self, url, *, token, timeout_s):
-            assert token == "client-token"
-
-        def post(self, path, scenario, payload):
-            pass
-
-        def get(self, path):
-            assert path == "/reef/scenarios/demo/inference/status"
-            return statuses.pop(0)
-
-        def inference_with_record(self, scenario, path, request):
-            left = int(request["messages"][0]["content"].split()[2])
-            return {"choices": [{"message": {"content": str(left + 2)}}]}, "receipt"
-
-        def report(self, scenario, payload, *, references):
-            reports.append(payload["score"])
-
-    monkeypatch.setattr(reef_client, "ReefClient", StandInClient)
-    monkeypatch.setattr(time, "sleep", lambda seconds: None)
-    monkeypatch.setenv("REEF_TOKEN", "client-token")
-    if starts:
-        runpy.run_path(str(EXAMPLES / script), run_name="__main__")
-    else:
-        with pytest.raises(SystemExit, match="no GPU is free"):
-            runpy.run_path(str(EXAMPLES / script), run_name="__main__")
-    assert statuses == []
-    assert reports == [1.0] * 4
-    assert ("a new version serves: a2" in capsys.readouterr().out) == starts
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("script", ["client.py", "agent.py"])
-def test_a_client_disables_thinking_so_qwen3_finishes(monkeypatch, capsys, script: str) -> None:
     from reef.core.reasoning import ClosingTagWarning
     from reef.integration.tinker.sampling import SampleResult, TinkerSampler, sample_chat
 
@@ -87,40 +53,59 @@ def test_a_client_disables_thinking_so_qwen3_finishes(monkeypatch, capsys, scrip
             pass
 
     requests = []
-    scores = []
+    reports = []
+    created = []
 
-    class StandInClient:
-        """Routes calls through ``sample_chat`` and serves ``a2`` once four runs pass."""
+    async def serve(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == "Bearer client-token"
+        if request.method == "GET":
+            return web.json_response(statuses.pop(0))
+        body = await request.json()
+        assert request.headers["x-reef-scenario"] == "demo"
+        if request.path == "/reef/scenarios":
+            created.append(body)
+            return web.json_response({})
+        if request.path == "/reef/report":
+            reports.append(body)
+            return web.json_response({})
+        assert len(requests) < 20, "client looped without disabling thinking"
+        requests.append(body)
+        reply = sample_chat(
+            Qwen3Sampler(),
+            None,
+            body,
+            model="Qwen/Qwen3-8B",
+            runtime_load_id="v1",
+            closing_tag_warning=ClosingTagWarning(),
+        )
+        return web.json_response(reply, headers={"x-reef-agent-record-id": f"call-{len(requests)}"})
 
-        def __init__(self, url, *, token, timeout_s):
-            assert token == "client-token"
+    app = web.Application()
+    app.router.add_post("/reef/scenarios", serve)
+    app.router.add_get("/reef/scenarios/demo/inference/status", serve)
+    app.router.add_post("/v1/chat/completions", serve)
+    app.router.add_post("/reef/report", serve)
+    server = Served(app)
+    client = reef_client.ReefClient
 
-        def post(self, path, scenario, payload):
-            pass
+    def local_client(url, **options):
+        assert url == "http://127.0.0.1:8900"
+        return client(f"http://127.0.0.1:{server.port}", **options)
 
-        def get(self, path):
-            return {"state": "ready", "artifact_id": "a2" if sum(scores) >= 4 else "a1"}
-
-        def inference_with_record(self, scenario, path, request):
-            assert len(requests) < 20, "client looped without disabling thinking"
-            requests.append(request)
-            reply = sample_chat(
-                Qwen3Sampler(),
-                None,
-                request,
-                model="Qwen/Qwen3-8B",
-                runtime_load_id="v1",
-                closing_tag_warning=ClosingTagWarning(),
-            )
-            return reply, "receipt"
-
-        def report(self, scenario, payload, *, references):
-            scores.append(payload["score"])
-
-    monkeypatch.setattr(reef_client, "ReefClient", StandInClient)
+    monkeypatch.setattr(reef_client, "ReefClient", local_client)
     monkeypatch.setattr(time, "sleep", lambda seconds: None)
     monkeypatch.setenv("REEF_TOKEN", "client-token")
-    runpy.run_path(str(EXAMPLES / script), run_name="__main__")
-    assert all(request.get("chat_template_kwargs") == {"enable_thinking": False} for request in requests)
-    assert scores == [1.0] * 4
-    assert "a new version serves: a2" in capsys.readouterr().out
+    try:
+        if starts:
+            runpy.run_path(str(EXAMPLES / script), run_name="__main__")
+        else:
+            with pytest.raises(SystemExit, match="no GPU is free"):
+                runpy.run_path(str(EXAMPLES / script), run_name="__main__")
+    finally:
+        server.close()
+    assert statuses == [] and created == [{"name": "demo"}]
+    calls_per_run = 2 if script == "agent.py" else 1
+    assert reports == [{"score": 1.0, "references": [f"call-{i * calls_per_run}"]} for i in range(1, 5)]
+    assert all(request["chat_template_kwargs"] == {"enable_thinking": False} for request in requests)
+    assert len(requests) == 4 * calls_per_run + (starts and script == "client.py")
+    assert ("a new version serves: a2" in capsys.readouterr().out) == starts

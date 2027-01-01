@@ -78,15 +78,25 @@ def test_declarative_message_round_trip_and_omission_flags() -> None:
         assert SampleDeclarative.from_json(encoded) == message
 
 
-@pytest.mark.integration
-def test_a_declarative_message_refuses_a_value_or_a_default_that_does_not_fit() -> None:
-    with pytest.raises(MessageError) as exc_info:
-        SampleDeclarative.from_json({"name": "", "labels": {}})
-    assert exc_info.value.key == "name"
-
-    with pytest.raises(MessageError) as exc_info:
-        SampleDeclarative(name="ok", count=0, labels={})
-    assert exc_info.value.key == "count"
+@pytest.mark.property
+def test_invalid_fields_fail_at_the_same_key_in_the_constructor_and_decoder() -> None:
+    invalid = {
+        "name": ("", None, 1),
+        "count": (0, -1, True, 1.5),
+        "limit": (-1, False, "1"),
+        "enabled": (0, 1, "false"),
+        "config": (None, [], "x"),
+        "labels": ({"x": 1}, [], None),
+        "weight": (True, "1", None),
+    }
+    for key, values in invalid.items():
+        for value in values:
+            fields = {"name": "ok", key: value}
+            with pytest.raises(MessageError) as direct:
+                SampleDeclarative(**fields)
+            with pytest.raises(MessageError) as decoded:
+                SampleDeclarative.from_json(json.loads(json.dumps(fields)))
+            assert direct.value.key == decoded.value.key == key, fields
 
     with pytest.raises(MessageError, match="SampleDeclarative must be a JSON object"):
         SampleDeclarative.from_json("not-an-object")  # type: ignore[arg-type]
@@ -100,12 +110,8 @@ def test_a_declarative_message_refuses_a_value_or_a_default_that_does_not_fit() 
     with pytest.raises(TypeError, match="default_factory must be callable"):
         message_field("x", kind="text", default_factory=None)
 
-    with pytest.raises(MessageError) as exc_info:
-        SampleDeclarative(name="ok", config=None)  # type: ignore[arg-type]
-    assert exc_info.value.key == "config"
 
-
-@pytest.mark.integration
+@pytest.mark.property
 def test_message_field_spec_invariants_checked_at_construction() -> None:
     with pytest.raises(ValueError, match="non-empty string"):
         MessageFieldSpec(attr="x", json_key="", kind="text")
@@ -117,47 +123,42 @@ def test_message_field_spec_invariants_checked_at_construction() -> None:
         MessageFieldSpec(attr="x", json_key="x", kind="text", minimum=1)
     with pytest.raises(ValueError, match="default_mode must be one of"):
         MessageFieldSpec(attr="x", json_key="x", kind="text", default_mode="other")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="omit_none applies only"):
-        MessageFieldSpec(attr="x", json_key="x", kind="text", omit_none=True)
-    with pytest.raises(ValueError, match="non-None default or default_factory"):
-        MessageFieldSpec(
-            attr="x",
-            json_key="x",
-            kind="optional_int",
-            default_mode="value",
-            default=10,
-            omit_none=True,
-        )
-    with pytest.raises(ValueError, match="non-None default or default_factory"):
-        MessageFieldSpec(
-            attr="x",
-            json_key="x",
-            kind="optional_int",
-            default_mode="factory",
-            omit_none=True,
-        )
-    with pytest.raises(ValueError, match="static default value"):
-        MessageFieldSpec(attr="x", json_key="x", kind="text", omit_default=True)
-    with pytest.raises(ValueError, match="static default value"):
-        MessageFieldSpec(
-            attr="x",
-            json_key="x",
-            kind="int",
-            default_mode="factory",
-            omit_default=True,
-        )
-    with pytest.raises(ValueError, match="default must be None unless default_mode is 'value'"):
-        MessageFieldSpec(attr="x", json_key="x", kind="text", default_mode="none", default="a")
-    with pytest.raises(ValueError, match="default must be None unless default_mode is 'value'"):
-        MessageFieldSpec(attr="x", json_key="x", kind="object", default_mode="factory", default={})
-    with pytest.raises(ValueError, match="invalid default"):
-        MessageFieldSpec(attr="x", json_key="x", kind="text", default_mode="value", default="")
-    with pytest.raises(ValueError, match="invalid default"):
-        MessageFieldSpec(attr="x", json_key="x", kind="int", minimum=2, default_mode="value", default=1)
-    with pytest.raises(ValueError, match="has no static default value"):
-        MessageFieldSpec(attr="x", json_key="x", kind="text").default_value()
-    with pytest.raises(ValueError, match="has no static default value"):
-        MessageFieldSpec(attr="x", json_key="x", kind="object", default_mode="factory").default_value()
+    # The only legal omission policies depend on the declared default.
+    # Cross each policy with both optional and required fields.
+    for kind, minimum, value in (("text", 0, "a"), ("int", 2, 2), ("optional_int", 2, 2)):
+        allowed = {
+            "none": [(False, False)],
+            "factory": [(False, False)],
+            "value": [(False, False), (False, True)],
+        }
+        if kind == "optional_int":
+            allowed["none"].append((True, False))
+        for mode, omit_none, omit_default in itertools.product(allowed, (False, True), (False, True)):
+            options = {
+                "kind": kind,
+                "minimum": minimum,
+                "default_mode": mode,
+                "omit_none": omit_none,
+                "omit_default": omit_default,
+            }
+            default = value if mode == "value" else None
+            if (omit_none, omit_default) not in allowed[mode]:
+                with pytest.raises(ValueError, match=r"omit_none|omit_default"):
+                    MessageFieldSpec("x", "x", default=default, **options)
+                continue
+            spec = MessageFieldSpec("x", "x", default=default, **options)
+            assert spec.has_default == (mode != "none")
+            if mode == "value":
+                assert spec.default_value() == value
+            else:
+                with pytest.raises(ValueError, match="has no static default value"):
+                    spec.default_value()
+                with pytest.raises(ValueError, match="default must be None"):
+                    MessageFieldSpec("x", "x", default=value, **options)
+
+    for kind, minimum, invalid in (("text", 0, ""), ("int", 2, 1), ("optional_int", 2, 1)):
+        with pytest.raises(ValueError, match="invalid default"):
+            MessageFieldSpec("x", "x", kind, minimum=minimum, default_mode="value", default=invalid)
 
     @dataclass(frozen=True)
     class MismatchedFactory(DeclarativeMessage):
@@ -186,7 +187,7 @@ def test_message_field_spec_invariants_checked_at_construction() -> None:
         message_field_specs(ChildDuplicate)
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_declared_defaults_apply_only_for_missing_keys() -> None:
     def default_labels() -> dict[str, str]:
         return {"env": "test"}
@@ -200,22 +201,21 @@ def test_declared_defaults_apply_only_for_missing_keys() -> None:
         )
         config: dict[str, Any] = message_field("config", kind="object", default_factory=dict)  # noqa: RUF009
 
-    defaulted = DefaultsMessage.from_json({})
-    assert defaulted.role == "team"
-    assert defaulted.limit == 10
-    assert defaulted.labels == {"env": "test"}
-    assert defaulted.config == {}
-    assert DefaultsMessage.from_json(defaulted.to_json()) == defaulted
-
-    explicit_null_optional = DefaultsMessage.from_json({"limit": None})
-    assert explicit_null_optional.limit is None
-    assert explicit_null_optional.to_json()["limit"] is None
-    assert DefaultsMessage.from_json(explicit_null_optional.to_json()).limit is None
-
-    for key in ("role", "labels", "config"):
-        with pytest.raises(MessageError) as exc_info:
-            DefaultsMessage.from_json({key: None})
-        assert exc_info.value.key == key
+    defaults = {"role": "team", "limit": 10, "labels": {"env": "test"}, "config": {}}
+    missing = object()
+    for values in itertools.product((missing, "team", "user"), (missing, None, 0), (missing, {}), (missing, {"x": 1})):
+        supplied = {k: v for k, v in zip(defaults, values, strict=True) if v is not missing}
+        decoded = DefaultsMessage.from_json(supplied)
+        expected = defaults | supplied
+        assert decoded == DefaultsMessage(**expected)
+        if expected["role"] == "team":
+            del expected["role"]
+        assert decoded.to_json() == expected
+        assert DefaultsMessage.from_json(json.loads(json.dumps(expected))) == decoded
+        for key in ("role", "labels", "config"):
+            with pytest.raises(MessageError) as exc_info:
+                DefaultsMessage.from_json({**supplied, key: None})
+            assert exc_info.value.key == key
 
 
 @pytest.mark.property

@@ -39,24 +39,27 @@ def final(result: dict | None) -> WorkItem:
     )
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "body",
-    [
-        {"files": {"rules.md": "hi"}, "base_artifact_id": "a1"},
-        {"files": {}},
-        {"files": {"rules.md": "hi"}, "base_artifact_id": None},
-        {"files": {"rules.md": "hi"}, "base_artifact_id": "a1", "discard": True, "client": {"version": "1"}},
-    ],
-)
-def test_a_sync_request_keeps_the_whole_body_so_the_item_id_does_not_change(body: dict) -> None:
-    request = HarnessSyncRequest.from_json(body)
-    # The old producer stored ``dict(body)``, and the item ID hashes it.
-    assert request.to_json() == body
-    assert HarnessSyncRequest.from_json(request.to_json()) == request
-    item = WorkItem("harness_sync", "harness_sync:x", "agent", HARNESS_SYNC_KIND, body)
-    assert HARNESS_SYNC_CONTRACT.work_kind(HARNESS_SYNC_KIND).payload_of(item) == request
-    assert request.base_artifact_id == body.get("base_artifact_id")
+@pytest.mark.property
+def test_queued_sync_preserves_the_whole_body_and_distinguishes_absent_fields() -> None:
+    from itertools import product
+
+    ids = set()
+    contract = HARNESS_SYNC_CONTRACT.work_kind(HARNESS_SYNC_KIND)
+    for files, base, extras in product(
+        ({}, {"rules.md": "hi"}),
+        ({}, {"base_artifact_id": None}, {"base_artifact_id": "a1"}),
+        ({}, {"discard": True, "client": {"version": "1"}}),
+    ):
+        body = {"files": files, **base, **extras}
+        request = HarnessSyncRequest.from_json(body)
+        item_id = request.base_id("agent")
+        assert item_id not in ids
+        ids.add(item_id)
+        item = WorkItem("harness_sync", item_id, "agent", HARNESS_SYNC_KIND, body)
+        restored = contract.payload_of(item)
+        assert restored == request and restored.to_json() == body
+        assert restored.base_artifact_id == body.get("base_artifact_id")
+        assert HarnessSyncRequest.from_json(restored.to_json()).base_id("agent") == item_id
 
 
 @pytest.mark.integration

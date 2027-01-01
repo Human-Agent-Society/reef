@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 import sys
 from dataclasses import replace
+from itertools import product
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -37,7 +38,7 @@ def test_tttd_requires_advantages_and_a_finite_positive_kl_coefficient() -> None
                 tttd.validate_specific_args(args, "reef.recipe=tttd")
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_tttd_custom_loss_uses_rollout_log_probs_without_clipping(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.tttd.worker import tttd_loss
@@ -51,36 +52,29 @@ def test_tttd_custom_loss_uses_rollout_log_probs_without_clipping(monkeypatch) -
     fake_loss_module.get_rollout_top_p_logprob_kwargs = lambda *_: {}
     monkeypatch.setitem(sys.modules, module_name, fake_loss_module)
 
-    logits = torch.tensor([0.0, math.log(4.0)], requires_grad=True)
-    batch = {
-        "log_probs": [torch.zeros(2)],
-        "advantages": [torch.tensor([2.0, -3.0])],
-        "unconcat_tokens": [torch.tensor([1, 2, 3])],
-        "total_lengths": [3],
-        "response_lengths": [2],
-        # The reference removes this mask before applying policy loss. A
-        # forced two-phase prefill token therefore still contributes.
-        "loss_masks": [torch.tensor([1.0, 0.0])],
-        "step_global_batch_size": 7,
-    }
-
-    loss, metrics = tttd_loss(
-        SimpleNamespace(use_rollout_logprobs=False),
-        batch,
-        logits,
-        torch.mean,
-    )
-
-    # Slime's outer adapter divides by the dynamic batch size, so the loss is multiplied by it. The quotient is
-    # the token sum of Tinker's built-in importance_sampling primitive.
-    assert loss.item() / 7 == pytest.approx(10.0)
-    assert metrics["importance_ratio"].item() == pytest.approx(2.5)
-    loss.backward()
-    assert logits.grad is not None
-    assert (logits.grad / 7).tolist() == pytest.approx([-2.0, 12.0])
+    # All tokens contribute to policy loss, even a masked forced prefill.
+    ratios = [0.125, 1.0, 4.0, 32.0]
+    advantages = [1.0, 2.0, -3.0, -0.5]
+    expected = [-ratio * value for ratio, value in zip(ratios, advantages, strict=True)]
+    for denominator, mask in product((1, 7, 128), product((0, 1), repeat=4)):
+        logits = torch.tensor([math.log(ratio) - 5 for ratio in ratios], requires_grad=True)
+        batch = {
+            "log_probs": [torch.full((4,), -5.0)],
+            "advantages": [torch.tensor(advantages)],
+            "unconcat_tokens": [torch.arange(5)],
+            "total_lengths": [5],
+            "response_lengths": [4],
+            "loss_masks": [torch.tensor(mask)],
+            "step_global_batch_size": denominator,
+        }
+        loss, metrics = tttd_loss(SimpleNamespace(use_rollout_logprobs=False), batch, logits, torch.mean)
+        assert loss.item() / denominator == pytest.approx(sum(expected))
+        assert metrics["importance_ratio"].item() == pytest.approx(sum(ratios) / len(ratios))
+        loss.backward()
+        assert (logits.grad / denominator).tolist() == pytest.approx(expected)
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_tttd_frozen_base_kl_executes_and_centers_masked_tokens(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.tttd.worker import tttd_advantages
@@ -97,20 +91,27 @@ def test_tttd_frozen_base_kl_executes_and_centers_masked_tokens(monkeypatch) -> 
     monkeypatch.setitem(sys.modules, "megatron.core", core)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 1)
 
-    rollout_data = {
-        "advantages": [torch.tensor([1.0, 2.0]), torch.tensor([3.0])],
-        "log_probs": [torch.tensor([-0.2, -0.5]), torch.tensor([-0.3])],
-        "ref_log_probs": [torch.tensor([-0.4, -0.1]), torch.tensor([-0.2])],
-        "loss_masks": [torch.tensor([1.0, 0.0]), torch.tensor([1.0])],
-    }
-
-    tttd_advantages(SimpleNamespace(kl_coef=0.1), rollout_data)
-
-    # Masked differences are [0.2, -0.1], whose distributed mean is 0.05.
-    assert rollout_data["advantages"][0].tolist() == pytest.approx([0.985, 2.0])
-    assert rollout_data["advantages"][1].tolist() == pytest.approx([3.015])
-    assert rollout_data["returns"][0].tolist() == pytest.approx([0.985, 2.0])
-    assert rollout_data["tttd_base_logp_diff"][0].tolist() == pytest.approx([0.05, 0.05])
+    for mask in product((0, 1), repeat=3):
+        data = {
+            "advantages": [torch.tensor([1.0, 2.0]), torch.tensor([3.0])],
+            "log_probs": [torch.tensor([-0.2, -0.5]), torch.tensor([-0.3])],
+            "ref_log_probs": [torch.tensor([-0.4, -0.1]), torch.tensor([-0.2])],
+            "loss_masks": [torch.tensor(mask[:2]), torch.tensor(mask[2:])],
+        }
+        args = SimpleNamespace(kl_coef=0.1)
+        if not any(mask):
+            with pytest.raises(ValueError, match="empty loss mask"):
+                tttd_advantages(args, data)
+            continue
+        tttd_advantages(args, data)
+        differences = (0.2, -0.4, -0.1)
+        mean = sum(d for d, active in zip(differences, mask, strict=True) if active) / sum(mask)
+        expected = [i + 1 + 0.1 * mask[i] * (mean - d) for i, d in enumerate(differences)]
+        assert torch.cat(data["advantages"]).tolist() == pytest.approx(expected)
+        assert torch.cat(data["returns"]).tolist() == pytest.approx(expected)
+        assert torch.cat(data["tttd_base_logp_diff"]).tolist() == pytest.approx([mean] * 3, abs=1e-7)
+        data["returns"][0].zero_()
+        assert torch.cat(data["advantages"]).tolist() == pytest.approx(expected)
 
 
 @pytest.mark.integration

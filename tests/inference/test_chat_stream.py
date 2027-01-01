@@ -41,49 +41,59 @@ def test_a_streamed_tool_delta_requires_a_valid_position_name_and_string_fragmen
         StreamedToolCall(index, name, arguments)
 
 
-@pytest.mark.integration
-def test_the_relay_rejects_reasoning_that_disagrees_with_the_completed_parse() -> None:
-    relay = ChatStreamRelay(_AnthropicEventWriter("message", model="model", input_tokens=1), None)
-    assert relay.piece("thinking", "first")
-    with pytest.raises(ValueError, match="streamed reasoning differs"):
-        relay.reconcile({"reasoning_content": "second"})
+@pytest.mark.property
+def test_reasoning_reconciliation_appends_only_the_unseen_suffix() -> None:
+    text = "first 🐚 second"
+    for end in range(1, len(text) + 1):
+        for valid in (False, True):
+            relay = ChatStreamRelay(_AnthropicEventWriter("message", model="model", input_tokens=1), None)
+            assert relay.piece("thinking", text[:end])
+            emitted = len(text[:end].rstrip())
+            if valid:
+                frames = relay.reconcile({"reasoning_content": text})
+                deltas = (json.loads(frame.split(b"data: ")[1]).get("delta", {}) for frame in frames)
+                assert "".join(delta.get("thinking", "") for delta in deltas) == text[emitted:]
+            else:
+                changed = text[: emitted - 1] + "!" + text[emitted:]
+                with pytest.raises(ValueError, match="streamed reasoning differs"):
+                    relay.reconcile({"reasoning_content": changed})
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("streamed", "completed", "call_count", "suffix"),
-    [
-        ("Let me check.\n\n", "Let me check.", 1, ""),
-        ("\n\nLet me check.\n\n", "Let me check.", 1, ""),
-        ("\nLet me", "Let me check.", 1, " check."),
-        ("Let me check.\n\n", "Let me check.", 0, None),
-        ("Let me check. Later", "Let me check.", 1, None),
-        ("I will read.\n\n\n", "I will read.\n\n", 2, ""),
-        ("I will read.\n\n", "I will read.\n", 2, ""),
-        ("BeforeAfter", "Before", 2, None),
-        ("I will read. Later\n", "I will read.\n", 2, None),
-    ],
-)
-def test_only_tool_calls_allow_outer_whitespace_to_differ_from_the_completed_text(
-    streamed: str, completed: str, call_count: int, suffix: str | None
-) -> None:
-    # Parsers can strip outer whitespace and newlines between parallel calls.
-    relay = ChatStreamRelay(_OpenAIChunkWriter("chat", model="model", created=0, include_usage=False), None)
-    assert relay.piece("text", streamed)
-    calls = [
-        {"id": f"call-{i}", "type": "function", "function": {"name": "read", "arguments": "{}"}}
-        for i in range(call_count)
-    ]
-    message = {"content": completed, "tool_calls": calls}
-    if suffix is None:
-        with pytest.raises(ValueError, match="streamed text differs"):
-            relay.reconcile(message)
-        return
-    deltas = [json.loads(frame.removeprefix(b"data: "))["choices"][0]["delta"] for frame in relay.reconcile(message)]
-    assert "".join(delta.get("content", "") for delta in deltas) == suffix
-    assert [call for delta in deltas for call in delta.get("tool_calls", [])] == [
-        {"index": i, **call} for i, call in enumerate(calls)
-    ]
+@pytest.mark.property
+@pytest.mark.parametrize("call_count", [0, 1, 2])
+def test_only_tool_calls_allow_outer_whitespace_to_differ_from_the_completed_text(call_count: int) -> None:
+    text = "Let me check."
+    for end in range(1, len(text) + 1):
+        for space in ("", " ", "\t", "\n\n", "\n\n\n"):
+            # A parser can strip the outer whitespace of text preceding calls. It cannot
+            # strip extra words or whitespace inside the answer.
+            for streamed, completed, valid, suffix in (
+                (space + text[:end], text, bool(call_count or not space), text[end:]),
+                (text + space, text, bool(call_count or not space), ""),
+                (text + space + "extra", text, False, ""),
+                (text[:end] + "!" + text[end:], text, False, ""),
+            ):
+                relay = ChatStreamRelay(
+                    _OpenAIChunkWriter("chat", model="model", created=0, include_usage=False), None
+                )
+                assert relay.piece("text", streamed)
+                calls = [
+                    {"id": f"call-{i}", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                    for i in range(call_count)
+                ]
+                message = {"content": completed, "tool_calls": calls}
+                if not valid:
+                    with pytest.raises(ValueError, match="streamed text differs"):
+                        relay.reconcile(message)
+                    continue
+                deltas = [
+                    json.loads(frame.removeprefix(b"data: "))["choices"][0]["delta"]
+                    for frame in relay.reconcile(message)
+                ]
+                assert "".join(delta.get("content", "") for delta in deltas) == suffix
+                assert [call for delta in deltas for call in delta.get("tool_calls", [])] == [
+                    {"index": i, **call} for i, call in enumerate(calls)
+                ]
 
 
 @pytest.mark.property
@@ -113,18 +123,24 @@ def test_stream_error_frame_is_detected_by_sse_failure(path: str, event_type: st
         assert sse_failure(event) == "the provider reported a stream error"
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_a_frame_that_json_cannot_read_ends_a_stream_only_with_an_event_of_its_own() -> None:
     number = "1" * 5000
+    for path, event in (("/v1/responses", "response.completed"), ("/v1/messages", "message_stop")):
+        terminal = json.dumps({"type": event})
+        # Every split between the oversized JSON value and its sibling must preserve the event boundary.
+        for separator in ("\n", "\r\n"):
+            nested = f'{{"n": {number},\n"a":\n{terminal}\n}}'
+            standalone = [f'{{"n": {number}}}', terminal]
+            for data, expected in ((nested, [nested]), ("\n".join(standalone), standalone)):
+                wire = (separator.join("data: " + line for line in data.splitlines()) + 2 * separator).encode()
+                start = wire.index(terminal.encode())
+                for cut in range(start - len(separator) - 6, start + len(terminal) + 1):
+                    decoder = SSEFrameDecoder()
+                    (frame,) = (*decoder.feed(wire[:cut]), *decoder.feed(wire[cut:]))
+                    assert sse_payloads(frame) == expected
+                    assert frame_ends_stream(path, frame) is (len(expected) == 2)
     terminal = '{"type": "response.completed"}'
-    # One JSON value with an integer that Python does not convert: a line inside it is no event of its own.
-    one_value = f'data: {{"n": {number},\ndata: "a":\ndata: {terminal}\ndata: }}\n\n'.encode()
-    assert sse_payloads(one_value) == [f'{{"n": {number},\n"a":\n{terminal}\n}}']
-    assert not frame_ends_stream("/v1/responses", one_value)
-    # Several values, one on each line: each line is a payload.
-    several = f'data: {{"n": {number}}}\ndata: {terminal}\n\n'.encode()
-    assert sse_payloads(several) == [f'{{"n": {number}}}', terminal]
-    assert frame_ends_stream("/v1/responses", several)
     # Data nested too deep to read is one payload, and no failure.
     deep = ("data: " + "[" * 100000 + f"\ndata: {terminal}\n\n").encode()
     assert sse_payloads(deep) == ["[" * 100000 + f"\n{terminal}"]
@@ -146,8 +162,6 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
             self.written.append(data)
 
     read = count_json_reads(monkeypatch)
-    response = StubResponse()
-    relay = streaming_module.SSERelay("/v1/chat/completions", response, stream_rewrites=(), captured_stream=False)
     chunk = (
         b'data: {"id":"chat-1","object":"chat.completion.chunk","created":1,"model":"m",'
         b'"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
@@ -155,8 +169,21 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
         b'"choices":[{"index":0,"delta":{"content":"!"}}]}\n\n'
         b"data: [DONE]\n\n"
     )
-    assert asyncio.run(relay.feed(chunk)) is True
-    assert len(read) == 2
+
+    async def run():
+        for cut in range(len(chunk)):
+            response = StubResponse()
+            relay = streaming_module.SSERelay(
+                "/v1/chat/completions", response, stream_rewrites=(), captured_stream=False
+            )
+            read.clear()
+            assert not await relay.feed(chunk[:cut])
+            assert await relay.feed(chunk[cut:])
+            assert len(read) == 2
+            assert relay.terminal == b"data: [DONE]\n\n"
+            assert b"".join(response.written) + relay.terminal == chunk
+
+    asyncio.run(run())
 
 
 @pytest.mark.property
@@ -225,19 +252,18 @@ def tool_deltas(frames: list[bytes]) -> list[dict]:
 
 @pytest.mark.property
 @pytest.mark.parametrize("finish_reason", ["length", "abort", "stop", "tool_calls"])
-@pytest.mark.parametrize("valid", [False, True], ids=["broken-json", "valid-json"])
-def test_only_a_cut_reply_may_omit_a_streamed_call_with_valid_json(finish_reason: str, valid: bool) -> None:
-    # A token limit can interrupt a call after its arguments but before its closing tag.
-    arguments = '{"path": "a"}' if valid else '{"path": "a'
-    relay = openai_relay(StreamedToolCall(0, "write_file", arguments))
-    assert relay.piece("text", "<tool_call>")
-    message = {"content": None}
-    if not valid or finish_reason in ("length", "abort"):
-        assert relay.reconcile(message, finish_reason=finish_reason) == []
-        assert "tool_calls" not in message
-    else:
-        with pytest.raises(ValueError, match="missing from the completed response"):
-            relay.reconcile(message, finish_reason=finish_reason)
+def test_only_a_cut_reply_may_omit_a_streamed_call_with_valid_json(finish_reason: str) -> None:
+    complete = '{"path":"a","nested":{"line":4}}'
+    for end in range(1, len(complete) + 1):
+        relay = openai_relay(StreamedToolCall(0, "write_file", complete[:end]))
+        assert relay.piece("text", "<tool_call>")
+        message = {"content": None}
+        if end < len(complete) or finish_reason in ("length", "abort"):
+            assert relay.reconcile(message, finish_reason=finish_reason) == []
+            assert "tool_calls" not in message
+        else:
+            with pytest.raises(ValueError, match="missing from the completed response"):
+                relay.reconcile(message, finish_reason=finish_reason)
 
 
 @pytest.mark.property

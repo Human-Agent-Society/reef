@@ -14,6 +14,7 @@ import shutil
 import sys
 from argparse import Namespace
 from datetime import timedelta
+from itertools import product
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -368,75 +369,39 @@ def test_a_new_worker_takes_the_kept_copy_of_a_worker_that_trained_several_jobs(
     assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("kept", "no_load_optim", "expected"),
-    [
-        # The writer trained one rollout after it loaded rollout 1: this worker trains that rollout again.
-        ({"loaded_rollout": 1, "trained_rollout": 2, "moved_at": 16}, False, 9.0),
-        # The writer trained two rollouts, so its copy moved toward weights that this worker does not hold.
-        ({"loaded_rollout": 1, "trained_rollout": 3, "moved_at": 24}, False, 3.0),
-        # This worker goes on after the writer: the copy moves half of the way from 9.0 to 3.0.
-        ({"loaded_rollout": 0, "trained_rollout": 1, "moved_at": 8}, False, 6.0),
-        # The optimizer state restored the writer's count: every step of rollout 1 was skipped.
-        ({"loaded_rollout": 0, "trained_rollout": 1, "moved_at": 16}, False, 9.0),
-        # The same count is an estimate here, and says nothing about the steps of rollout 1.
-        ({"loaded_rollout": 0, "trained_rollout": 1, "moved_at": 16}, True, 6.0),
-    ],
-)
-def test_a_new_worker_reads_the_kept_copy_of_an_earlier_version(
-    tmp_path, kept: dict[str, int], no_load_optim: bool, expected: float
-) -> None:
-    path = tmp_path / "rank-0.pt"
-    # The earlier version names the rollout that its worker loaded, also after that worker trained others.
-    torch.save({**kept, "weights": {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}}, path)
-    new = JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=4, no_load_optim=no_load_optim)
-    assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("has_metadata", [False, True])
-@pytest.mark.parametrize(
-    ("held_rollout", "trained_rollout", "moved_at", "no_load_optim", "expected"),
-    [
-        # This worker trains from the writer's weights again, whatever the two counts of samples are.
-        (1, 2, 16, False, 9.0),
-        (1, 2, 128, True, 9.0),
-        # The copy moved toward later weights, or toward those of another branch.
-        (2, 3, 24, False, 3.0),
-        # This worker goes on after the writer: the copy moves half of the way from 9.0 to 3.0.
-        (0, 1, 8, False, 6.0),
-        # Every step of rollout 1 was skipped, which that version does not record. The restored count shows it.
-        (0, 1, 16, False, 9.0),
-        # The same count is an estimate here, and says nothing about the steps of rollout 1.
-        (0, 1, 16, True, 6.0),
-    ],
-)
-def test_a_new_worker_reads_the_kept_copy_of_the_previous_version(
-    tmp_path,
-    has_metadata: bool,
-    held_rollout: int,
-    trained_rollout: int,
-    moved_at: int,
-    no_load_optim: bool,
-    expected: float,
-) -> None:
-    path = tmp_path / "rank-0.pt"
-    kept = {
-        "moved_at": moved_at,
-        "held_rollout": held_rollout,
-        "loaded_rollout": held_rollout,
-        "trained_rollout": trained_rollout,
-    }
-    # When the weights stay the same, that version updates only the metadata file.
-    # The newer list of rollout IDs can still be in the weights file.
-    earlier = {"moved_at": 0, "held_rollouts": [5], "trained_rollout": 6}
-    weights = {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}
-    torch.save({**(earlier if has_metadata else kept), "weights": weights}, path)
-    if has_metadata:
-        write_metadata(path, kept)
-    new = JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=4, no_load_optim=no_load_optim)
-    assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
+@pytest.mark.property
+@pytest.mark.parametrize("format_name", ["loaded", "held", "sidecar"])
+def test_legacy_teacher_files_and_sidecars_agree_on_resume_and_retry(tmp_path, format_name):
+    # The reader loads rollout 1. A writer may have left the copy at those weights,
+    # trained from those weights, or progressed onto another branch.
+    for trained, moved_at, no_load_optim in product((1, 2, 3), (8, 16, 24, 128), (False, True)):
+        path = tmp_path / f"rank-{trained}-{moved_at}-{no_load_optim}.pt"
+        held = trained - 1
+        kept = {"trained_rollout": trained, "moved_at": moved_at, "loaded_rollout": held}
+        if format_name != "loaded":
+            kept["held_rollout"] = held
+        # The earliest format knows only the writer's initial checkpoint, which can predate a move.
+        if format_name == "loaded" and trained == 3:
+            kept["loaded_rollout"] = 1
+        stale = {"moved_at": 0, "held_rollouts": [5], "trained_rollout": 6}
+        weights = {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}
+        torch.save({**(stale if format_name == "sidecar" else kept), "weights": weights}, path)
+        if format_name == "sidecar":
+            write_metadata(path, kept)
+        if trained == 1:
+            # Only an optimizer-restored count proves that a rollout with unchanged progress was skipped.
+            expected = 9.0 if moved_at == 16 and not no_load_optim else 6.0
+        elif format_name == "loaded":
+            expected = 9.0 if moved_at <= 16 else 3.0
+        else:
+            expected = 9.0 if held == 1 else 3.0
+        # Reading an old copy rewrites it in today's format. Retrying must not move it a second time.
+        for _ in range(2):
+            actor = JobActor(
+                weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=4, no_load_optim=no_load_optim
+            )
+            assert teacher_weight(worker.KeptCopy(0.5, path), actor) == expected, (trained, moved_at, no_load_optim)
+            assert actor.model["w"].tolist() == [3.0] * 3
 
 
 @pytest.mark.integration

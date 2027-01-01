@@ -617,13 +617,18 @@ def test_the_gateway_notes_each_tool_the_agent_calls_and_what_it_says(upstream) 
 @pytest.mark.integration
 def test_the_agent_is_told_what_its_deployments_provider_serves() -> None:
     assert "no multimodal provider" in agent_rules(None)
-    compatible = MultimodalProvider(PRESETS["openai-compatible"], "https://gateway.example", "k")
-    rules = agent_rules(compatible)
-    assert "openai-compatible (https://gateway.example)" in rules and "`/v1/decisions`" not in rules
-    assert "$REEF_AGENT_URL/models?modality=speech" in rules and "<!-- provider -->" not in rules
-    assert "(or `image`, `embeddings`)." in rules
-    openrouter = MultimodalProvider(PRESETS["openrouter"], "https://openrouter.ai/api", "k")
-    assert "(or `image`, `embeddings`, `decisions`)." in agent_rules(openrouter)
+    for preset, url in (("openai-compatible", "https://gateway.example"), ("openrouter", "https://openrouter.ai/api")):
+        for key in ("api-key", "api_key"):
+            config = {"preset": preset, "url": url + "/", key: "test-provider-key"}
+            provider = MultimodalSettings.from_config(config, {}).provider(None, None)
+            rules = agent_rules(provider)
+            assert f"{preset} ({url})" in rules
+            assert "$REEF_AGENT_URL/models?modality=speech" in rules
+            assert "<!-- provider -->" not in rules and "test-provider-key" not in rules
+            if preset == "openrouter":
+                assert "(or `image`, `embeddings`, `decisions`)." in rules
+            else:
+                assert "(or `image`, `embeddings`)." in rules and "`/v1/decisions`" not in rules
 
 
 @pytest.mark.acceptance
@@ -918,27 +923,22 @@ def test_agent_tools_aborts_in_flight_request_with_signal(tmp_path: Path, upstre
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("version", "expected"),
-    [
-        ("v20.19.0", False),
-        ("v22.17.1", False),
-        ("v22.18.0", True),
-        ("v23.5.0", False),
-        ("v23.6.0", True),
-        ("v24.0.0", True),
-        ("v25.1.0", True),
-        ("unknown", False),
-    ],
-)
-def test_node_helper_skips_when_node_cannot_load_typescript(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, expected: bool
+def test_agent_tools_probe_obeys_the_native_typescript_release_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_node = tmp_path / "node"
-    fake_node.write_text(f"#!/bin/sh\necho {version}\n", encoding="utf-8")
+    fake_node.write_text('#!/bin/sh\n[ "$1" = "--version" ] || exit 1\necho "$FAKE_VERSION"\n', encoding="utf-8")
     fake_node.chmod(0o755)
-    assert node_supports_native_typescript(str(fake_node)) == (expected, version)
-    if not expected:
-        monkeypatch.setattr(shutil, "which", lambda name: str(fake_node) if name == "node" else None)
-        with pytest.raises(pytest.skip.Exception, match=r"Node\.js 22\.18\.0"):
-            run_agent_tools_script(tmp_path, "http://127.0.0.1:9", "console.log('{}')")
+    monkeypatch.setattr(shutil, "which", lambda name: str(fake_node) if name == "node" else None)
+    versions = {"unknown": False, "v20.19.0": False, "v25.1.0": True}
+    for major, minimum in ((22, 18), (23, 6), (24, 0)):
+        for minor in range(max(0, minimum - 1), minimum + 2):
+            for prefix in ("v", ""):
+                for patch in (0, 1):
+                    versions[f"{prefix}{major}.{minor}.{patch}"] = minor >= minimum
+    for version, expected in versions.items():
+        monkeypatch.setenv("FAKE_VERSION", version)
+        assert node_supports_native_typescript(str(fake_node)) == (expected, version)
+        if not expected:
+            with pytest.raises(pytest.skip.Exception, match=r"Node\.js 22\.18\.0"):
+                run_agent_tools_script(tmp_path, "http://127.0.0.1:9", "console.log('{}')")

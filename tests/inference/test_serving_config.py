@@ -268,12 +268,24 @@ def test_an_evaluation_serves_an_artifact_with_the_config_of_the_newest_request_
         control.close()
 
 
-@pytest.mark.integration
-def test_an_inference_artifact_carries_a_serving_config_that_is_empty_unless_a_call_names_one(tmp_path) -> None:
-    """A call without a scenario override, such as one of ``ArtifactEndpoint``, gives its handler an empty mapping."""
-    assert InferenceArtifact("artifact-1").serving_config == {}
-    assert InferenceArtifact.from_artifact(Artifact.local(tmp_path)).serving_config == {}
-    assert InferenceArtifact("artifact-1", serving_config={"temperature": 0.6}).serving_config == {"temperature": 0.6}
+@pytest.mark.property
+def test_call_temperature_overrides_are_local_to_one_inference_artifact(tmp_path) -> None:
+    local = InferenceArtifact.from_artifact(Artifact.local(tmp_path))
+    bare = InferenceArtifact("artifact-1")
+    handler = TemperatureHandler()
+    assert local.serving_config == bare.serving_config == {}
+    for n in range(11):
+        temperature = n / 10
+        override = InferenceArtifact(bare.artifact_id, serving_config={"temperature": temperature})
+        for artifact in (local, override, bare):
+            for supplied in ({}, {"temperature": 0.25}):
+                payload = {**CHAT, **supplied}
+                expected = {"temperature": temperature} if artifact is override else {}
+                assert handler.request_payload(payload, serving_config=artifact.serving_config) == {
+                    **expected,
+                    **payload,
+                }
+                assert payload == {**CHAT, **supplied}
     for value in (None, ["temperature"], {1: 0.6}):
         with pytest.raises(TypeError, match="serving_config"):
             InferenceArtifact("artifact-1", serving_config=value)

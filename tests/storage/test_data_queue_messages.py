@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+from itertools import product
 from typing import Any
 
 import pytest
+from tests.support.coordination import memory_coordination
 
 from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
@@ -24,7 +27,7 @@ from reef.core.work.data import (
     ExportSet,
     ItemCount,
 )
-from reef.core.work.queue import WorkItem
+from reef.core.work.queue import NewWork, WorkItem
 from reef.protocol.base import MessageError
 from reef.storage.data.sets import HOLD_ITEM_KINDS, SET_KEYS
 
@@ -97,53 +100,65 @@ IMPORT_BODIES: list[tuple[dict[str, Any], str | None]] = [
         "set_instances.benchmark.math is an instance ID that matches ^[A-Za-z0-9_-]+$",
     ),
 ]
-EXPORT_BODIES: list[tuple[dict[str, Any], str | None]] = [
-    ({"uri": URI}, None),
-    ({"uri": URI, "ids": ["t1", "t2"]}, None),
-    ({"uri": URI, "ids": None}, None),
-    ({"uri": URI, "ids": None, "kind": "task"}, None),
-    ({"uri": URI, "kind": "trajectory", "scenario": "math"}, None),
-    ({"uri": URI, "kind": None, "scenario": None}, None),
-    ({"uri": URI, "scenario": ""}, None),
-    ({"uri": 5}, URI_ERROR),
-    ({"uri": URI, "owner": "other"}, EXPORT_ERROR),
-    ({"uri": URI, "ids": []}, IDS_ERROR),
-    ({"uri": URI, "ids": [""]}, IDS_ERROR),
-    ({"uri": URI, "ids": "t1"}, IDS_ERROR),
-    ({"uri": URI, "ids": ["t"] * (MAX_QUERY_LIMIT + 1)}, IDS_ERROR),
-    ({"uri": URI, "ids": ["t1"], "kind": None}, IDS_ERROR),
-    ({"uri": URI, "ids": ["t1"], "scenario": "math"}, IDS_ERROR),
-    ({"uri": URI, "kind": "model"}, EXPORT_KIND_ERROR),
-    ({"uri": URI, "kind": 5}, EXPORT_KIND_ERROR),
-    # An unhashable kind is no kind either.
-    ({"uri": URI, "kind": ["task"]}, EXPORT_KIND_ERROR),
-]
+
+
+def export_bodies():
+    """An ID list excludes even null query keys. Omission of an ID list differs from an explicit null."""
+    absent = object()
+    for ids, kind, scenario in product(
+        (absent, None, ["t1", "t2"], ["t"] * MAX_QUERY_LIMIT),
+        (absent, None, *ITEM_KINDS),
+        (absent, None, "", "math"),
+    ):
+        fields = {"ids": ids, "kind": kind, "scenario": scenario}
+        body = {"uri": URI, **{key: value for key, value in fields.items() if value is not absent}}
+        conflicts = isinstance(ids, list) and (kind is not absent or scenario is not absent)
+        yield body, IDS_ERROR if conflicts else None
+    for invalid in ([], [""], "t1", ["t"] * (MAX_QUERY_LIMIT + 1)):
+        yield {"uri": URI, "ids": invalid}, IDS_ERROR
+    for invalid in ("model", 5, ["task"]):
+        yield {"uri": URI, "kind": invalid}, EXPORT_KIND_ERROR
+    yield {"uri": 5}, URI_ERROR
+    yield {"uri": URI, "owner": "other"}, EXPORT_ERROR
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("kind", "message_type", "body", "expected"),
-    [(DATA_IMPORT_KIND, DataImportRequest, *case) for case in IMPORT_BODIES]
-    + [(DATA_EXPORT_KIND, DataExportRequest, *case) for case in EXPORT_BODIES],
+    ("kind", "message_type"), [(DATA_IMPORT_KIND, DataImportRequest), (DATA_EXPORT_KIND, DataExportRequest)]
 )
-def test_a_transfer_request_checks_the_body_and_stores_the_payload_of_earlier_releases(
-    kind: str,
-    message_type: type[DataImportRequest] | type[DataExportRequest],
-    body: dict[str, Any],
-    expected: str | None,
-) -> None:
-    if expected is not None:
-        with pytest.raises(MessageError) as raised:
-            message_type.of_body("acme", body)
-        assert str(raised.value) == expected
-        return
-    request = message_type.of_body("acme", body)
-    # The route stored {"owner": owner, **body}.
-    stored = {"owner": "acme", **body}
-    assert request.to_json() == stored and request.body() == body
-    assert message_type.from_json(stored) == request
-    item = WorkItem("data", f"{kind}:1", "acme", kind, stored)
-    assert DATA_CONTRACT.work_kind(kind).payload_of(item) == request
+def test_the_stored_transfer_preserves_missing_null_and_supplied_fields(kind, message_type) -> None:
+    bodies = IMPORT_BODIES if kind == DATA_IMPORT_KIND else export_bodies()
+    contract = DATA_CONTRACT.work_kind(kind)
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        for index, (body, expected) in enumerate(bodies):
+            if expected is not None:
+                with pytest.raises(MessageError) as raised:
+                    message_type.of_body("acme", body)
+                assert str(raised.value) == expected, (index, body.keys())
+                if "owner" not in body:
+                    with pytest.raises(MessageError) as decoded:
+                        message_type.from_json({"owner": "acme", **body})
+                    assert str(decoded.value) == expected, index
+                continue
+            request = message_type.of_body("acme", body)
+            stored = {"owner": "acme", **body}
+            assert request.to_json() == stored and request.body() == body
+            item_id = f"{kind}:{index}"
+            queue.append(contract.new_work("data", item_id, "acme", kind, request))
+            item = queue.take("data", "worker", [kind])
+            assert item.id == item_id and item.payload == stored, index
+            assert contract.payload_of(item) == request
+            assert contract.result_of(item) is None
+            result = ItemCount(5) if kind == DATA_IMPORT_KIND else ExportResult(4, 1024)
+            if kind == DATA_IMPORT_KIND:
+                for number, count in enumerate((2, 5)):
+                    queue.append_progress("data", item_id, "worker", {"items": count}, number=number)
+            queue.finish("data", item_id, "worker", result.to_json())
+            finished = queue.read("data", item_id)
+            assert contract.result_of(finished) == result
+            assert contract.progress_of(finished) == ((ItemCount(2), ItemCount(5)) if kind == DATA_IMPORT_KIND else ())
+            assert contract.payload_of(finished).body() == body, index
 
 
 @pytest.mark.property
@@ -173,48 +188,55 @@ def test_a_stored_transfer_payload_without_an_owner_or_with_another_key_is_refus
 
 
 @pytest.mark.property
-def test_the_sets_of_an_import_are_the_sets_of_its_items() -> None:
+def test_the_import_set_must_match_both_the_item_kind_and_its_declared_names() -> None:
     assert {kind: IMPORT_SET_KEYS[item_kind] for kind, item_kind in HOLD_ITEM_KINDS.items()} == {
         kind: (kind, key) for kind, key in SET_KEYS.items()
     }
+    for expected, item_kind in HOLD_ITEM_KINDS.items():
+        for kind, name in product(SET_KEYS, ("first", "last", "missing")):
+            body = {
+                "uri": URI,
+                "metadata": {"kind": item_kind, SET_KEYS[expected]: ["first", "last"]},
+                "set_instances": {kind: {name: "a1"}},
+            }
+            if kind == expected and name != "missing":
+                assert DataImportRequest.of_body("acme", body).body() == body
+            else:
+                with pytest.raises(MessageError, match="does not list"):
+                    DataImportRequest.of_body("acme", body)
 
 
 @pytest.mark.integration
 def test_the_results_and_the_progress_keep_their_json() -> None:
-    assert ItemCount(3).to_json() == {"items": 3} and ItemCount.from_json({"items": 3}) == ItemCount(3)
-    assert ExportResult(4, 1024).to_json() == {"items": 4, "bytes": 1024}
-    assert ExportResult.from_json({"items": 4, "bytes": 1024}) == ExportResult(4, 1024)
+    for items, size in product((0, 3, 4, 2**32), (0, 1024, 2**40)):
+        assert ItemCount.from_json({"items": items}).to_json() == {"items": items}
+        exported = {"items": items, "bytes": size}
+        assert ExportResult.from_json(exported) == ExportResult(items, size)
+        assert ExportResult(items, size).to_json() == exported
     for malformed in ({}, {"items": -1}, {"items": "3"}, {"items": True}):
         with pytest.raises(MessageError, match="items must be an integer from 0"):
             ItemCount.from_json(malformed)
     with pytest.raises(MessageError, match="bytes must be an integer from 0"):
         ExportResult.from_json({"items": 4})
-    stored = WorkItem(
-        "data",
-        "data_import:1",
-        "acme",
-        DATA_IMPORT_KIND,
-        {"owner": "acme", "uri": URI, "metadata": {"kind": "trajectory"}},
-        state="finished",
-        ended_at=1.0,
-        result={"items": 5},
-        progress=({"items": 2}, {"items": 5}),
-    )
-    kind = DATA_CONTRACT.work_kind(DATA_IMPORT_KIND)
-    assert kind.result_of(stored) == ItemCount(5)
-    assert kind.progress_of(stored) == (ItemCount(2), ItemCount(5))
     copy = WorkItem("data", "c:1", "math", ARTIFACT_COPY_KIND, {}, state="finished", ended_at=1.0, result={"items": 0})
     assert DATA_CONTRACT.work_kind(ARTIFACT_COPY_KIND).result_of(copy) == ItemCount(0)
 
 
 @pytest.mark.integration
 def test_a_data_sync_request_keeps_its_owner() -> None:
-    assert DataSyncRequest("acme").to_json() == {"owner": "acme"}
-    item = WorkItem("data_sync", "data_sync:math:1", "math", DATA_SYNC_KIND, {"owner": "acme"})
-    assert DATA_SYNC_CONTRACT.work_kind(DATA_SYNC_KIND).payload_of(item) == DataSyncRequest("acme")
-    for malformed in ({}, {"owner": ""}, {"owner": 5}):
-        with pytest.raises(MessageError, match="owner must be a non-empty string"):
-            DataSyncRequest.from_json(malformed)
+    contract = DATA_SYNC_CONTRACT.work_kind(DATA_SYNC_KIND)
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        for owner in ("acme", "another", "math"):
+            work = contract.new_work("data_sync", owner, "math", DATA_SYNC_KIND, DataSyncRequest(owner))
+            queue.append(work)
+            claimed = queue.take("data_sync", "worker", [DATA_SYNC_KIND])
+            assert claimed.scenario == "math" and claimed.payload == {"owner": owner}
+            assert contract.payload_of(claimed) == DataSyncRequest(owner)
+        for index, malformed in enumerate(({}, {"owner": ""}, {"owner": 5})):
+            stored = queue.append(NewWork("data_sync", f"bad-{index}", "math", DATA_SYNC_KIND, malformed))
+            with pytest.raises(MessageError, match="owner must be a non-empty string"):
+                contract.payload_of(stored)
 
 
 @pytest.mark.parametrize("owner", ["", "a/b", ".", "..", 7])
@@ -226,40 +248,36 @@ def test_an_export_request_refuses_an_owner_that_is_no_owner_name(owner: object)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("kind", "name"), [("benchmark", "bench-a"), ("trajectory_set", "day/1")])
-def test_an_export_set_and_request_round_trip(kind: str, name: str) -> None:
-    export_set = ExportSet.from_json({"kind": kind, "name": name})
-    assert export_set.kind in EXPORT_SET_KINDS
-    assert export_set.to_json() == {"kind": kind, "name": name}
-    body: dict[str, Any] = {"uri": URI, "set": {"kind": kind, "name": name}}
-    request = DataExportRequest.of_body("acme", body)
-    stored = {"owner": "acme", **body}
-    assert request.set == export_set
-    assert request.to_json() == stored and request.body() == body
-    assert DataExportRequest.from_json(stored) == request
-    item = WorkItem("data", f"{DATA_EXPORT_KIND}:1", "acme", DATA_EXPORT_KIND, stored)
-    assert DATA_CONTRACT.work_kind(DATA_EXPORT_KIND).payload_of(item) == request
-
-
-@pytest.mark.integration
-def test_an_export_request_refuses_null_set_and_keeps_backwards_compatibility() -> None:
-    without_set = {"owner": "acme", "uri": URI, "kind": "task", "scenario": "math"}
-    parsed = DataExportRequest.from_json(without_set)
-    assert parsed.set is None and parsed.null_keys == ()
-    assert "set" not in parsed.to_json()
-    assert parsed.to_json() == without_set
+def test_set_exports_round_trip_only_when_no_query_field_is_present() -> None:
+    contract = DATA_CONTRACT.work_kind(DATA_EXPORT_KIND)
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        for kind, name in (("benchmark", "bench-a"), ("trajectory_set", "day/1")):
+            selection = {"kind": kind, "name": name}
+            export_set = ExportSet.from_json(selection)
+            assert kind in EXPORT_SET_KINDS and export_set.to_json() == selection
+            body = {"uri": URI, "set": selection}
+            request = DataExportRequest.of_body("acme", body)
+            assert request.set == export_set and request.body() == body
+            stored = {"owner": "acme", **body}
+            assert request.to_json() == stored
+            queue.append(contract.new_work("data", kind, "acme", DATA_EXPORT_KIND, request))
+            claim = queue.take("data", "worker", [DATA_EXPORT_KIND])
+            assert claim.payload == stored and contract.payload_of(claim) == request
+            queue.finish("data", kind, "worker", ExportResult(1, 50).to_json(), claim=claim)
+            for key, value in (("ids", ["t1"]), ("kind", "task"), ("scenario", "math")):
+                for candidate, query in product((selection, None), (value, None)):
+                    # A supplied ID list excludes all query fields, even a null set.
+                    message = IDS_ERROR if key == "ids" and query is not None else "an export's set cannot be combined"
+                    with pytest.raises(MessageError, match=message):
+                        DataExportRequest.of_body("acme", {"uri": URI, "set": candidate, key: query})
+                with pytest.raises(MessageError, match="an export's set cannot be combined"):
+                    DataExportRequest("acme", URI, set=export_set, null_keys=(key,))
 
     with pytest.raises(MessageError, match="an export's set is an object"):
         DataExportRequest.of_body("acme", {"uri": URI, "set": None})
-
-    with pytest.raises(MessageError, match="an export's set cannot be combined"):
-        DataExportRequest.of_body("acme", {"uri": URI, "set": None, "kind": "task"})
-
     with pytest.raises(MessageError, match="null_keys are sorted keys"):
         DataExportRequest("acme", URI, null_keys=("set",))
-
-    with pytest.raises(MessageError, match="an export's set cannot be combined"):
-        DataExportRequest("acme", URI, set=ExportSet("benchmark", "math"), null_keys=("kind",))
 
 
 @pytest.mark.property

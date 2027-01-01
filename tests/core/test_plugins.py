@@ -93,12 +93,14 @@ def test_an_unusable_setting_is_refused(setting, match) -> None:
 
 
 @pytest.mark.integration
-def test_a_name_resolves_as_a_built_in_then_an_entry_point_then_a_reference(monkeypatch) -> None:
-    def installed(*, group, name):
-        assert group == "reef.test_scorers"
-        return (SimpleNamespace(value=f"{MODULE}:NeedsArgument"),) if name in ("installed", "fixed") else ()
-
-    monkeypatch.setattr(plugins, "entry_points", installed)
+def test_a_name_resolves_as_a_built_in_then_an_entry_point_then_a_reference(monkeypatch, tmp_path) -> None:
+    metadata = tmp_path / "scorers-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: scorers\nVersion: 1.0\n")
+    (metadata / "entry_points.txt").write_text(
+        f"[reef.test_scorers]\nfixed = {MODULE}:NeedsArgument\ninstalled = {MODULE}:NeedsArgument\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
 
     def resolved(name: str) -> type[TaskScorer]:
         return resolve_plugin_class(
@@ -113,6 +115,7 @@ def test_a_name_resolves_as_a_built_in_then_an_entry_point_then_a_reference(monk
     assert resolved("fixed") is FixedScore and resolved("lazy") is FixedScore
     assert resolved("installed") is NeedsArgument
     assert resolved(f"{MODULE}:NeedsArgument") is NeedsArgument
+    assert resolved("installed")(2.5).score(None, None) == 2.5
 
 
 @pytest.mark.property
@@ -146,8 +149,10 @@ def test_older_plugin_reference_warns_once_and_resolves_current_class(caplog: py
     warn_older_plugin_class.cache_clear()
     try:
         with caplog.at_level(logging.WARNING, logger="reef.core.plugins"):
-            assert import_plugin_class(older_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer
-            assert import_plugin_class(older_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer
+            for target in (older_scorer, current_scorer, older_scorer):
+                assert import_plugin_class(target, TaskScorer, setting="scorer") is VerifierRewardScorer
+                instance = TaskScorer.from_setting({"module": target}, setting="scorer")
+                assert isinstance(instance, VerifierRewardScorer)
             assert len(caplog.records) == 1
             first = caplog.records[0]
             assert first.levelno == logging.WARNING

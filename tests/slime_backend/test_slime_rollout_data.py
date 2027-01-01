@@ -107,49 +107,53 @@ def test_rollout_groups_count_only_trained_tokens_but_expand_advantages_over_eac
         ], ids
 
 
-@pytest.mark.integration
-def test_to_slime_rollout_data_rejects_non_empty_log_prob_shape_mismatch() -> None:
-    with pytest.raises(ValueError, match="log_prob"):
-        rollout_data(
-            wire_payload(
-                log_probs=[[0.1], [0.3, 0.4], [0.5, 0.6]],
-                loss="sft",
-            )
-        )
+@pytest.mark.property
+def test_rollout_log_probs_are_all_or_nothing_and_each_nonempty_row_must_align():
+    for lengths in product(range(4), repeat=3):
+        probabilities = [[-0.1 * (i + 1)] * length for i, length in enumerate(lengths)]
+        data = wire_payload(log_probs=probabilities, loss="sft")
+        if any(n not in (0, 2) for n in lengths):
+            with pytest.raises(ValueError, match="log_prob"):
+                rollout_data(data)
+        else:
+            result = rollout_data(data)
+            if all(lengths):
+                assert result["rollout_log_probs"] == probabilities
+            else:
+                assert "rollout_log_probs" not in result
 
 
-@pytest.mark.integration
-def test_a_batch_with_rows_without_log_probs_ships_none() -> None:
-    # The actor computes the old-policy log-probabilities, so a rendered row next to recorded ones is no error.
-    data = rollout_data(wire_payload(log_probs=[[], [0.3, 0.4], [0.5, 0.6]], loss="sft"))
-    assert "rollout_log_probs" not in data
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "payload, message",
-    [
-        ({"samples": [], "rollout_ids": [], "loss": "pg"}, "non-empty"),
-        ({"samples": [wire_row("a")], "rollout_ids": [], "loss": "pg"}, "rollout_ids"),
-        (
-            {"samples": [wire_row("a")], "rollout_ids": [0], "loss": "pg", "advantages": []},
-            "advantages",
-        ),
-        (
-            {
-                "samples": [
-                    ["a", [1], [1]],
-                ],
-                "rollout_ids": [0],
-                "loss": "pg",
-            },
-            "sample",
-        ),
-    ],
-)
-def test_to_slime_rollout_data_validates_non_empty_and_parallel_shapes(payload, message) -> None:
-    with pytest.raises(ValueError, match=message):
-        rollout_data(payload)
+@pytest.mark.property
+def test_parallel_columns_and_wire_rows_must_cover_the_entire_batch() -> None:
+    for count in range(5):
+        rows = [wire_row(str(i)) for i in range(count)]
+        payload = {
+            "samples": rows,
+            "rollout_ids": list(range(count)),
+            "loss": "pg",
+            "external_step_sizes": [count],
+            "advantages": list(range(count)),
+        }
+        if not count:
+            with pytest.raises(ValueError, match="non-empty"):
+                rollout_data(payload)
+            continue
+        for length in range(6):
+            for field in ("rollout_ids", "advantages"):
+                candidate = {**payload, field: list(range(length))}
+                if length != count:
+                    with pytest.raises(ValueError, match=field):
+                        rollout_data(candidate)
+                else:
+                    result = rollout_data(candidate)
+                    assert result["rollout_ids"] == list(range(count))
+                    if field == "advantages":
+                        assert result["advantages"] == [[i, i] for i in range(count)]
+        for i in range(count):
+            damaged = [*rows]
+            damaged[i] = damaged[i][:3]
+            with pytest.raises(ValueError, match="sample"):
+                rollout_data({**payload, "samples": damaged})
 
 
 def slime_payload(
@@ -205,65 +209,67 @@ def grouped_batch(groups: int, size: int, data_id: str = "batch") -> JobData:
     )
 
 
-@pytest.mark.integration
-def test_slime_preparation_epochs_repeat_rollouts_with_distinct_ids() -> None:
-    batch = grouped_batch(groups=2, size=2)
+@pytest.mark.property
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_epoch_schedule_preserves_source_groups_and_advantages_through_conversion(shuffle):
+    for groups, size, epochs, step_size in ((2, 2, 3, 1), (8, 2, 2, 2), (5, 3, 2, 3), (1, 4, 1, 4)):
+        scheduling = StepScheduling(epochs=epochs, shuffle=shuffle)
 
-    payload = slime_payload(batch, "pg", (1.0, 2.0, 3.0, 4.0), StepScheduling(epochs=3), step_size=1)
+        def prepare(batch_id, groups=groups, size=size, scheduling=scheduling, step_size=step_size):
+            return slime_payload(
+                grouped_batch(groups, size, batch_id),
+                "pg",
+                tuple(range(groups * size)),
+                scheduling,
+                step_size=step_size,
+            )
 
-    assert [row[0] for row in payload["samples"]] == ["g0-s0", "g0-s1", "g1-s0", "g1-s1"] * 3
-    assert payload["rollout_ids"] == [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
-    assert payload["advantages"] == [1.0, 2.0, 3.0, 4.0] * 3
-    assert payload["external_step_sizes"] == [1] * 6
+        payload = prepare("first")
+        assert payload == prepare("first")
+        assert payload["samples"] == prepare("restarted")["samples"]
+        names = [row[0] for row in payload["samples"]]
+        expected = [f"g{g}-s{s}" for g in range(groups) for s in range(size)]
+        if not shuffle:
+            assert names == expected * epochs
+        elif groups == 8:
+            assert names != expected * epochs
+        for start in range(0, len(names), len(expected)):
+            epoch = names[start : start + len(expected)]
+            assert sorted(epoch) == sorted(expected)
+            for i in range(0, len(epoch), size):
+                assert epoch[i : i + size] == [f"{epoch[i].split('-')[0]}-s{j}" for j in range(size)]
+        assert payload["rollout_ids"] == [i // size for i in range(groups * size * epochs)]
+        assert (
+            payload["external_step_sizes"]
+            == [min(step_size, groups - i) for i in range(0, groups, step_size)] * epochs
+        )
+        data = rollout_data(payload)
+        assert data["advantages"] == [
+            [expected.index(name)] * length for name, length in zip(names, data["response_lengths"], strict=True)
+        ]
 
 
 @pytest.mark.property
-def test_slime_preparation_shuffle_is_deterministic_per_batch_and_keeps_groups_contiguous() -> None:
-    scheduling = StepScheduling(epochs=2, shuffle=True)
-    first = slime_payload(grouped_batch(8, 2, "b-1"), "pg", tuple(range(16)), scheduling, step_size=2)
-    again = slime_payload(grouped_batch(8, 2, "b-1"), "pg", tuple(range(16)), scheduling, step_size=2)
-    other = slime_payload(grouped_batch(8, 2, "b-2"), "pg", tuple(range(16)), scheduling, step_size=2)
-
-    assert first == again
-    # The order follows the rows, not the batch number a reload starts again: a retry replays the same job.
-    assert other["samples"] == first["samples"]
-    names = [row[0] for row in first["samples"]]
-    assert names != [
-        row[0]
-        for row in slime_payload(grouped_batch(8, 2, "b-1"), "pg", None, StepScheduling(epochs=2), step_size=2)[
-            "samples"
-        ]
-    ]
-    for epoch in range(2):
-        epoch_names = names[epoch * 16 : (epoch + 1) * 16]
-        assert sorted(epoch_names) == sorted(f"g{g}-s{s}" for g in range(8) for s in range(2))
-        # every comparison set stays contiguous and in source order
-        for start in range(0, 16, 2):
-            g0, g1 = epoch_names[start], epoch_names[start + 1]
-            assert g0[:2] == g1[:2] and g0.endswith("s0") and g1.endswith("s1")
-    # advantages travel with their rows
-    for row, advantage in zip(first["samples"], first["advantages"], strict=True):
-        g, s = int(row[0][1]), int(row[0][-1])
-        assert advantage == g * 2 + s
-
-
-@pytest.mark.integration
-def test_to_slime_rollout_data_validates_step_layout() -> None:
-    sample = ["a", [1, 2], [1], [-0.1], 0.5]
-    payload = {
-        "samples": [sample, sample, sample, sample],
-        "rollout_ids": [0, 1, 2, 3],
-        "loss": "sft",
-    }
-
-    assert rollout_data({**payload, "external_step_sizes": [3, 1]})["external_step_sizes"] == [3, 1]
-    with pytest.raises(ValueError, match="sum 3 must equal the 4 distinct rollout_ids"):
-        rollout_data({**payload, "external_step_sizes": [3]})
-    with pytest.raises(ValueError, match="positive integers"):
-        rollout_data({**payload, "external_step_sizes": [4, 0]})
-    # Reef always fixes the step layout; a payload without one is refused.
-    with pytest.raises(ValueError, match="positive integers"):
-        rollout_data(payload)
+def test_step_sizes_partition_distinct_rollouts_independently_of_group_size() -> None:
+    for groups, copies in product(range(1, 5), (1, 2)):
+        ids = [7 * group for group in range(groups) for _ in range(copies)]
+        payload = {"samples": [wire_row(str(i)) for i in range(len(ids))], "rollout_ids": ids, "loss": "sft"}
+        with pytest.raises(ValueError, match="positive integers"):
+            rollout_data(payload)
+        for width in (1, 2, 3):
+            for step_lengths in product(range(5), repeat=width):
+                steps = list(step_lengths)
+                candidate = {**payload, "external_step_sizes": steps}
+                if 0 in steps:
+                    with pytest.raises(ValueError, match="positive integers"):
+                        rollout_data(candidate)
+                elif sum(steps) != groups:
+                    with pytest.raises(
+                        ValueError, match=f"sum {sum(steps)} must equal the {groups} distinct rollout_ids"
+                    ):
+                        rollout_data(candidate)
+                else:
+                    assert rollout_data(candidate)["external_step_sizes"] == steps
 
 
 @pytest.mark.integration

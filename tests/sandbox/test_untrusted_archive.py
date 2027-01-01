@@ -208,7 +208,11 @@ def test_a_compressed_bomb_is_read_no_further_than_its_first_member_over_the_lim
     assert len(bomb) > 250_000 and source.taken <= 140_000
 
 
-def test_a_link_that_takes_too_many_steps_is_left_out(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(untrusted_archive, "MAX_LINK_STEPS", 6)
-    links = [symbolic_link(f"l{index}", f"l{index - 1}" if index else "f") for index in range(8)]
-    assert unpack(packed(member("f", b"x"), *links), tmp_path / "copy") == ["f", "l0", "l1", "l2", "l3"]
+def test_archive_link_resolution_keeps_exactly_the_resolvable_prefix(tmp_path: Path, monkeypatch) -> None:
+    for budget in range(3, 11):
+        monkeypatch.setattr(untrusted_archive, "MAX_LINK_STEPS", budget)
+        links = [symbolic_link(f"l{index}", f"l{index - 1}" if index else "f") for index in range(12)]
+        root = tmp_path / str(budget)
+        expected = [f"l{i}" for i in range(budget - 2)]
+        assert unpack(packed(member("f", b"x"), *links), root) == ["f", *expected]
+        assert all((root / name).read_bytes() == b"x" for name in expected)

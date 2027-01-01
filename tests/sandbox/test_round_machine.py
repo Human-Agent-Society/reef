@@ -341,18 +341,18 @@ def test_an_environment_that_needs_more_than_its_dockerfile_gets_no_sandbox(tmp_
         ({"provider": MACHINE_PROVIDER, "image": "x", "env_from": ["A"]}, r"not \['env_from'\]"),
     ],
 )
-def test_a_provider_that_cannot_run_a_round_is_refused(section: dict[str, object], message: str) -> None:
+def test_a_provider_that_cannot_run_a_round_is_refused(
+    tmp_path: Path, section: dict[str, object], message: str
+) -> None:
     with pytest.raises(PluginConfigError, match=message):
         round_executor_class(section)
-
-
-@pytest.mark.integration
-def test_the_executor_of_the_rounds_has_an_owner_of_its_own(tmp_path: Path) -> None:
-    executor = round_executor(
-        {"provider": MACHINE_PROVIDER, "image": "x"}, {}, owner_anchor=tmp_path / "recipe-rounds"
-    )
-    assert isinstance(executor, MachineExecutor) and executor.image == "x"
-    assert executor.owner == deployment_owner(tmp_path / "recipe-rounds") != deployment_owner(tmp_path)
+    anchor = tmp_path / "rounds"
+    with pytest.raises(PluginConfigError, match=message):
+        round_executor(section, {}, owner_anchor=anchor)
+    assert not anchor.exists()
+    recovered = round_executor({"provider": MACHINE_PROVIDER, "image": "x"}, {}, owner_anchor=anchor)
+    assert isinstance(recovered, MachineExecutor) and recovered.image == "x"
+    assert recovered.owner == deployment_owner(anchor) != deployment_owner(tmp_path)
 
 
 # The routes that the relay of a round takes.
@@ -375,19 +375,27 @@ def round_path(scenario: str, rest: str) -> str:
     return f"/reef/scenarios/{urllib.parse.quote(scenario, safe='')}/{rest}"
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("scenario", SCENARIOS)
-def test_the_routes_of_a_round_go_to_the_address_that_this_process_uses(scenario: str) -> None:
-    allowed = routes(scenario, reef="https://reef.test/base", served="http://models.test:9")
-    for method, path, base in (
-        ("GET", round_path(scenario, "rounds/v1/state"), "https://reef.test/base"),
-        ("GET", round_path(scenario, "rounds/v1/records?after=3&kind=a%2Fb"), "https://reef.test/base"),
-        ("PUT", round_path(scenario, "rounds/v1/files/a%2Fb"), "https://reef.test/base"),
-        ("POST", round_path(scenario, "models/judge/v1/chat/completions"), "http://models.test:9"),
-        ("POST", round_path(scenario, "evaluation/v1/messages"), "http://models.test:9"),
-    ):
-        target = ("/base" if base.endswith("/base") else "") + path
-        assert allowed.url(method, target) == base + path
+@pytest.mark.property
+def test_each_round_route_selects_its_configured_origin_and_rejects_other_scenarios() -> None:
+    reef, served = "https://reef.test/base", "http://models.test:9"
+    for own in SCENARIOS:
+        allowed = routes(own, reef=reef, served=served)
+        for scenario in SCENARIOS:
+            for method, rest, origin in (
+                ("GET", "rounds/v1/state", reef),
+                ("GET", "rounds/v1/records?after=3&kind=a%2Fb", reef),
+                ("PUT", "rounds/v1/files/a%2Fb", reef),
+                ("POST", "models/judge/v1/chat/completions", served),
+                ("POST", "evaluation/v1/messages", served),
+            ):
+                path = round_path(scenario, rest)
+                target = urllib.parse.urlsplit(origin).path + path
+                if own == scenario:
+                    assert allowed.url(method, target) == origin + path
+                else:
+                    with pytest.raises(ValueError, match="that round only"):
+                        allowed.url(method, target)
+    assert routes("s").url("GET", "/reef/scenarios/%73/models/x") == "http://reef.test:8900/reef/scenarios/s/models/x"
 
 
 REFUSED_REST = (
@@ -403,18 +411,22 @@ REFUSED_REST = (
 
 
 @pytest.mark.property
-@pytest.mark.parametrize("rest", REFUSED_REST)
-def test_a_path_that_a_server_could_read_in_another_way_is_refused(rest: str) -> None:
+@pytest.mark.parametrize("method", ["GET", "HEAD", "POST", "PUT", "DELETE"])
+def test_rejected_path_components_cannot_become_routes_by_changing_the_method_or_base(method: str) -> None:
     allowed = routes("s")
     for base in ("rounds/v1/", "models/", "evaluation/"):
-        with pytest.raises(ValueError, match=r"path|route|codec"):
-            allowed.url("GET", round_path("s", base + rest))
+        valid = round_path("s", base + "state")
+        assert allowed.url(method, valid) == "http://reef.test:8900" + valid
+        for rest in REFUSED_REST:
+            with pytest.raises(ValueError, match=r"path|route|codec"):
+                allowed.url(method, round_path("s", base + rest))
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "target",
-    [
+@pytest.mark.property
+def test_out_of_scope_targets_stay_rejected_for_every_order_of_the_allowed_bases() -> None:
+    from itertools import permutations
+
+    targets = [
         *("", "*", "/", "/healthz", "/reef/scenarios", "/reef/scenarios/s", "/reef/scenarios/s/"),
         *("/reef/scenarios/s/rounds/v1", "/reef/scenarios/s/rounds/v1?x=1", "/reef/scenarios/s/rounds/v2/state"),
         *("/reef/scenarios/other/rounds/v1/state", "/reef/scenarios/s/roundsx/v1/state", "/reef/scenarios/s/records"),
@@ -431,18 +443,23 @@ def test_a_path_that_a_server_could_read_in_another_way_is_refused(rest: str) ->
         ),
         *("/reef/scenarios/s;x/models/x", "/reef/scenarios/s/models;x/x", "/reef/scenarios/%2573/models/x"),
         *(None, 3, b"/reef/scenarios/s/models/x", ["/reef/scenarios/s/models/x"]),
-    ],
-)
-def test_a_target_outside_the_routes_of_the_round_is_refused(target: object) -> None:
-    with pytest.raises(ValueError, match=r"path|route"):
-        routes("s").url("GET", target)
+    ]
+    configured = routes("s")
+    for order in permutations(configured.bases):
+        allowed = RoundRoutes(order)
+        for target in targets:
+            with pytest.raises(ValueError, match=r"path|route"):
+                allowed.url("GET", target)
+        for base in order:
+            assert allowed.url("GET", urllib.parse.urlsplit(base).path + "/state") == base + "/state"
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_other_methods_and_unusable_bases_are_refused() -> None:
     for method in ("CONNECT", "OPTIONS", "TRACE", "PATCH", "get", "GET /x HTTP/1.1\r\n", ""):
-        with pytest.raises(ValueError, match="method"):
-            routes("s").url(method, "/reef/scenarios/s/models/x")
+        for base in routes("s").bases:
+            with pytest.raises(ValueError, match="method"):
+                routes("s").url(method, urllib.parse.urlsplit(base).path + "/x")
     for base in (
         "reef.test/a",
         "ftp://reef.test/a",
@@ -450,25 +467,12 @@ def test_other_methods_and_unusable_bases_are_refused() -> None:
         "http://reef.test/a/",
         "http://reef.test/a?b",
     ):
-        with pytest.raises(ValueError, match=r"is not an absolute|has no path"):
-            RoundRoutes((base,))
+        valid = routes("s").bases
+        for i in range(len(valid) + 1):
+            with pytest.raises(ValueError, match=r"is not an absolute|has no path"):
+                RoundRoutes((*valid[:i], base, *valid[i:]))
     with pytest.raises(ValueError, match="need a base URL"):
         RoundRoutes(())
-
-
-@pytest.mark.property
-def test_a_scenario_reaches_only_its_own_routes_however_it_is_encoded() -> None:
-    """The same name in another valid encoding is the same scenario for the server, so the relay takes it."""
-    allowed = routes("s")
-    assert allowed.url("GET", "/reef/scenarios/%73/models/x") == "http://reef.test:8900/reef/scenarios/s/models/x"
-    for own in SCENARIOS:
-        for other in SCENARIOS:
-            target = round_path(other, "rounds/v1/state")
-            if own == other:
-                assert routes(own).url("GET", target).endswith(target)
-            else:
-                with pytest.raises(ValueError, match="that round only"):
-                    routes(own).url("GET", target)
 
 
 #: The parts of the random targets: what an attacker would combine, and what a script sends.
@@ -522,11 +526,16 @@ def test_the_server_reads_each_taken_target_as_a_route_of_the_round() -> None:
 
 
 @pytest.mark.integration
-def test_the_executor_of_a_round_keeps_a_longer_timeout_of_its_provider(tmp_path: Path) -> None:
-    task, manifest = plain_round(tmp_path)
-    machine = Machine(left={"result.json": trial_result(rewards={"reward": 0.0})})
-    executor = replace(MachineExecutor(machine=machine), timeout_s=5000.0)
-    MachineTrials(executor, tmp_path / "work").run(
-        task, manifest, TOKENS, tmp_path / "jobs", reef=REEF, secrets={}, timeout_seconds=TIMEOUT
-    )
-    assert machine.timeout_s == 5000.0
+def test_round_reserves_copy_time_without_shortening_the_provider_lifetime(tmp_path: Path) -> None:
+    minimum = TIMEOUT + round_machine.COPY_SECONDS
+    for configured in (minimum - 1, minimum, minimum + 1, 5000):
+        root = tmp_path / str(configured)
+        task, manifest = plain_round(root)
+        machine = Machine(left={"result.json": trial_result(rewards={"reward": 0.0})})
+        executor = replace(MachineExecutor(machine=machine), timeout_s=configured)
+        result = MachineTrials(executor, root / "work").run(
+            task, manifest, TOKENS, root / "jobs", reef=REEF, secrets={}, timeout_seconds=TIMEOUT
+        )
+        assert result.check is not None and result.check.reward == 0
+        assert machine.timeout_s == max(configured, minimum)
+        assert executor.timeout_s == configured

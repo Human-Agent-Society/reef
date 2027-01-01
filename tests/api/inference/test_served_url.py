@@ -6,7 +6,7 @@ import asyncio
 from urllib.parse import urlsplit
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 
 from reef.deploy.server.startup import default_served_url
 
@@ -41,6 +41,11 @@ def test_the_served_url_answers_for_a_real_bind(host: str) -> None:
 
     async def bind_and_connect() -> None:
         app = web.Application()
+
+        async def report_host(request: web.Request) -> web.Response:
+            return web.json_response({"host": request.host})
+
+        app.router.add_get("/who", report_host)
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, host, 0)
@@ -53,9 +58,13 @@ def test_the_served_url_answers_for_a_real_bind(host: str) -> None:
             server = site._server
             assert server is not None
             port = server.sockets[0].getsockname()[1]
-            address = urlsplit(default_served_url(host, port))
-            _reader, writer = await asyncio.open_connection(address.hostname, address.port)
-            writer.close()
+            url = default_served_url(host, port)
+            async with (
+                ClientSession(timeout=ClientTimeout(total=5)) as session,
+                session.get(url + "/who") as response,
+            ):
+                assert response.status == 200
+                assert await response.json() == {"host": urlsplit(url).netloc}
         finally:
             await runner.cleanup()
 
@@ -78,16 +87,28 @@ def test_the_recipe_evaluation_token_is_its_own_and_opens_the_evaluation_routes_
         seen["recipe_token"] = kwargs["evaluation_token"]
         return idle_dispatcher
 
-    def create_app(dispatcher, **kwargs):
-        seen["tokens"] = kwargs["tokens"]
-        seen["evaluation_tokens"] = kwargs["evaluation_tokens"]
-        return web.Application()
+    from aiohttp.test_utils import TestClient, TestServer
 
     monkeypatch.setattr(assembly, "build_dispatcher", build_dispatcher)
-    monkeypatch.setattr(assembly, "create_app", create_app)
-    assembly.build_app(ServiceSettings(agent_record_dir=str(tmp_path), tokens=tokens))
+    app = assembly.build_app(ServiceSettings(agent_record_dir=str(tmp_path), tokens=tokens))
+    token = seen["recipe_token"]
     if tokens:
-        assert isinstance(seen["recipe_token"], str) and seen["recipe_token"] not in tokens
-        assert seen["evaluation_tokens"] == seen["recipe_token"] and seen["tokens"] == tokens
+        assert isinstance(token, str) and token not in tokens
     else:
-        assert seen["recipe_token"] is None and seen["evaluation_tokens"] is None
+        assert token is None
+
+    async def check() -> None:
+        async with TestClient(TestServer(app)) as client:
+            admin = {"Authorization": "Bearer admin"} if tokens else {}
+            recipe = {"Authorization": f"Bearer {token}"} if token else {}
+            assert (await client.get("/reef/scenarios", headers=admin)).status == 200
+            assert (await client.get("/reef/scenarios", headers=recipe)).status == (401 if tokens else 200)
+            route = "/reef/scenarios/absent/evaluation/v1/chat/completions"
+            reference = await client.post(route, json={"model": "active", "messages": []}, headers=admin)
+            evaluation = await client.post(route, json={"model": "active", "messages": []}, headers=recipe)
+            assert reference.status == evaluation.status
+            assert reference.status in (400, 404)
+            if tokens:
+                assert (await client.post(route, json={})).status == 401
+
+    asyncio.run(check())

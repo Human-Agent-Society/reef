@@ -18,37 +18,19 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
 from reef.train.slime_backend.single_job import SaveRoot
 
 
-@pytest.mark.integration
-def test_a_save_root_names_the_paths_that_the_backend_writes(tmp_path: Path) -> None:
-    save = SaveRoot.of_options(str(tmp_path / "hf" / "{rollout_id}"), str(tmp_path / "megatron"))
-    assert (save.root, save.megatron_root) == (tmp_path.resolve(), (tmp_path / "megatron").resolve())
-    # The backend's checkpoint storage expands the home directory of the root, so the same paths name its files.
-    home = SaveRoot.of_options(str(tmp_path / "hf" / "{rollout_id}"), "~/checkpoints/megatron")
-    assert home.megatron_root == (Path.home() / "checkpoints" / "megatron").resolve()
-    assert save.base_start == save.root / "reef-starts" / "base"
-    assert save.rollout_start(7) == save.root / "reef-starts" / "rollout_7"
-    assert save.job_directory("a-job") == save.root / "reef-jobs" / "a-job"
-    assert save.megatron_checkpoint(7) == megatron_iteration_path(save.megatron_root, 7)
-    assert save.megatron_tracker == save.megatron_root / MEGATRON_TRACKER
-    assert save.checkpoint_record(7) == checkpoint_record_path(save.root, 7)
+@pytest.mark.property
+def test_job_objectives_resolve_to_the_same_loss_family_as_their_worker_class() -> None:
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
-
-@pytest.mark.integration
-def test_the_base_start_continues_no_rollout(tmp_path: Path) -> None:
-    save = SaveRoot(tmp_path, tmp_path / "megatron")
-    assert save.write_base_start() == save.base_start
-    assert single_job.saved_rollout_id(save.base_start) is None
-
-
-@pytest.mark.integration
-def test_an_objective_names_its_loss_family() -> None:
-    assert single_job.objective_family("slime_dataset") != single_job.objective_family("sft")
-    # The name says which kind of loss an objective trains with: an algorithm class of another package has the
-    # name of its family, not the reference that the workers import it by.
-    assert single_job.objective_family("slime_dataset") == "slime"
-    assert single_job.objective_family(SLIME_ALGORITHMS["pg"]) == "pg"
-    with pytest.raises(ValueError):
-        single_job.objective_family("no-such-objective")
+    for name, reference in SLIME_ALGORITHMS.items():
+        expected = "slime" if name == "slime_dataset" else name
+        assert single_job.objective_family(reference) == expected
+        assert resolve_loss_family(reference).loss_family == expected
+        # The custom PG objective is available only by class reference.
+        if name != "pg":
+            assert single_job.objective_family(name) == expected
+        with pytest.raises(ValueError):
+            single_job.objective_family(f"no-such-objective-{name}")
 
 
 @pytest.mark.integration
@@ -97,6 +79,19 @@ def test_a_test_records_a_saved_rollout_and_asks_whether_a_job_continues_it(tmp_
     from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorageError
 
     save = SaveRoot.of_options(str(tmp_path / "hf" / "{rollout_id}"), str(tmp_path / "megatron"))
+    assert (save.root, save.megatron_root) == (tmp_path.resolve(), (tmp_path / "megatron").resolve())
+    # The backend's checkpoint storage expands the home directory of the root, so the same paths name its files.
+    home = SaveRoot.of_options(str(tmp_path / "hf" / "{rollout_id}"), "~/checkpoints/megatron")
+    assert home.megatron_root == (Path.home() / "checkpoints" / "megatron").resolve()
+    assert save.base_start == save.root / "reef-starts" / "base"
+    assert save.rollout_start(3) == save.root / "reef-starts" / "rollout_3"
+    assert save.job_directory("a-job") == save.root / "reef-jobs" / "a-job"
+    assert save.megatron_checkpoint(3) == megatron_iteration_path(save.megatron_root, 3)
+    assert save.megatron_tracker == save.megatron_root / MEGATRON_TRACKER
+    assert save.checkpoint_record(3) == checkpoint_record_path(save.root, 3)
+
+    assert save.write_base_start() == save.base_start
+    assert single_job.saved_rollout_id(save.base_start) is None
     save.megatron_root.mkdir()
     # A save root with no saved rollout starts from the startup weights, with no optimizer state.
     assert continues_rollout(save, None, None) is False

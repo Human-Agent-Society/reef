@@ -236,22 +236,36 @@ def test_connections_given_to_a_handler_come_before_those_of_the_running_call() 
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("end", ["return", "error", "cancellation"])
-def test_the_connections_of_a_call_leave_its_context_when_it_ends(end: str) -> None:
+def test_call_scopes_are_isolated_across_interleaved_completion_failure_and_cancellation() -> None:
     async def run() -> None:
-        outer, inner = ProviderConnections(), ProviderConnections()
-        with outer.while_call_runs():
+        outer = ProviderConnections()
+        barrier = asyncio.Barrier(3)
+        entered = asyncio.Event()
+
+        async def call(end: str):
+            inner = ProviderConnections()
             try:
-                async with asyncio.timeout(0 if end == "cancellation" else None):
-                    with inner.while_call_runs(sends_once=True):
-                        assert REQUEST_PROVIDER_CONNECTIONS.get() is inner and REQUEST_SENDS_ONCE.get() is True
-                        if end == "error":
-                            raise ConnectionError("the provider failed")
-                        if end == "cancellation":
-                            await asyncio.Event().wait()
-            except (ConnectionError, TimeoutError):
-                pass
+                with inner.while_call_runs(sends_once=True):
+                    await barrier.wait()
+                    assert REQUEST_PROVIDER_CONNECTIONS.get() is inner and REQUEST_SENDS_ONCE.get() is True
+                    if end == "error":
+                        raise ConnectionError("the provider failed")
+                    if end == "cancellation":
+                        entered.set()
+                        await asyncio.Event().wait()
+                    return "finished"
+            finally:
+                assert REQUEST_PROVIDER_CONNECTIONS.get() is outer and REQUEST_SENDS_ONCE.get() is False
+
+        with outer.while_call_runs():
+            tasks = [asyncio.create_task(call(end)) for end in ("return", "error", "cancellation")]
+            await asyncio.wait_for(entered.wait(), timeout=5)
             assert REQUEST_PROVIDER_CONNECTIONS.get() is outer and REQUEST_SENDS_ONCE.get() is False
+            tasks[-1].cancel()
+            done, failed, cancelled = await asyncio.gather(*tasks, return_exceptions=True)
+            assert done == "finished"
+            assert isinstance(failed, ConnectionError)
+            assert isinstance(cancelled, asyncio.CancelledError)
         assert REQUEST_PROVIDER_CONNECTIONS.get() is None and REQUEST_SENDS_ONCE.get() is False
 
     asyncio.run(run())
@@ -295,8 +309,13 @@ def test_a_compressed_error_body_of_a_stream_reaches_the_caller_as_its_text(enco
 )
 def test_a_successful_status_with_an_unusable_body_is_a_provider_failure(body: bytes, content_type: str) -> None:
     async def run() -> None:
+        attempts = []
+
         async def answer(request: web.Request) -> web.Response:
-            return web.Response(body=body, content_type=content_type, charset="utf-8")
+            attempts.append(await request.json())
+            if len(attempts) == 1:
+                return web.Response(body=body, content_type=content_type, charset="utf-8")
+            return web.json_response({"choices": []})
 
         async with provider(CHAT_PATH, answer) as server:
             handler = HttpInferenceHandler(str(server.make_url("")), timeout_s=5)
@@ -304,36 +323,31 @@ def test_a_successful_status_with_an_unusable_body_is_a_provider_failure(body: b
                 await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"})
             # 502: the provider failed on its own account, so the caller's request is not blamed.
             assert error.value.status == 502 and error.value.is_unusable_answer
+            assert await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"}) == {"choices": []}
+            assert attempts == [{"model": "student"}] * 2
 
     asyncio.run(run())
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("status", "body"),
-    [
-        (200, {"choices": []}),
-        # An answer's own error field is no refusal: only the status is.
-        (200, {"choices": [], "error": {"code": "payment_required"}}),
-        (422, {"error": "max_tokens too large"}),
-    ],
-)
-def test_a_json_object_is_returned_and_a_provider_client_error_keeps_its_status(
-    status: int, body: dict[str, object]
-) -> None:
+def test_provider_status_controls_the_same_error_body_across_success_refusal_and_recovery() -> None:
     async def run() -> None:
+        error_body = {"choices": [], "error": {"code": "payment_required", "message": "max_tokens too large"}}
+        statuses = iter([200, 422, 200])
+
         async def answer(request: web.Request) -> web.Response:
-            return web.json_response(body, status=status)
+            status = next(statuses)
+            return web.json_response(
+                error_body if (await request.json())["model"] == "student" else {"choices": []}, status=status
+            )
 
         async with provider(CHAT_PATH, answer) as server:
             handler = HttpInferenceHandler(str(server.make_url("")), timeout_s=5)
-            if status == 200:
-                assert await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"}) == body
-                return
+            assert await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"}) == error_body
             with pytest.raises(UpstreamStatusError) as error:
                 await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"})
-            assert error.value.status == status
-            assert "max_tokens too large" in str(error.value)
+            assert error.value.status == 422 and "max_tokens too large" in str(error.value)
+            assert await handler.inference(ARTIFACT, CHAT_PATH, {"model": "teacher"}) == {"choices": []}
 
     asyncio.run(run())
 

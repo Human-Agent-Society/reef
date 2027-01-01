@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import socket
 import threading
 import urllib.request
@@ -323,28 +324,16 @@ def test_chat_endpoint_rejects_invalid_content_length_with_400(header_lines: byt
 
 
 @pytest.mark.property
-@pytest.mark.parametrize(
-    ("fraction", "valid"),
-    [
-        (None, True),
-        (0.5, True),
-        (0, False),
-        (1, False),
-        (float("nan"), False),
-        (float("inf"), False),
-        (10**400, False),
-        (True, False),
-    ],
-)
-def test_harbor_and_rollout_settings_validate_max_failed_fraction(fraction: object, valid: bool) -> None:
-    if valid:
-        assert HarborSettings(max_failed_fraction=fraction).max_failed_fraction == fraction
-        assert RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction).max_failed_fraction == fraction
-    else:
-        with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
-            HarborSettings(max_failed_fraction=fraction)
-        with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
-            RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction)
+def test_both_rollout_settings_agree_at_the_failure_fraction_boundaries() -> None:
+    values = [math.nextafter(edge, direction) for edge in (0.0, 1.0) for direction in (-math.inf, math.inf)]
+    values.extend(index / 32 for index in range(-1, 34))
+    for fraction in [None, *values, 0, 1, math.nan, math.inf, 10**400, True, False, "0.5"]:
+        for settings, extra in ((HarborSettings, {}), (RolloutSettings, {"rollouts_per_task": 2})):
+            if fraction is None or (isinstance(fraction, float) and 0 < fraction < 1):
+                assert settings(**extra, max_failed_fraction=fraction).max_failed_fraction == fraction
+            else:
+                with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
+                    settings(**extra, max_failed_fraction=fraction)
 
 
 @pytest.mark.property

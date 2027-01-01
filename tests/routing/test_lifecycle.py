@@ -137,19 +137,23 @@ def command(action: str, revision: int = 0, **overrides: object) -> dict[str, ob
     }
 
 
-@pytest.mark.integration
-def test_every_child_status_is_a_lifecycle_status_the_owner_reads_back_unchanged() -> None:
-    # An in-process child may not name a manifest yet, so its first status has an empty snapshot and hash.
-    acceptance = RequestAcceptance(LifecycleSettings("deployment", "generation", "control"), PendingWrites())
-    statuses = [acceptance.status()]
-    statuses += [acceptance.control(command(action, revision)) for revision, action in enumerate(["open", "stop"])]
-    parsed = [LifecycleStatus.from_json(json.loads(json.dumps(status))) for status in statuses]
-    assert [status.to_json() for status in parsed] == statuses
-    initial, opened_status, stopped = parsed
-    assert (initial.control_revision, initial.snapshot_version, initial.router_config_hash) == (-1, "", "")
-    assert initial.idle and not initial.accepting
-    assert (opened_status.accepting, opened_status.control_revision) == (True, 0)
-    assert stopped.stopping and not stopped.accepting
+@pytest.mark.property
+def test_admission_status_round_trips_after_every_open_close_sequence_and_replay() -> None:
+    from itertools import product
+
+    for sequence in product(("open", "close"), repeat=4):
+        acceptance = RequestAcceptance(LifecycleSettings("deployment", "generation", "control"), PendingWrites())
+        initial = LifecycleStatus.from_json(acceptance.status())
+        assert (initial.control_revision, initial.snapshot_version, initial.router_config_hash) == (-1, "", "")
+        assert initial.idle and not initial.accepting
+        for revision, action in enumerate((*sequence, "stop")):
+            request = command(action, revision)
+            status = acceptance.control(request)
+            parsed = LifecycleStatus.from_json(json.loads(json.dumps(status)))
+            assert parsed.to_json() == status == acceptance.control(request)
+            assert parsed.control_revision == revision and parsed.idle
+            assert parsed.accepting == (action == "open")
+            assert parsed.stopping == (action == "stop")
 
 
 @pytest.mark.integration
@@ -615,9 +619,12 @@ def test_private_control_settings(tmp_path: Path) -> None:
     path.chmod(0o600)
     assert LifecycleSettings.load(path).control_token == "control"
     assert "control_token" not in repr(LifecycleSettings.load(path))
-    path.chmod(0o644)
-    with pytest.raises(ValueError, match="group or other"):
-        LifecycleSettings.load(path)
+    for extra in range(1, 0o100):
+        path.chmod(0o600 | extra)
+        with pytest.raises(ValueError, match="group or other"):
+            LifecycleSettings.load(path)
+    path.chmod(0o600)
+    assert LifecycleSettings.load(path).control_token == raw["control_token"]
 
 
 @pytest.mark.property

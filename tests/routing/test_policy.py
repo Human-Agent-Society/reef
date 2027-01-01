@@ -1559,63 +1559,64 @@ FULL_PENDING = {
 }
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "journal",
-    [
+@pytest.mark.property
+def test_journal_round_trips_every_subset_of_legacy_pending_fields(tmp_path: Path) -> None:
+    from itertools import combinations
+
+    store = PolicyStateStore(tmp_path / "policy-state.json")
+    assert store.load() == PolicyState()
+    for count in range(len(FULL_PENDING) + 1):
+        for fields in combinations(FULL_PENDING, count):
+            pending = {field: FULL_PENDING[field] for field in fields}
+            for committed in (None, COMMITTED):
+                wire = {"committed": committed, "pending": pending}
+                state = PolicyState.from_json(wire)
+                canonical = {"pending": pending}
+                if committed is not None:
+                    canonical["committed"] = committed
+                assert state.to_json() == canonical
+                assert PolicyState.from_json(canonical) == state
+
+    # Include absent and null entries, empty legacy pending state, and interrupted recovery on disk.
+    for wire in (
         {},
-        {"committed": COMMITTED},
-        {"committed": COMMITTED, "pending": FULL_PENDING},
-        {"committed": COMMITTED, "pending": {"to_etag": '"b"'}},
+        {"committed": None, "pending": None},
+        {"committed": COMMITTED, "pending": None},
         {"committed": COMMITTED, "pending": {}},
         {"pending": {"phase": "replacing"}},
-    ],
-    ids=["empty", "committed", "full_pending", "older_partial_pending", "empty_pending", "pending_without_committed"],
-)
-def test_the_policy_journal_reads_and_rewrites_its_wire_form_unchanged(
-    tmp_path: Path, journal: dict[str, object]
-) -> None:
+        {"committed": COMMITTED, "pending": FULL_PENDING},
+    ):
+        store.path.write_text(json.dumps(wire))
+        state = store.load()
+        store.write(state)
+        assert json.loads(store.path.read_text()) == {k: v for k, v in wire.items() if v is not None}
+        assert PolicyStateStore(store.path).load() == state
+
+
+@pytest.mark.property
+def test_malformed_policy_journal_never_reuses_a_cached_valid_state(tmp_path: Path) -> None:
     store = PolicyStateStore(tmp_path / "policy-state.json")
-    store.path.write_text(json.dumps(journal))
-    state = store.load()
-    store.write(state)
-    assert json.loads(store.path.read_text()) == journal
-    assert store.load() == state
-    assert (state.committed is None) is ("committed" not in journal)
-    assert (state.pending is None) is ("pending" not in journal)
-
-
-@pytest.mark.integration
-def test_a_missing_journal_and_null_entries_hold_nothing(tmp_path: Path) -> None:
-    store = PolicyStateStore(tmp_path / "policy-state.json")
-    assert store.load() == PolicyState()
-    store.path.write_text(json.dumps({"committed": COMMITTED, "pending": None}))
-    assert store.load().pending is None and store.load().committed is not None
-    store.path.write_text(json.dumps({"committed": None, "pending": None}))
-    assert store.load() == PolicyState()
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "journal",
-    [
+    valid = PolicyState.from_json({"committed": COMMITTED})
+    store.write(valid)
+    invalid = [
         [],
         {"other": {}},
         {"committed": []},
-        {"committed": {**COMMITTED, "runtime_hash": ""}},
-        {"committed": {name: value for name, value in COMMITTED.items() if name != "source"}},
-        {"committed": {**COMMITTED, "extra": "x"}},
-        {"committed": {**COMMITTED, "generation": 1}},
         {"pending": []},
-        {"pending": {"phase": 1}},
+        {"committed": {**COMMITTED, "extra": "x"}},
         {"pending": {"unknown": "x"}},
-    ],
-)
-def test_a_malformed_policy_journal_is_refused(tmp_path: Path, journal: object) -> None:
-    store = PolicyStateStore(tmp_path / "policy-state.json")
-    store.path.write_text(json.dumps(journal))
-    with pytest.raises(ValueError):
-        store.load()
+    ]
+    for field in COMMITTED:
+        invalid.append({"committed": {k: v for k, v in COMMITTED.items() if k != field}})
+        invalid.extend({"committed": {**COMMITTED, field: value}} for value in ("", 1, None))
+    invalid.extend({"pending": {**FULL_PENDING, field: 1}} for field in FULL_PENDING)
+    for journal in invalid:
+        store.path.write_text(json.dumps(journal))
+        with pytest.raises(ValueError):
+            store.load()
+        assert json.loads(store.path.read_text()) == journal
+    store.write(valid)
+    assert store.load() == valid
 
 
 @pytest.mark.property
@@ -1693,18 +1694,17 @@ def raw_management_reply(reply: bytes, *, body_after_headers: bytes = b"") -> It
 
 
 @pytest.mark.integration
-def test_a_management_reply_that_closes_its_connection_still_gives_its_body() -> None:
-    # http.client closes a connection that the reply ends right after its headers; its reader still reads the body.
-    with raw_management_reply(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n", body_after_headers=b"{}") as port:
-        status, body, _ = RouterManagementClient(port, "token").call("GET", "/ready")
-    assert (status, body) == (200, {})
-
-
-@pytest.mark.integration
-def test_a_management_reply_whose_body_ends_early_is_lost() -> None:
-    reply = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{}"
-    with raw_management_reply(reply) as port, pytest.raises(RouterPolicyError):
-        RouterManagementClient(port, "token").call("GET", "/ready")
+def test_management_http_reader_requires_the_entire_declared_body_across_connection_close() -> None:
+    # Some incomplete prefixes already parse as valid JSON. The declared length still wins.
+    body = b'{"ready":true}  '
+    for version in ("1.0", "1.1"):
+        header = f"HTTP/{version} 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        for end in range(len(body)):
+            with raw_management_reply(header + body[:end]) as port, pytest.raises(RouterPolicyError):
+                RouterManagementClient(port, "token").call("GET", "/ready")
+        with raw_management_reply(header, body_after_headers=body) as port:
+            status, answer, _ = RouterManagementClient(port, "token").call("GET", "/ready")
+        assert (status, answer) == (200, {"ready": True})
 
 
 @pytest.mark.integration

@@ -198,21 +198,18 @@ def test_timed_out_child_does_not_hang_on_detached_grandchild(tmp_path: Path) ->
 
 
 @pytest.mark.integration
-def test_non_utf8_output_is_decoded_with_replacement_and_normalized_newlines(tmp_path: Path) -> None:
-    raw_source = (
-        "import sys; "
-        r"sys.stdout.buffer.write(b'ok-\xff\xfe-done\n'); "
-        r"sys.stderr.buffer.write(b'ok-\xff\xfe-done\n'); "
-        "sys.stdout.buffer.flush(); sys.stderr.buffer.flush()"
-    )
-    result = ProcessScope().run(request(tmp_path, raw_source))
+def test_process_pipes_match_universal_newline_decoding_for_every_byte(tmp_path: Path) -> None:
+    import io
+
+    stdout = bytes(range(256)) + "🙂".encode() + b"\r\nlast\r"
+    stderr = stdout[::-1] + b"\r\n\xff\xfe\r"
+    source = f"import sys; sys.stdout.buffer.write({stdout!r}); sys.stderr.buffer.write({stderr!r})"
+    result = ProcessScope().run(request(tmp_path, source))
     assert result.reason == "exited"
     assert result.exit_code == 0
-    assert result.stdout == "ok-\ufffd\ufffd-done\n"
-    assert result.stderr == "ok-\ufffd\ufffd-done\n"
-
-    crlf_result = ProcessScope().run(request(tmp_path, r"import sys; sys.stdout.buffer.write(b'a\r\nb\rc\n')"))
-    assert crlf_result.stdout == "a\nb\nc\n"
+    for actual, data in ((result.stdout, stdout), (result.stderr, stderr)):
+        with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as reference:
+            assert actual == reference.read()
 
 
 class FakeExitWatcher(ExitWatcher):

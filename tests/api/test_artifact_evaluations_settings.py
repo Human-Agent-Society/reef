@@ -475,13 +475,14 @@ def test_the_evaluated_activation_needs_artifact_evaluation_in_either_order_and_
     asyncio.run(run())
 
 
-@pytest.mark.integration
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("error", "reason"),
     [
         (CANCELLED_ERROR, "cancelled"),
         ("too many rollouts failed: 7 of 10 ended (70%), over the limit of 50%", "failure_stop"),
         ("too many rollouts failed: 2 unstarted rollouts wait for a resume", "failure_stop"),
+        ("activation outcome decided: cannot reach activation threshold", "decided_stop"),
         (STOPPED_ERROR, "service_stopped"),
         (ROLLOUTS_LOST_ERROR, "rollouts_lost"),
         ("the candidate did not load", None),
@@ -493,13 +494,19 @@ def test_the_stored_reason_says_why_an_evaluation_stopped_and_an_older_one_reads
     older = StoredEvaluation("e1", "service-a", request, "failed", 10.0, 12.0, error=error)
     assert evaluation_stop_reason(older) == reason
     # The stored reason decides, whatever the text says: an edited message does not change what a retry does.
-    for stored_reason in ("cancelled", "failure_stop", "service_stopped", "rollouts_lost"):
+    from reef.storage.scenario.evaluations import EVALUATION_STOP_REASONS
+
+    for stored_reason in EVALUATION_STOP_REASONS:
         assert evaluation_stop_reason(replace(older, stop_reason=stored_reason)) == stored_reason
         reworded = replace(older, error="a new wording", stop_reason=stored_reason)
         assert evaluation_stop_reason(reworded) == stored_reason
     assert evaluation_stop_reason(replace(older, error="a new wording")) is None
     # An evaluation that has not failed has no reason.
-    assert evaluation_stop_reason(StoredEvaluation("e1", "service-a", request, "running", 10.0)) is None
+    running = StoredEvaluation("e1", "service-a", request, "running", 10.0)
+    assert evaluation_stop_reason(running) is None
+    for invalid in EVALUATION_STOP_REASONS:
+        with pytest.raises(ValueError, match="only when it failed"):
+            replace(running, stop_reason=invalid)
 
 
 @pytest.mark.integration

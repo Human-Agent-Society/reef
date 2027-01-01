@@ -55,10 +55,10 @@ def test_inference_table_lists_prefix_sharing_as_enabled_by_default() -> None:
     assert "* - ``inference.prefix-sharing`` - boolean - ``true``" in table
 
 
-@pytest.mark.integration
-def test_a_row_gives_the_key_the_type_the_default_and_the_help(reference: ModuleType) -> None:
-    table = reference.Table("example", ExampleSettings, undeclared={"delays": "Seconds before each attempt."})
-    assert reference.table_rows(table) == [
+@pytest.mark.property
+def test_every_omission_preserves_the_complete_remaining_rows_in_declaration_order(reference: ModuleType) -> None:
+    fields = ("name", "retry_seconds", "workers", "delays")
+    rows = [
         "   ``example.name`` : string : required",
         "       Name of the pool.",
         "",
@@ -72,16 +72,13 @@ def test_a_row_gives_the_key_the_type_the_default_and_the_help(reference: Module
         "       Seconds before each attempt.",
         "",
     ]
-
-
-@pytest.mark.property
-def test_every_subset_of_settings_keeps_its_declaration_order(reference: ModuleType) -> None:
-    fields = ("name", "retry_seconds", "workers", "delays")
     for mask in product((False, True), repeat=len(fields)):
         omitted = {name: "set by service" for name, skip in zip(fields, mask, strict=True) if skip}
-        table = reference.Table("example", ExampleSettings, undeclared={"delays": "Retries."}, omitted=omitted)
-        keys = [line.split("``")[1] for line in reference.table_rows(table) if line.startswith("   ``")]
-        assert keys == [f"example.{name.replace('_', '-')}" for name in fields if name not in omitted]
+        table = reference.Table(
+            "example", ExampleSettings, undeclared={"delays": "Seconds before each attempt."}, omitted=omitted
+        )
+        expected = [line for i, name in enumerate(fields) if name not in omitted for line in rows[3 * i : 3 * (i + 1)]]
+        assert reference.table_rows(table) == expected, omitted
 
 
 @pytest.mark.property
@@ -96,7 +93,17 @@ def test_invalid_field_overrides_are_refused(reference: ModuleType) -> None:
 
 
 @pytest.mark.integration
-def test_an_omitted_key_of_no_setting_is_refused(reference: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_unknown_omission_fails_both_documentation_commands_without_overwriting_the_page(
+    reference: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    page = tmp_path / reference.PAGE.name
+    page.write_text("last good page", encoding="utf-8")
+    monkeypatch.setattr(reference, "PAGE", page)
+    monkeypatch.setattr(reference, "ROOT", tmp_path)
     monkeypatch.setitem(reference.OMITTED_KEYS, "reef.gone", "removed")
-    with pytest.raises(reference.SettingsReferenceError, match=r"OMITTED_KEYS names .*reef\.gone"):
-        reference.render()
+    for options in ([], ["--write"]):
+        monkeypatch.setattr(sys, "argv", ["check_settings_reference", *options])
+        assert reference.main() == 1
+        error = capsys.readouterr().err
+        assert "OMITTED_KEYS names" in error and "reef.gone" in error
+        assert page.read_text(encoding="utf-8") == "last good page"

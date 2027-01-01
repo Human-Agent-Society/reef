@@ -105,21 +105,33 @@ def test_a_failed_job_ends_the_driver_before_its_budget_is_spent(stream, monkeyp
     assert len(reasons) >= 4
 
 
-@pytest.mark.integration
-def test_the_pacer_counts_the_served_steps_itself_and_releases_a_batch_when_none_comes(stream, monkeypatch) -> None:
+@pytest.mark.property
+def test_the_pacer_releases_exactly_one_batch_per_idle_period(stream, monkeypatch) -> None:
+    from itertools import product
+
     clock = [0.0]
     monkeypatch.setattr(stream, "time", SimpleNamespace(time=lambda: clock[0]))
-    progress = Progress(0)
-    pacer = stream.TrainerPacer(progress)
-    assert pacer.has_room(1)
-    assert not pacer.has_room(2)  # one batch is out: the next rollout waits for the first step
-    progress.checks = [1]
-    assert pacer.has_room(2)
-    clock[0] = 100
-    assert not pacer.has_room(4)
-    clock[0] = 101  # no second step comes for STALL_S
-    assert pacer.has_room(4) and pacer.credit == 2
-    assert not pacer.has_room(6)  # the next batch waits as long again
+    for batch, ahead in product((1, 2, 5), range(3)):
+        monkeypatch.setattr(stream, "BATCH", batch)
+        monkeypatch.setattr(stream, "AHEAD", ahead)
+        progress = Progress(0)
+        pacer = stream.TrainerPacer(progress)
+        capacity = (1 + ahead) * batch
+        for completed in range(4):
+            progress.checks = [completed]
+            if completed:
+                assert pacer.has_room(capacity)
+                capacity += batch
+            assert pacer.has_room(capacity - 1)
+            assert not pacer.has_room(capacity)
+            clock[0] += 100
+            assert not pacer.has_room(capacity)
+            clock[0] += 1
+            assert pacer.has_room(capacity)
+            capacity += batch
+            assert pacer.has_room(capacity - 1)
+            assert not pacer.has_room(capacity)
+            assert pacer.credit == batch * (completed + 1)
 
 
 class Driver:
@@ -178,35 +190,53 @@ class Driver:
         self.expected = expected
 
 
-@pytest.mark.integration
-def test_rollouts_in_flight_count_against_the_pace_until_they_settle(stream, monkeypatch) -> None:
+@pytest.mark.property
+def test_only_a_nontraining_completion_releases_its_slot_immediately(stream, monkeypatch) -> None:
+    from itertools import permutations
+
     monkeypatch.setattr(stream, "IN_FLIGHT", 4)
     monkeypatch.setattr(stream, "BUDGET", 3)
-    # The limit is one batch of two. The second rollout does not train, so a third may start when it ends.
-    driver = Driver(stream, monkeypatch, [(50, True), (20, False), (5, True)])
-    stream.main()
-    assert driver.starts == [0, 0, 20]
-    assert driver.expected == 1
+    for fast, slow in ((1, 2), (20, 50), (5, 80)):
+        for durations in permutations((fast, slow)):
+            for outcomes in permutations((True, False)):
+                plan = list(zip(durations, outcomes, strict=True))
+                released = durations[outcomes.index(False)]
+                driver = Driver(stream, monkeypatch, [*plan, (5, True)])
+                stream.main()
+                assert driver.starts == [0, 0, released]
+                assert driver.expected == 1
 
 
-@pytest.mark.integration
-def test_a_failed_rollout_gives_its_place_back_after_the_pause(stream, monkeypatch) -> None:
+@pytest.mark.property
+def test_a_failed_rollout_can_retry_only_after_the_pause_and_training_checks(stream, monkeypatch) -> None:
     monkeypatch.setattr(stream, "IN_FLIGHT", 4)
     monkeypatch.setattr(stream, "BUDGET", 2)
-    driver = Driver(stream, monkeypatch, [(5, ConnectionResetError()), (70, True), (5, True)])
-    stream.main()
-    assert driver.starts[:2] == [0, 0]
-    assert 65 <= driver.starts[2] <= 65 + stream.PROGRESS_POLL_S
+    for elapsed in (1, 5, 15, 17):
+        for fails_during_pause in (False, True):
+            plan = [(elapsed, ConnectionResetError()), (elapsed + 65, True), (5, True)]
+            driver = Driver(stream, monkeypatch, plan)
+            if fails_during_pause:
+                driver.fails_at = elapsed + 15
+                with pytest.raises(RuntimeError, match="out of memory"):
+                    stream.main()
+                assert driver.clock <= driver.fails_at + stream.PROGRESS_POLL_S
+                assert driver.starts == [0, 0]
+            else:
+                stream.main()
+                assert driver.starts[:2] == [0, 0]
+                assert elapsed + 60 <= driver.starts[2] <= elapsed + 60 + stream.PROGRESS_POLL_S
+                assert driver.expected == 1
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_training_is_checked_during_the_pause_after_a_failure(stream, monkeypatch) -> None:
-    driver = Driver(stream, monkeypatch, [(5, ConnectionResetError())])
-    driver.fails_at = 20
-    with pytest.raises(RuntimeError, match="out of memory"):
-        stream.main()
-    assert driver.clock <= 20 + stream.PROGRESS_POLL_S
-    assert driver.starts == [0]
+    for failed_at in (6, 20, 34, 49):
+        driver = Driver(stream, monkeypatch, [(5, ConnectionResetError())])
+        driver.fails_at = failed_at
+        with pytest.raises(RuntimeError, match="out of memory"):
+            stream.main()
+        assert failed_at <= driver.clock <= failed_at + stream.PROGRESS_POLL_S
+        assert driver.starts == [0]
 
 
 @pytest.mark.integration

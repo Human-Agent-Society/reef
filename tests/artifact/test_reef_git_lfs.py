@@ -1750,11 +1750,18 @@ def test_forgetting_an_empty_scenario_preserves_the_work_directory(tmp_path: Pat
 
 
 @pytest.mark.integration
-def test_a_repository_is_local_when_a_path_or_a_file_url_names_its_directory(tmp_path: Path) -> None:
-    assert local_directory(str(tmp_path)) == tmp_path
-    assert local_directory(tmp_path.as_uri()) == tmp_path
-    assert local_directory(str(tmp_path / "missing")) is None
-    assert local_directory((tmp_path / "missing").as_uri()) is None
+def test_local_repository_paths_and_file_urls_follow_the_same_directory_lifecycle(tmp_path: Path) -> None:
+    for name in ("repo", "nested/artifacts.git"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for directory in (False, True):
+            if directory:
+                path.mkdir()
+            for reference in (str(path), path.as_uri()):
+                assert local_directory(reference) == (path if directory else None)
+        path.rmdir()
+        path.write_text("ordinary file")
+        assert local_directory(str(path)) is None and local_directory(path.as_uri()) is None
     assert local_directory("https://huggingface.co/org/reef-artifacts") is None
 
 

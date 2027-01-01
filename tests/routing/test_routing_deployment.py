@@ -120,17 +120,23 @@ def test_each_scenario_becomes_a_native_recipe_behind_a_private_entrypoint(
     assert "x-reef-sr-decision" not in (output / "router.yaml").read_text()
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("field", ["target", "automatic_model"])
-def test_private_entrypoint_names_are_reserved_in_the_manifest(deployment_manifest: Path, field: str) -> None:
-    manifest = json.loads(deployment_manifest.read_text())
-    if field == "target":
-        manifest["targets"]["Reef-Entrypoint/x"] = manifest["targets"].pop("math-student")
-        manifest["scenarios"]["math-opd"] = {"default_target": "Reef-Entrypoint/x", "targets": ["Reef-Entrypoint/x"]}
-    else:
-        manifest["automatic_model"] = "reef-entrypoint/auto"
-    with pytest.raises(ValueError, match="reserved prefix"):
-        RoutingSnapshot.from_mapping(manifest)
+@pytest.mark.property
+def test_private_entrypoint_prefix_is_reserved_case_insensitively_for_every_selector(
+    deployment_manifest: Path,
+) -> None:
+    original = deployment_manifest.read_text()
+    prefix = "reef-entrypoint"
+    for i in range(len(prefix) + 1):
+        name = prefix[:i].upper() + prefix[i:] + "/x"
+        manifest = json.loads(original)
+        manifest["automatic_model"] = name
+        with pytest.raises(ValueError, match="reserved prefix"):
+            RoutingSnapshot.from_mapping(manifest)
+        manifest = json.loads(original)
+        manifest["targets"][name] = manifest["targets"].pop("math-student")
+        manifest["scenarios"]["math-opd"] = {"default_target": name, "targets": [name]}
+        with pytest.raises(ValueError, match="reserved prefix"):
+            RoutingSnapshot.from_mapping(manifest)
 
 
 @pytest.mark.integration
@@ -583,16 +589,27 @@ def test_managed_settings_parse_at_the_service_boundary() -> None:
     assert settings.require_identity() == "test-routing"
     assert settings.restart_backoff_seconds == (0.1, 0.2)
     assert (settings.sr_management_port, settings.preview_max_concurrency) == (19000, 64)
+    raw = config["reef"]["routing_deployment"]
+    for field in raw:
+        alias = field.replace("-", "_") if "-" in field else field.replace("_", "-")
+        alternate = {alias if key == field else key: value for key, value in raw.items()}
+        assert service_config_from_mapping({"reef": {"routing_deployment": alternate}}).routing_deployment == settings
     with pytest.raises(ValueError, match="deployment-id"):
         RoutingDeploymentSettings().require_identity()
 
 
-@pytest.mark.integration
-def test_routed_retry_deadline_follows_inference_timeout_unless_supplied() -> None:
-    config = {"reef": {"inference_timeout_s": 42}}
-    assert service_config_from_mapping(normalize_service_config(config)).inference_retry_timeout_s == 42
-    config["reef"]["inference_retry_timeout_s"] = 12
-    assert service_config_from_mapping(normalize_service_config(config)).inference_retry_timeout_s == 12
+@pytest.mark.property
+def test_retry_deadline_precedence_survives_normalization_and_yaml_round_trip() -> None:
+    for timeout, retry in product((0.5, 12, 42, 300), (None, 0.25, 12, 600)):
+        reef = {"inference_timeout_s": timeout}
+        if retry is not None:
+            reef["inference_retry_timeout_s"] = retry
+        normalized = normalize_service_config({"reef": reef})
+        reloaded = yaml.safe_load(yaml.safe_dump(normalized))
+        assert normalize_service_config(reloaded) == normalized
+        settings = service_config_from_mapping(reloaded)
+        assert settings.inference_timeout_s == timeout
+        assert settings.inference_retry_timeout_s == (timeout if retry is None else retry)
 
 
 @pytest.mark.integration

@@ -51,21 +51,27 @@ def test_runtime_registry_builds_the_configured_proxy_and_local_engine() -> None
     assert isinstance(local, LocalEngineRuntime) and local.serving_model is None
 
 
-@pytest.mark.integration
-def test_runtime_registry_calls_an_injected_factory_with_the_config_the_model_and_the_environment() -> None:
-    calls = []
-
-    class CaptureFactory(RuntimeFactory):
+@pytest.mark.property
+def test_injected_factory_uses_only_the_selected_environment_and_its_model(monkeypatch) -> None:
+    class CustomProxy(RuntimeFactory):
         kind = "capture"
 
         def __call__(self, config, model_path, environ):
-            calls.append((dict(config), model_path, dict(environ)))
-            return InferenceProxyRuntime(model_path=model_path, base_url="http://provider")
+            assert set(config) == {"type", "replicas"}
+            return InferenceProxyRuntime(
+                model_path=model_path, base_url=f"http://{environ['KEY']}/{config['replicas']}"
+            )
 
-    config = {"type": "capture", "replicas": 2}
-    RuntimeRegistry({"capture": CaptureFactory()}).build(config, model_path="model", environ={"KEY": "value"})
-
-    assert calls == [(config, "model", {"KEY": "value"})]
+    registry = RuntimeRegistry({"capture": CustomProxy()})
+    monkeypatch.setenv("KEY", "inherited")
+    for replicas in (1, 2, 4):
+        config = {"type": "capture", "replicas": replicas}
+        for environment in (None, {"KEY": "value"}):
+            for model in ("model", "second"):
+                proxy = registry.build(config, model_path=model, environ=environment)
+                expected_host = "inherited" if environment is None else "value"
+                assert proxy.base_url == f"http://{expected_host}/{replicas}"
+                assert proxy.endpoint_model_name("math") == model
 
 
 def deployment_settings(tmp_path, runtime):
@@ -303,43 +309,28 @@ def test_an_inference_proxy_binds_no_weights_and_names_its_configured_model(tmp_
     assert InferenceProxyRuntime(base_url="https://provider.invalid").endpoint_model_name("math") is None
 
 
-@pytest.mark.integration
-def test_inference_proxy_supports_multiple_api_dialects_via_config_and_env() -> None:
+@pytest.mark.property
+def test_registry_and_environment_agree_on_ordered_proxy_dialects() -> None:
+    from itertools import product
+
     from reef.inference.http import resolve_proxy_runtime
 
-    built = RuntimeRegistry().build(
-        {
-            "type": "inference_proxy",
-            "base_url": "http://gateway",
-            "apis": ["responses", "anthropic", "responses"],
-        },
-        model_path="demo",
-    )
-    assert built.api == "responses"
-    assert built.apis == ("responses", "anthropic")
-
-    ordered = RuntimeRegistry().build(
-        {
-            "type": "inference_proxy",
-            "base_url": "http://gateway",
-            "api": "anthropic",
-            "apis": ["openai", "responses", "anthropic"],
-        },
-        model_path="demo",
-    )
-    assert ordered.api == "anthropic"
-    assert ordered.apis == ("anthropic", "openai", "responses")
-
-    from_env = resolve_proxy_runtime(
-        {
-            "REEF_UPSTREAM_URL": "http://gateway",
-            "REEF_UPSTREAM_APIS": "openai, responses, anthropic",
-        },
-        None,
-    )
-    assert from_env is not None
-    assert from_env.api == "openai"
-    assert from_env.apis == ("openai", "responses", "anthropic")
+    registry = RuntimeRegistry()
+    dialects = ("openai", "responses", "anthropic")
+    for supplied in product(dialects, repeat=3):
+        for preferred in (None, *dict.fromkeys(supplied)):
+            config = {"type": "inference_proxy", "base_url": "http://gateway", "apis": list(supplied)}
+            environment = {"REEF_UPSTREAM_URL": "http://gateway", "REEF_UPSTREAM_APIS": ", ".join(supplied)}
+            if preferred:
+                config["api"] = preferred
+                environment["REEF_UPSTREAM_API"] = preferred
+            built = registry.build(config, model_path="demo")
+            resolved = resolve_proxy_runtime(environment, None)
+            assert resolved is not None
+            ordered = tuple(dict.fromkeys([preferred or supplied[0], *supplied]))
+            assert built.apis == resolved.apis == ordered
+            assert built.api == resolved.api == ordered[0]
+            assert config["apis"] == list(supplied)
 
     with pytest.raises(ValueError, match="must appear in"):
         InferenceProxyRuntime(base_url="http://gateway", api="anthropic", apis=("openai", "responses"))

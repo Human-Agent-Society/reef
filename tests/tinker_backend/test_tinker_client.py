@@ -385,16 +385,22 @@ def test_a_loss_that_reads_no_log_probabilities_scores_no_row(client):
     assert "forward_backward" in kinds and "forward" not in kinds
 
 
-@pytest.mark.integration
-def test_a_datum_holds_a_matrix_input_as_a_tensor_of_its_shape_and_a_list_as_it_is(client):
-    row = TokenRow((10, 20, 21), (1, 1), (-0.25, -0.5), 1)
-    heads = MatrixInput(((7, 3, 1), (9, 5, 2)), "int64")
-    datum = client.datum(row, {"weights": [0.0, 1.0], "sampler_topk_token_ids": heads})
-    assert datum.model_input == (10, 20)
-    assert datum.loss_fn_inputs == {
-        "weights": [0.0, 1.0],
-        "sampler_topk_token_ids": SimpleNamespace(data=[7, 3, 1, 9, 5, 2], dtype="int64", shape=[2, 3]),
-    }
+@pytest.mark.property
+def test_the_sdk_preserves_row_major_order_and_both_dimensions_of_every_head(client):
+    for height in range(1, 5):
+        tokens = tuple(range(10, 11 + height))
+        row = TokenRow(tokens, (1,) * height, (-0.5,) * height, 1)
+        weights = [float(i) for i in range(height)]
+        for width in range(1, 6):
+            rows = tuple(tuple(100 * i + j for j in range(width)) for i in range(height))
+            datum = client.datum(row, {"weights": weights, "sampler_topk_token_ids": MatrixInput(rows, "int64")})
+            assert datum.model_input == tokens[:-1]
+            assert datum.loss_fn_inputs == {
+                "weights": weights,
+                "sampler_topk_token_ids": SimpleNamespace(
+                    data=[value for values in rows for value in values], dtype="int64", shape=[height, width]
+                ),
+            }, (height, width)
 
 
 @pytest.mark.integration
@@ -533,29 +539,32 @@ POISONED = (
 
 
 @pytest.mark.integration
-def test_a_poisoned_sampling_client_is_replaced_and_the_sample_retried_once(client, sampler):
-    # Tinker poisons a client that sits idle too long, and refuses every later request on it.
-    sampler.base_client.refusal = BadRequestError(POISONED)
-    result = sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
-    assert result.tokens == (20, 21)
-    assert sampler.base_client is client._service.sampler
-    assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [("base_sampler", "Qwen/Qwen3-8B")]
+@pytest.mark.parametrize("path", [None, "tinker://run/sampler"])
+@pytest.mark.parametrize("fails_again", [False, True])
+def test_a_poisoned_sampler_is_replaced_only_once_per_request(client, sampler, path, fails_again):
+    old = sampler.base_client if path is None else Sampler(client._sdk.events)
+    if path is not None:
+        sampler.clients[path] = old
+    old.refusal = BadRequestError(POISONED)
+    replacement = client._service.sampler
+    if fails_again:
+        replacement.refusal = BadRequestError(POISONED)
 
-    poisoned = Sampler(client._sdk.events)
-    poisoned.refusal = BadRequestError(POISONED)
-    sampler.clients["tinker://run/sampler"] = poisoned
-    assert sampler.sample("tinker://run/sampler", [10, 11], {"max_tokens": 2}, topk_logprobs=0).tokens == (20, 21)
-    assert sampler.clients["tinker://run/sampler"] is client._service.sampler
+    def sample():
+        return sampler.sample(path, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
 
-
-@pytest.mark.integration
-def test_a_client_poisoned_again_is_the_callers_400_after_one_retry(client, sampler):
-    sampler.base_client.refusal = BadRequestError(POISONED)
-    client._service.sampler.refusal = BadRequestError(POISONED)
-    with pytest.raises(UpstreamStatusError, match="SamplingClient is poisoned") as refused:
-        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
-    assert refused.value.status == 400
-    assert len([event for event in client._sdk.events if event[0] == "sample"]) == 2
+    if fails_again:
+        with pytest.raises(UpstreamStatusError, match="SamplingClient is poisoned") as refused:
+            sample()
+        assert refused.value.status == 400
+    else:
+        assert sample().tokens == (20, 21)
+        assert (sampler.base_client if path is None else sampler.clients[path]) is replacement
+    assert sum(event[0] == "sample" for event in client._sdk.events) == 2
+    if path is None:
+        assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [
+            ("base_sampler", "Qwen/Qwen3-8B")
+        ]
 
 
 def test_frozen_base_logprobs_align_to_response_and_reject_missing_values(client):
@@ -743,64 +752,54 @@ def chat(sampler, **options):
     )
 
 
-@pytest.mark.integration
-def test_a_request_without_max_tokens_may_use_the_rest_of_the_context_window():
-    # An agent such as terminus-2 sends no max_tokens, and a fixed limit would cut its longer replies off.
-    sampler = TextSampler([1, 3], [12], window=4096)
-    chat(sampler)
-    assert sampler.params["max_tokens"] == 4096 - 2
-    chat(sampler, max_tokens=50)
-    assert sampler.params["max_tokens"] == 50, "a request's own limit wins"
-    unknown = TextSampler([1, 3], [12], window=None)
-    chat(unknown)
-    assert unknown.params["max_tokens"] == DEFAULT_MAX_TOKENS, "the default limit, when the window is unknown"
+@pytest.mark.property
+def test_the_context_window_bounds_every_implicit_chat_budget_before_sampling():
+    for length in range(2, 10):
+        prompt = [1] * (length - 1) + [3]
+        for window in (None, length - 1, length, length + 1, length + 50, 4096):
+            sampler = TextSampler(prompt, [12], window=window)
+            if window is not None and length >= window:
+                with pytest.raises(UpstreamStatusError, match=r"^context_length_exceeded") as refused:
+                    chat(sampler)
+                assert refused.value.status == 400 and sampler.params is None
+                continue
+            response = chat(sampler)
+            remaining = DEFAULT_MAX_TOKENS if window is None else window - length
+            assert sampler.params["max_tokens"] == remaining
+            assert response["training"]["tokens"] == [*prompt, 12]
+            for limit in (1, min(50, remaining)):
+                chat(sampler, max_tokens=limit)
+                assert sampler.params["max_tokens"] == limit
 
 
 @pytest.mark.integration
-def test_a_prompt_that_fills_the_context_window_is_a_context_length_error():
-    with pytest.raises(UpstreamStatusError, match=r"^context_length_exceeded") as refused:
-        chat(TextSampler([1, 3, 3, 3], [12], window=4))
-    assert refused.value.status == 400
+def test_the_trainer_and_sampler_each_cache_one_catalog_across_model_switches(client, sampler):
+    for count, consumer in enumerate((client, sampler), start=1):
+        for model, window in (("8B", 40960), ("30B", None), ("8B", 40960)):
+            consumer._model = f"Qwen/Qwen3-{model}"
+            for _ in range(2):
+                assert consumer.context_window() == window
+            assert [e for e in client._service.events if e[0] == "capabilities"] == [("capabilities",)] * count
 
 
 @pytest.mark.integration
-def test_the_sdk_sampler_reads_the_models_context_window_once(sampler):
-    assert sampler.context_window() == 40960
-    assert sampler.context_window() == 40960
-    assert [event for event in sampler._service.events if event[0] == "capabilities"] == [("capabilities",)]
-
-
-@pytest.mark.integration
-def test_the_sdk_client_reads_the_models_context_window_from_its_service_once(client):
-    # Each job asks for the window, and the service answers only the first time.
-    assert client.context_window() == 40960
-    assert client.context_window() == 40960
-    assert [event for event in client._service.events if event[0] == "capabilities"] == [("capabilities",)]
-    client._model = "Qwen/Qwen3-30B"
-    assert client.context_window() is None, "a model that the service states no window for has none"
-
-
-@pytest.mark.integration
-def test_thinking_rides_reasoning_content_and_the_answer_is_the_content():
-    thinking = chat(TextSampler([1, 2], [10, 11, 12], window=4096))
-    message = thinking["choices"][0]["message"]
-    assert message == {"role": "assistant", "content": '{"commands": []}', "reasoning_content": "plan"}
-    assert thinking["training"]["tokens"] == [1, 2, 10, 11, 12], "the capture keeps every sampled token"
-    assert thinking["training"]["response_message"] == message
-    direct = chat(TextSampler([1, 3], [12], window=4096))["choices"][0]["message"]
-    assert direct == {"role": "assistant", "content": '\n\n{"commands": []}'}, "thinking off: no reasoning field"
-
-
-@pytest.mark.integration
-def test_a_client_can_send_back_an_answer_with_its_reasoning_content():
-    # terminus-2 with interleaved thinking, and an OpenAI client that appends the returned message, both do this.
-    sampler = TextSampler([1, 2], [10, 11, 12], window=4096)
-    answer = chat(sampler)["choices"][0]["message"]
-    history = [{"role": "user", "content": "go"}, answer, {"role": "user", "content": "next"}]
-    again = chat(sampler, messages=history)
-    assert again["training"]["request_messages"][1] == answer
-    with pytest.raises(UpstreamStatusError, match="system/user/assistant messages"):
-        chat(sampler, messages=[{"role": "user", "content": "go", "reasoning_content": "plan"}])
+def test_returned_assistant_messages_can_be_replayed_with_and_without_reasoning():
+    for opening, reply, fields in (
+        (2, [10, 11, 12], {"content": '{"commands": []}', "reasoning_content": "plan"}),
+        (3, [12], {"content": '\n\n{"commands": []}'}),
+    ):
+        sampler = TextSampler([1, opening], reply, window=4096)
+        history = [{"role": "user", "content": "go"}]
+        for turn in range(3):
+            answer = chat(sampler, messages=history)
+            message = answer["choices"][0]["message"]
+            assert message == {"role": "assistant", **fields}
+            assert answer["training"]["tokens"] == [1, opening, *reply]
+            assert answer["training"]["response_message"] == message
+            assert answer["training"]["request_messages"] == history
+            history = [*history, message, {"role": "user", "content": f"next {turn}"}]
+        with pytest.raises(UpstreamStatusError, match="system/user/assistant messages"):
+            chat(sampler, messages=[{"role": "user", "content": "go", "reasoning_content": "plan"}])
 
 
 @pytest.mark.integration
@@ -1166,12 +1165,20 @@ def test_close_service_logs_non_404_errors_without_masking_results_or_failures(c
 def test_sampler_translates_tinker_sdk_errors_to_upstream_status_error(
     client, sampler, error, expected_status, expected_retry_after
 ):
-    sampler.base_client.refusal = error
-    with pytest.raises(UpstreamStatusError) as exc_info:
-        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
-    assert exc_info.value.status == expected_status
-    assert exc_info.value.retry_after_seconds == expected_retry_after
-    assert str(error) in str(exc_info.value)
+    for path in (None, "tinker://run/sampler"):
+        current = sampler.base_client if path is None else Sampler(client._sdk.events)
+        if path is not None:
+            sampler.clients[path] = current
+        current.refusal = error
+        with pytest.raises(UpstreamStatusError) as exc_info:
+            sampler.sample(path, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+        assert exc_info.value.status == expected_status
+        assert exc_info.value.retry_after_seconds == expected_retry_after
+        assert str(error) in str(exc_info.value)
+        current.refusal = None
+        recovered = sampler.sample(path, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+        assert recovered.tokens == (20, 21)
+        assert (sampler.base_client if path is None else sampler.clients[path]) is current
 
 
 @pytest.mark.integration

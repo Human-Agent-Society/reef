@@ -16,6 +16,8 @@ import pytest
 import yaml
 from tests.support.cookbook import cookbook_files
 
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -58,11 +60,16 @@ def absolute_imports(source: str) -> Iterator[str]:
 
 @pytest.mark.acceptance
 @pytest.mark.parametrize("recipe", sorted(RECIPES), ids=lambda path: path.name)
-def test_a_recipe_has_the_whole_standard_layout(recipe: Path) -> None:
+def test_a_catalog_recipe_has_a_runnable_manifest_and_documented_examples(recipe: Path) -> None:
     assert RECIPES[recipe] == {"README.md", "recipe", "examples"}
     files = [path for path in cookbook_files(REPO_ROOT) if path.is_relative_to(recipe / "examples")]
     for path in ("recipe/recipe.yml", "recipe/environment/Dockerfile", "recipe/src/run.py"):
         assert (recipe / path).is_file(), path
+    manifest = read_recipe_manifest(recipe / "recipe")
+    assert manifest.name == recipe.name
+    assert manifest.src.entry.as_posix() == "src/run.py"
+    if manifest.tests is not None:
+        assert (recipe / "recipe" / manifest.tests.entry).is_file()
     deployments = [path for path in files if path.match("serve*.yaml")]
     assert deployments, "examples/ has no deployment file"
     for path in deployments:
@@ -72,6 +79,34 @@ def test_a_recipe_has_the_whole_standard_layout(recipe: Path) -> None:
     assert "reef recipe run " in (recipe / "README.md").read_text() or any(
         "reef recipe run " in path.read_text() for path in files if path.name == "README.md"
     )
+
+    text = (recipe / "README.md").read_text(encoding="utf-8")
+    headings = [line.removeprefix("## ") for line in text.splitlines() if line.startswith("## ")]
+    assert [heading for heading in headings if heading in README_HEADINGS] == list(README_HEADINGS)
+    results = text.split("\n## Results\n", 1)[1].split("\n## ", 1)[0]
+    assert (
+        "](" in results or "][" in results or "No measured results" in results
+    ), "link each result, or write: No measured results."
+
+    # The script runs in a container of its image, which has reef_client and neither Reef nor the cookbook.
+    for path in sorted((recipe / "recipe").rglob("*.py")):
+        imported = [
+            name
+            for name in absolute_imports(path.read_text(encoding="utf-8"))
+            if name.split(".")[0] in REPOSITORY_PACKAGES
+        ]
+        assert not imported, f"{path.relative_to(REPO_ROOT)}: import from src/, reef_client or the image: {imported}"
+
+    directory = recipe.relative_to(REPO_ROOT / "recipes")
+    # A beta recipe is not in the tables of the root pages yet.
+    root_pages = () if directory.parts[0] == "beta" else ("README.md", "README.zh.md")
+    for catalog, link in (
+        *((page, f"](recipes/{directory}/") for page in root_pages),
+        ("recipes/README.md", f"]({directory}/"),
+        ("docs/user-guide/recipes.rst", f"<../../recipes/{directory}/README.md>"),
+        ("docs/site/lib/docs.ts", f'"../recipes/{directory}/README.md"'),
+    ):
+        assert link in (REPO_ROOT / catalog).read_text(encoding="utf-8"), f"add the recipe to {catalog}"
 
 
 @pytest.mark.integration
@@ -91,31 +126,6 @@ def test_what_a_run_of_an_example_leaves_is_no_part_of_a_recipe(tmp_path: Path, 
     # Another file is one that the layout check sees, also before it is added.
     (recipes / "one" / "notes.txt").touch()
     assert recipe_children(tmp_path)[recipes / "one"] == {"README.md", "notes.txt"}
-
-
-@pytest.mark.acceptance
-@pytest.mark.parametrize("recipe", sorted(RECIPES), ids=lambda path: path.name)
-def test_a_recipe_readme_has_the_standard_headings_in_order(recipe: Path) -> None:
-    text = (recipe / "README.md").read_text(encoding="utf-8")
-    headings = [line.removeprefix("## ") for line in text.splitlines() if line.startswith("## ")]
-    assert [heading for heading in headings if heading in README_HEADINGS] == list(README_HEADINGS)
-    results = text.split("\n## Results\n", 1)[1].split("\n## ", 1)[0]
-    assert (
-        "](" in results or "][" in results or "No measured results" in results
-    ), "link each result, or write: No measured results."
-
-
-@pytest.mark.acceptance
-@pytest.mark.parametrize("recipe", sorted(RECIPES), ids=lambda path: path.name)
-def test_a_round_script_imports_nothing_of_the_repository(recipe: Path) -> None:
-    # The script runs in a container of its image, which has reef_client and neither Reef nor the cookbook.
-    for path in sorted((recipe / "recipe").rglob("*.py")):
-        imported = [
-            name
-            for name in absolute_imports(path.read_text(encoding="utf-8"))
-            if name.split(".")[0] in REPOSITORY_PACKAGES
-        ]
-        assert not imported, f"{path.relative_to(REPO_ROOT)}: import from src/, reef_client or the image: {imported}"
 
 
 @pytest.mark.acceptance
@@ -139,18 +149,3 @@ def test_an_example_harness_is_a_package_of_its_own_that_loads_harbor_late(harne
     )
     result = subprocess.run([sys.executable, "-c", code], cwd=example, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
-
-
-@pytest.mark.acceptance
-@pytest.mark.parametrize("recipe", sorted(RECIPES), ids=lambda path: path.name)
-def test_each_catalog_and_the_site_navigation_name_a_recipe(recipe: Path) -> None:
-    directory = recipe.relative_to(REPO_ROOT / "recipes")
-    # A beta recipe is not in the tables of the root pages yet.
-    root_pages = () if directory.parts[0] == "beta" else ("README.md", "README.zh.md")
-    for catalog, link in (
-        *((page, f"](recipes/{directory}/") for page in root_pages),
-        ("recipes/README.md", f"]({directory}/"),
-        ("docs/user-guide/recipes.rst", f"<../../recipes/{directory}/README.md>"),
-        ("docs/site/lib/docs.ts", f'"../recipes/{directory}/README.md"'),
-    ):
-        assert link in (REPO_ROOT / catalog).read_text(encoding="utf-8"), f"add the recipe to {catalog}"

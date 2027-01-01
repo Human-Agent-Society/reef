@@ -169,21 +169,11 @@ def task_job(
 
 
 @pytest.mark.integration
-def test_a_task_job_leaves_the_actors_update_count_out_of_its_metrics(tmp_path, task_stack) -> None:
+def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tmp_path, task_stack) -> None:
     from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
 
-    stack, _, _ = task_stack
-    stack.group.rank_metrics = [{"rollout/raw_reward": 0.25, OPTIMIZER_UPDATES_METRIC: 1}]
-    stack.component.submit(task_job(stack, tmp_path, count=2))
-    status = finished(stack.component, "job-0")
-    assert status.state == "finished", status.error
-    assert OPTIMIZER_UPDATES_METRIC not in status.metrics
-    assert all(OPTIMIZER_UPDATES_METRIC not in checkpoint.metrics for checkpoint in status.checkpoints)
-
-
-@pytest.mark.integration
-def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tmp_path, task_stack) -> None:
     stack, events, group = task_stack
+    stack.group.rank_metrics = [{"rollout/raw_reward": 0.25, OPTIMIZER_UPDATES_METRIC: 1}]
     job = task_job(stack, tmp_path, count=3)
     stack.component.submit(job)
     status = finished(stack.component, "job-0")
@@ -201,6 +191,8 @@ def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tm
     assert (status.metrics["rollout_samples"], status.metrics["removed_rollouts"]) == (4, 0)
     assert status.metrics["failed_by_cause"] == {}
     assert status.metrics["trained_steps"] == 2
+    assert OPTIMIZER_UPDATES_METRIC not in status.metrics
+    assert all(OPTIMIZER_UPDATES_METRIC not in checkpoint.metrics for checkpoint in status.checkpoints)
 
 
 @pytest.mark.integration
@@ -254,24 +246,29 @@ def test_a_group_left_with_two_samples_trains_with_the_others_removed(tmp_path, 
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "scores, expected",
-    [
-        ((1e308, 1e308, None, None), 1e308),
-        ((-1e308, -1e308, None, None), -1e308),
-        ((1e308, 0.0, None, None), 5e307),
-        *((order, 0.0) for order in sorted(set(permutations((1e308, 1e308, -1e308, -1e308))))),
-    ],
-)
-def test_finite_checkpoint_reward_does_not_depend_on_trial_order(tmp_path, task_stack, scores, expected) -> None:
+def test_finite_checkpoint_reward_does_not_depend_on_trial_order(tmp_path, task_stack):
+    from fractions import Fraction
+
     stack, _, group = task_stack
-    group.queue_outcomes([(i // 2, score) for i, score in enumerate(scores)])
-    stack.component.submit(task_job(stack, tmp_path, count=2))
+    # Check cancellation of opposite extreme values alongside genuine overflow of a
+    # naive sum. Fraction computes the exact average of each finite binary input.
+    batches = [
+        (1e308, 1e308, None, None),
+        (-1e308, -1e308, None, None),
+        (1e308, 0.0, None, None),
+        *sorted(set(permutations((1e308, 1e308, -1e308, -1e308)))),
+    ]
+    expected = []
+    for scores in batches:
+        group.queue_outcomes([(i // 2, score) for i, score in enumerate(scores)])
+        scored = [Fraction(value) for value in scores if value is not None]
+        expected.append(float(sum(scored) / len(scored)))
+    stack.component.submit(task_job(stack, tmp_path, count=2 * len(batches), save_interval=1))
     status = finished(stack.component, "job-0")
     assert status.state == "finished", status.error
-    assert status.metrics["rollout/raw_reward"] == expected
-    assert status.checkpoints[0].metrics["rollout/raw_reward"] == expected
-    assert read_json(stack.storage._record_path(0))["reward"] == expected
+    assert status.metrics["rollout/raw_reward"] == expected[-1]
+    assert [checkpoint.metrics["rollout/raw_reward"] for checkpoint in status.checkpoints] == expected
+    assert [read_json(stack.storage._record_path(i))["reward"] for i in range(len(batches))] == expected
 
 
 @pytest.mark.integration
@@ -770,17 +767,29 @@ class ActorGroup:
         (False, ["update_weights"], []),
     ],
 )
-def test_the_rollout_group_holds_gpu_memory_only_between_sync_and_release(monkeypatch, colocated, synced, released):
+def test_serving_memory_and_placements_survive_multiple_rollouts_before_driver_detach(
+    monkeypatch, colocated, synced, released
+):
     events: list[str] = []
     monkeypatch.setattr(rollout_group_module.ray, "get", lambda value: value)
-    group = SlimeRolloutGroup(
-        SimpleNamespace(manager=FakeManager(events)), colocated=colocated, router_url="http://router:3000"
+
+    closes = []
+    startup = SimpleNamespace(
+        manager=FakeManager(events),
+        placements={"actor": ("pg", [0, 1], [0, 1]), "critic": None, "rollout": ("pg", [0, 1], [0, 1])},
+        close=lambda *, failed: closes.append(failed),
     )
-    group.sync(ActorGroup(events))
-    assert events == synced
-    events.clear()
-    group.release()
-    assert events == released
+    group = SlimeRolloutGroup(startup, colocated=colocated, router_url="http://router:3000")
+    for rollout in range(3):
+        assert group.placements["actor"] == GpuBundles("pg", [0, 1], [0, 1]) and group.placements["critic"] is None
+        group.sync(ActorGroup(events))
+        assert group.generate(rollout) == "generate"
+        group.release()
+        assert events == [*synced, "generate", *released] * (rollout + 1)
+        assert not closes
+    group.close()
+    # Slime's failure cleanup detaches the driver while preserving the session.
+    assert closes == [True]
 
 
 def session_actor(error: Exception | None = None) -> SimpleNamespace:
@@ -815,19 +824,3 @@ def test_the_session_passes_its_check_while_the_manager_and_the_owner_of_its_sta
     group = SlimeRolloutGroup(startup, colocated=True, router_url="http://router:3000")
     with nullcontext() if refusal is None else pytest.raises(RuntimeError, match=refusal):
         group.check_health(30.0)
-
-
-@pytest.mark.integration
-def test_closing_the_rollout_group_detaches_the_driver_and_keeps_the_session() -> None:
-    closes: list[bool] = []
-    startup = SimpleNamespace(
-        manager=None,
-        placements={"actor": ("pg", [0, 1], [0, 1]), "critic": None, "rollout": ("pg", [0, 1], [0, 1])},
-        close=lambda *, failed: closes.append(failed),
-    )
-    group = SlimeRolloutGroup(startup, colocated=True, router_url="http://router:3000")
-    # The workers train on the session's GPUs.
-    assert group.placements["actor"] == GpuBundles("pg", [0, 1], [0, 1]) and group.placements["critic"] is None
-    group.close()
-    # Slime's failure cleanup detaches the driver; its success cleanup would dispose the session.
-    assert closes == [True]

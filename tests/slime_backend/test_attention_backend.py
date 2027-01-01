@@ -5,10 +5,10 @@ from __future__ import annotations
 import importlib.metadata
 from argparse import Namespace
 from enum import Enum
+from itertools import product
 
 import pytest
 
-from reef.train.slime_backend.reef_adapters.megatron import attention_backend
 from reef.train.slime_backend.reef_adapters.megatron.attention_backend import (
     installed_flash_attn_4_version,
     installed_flash_attn_version,
@@ -93,64 +93,47 @@ def test_incompatible_fa4_falls_back_once_but_never_changes_an_explicit_flash_re
 
 
 @pytest.mark.property
-@pytest.mark.parametrize(
-    ("backend", "environ", "flash_attention_version", "expected_backend", "expected_env_v4", "warns", "raises"),
-    [
-        ("auto", {}, None, "auto", "0", True, False),
-        ("flash", {}, None, "flash", "0", True, False),
-        (AttnBackend.auto, {}, None, AttnBackend.auto, "0", True, False),
-        (AttnBackend.flash, {}, 2, AttnBackend.flash, "0", True, False),
-        ("auto", {"NVTE_FLASH_ATTN_V4": "0"}, None, "auto", "0", False, False),
-        ("flash", {"NVTE_FLASH_ATTN_V4": "0"}, 2, "flash", "0", False, False),
-        ("unfused", {}, None, "unfused", None, False, False),
-        ("auto", {"NVTE_FLASH_ATTN_V4": "1"}, None, "unfused", "1", True, False),
-        ("flash", {"NVTE_FLASH_ATTN_V4": "1"}, None, "flash", "1", False, True),
-        ("auto", {"NVTE_FLASH_ATTN_V4": "invalid"}, None, "unfused", "invalid", True, False),
-        ("auto", {"NVTE_FLASH_ATTN_V2": "0"}, None, "unfused", None, True, False),
-        ("flash", {"NVTE_FLASH_ATTN_V2": "0"}, None, "flash", None, False, True),
-        ("auto", {}, 4, "unfused", None, True, False),
-        ("flash", {}, 4, "flash", None, False, True),
-        ("auto", {}, 3, "unfused", None, True, False),
-        ("auto", None, None, "unfused", None, True, False),
-        ("flash", None, None, "flash", None, False, True),
-    ],
-)
-def test_side_by_side_fa2_and_fa4_on_sm8x(
-    caplog: pytest.LogCaptureFixture,
-    backend: str | AttnBackend,
-    environ: dict[str, str] | None,
-    flash_attention_version: int | None,
-    expected_backend: str | AttnBackend,
-    expected_env_v4: str | None,
-    warns: bool,
-    raises: bool,
-) -> None:
-    args = Namespace(attention_backend=backend, flash_attention_version=flash_attention_version)
-    with caplog.at_level("WARNING", logger=attention_backend.__name__):
-        if raises:
-            with pytest.raises(RuntimeError, match="flash-attn-4"):
-                resolve_attention_backend_for_device(
-                    args,
-                    (8, 6),
-                    "2.7.4",
-                    flash_attn_4_version="4.0.0b19",
-                    environ=environ,
-                )
+@pytest.mark.parametrize("backend", ["auto", "flash", "unfused", AttnBackend.auto, AttnBackend.flash])
+def test_flash_attention_policy_is_stable_for_every_environment_and_pin(caplog, backend):
+    # Reject a forced flash backend only if Transformer Engine cannot select FA2.
+    name = backend.name if isinstance(backend, Enum) else backend
+    if name != "unfused":
+        args = Namespace(attention_backend=backend)
+        if name == "auto":
+            result = resolve_attention_backend_for_device(args, (8, 6), "2.7.4", flash_attn_4_version="4.0.0b19")
+            assert result == ("unfused" if isinstance(backend, str) else AttnBackend.unfused)
         else:
-            resolved = resolve_attention_backend_for_device(
-                args,
-                (8, 6),
-                "2.7.4",
-                flash_attn_4_version="4.0.0b19",
-                environ=environ,
-            )
-            assert resolved == expected_backend
-            assert type(resolved) is type(expected_backend)
-    assert args.attention_backend == expected_backend
-    assert type(args.attention_backend) is type(expected_backend)
-    if environ is not None:
-        assert environ.get("NVTE_FLASH_ATTN_V4") == expected_env_v4
-    assert bool(caplog.text) is warns
+            with pytest.raises(RuntimeError, match="flash-attn-4"):
+                resolve_attention_backend_for_device(args, (8, 6), "2.7.4", flash_attn_4_version="4.0.0b19")
+    for v2, v4, pin in product((None, "0", "1", "invalid"), (None, "0", "1", "invalid"), (None, 2, 3, 4)):
+        env = {"OTHER": "keep"}
+        if v2 is not None:
+            env["NVTE_FLASH_ATTN_V2"] = v2
+        if v4 is not None:
+            env["NVTE_FLASH_ATTN_V4"] = v4
+        original = env.copy()
+        args = Namespace(attention_backend=backend, flash_attention_version=pin)
+        fa2 = v2 in (None, "1") and v4 in (None, "0") and pin in (None, 2)
+        caplog.clear()
+        for attempt in range(2):
+            if not fa2 and name == "flash":
+                with pytest.raises(RuntimeError, match="flash-attn-4"):
+                    resolve_attention_backend_for_device(
+                        args, (8, 6), "2.7.4", flash_attn_4_version="4.0.0b19", environ=env
+                    )
+                assert args.attention_backend is backend
+            else:
+                result = resolve_attention_backend_for_device(
+                    args, (8, 6), "2.7.4", flash_attn_4_version="4.0.0b19", environ=env
+                )
+                expected = "unfused" if name == "auto" and not fa2 else name
+                assert result == (AttnBackend[expected] if isinstance(backend, Enum) else expected)
+                assert args.attention_backend == result
+            if fa2 and name != "unfused":
+                original["NVTE_FLASH_ATTN_V4"] = "0"
+            assert env == original
+            changed = (fa2 and name != "unfused" and v4 is None) or (not fa2 and name == "auto")
+            assert len(caplog.records) == int(changed), (v2, v4, pin, attempt)
 
 
 @pytest.mark.property
@@ -169,28 +152,14 @@ def test_side_by_side_fa2_and_fa4_untouched_on_sm90(caplog: pytest.LogCaptureFix
 
 
 @pytest.mark.property
-@pytest.mark.parametrize(
-    ("compute_capability", "expected_result", "sets_attribute", "warns"),
-    [
-        ((8, 6), "unfused", True, True),
-        ((9, 0), None, False, False),
-    ],
-)
-def test_missing_attention_backend_defaults_to_auto_on_sm8x_fa4(
-    caplog: pytest.LogCaptureFixture,
-    compute_capability: tuple[int, int],
-    expected_result: str | None,
-    sets_attribute: bool,
-    warns: bool,
-) -> None:
-    args = Namespace()
-    with caplog.at_level("WARNING", logger=attention_backend.__name__):
-        resolved = resolve_attention_backend_for_device(args, compute_capability, "4.0.0b19")
-    assert resolved == expected_result
-    assert ("attention_backend" in vars(args)) is sets_attribute
-    if sets_attribute:
-        assert args.attention_backend == "unfused"
-    assert bool(caplog.text) is warns
+def test_missing_attention_backend_defaults_to_auto_on_sm8x_fa4(caplog):
+    for major, minor in product(range(7, 13), range(10)):
+        args = Namespace()
+        caplog.clear()
+        result = resolve_attention_backend_for_device(args, (major, minor), "4.0.0b19")
+        assert result == ("unfused" if major == 8 else None)
+        assert vars(args) == ({"attention_backend": "unfused"} if major == 8 else {})
+        assert len(caplog.records) == int(major == 8)
 
 
 @pytest.mark.integration

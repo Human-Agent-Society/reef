@@ -722,26 +722,26 @@ def test_a_call_that_its_route_holds_ends_with_its_rollout_and_sends_nothing(end
 
 
 @pytest.mark.property
-@pytest.mark.parametrize(
-    ("status", "fallback"),
-    [(429, UpstreamLimit.RATE), (402, UpstreamLimit.PAYMENT), (401, UpstreamLimit.ACCESS), (403, None)],
-)
-def test_only_a_recognized_code_overrides_a_refusals_status(status, fallback) -> None:
-    for code, limit in (
-        ("rate_limit", UpstreamLimit.RATE),
-        ("payment_required", UpstreamLimit.PAYMENT),
-        ("access_denied", UpstreamLimit.ACCESS),
-    ):
-        assert refusal_limit(status, {"error": {"code": code}}) is limit, code
-    for body in (None, {"error": {"message": "Forbidden"}}, {"error": {"code": 402}}, {"error": {"code": "unknown"}}):
-        assert refusal_limit(status, body) is fallback, body
-
-
-@pytest.mark.property
-def test_an_error_code_alone_never_turns_an_answer_into_a_refusal() -> None:
-    for status in (200, 400, 404, 500, 502, 503):
-        for limit in UpstreamLimit:
-            assert refusal_limit(status, {"error": {"code": limit.value}}) is None, (status, limit)
+def test_only_refusal_statuses_consult_the_error_code() -> None:
+    fallback = {401: UpstreamLimit.ACCESS, 402: UpstreamLimit.PAYMENT, 403: None, 429: UpstreamLimit.RATE}
+    limits = {
+        "rate_limit": UpstreamLimit.RATE,
+        "payment_required": UpstreamLimit.PAYMENT,
+        "access_denied": UpstreamLimit.ACCESS,
+    }
+    assert set(limits.values()) == set(UpstreamLimit)
+    for status in range(100, 600):
+        for code, limit in limits.items():
+            expected = limit if status in fallback else None
+            assert refusal_limit(status, {"error": {"code": code}}) is expected, (status, code)
+        for body in (
+            None,
+            {"error": "bad"},
+            {"error": {"message": "Forbidden"}},
+            {"error": {"code": 402}},
+            {"error": {"code": "unknown"}},
+        ):
+            assert refusal_limit(status, body) is fallback.get(status), (status, body)
 
 
 @pytest.mark.integration

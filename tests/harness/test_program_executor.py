@@ -451,29 +451,37 @@ for port in ({allowed_port}, {blocked_port}):
     assert outcome.stdout.split() == expected
 
 
-@pytest.mark.integration
-def test_an_isolated_sandbox_runs_the_jail_under_pasta_with_every_forward_named(tmp_path) -> None:
-    executor = BwrapExecutor(network="isolated", forward_ports=(4123,))
-    argv = executor.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path / "workspace", env={})
-    separator = argv.index("--")
-    assert argv[:separator] == [
-        "pasta",
-        "--config-net",
-        "--no-map-gw",
-        "--quiet",
-        "-t",
-        "none",
-        "-u",
-        "none",
-        "-T",
-        "4123",
-        "-U",
-        "none",
-    ]
-    assert argv[separator + 1] == "bwrap" and "--unshare-net" not in argv
-    assert "--unshare-net" in BwrapExecutor().bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path, env={})
-    # A run's session adds its ports to the isolated network's; the default network already reaches the host.
-    session = executor.open_session(forward_ports=(4124,), timeout_s=60)
-    assert isinstance(session, BwrapExecutor) and session.forward_ports == (4123, 4124)
-    assert executor.open_session(forward_ports=(4123,), timeout_s=60) is executor
-    assert BwrapExecutor().open_session(forward_ports=(4124,), timeout_s=60) == BwrapExecutor()
+@pytest.mark.property
+def test_isolated_session_forwards_the_ordered_union_of_requested_ports(tmp_path) -> None:
+    from itertools import combinations
+
+    ports = (4123, 4124, 8123)
+    groups = [group for count in range(len(ports) + 1) for group in combinations(ports, count)]
+    for base in groups:
+        executor = BwrapExecutor(network="isolated", forward_ports=base)
+        for requested in groups:
+            expected = base + tuple(port for port in requested if port not in base)
+            session = executor.open_session(forward_ports=requested, timeout_s=60)
+            assert isinstance(session, BwrapExecutor) and session.forward_ports == expected
+            assert (session is executor) == (base == expected)
+            argv = session.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path / "workspace", env={})
+            separator = argv.index("--")
+            assert argv[:separator] == [
+                "pasta",
+                "--config-net",
+                "--no-map-gw",
+                "--quiet",
+                "-t",
+                "none",
+                "-u",
+                "none",
+                "-T",
+                ",".join(map(str, expected)) or "none",
+                "-U",
+                "none",
+            ]
+            assert argv[separator + 1] == "bwrap" and "--unshare-net" not in argv
+            assert executor.forward_ports == base
+    default = BwrapExecutor().open_session(forward_ports=ports, timeout_s=60)
+    assert default == BwrapExecutor()
+    assert "--unshare-net" in default.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path, env={})

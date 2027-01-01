@@ -25,6 +25,9 @@ def request(tmp_path: Path, source: str, **changes: object) -> ProcessRequest:
 @pytest.mark.integration
 def test_execution_keeps_output_exit_status_and_explicit_environment(tmp_path: Path) -> None:
     scope = ProcessScope()
+    with pytest.raises(FileNotFoundError):
+        scope.run(request(tmp_path, "pass", argv=(str(tmp_path / "absent"),)))
+    assert scope.pids() == ()
     result = scope.run(
         request(
             tmp_path,
@@ -131,16 +134,6 @@ def test_concurrent_spawn_and_close_cannot_lose_a_child(tmp_path: Path) -> None:
         assert scope.wait_closed(5)
         assert pending.result(timeout=5) in ("stopped", "refused")
     assert scope.pids() == ()
-
-
-@pytest.mark.integration
-def test_launch_failure_leaves_no_registered_process(tmp_path: Path) -> None:
-    scope = ProcessScope()
-    with pytest.raises(FileNotFoundError):
-        scope.run(request(tmp_path, "pass", argv=(str(tmp_path / "absent"),)))
-    assert scope.pids() == ()
-    scope.request_stop()
-    assert scope.wait_closed(0)
 
 
 @pytest.mark.property

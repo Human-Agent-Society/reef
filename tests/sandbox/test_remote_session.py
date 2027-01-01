@@ -283,13 +283,21 @@ def test_two_threads_can_close_a_session(monkeypatch, session: LocalSession) -> 
         assert go_on.wait(10)
 
     monkeypatch.setattr(session, "stop", stop)
-    closers = [threading.Thread(target=session.close) for _ in range(2)]
-    for closer in closers:
-        closer.start()
-    assert stopping.wait(10)
-    go_on.set()
-    for closer in closers:
-        closer.join(10)
+    contenders = threading.Barrier(4, timeout=10)
+
+    def close_together():
+        contenders.wait()
+        session.close()
+        return session.closed
+
+    with ThreadPoolExecutor(4) as pool:
+        closers = [pool.submit(close_together) for _ in range(4)]
+        try:
+            assert stopping.wait(10)
+            assert not any(closer.done() for closer in closers)
+        finally:
+            go_on.set()
+        assert all(closer.result(10) for closer in closers)
     session.close()
     assert stops == ["stop"] and session.closed
 

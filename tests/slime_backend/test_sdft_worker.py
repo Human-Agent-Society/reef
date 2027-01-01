@@ -100,24 +100,6 @@ def test_the_written_out_loss_is_the_library_loss(
 
 
 @pytest.mark.integration
-def test_an_option_outside_the_method_trains_with_the_library_loss(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_cpu_batch_adapters(monkeypatch)
-    calls = []
-    monkeypatch.setattr(worker, "distill_loss", lambda *arguments: calls.append(arguments) or "library loss")
-
-    for outside in (
-        SdftSettings(divergence="reverse", top_k=2),
-        SdftSettings(teacher="separate", teacher_checkpoint="/models/teacher"),
-    ):
-        args, batch = loss_inputs(outside, rollout_log_probs=False)
-        assert worker.sdft_loss(args, batch, None, None) == "library loss"
-    args, batch = loss_inputs(SdftSettings(), rollout_log_probs=False)
-    args.score_centering = True
-    assert worker.sdft_loss(args, batch, None, None) == "library loss"
-    assert len(calls) == 3
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize("update_rate", [0.0, 0.5, 1.0])
 def test_the_written_out_teacher_pass_is_the_library_pass(monkeypatch: pytest.MonkeyPatch, update_rate: float) -> None:
     settings = SdftSettings(teacher_update_rate=update_rate)

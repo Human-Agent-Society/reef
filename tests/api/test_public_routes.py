@@ -224,6 +224,9 @@ def test_a_route_target_names_a_scenario_and_an_owner_or_none() -> None:
 
 @pytest.mark.integration
 def test_add_public_route_registers_head_only_when_enabled() -> None:
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+
     app = web.Application()
 
     async def ok(request: web.Request) -> web.Response:
@@ -240,6 +243,19 @@ def test_add_public_route_registers_head_only_when_enabled() -> None:
     assert app[REGISTERED_ROUTES][without_head.resource] == {
         "GET": ROUTES["scenario_files.get_files"],
     }
+
+    async def request() -> None:
+        async with TestClient(TestServer(app)) as client:
+            for path, head_status in (
+                ("/reef/namespaces/team/data/abc/archive", 200),
+                ("/reef/scenarios/math/artifacts/abc/files", 405),
+            ):
+                response = await client.get(path)
+                assert response.status == 200 and await response.text() == "ok"
+                head = await client.head(path)
+                assert head.status == head_status and await head.read() == b""
+
+    asyncio.run(request())
 
 
 @pytest.mark.integration

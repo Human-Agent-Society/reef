@@ -31,6 +31,9 @@ def test_a_directory_keeps_a_source_by_its_digest_and_refuses_other_bytes(tmp_pa
     assert kept.contains(DIGEST) and kept.get(DIGEST) == SOURCE
     assert [path.name for path in (tmp_path / "sources").iterdir()] == [f"{DIGEST}.tar.gz"]
 
+    reopened = DirectorySources(tmp_path / "sources")
+    unpack_source(reopened.get(DIGEST), tmp_path / "after-restart")
+    assert (tmp_path / "after-restart/src/run.py").read_bytes() == b"print()"
     with pytest.raises(RecipeSourceError, match="another SHA-256"):
         kept.put(source_digest(b"other"), SOURCE)
     with pytest.raises(RecipeSourceError, match="64 lowercase hex"):

@@ -127,37 +127,26 @@ def build(tmp_path: Path, **overrides) -> Dispatcher:
     return build_dispatcher(service_settings(agent_record_dir=str(tmp_path / "agent-record"), **overrides), environ={})
 
 
-@pytest.mark.integration
-def test_service_config_preserves_inference_handler_config() -> None:
-    args = service_config_from_mapping({"reef": {}})
-    assert args.inference_handler_factory is None
-    assert args.inference_handler_config == {}
-    args = service_config_from_mapping(
-        {
-            "reef": {
-                "inference_handler_factory": "example:Factory",
-                "inference_handler_config": {"tool_call_parser": "qwen25"},
-            }
-        }
-    )
+@pytest.mark.property
+def test_loaded_service_config_keeps_handler_options_independent_of_port_interpolation(tmp_path) -> None:
+    from reef.config.loading import load_config
 
-    assert args.inference_handler_config == {"tool_call_parser": "qwen25"}
-
-
-@pytest.mark.integration
-def test_service_config_interpolates_settings() -> None:
-    args = service_config_from_mapping(
-        {
-            "reef": {
-                "port": 9000,
-                "inference_url": "http://127.0.0.1:${provider.port}",
-            },
-            "provider": {"port": 30000},
-        }
-    )
-
-    assert args.port == 9000
-    assert args.inference_url == "http://127.0.0.1:30000"
+    settings = tmp_path / "service.yaml"
+    for port in (1, 9000, 65535):
+        for provider_port in (80, 30000):
+            for parser in (None, "qwen25", "custom-parser"):
+                reef = {"port": port, "inference_url": "http://127.0.0.1:${provider.port}"}
+                if parser:
+                    reef.update(
+                        inference_handler_factory="example:Factory",
+                        inference_handler_config={"tool_call_parser": parser},
+                    )
+                settings.write_text(json.dumps({"reef": reef, "provider": {"port": provider_port}}))
+                args = service_config_from_mapping(load_config(settings))
+                assert args.port == port
+                assert args.inference_url == f"http://127.0.0.1:{provider_port}"
+                assert args.inference_handler_factory == ("example:Factory" if parser else None)
+                assert args.inference_handler_config == ({"tool_call_parser": parser} if parser else {})
 
 
 @pytest.mark.integration
@@ -415,16 +404,27 @@ def test_a_retired_service_token_is_never_ignored() -> None:
 
 
 @pytest.mark.integration
-def test_stack_service_env_names_the_config_and_interpolates_service_values(tmp_path: Path) -> None:
-    from reef.deploy.process import ProcessWorker as _Stack
+def test_stack_passes_interpolated_service_values_to_the_launched_process(tmp_path: Path) -> None:
+    from reef.deploy.process import ProcessWorker
 
-    config = {"reef": {"port": 8900}}
-    stack = _Stack(config, [{"name": "ray-head"}], tmp_path / "stack", 60, tmp_path / "serve.yaml")
-
-    env = stack._process_env({"name": "ray-head", "env": {"RAY_ADDRESS": "127.0.0.1:${reef.port}"}})
-
-    assert env["RAY_ADDRESS"] == "127.0.0.1:8900"
-    assert env["REEF_CONFIG"] == str(tmp_path / "serve.yaml")
+    config_path = tmp_path / "serve.yaml"
+    config_path.write_text("reef:\n  port: 8900\n")
+    child = (
+        "import json, os, sys; "
+        "print(json.dumps([os.environ['REEF_CONFIG'], os.environ['RAY_ADDRESS'], sys.argv[1]]))"
+    )
+    process = {
+        "name": "ray-head",
+        "env": {"RAY_ADDRESS": "127.0.0.1:${reef.port}"},
+        "command": [sys.executable, "-S", "-c", child, "${reef.port}"],
+    }
+    stack = ProcessWorker({"reef": {"port": 8900}}, [process], tmp_path, 60, config_path)
+    try:
+        stack.start()
+        assert stack._procs["ray-head"].wait(timeout=10) == 0
+    finally:
+        stack.shutdown(grace=5)
+    assert json.loads((tmp_path / "ray-head.log").read_text()) == [str(config_path), "127.0.0.1:8900", "8900"]
 
 
 @pytest.mark.integration

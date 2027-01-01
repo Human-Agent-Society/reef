@@ -60,7 +60,7 @@ class FakeDocker(DockerComposeRuntime):
     """The real runtime over an in-memory Docker: ``run`` answers CLI commands without starting any.
 
     ``containers`` maps container IDs to Compose services and ``networks`` holds network IDs, all labeled
-    as ``ownership``'s; ``foreign`` and ``paused`` change what container inspection reports, and
+    as ``ownership``'s; ``foreign`` changes what container inspection reports, and
     ``image_labels`` is the image inspection output. ``container rm`` and ``network rm`` delete the resource
     they name; they and every other command without an answer here return empty output. ``commands`` logs
     every CLI command in order.
@@ -73,7 +73,6 @@ class FakeDocker(DockerComposeRuntime):
         self.containers: dict[str, str] = {"student-router": "semantic-router"}
         self.networks = {"routing-network"}
         self.foreign = False
-        self.paused = False
         self.image_labels = json.dumps({"org.opencontainers.image.revision": SEMANTIC_ROUTER_REVISION})
 
     def run(self, arguments: Sequence[str], timeout_seconds: float = 5, *, mutation: bool = False) -> str:
@@ -94,7 +93,7 @@ class FakeDocker(DockerComposeRuntime):
                     {
                         "Id": resource_id,
                         "Config": {"Labels": labels},
-                        "State": {"Running": True, "Paused": self.paused, "Health": {"Status": "healthy"}},
+                        "State": {"Running": True, "Paused": False, "Health": {"Status": "healthy"}},
                     }
                 )
             return json.dumps(records)
@@ -171,6 +170,11 @@ def test_cleanup_validates_before_any_mutation_and_is_idempotent(ownership: Depl
         runtime.remove(ownership, 0.1)
     assert not any(command[0] in ("stop", "unpause") or "rm" in command for command in runtime.commands)
     runtime.foreign = False
+    runtime.containers["ingress"] = "envoy"
+    with pytest.raises(ContainerCommandError, match="unexpected managed routing container"):
+        runtime.remove(ownership, 0.1)
+    assert not any(command[0] in ("stop", "unpause") or "rm" in command for command in runtime.commands)
+    del runtime.containers["ingress"]
     runtime.remove(ownership, 0.1)
     runtime.remove(ownership, 0.1)
     removals = [command for command in runtime.commands if command[:2] == ["container", "rm"]]
@@ -180,71 +184,41 @@ def test_cleanup_validates_before_any_mutation_and_is_idempotent(ownership: Depl
     assert all("down" not in command and command[:1] != ["volume"] for command in runtime.commands)
 
 
-@pytest.mark.integration
-def test_a_second_container_in_the_owned_group_is_refused(ownership: DeploymentOwnership) -> None:
-    runtime = FakeDocker(ownership)
-    runtime.containers["ingress"] = "envoy"
-    with pytest.raises(ContainerCommandError, match="unexpected managed routing container"):
-        runtime.inspect(ownership)
+@pytest.mark.property
+def test_cleanup_uses_the_fresh_container_state_and_is_idempotent(ownership: DeploymentOwnership) -> None:
+    class ChangingDocker(FakeDocker):
+        def __init__(self, initial, current):
+            super().__init__(ownership)
+            self.states = iter((initial, current))
+            self.mutations = []
 
+        def run(self, arguments: Sequence[str], timeout_seconds: float = 5, *, mutation: bool = False) -> str:
+            if mutation:
+                self.mutations.append(list(arguments))
+            reply = super().run(arguments, timeout_seconds, mutation=mutation)
+            if arguments[:2] != ["container", "inspect"]:
+                return reply
+            (record,) = json.loads(reply)
+            state = next(self.states)
+            record["State"].update(Running=state != "stopped", Paused=state == "paused")
+            return json.dumps([record])
 
-@pytest.mark.integration
-def test_paused_owned_containers_unpause_before_stop(ownership: DeploymentOwnership) -> None:
-    runtime = FakeDocker(ownership)
-    runtime.paused = True
-    runtime.remove(ownership, 1)
-    mutation_commands = [command for command in runtime.commands if command[0] in ("unpause", "stop")]
-    assert [command[0] for command in mutation_commands] == ["unpause", "stop"]
-
-
-@pytest.mark.integration
-def test_remove_unpauses_container_paused_after_initial_inspect(ownership: DeploymentOwnership) -> None:
-    runtime = FakeDocker(ownership)
-    inspections = iter(
-        [
-            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", False),), ()),
-            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", True),), ()),
-            ContainerInventory((), ()),
-            ContainerInventory((), ()),
+    for initial, current in product(("running", "paused", "stopped"), repeat=2):
+        runtime = ChangingDocker(initial, current)
+        runtime.remove(ownership, 0.6)
+        runtime.remove(ownership, 0.6)
+        expected = []
+        if current == "paused":
+            expected.append(["unpause", "student-router"])
+        if current != "stopped":
+            expected.append(["stop", "--time", "1", "student-router"])
+        assert runtime.mutations == [
+            *expected,
+            ["container", "rm", "--force", "--volumes", "student-router"],
+            ["network", "rm", "routing-network"],
         ]
-    )
-    runtime.inspect = lambda _ownership: next(inspections)  # type: ignore[method-assign]
-    mutations: list[list[str]] = []
-    runtime.mutate = lambda args, _ownership, _timeout=5: mutations.append(list(args))  # type: ignore[method-assign]
-    runtime.remove(ownership, 1)
-    assert mutations == [
-        ["unpause", "student-router"],
-        ["stop", "--time", "1", "student-router"],
-        ["container", "rm", "--force", "--volumes", "student-router"],
-    ]
-
-
-@pytest.mark.integration
-def test_remove_skips_unpause_and_stop_when_reinspected_container_already_stopped(
-    ownership: DeploymentOwnership,
-) -> None:
-    runtime = FakeDocker(ownership)
-    inspections = iter(
-        [
-            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", True),), ()),
-            ContainerInventory((ContainerState("student-router", "semantic-router", False, "none", False),), ()),
-            ContainerInventory((), ()),
-            ContainerInventory((), ()),
-        ]
-    )
-    runtime.inspect = lambda _ownership: next(inspections)  # type: ignore[method-assign]
-    mutations: list[list[str]] = []
-    runtime.mutate = lambda args, _ownership, _timeout=5: mutations.append(list(args))  # type: ignore[method-assign]
-    runtime.remove(ownership, 1)
-    assert mutations == [["container", "rm", "--force", "--volumes", "student-router"]]
-
-
-@pytest.mark.integration
-def test_start_refuses_unreconciled_existing_resources(ownership: DeploymentOwnership) -> None:
-    runtime = FakeDocker(ownership)
-    with pytest.raises(ContainerCommandError, match="reconcile"):
-        runtime.start(ownership.configuration_directory / "compose.yaml", ownership, 5)
-    assert all(command[0] != "compose" for command in runtime.commands)
+        assert not runtime.networks and not runtime.containers
+        assert not runtime.mutation_pending(ownership)
 
 
 @pytest.mark.integration
@@ -264,52 +238,39 @@ def test_start_inspects_the_image_from_the_generated_compose(ownership: Deployme
         ),
     )
     runtime = FakeDocker(ownership)
-    runtime.containers.clear()
-    runtime.networks.clear()
+    with pytest.raises(ContainerCommandError, match="reconcile"):
+        runtime.start(output / "compose.yaml", ownership, 5)
+    assert all(command[0] != "compose" for command in runtime.commands)
+    runtime.remove(ownership, 1)
     runtime.start(output / "compose.yaml", ownership, 5)
     image = yaml.safe_load(manifest_path.read_text())["deployment"]["semantic_router_image"]
     assert ["image", "inspect", "--format", "{{json .Config.Labels}}", image] in runtime.commands
     assert any(command[0] == "compose" for command in runtime.commands)
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "labels",
-    [
-        {"org.opencontainers.image.revision": SEMANTIC_ROUTER_REVISION},
-        {},
-        {"org.opencontainers.image.revision": "f" * 40},
-        {"org.opencontainers.image.revision": SEMANTIC_ROUTER_REVISION[:12]},
-        {"org.opencontainers.image.revision": None},
-        None,
-        [],
-    ],
-)
-def test_start_checks_the_digest_image_revision_before_creating_resources(
-    ownership: DeploymentOwnership, labels: dict[str, str | None] | list[object] | None
-) -> None:
-    runtime = FakeDocker(ownership)
-    runtime.containers.clear()
-    runtime.networks.clear()
-    runtime.image_labels = json.dumps(labels)
+@pytest.mark.property
+def test_only_the_exact_digest_revision_can_create_compose_resources(ownership: DeploymentOwnership) -> None:
     image = "example/router@sha256:" + "a" * 64
     compose = ownership.configuration_directory / "compose.yaml"
     compose.write_text(yaml.safe_dump({"services": {"semantic-router": {"image": image}}}))
-    if labels == {"org.opencontainers.image.revision": SEMANTIC_ROUTER_REVISION}:
-        runtime.start(compose, ownership, 5)
-        create = next(command for command in runtime.commands if command[0] == "compose")
-        assert create[-5:] == ["up", "--detach", "--no-build", "--pull", "never"]
-        assert runtime.commands.index(create) > next(
-            index for index, command in enumerate(runtime.commands) if command[:2] == ["image", "inspect"]
-        )
-    else:
+    runtime = FakeDocker(ownership)
+    runtime.containers.clear()
+    runtime.networks.clear()
+    revision = SEMANTIC_ROUTER_REVISION
+    mismatches = [revision[:i] + ("0" if ch != "0" else "1") + revision[i + 1 :] for i, ch in enumerate(revision)]
+    invalid = [None, [], {}, {REVISION_LABEL: None}, *({REVISION_LABEL: v} for v in [revision[:12], *mismatches])]
+    for labels in invalid:
+        runtime.image_labels = json.dumps(labels)
         with pytest.raises(ContainerCommandError, match="revision") as error:
             runtime.start(compose, ownership, 5)
-        assert not error.value.outcome_unknown
-        assert not any(command[0] == "compose" for command in runtime.commands)
-    assert [command for command in runtime.commands if command[:2] == ["image", "inspect"]] == [
-        ["image", "inspect", "--format", "{{json .Config.Labels}}", image]
-    ]
+        assert not error.value.outcome_unknown and not runtime.mutation_pending(ownership)
+    assert not any(cmd[0] == "compose" for cmd in runtime.commands)
+    runtime.image_labels = json.dumps({REVISION_LABEL: revision})
+    runtime.start(compose, ownership, 5)
+    (create,) = [cmd for cmd in runtime.commands if cmd[0] == "compose"]
+    assert create[-5:] == ["up", "--detach", "--no-build", "--pull", "never"]
+    checks = [cmd for cmd in runtime.commands[: runtime.commands.index(create)] if cmd[:2] == ["image", "inspect"]]
+    assert checks == [["image", "inspect", "--format", "{{json .Config.Labels}}", image]] * (len(invalid) + 1)
     assert not runtime.mutation_pending(ownership)
 
 
@@ -819,9 +780,12 @@ def test_a_command_popen_refuses_closes_both_ends_of_its_owner_pipe(
 
 
 @pytest.mark.integration
-def test_an_empty_argument_after_the_executable_reaches_the_command() -> None:
-    output = DockerComposeRuntime(sys.executable).run(["-c", "import sys; print(sys.argv[1:])", ""])
-    assert output.strip() == "['']"
+def test_guarded_command_preserves_argument_boundaries_under_exact_json_round_trip() -> None:
+    values = ["", "two words", "κ", "--", "plain", ""]
+    output = DockerComposeRuntime(sys.executable).run(
+        ["-c", "import json,sys; print(json.dumps(sys.argv[1:]))", *values]
+    )
+    assert json.loads(output) == values
 
 
 @pytest.mark.integration
@@ -1099,7 +1063,7 @@ def test_invalid_inspect_responses_have_typed_sanitized_errors(
 
         def run(self, arguments: Sequence[str], timeout_seconds: float = 5, *, mutation: bool = False) -> str:
             encoded = super().run(arguments, timeout_seconds, mutation=mutation)
-            if arguments[:2] != ["container", "inspect"]:
+            if not malformed or arguments[:2] != ["container", "inspect"]:
                 return encoded
             if malformation == "bad-json":
                 return "secret-marker definitely not valid JSON"
@@ -1112,9 +1076,16 @@ def test_invalid_inspect_responses_have_typed_sanitized_errors(
                 records[0]["Config"] = "secret-marker"
             return json.dumps(records)
 
+    runtime = MalformedDocker(ownership)
+    malformed = True
     with pytest.raises(ContainerCommandError) as caught:
-        MalformedDocker(ownership).inspect(ownership)
+        runtime.remove(ownership, 1)
     assert "secret-marker" not in str(caught.value)
+    assert runtime.containers and runtime.networks and not runtime.mutation_pending(ownership)
+    assert all(command[1] in {"ls", "inspect"} for command in runtime.commands)
+    malformed = False
+    runtime.remove(ownership, 1)
+    assert not runtime.containers and not runtime.networks
 
 
 @pytest.mark.integration

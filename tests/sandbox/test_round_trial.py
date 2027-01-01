@@ -98,6 +98,9 @@ def test_a_round_gives_harbor_the_tokens_and_secrets_and_reads_the_decision(tmp_
     files = {"verifier/decision.json": DECISION, "artifacts/workspace/notes/idea.md": "lower the lr\n"}
     harbor, record_path = fake_harbor(tmp_path, result=trial_result(rewards={"reward": 0.7}), files=files)
 
+    with pytest.raises(ValueError, match=r"needs the secrets \['E2B_API_KEY'\]"):
+        run_round_trial(task, manifest, TOKENS, tmp_path / "jobs", harbor=harbor, timeout_seconds=30)
+    assert not record_path.exists()
     trial = run_round(tmp_path, harbor, task, manifest)
 
     record = json.loads(record_path.read_text())
@@ -146,15 +149,6 @@ def test_a_failed_src_is_the_round_error(tmp_path):
     harbor, _ = fake_harbor(tmp_path / "second", result=exited, files=files)
     trial = run_round(tmp_path / "second", harbor, task, manifest)
     assert trial.src_error == "src exited 2: KeyError: 'lr'"
-
-
-@pytest.mark.integration
-def test_a_round_refuses_wrong_secrets_before_launch(tmp_path):
-    task, manifest = round_task(tmp_path)
-    harbor, record = fake_harbor(tmp_path)
-    with pytest.raises(ValueError, match=r"needs the secrets \['E2B_API_KEY'\]"):
-        run_round_trial(task, manifest, TOKENS, tmp_path / "jobs", harbor=harbor, timeout_seconds=30)
-    assert not record.exists()
 
 
 @pytest.mark.integration

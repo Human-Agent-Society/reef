@@ -93,7 +93,12 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
         (DataStoreUnavailableError("no data store"), 503, "data_store_unavailable", False),
         (ScenarioDeletedError("scenario already deleted"), 409, "scenario_deleted", False),
         (ScenarioLimitReachedError("too many scenarios"), 409, "scenario_limit_reached", False),
-        (ScenarioCapacityFullError("loaded scenario capacity full"), 503, "scenario_capacity_full", True),
+        (
+            ScenarioCapacityFullError("loaded scenario capacity full", retry_after_seconds=17),
+            503,
+            "scenario_capacity_full",
+            True,
+        ),
         (SnapshotNotRestorableError("snapshot has no durable bytes"), 400, "snapshot_not_restorable", False),
         (CommitPendingError("a training result waits for its commit"), 409, "commit_pending", True),
         (
@@ -114,6 +119,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
         ),
         (ReefError("generic reef failure"), 400, "invalid_request", False),
         (ValueError("bad field"), 400, "invalid_request", False),
+        (MessageError("model must be a string", key="model"), 400, "invalid_request", False),
         (RequestStatusError("slow down", code="busy", status=429), 429, "busy", True),
         (RequestStatusError("refused", code="refused", status=400), 400, "refused", False),
         (UpstreamStatusError("not JSON", status=502, is_unusable_answer=True), 502, "upstream_error", False),
@@ -135,6 +141,10 @@ def test_domain_errors_reach_clients_with_their_status_code_and_retry_policy(err
             answer = web.Response(status=status, body=await service.read(), headers=service.headers)
             body = error_body(answer)["error"]
             assert (body["code"], body["retryable"], body["message"]) == (code, retryable, str(error))
+            if isinstance(error, MessageError):
+                assert body["details"] == {"key": "model"}
+            if isinstance(error, ScenarioCapacityFullError):
+                assert service.headers["Retry-After"] == "17"
             if isinstance(error, ReefError):
                 assert (error.code, error.retryable) == (code, retryable)
             assert model.content_type == "text/plain"
@@ -160,19 +170,6 @@ def error_body(answer: web.Response) -> dict:
     return body
 
 
-@pytest.mark.integration
-def test_the_details_carry_the_fields_of_the_failure() -> None:
-    too_large = RequestStatusError("too large", code="too_large", status=413, max_body_bytes=1024)
-    message = MessageError("model must be a string", key="model")
-    upstream = UpstreamStatusError("down", status=503)
-
-    assert [error_body(translate_error(error))["error"]["details"] for error in (too_large, message, upstream)] == [
-        {"max_body_bytes": 1024},
-        {"key": "model"},
-        {"upstream_status": 503},
-    ]
-
-
 @pytest.mark.property
 def test_error_classes_and_wire_bodies_require_the_same_machine_readable_fields() -> None:
     for code, retryable in [("Bad Code", False), ("Refused", False), ("", True), ("refused", "yes"), ("refused", 1)]:
@@ -183,15 +180,6 @@ def test_error_classes_and_wire_bodies_require_the_same_machine_readable_fields(
     for status in (399, 600, True, 400.0):
         with pytest.raises(ValueError):
             error_response(status, "refused", "refused", retryable=False)
-
-
-@pytest.mark.integration
-def test_scenario_capacity_keeps_its_retry_after_wait() -> None:
-    translated = translate_error(ScenarioCapacityFullError("loaded scenario capacity full", retry_after_seconds=17))
-
-    assert translated is not None and translated.status == 503
-    assert translated.headers["Retry-After"] == "17"
-    assert error_body(translated)["error"]["retryable"] is True
 
 
 @pytest.mark.property
@@ -235,17 +223,21 @@ def test_every_upstream_error_maps_to_the_same_status_on_model_and_service_route
 
 @pytest.mark.property
 @pytest.mark.parametrize("upstream_status", [402, 429])
-@pytest.mark.parametrize(("wait_seconds", "retry_after"), [(None, None), (0.0, "0"), (2.2, "3")])
-def test_an_upstream_refusal_keeps_its_retry_after_wait(
-    upstream_status: int, wait_seconds: float | None, retry_after: str | None
-) -> None:
-    error = UpstreamStatusError("slow down", status=upstream_status, retry_after_seconds=wait_seconds)
-
+def test_upstream_wait_rounds_up_without_losing_the_limit_or_code(upstream_status: int) -> None:
+    for tenths in range(101):
+        for limit in (None, UpstreamLimit.RATE):
+            error = UpstreamStatusError(
+                "slow down", status=upstream_status, retry_after_seconds=tenths / 10, limit=limit
+            )
+            for translated in (translate_error(error), translate_model_error(error)):
+                assert translated is not None and translated.status == upstream_status
+                assert translated.headers["Retry-After"] == str((tenths + 9) // 10)
+                if limit:
+                    assert json.loads(translated.text)["error"]["code"] == "rate_limit"
+    error = UpstreamStatusError("slow down", status=upstream_status)
     for translated in (translate_error(error), translate_model_error(error)):
-        assert translated is not None
-        assert translated.status == upstream_status
-        # Whole seconds, rounded up, so the caller never tries before the upstream's wait ends.
-        assert translated.headers.get("Retry-After") == retry_after
+        assert translated is not None and translated.status == upstream_status
+        assert "Retry-After" not in translated.headers
 
 
 @pytest.mark.integration
@@ -284,16 +276,6 @@ def test_a_refusal_that_names_a_limit_answers_with_its_code(
     assert refusal_limit(upstream_status, envelope) is limit
     assert envelope["error"]["code"] == code
     assert envelope["error"]["retryable"] == (limit is UpstreamLimit.RATE)
-
-
-@pytest.mark.integration
-def test_a_refusal_carries_both_its_limit_and_its_retry_after_wait() -> None:
-    error = UpstreamStatusError("slow down", status=429, retry_after_seconds=2.2, limit=UpstreamLimit.RATE)
-
-    for translated in (translate_error(error), translate_model_error(error)):
-        assert translated is not None
-        assert translated.headers.get("Retry-After") == "3"
-        assert json.loads(translated.text)["error"]["code"] == "rate_limit"
 
 
 @pytest.mark.integration
@@ -540,18 +522,19 @@ def test_every_error_of_a_control_or_data_route_is_the_json_error_body(tmp_path)
     }
 
 
-@pytest.mark.integration
-def test_a_queue_route_refusal_is_the_json_error_body() -> None:
-    answer = problem(409, "lease_lost", "the assignment is no longer current")
-
-    body = error_body(answer)
-    assert body["error"] == {
-        "code": "lease_lost",
-        "message": "the assignment is no longer current",
-        "retryable": False,
-        "details": {},
-    }
-    assert error_body(problem(503, "unavailable", "queue storage is unavailable"))["error"]["retryable"] is True
+@pytest.mark.property
+def test_only_unavailable_queue_errors_are_retryable() -> None:
+    for status in range(400, 600):
+        code = {409: "lease_lost", 503: "unavailable"}.get(status, "refused")
+        message = f"assignment {status} is no longer current"
+        answer = problem(status, code, message)
+        assert answer.status == status
+        assert error_body(answer)["error"] == {
+            "code": code,
+            "message": message,
+            "retryable": status == 503,
+            "details": {},
+        }
 
 
 @pytest.mark.integration

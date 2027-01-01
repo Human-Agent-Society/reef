@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from itertools import product
+
 import pytest
 
+from reef.core.evaluation.policy import ARTIFACT_KINDS
 from reef.storage.data.artifact_items import artifact_item
 from reef.storage.data.item_kinds import check_artifact_content
 
@@ -29,19 +32,35 @@ def test_the_item_of_a_scenarios_artifact_names_where_it_came_from_and_where_its
 
 
 @pytest.mark.property
-def test_an_artifact_items_content_is_checked() -> None:
-    uploaded = {"source_uri": "s3://bucket/u/", "kind": None, "component": None}
-    check_artifact_content(uploaded, made_by_scenario=False)
-    for content, made_by_scenario, reason in (
-        ({**uploaded, "extra": 1}, False, "holds exactly"),
-        ({**uploaded, "source_uri": None}, False, "names its source_uri"),
-        ({**uploaded, "component": "weights"}, False, "no component"),
-        ({**uploaded, "kind": "dataset"}, False, "content.kind"),
-        ({**uploaded, "kind": ""}, False, "non-empty string or null"),
-        (uploaded, True, "names its component"),
-    ):
-        with pytest.raises(ValueError, match=reason):
-            check_artifact_content(content, made_by_scenario=made_by_scenario)
+def test_the_origin_determines_the_legal_shapes_of_an_artifact_item() -> None:
+    for source, kind in product((None, "s3://bucket/u/"), (None, *ARTIFACT_KINDS)):
+        produced = artifact_item("coding", ROW, kind, source)
+        assert produced.content == {"source_uri": source, "kind": kind, "component": "weights"}
+        check_artifact_content(produced.content, made_by_scenario=True)
+        with pytest.raises(ValueError, match="no component"):
+            check_artifact_content(produced.content, made_by_scenario=False)
+
+        upload = {**produced.content, "component": None}
+        with pytest.raises(ValueError, match="names its component"):
+            check_artifact_content(upload, made_by_scenario=True)
+        if source is None:
+            with pytest.raises(ValueError, match="names its source_uri"):
+                check_artifact_content(upload, made_by_scenario=False)
+        else:
+            check_artifact_content(upload, made_by_scenario=False)
+
+        for content, origin in ((produced.content, True), (upload, False)):
+            for key in content:
+                missing = {k: v for k, v in content.items() if k != key}
+                with pytest.raises(ValueError, match="holds exactly"):
+                    check_artifact_content(missing, made_by_scenario=origin)
+                for invalid in ("", 0, False, []):
+                    with pytest.raises(ValueError, match="non-empty string or null"):
+                        check_artifact_content({**content, key: invalid}, made_by_scenario=origin)
+            with pytest.raises(ValueError, match="holds exactly"):
+                check_artifact_content({**content, "extra": 1}, made_by_scenario=origin)
+            with pytest.raises(ValueError, match=r"content\.kind"):
+                check_artifact_content({**content, "kind": "dataset"}, made_by_scenario=origin)
 
 
 def test_only_the_item_of_a_harness_tree_names_its_adapter() -> None:

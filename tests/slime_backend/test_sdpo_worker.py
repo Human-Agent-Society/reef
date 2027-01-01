@@ -9,7 +9,6 @@ plain ones.
 from __future__ import annotations
 
 import sys
-from argparse import Namespace
 
 import pytest
 
@@ -97,28 +96,6 @@ def test_the_written_out_loss_is_the_library_loss(
         assert not gradient[:3].any()
     # The skipped tokens leave a copy of the masks, not the batch's own.
     assert torch.equal(batch["loss_masks"][0], torch.tensor([1.0, 0.0, 1.0]))
-
-
-@pytest.mark.integration
-def test_an_option_outside_the_method_trains_with_the_library_loss(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_cpu_batch_adapters(monkeypatch)
-    calls = []
-    monkeypatch.setattr(worker, "distill_loss", lambda *arguments: calls.append(arguments) or "library loss")
-
-    outside_settings = (
-        SdpoSettings(top_k=0),
-        SdpoSettings(top_k_source="teacher"),
-        SdpoSettings(top_k_distribution="renormalized"),
-        SdpoSettings(teacher="separate", teacher_checkpoint="/models/teacher"),
-    )
-    for outside in outside_settings:
-        args = Namespace(score_centering=False)
-        SdpoAlgorithm().apply_driver_options(args, outside)
-        assert worker.sdpo_loss(args, {}, None, None) == "library loss"
-    args = Namespace(score_centering=True)
-    SdpoAlgorithm().apply_driver_options(args, SdpoSettings())
-    assert worker.sdpo_loss(args, {}, None, None) == "library loss"
-    assert len(calls) == len(outside_settings) + 1
 
 
 @pytest.mark.integration

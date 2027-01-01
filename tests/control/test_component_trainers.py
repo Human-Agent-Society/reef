@@ -1019,7 +1019,7 @@ def test_a_lone_trainer_names_no_component_on_record(tmp_path: Path, dispatchers
     assert "component" not in checkpoint
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_commit_record_carries_its_component() -> None:
     record = CommitRecord(
         scenario="agent",
@@ -1031,10 +1031,6 @@ def test_commit_record_carries_its_component() -> None:
         high_water_offset=2,
         component=HARNESS,
     )
-    encoded = record.to_dict()
-    assert encoded["component"] == HARNESS
-    assert CommitRecord.from_dict(encoded) == record
-    assert "component" not in CommitRecord.from_dict({**encoded, "component": None}).to_dict()
     start = CommitRecord(
         scenario="agent",
         commit_number=4,
@@ -1046,7 +1042,14 @@ def test_commit_record_carries_its_component() -> None:
         operation="train_from",
         component=HARNESS,
     )
-    assert CommitRecord.from_dict(start.to_dict()) == start
+    for component in (HARNESS, "weights", None):
+        for entry in (record, start):
+            tagged = replace(entry, component=component)
+            encoded = tagged.to_dict()
+            assert ("component" in encoded) == (component is not None)
+            assert encoded.get("component") == component
+            assert CommitRecord.from_dict(encoded) == tagged
+            assert "component" not in CommitRecord.from_dict({**encoded, "component": None}).to_dict()
     with pytest.raises(CommitHistoryError, match="operation 'activate' names a component"):
         replace(start, operation="activate")
 

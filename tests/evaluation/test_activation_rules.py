@@ -82,17 +82,17 @@ def test_the_evaluated_activation_needs_its_share_of_scored_rollouts() -> None:
 
 @pytest.mark.integration
 def test_an_activation_section_names_a_built_in_rule_or_a_plugin_class() -> None:
-    assert isinstance(build_activation_rule(activation_reference("never")), NeverActivate)
-    assert isinstance(build_activation_rule(activation_reference("always")), AlwaysActivate)
-    gated = build_activation_rule(activation_reference({"module": "evaluated", "config": {"min_mean_score": 0.8}}))
-    assert isinstance(gated, EvaluatedActivation) and (gated.min_mean_score, gated.min_scored_share) == (0.8, 0.0)
-    config = {"min_mean_score": 0.8, "min_scored_share": 0.9}
-    shared = build_activation_rule(activation_reference({"module": "evaluated", "config": config}))
-    assert isinstance(shared, EvaluatedActivation) and shared.min_scored_share == 0.9
-    custom = build_activation_rule(
-        activation_reference({"module": f"{PLUGIN}:ComponentRule", "config": {"component": "weights"}})
-    )
-    assert isinstance(custom, ComponentRule) and custom.activates(MadeArtifact("weights"))
+    for name, kind, activates in (("never", NeverActivate, False), ("always", AlwaysActivate, True)):
+        configured = build_activation_rule(activation_reference(name))
+        assert isinstance(configured, kind)
+        assert configured.activates(MadeArtifact("weights")) is activates
+    for selected in ("weights", "records"):
+        custom = build_activation_rule(
+            activation_reference({"module": f"{PLUGIN}:ComponentRule", "config": {"component": selected}})
+        )
+        assert isinstance(custom, ComponentRule)
+        for component in ("weights", "records"):
+            assert custom.activates(MadeArtifact(component)) == (component == selected)
 
 
 class OneArgumentRule(EvaluatedActivation):
@@ -109,13 +109,19 @@ def test_an_evaluated_rule_without_a_scored_share_keeps_its_one_argument_form() 
         activation_reference({"module": f"{__name__}:OneArgumentRule", "config": {"min_mean_score": 0.8}})
     )
     assert isinstance(custom, OneArgumentRule) and custom.min_mean_score == 0.8
-    # A scenario's rule with a share of 0 is stored without the key, as a rule that sets no share.
-    for config in ({"min_mean_score": 0.8}, {"min_mean_score": 0.8, "min_scored_share": 0}):
-        stored = activation_setting(scenario_activation_reference({"module": "evaluated", "config": config}))
-        assert stored == {"module": "evaluated", "config": {"min_mean_score": 0.8}}
-    shared = {"min_mean_score": 0.8, "min_scored_share": 0.5}
-    stored = activation_setting(scenario_activation_reference({"module": "evaluated", "config": shared}))
-    assert stored == {"module": "evaluated", "config": shared}
+    # Persisted zero shares are omitted so one-argument plugins can still load.
+    for mean in (0.0, 0.5, 0.8, 1.0):
+        for share in (None, 0, 0.5, 0.9, 1.0):
+            config = {"min_mean_score": mean}
+            if share is not None:
+                config["min_scored_share"] = share
+            stored = activation_setting(scenario_activation_reference({"module": "evaluated", "config": config}))
+            assert stored == {"module": "evaluated", "config": config if share else {"min_mean_score": mean}}
+            rule = build_activation_rule(activation_reference(stored))
+            assert isinstance(rule, EvaluatedActivation)
+            assert (rule.min_mean_score, rule.min_scored_share) == (mean, share or 0.0)
+            for value in (0.0, 0.5, 0.8, 1.0):
+                assert rule.activates_evaluated("a1", evaluation(value)) == (value >= mean)
 
 
 @pytest.mark.integration

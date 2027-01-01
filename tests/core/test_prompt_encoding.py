@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import random
 import threading
@@ -129,9 +130,15 @@ def test_a_text_has_the_ids_of_its_full_encode_when_its_parts_are_new_or_cached(
 @pytest.mark.parametrize(
     "tokenizer",
     [
-        pytest.param(lambda: trained(tokens=(AddedToken("<a>", normalized=False, lstrip=True),)), id="lstrip"),
-        pytest.param(lambda: trained(tokens=(AddedToken("<a>", normalized=False, rstrip=True),)), id="rstrip"),
-        pytest.param(lambda: trained(tokens=(AddedToken("<a>", normalized=False, single_word=True),)), id="word"),
+        *(
+            pytest.param(
+                lambda flags=flags: trained(tokens=(AddedToken("<a>", normalized=False, **flags),)),
+                id="-".join(flags),
+            )
+            for size in (1, 2, 3)
+            for names in itertools.combinations(("lstrip", "rstrip", "single_word"), size)
+            for flags in [dict.fromkeys(names, True)]
+        ),
         pytest.param(lambda: Tokenizer(models.BPE()), id="no-added-token"),
         pytest.param(
             lambda: trained(pre_tokenizer=pre_tokenizers.Metaspace(prepend_scheme="first")), id="prefix-of-the-prompt"
@@ -147,7 +154,9 @@ def test_a_text_has_the_ids_of_its_full_encode_when_its_parts_are_new_or_cached(
     ],
 )
 def test_a_pipeline_whose_parts_can_have_other_ids_gets_no_encoder(tokenizer) -> None:
-    assert pipeline_encoder(tokenizer()) is None
+    original = tokenizer()
+    assert pipeline_encoder(original) is None
+    assert pipeline_encoder(Tokenizer.from_str(original.to_str())) is None
 
 
 def test_an_encoder_cuts_at_the_added_tokens_of_its_tokenizer_with_normalized_false() -> None:
@@ -268,14 +277,21 @@ class RecordingBackend:
 
 
 def test_the_next_turn_encodes_only_its_new_text() -> None:
-    encoder = pipeline_encoder(PIPELINES["qwen"]())
+    tokenizer = PIPELINES["qwen"]()
+    encoder = pipeline_encoder(Tokenizer.from_str(tokenizer.to_str()))
     encoder.backend = backend = RecordingBackend(encoder.backend)
     turn = "<|im_start|>user\nthe prompt<|im_end|>\n<|im_start|>assistant\n"
-    encoder.encode(turn)
+    assert encoder.encode(turn) == tokenizer.encode(turn, add_special_tokens=False).ids
     assert backend.encoded == ["", "user\nthe prompt", "\n", "assistant\n"]
-    backend.encoded.clear()
-    encoder.encode(turn + "the tokens<|im_end|>\n<|im_start|>user\nthe user<|im_end|>\n<|im_start|>assistant\n")
-    assert backend.encoded == ["assistant\nthe tokens", "user\nthe user"]
+    seen: set[int] = set()
+    for index in (0, 1, 0, 2, 1):
+        backend.encoded.clear()
+        reply, question = f"the tokens {index}", f"the user {index}"
+        turn += f"{reply}<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n"
+        assert encoder.encode(turn) == tokenizer.encode(turn, add_special_tokens=False).ids
+        new = [f"assistant\n{reply}", f"user\n{question}"]
+        assert backend.encoded == (new if index not in seen else [])
+        seen.add(index)
 
 
 def test_the_cache_stays_below_its_byte_bound_and_drops_the_text_that_was_used_least_recently(monkeypatch) -> None:

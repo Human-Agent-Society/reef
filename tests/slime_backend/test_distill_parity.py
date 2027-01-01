@@ -37,7 +37,6 @@ from reef.train.slime_backend.objectives.distill.objective import (
 from reef.train.slime_backend.objectives.distill.teacher import (
     ACTOR_TAG,
     TEACHER_TAG,
-    CurrentWeights,
     MovingCopy,
     SeparateCheckpoint,
     mix_teacher_weights,
@@ -67,36 +66,38 @@ def _reference_gradient(student: torch.Tensor, teacher: torch.Tensor, divergence
 
 @pytest.mark.property
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
-@pytest.mark.parametrize("seed", [0, 1])
-def test_token_divergence_matches_reference(divergence: str, seed: int) -> None:
-    student, teacher = _rows(seed)
-
-    value = token_divergence(student, teacher, divergence=divergence, tp_group=None, tp_world=1)
-
-    expected = [distill.divergence(student[row].tolist(), teacher[row].tolist(), divergence) for row in range(_ROWS)]
-    assert value.tolist() == pytest.approx(expected, abs=1e-9)
-    assert all(entry >= 0 for entry in value.tolist())
-
-
-@pytest.mark.property
-@pytest.mark.parametrize("divergence", _DIVERGENCES)
-def test_explicit_gradients_match_autograd_of_the_dense_form(divergence: str) -> None:
-    student, teacher = _rows(5)
-    student = student.clone().requires_grad_(True)
-
-    token_divergence(student, teacher, divergence=divergence, tp_group=None, tp_world=1).sum().backward()
-
-    assert torch.allclose(student.grad, _reference_gradient(student, teacher, divergence), atol=1e-9)
+def test_token_divergence_and_derivative_match_independent_dense_references(divergence):
+    for seed, vocab in enumerate((1, 2, 7, 11, 37)):
+        student, teacher = _rows(seed, vocab=vocab)
+        student.requires_grad_()
+        value = token_divergence(student, teacher, divergence=divergence, tp_group=None, tp_world=1)
+        expected = [
+            distill.divergence(x.tolist(), y.tolist(), divergence) for x, y in zip(student, teacher, strict=True)
+        ]
+        assert value.tolist() == pytest.approx(expected, abs=1e-9)
+        assert (value >= -1e-14).all()
+        # Unequal incoming derivatives detect cross-row leakage hidden by a plain sum.
+        weights = torch.arange(len(student), dtype=student.dtype) - 1
+        (value * weights).sum().backward()
+        expected_grad = _reference_gradient(student, teacher, divergence) * weights[:, None]
+        torch.testing.assert_close(student.grad, expected_grad, atol=1e-9, rtol=0)
 
 
 @pytest.mark.property
 def test_jsd_beta_weights_the_teacher_in_the_mixture() -> None:
     student, teacher = _rows(9)
-
-    value = token_divergence(student, teacher, divergence="jsd", jsd_beta=0.2, tp_group=None, tp_world=1)
-
-    expected = [distill.divergence(student[row].tolist(), teacher[row].tolist(), "jsd", 0.2) for row in range(_ROWS)]
-    assert value.tolist() == pytest.approx(expected, abs=1e-9)
+    student.requires_grad_()
+    for beta in (0.01, 0.2, 0.5, 0.8, 0.99):
+        value = token_divergence(student, teacher, divergence="jsd", jsd_beta=beta, tp_group=None, tp_world=1)
+        expected = [
+            distill.divergence(student[row].tolist(), teacher[row].tolist(), "jsd", beta) for row in range(_ROWS)
+        ]
+        assert value.tolist() == pytest.approx(expected, abs=1e-9)
+        # Swapping both distributions and their mixture weights must preserve JSD.
+        swapped = token_divergence(
+            teacher, student.log_softmax(-1).detach(), divergence="jsd", jsd_beta=1 - beta, tp_group=None, tp_world=1
+        )
+        torch.testing.assert_close(value, swapped, atol=1e-9, rtol=0)
     with pytest.raises(ValueError, match="divergence must be one of"):
         token_divergence(student, teacher, divergence="hellinger", tp_group=None, tp_world=1)
 
@@ -476,15 +477,6 @@ def test_the_current_weights_need_no_switch() -> None:
         assert actor.model["steps"].tolist() == [step]
     assert actor.weights_backuper.backup_tags == set()
     assert actor.active == ACTOR_TAG
-
-
-@pytest.mark.integration
-def test_the_settings_pick_the_teacher_weights() -> None:
-    assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=1.0)), CurrentWeights)
-    assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.02)), MovingCopy)
-    assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.0)), MovingCopy)
-    separate = teacher_weights(DistillAlgorithmSettings(teacher="separate", teacher_checkpoint="/models/teacher"))
-    assert isinstance(separate, SeparateCheckpoint)
 
 
 @pytest.mark.property

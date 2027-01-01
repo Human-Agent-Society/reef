@@ -5,6 +5,7 @@ import builtins
 import inspect
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -14,15 +15,27 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.core.errors import ConfigError, DeployConfigError, RuntimeConfigError
 from reef.core.plugins import PluginConfigError
 from reef.protocol.base import ReefError
-from reef.protocol.records import RequestType
+from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import RecordStore
+from reef.storage.sql.data.store import SQLiteDataStore
 
 
-@pytest.mark.acceptance
-def test_the_record_types_keep_their_stored_values_and_the_record_store_is_an_interface() -> None:
-    assert [request_type.value for request_type in RequestType] == ["inference", "report"]
+@pytest.mark.integration
+def test_all_record_types_survive_storage_and_replay(tmp_path: Path) -> None:
     assert inspect.isabstract(RecordStore) and issubclass(ItemRecordStore, RecordStore)
+    with closing(LocalTaskFileStore(tmp_path)) as files, closing(SQLiteDataStore(None, files)) as data:
+        store = ItemRecordStore(data, "org", "math", data.scenario_generation("org", "math"))
+        for i, kind in enumerate(RequestType):
+            record = AgentRecord.create(
+                agent_record_id=str(i), scenario="math", request_type=kind, created_at=float(i + 1), payload={"i": i}
+            )
+            assert store.append_result(record).inserted
+            assert not store.append_result(record).inserted
+        records = store.replay("math")
+        assert [r.request_type.value for r in records] == ["inference", "report"]
+        assert [r.payload for r in records] == [{"i": 0}, {"i": 1}]
 
 
 @pytest.mark.acceptance
@@ -50,9 +63,9 @@ def test_every_exception_class_derives_from_reef_error_and_ends_in_error() -> No
     runtime_errors = {name for name in exception_classes if "RuntimeError" in ancestors(name)}
     assert {name for name in runtime_errors if "InternalError" not in ancestors(name)} == set()
 
-
-@pytest.mark.acceptance
-def test_every_configuration_error_is_a_config_error_and_a_value_error() -> None:
+    # Discover new configuration exceptions as well as the public classes imported here.
+    config_errors = {name for name in exception_classes if name.endswith("ConfigError")} - {"ConfigError"}
+    assert {name for name in config_errors if "ConfigError" not in ancestors(name)} == set()
     assert issubclass(ConfigError, ReefError) and issubclass(ConfigError, ValueError)
     for error_type in (DeployConfigError, RuntimeConfigError, RecipeConfigError, PluginConfigError):
         assert issubclass(error_type, ConfigError)

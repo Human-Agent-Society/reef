@@ -208,49 +208,54 @@ def test_resume_records_the_artifact_that_serves_now(tmp_path) -> None:
     ]
 
 
-@pytest.mark.integration
-def test_a_state_that_names_an_engine_load_id_is_refused(tmp_path) -> None:
+@pytest.mark.property
+def test_reopening_state_refuses_a_changed_identity_or_unknown_format(tmp_path) -> None:
     store = TTTDRunStateStore(tmp_path / "state.json", _identity())
-    store.save_committed(next_step=1, served_artifact_id="v1", archive={"steps": [0]})
-    state = json.loads(store.path.read_text(encoding="utf-8"))
-    state["format_version"] = 1
-    state["runtime_load_id"] = state.pop("served_artifact_id")
-    store.path.write_text(json.dumps(state), encoding="utf-8")
-
-    with pytest.raises(TTTDRunStateError, match="unsupported TTTD state format"):
-        store.load()
-
-
-@pytest.mark.integration
-def test_resume_fails_closed_when_reef_and_archive_steps_disagree(tmp_path) -> None:
-    store = TTTDRunStateStore(tmp_path / "state.json", _identity())
-    store.save_committed(next_step=1, served_artifact_id="v1", archive={"steps": [0]})
-    controller = TTTDRunController(
-        _Harness([]),
-        _StatusReader([_status(2, "v2")]),
-        store,
-        poll_interval_s=0.01,
-        sleep=lambda _seconds: None,
-    )
-
-    with pytest.raises(TTTDRunStateError, match="beyond PUCT step"):
-        controller.run(2)
+    for phase in ("pending", "committed"):
+        if phase == "pending":
+            store.save_pending(next_step=1, previous_served_artifact_id="v0", archive={"steps": [0]})
+        else:
+            store.save_committed(next_step=1, served_artifact_id="v1", archive={"steps": [0]})
+        saved = json.loads(store.path.read_text(encoding="utf-8"))
+        assert TTTDRunStateStore(store.path, _identity()).load() == saved
+        for field in saved["identity"]:
+            altered = dict(saved["identity"])
+            del altered[field]
+            store.path.write_text(json.dumps({**saved, "identity": altered}), encoding="utf-8")
+            with pytest.raises(TTTDRunStateError, match="identity does not match"):
+                TTTDRunStateStore(store.path, _identity()).load()
+        for version in (1, saved["format_version"] + 1):
+            state = {**saved, "format_version": version}
+            if phase == "committed" and version == 1:
+                state["runtime_load_id"] = state.pop("served_artifact_id")
+            store.path.write_text(json.dumps(state), encoding="utf-8")
+            with pytest.raises(TTTDRunStateError, match="unsupported TTTD state format"):
+                store.load()
 
 
-@pytest.mark.integration
-def test_controller_fails_when_the_steps_training_job_failed(tmp_path) -> None:
-    store = TTTDRunStateStore(tmp_path / "state.json", _identity())
-    store.save_pending(next_step=1, previous_served_artifact_id="v0", archive={"steps": [0]})
-    controller = TTTDRunController(
-        _Harness([]),
-        _StatusReader([_status(1, "v0", failed_job_error="RuntimeError: out of memory")]),
-        store,
-        poll_interval_s=0.01,
-        sleep=lambda _seconds: None,
-    )
-
-    with pytest.raises(TTTDRunStateError, match="step 0 failed: RuntimeError: out of memory"):
-        controller.run(1)
+@pytest.mark.property
+def test_restart_refuses_newer_or_failed_training_without_advancing_the_archive(tmp_path) -> None:
+    for step in range(1, 5):
+        archive = {"steps": list(range(step))}
+        for pending in (True, False):
+            store = TTTDRunStateStore(tmp_path / "state.json", _identity())
+            if pending:
+                store.save_pending(next_step=step, previous_served_artifact_id=f"v{step-1}", archive=archive)
+            else:
+                store.save_committed(next_step=step, served_artifact_id=f"v{step}", archive=archive)
+            before = store.path.read_bytes()
+            for gap in (0, 1, 2):
+                error = "RuntimeError: out of memory" if gap == 0 else None
+                status = _status(step + gap, f"v{step + gap}", failed_job_error=error)
+                events = []
+                controller = TTTDRunController(
+                    _Harness(events), _StatusReader([status]), store, poll_interval_s=0.01, sleep=lambda _seconds: None
+                )
+                reason = f"step {step - 1} failed: {error}" if error else "beyond PUCT step"
+                with pytest.raises(TTTDRunStateError, match=reason):
+                    controller.run(step + 1)
+                assert events == []
+                assert store.path.read_bytes() == before
 
 
 @pytest.mark.integration

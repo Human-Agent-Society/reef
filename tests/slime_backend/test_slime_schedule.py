@@ -84,6 +84,14 @@ def test_cumulative_rollout_offsets_preserve_every_checkpoint_slice(packing, rem
             assert sliced == slime_payload_steps(payload, first, last)
             assert sliced["rollout_ids"][0] == 0
             assert sliced["rollout_ids"][-1] + 1 == sum(layout.step_sizes[first:last])
+            # Build a reference by selecting rows by rollout ownership, without calling the slicing code.
+            positions = [
+                i for i, rollout in enumerate(layout.rollout_ids) if offsets[first] <= rollout < offsets[last]
+            ]
+            assert sliced["samples"] == [layout.row_indices[i] for i in positions]
+            assert sliced["advantages"] == [layout.row_indices[i] / 2 for i in positions]
+            assert sliced["rollout_ids"] == [layout.rollout_ids[i] - offsets[first] for i in positions]
+            assert sliced["external_step_sizes"] == list(layout.step_sizes[first:last])
 
 
 @pytest.mark.property

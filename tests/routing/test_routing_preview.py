@@ -208,21 +208,40 @@ def select_once(
 
 
 @pytest.mark.integration
-def test_default_and_keyword_selections_become_routing_decisions_for_the_scenarios_targets() -> None:
-    cases = [
-        ("chat-opd", "default", "chat-student", "static", "default"),
-        ("chat-opd", "teacher_requested", "shared-teacher", "single", "rule"),
-        ("base-opd", "default", "base-student", "single", "default"),
-        ("base-opd", "escalate_base", "shared-teacher", "static", "rule"),
-    ]
-    for scenario, rule, target, method, reason in cases:
-        result, requests = select_once(
-            json_reply(selection_reply(scenario, rule, target, method=method)), None, scenario
-        )
-        assert result == RoutingDecision(
-            SNAPSHOT.targets[target], SNAPSHOT.version, scenario, "auto", reason, rule, ACTIVE
-        )
-        assert len(requests) == 1
+def test_one_preview_connection_selects_the_manifest_target_across_scenarios_and_diagnostics() -> None:
+    async def run():
+        async with fake_router(json_reply({})) as (router, url), started(url) as client:
+            sent = 0
+            for scenario, config in MANIFEST["scenarios"].items():
+                rules = {"default": config["default_target"], **{r["name"]: r["target"] for r in config["rules"]}}
+                for rule, target in rules.items():
+                    for method in ("static", "single"):
+                        reply = selection_reply(scenario, rule, target, method=method)
+                        if method == "single":
+                            reply.update(
+                                decision_error="",
+                                signal_errors={},
+                                signal_error_matches={},
+                                applied_unknown_policies=None,
+                            )
+                        router.reply = json_reply(reply)
+                        decision = await client.select(
+                            ROUTING, SNAPSHOT.scenarios[scenario], request_payload(str(sent))
+                        )
+                        assert decision == RoutingDecision(
+                            SNAPSHOT.targets[target],
+                            SNAPSHOT.version,
+                            scenario,
+                            "auto",
+                            "default" if rule == "default" else "rule",
+                            rule,
+                            ACTIVE,
+                        )
+                        sent += 1
+                        assert len(router.requests) == sent
+                        assert router.requests[-1][4] == router.requests[0][4]
+
+    asyncio.run(run())
 
 
 @pytest.mark.integration
@@ -273,19 +292,6 @@ def test_the_request_holds_only_the_entrypoint_messages_and_selection_credential
     everything = json.dumps(headers) + data.decode()
     assert PROVIDER_SECRET not in everything and CALLER_TOKEN not in everything
     assert "caller-identity" not in everything and "x-reef" not in everything.lower()
-
-
-@pytest.mark.integration
-def test_connections_are_reused_across_selections() -> None:
-    async def run() -> tuple[list[RoutingDecision], list[object]]:
-        reply = json_reply(selection_reply("chat-opd", "default", "chat-student"))
-        async with fake_router(reply) as (router, url), started(url) as client:
-            results = [await client.select(ROUTING, CHAT, request_payload(str(index))) for index in range(3)]
-            return results, [request[4] for request in router.requests]
-
-    results, peers = asyncio.run(run())
-    assert [result.rule_name for result in results] == ["default"] * 3
-    assert len(peers) == 3 and len(set(peers)) == 1
 
 
 @pytest.mark.integration
@@ -415,19 +421,22 @@ def test_any_foreign_or_incomplete_selection_is_refused(path: tuple[str, ...], v
 
 
 @pytest.mark.integration
-def test_empty_diagnostics_are_accepted() -> None:
-    reply = selection_reply("chat-opd", "default", "chat-student")
-    reply.update(decision_error="", signal_errors={}, signal_error_matches={}, applied_unknown_policies=None)
-    selection = routing_preview.checked_selection(ROUTING, CHAT, reply, [ACTIVE])
-    assert selection.target.target_id == "chat-student"
+def test_preview_requires_one_complete_runtime_hash_and_recovers_after_refusal() -> None:
+    async def run():
+        valid = selection_reply("chat-opd", "default", "chat-student")
+        async with fake_router(json_reply(valid)) as (router, url), started(url) as client:
+            altered = [(ACTIVE[:i] + "b" + ACTIVE[i + 1 :],) for i in range(len(ACTIVE))]
+            for hashes in ((), (ACTIVE, ACTIVE), (ACTIVE.upper(),), *altered):
+                router.reply = json_reply(valid, hashes=hashes)
+                with pytest.raises(RoutingRequestError) as error:
+                    await client.select(ROUTING, CHAT, request_payload())
+                assert error.value.code == "routing_selection"
+            router.reply = json_reply(valid)
+            selected = await client.select(ROUTING, CHAT, request_payload())
+            assert selected.target.target_id == "chat-student"
+            assert len(router.requests) == 4 + len(ACTIVE)
 
-
-@pytest.mark.integration
-@pytest.mark.parametrize("hashes", [(), ("b" * 64,), (ACTIVE, ACTIVE), ("A" * 64,)])
-def test_the_returned_runtime_header_must_be_exactly_the_expected_hash(hashes: tuple[str, ...]) -> None:
-    reply = json_reply(selection_reply("chat-opd", "default", "chat-student"), hashes=hashes)
-    result = select_once(reply)[0]
-    assert isinstance(result, RoutingRequestError) and result.code == "routing_selection"
+    asyncio.run(run())
 
 
 @pytest.mark.property
@@ -475,38 +484,50 @@ def test_a_reply_that_is_not_one_plain_json_object_is_refused(body: bytes, conte
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("status", "code", "expected_status", "expected_code"),
-    [
-        (412, "CONFIG_HASH_MISMATCH", 503, "routing_runtime_changed"),
-        (429, "OVERLOADED", 429, "routing_overloaded"),
-        (504, "REQUEST_TIMEOUT", 504, "routing_timeout"),
-        (400, "INVALID_INPUT", 400, "routing_input_rejected"),
-        (400, "INVALID_ROUTING_MODEL", 502, "routing_protocol"),
-        (400, "INVALID_CONFIG_HASH", 502, "routing_protocol"),
-        (413, "REQUEST_BODY_TOO_LARGE", 413, "routing_input_too_large"),
-        (401, "UNAUTHORIZED", 502, "routing_credentials"),
-        (403, "FORBIDDEN", 502, "routing_credentials"),
-        (412, "CONFIG_CHANGED", 502, "routing_protocol"),
-        (503, "SHUTTING_DOWN", 503, "routing_unavailable"),
-        (500, "INTERNAL", 502, "routing_protocol"),
-    ],
-)
-def test_router_errors_map_to_sanitized_reef_errors_after_one_attempt(
-    status: int, code: str, expected_status: int, expected_code: str
-) -> None:
-    result, requests = select_once(error_reply(status, code))
-    assert isinstance(result, RoutingRequestError)
-    assert (result.status, result.code) == (expected_status, expected_code)
-    assert "must not be relayed" not in str(result) and TOKEN not in str(result)
-    assert len(requests) == 1
+def test_http_errors_are_classified_once_by_status_and_recognized_code() -> None:
+    by_status = {
+        400: (502, "routing_protocol"),
+        401: (502, "routing_credentials"),
+        403: (502, "routing_credentials"),
+        412: (502, "routing_protocol"),
+        413: (413, "routing_input_too_large"),
+        429: (429, "routing_overloaded"),
+        500: (502, "routing_protocol"),
+        503: (503, "routing_unavailable"),
+        504: (504, "routing_timeout"),
+    }
+    by_pair = {
+        (400, "INVALID_INPUT"): (400, "routing_input_rejected"),
+        (412, "CONFIG_HASH_MISMATCH"): (503, "routing_runtime_changed"),
+    }
+    codes = (
+        "INVALID_INPUT",
+        "INVALID_ROUTING_MODEL",
+        "INVALID_CONFIG_HASH",
+        "CONFIG_HASH_MISMATCH",
+        "CONFIG_CHANGED",
+        "<script>" + TOKEN,
+    )
 
+    async def run():
+        async with fake_router(json_reply({})) as (router, url), started(url) as client:
+            sent = 0
+            for status, fallback in by_status.items():
+                for code in codes:
+                    router.reply = error_reply(status, code)
+                    with pytest.raises(RoutingRequestError) as error:
+                        await client.select(ROUTING, CHAT, request_payload())
+                    result = error.value
+                    assert (result.status, result.code) == by_pair.get((status, code), fallback)
+                    assert (
+                        "must not be relayed" not in str(result)
+                        and TOKEN not in str(result)
+                        and "script" not in str(result)
+                    )
+                    sent += 1
+                    assert len(router.requests) == sent
 
-@pytest.mark.integration
-def test_an_error_code_outside_the_routers_format_is_not_repeated() -> None:
-    result = select_once(error_reply(429, "<script>" + TOKEN))[0]
-    assert isinstance(result, RoutingRequestError) and result.code == "routing_overloaded"
-    assert "script" not in str(result) and TOKEN not in str(result)
+    asyncio.run(run())
 
 
 @pytest.mark.integration
@@ -775,39 +796,42 @@ def test_a_reply_beyond_its_limit_is_refused() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"model": "auto"},
-        {"model": "auto", "messages": []},
-        {"model": "auto", "messages": {"role": "user"}},
-        {"model": "auto", "messages": ["hello"]},
-        {"model": "auto", "messages": [{"content": "hello"}]},
-        {"model": "auto", "messages": [{"role": 1, "content": "hello"}]},
-        {"model": "auto", "messages": [{"role": "user", "content": "hello", "name": 7}]},
-        {"model": "auto", "messages": [{"role": "tool", "content": "x", "tool_call_id": ["c"]}]},
-        {"model": "auto", "messages": [{"role": "assistant", "content": None, "tool_calls": {"id": "c"}}]},
-        {"model": "auto", "messages": [{"role": "user", "content": float("nan")}]},
-        {"model": "auto", "messages": [{"role": "user", "content": [{1: "text"}]}]},
-        {"model": "auto", "messages": [{"role": "user", "content": ("a", "b")}]},
-        {"model": "auto", "messages": [{"role": "user", "content": "\ud800"}]},
-    ],
-)
-def test_unrepresentable_input_is_refused_before_the_network(payload: dict[str, object]) -> None:
-    result, requests = select_once(json_reply(selection_reply("chat-opd", "default", "chat-student")), payload)
-    assert isinstance(result, RoutingRequestError)
-    assert (result.status, result.code) == (400, "routing_input_unrepresentable")
-    assert requests == []
+def test_bad_message_at_any_position_never_leaves_the_client() -> None:
+    async def run():
+        async with (
+            fake_router(json_reply(selection_reply("chat-opd", "default", "chat-student"))) as (router, url),
+            started(url) as client,
+        ):
+            valid = [{"role": "user", "content": str(i)} for i in range(3)]
+            invalid = [
+                "hello",
+                {"content": "hello"},
+                {"role": 1, "content": "hello"},
+                {"role": "user", "content": "hello", "name": 7},
+                {"role": "tool", "content": "x", "tool_call_id": ["c"]},
+                {"role": "assistant", "content": None, "tool_calls": {"id": "c"}},
+            ]
+            deep = [0]
+            for _ in range(routing_preview.MAX_JSON_DEPTH):
+                deep = [deep]
+            invalid.extend(
+                {"role": "user", "content": value}
+                for value in (float("nan"), [{1: "text"}], ("a", "b"), "\ud800", deep)
+            )
+            payloads = [{"model": "auto"}, request_payload(messages=[]), request_payload(messages={"role": "user"})]
+            for bad in invalid:
+                payloads.append(request_payload(messages=[bad]))
+                for index in range(len(valid) + 1):
+                    payloads.append(request_payload(messages=[*valid[:index], bad, *valid[index:]]))
+            for payload in payloads:
+                with pytest.raises(RoutingRequestError) as error:
+                    await client.select(ROUTING, CHAT, payload)
+                assert (error.value.status, error.value.code) == (400, "routing_input_unrepresentable")
+            assert router.requests == []
+            decision = await client.select(ROUTING, CHAT, request_payload(messages=valid))
+            assert decision.target.target_id == "chat-student" and len(router.requests) == 1
 
-
-@pytest.mark.integration
-def test_deeply_nested_content_is_refused_before_the_network() -> None:
-    depth = routing_preview.MAX_JSON_DEPTH + 1
-    content = json.loads("[" * depth + '"x"' + "]" * depth)
-    payload = {"model": "auto", "messages": [{"role": "user", "content": content}]}
-    result, requests = select_once(json_reply({}), payload)
-    assert isinstance(result, RoutingRequestError) and result.code == "routing_input_unrepresentable"
-    assert requests == []
+    asyncio.run(run())
 
 
 @pytest.mark.integration

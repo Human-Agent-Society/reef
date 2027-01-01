@@ -338,10 +338,13 @@ def test_the_loss_refuses_a_batch_without_the_top_k_tensors(
 ) -> None:
     settings = OpenclawrlSettings(subset_mode=subset_mode, hint_selection=hint_selection, topk=TOP_K)
     args, batch = loss_inputs(settings, seed=3)
-    batch.pop(missing_key)
+    removed = batch.pop(missing_key)
 
     with pytest.raises(RuntimeError, match=message):
         worker.openclawrl_loss(args, batch, student_logits(3), torch.sum)
+    # Repair only the missing field and retry the same batch through the dense objective reference.
+    batch[missing_key] = removed
+    assert_expected_loss(worker, settings, args, batch, seed=3)
 
 
 @pytest.mark.integration

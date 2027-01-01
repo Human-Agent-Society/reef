@@ -34,7 +34,15 @@ def test_algorithm_trains_every_step_and_refuses_a_job_without_samples() -> None
     assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
     assert signal.metrics == {"steps": 3, "samples": 2}
     with pytest.raises(ValueError, match="SDPO requires a complete sampling step"):
-        algorithm.prepare_job(JobData("science:data:2"), {"steps": 3})
+        algorithm.prepare_job(JobData("science:data:2"), signal.next_algorithm_state)
+    for width in (1, 3, 5):
+        followup = JobData(
+            f"science:data:{width + 2}", tuple(recorded_trajectory(f"r{i}", call, 1.0) for i in range(width))
+        )
+        old = signal.next_algorithm_state
+        signal = algorithm.prepare_job(followup, old)
+        assert signal.next_algorithm_state == {"steps": old["steps"] + 1}
+        assert signal.metrics["samples"] == width and signal.advantages is None
 
 
 @pytest.mark.integration

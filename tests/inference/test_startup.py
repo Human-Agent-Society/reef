@@ -703,11 +703,15 @@ def test_a_stop_item_whose_stop_after_is_no_number_fails_before_it_stops_an_engi
     control.lifecycle.delete_scenario("math")
     routes = control.coordination.served_models
     routes.schedule_stop(ScheduledStop(served, 1.0), control_lease_number=control.lifecycle.publisher.lease_number)
-    payload = {"served": served.to_json(), "stop_after": True}
-    item = worker.queue.append(NewWork(SERVING_QUEUE, "stop:bad", "serving", STOP_SERVING_KIND, payload))
-    with pytest.raises(MessageError, match="stop_after must be a finite number"):
-        worker.run_item(item, threading.Event())
-    assert runtime.stops == []
+    pending = routes.due_stops(float("inf"))
+    assert pending
+    for index, value in enumerate((True, False, "1", None, [1], {"time": 1})):
+        payload = {"served": served.to_json(), "stop_after": value}
+        item = worker.queue.append(NewWork(SERVING_QUEUE, f"stop:bad-{index}", "serving", STOP_SERVING_KIND, payload))
+        with pytest.raises(MessageError, match="stop_after must be a finite number"):
+            worker.run_item(item, threading.Event())
+        assert runtime.stops == []
+        assert routes.due_stops(float("inf")) == pending
 
 
 @pytest.mark.integration
@@ -1085,40 +1089,42 @@ def test_a_proxy_routes_each_snapshot_without_weights_to_its_configured_model(tm
     artifact at the proxy's configured model. The proxy still binds no weights to any artifact."""
     runtime = InferenceProxyRuntime(base_url="http://provider.invalid", model_path="configured-model")
     live = LiveObjects(runtime=runtime)
-    with served_scenarios(tmp_path, live, "math", "code") as (coordination, storage, inference):
+    models = {"language": "provider/small"}
+    with served_scenarios(tmp_path, live, "math", "code", "language", models=models) as (
+        coordination,
+        storage,
+        inference,
+    ):
         selected = {
             scenario: coordination.serving_requests.current_request(scenario).payload["artifact_id"]
-            for scenario in ("math", "code")
+            for scenario in ("math", "code", "language")
         }
-        assert selected["math"] != selected["code"]
+        assert len(set(selected.values())) == 3
         for scenario, artifact_id in selected.items():
-            route = ServedArtifact(artifact_id, "http://provider.invalid", "configured-model")
+            assert coordination.serving_requests.current_request(scenario).payload.get("model") == models.get(scenario)
+            route = ServedArtifact(artifact_id, "http://provider.invalid", models.get(scenario, "configured-model"))
             published = coordination.served_models.read_scenario(scenario)
             assert published["active"] == route and set(published.values()) == {route}
             assert runtime.served_artifact(artifact_id, scenario) is None
         assert runtime.served_artifact("an-arbitrary-artifact", "math") is None
-        status, headers = chat(inference, "math")[:2]
-        assert (status, headers[ARTIFACT_HEADER]) == (200, selected["math"])
-        store = storage.open("math")
-        try:
-            [record] = store.records.replay("math")
-        finally:
-            store.close()
-        assert (record.agent_record_id, record.artifact_id) == (headers[RECORD_HEADER], selected["math"])
 
+        async def verify():
+            async with TestClient(TestServer(inference)) as client:
+                for scenario, artifact_id in selected.items():
+                    response = await client.post(
+                        "/v1/chat/completions", headers={"x-reef-scenario": scenario}, json=CHAT
+                    )
+                    await response.read()
+                    status, headers = response.status, response.headers
+                    assert (status, headers[ARTIFACT_HEADER]) == (200, artifact_id)
+                    store = storage.open(scenario)
+                    try:
+                        [record] = store.records.replay(scenario)
+                    finally:
+                        store.close()
+                    assert (record.agent_record_id, record.artifact_id) == (headers[RECORD_HEADER], artifact_id)
 
-@pytest.mark.integration
-def test_a_proxy_answers_a_scenario_with_the_model_that_the_scenario_names(tmp_path):
-    runtime = InferenceProxyRuntime(base_url="http://provider.invalid", model_path="configured-model")
-    live = LiveObjects(runtime=runtime)
-    models = {"math": "provider/small"}
-    with served_scenarios(tmp_path, live, "math", "code", models=models) as (coordination, _, inference):
-        for scenario, model in (("math", "provider/small"), ("code", "configured-model")):
-            request = coordination.serving_requests.current_request(scenario)
-            assert request.payload.get("model") == models.get(scenario)
-            route = coordination.served_models.read_scenario(scenario)["active"]
-            assert route == ServedArtifact(request.payload["artifact_id"], "http://provider.invalid", model)
-        assert chat(inference, "math")[0] == 200
+        asyncio.run(verify())
 
 
 @pytest.mark.integration
@@ -1828,24 +1834,6 @@ def test_lost_replica_registration_expires_at_the_existing_stop_deadline(startup
     assert not routes.has_requests(served)
 
 
-@pytest.mark.integration
-def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
-    control, worker, runtime, _ = startup
-    stop_all_serving(control, worker, runtime)
-    routes = control.coordination.served_models
-    withdrawn = control.coordination.serving_requests.current_request("math")
-    assert withdrawn.state == "finished" and not withdrawn.payload
-
-    control.serving.redeploy("math")
-    publish_loaded(control.lifecycle.publisher)
-    assert control.coordination.serving_requests.current_request("math").id == withdrawn.id
-    # The worker has no serving work, and the runtime activated only the first start.
-    assert not worker.run_once()
-    assert len(runtime.activated) == 1 and runtime.opens == 1
-    assert routes.read_scenario("math") == {}
-    assert control.settings.scenario_settings("math")["served"] == {"weights": {}}
-
-
 def deployment(tmp_path, runtime, backends=None):
     """Control and an inference worker on the record and coordination files of ``tmp_path``, as one start of the
     service has them. ``backends`` is the artifact store that a start before this one left."""
@@ -1874,6 +1862,14 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
     try:
         _, served = stop_all_serving(control, worker, runtime)
         withdrawn = control.coordination.serving_requests.current_request("math")
+        assert withdrawn.state == "finished" and not withdrawn.payload
+        control.serving.redeploy("math")
+        publish_loaded(control.lifecycle.publisher)
+        assert control.coordination.serving_requests.current_request("math").id == withdrawn.id
+        assert not worker.run_once()
+        assert len(runtime.activated) == 1 and runtime.opens == 1
+        assert control.coordination.served_models.read_scenario("math") == {}
+        assert control.settings.scenario_settings("math")["served"] == {"weights": {}}
     finally:
         worker.stop()
         control.close()

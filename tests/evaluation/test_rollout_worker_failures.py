@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -173,87 +174,44 @@ def test_auxiliary_calls_without_tools_do_not_mask_or_trigger_provider_refusal_f
     assert item.error == expected_error
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("turns", "refused", "expected_answered"),
-    [
-        # The agent sent each 429 again on its own, and a later main-loop call answered: 1 of 4, 4 of 9, 7 of 10.
-        ([(200, True), (429, True), (200, True), (200, True)], None, 3),
-        (
-            [
-                (429, True),
-                (429, True),
-                (200, True),
-                (200, True),
-                (429, True),
-                (200, True),
-                (429, True),
-                (200, True),
-                (200, True),
-            ],
-            None,
-            5,
-        ),
-        (
-            [
-                (429, True),
-                (429, True),
-                (429, True),
-                (429, True),
-                (429, True),
-                (429, True),
-                (200, True),
-                (200, True),
-                (429, True),
-                (200, True),
-            ],
-            None,
-            3,
-        ),
-        # A trailing 200 OK auxiliary call (no tools or empty tools list) does not clear a 402 on the main loop.
-        ([(402, True), (200, False)], (ModelCallRefusal(PAYMENT, 402, None), 1), 0),
-        ([(200, True), (402, True), (200, False)], (ModelCallRefusal(PAYMENT, 402, None), 1), 1),
-        ([(200, True), (402, True), (200, [])], (ModelCallRefusal(PAYMENT, 402, None), 1), 1),
-        # A refused auxiliary call does not fail a main loop that the provider answered.
-        ([(402, False), (200, True), (200, True)], None, 2),
-        # A 429 with no later main-loop answer counts, also after an auxiliary answer.
-        ([(200, True), (429, True)], (ModelCallRefusal(RATE, 429, None), 1), 1),
-        ([(429, True), (200, False)], (ModelCallRefusal(RATE, 429, None), 1), 0),
-        # An answer clears the 429s before it, but no payment refusal.
-        ([(402, True), (429, True), (200, True)], (ModelCallRefusal(PAYMENT, 402, None), 1), 1),
-        ([(429, True), (402, True), (429, True)], (ModelCallRefusal(RATE, 429, None), 3), 0),
-    ],
-)
-def test_rollout_calls_count_lasting_refusals_and_unanswered_rate_limits_and_ignore_auxiliary_calls(
-    turns, refused, expected_answered
-):
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
-    for index, (status, with_tools) in enumerate(turns):
-        calls.call_captured(timed_turn(status, 1000.0 + index, 0.2, with_tools=with_tools))
-    calls.close()
-    expected_refusal = None if refused is None else refused[0].reason(refused[1])
-    assert (calls.refusal(trial_failed=False), calls.answered) == (expected_refusal, expected_answered)
+@pytest.mark.property
+def test_rollout_refusals_depend_on_the_last_answer_and_the_tool_bearing_subsequence():
+    # Derive the count from the completed history independently of the observer's incremental counters.
+    def expected(turns, trial_failed):
+        main = [status for status, tools in turns if tools] or [status for status, _ in turns]
+        outstanding = [
+            status
+            for index, status in enumerate(main)
+            if status == 402 or (status == 429 and 200 not in main[index + 1 :])
+        ]
+        if trial_failed and not outstanding and turns[-1][0] in (402, 429):
+            outstanding = [turns[-1][0]]
+        reason = None
+        if outstanding:
+            last = outstanding[-1]
+            reason = ModelCallRefusal(PAYMENT if last == 402 else RATE, last, None).reason(len(outstanding))
+        return reason, main.count(200)
 
+    def check(turns):
+        endpoints = UnreachableEndpoints()
+        pending = PendingCalls()
+        calls = RolloutCalls(endpoints, rollout(), 1, pending)
+        try:
+            for index, (status, tools) in enumerate(turns):
+                calls.call_captured(timed_turn(status, 1000.0 + index, 0.2, with_tools=tools))
+        finally:
+            calls.close()
+        assert pending.wait_at_most(0, timeout_seconds=30)
+        assert len(endpoints.calls) == len(turns)
+        for failed in (False, True):
+            assert (calls.refusal(trial_failed=failed), calls.answered) == expected(turns, failed), (turns, failed)
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("turns", "refused"),
-    [
-        # A failed trial counts a refused last auxiliary call.
-        ([(200, True), (402, False)], (ModelCallRefusal(PAYMENT, 402, None), 1)),
-        ([(200, True), (429, False)], (ModelCallRefusal(RATE, 429, None), 1)),
-        # It does not count a refused auxiliary call that another call followed.
-        ([(402, False), (200, True), (429, False), (200, True)], None),
-        ([(402, False), (429, True), (200, True)], None),
-        ([(200, False), (200, True)], None),
-    ],
-)
-def test_a_failed_trial_counts_a_refused_last_call_when_no_tool_bearing_refusal_counts(turns, refused):
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
-    for index, (status, with_tools) in enumerate(turns):
-        calls.call_captured(timed_turn(status, 1000.0 + index, 0.2, with_tools=with_tools))
-    calls.close()
-    assert calls.refusal(trial_failed=True) == (None if refused is None else refused[0].reason(refused[1]))
+    for turns in product(product((200, 402, 429), (False, True)), repeat=3):
+        check(turns)
+    check([(200, True), (402, True), (200, [])])
+    check([(402, False), (200, True), (429, False), (200, True)])
+    for burst in (1, 4, 7):
+        check([(429, True)] * burst + [(200, True), (429, True), (200, True)])
 
 
 @pytest.mark.integration

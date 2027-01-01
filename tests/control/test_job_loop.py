@@ -393,7 +393,7 @@ def test_each_saved_checkpoint_is_published_and_the_next_job_continues_from_it(c
     assert component.jobs[-1].start == first.path
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_the_committed_state_round_trips_and_checks_its_values():
     state = JobLoopState("/s", (RunningJob("j", "/other", 2, "a1"), RunningJob("k", "/s")), 3, FINISHED)
     assert state.to_dict()["jobs"] == [
@@ -401,6 +401,16 @@ def test_the_committed_state_round_trips_and_checks_its_values():
         {"job_id": "k", "start": "/s", "checkpoints_handled": 0, "train_from": None},
     ]
     assert JobLoopState.from_dict(state.to_dict()) == state
+    for count in range(1, 6):
+        jobs = tuple(RunningJob(f"j{i}", f"/{i}", i, f"a{i}") for i in range(count))
+        saved = JobLoopState("/s", jobs, 3, FINISHED)
+        encoded = saved.to_dict()
+        assert JobLoopState.from_dict(encoded) == saved
+        for position in range(count):
+            malformed = saved.to_dict()
+            malformed["jobs"][position]["checkpoints_handled"] = -1
+            with pytest.raises(ValueError, match="checkpoints_handled"):
+                JobLoopState.from_dict(malformed)
     # A state that cannot be read is refused, not taken for an untrained scenario.
     for unreadable in ({}, {"start": "/s"}, {**state.to_dict(), "evaluations": []}, {**state.to_dict(), "job": None}):
         with pytest.raises(ValueError, match="keys"):
@@ -429,11 +439,15 @@ def test_the_committed_state_round_trips_and_checks_its_values():
         RunningJob("j", "/s", train_from="")
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_a_state_from_before_concurrent_jobs_reads_as_one_job_that_continues_the_start():
     older = {"start": "/s", "job": {"job_id": "j", "checkpoints_handled": 2}, "finished_jobs": 1}
     older["last_job"] = FINISHED.to_dict()
-    assert JobLoopState.from_dict(older) == JobLoopState("/s", (RunningJob("j", "/s", 2),), 1, FINISHED)
+    for count in range(6):
+        older["job"]["checkpoints_handled"] = count
+        restored = JobLoopState.from_dict(older)
+        assert restored == JobLoopState("/s", (RunningJob("j", "/s", count),), 1, FINISHED)
+        assert JobLoopState.from_dict(restored.to_dict()) == restored
     assert JobLoopState.from_dict({**older, "job": None}) == JobLoopState("/s", (), 1, FINISHED)
     with pytest.raises(ValueError, match="job_id and checkpoints_handled"):
         JobLoopState.from_dict({**older, "job": {"job_id": "j"}})

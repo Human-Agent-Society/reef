@@ -526,12 +526,22 @@ def test_a_worker_takes_the_oldest_item_it_accepts_and_finishes_it_under_its_lea
 
 
 @pytest.mark.integration
-def test_adding_is_idempotent_by_id_and_rejects_a_different_payload(open_coordination):
+def test_idempotent_replays_preserve_the_current_claim_and_terminal_result(open_coordination):
     queue = open_coordination().queue
-    first = queue.append(job("a"))
-    assert queue.append(job("a")) == first
-    with pytest.raises(WorkConflictError):
-        queue.append(NewWork("jobs", "a", "s", "training_job:tinker", {"input": "other"}))
+    work = job("a")
+
+    def check_replay(current):
+        assert queue.append(work) == current
+        with pytest.raises(WorkConflictError):
+            queue.append(dataclasses.replace(work, payload={"input": "other"}))
+        assert queue.read("jobs", "a") == current
+
+    check_replay(queue.append(work))
+    claim = queue.take("jobs", "w", [work.kind])
+    check_replay(claim)
+    finished = queue.finish("jobs", work.id, "w", {"value": 1}, claim=claim)
+    check_replay(finished)
+    assert queue.take("jobs", "w", [work.kind]) is None
 
 
 @pytest.mark.integration
@@ -778,14 +788,19 @@ def test_a_new_attempt_with_the_same_worker_id_fences_checkpoint_writes(open_coo
 
 
 @pytest.mark.integration
-def test_a_retryable_failure_requeues_until_the_attempts_run_out(open_coordination):
-    queue = open_coordination(max_attempts={"jobs": 2}).queue
-    queue.append(job("a"), now=0)
-    queue.take("jobs", "w", ["training_job:tinker"], now=0)
-    retried = queue.fail("jobs", "a", "w", "transient", retryable=True, now=1)
-    assert retried.state == "queued" and retried.error == "transient"
-    queue.take("jobs", "w", ["training_job:tinker"], now=2)
-    assert queue.fail("jobs", "a", "w", "transient", retryable=True, now=3).state == "failed"
+def test_retryable_failures_requeue_exactly_until_each_attempt_limit(open_coordination):
+    for limit in (1, 2, 4):
+        queue = open_coordination(max_attempts={"jobs": limit}).queue
+        work = job(f"job-{limit}")
+        queue.append(work, now=0)
+        for attempt in range(1, limit + 1):
+            worker = f"w-{attempt}"
+            claim = queue.take("jobs", worker, [work.kind], now=2 * attempt)
+            assert claim.id == work.id and claim.attempt_count == attempt
+            result = queue.fail("jobs", work.id, worker, "transient", retryable=True, now=2 * attempt + 1)
+            assert result.state == ("failed" if attempt == limit else "queued")
+            assert result.error == "transient"
+        assert queue.take("jobs", "late", [work.kind], now=1000) is None
 
 
 @pytest.mark.integration
@@ -937,21 +952,27 @@ class WaitingWorker(QueueWorker):
 
 
 @pytest.mark.integration
-def test_a_worker_runs_at_most_its_slots_of_items_at_once(tmp_path):
+@pytest.mark.parametrize("slots", [1, 2, 3, 5])
+def test_only_valid_slot_counts_start_workers_and_bound_the_number_of_in_flight_jobs(tmp_path, slots):
     with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
         queue = SQLWorkQueue(database, lease_seconds=10)
-        for item_id in "abcde":
+        ids = "abcde"
+        for item_id in ids:
             queue.append(job(item_id, serial_key=None))
-        worker = WaitingWorker(queue, slots=3)
+        for invalid in (0, True, 1.5, -slots):
+            with pytest.raises(ValueError, match="slots"):
+                WaitingWorker(queue, slots=invalid)
+        assert all(queue.read("jobs", key).state == "queued" for key in ids)
+        worker = WaitingWorker(queue, slots=slots)
         worker.start()
         try:
-            wait_until(lambda: len(worker.running) == 3)
-            assert [queue.read("jobs", item_id).state for item_id in "de"] == ["queued", "queued"]
+            wait_until(lambda: len(worker.running) == slots)
+            assert all(queue.read("jobs", key).state == "queued" for key in ids[slots:])
             worker.release.set()
-            wait_until(lambda: all(queue.read("jobs", item_id).state == "finished" for item_id in "abcde"))
+            wait_until(lambda: all(queue.read("jobs", key).state == "finished" for key in ids))
         finally:
             worker.stop()
-        assert worker.most_running == 3
+        assert worker.most_running == slots
 
 
 @pytest.mark.integration
@@ -1071,13 +1092,6 @@ def test_the_wait_for_capacity_of_an_item_grows_across_workers_and_restarts(monk
         item = queue.read("jobs", "a")
         assert item.available_at == clock["wall"] + 60
         assert (item.attempt_count, item.stopped_attempt_count, item.deferred_attempt_count) == (3, 3, 2)
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("slots", [0, True, 1.5])
-def test_a_worker_needs_a_positive_integer_of_slots(slots):
-    with closing(SQLiteCoordinationDatabase(None)) as database, pytest.raises(ValueError, match="slots"):
-        WaitingWorker(SQLWorkQueue(database, lease_seconds=10), slots=slots)
 
 
 @pytest.mark.integration

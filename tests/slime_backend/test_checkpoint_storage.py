@@ -238,59 +238,54 @@ class TestCheckpointStorage:
                 ["--reef-checkpoint-max-storage-fraction=0.9", "--reef-checkpoint-min-free-space-fraction=0.2"]
             )
 
-    def test_admission_blocks_when_one_estimated_pair_cannot_fit(self, tmp_path: Path) -> None:
-        assert _storage(tmp_path, cap=99).validate_capacity()["blocked"]
-        assert _storage(tmp_path, free=199, min_free=100).validate_capacity()["blocked"]
-        assert not _storage(tmp_path, cap=150).validate_capacity()["blocked"]
+    @pytest.mark.parametrize("saves_optimizer", [False, True])
+    def test_reservation_blocks_exactly_when_either_budget_cannot_hold_the_sources(
+        self, tmp_path: Path, saves_optimizer: bool
+    ) -> None:
+        root = tmp_path / "checkpoints"
+        hf, native = tmp_path / "hf", tmp_path / "native"
+        _write_bytes(hf, 10)
+        _write_bytes(native / "iter_0000000", 90)
+        (native / "latest_checkpointed_iteration.txt").write_text("0")
+        # An HF-only boot needs the model plus its export. Adam additionally reserves
+        # three fp32 tensors per half-precision weight. A measured native source sets a floor.
+        full = 20 + (60 if saves_optimizer else 0)
+        for source_hf, source_native, expected in ((hf, None, full), (None, native, 90), (hf, native, 100)):
+            for cap, free in (
+                (expected - 1, 1000),
+                (1000, expected + 99),
+                (expected, expected + 100),
+                (expected + 1, expected + 101),
+            ):
+                storage = CheckpointStorage(
+                    RetentionSettings(max_storage_bytes=cap, min_free_space_bytes=100),
+                    hf_template=str(root / "hf" / "{rollout_id}"),
+                    megatron_root=root / "megatron",
+                    source_hf=source_hf,
+                    source_megatron=source_native,
+                    measure=_logical_bytes,
+                    disk_usage=lambda path, free=free: Usage(1000, 1000 - free, free),
+                    saves_optimizer=saves_optimizer,
+                )
+                plan = storage.validate_capacity()
+                assert plan["reservation_bytes"] == expected
+                assert plan["blocked"] is (min(cap, free - 100) < expected), (cap, free, plan)
+                assert plan["delete"] == []
 
     def test_initial_estimate_includes_adam_checkpoint_state(self, tmp_path: Path) -> None:
-        storage = _storage(tmp_path)
-        _write_bytes(storage._source_megatron_checkpoint, 10)
-        assert storage.validate_capacity()["reservation_bytes"] == 80
+        # Change the dominant constraint by growing only the native source around the 8-copy estimate.
+        for native in (10, 69, 70, 71, 90):
+            storage = _storage(tmp_path)
+            _write_bytes(storage._source_megatron_checkpoint, native)
+            assert storage.validate_capacity()["reservation_bytes"] == max(80, native + 10)
 
     def test_lora_estimate_reserves_base_weights_plus_adapter_margin(self, tmp_path: Path) -> None:
-        full = _storage(tmp_path).validate_capacity()["reservation_bytes"]
-        lora = _storage(tmp_path, lora=True).validate_capacity()["reservation_bytes"]
-        assert lora == int(1.2 * 90)  # 1.2 x max(hf, megatron source)
-        assert lora > 90  # still covers the base weights themselves
-        assert full == 100  # unchanged full-training estimate
-
-    @pytest.mark.parametrize(("options", "reservation"), [({}, 80), ({"saves_optimizer": False}, 20)])
-    def test_cold_start_estimates_from_the_hf_source_alone(
-        self, tmp_path: Path, options: dict[str, bool], reservation: int
-    ) -> None:
-        # The first boot has no Megatron source yet: refusing here blocked every cold start of a training stack.
-        # With --no-save-optim a pair is the HF export and the Megatron model. An
-        # estimate that included the optimizer blocked a 27B model on a 500 GB disk.
-        root, source_hf = tmp_path / "checkpoints", tmp_path / "source-hf"
-        _write_bytes(source_hf, 10)
-        storage = CheckpointStorage(
-            RetentionSettings(max_storage_bytes=1000, min_free_space_bytes=0),
-            hf_template=str(root / "hf" / "{rollout_id}"),
-            megatron_root=root / "megatron",
-            source_hf=source_hf,
-            measure=_logical_bytes,
-            disk_usage=lambda path: Usage(1000, 0, 1000),
-            **options,
-        )
-
-        assert storage.validate_capacity()["reservation_bytes"] == reservation
-
-    def test_megatron_source_alone_stands_in_for_the_pair(self, tmp_path: Path) -> None:
-        root, source_megatron = tmp_path / "checkpoints", tmp_path / "source-megatron"
-        _write_bytes(source_megatron / "iter_0000000", 90)
-        (source_megatron / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
-        storage = CheckpointStorage(
-            RetentionSettings(max_storage_bytes=1000, min_free_space_bytes=0),
-            hf_template=str(root / "hf" / "{rollout_id}"),
-            megatron_root=root / "megatron",
-            source_hf=None,
-            source_megatron=source_megatron,
-            measure=_logical_bytes,
-            disk_usage=lambda path: Usage(1000, 0, 1000),
-        )
-
-        assert storage.validate_capacity()["reservation_bytes"] == 90
+        for hf, native in ((10, 90), (90, 10), (90, 90), (11, 7)):
+            storage = _storage(tmp_path, lora=True)
+            _write_bytes(storage.source_hf, hf)
+            _write_bytes(storage._source_megatron_checkpoint, native)
+            estimate = storage.validate_capacity()["reservation_bytes"]
+            assert estimate == 6 * max(hf, native) // 5
 
     def test_capacity_refuses_only_when_no_source_can_size_a_pair(self, tmp_path: Path) -> None:
         root = tmp_path / "checkpoints"
@@ -319,22 +314,22 @@ class TestCheckpointStorage:
         blob_bytes = checkpoint_storage._allocated_bytes(blob)
         assert blob_bytes <= measured < 2 * blob_bytes
 
-    @pytest.mark.parametrize(
-        ("policy", "metrics", "deleted"),
-        [
-            ("latest", [9.0, 1.0, 5.0], 0),
-            ("best_reward", [9.0, 1.0, 5.0], 1),
-            ("best_reward", [None, 0.2, 0.1], 0),
-        ],
-    )
-    def test_policy_ranks_pairs_but_always_protects_latest(self, tmp_path: Path, policy, metrics, deleted) -> None:
-        _completed_storage(tmp_path, metrics)
-
-        constrained = _storage(tmp_path, policy=policy, cap=300)
-        plan = constrained.validate_capacity(active_rollouts={2})
-
-        assert not plan["blocked"]
-        assert plan["delete"] == [deleted]
+    @pytest.mark.parametrize("policy", ["latest", "best_reward"])
+    def test_policy_ranks_pairs_but_always_protects_latest(self, tmp_path: Path, policy) -> None:
+        # The newest pair has the worst reward. It must survive every amount of pressure.
+        rewards = [9.0, None, 0.2, -1.0]
+        _completed_storage(tmp_path, rewards)
+        eligible = [0, 1, 2] if policy == "latest" else [1, 2, 0]
+        for count in range(4):
+            constrained = _storage(tmp_path, policy=policy, cap=100 * (5 - count))
+            plan = constrained.validate_capacity(active_rollouts={3})
+            assert not plan["blocked"]
+            assert plan["delete"] == sorted(eligible[:count])
+        # Apply the final plan and check the on-disk pairs as well as the dry-run order.
+        with constrained.admit(rollout_id=4, active_rollouts={3}):
+            for index in range(4):
+                for path in constrained.pair_paths(index):
+                    assert path.exists() is (index == 3)
 
     @pytest.mark.parametrize("protection", ["tracker", "source"])
     def test_recovery_pair_is_never_eligible_for_deletion(self, tmp_path: Path, protection: str) -> None:
@@ -777,15 +772,15 @@ def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("published", [False, True])
 @pytest.mark.parametrize(
-    ("before", "after"),
+    ("before", "after", "published"),
     [
-        ({"saves_optimizer": True}, {"saves_optimizer": False}),
-        ({"saves_optimizer": False}, {"saves_optimizer": True}),
-        ({"critic": True}, {"critic": False}),
-        ({"critic": True}, {"critic": True, "critic_save_interval": 3}),
-        ({"critic": False}, {"critic": True}),
+        ({"saves_optimizer": True, "critic": True}, {"saves_optimizer": False, "critic": False}, False),
+        ({"saves_optimizer": False}, {"saves_optimizer": True, "critic": True}, True),
+        ({"critic": True, "saves_optimizer": False}, {"critic": False}, True),
+        ({"critic": True}, {"critic": True, "critic_save_interval": 3, "saves_optimizer": False}, False),
+        ({"critic": False, "saves_optimizer": False}, {"critic": True}, False),
+        ({"critic": True}, {"critic": True, "critic_save_interval": 3, "saves_optimizer": False}, True),
     ],
 )
 def test_a_new_driver_finishes_an_interrupted_save_with_the_settings_that_wrote_it(
@@ -820,6 +815,9 @@ def test_a_new_driver_finishes_an_interrupted_save_with_the_settings_that_wrote_
     # The record covers every role that the earlier driver saved, also one that this driver does not train.
     assert record["scheduler_samples"] == {path.parent.name: 16 for path in iterations}
     assert record["bytes"] == sum(_logical_bytes(path) for path in (hf, *iterations))
+    # A further restart with the original settings must not republish or reinterpret that receipt.
+    assert not _storage(tmp_path, **before).validate_capacity()["blocked"]
+    assert durable_io.read_json(storage._record_path(1)) == record
 
 
 @pytest.mark.integration

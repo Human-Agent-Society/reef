@@ -383,7 +383,10 @@ def test_managed_child_existing_runtime_config_becomes_private(tmp_path: Path) -
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
-def test_unexpected_routing_cleanup_exception_still_stops_native_executor(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unexpected_exit", [False, True])
+def test_cleanup_failure_still_stops_every_executor_after_normal_or_watchdog_stop(
+    tmp_path: Path, unexpected_exit: bool
+) -> None:
     actions = []
 
     class Controller:
@@ -398,39 +401,31 @@ def test_unexpected_routing_cleanup_exception_still_stops_native_executor(tmp_pa
     class Executor:
         """A native executor whose RPCs succeed with empty results; it logs each method it is asked to run."""
 
-        def rpc(self, worker: int, method: str, **kwargs: object) -> tuple[str, int] | bool:
-            actions.append(method)
+        def __init__(self, name: str):
+            self.name = name
+
+        def rpc(self, worker: int, method: str, **kwargs: object):
+            if method == "status":
+                return {self.name: 1 if self.name == "reef" else None}
+            actions.append((self.name, method))
             if method == "read_log":
                 return "", 0
             return False
 
         def shutdown(self) -> None:
-            actions.append("executor-shutdown")
+            actions.append((self.name, "executor-shutdown"))
 
     stack = _Stack({}, [], tmp_path, 1, tmp_path / "config", routing_controller=Controller())
-    stack._executors["reef"] = Executor()
+    for name in ("store", "reef"):
+        stack._executors[name] = Executor(name)
+    if unexpected_exit:
+        stack._watchdog()
+        assert actions.count("routing-stop") == 1 and stack.exit_code == 1
     stack.shutdown(grace=0)
-    assert "request_stop" in actions and "shutdown" in actions and "executor-shutdown" in actions
-    assert stack.exit_code == 1
-
-
-def test_watchdog_child_exit_interrupts_routing_recovery(tmp_path: Path) -> None:
-    stopped = []
-
-    class Controller:
-        """A routing controller that only records stop requests."""
-
-        def request_stop(self) -> None:
-            stopped.append(True)
-
-    class Executor:
-        """A native executor whose ``reef`` child has exited with status 1."""
-
-        def rpc(self, worker: int, method: str, **kwargs: object) -> tuple[str, int] | dict[str, int]:
-            return ("", 0) if method == "read_log" else {"reef": 1}
-
-    stack = _Stack({}, [], tmp_path, 1, tmp_path / "config", routing_controller=Controller())
-    stack._executors["reef"] = Executor()
-    stack._watchdog()
-    assert stopped == [True]
+    stack.shutdown(grace=0)
+    for method in ("request_stop", "shutdown", "executor-shutdown"):
+        assert [action for action in actions if isinstance(action, tuple) and action[1] == method] == [
+            ("reef", method),
+            ("store", method),
+        ]
     assert stack.exit_code == 1

@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import sys
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -102,52 +103,46 @@ def test_directory_is_reported_as_an_unreadable_config(tmp_path: Path, capsys) -
     assert "Traceback" not in message
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("value", [None, "", " \t "])
-def test_required_environment_variables_report_all_missing_fields(tmp_path: Path, monkeypatch, value) -> None:
-    for name in ("REEF_TEST_URL", "REEF_TEST_MODEL"):
-        if value is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, value)
-    monkeypatch.setenv("REEF_TEST_KEY", "secret-value-must-not-appear")
+@pytest.mark.property
+def test_only_missing_required_environment_variables_are_reported(tmp_path: Path, monkeypatch) -> None:
     path = _write(
         tmp_path,
         "reef:\n"
         "  upstream_url: ${REEF_TEST_URL:?}\n"
         "  teacher_model_path: ${REEF_TEST_MODEL:?}\n"
         "  upstream_api_key: ${REEF_TEST_KEY}\n"
+        "  endpoint: http://127.0.0.1:${reef.port}\n"
         "processes:\n"
         "  - env:\n"
         "      MODEL: ${REEF_TEST_MODEL:?}\n",
     )
-    with pytest.raises(DeployConfigError, match="missing or empty required environment variables") as caught:
-        load_config(path)
-    message = str(caught.value)
-    assert str(path) in message
-    assert "REEF_TEST_URL (reef.upstream_url)" in message
-    assert "REEF_TEST_MODEL (reef.teacher_model_path, processes[0].env.MODEL)" in message
-    assert "secret-value-must-not-appear" not in message
-
-
-@pytest.mark.integration
-def test_required_environment_values_resolve_and_optional_values_can_be_empty(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("REEF_TEST_MODEL", "provider/model")
-    monkeypatch.delenv("REEF_TEST_KEY", raising=False)
-    config = load_config(
-        _write(
-            tmp_path,
-            "reef:\n"
-            "  teacher_model_path: ${REEF_TEST_MODEL:?}\n"
-            "  upstream_api_key: ${REEF_TEST_KEY}\n"
-            "  endpoint: http://127.0.0.1:${reef.port}\n",
-        )
-    )
-    assert config["reef"] == {
-        "teacher_model_path": "provider/model",
-        "upstream_api_key": "",
-        "endpoint": "http://127.0.0.1:${reef.port}",
-    }
+    missing = (None, "", " \t ")
+    secret = "secret-value-must-not-appear"
+    for url, model, key in product((*missing, "https://example.org"), (*missing, "provider/model"), (None, secret)):
+        for name, value in (("REEF_TEST_URL", url), ("REEF_TEST_MODEL", model), ("REEF_TEST_KEY", key)):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+        if url in missing or model in missing:
+            with pytest.raises(DeployConfigError, match="missing or empty required environment variables") as caught:
+                load_config(path)
+            message = str(caught.value)
+            assert str(path) in message and secret not in message
+            assert ("REEF_TEST_URL (reef.upstream_url)" in message) is (url in missing)
+            assert ("REEF_TEST_MODEL (reef.teacher_model_path, processes[0].env.MODEL)" in message) is (
+                model in missing
+            )
+            assert "REEF_TEST_KEY" not in message
+        else:
+            config = load_config(path)
+            assert config["reef"] == {
+                "upstream_url": url,
+                "teacher_model_path": model,
+                "upstream_api_key": key or "",
+                "endpoint": "http://127.0.0.1:${reef.port}",
+            }
+            assert config["processes"][0]["env"]["MODEL"] == model
 
 
 @pytest.mark.integration

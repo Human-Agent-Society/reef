@@ -54,8 +54,17 @@ def recipe_directory(root: Path) -> Path:
 def test_a_packed_directory_has_the_same_bytes_every_time_and_leaves_out_caches(tmp_path: Path) -> None:
     directory = recipe_directory(tmp_path)
     packed = pack_recipe_directory(directory)
-    os.utime(directory / "recipe.yml", (1, 1))
-    assert pack_recipe_directory(directory) == packed
+    from reef.control.recipe.sources import unpack_source
+
+    for timestamp in (1, 100, 1_000_000):
+        for path in directory.rglob("*"):
+            os.utime(path, (timestamp, timestamp))
+        assert pack_recipe_directory(directory) == packed
+    unpacked = tmp_path / "unpacked"
+    unpack_source(packed, unpacked)
+    assert pack_recipe_directory(unpacked) == packed
+    (unpacked / "src/run.py").write_text("print(42)")
+    assert source_digest(pack_recipe_directory(unpacked)) != source_digest(packed)
     with tarfile.open(fileobj=io.BytesIO(packed), mode="r:gz") as archive:
         members = {member.name: member for member in archive.getmembers()}
     assert sorted(name for name, member in members.items() if member.isfile()) == [

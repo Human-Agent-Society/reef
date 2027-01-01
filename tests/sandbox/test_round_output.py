@@ -80,11 +80,15 @@ def test_a_cut_inside_a_character_or_a_token_leaves_no_part_of_it(tmp_path: Path
 
 
 @pytest.mark.integration
-def test_an_output_that_is_not_utf_8_stays_within_the_limit(tmp_path: Path) -> None:
-    write(tmp_path, SRC_OUTPUT_FILE, b"\xff" * MAX_OUTPUT_BYTES)
-    output = read_round_output(tmp_path, HIDDEN)
-    assert output is not None and output.src is not None and output.src.truncated
-    assert set(output.src.text) == {"\ufffd"} and len(output.src.text.encode()) <= MAX_OUTPUT_BYTES
+def test_replacement_bytes_keep_the_longest_utf8_suffix_that_fits(tmp_path: Path) -> None:
+    for suffix in ("", "a", "ab", "é", "🎯"):
+        tail = suffix.encode()
+        write(tmp_path, SRC_OUTPUT_FILE, b"\xff" * (MAX_OUTPUT_BYTES - len(tail)) + tail)
+        output = read_round_output(tmp_path, HIDDEN)
+        assert output is not None and output.src is not None
+        expected = "�" * ((MAX_OUTPUT_BYTES - len(tail)) // 3) + suffix
+        assert output.src == ScriptOutput(expected, True)
+        assert ScriptOutput.from_document(output.src.document()) == output.src
 
 
 @pytest.mark.integration

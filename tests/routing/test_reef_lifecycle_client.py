@@ -221,25 +221,35 @@ def test_only_a_timeout_is_requested_again(reply: dict[str, bool | bytes], failu
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "reply",
-    [
-        {"control_revision": 1},
+def test_invalid_child_replies_do_not_retry_or_poison_the_next_revision() -> None:
+    valid = status_json(1)
+    malformed = [
         status_json(1, unexpected=True),
-        status_json(1, accepting=1),
-        status_json(1, control_revision=True),
         status_json(1, stopping=True, accepting=True),
         status_json(1, pending_writes=0, drain_pending_writes=1),
         status_json(1, router_config_hash="not-a-runtime-hash"),
-    ],
-    ids=["partial", "extra_field", "int_as_bool", "bool_as_int", "stopping_open", "drain_over_pending", "bad_hash"],
-)
-def test_a_reply_that_is_not_a_lifecycle_status_is_refused_once_and_not_retryable(reply: dict[str, object]) -> None:
-    child = SlowChild([], reply_body=json.dumps(reply).encode())
-    with serving(child) as path, pytest.raises(RoutingControlError, match="not a lifecycle status") as error:
-        client_for(path, timeout_seconds=10.0).request("close")
-    assert not isinstance(error.value, RoutingControlTimeoutError) and error.value.retryable is False
-    assert len(child.bodies) == 1
+    ]
+    for field, value in valid.items():
+        # bool and int compare equal in Python but are distinct wire types.
+        if type(value) is bool:
+            malformed.append({**valid, field: int(value)})
+        if type(value) is int:
+            malformed.append({**valid, field: bool(value)})
+        malformed.append({name: v for name, v in valid.items() if name != field})
+    child = SlowChild([])
+    with serving(child) as path:
+        client = client_for(path, timeout_seconds=10.0)
+        for reply in malformed:
+            child.reply_body = json.dumps(reply).encode()
+            sent = len(child.bodies)
+            with pytest.raises(RoutingControlError, match="not a lifecycle status") as error:
+                client.request("close")
+            assert not isinstance(error.value, RoutingControlTimeoutError) and not error.value.retryable
+            assert len(child.bodies) == sent + 1
+        child.reply_body = None
+        status = client.request("close")
+        assert status.control_revision == child.revision
+        assert child.applied == list(range(1, len(malformed) + 2))
 
 
 @pytest.mark.integration
@@ -417,14 +427,6 @@ def test_a_candidate_check_confirmed_after_its_deadline_rejects_the_update(
 
 
 @pytest.mark.integration
-def test_a_missing_socket_is_a_retryable_control_failure(tmp_path: Path) -> None:
-    client = ReefLifecycleClient(tmp_path / "absent.sock", "test", "generation", "private-test-token")
-    with pytest.raises(RoutingControlError, match="request failed") as error:
-        client.request()
-    assert error.value.retryable
-
-
-@pytest.mark.integration
 def test_the_client_never_connects_over_tcp(tmp_path: Path) -> None:
     """A socket path that names a TCP listener's address is never dialed as TCP."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -433,8 +435,9 @@ def test_the_client_never_connects_over_tcp(tmp_path: Path) -> None:
     try:
         port = listener.getsockname()[1]
         client = ReefLifecycleClient(Path(f"127.0.0.1:{port}"), "test", "generation", "private-test-token")
-        with pytest.raises(RoutingControlError):
+        with pytest.raises(RoutingControlError, match="request failed") as error:
             client.request()
+        assert error.value.retryable
         listener.settimeout(0.1)
         with pytest.raises(TimeoutError):
             listener.accept()

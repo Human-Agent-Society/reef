@@ -296,11 +296,19 @@ def test_serve_reports_upstream_error_in_committed_stream() -> None:
 
 @pytest.mark.integration
 def test_serve_reports_502_when_upstream_is_down() -> None:
-    proxy = _Proxy("http://127.0.0.1:1")  # nothing listening
+    upstream = _Upstream()
+    proxy = _Proxy(upstream.url)
+    payload = {"model": "m", "messages": []}
     try:
-        status, body, _ = _post(f"{proxy.url}/v1/chat/completions", {"model": "m", "messages": []})
+        try:
+            assert _post(f"{proxy.url}/v1/chat/completions", payload)[0] == 200
+        finally:
+            upstream.close()
+        captured = proxy.store.snapshot()
+        status, body, _ = _post(f"{proxy.url}/v1/chat/completions", payload)
         assert status == 502
         assert "reef-client serve" in json.loads(body)["error"]["message"]
+        assert proxy.store.snapshot() == captured
     finally:
         proxy.close()
 
@@ -349,6 +357,22 @@ def test_serve_addressable_sessions_self_identify_by_path() -> None:
 
         _, own = _request_json(f"{proxy.url}/_sessions/hw-a/captures")
         assert [turn["session_id"] for turn in own["turns"]] == ["hw-a"]
+
+        # Close a single session, then prove that the other session keeps forwarding to the engine.
+        for session_id, expected in (("hw-a", 200), ("hw-a", 404)):
+            assert _request_json(f"{proxy.url}/_sessions/{session_id}", "DELETE")[0] == expected
+        assert _request_json(f"{proxy.url}/_sessions")[1]["sessions"] == ["hw-b"]
+        for unknown in ("ghost", "hw-a"):
+            status, body, _ = _post(f"{proxy.url}/s/{unknown}/v1/chat/completions", payload)
+            assert status == 404 and unknown in json.loads(body)["error"]["message"]
+        for invalid in ("bad/id", "a b"):
+            status, body, _ = _post(f"{proxy.url}/_sessions", {"id": invalid})
+            assert status == 400 and "match" in json.loads(body)["error"]["message"]
+        assert len(upstream.requests) == 2
+        assert _post(f"{proxy.url}/s/hw-b/v1/chat/completions", payload)[0] == 200
+        assert upstream.requests[-1]["headers"]["x-openclawrl-session-id"] == "hw-b"
+        _, own = _request_json(f"{proxy.url}/_sessions/hw-b/captures")
+        assert [turn["session_id"] for turn in own["turns"]] == ["hw-b", "hw-b"]
     finally:
         proxy.close()
         upstream.close()
@@ -378,31 +402,6 @@ def test_global_captures_list_and_clear_both_legacy_and_addressable_sessions() -
         assert _request_json(captures, "DELETE") == (200, {"cleared": 2})
         assert _request_json(captures)[1]["turns"] == []
         assert _request_json(f"{proxy.url}/_sessions/hw-a/captures")[1]["turns"] == []
-    finally:
-        proxy.close()
-        upstream.close()
-
-
-@pytest.mark.integration
-def test_serve_session_lifecycle_and_validation() -> None:
-    upstream = _Upstream()
-    proxy = _Proxy(upstream.url)
-    try:
-        status, body, _ = _post(f"{proxy.url}/_sessions", {"id": "bad/id"})
-        assert status == 400
-        assert "match" in json.loads(body)["error"]["message"]
-
-        status, body, _ = _post(f"{proxy.url}/s/ghost/v1/chat/completions", {"model": "m", "messages": []})
-        assert status == 404
-        assert "ghost" in json.loads(body)["error"]["message"]
-
-        _post(f"{proxy.url}/_sessions", {"id": "hw-a"})
-        status, _ = _request_json(f"{proxy.url}/_sessions/hw-a", "DELETE")
-        assert status == 200
-        status, _ = _request_json(f"{proxy.url}/_sessions/hw-a", "DELETE")
-        assert status == 404
-        status, _, _ = _post(f"{proxy.url}/s/hw-a/v1/chat/completions", {"model": "m", "messages": []})
-        assert status == 404  # closed sessions stop routing
     finally:
         proxy.close()
         upstream.close()

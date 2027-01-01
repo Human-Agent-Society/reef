@@ -84,6 +84,8 @@ def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> N
 
 @pytest.mark.integration
 def test_sdft_driver_options_travel_from_argv_onto_args() -> None:
+    from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
+
     family = resolve_loss_family(SDFT)
     settings, remaining = family.parse_driver_options(
         [
@@ -110,8 +112,12 @@ def test_sdft_driver_options_travel_from_argv_onto_args() -> None:
     )
     assert (args.distill_teacher, args.distill_teacher_update_rate, args.distill_top_k) == ("self", 1.0, 0)
 
-    defaults = SimpleNamespace()
-    family.apply_driver_options(defaults, None)
+    # Reuse the same worker namespace so stale per-job settings are observable.
+    assert settings_from_args(args).teacher_update_rate == 1.0
+    family.apply_driver_options(args, None)
+    defaults = args
+    restored = settings_from_args(defaults)
+    assert (restored.top_k, restored.teacher_update_rate, restored.skip_response_tokens) == (0, 0.01, 0)
     assert (
         defaults.distill_divergence,
         defaults.distill_importance_sampling_cap,

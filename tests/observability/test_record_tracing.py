@@ -80,22 +80,22 @@ def test_tracing_settings_take_both_spellings_and_keep_the_header_names() -> Non
 
 @pytest.mark.integration
 def test_tracing_credential_comes_from_config_or_environment_and_stays_out_of_repr() -> None:
-    configured = TracingSettings.from_mapping(
-        {"authorization": " Basic abc "}, environ={"REEF_TRACING_AUTHORIZATION": "Basic env"}
-    )
-    assert configured.authorization == "Basic abc"
-    assert configured.request_headers() == {"Authorization": "Basic abc"}
-    assert "abc" not in repr(configured)
-
-    from_environment = TracingSettings.from_mapping(
-        {"headers": {"x-team": "ml"}}, environ={"REEF_TRACING_AUTHORIZATION": "Basic env"}
-    )
-    assert from_environment.authorization == "Basic env"
-    assert from_environment.request_headers() == {"x-team": "ml", "Authorization": "Basic env"}
-
-    # Nothing configured: the SDK reads OTEL_EXPORTER_OTLP_HEADERS itself.
-    assert TracingSettings.from_mapping({}, environ={}).request_headers() is None
-    assert TracingSettings.from_mapping({"authorization": ""}).authorization is None
+    for literal in (None, "", " Basic configured-key "):
+        for fallback in (None, "Basic environment-key"):
+            environment = {} if fallback is None else {"REEF_TRACING_AUTHORIZATION": fallback}
+            for headers in ({}, {"x-team": "ml"}):
+                section = {"headers": headers} if headers else {}
+                if literal is not None:
+                    section["authorization"] = literal
+                service = service_config_from_mapping({"reef": {}, "observability": {"tracing": section}})
+                config = TracingSettings.from_mapping(service.tracing_config, environ=environment)
+                selected = fallback if literal is None else literal.strip() or None
+                expected = dict(headers)
+                if selected:
+                    expected["Authorization"] = selected
+                assert config.authorization == selected
+                assert config.request_headers() == (expected or None)
+                assert "configured-key" not in repr(config) and "environment-key" not in repr(config)
 
 
 @pytest.mark.integration
@@ -552,17 +552,23 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
                 raise ConnectionError("the backend closed the connection")
             return SpanExportResult.FAILURE if len(self.requests) == 2 else SpanExportResult.SUCCESS
 
-    exporter = SecondRequestFails()
     small = [ReadableSpan(name=f"small-{index}", attributes={"text": text}) for index in range(5)]
-    # A request holds two small spans and their resource.
-    max_request_bytes = 2 * span_bytes(small[0]) + resource_bytes(small[0].resource)
-    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=max_request_bytes)
     large = ReadableSpan(name="large", attributes={"text": text * 10})
 
-    result = limited.export([*small[:3], large, *small[3:]])
+    def batches(spans, capacity):
+        names = [span.name for span in spans]
+        return [names[i : i + capacity] for i in range(0, len(names), capacity)]
 
-    assert exporter.requests == [["small-0", "small-1"], ["small-2"], ["large"], ["small-3", "small-4"]]
-    assert result is SpanExportResult.FAILURE
+    for capacity in (1, 2, 3):
+        budget = capacity * span_bytes(small[0]) + resource_bytes(small[0].resource)
+        for position in range(len(small) + 1):
+            exporter = SecondRequestFails()
+            limited = SizeLimitedSpanExporter(exporter, max_request_bytes=budget)
+            result = limited.export([*small[:position], large, *small[position:]])
+
+            expected = [*batches(small[:position], capacity), ["large"], *batches(small[position:], capacity)]
+            assert exporter.requests == expected, (capacity, position)
+            assert result is SpanExportResult.FAILURE
 
 
 @pytest.mark.property
@@ -591,10 +597,12 @@ def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(
 
     context = SpanContext(trace_id=2**128 - 1, span_id=2**64 - 1, is_remote=False)
     links = [Link(context, attributes) for attributes in link_attributes]
-    span = ReadableSpan(
-        name=name, context=context, attributes=attributes, links=links, start_time=2**63, end_time=2**63
-    )
-    assert span_bytes(span) >= encode_spans([span]).ByteSize()
+    for size in (0, 1, 127, 128, 16383, 16384):
+        fields = attributes if size == 0 else {**attributes, "boundary": "x" * size}
+        span = ReadableSpan(
+            name=name, context=context, attributes=fields, links=links, start_time=2**63, end_time=2**63
+        )
+        assert span_bytes(span) >= encode_spans([span]).ByteSize(), (name, size)
 
 
 @pytest.mark.integration

@@ -203,6 +203,9 @@ def test_a_recorded_rollout_trains_once_it_is_rendered_and_its_action_mask_is_it
     (row,) = prepared.payload["samples"]
     loss_mask, action_mask = row[2], row[5]
     assert action_mask == loss_mask and any(action_mask)
+    data = to_slime_rollout_data(prepared.payload, resolve_loss_family(objective))
+    assert data["action_masks"] == data["loss_masks"] == [loss_mask]
+    assert data["response_lengths"] == [len(loss_mask)] and data["tokens"] == [row[1]]
 
 
 @pytest.mark.integration

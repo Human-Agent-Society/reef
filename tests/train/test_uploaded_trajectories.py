@@ -15,7 +15,13 @@ import pytest
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.request_job_data import RequestInputs, RequestJobData
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectory.rendering import TokenizerChatTemplate, render_trajectory, rendered_job_data, trained_turns
+from reef.core.trajectory.rendering import (
+    TokenizerChatTemplate,
+    render_job_data,
+    render_trajectory,
+    rendered_job_data,
+    trained_turns,
+)
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.items import NewItem
@@ -174,9 +180,19 @@ def test_copied_context_agent_steps_render_and_train_nothing(tokenizer: TurnToke
         ((ASK, {**ANSWER, "observation": "ok"}), "observation must be an object"),
     ],
 )
-def test_an_uploaded_trajectory_that_cannot_train_is_refused(steps, reason) -> None:
+def test_a_bad_upload_is_isolated_at_every_position_of_a_rendered_job(steps, reason, tokenizer) -> None:
+    bad = upload_of(*steps)
     with pytest.raises(ValueError, match=reason):
-        trained_turns(upload_of(*steps).trajectory, keep_images=True)
+        trained_turns(bad.trajectory, keep_images=True)
+    valid = [upload_of(ASK, {**ANSWER, "message": text}) for text in ("first", "last")]
+    template = TokenizerChatTemplate(tokenizer)
+    expected = render_job(JobData("science:data:1", tuple(valid)), tokenizer)
+    for index in range(len(valid) + 1):
+        mixed = (*valid[:index], bad, *valid[index:])
+        result = render_job_data(JobData("science:data:1", mixed), template)
+        assert list(result.left_out) == [index]
+        assert reason in result.left_out[index]
+        assert result.data.samples == expected.samples, index
 
 
 @pytest.mark.integration

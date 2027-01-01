@@ -64,121 +64,93 @@ def test_settings_reject_invalid_values(field: str, value: object) -> None:
 
 
 @pytest.mark.integration
-def test_flags_are_off_by_default_and_travel_onto_args() -> None:
-    # slime_arguments imports the Megatron LoRA adapter, which needs torch.
+def test_centering_flags_control_the_entire_sao_wire_contract() -> None:
     pytest.importorskip("torch")
-    from reef.train.slime_backend.reef_adapters.slime_arguments import add_reef_slime_arguments
+    from reef.train.slime_backend.reef_adapters.slime_arguments import (
+        add_reef_slime_arguments,
+        configure_reef_loss_args,
+    )
 
     parser = argparse.ArgumentParser()
     # Slime's own parser registers the top-K.
     parser.add_argument("--score-centering-top-k", type=int, default=128)
-    parser = add_reef_slime_arguments(parser)
-    assert settings_from_args(parser.parse_args([])) is None
-    args = parser.parse_args(["--score-centering", "--score-centering-top-k", "32"])
-    assert settings_from_args(args) == ScoreCentering(top_k=32, min_tail_mass=1e-6)
+    add_reef_slime_arguments(parser)
+    for enabled, width in product((False, True), (None, 1, 32)):
+        flags = ["--score-centering"] if enabled else []
+        if width:
+            flags += ["--score-centering-top-k", str(width)]
+        args = sao_args(**vars(parser.parse_args(flags)))
+        expected = ScoreCentering(top_k=width or 128, min_tail_mass=1e-6) if enabled else None
+        assert settings_from_args(args) == expected
+        configure_reef_loss_args(args)
+        fields = {"action_masks": "int"}
+        if enabled:
+            fields.update({TOPK_INDICES_KEY: "long", TOPK_LOG_PROBS_KEY: "float32"})
+        assert args.custom_rollout_data_keys == args.reef_external_batch_keys == tuple(fields)
+        assert args.reef_rollout_tensor_dtypes == fields
+        assert set(ROLLOUT_KEYS).intersection(args.reef_rollout_log_skip_keys) == set(fields) - {"action_masks"}
 
 
-@pytest.mark.integration
-def test_driver_adds_the_rollout_keys_for_a_family_that_declares_its_weight() -> None:
+@pytest.mark.property
+def test_driver_reports_exactly_the_switches_that_change_the_policy_gradient() -> None:
     pytest.importorskip("torch")
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
-    args = sao_args()
-    configure_reef_loss_args(args)
-    # SAO's own wire keys stay; the term's join them.
-    assert args.custom_rollout_data_keys == ("action_masks", *ROLLOUT_KEYS)
-    assert args.reef_rollout_tensor_dtypes == {
-        "action_masks": "int",
-        TOPK_INDICES_KEY: "long",
-        TOPK_LOG_PROBS_KEY: "float32",
-    }
-    assert args.reef_external_batch_keys == ("action_masks", *ROLLOUT_KEYS)
-    assert set(ROLLOUT_KEYS) <= set(args.reef_rollout_log_skip_keys)
+    flags = ("use_tis", "get_mismatch_metrics", "use_opsm", "custom_pg_loss_reducer_function_path")
+    for values in product((False, True), (False, True), (False, True), (None, "my.reducer")):
+        options = dict(zip(flags, values, strict=True))
+        active = ["--" + key.replace("_", "-") for key, value in options.items() if value]
+        args = sao_args(**options)
+        if active:
+            with pytest.raises(RuntimeError) as caught:
+                configure_reef_loss_args(args)
+            assert f"cannot be combined with {', '.join(active)}:" in str(caught.value)
+            args.score_centering = False
+        configure_reef_loss_args(args)
+        assert (TOPK_INDICES_KEY in args.custom_rollout_data_keys) is (not active)
 
-    off = sao_args(score_centering=False)
-    configure_reef_loss_args(off)
-    assert off.custom_rollout_data_keys == ("action_masks",)
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        ({"loss_family": "tttd", "kl_coef": 0.1}, "does not declare the weight of its policy-gradient loss"),
-        ({"loss_family": "pg"}, "does not declare the weight of its policy-gradient loss"),
-        ({"context_parallel_size": 2}, "context-parallel-size 1"),
-        ({"use_tis": True}, "--use-tis"),
-        ({"get_mismatch_metrics": True, "use_opsm": True}, "--get-mismatch-metrics, --use-opsm"),
-        ({"custom_pg_loss_reducer_function_path": "my.reducer"}, "--custom-pg-loss-reducer-function-path"),
-    ],
-)
-def test_driver_refuses_what_the_term_cannot_correct(overrides: dict, message: str) -> None:
-    pytest.importorskip("torch")
-    from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
-
-    with pytest.raises(RuntimeError, match=message):
-        configure_reef_loss_args(sao_args(**overrides))
+    for family in ("pg", "tttd"):
+        with pytest.raises(RuntimeError, match="does not declare the weight of its policy-gradient loss"):
+            configure_reef_loss_args(sao_args(loss_family=family, kl_coef=0.1))
+    for size in (2, 4):
+        with pytest.raises(RuntimeError, match="context-parallel-size 1"):
+            configure_reef_loss_args(sao_args(context_parallel_size=size))
 
 
-@pytest.mark.integration
+@pytest.mark.property
 @pytest.mark.parametrize("family", ["sdft", "sdpo"])
-@pytest.mark.parametrize("cap", [0.0, 1.2])
-def test_driver_accepts_sampled_opd_and_ships_sampler_heads(family: str, cap: float) -> None:
+def test_distillation_ships_centered_heads_exactly_for_sampled_reverse_kl(family: str) -> None:
     pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
     spec = resolve_loss_family(SLIME_ALGORITHMS.get(family, family))
-    args = sao_args(loss_family=family)
-    settings = spec.settings_type(
-        divergence="reverse",
-        top_k=32,
-        top_k_distribution="renormalized",
-        importance_sampling_cap=cap,
-        importance_sampling_level="token",
-    )
-    spec.apply_driver_options(args, settings)
-    configure_reef_loss_args(args)
-
-    expected = PolicyGradientWeight("none") if cap == 0 else PolicyGradientWeight("truncated", upper=cap)
-    assert spec.policy_gradient_weight(args) == expected
-    assert set(ROLLOUT_KEYS) <= set(args.reef_external_batch_keys)
-    assert set(ROLLOUT_KEYS) <= set(args.custom_rollout_data_keys)
-    assert "distill_teacher_sampled_log_probs" in args.reef_external_batch_keys
-    assert spec.advantages == "forbidden"  # The teacher signal is computed inside the loss.
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"divergence": "forward"},
-        {"divergence": "jsd"},
-        {"top_k": 0},
-        {"top_k_distribution": "tail"},
-        {"importance_sampling_level": "sequence"},
-    ],
-)
-def test_driver_refuses_other_distillation_losses(changes: dict[str, object]) -> None:
-    pytest.importorskip("torch")
-    from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
-    from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
-
-    args = sao_args(loss_family="sdft")
-    settings = SdftSettings(
-        **{
-            "divergence": "reverse",
-            "top_k": 32,
-            "importance_sampling_level": "token",
-            **changes,
-        }
-    )
-    SdftAlgorithm().apply_driver_options(args, settings)
-    with pytest.raises(RuntimeError, match="score centering for distillation requires"):
+    assert spec.advantages == "forbidden"
+    for divergence, k, distribution, cap, level in product(
+        ("forward", "reverse", "jsd"), (0, 32), ("renormalized", "tail"), (0.0, 1.2), ("token", "sequence")
+    ):
+        args = sao_args(loss_family=family)
+        settings = spec.settings_type(
+            divergence=divergence,
+            top_k=k,
+            top_k_distribution=distribution,
+            importance_sampling_cap=cap,
+            importance_sampling_level=level,
+        )
+        spec.apply_driver_options(args, settings)
+        sampled = bool(k) and divergence == "reverse" and distribution == "renormalized"
+        supported = sampled and (cap == 0 or level == "token")
+        if not supported:
+            with pytest.raises(RuntimeError, match="score centering for distillation requires"):
+                configure_reef_loss_args(args)
+            args.score_centering = False
         configure_reef_loss_args(args)
-
-    args.score_centering = False
-    configure_reef_loss_args(args)  # Existing configurations remain valid when centering is off.
+        for channels in (args.reef_external_batch_keys, args.custom_rollout_data_keys):
+            assert set(ROLLOUT_KEYS).intersection(channels) == (set(ROLLOUT_KEYS) if supported else set())
+        if supported:
+            expected = PolicyGradientWeight("none") if cap == 0 else PolicyGradientWeight("truncated", upper=cap)
+            assert spec.policy_gradient_weight(args) == expected
+            assert "distill_teacher_sampled_log_probs" in args.reef_external_batch_keys
 
 
 @pytest.mark.property
@@ -252,52 +224,76 @@ def attached(top_k: int, data: dict, payload: dict) -> dict:
     return data
 
 
-@pytest.mark.integration
-def test_bridge_keeps_the_first_top_k_entries_and_pads_untrained_positions() -> None:
+@pytest.mark.property
+def test_bridge_keeps_the_first_top_k_entries_and_pads_untrained_positions():
     pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.score_centering.heads import PADDING_LOG_PROB
 
-    data = attached(2, *wire_data(loss_mask=[0, 1]))
-    assert [ids.tolist() for ids in data[TOPK_INDICES_KEY]] == [[[0, 0], [9, 6]]]
-    assert [values.tolist() for values in data[TOPK_LOG_PROBS_KEY]] == [
-        [[PADDING_LOG_PROB] * 2, pytest.approx(log_probs_fixture(0.4, 0.3))]
-    ]
+    for top_k, mask in product(range(1, 4), product((0, 1), repeat=2)):
+        data, payload = wire_data(loss_mask=list(mask))
+        result = attached(top_k, data, payload)
+        for position, active in enumerate(mask):
+            ids = payload[TOPK_INDICES_KEY][0][position][:top_k] if active else [0] * top_k
+            logs = payload[TOPK_LOG_PROBS_KEY][0][position][:top_k] if active else [PADDING_LOG_PROB] * top_k
+            assert result[TOPK_INDICES_KEY][0][position].tolist() == ids
+            assert result[TOPK_LOG_PROBS_KEY][0][position].tolist() == pytest.approx(logs)
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("row", "top_k", "message"),
-    [
-        (wire_data(indices=[], log_probs=[]), 3, "carries no sampler top-k log-probs"),
-        (
-            wire_data(indices=[[5, 7, 8]], log_probs=[log_probs_fixture(0.5, 0.2, 0.1)]),
-            3,
-            "1 rows for a 2-token response",
-        ),
-        (wire_data(), 4, "fewer than top_k=4"),
-        (wire_data(indices=[[5, 7, 7], [9, 6, 3]]), 3, "distinct"),
-        (wire_data(indices=[[5, -1, 8], [9, 6, 3]]), 3, "position 0 topk_indices must be non-negative"),
-        (wire_data(indices=[[5, 7.5, 8], [9, 6, 3]]), 3, "non-negative integers"),
-        (wire_data(log_probs=[["x", -1.0, -2.0], log_probs_fixture(0.4, 0.3, 0.2)]), 3, "must hold numbers"),
-        (
-            wire_data(log_probs=[[-0.1, -0.2, math.nan], log_probs_fixture(0.4, 0.3, 0.2)]),
-            3,
-            "finite log-probabilities",
-        ),
-        (
-            wire_data(log_probs=[log_probs_fixture(0.5, 0.4, 0.3), log_probs_fixture(0.4, 0.3, 0.2)]),
-            3,
-            "more than one",
-        ),
-        # Position 1 (after an untrained position 0) repeats an id.
-        (wire_data(loss_mask=[0, 1], indices=[[], [9, 9, 3]], log_probs=[[], [-1, -2, -3]]), 3, "position 1"),
-        # Position 1's head records the sampled token 6 at 0.2, not the 0.3 it was sampled at.
-        (wire_data(log_probs=[log_probs_fixture(0.5, 0.2, 0.1), log_probs_fixture(0.4, 0.2, 0.3)]), 3, "not aligned"),
-    ],
-)
-def test_bridge_refuses_incomplete_or_misaligned_top_k(row: tuple[dict, dict], top_k: int, message: str) -> None:
-    with pytest.raises(ValueError, match=message):
-        attached(top_k, *row)
+@pytest.mark.property
+def test_sampler_head_validation_is_local_to_trained_tokens_and_kept_columns() -> None:
+    pytest.importorskip("torch")
+    from reef.train.slime_backend.objectives.score_centering.heads import PADDING_LOG_PROB
+
+    for key, count in product(ROLLOUT_KEYS, (0, 1, 3)):
+        data, payload = wire_data()
+        payload[key][0] = (payload[key][0] * 2)[:count]
+        error = f"{count} rows for a 2-token response" if count else "carries no sampler top-k"
+        with pytest.raises(ValueError, match=error):
+            attached(3, data, payload)
+
+    # A corrupt entry only matters if it lies inside the requested prefix of a trained row.
+    defects = (
+        (TOPK_INDICES_KEY, -1, "non-negative"),
+        (TOPK_INDICES_KEY, 1.5, "non-negative integers"),
+        (TOPK_LOG_PROBS_KEY, "x", "must hold numbers"),
+        (TOPK_LOG_PROBS_KEY, math.nan, "finite log-probabilities"),
+        (TOPK_LOG_PROBS_KEY, 0.0, "more than one"),
+    )
+    for position, mask, width in product(range(2), product((0, 1), repeat=2), range(1, 5)):
+        active = mask[position]
+        data, payload = wire_data(loss_mask=list(mask))
+        ids = payload[TOPK_INDICES_KEY][0][position]
+        # Make both rows valid at every width used for the mutation below.
+        for row in range(2):
+            payload[TOPK_INDICES_KEY][0][row].append(11)
+            payload[TOPK_LOG_PROBS_KEY][0][row].append(math.log(0.01))
+        mutations = (*defects, (TOPK_INDICES_KEY, ids[0], "distinct"))
+        for key, bad_value, message in mutations:
+            head = payload[key][0][position]
+            original = head[2]
+            head[2] = bad_value
+            if active and width >= 3:
+                with pytest.raises(ValueError, match=message) as exc:
+                    attached(width, data, payload)
+                if message == "distinct":
+                    assert f"position {position}" in str(exc.value)
+            else:
+                result = attached(width, data, payload)
+                assert result[TOPK_LOG_PROBS_KEY][0][position].tolist() == pytest.approx(
+                    payload[TOPK_LOG_PROBS_KEY][0][position][:width] if active else [PADDING_LOG_PROB] * width
+                )
+            head[2] = original
+
+        # A sampled token must agree only when it occurs in the retained head.
+        payload[TOPK_LOG_PROBS_KEY][0][position][position] = math.log(0.2)
+        if active and width > position:
+            with pytest.raises(ValueError, match="not aligned"):
+                attached(width, data, payload)
+        else:
+            attached(width, data, payload)
+
+    with pytest.raises(ValueError, match="fewer than top_k=4"):
+        attached(4, *wire_data())
 
 
 @pytest.mark.integration
@@ -312,28 +308,31 @@ def test_bridge_checks_alignment_only_against_recorded_rollout_log_probs() -> No
 
 
 @pytest.mark.integration
-def test_the_term_is_added_to_the_family_loss_and_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_term_is_added_to_the_family_loss_and_reported(monkeypatch):
     torch = pytest.importorskip("torch")
+    from tests.support.distill_cpu import install_cpu_batch_adapters
     from reef.train.slime_backend.objectives.score_centering import term
 
-    seen: list[PolicyGradientWeight] = []
-
-    def fake_term(_args, _batch, _logits, _reduce, weight, settings):
-        seen.append(weight)
-        assert settings == ScoreCentering()
-        return torch.tensor(0.25), {"score_centering_term": torch.tensor(0.25)}
-
-    monkeypatch.setattr(term, "score_centering_term", fake_term)
-    args = sao_args()
-    loss, log = term.add_score_centering(
-        args, {}, None, None, torch.tensor(1.0), {"loss": torch.tensor(1.0), "pg_loss": torch.tensor(1.0)}
-    )
-    assert float(loss) == 1.25
-    assert {name: float(value) for name, value in log.items()} == {
-        "loss": 1.25,
-        "pg_loss": 1.0,
-        "score_centering_term": 0.25,
+    install_cpu_batch_adapters(monkeypatch)
+    args = sao_args(score_centering_top_k=3)
+    logits = torch.zeros((1, 3), requires_grad=True)
+    batch = {
+        "unconcat_tokens": [torch.tensor([0, 1])],
+        "total_lengths": [2],
+        "response_lengths": [1],
+        "advantages": [torch.tensor([3.0])],
+        TOPK_INDICES_KEY: [torch.tensor([[0, 1, 2]])],
+        TOPK_LOG_PROBS_KEY: [torch.tensor([[0.1, 0.3, 0.6]]).log()],
     }
-    assert seen == [PolicyGradientWeight("masked", lower=0.8, upper=1.28)]
+    loss, log = term.add_score_centering(
+        args, batch, logits, torch.sum, torch.tensor(1.0), {"loss": torch.tensor(1.0), "pg_loss": torch.tensor(1.0)}
+    )
+    assert log["loss"].item() == pytest.approx(loss.item())
+    assert log["pg_loss"].item() == 1.0 and not log["loss"].requires_grad
+    assert loss.item() == pytest.approx(1.0 + log["score_centering_term"].item())
+    # Against a uniform trainer only token 1 lies inside the SAO ratio interval (0.8, 1.28).
+    # Its coefficient is advantage * p = 1, so the gradient is its unweighted score vector.
+    loss.backward()
+    torch.testing.assert_close(logits.grad, torch.tensor([[-1 / 3, 2 / 3, -1 / 3]]))
     with pytest.raises(RuntimeError, match="declares no policy-gradient weight"):
         term.add_score_centering(sao_args(loss_family="tttd"), {}, None, None, torch.tensor(1.0), {})

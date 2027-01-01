@@ -246,6 +246,7 @@ def test_stopping_the_replica_stores_the_record_of_an_open_stream(
 @pytest.mark.integration
 def test_verified_runtime_hash_calls_hashes_and_ready_concurrently(tmp_path: Path) -> None:
     import threading
+    from itertools import product
 
     from reef.inference.api.routed import ReplicaRouter
 
@@ -255,17 +256,27 @@ def test_verified_runtime_hash_calls_hashes_and_ready_concurrently(tmp_path: Pat
         def runtime_hashes(self):
             barrier.wait()
             return SimpleNamespace(
-                activation_status="active",
-                active_runtime_hash=RUNTIME_HASH,
-                generated_runtime_hash=RUNTIME_HASH,
+                activation_status=self.activation,
+                active_runtime_hash=self.active,
+                generated_runtime_hash=self.generated,
             )
 
         def ready(self) -> bool:
             barrier.wait()
-            return True
+            return self.is_ready
 
-    router = ReplicaRouter(None, None, None, ConcurrentManagement())  # type: ignore[arg-type]
-    assert asyncio.run(router.verified_runtime_hash()) == RUNTIME_HASH
+    management = ConcurrentManagement()
+    router = ReplicaRouter(None, None, None, management)  # type: ignore[arg-type]
+
+    async def run():
+        hashes = (RUNTIME_HASH, "bad", None)
+        for is_ready, activation, active, generated in product((False, True), ("pending", "active"), hashes, hashes):
+            management.is_ready, management.activation = is_ready, activation
+            management.active, management.generated = active, generated
+            valid = is_ready and activation == "active" and active == generated == RUNTIME_HASH
+            assert await router.verified_runtime_hash() == (RUNTIME_HASH if valid else None)
+
+    asyncio.run(run())
 
 
 @pytest.mark.integration
@@ -285,17 +296,6 @@ def test_a_replica_with_a_manifest_checks_the_named_models_and_serves_none(tmp_p
             assert answer.status == 404 and "does not serve inference.models" in await answer.text()
 
     asyncio.run(run())
-
-
-@pytest.mark.integration
-def test_a_replica_refuses_settings_that_cannot_route(tmp_path: Path) -> None:
-    path = tmp_path / "manifest.yaml"
-    path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")
-    settings = external_settings(tmp_path, path)
-    with pytest.raises(ValueError, match=MANAGEMENT_TOKEN_ENV):
-        build_service_app("inference", settings, environ={})
-    with pytest.raises(ValueError, match="service token"):
-        build_service_app("inference", replace(settings, tokens=()), environ=ENVIRONMENT)
 
 
 @pytest.mark.integration
@@ -321,6 +321,11 @@ def test_external_routing_is_only_for_the_inference_component(tmp_path: Path) ->
     path = tmp_path / "manifest.yaml"
     path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")
     settings = external_settings(tmp_path, path)
+
+    with pytest.raises(ValueError, match=MANAGEMENT_TOKEN_ENV):
+        build_service_app("inference", settings, environ={})
+    with pytest.raises(ValueError, match="service token"):
+        build_service_app("inference", replace(settings, tokens=()), environ=ENVIRONMENT)
 
     async def run() -> None:
         # The services of a deployment share one config, so the other services ignore the manifest.

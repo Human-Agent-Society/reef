@@ -31,15 +31,19 @@ def test_the_settings_read_the_preset_the_address_and_the_key() -> None:
                 assert "sk-env" not in repr(parsed) and "sk-lit" not in repr(parsed)
 
 
-@pytest.mark.integration
-def test_without_a_key_the_served_models_key_applies_at_the_same_address_only() -> None:
-    keyless = MultimodalSettings.from_config({"api-key": ""}, {})
-    provider = keyless.provider(f"{OPENROUTER}/", "sk-upstream")
-    assert provider is not None and provider.api_key == "sk-upstream"
-    assert keyless.provider("http://127.0.0.1:11434", "ollama") is None
-    assert keyless.provider(OPENROUTER, None) is None and keyless.provider(None, None) is None
-    own = MultimodalSettings.from_config({"api-key": "sk-own"}, {}).provider(OPENROUTER, "sk-upstream")
-    assert own is not None and own.api_key == "sk-own"
+@pytest.mark.property
+def test_gateway_selection_preserves_precedence_across_configuration_spellings() -> None:
+    for literal in ("", "own"):
+        for address in (None, OPENROUTER, OPENROUTER + "/", "http://127.0.0.1:11434"):
+            for upstream in (None, "upstream"):
+                settings = MultimodalSettings.from_config({"api-key": literal}, {})
+                provider = settings.provider(address, upstream)
+                expected = literal or (upstream if address in (OPENROUTER, OPENROUTER + "/") else None)
+                if expected:
+                    assert provider is not None and provider.base_url == OPENROUTER
+                    assert provider.api_key == expected
+                else:
+                    assert provider is None
 
 
 @pytest.mark.property
@@ -70,6 +74,18 @@ def test_without_a_key_the_served_models_key_applies_at_the_same_address_only() 
     ],
 )
 def test_a_wrong_section_is_refused_and_the_error_names_the_setting(section: object, message: str) -> None:
-    with pytest.raises(ValueError) as refused:
-        MultimodalSettings.from_config(section, {"MM_KEY": " "})
-    assert str(refused.value).startswith(message)
+    variants = [section]
+    if isinstance(section, dict):
+        if len(section) > 1:
+            variants.append(dict(reversed(section.items())))
+        elif "preset" not in section:
+            variants.append({"preset": "openrouter", **section})
+        else:
+            variants.append({"api_key": "configured", **section})
+        alternate = {name.replace("-", "_"): value for name, value in section.items()}
+        if len(alternate) == len(section) and alternate != section:
+            variants.append(alternate)
+    for variant in variants:
+        with pytest.raises(ValueError) as refused:
+            MultimodalSettings.from_config(variant, {"MM_KEY": " "})
+        assert str(refused.value).startswith(message), variant

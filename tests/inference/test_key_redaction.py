@@ -23,40 +23,44 @@ def test_a_key_of_digits_that_comes_back_as_a_number_is_hidden() -> None:
         error = {f"level-{depth}": [error, 7]}
 
 
-@pytest.mark.integration
-def test_event_parses_json_once_and_visible_events_passes_chunks_through_without_key(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.property
+def test_event_visibility_and_parse_counts_are_invariant_to_provider_chunking(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
-
     from reef.inference.model_entry import ModelEntry
     from reef.inference.named_models import NamedModelHandler
 
-    read = count_json_reads(monkeypatch)
-    redaction = KeyRedaction("sk-secret")
+    def handler(key):
+        return NamedModelHandler(
+            "test",
+            ModelEntry(
+                base_url="http://127.0.0.1:1",
+                model="m",
+                api="openai",
+                timeout_s=10.0,
+                api_key=key,
+                api_key_env=None,
+                metadata=None,
+            ),
+        )
+
+    plain, protected = handler(None), handler("sk-secret")
     frame = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
-    assert redaction.event(frame) == frame
-    assert len(read) == 1
+    wire = frame + b'data: {"error":{"message":"sk-secret"}}\n\n'
+    read = count_json_reads(monkeypatch)
+    loads = json.JSONDecoder().decode
 
-    handler = NamedModelHandler(
-        "test",
-        ModelEntry(
-            base_url="http://127.0.0.1:1",
-            model="m",
-            api="openai",
-            timeout_s=10.0,
-            api_key=None,
-            api_key_env=None,
-            metadata=None,
-        ),
-    )
-    raw = [b'data: {"a":', b"1}\n\n"]
-
-    async def source():
-        for chunk in raw:
+    async def source(chunks):
+        for chunk in chunks:
             yield chunk
 
-    async def collect():
-        return [chunk async for chunk in handler.visible_events(source())]
+    async def run():
+        for cut in range(1, len(wire)):
+            raw = [wire[:cut], wire[cut:]]
+            read.clear()
+            assert [chunk async for chunk in plain.visible_events(source(raw))] == raw
+            assert not read
+            answer, error = [chunk async for chunk in protected.visible_events(source(raw))]
+            assert answer == frame and len(read) == 2
+            assert loads(error.removeprefix(b"data: ").decode()) == {"error": {"message": "***"}}
 
-    assert asyncio.run(collect()) == raw
+    asyncio.run(run())

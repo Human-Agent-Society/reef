@@ -138,7 +138,7 @@ def test_a_file_uri_requires_an_absolute_directory(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
-def test_a_uri_goes_to_the_reader_of_its_scheme() -> None:
+def test_a_uri_goes_to_the_reader_of_its_scheme(tmp_path: Path) -> None:
     sources = ArtifactSources.from_setting([f"{__name__}:MemoryReader"])
     # A configured reader replaces the built-in reader of a scheme it reads.
     assert sorted(type(reader).__name__ for reader in sources.readers) == [
@@ -146,8 +146,14 @@ def test_a_uri_goes_to_the_reader_of_its_scheme() -> None:
         "HuggingFaceReader",
         "MemoryReader",
     ]
-    files = sources.open("s3://bucket/model")
-    assert (files.version, files.read_bytes("uri.txt")) == ("v1", b"s3://bucket/model")
+    for name in ("model", "model 2", "weights-β"):
+        folder = write_tree(tmp_path / name, {"uri.txt": name.encode()})
+        for uri, expected, version in (
+            (folder.as_uri(), name.encode(), ""),
+            (f"s3://bucket/{name}", f"s3://bucket/{name}".encode(), "v1"),
+        ):
+            files = sources.open(uri)
+            assert (files.version, files.read_bytes("uri.txt")) == (version, expected)
     for uri in ("/no/scheme", "ftp://host/model"):
         with pytest.raises(ValueError, match="no URI of a known scheme"):
             sources.open(uri)

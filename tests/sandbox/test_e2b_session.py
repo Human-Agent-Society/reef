@@ -189,6 +189,11 @@ def records(home: Path) -> list[str]:
 def test_a_command_ends_with_its_status_output_and_environment(
     session: E2BSession, sandbox: Sandbox, tmp_path
 ) -> None:
+    sandbox.commands.unreachable = True
+    with pytest.raises(ProgramLaunchError, match="could not run the command: no route"):
+        session.execute("true", env={}, timeout=60)
+    assert not sandbox.commands.started and not records(tmp_path)
+    sandbox.commands.unreachable = False
     command = 'echo "it\'s $NAME $DEPLOYMENT_KEY"; echo wrong >&2; exit 7'
     outcome = session.execute(command, env={"NAME": "here"}, timeout=60)
     # The deployment's own environment stays out of a command that is not its own.
@@ -334,12 +339,6 @@ def test_a_steady_stream_ends_an_outage(session: E2BSession, sandbox: Sandbox, m
     assert sandbox.commands.connects == len(drops())
 
 
-def test_a_command_that_cannot_start_raises(session: E2BSession, sandbox: Sandbox) -> None:
-    sandbox.commands.unreachable = True
-    with pytest.raises(ProgramLaunchError, match="could not run the command: no route"):
-        session.execute("true", env={}, timeout=60)
-
-
 def test_the_network_is_limited_to_the_hosts_or_closed(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
     from pathlib import PurePosixPath
     from reef.core.recipe_rounds.manifest import SrcLimits
@@ -361,9 +360,19 @@ def test_the_network_is_limited_to_the_hosts_or_closed(session: E2BSession, sand
         session.limit_network([])
 
 
-def test_a_file_is_read_piece_by_piece_and_closed_early(session: E2BSession, sandbox: Sandbox, tmp_path) -> None:
-    (tmp_path / "big").write_bytes(b"x" * 10_000)
-    assert [len(piece) for piece in session.read_stream("/root/big")] == [4096, 4096, 1808]
+def test_file_stream_and_bounded_read_agree_across_chunk_boundaries(
+    session: E2BSession, sandbox: Sandbox, tmp_path
+) -> None:
+    data = bytes(range(256)) * 39 + b"complete payload"
+    (tmp_path / "big").write_bytes(data)
+    chunks = list(session.read_stream("/root/big"))
+    assert list(map(len, chunks)) == [4096, 4096, 1808]
+    assert b"".join(chunks) == data
     with closing(session.read_stream("/root/big")) as pieces:
-        next(pieces)
+        assert next(pieces) == data[:4096]
     assert sandbox.files.closed == 2
+    for boundary in (4096, 8192, len(data)):
+        for limit in range(boundary - 1, boundary + 2):
+            before = sandbox.files.closed
+            assert session.read_start("/root/big", limit) == data[:limit]
+            assert sandbox.files.closed == before + 1

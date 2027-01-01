@@ -86,10 +86,43 @@ def random_pixels(model, dtype):
 
 
 @pytest.mark.integration
-def test_patch_calls_the_module(patched_slime):
-    patched = (patched_slime / "slime_plugins/models/qwen3_5_vl.py").read_text()
-    assert "from .qwen3_5_vision_numerics import match_sglang_vision_numerics" in patched
-    assert "match_sglang_vision_numerics(vision_model)" in patched
+def test_patch_calls_the_module(patched_slime, monkeypatch):
+    import ast
+    import sys
+
+    # Run the patched image's loader in isolation, without importing Megatron.
+    path = patched_slime / "slime_plugins/models/qwen3_5_vl.py"
+    source = ast.parse(path.read_text())
+    loader = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == "_load_vision_model")
+    imports = [n for n in source.body if isinstance(n, ast.ImportFrom) and n.module == "qwen3_5_vision_numerics"]
+    assert len(imports) == 1 and imports[0].level == 1
+    applied = []
+    monkeypatch.setitem(
+        sys.modules,
+        "vision_fixture.qwen3_5_vision_numerics",
+        SimpleNamespace(match_sglang_vision_numerics=applied.append),
+    )
+    cls = SimpleNamespace(_from_config=lambda config: torch.nn.Linear(config.width, 2))
+    for name in ("qwen3_5", "qwen3_5_moe"):
+        monkeypatch.setitem(
+            sys.modules,
+            f"transformers.models.{name}.modeling_{name}",
+            SimpleNamespace(Qwen3_5VisionModel=cls, Qwen3_5MoeVisionModel=cls),
+        )
+    namespace = {"torch": torch, "__package__": "vision_fixture"}
+    exec(compile(ast.Module([*imports, loader], type_ignores=[]), str(path), "exec"), namespace)
+    dense, moe = [
+        namespace["_load_vision_model"](
+            SimpleNamespace(model_type=name, vision_config=SimpleNamespace(width=3)), torch.float64, True
+        )
+        for name in ("qwen3_5", "qwen3_5_moe")
+    ]
+    assert applied == [dense]
+    for model in (dense, moe):
+        assert model.weight.dtype == torch.float64 and model.weight.shape == (2, 3)
+        assert all(
+            not parameter.tensor_model_parallel and parameter.partition_dim == -1 for parameter in model.parameters()
+        )
 
 
 @pytest.mark.integration
@@ -97,6 +130,7 @@ def test_local_rope_apply_matches_sglang():
     # Other test modules can put a stub sglang package in sys.modules. Import the real function.
     rotary_utils = pytest.importorskip("sglang.srt.layers.rotary_embedding.utils")
     apply_rotary_pos_emb_native = rotary_utils.apply_rotary_pos_emb_native
+    assert numerics.get_rope_apply() is apply_rotary_pos_emb_native
 
     generator = torch.Generator().manual_seed(2)
     q = torch.randn(24, 4, 16, generator=generator).to(torch.bfloat16)
@@ -121,9 +155,13 @@ def test_unsupported_transformers_leaves_model_unchanged(monkeypatch):
     # The warning names the installed transformers version.
     pytest.importorskip("transformers")
     monkeypatch.setattr(numerics, "transformers_api_supported", lambda: False)
-    model = torch.nn.Module()
-    assert not numerics.match_sglang_vision_numerics(model, rope_apply=numerics.get_local_rope_apply())
-    assert "forward" not in model.__dict__
+    model = torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.ReLU(), torch.nn.Linear(4, 2))
+    rows = torch.arange(9, dtype=torch.float32).reshape(3, 3)
+    before = model(rows)
+    for _ in range(2):
+        assert not numerics.match_sglang_vision_numerics(model, rope_apply=numerics.get_local_rope_apply())
+        assert all("forward" not in layer.__dict__ for layer in model.modules())
+        assert torch.equal(model(rows), before)
 
 
 @pytest.mark.property
@@ -202,12 +240,6 @@ def test_tower_calls_the_hf_forward_once_per_image_with_sglang_weights(monkeypat
         model(pixels, grid_thw=torch.tensor(GRIDS[:2]))
     with pytest.raises(ValueError, match="pixel rows"):
         model(pixels[:-8], grid_thw=torch.tensor(GRIDS))
-
-
-@pytest.mark.integration
-def test_default_rope_apply_is_sglang_function():
-    rotary_utils = pytest.importorskip("sglang.srt.layers.rotary_embedding.utils")
-    assert numerics.get_rope_apply() is rotary_utils.apply_rotary_pos_emb_native
 
 
 @pytest.mark.integration

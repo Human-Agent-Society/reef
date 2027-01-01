@@ -108,15 +108,31 @@ class BrokenTokenizer(RefusingTokenizer):
 
 
 @pytest.mark.integration
-def test_a_chat_template_that_does_not_compile_is_no_refusal_of_the_messages() -> None:
-    """No change of the messages repairs the template, so the service answers with its own error, not a 400."""
-    handler = SGLangInferenceHandler("http://127.0.0.1:9", model_path="m", tokenizer=BrokenTokenizer())
-    with pytest.raises(jinja2.TemplateSyntaxError):
-        handler._render_prompt({"messages": [USER]})
+def test_a_broken_template_fails_at_the_replica_without_blaming_the_caller(tmp_path: Path) -> None:
+    async def run():
+        for handler_class in (SGLangInferenceHandler, VLLMInferenceHandler):
+            handler = handler_class("http://127.0.0.1:9", model_path="m", tokenizer=BrokenTokenizer())
+            client, _ = replica_client(tmp_path, handler)
+            async with client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    json={"model": "m", "messages": [USER], "max_tokens": 5},
+                    headers={"x-reef-scenario": SCENARIO},
+                )
+                assert response.status == 500
+                assert "refuses these messages" not in await response.text()
+
+    asyncio.run(run())
 
 
-@pytest.mark.integration
-def test_a_chat_template_that_renders_answers_as_before() -> None:
-    """A template that renders is untouched: the render returns its token IDs."""
-    handler = SGLangInferenceHandler("http://127.0.0.1:9", model_path="m", tokenizer=RefusingTokenizer())
-    assert handler._render_prompt({"messages": [USER]}) == [ord(char) for char in "<user>Hi.<assistant>"]
+@pytest.mark.property
+def test_valid_chat_histories_render_exactly_once_for_both_engines() -> None:
+    for handler_class in (SGLangInferenceHandler, VLLMInferenceHandler):
+        handler = handler_class("http://127.0.0.1:9", model_path="m", tokenizer=RefusingTokenizer())
+        for system in (False, True):
+            messages = [SYSTEM, USER] if system else [USER]
+            text = ("<system>Be brief." if system else "") + "<user>Hi."
+            for n in range(5):
+                assert handler._render_prompt({"messages": messages}) == list(map(ord, text + "<assistant>"))
+                messages.extend([{"role": "assistant", "content": str(n)}, {"role": "user", "content": f"¿{n}?"}])
+                text += f"<assistant>{n}<user>¿{n}?"

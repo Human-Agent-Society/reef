@@ -49,16 +49,35 @@ def test_only_a_fresh_weights_only_schedule_replays_rollouts_once(overrides):
         uninterrupted.step(128)
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("samples", [0, 49])
-def test_resume_uses_confirmed_samples_including_partial_batches(tmp_path, samples):
+@pytest.mark.property
+@pytest.mark.parametrize("weights_only", [False, True])
+@pytest.mark.parametrize("ckpt_step", [3, None])
+def test_confirmed_progress_restores_every_partial_batch_and_signed_scheduler_adjustment(
+    tmp_path, weights_only, ckpt_step
+):
     iteration = tmp_path / "iter_0000003"
     iteration.mkdir()
-    (iteration / "reef_scheduler_samples.txt").write_text(f"{samples}\n")
-    args = resume_args(load=str(tmp_path), ckpt_step=3, rollout_batch_size=16)
-    scheduler = _CosineScheduler(2e-6, 2e-7, 160)
-    assert restore_scheduler_progress(args, 4, scheduler) == samples
-    assert scheduler.num_steps == samples
+    uninterrupted = _CosineScheduler(4e-6, 2e-7, 64)
+    # Simulate every offset from a completely skipped rollout through one past decay.
+    for confirmed in range(66):
+        (iteration / "reef_scheduler_samples.txt").write_text(f"{confirmed}\n")
+        for consumed in (0,) if weights_only else (0, 16, 64):
+            args = resume_args(
+                load=str(tmp_path),
+                save=str(tmp_path),
+                ckpt_step=ckpt_step,
+                rollout_batch_size=16,
+                no_load_optim=weights_only,
+                override_opt_param_scheduler=not weights_only,
+                consumed_train_samples=consumed,
+            )
+            resumed = _CosineScheduler(4e-6, 2e-7, 64)
+            resumed.step(consumed)
+            assert restore_scheduler_progress(args, 4, resumed) == confirmed - consumed
+            assert resumed.num_steps == confirmed and resumed.lr == pytest.approx(uninterrupted.lr)
+            assert restore_scheduler_progress(args, 4, resumed) == 0
+            assert resumed.num_steps == confirmed
+        uninterrupted.step(1)
 
 
 @pytest.mark.integration
@@ -71,33 +90,6 @@ def test_malformed_counts_do_not_select_the_legacy_estimate(tmp_path, value):
     with pytest.raises(ValueError, match="invalid scheduler"):
         restore_scheduler_progress(resume_args(load=str(tmp_path)), 4, scheduler)
     assert scheduler.num_steps == 0
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(("confirmed", "consumed"), [(49, 0), (17, 16), (0, 64)])
-@pytest.mark.parametrize("ckpt_step", [3, None])
-def test_optimizer_override_keeps_runtime_bounds_at_the_confirmed_sample(tmp_path, confirmed, consumed, ckpt_step):
-    iteration = tmp_path / "iter_0000003"
-    iteration.mkdir()
-    (iteration / "reef_scheduler_samples.txt").write_text(f"{confirmed}\n")
-    args = resume_args(
-        load=str(tmp_path),
-        save=str(tmp_path),
-        ckpt_step=ckpt_step,
-        no_load_optim=False,
-        override_opt_param_scheduler=True,
-        consumed_train_samples=consumed,
-    )
-    # Megatron applies the runtime bounds, then replaces the scheduler count with consumed_train_samples.
-    resumed = _CosineScheduler(4e-6, 2e-7, 64)
-    resumed.step(consumed)
-    uninterrupted = _CosineScheduler(4e-6, 2e-7, 64)
-    uninterrupted.step(confirmed)
-
-    restore_scheduler_progress(args, 4, resumed)
-    assert resumed.num_steps == confirmed
-    assert resumed.lr == pytest.approx(uninterrupted.lr)
-    assert restore_scheduler_progress(args, 4, resumed) == 0
 
 
 @pytest.mark.integration

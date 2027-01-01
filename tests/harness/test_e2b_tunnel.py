@@ -51,41 +51,77 @@ from reef.harness.harbor import bridge_client
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("disconnects", [1, 3])
-def test_command_disconnect_reconnects_without_starting_the_command_again(tmp_path, monkeypatch, disconnects):
+@pytest.mark.parametrize(
+    "drops, elapsed, failure",
+    [
+        (1, 2, None),
+        (2, 2, None),
+        (3, 2, ProgramLaunchError),
+        (1, 60, ProgramTimeoutError),
+        (2, 59, ProgramTimeoutError),
+    ],
+)
+def test_disconnected_process_resumes_only_within_both_retry_and_time_budgets(
+    tmp_path, monkeypatch, drops, elapsed, failure
+):
     pytest.importorskip("e2b")
     rpc = pytest.importorskip("connectrpc.errors")
     from connectrpc.code import Code
+    from reef.execution.sandbox.e2b import commands, executor
 
-    sandbox = Mock()
-    command = sandbox.commands.run.return_value
-    command.pid = 42
-    failure = rpc.ConnectError(Code.INTERNAL, "peer closed connection without sending TLS close_notify")
-    command.wait.side_effect = failure
-    resumed = sandbox.commands.connect.return_value
-    resumed.pid = 42
-    if disconnects == 1:
-        resumed.wait.return_value = SimpleNamespace(exit_code=0, stdout="complete output", stderr="")
-    else:
-        resumed.wait.side_effect = failure
-    pushed, pulled = [], []
+    events = []
+    now = 0
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=lambda delay: None)
+    for module in (executor, commands):
+        monkeypatch.setattr(module, "time", clock)
+
+    class Process:
+        pid = 42
+
+        def wait(self):
+            nonlocal now
+            now += elapsed
+            if now <= drops * elapsed:
+                raise rpc.ConnectError(Code.INTERNAL, "connection interrupted")
+            return SimpleNamespace(exit_code=0, stdout="complete output", stderr="")
+
+        def disconnect(self):
+            events.append("disconnect")
+
+    class Commands:
+        def run(self, command, *, background, **kwargs):
+            assert background
+            events.append("start")
+            return Process()
+
+        def connect(self, pid, *, timeout):
+            events.append(("resume", pid, timeout))
+            return Process()
+
+        def kill(self, pid):
+            events.append(("kill", pid))
+
+    sandbox = SimpleNamespace(commands=Commands(), kill=lambda **kwargs: None)
     with closing(E2BSession(sandbox)) as session:
-        monkeypatch.setattr(session, "push", pushed.append)
-        monkeypatch.setattr(session, "pull", pulled.append)
-        if disconnects == 1:
-            outcome = session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
-            assert outcome == ProcessOutcome(0, "complete output", "")
+        monkeypatch.setattr(session, "push", lambda root: events.append(("push", root)))
+        monkeypatch.setattr(session, "pull", lambda root: events.append(("pull", root)))
+
+        def launch():
+            return session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
+
+        if failure:
+            with pytest.raises(failure, match="connection" if failure == ProgramLaunchError else "60 s"):
+                launch()
         else:
-            with pytest.raises(ProgramLaunchError, match="connection"):
-                session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
-            sandbox.commands.kill.assert_called_once_with(42)
-    sandbox.commands.run.assert_called_once()
-    assert sandbox.commands.run.call_args.kwargs["background"] is True
-    assert sandbox.commands.connect.call_count == min(disconnects, 2)
-    for call in sandbox.commands.connect.call_args_list:
-        assert call.args == (42,)
-        assert 0 < call.kwargs["timeout"] < 60
-    assert pushed == pulled == [tmp_path]
+            assert launch() == ProcessOutcome(0, "complete output", "")
+    expected = [("push", tmp_path), "start"]
+    for attempt in range(1, min(2, drops) + 1):
+        expected.append("disconnect")
+        if attempt * elapsed < 60:
+            expected.append(("resume", 42, 60 - attempt * elapsed))
+    if failure:
+        expected.append(("kill", 42))
+    assert events == [*expected, ("pull", tmp_path)]
 
 
 @pytest.mark.integration
@@ -108,30 +144,6 @@ def test_command_timeout_kills_the_process_before_copying_its_files(tmp_path, mo
             session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
     assert pulled == [tmp_path]
     sandbox.commands.connect.assert_not_called()
-
-
-@pytest.mark.integration
-def test_reconnecting_does_not_extend_the_command_deadline(tmp_path, monkeypatch):
-    pytest.importorskip("e2b")
-    rpc = pytest.importorskip("connectrpc.errors")
-    from connectrpc.code import Code
-
-    from reef.execution.sandbox.e2b import commands, executor
-
-    clock = SimpleNamespace(monotonic=Mock(side_effect=[0.0, 61.0]))
-    for module in (executor, commands):
-        monkeypatch.setattr(module, "time", clock)
-    sandbox = Mock()
-    process = sandbox.commands.run.return_value
-    process.pid = 42
-    process.wait.side_effect = rpc.ConnectError(Code.INTERNAL, "connection interrupted")
-    with closing(E2BSession(sandbox)) as session:
-        monkeypatch.setattr(session, "push", lambda root: None)
-        monkeypatch.setattr(session, "pull", lambda root: None)
-        with pytest.raises(ProgramTimeoutError):
-            session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
-    sandbox.commands.connect.assert_not_called()
-    sandbox.commands.kill.assert_called_once_with(42)
 
 
 class Gateway:
@@ -353,14 +365,19 @@ def test_a_request_target_that_is_not_a_path_never_leaves_the_reef_port(tunnel, 
 
 
 @pytest.mark.integration
-def test_the_tunnel_answers_no_one_without_the_secret(tunnel) -> None:
-    _, _, tunnel_port = tunnel
-    for secret in (None, "wrong"):
-        headers = {} if secret is None else {"x-relay-secret": secret}
-        request = urllib.request.Request(f"http://127.0.0.1:{tunnel_port}/next", headers=headers)
-        with pytest.raises(urllib.error.HTTPError) as refused:
-            urllib.request.urlopen(request, timeout=60)
-        assert refused.value.code == 403
+def test_tunnel_authenticates_each_operation_before_dispatch(tunnel) -> None:
+    gateway, _, tunnel_port = tunnel
+    for path, data in (("/ready", None), ("/next", None), ("/reply/unknown", b"{}")):
+        for secret in (None, "wrong"):
+            headers = {} if secret is None else {"x-relay-secret": secret}
+            request = urllib.request.Request(f"http://127.0.0.1:{tunnel_port}{path}", data=data, headers=headers)
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(request, timeout=60)
+            assert refused.value.code == 403
+    assert gateway.received == []
+    ready = urllib.request.Request(f"http://127.0.0.1:{tunnel_port}/ready", headers={"x-relay-secret": "s3cret"})
+    with urllib.request.urlopen(ready, timeout=60) as response:
+        assert response.status == 200
 
 
 @pytest.mark.integration
@@ -1082,33 +1099,30 @@ def test_an_e2b_relay_gets_the_sandboxs_traffic_token_when_the_service_returns_o
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("target", ["local", "remote"])
-@pytest.mark.parametrize(
-    "header_lines",
-    [b"Content-Length: abc\r\n", b"Content-Length: -1\r\n"],
-    ids=["non-numeric", "negative"],
-)
-def test_relay_rejects_invalid_content_length_with_400(target: str, header_lines: bytes) -> None:
+def test_malformed_length_never_allocates_a_relay_request() -> None:
     relay = Relay("test-secret")
-    local_server = serve(relay.local_handler())
-    tunnel_server = serve(relay.tunnel_handler())
+    local = serve(relay.local_handler())
+    tunnel = serve(relay.tunnel_handler())
     try:
-        if target == "local":
-            port, path, extra = local_server.server_port, "/echo", b""
-        else:
-            port, path, extra = tunnel_server.server_port, "/reply/abc", b"x-relay-secret: test-secret\r\n"
-        with socket.create_connection(("127.0.0.1", port), timeout=60) as sock:
-            sock.settimeout(60)
-            sock.sendall(
-                f"POST {path} HTTP/1.1\r\n".encode() + b"Host: 127.0.0.1\r\n" + extra + header_lines + b"\r\n{}"
-            )
-            response = sock.recv(4096)
+        for server, path, extra in ((local, "/echo", b""), (tunnel, "/reply/abc", b"x-relay-secret: test-secret\r\n")):
+            for length in (b"abc", b"-1", b"-2048", b"1.5"):
+                with socket.create_connection(("127.0.0.1", server.server_port), timeout=60) as sock:
+                    sock.sendall(
+                        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n".encode()
+                        + extra
+                        + b"Content-Length: "
+                        + length
+                        + b"\r\nConnection: close\r\n\r\n{}"
+                    )
+                    response = http.client.HTTPResponse(sock)
+                    with response:
+                        response.begin()
+                        assert response.status == 400
+                assert not relay.open and not relay.waiting and not relay.given
     finally:
-        for server in (local_server, tunnel_server):
+        for server in (local, tunnel):
             server.shutdown()
             server.server_close()
-    status_line = response.split(b"\r\n", 1)[0]
-    assert b" 400 " in status_line, f"unexpected response: {response!r}"
 
 
 @pytest.mark.integration

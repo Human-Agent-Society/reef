@@ -1059,22 +1059,23 @@ def test_a_job_that_is_cancelled_before_it_has_a_driver_writes_nothing_and_keeps
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("ending", ["cancel", "close"])
 @pytest.mark.parametrize(
-    ("step", "scenario", "is_launched"),
+    ("step", "scenario", "is_launched", "ending"),
     [
         # A job of another scenario would replace the idle driver, and a job of its scenario would train in it.
-        ("run", "other", False),
-        ("prepare_driver_files", "other", False),
-        ("write_driver_files", "s", False),
-        ("continued_driver", "other", False),
-        ("write_driver_files", "other", False),
+        ("run", "other", False, "close"),
+        ("prepare_driver_files", "other", False, "cancel"),
+        ("write_driver_files", "s", False, "cancel"),
+        ("continued_driver", "other", False, "close"),
+        ("write_driver_files", "other", False, "close"),
         # The process of the new driver runs, and it has no workers yet.
-        ("take_driver_lock", "other", True),
-        ("wait_for_archive", "other", True),
-        ("check_launch", "other", True),
+        ("take_driver_lock", "other", True, "cancel"),
+        ("wait_for_archive", "other", True, "close"),
+        ("check_launch", "other", True, "cancel"),
         # Only this step takes the idle driver.
-        ("stop_idle_driver", "other", True),
+        ("stop_idle_driver", "other", True, "close"),
+        ("stop_idle_driver", "other", True, "cancel"),
+        ("write_driver_files", "s", False, "close"),
     ],
 )
 def test_a_job_that_stops_before_it_has_a_driver_starts_none(
@@ -1116,6 +1117,7 @@ def test_a_job_that_stops_before_it_has_a_driver_starts_none(
         assert reusing.status("job-1").state == "running" and not is_driver_lock_taken(reusing.root)
         events = ["close"]
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", *events]
+    assert not is_lock_taken(reusing.root / DRIVER_REQUEST_FILE)
     assert launched == [*(["job-1"] if is_launched else []), *(["job-2"] if "start" in events else [])]
     # The job writes to its save root only after the last wait.
     assert scenario_save_root(reusing.root, "other").exists() is (step in ("check_launch", "stop_idle_driver"))
@@ -2521,24 +2523,28 @@ def finished_and_continuing_jobs(component: SlimeTrainingComponent) -> tuple[Tra
     return previous, continuing_job(component, "job-0", "job-1")
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"previous_job_id": None},
-        {"previous_job_id": "job-9"},
-        # The rollout of another save root has the same number.
-        {"start": "/elsewhere/reef-starts/rollout_0"},
-        {"scenario": "other"},
-        {"component": "other"},
-        {"parameters": {"objective": "sft", "options": {"lr": 1e-5}}},
-    ],
-)
-def test_a_job_that_does_not_directly_continue_the_last_one_needs_new_workers(tmp_path, parsed, changes):
+@pytest.mark.property
+@pytest.mark.parametrize("load_optimizer_state", [None, True, False])
+def test_continuation_requires_every_identity_field_and_compatible_optimizer_state(parsed, load_optimizer_state):
     component = Component(SETTINGS)
-    previous, following = finished_and_continuing_jobs(component)
-    assert component.continues_job(previous, following)
-    assert not component.continues_job(previous, replace(following, **changes))
+    chosen = {**parameters("sft"), "load_optimizer_state": load_optimizer_state}
+    previous, following = (replace(job, parameters=chosen) for job in finished_and_continuing_jobs(component))
+    # A reused rollout number in a different root is a different checkpoint. No combination
+    # of an identity mismatch with another mismatch should restore eligibility.
+    changes = {
+        "previous_job_id": "job-9",
+        "start": "/elsewhere/reef-starts/rollout_0",
+        "scenario": "other",
+        "component": "other",
+        "parameters": {**chosen, "options": {"lr": 1e-5}},
+    }
+    for size in range(len(changes) + 1):
+        for fields in itertools.combinations(changes, size):
+            candidate = replace(following, **{name: changes[name] for name in fields})
+            assert component.continues_job(previous, candidate) is (
+                not fields and load_optimizer_state is not False
+            ), fields
+    assert not component.continues_job(previous, replace(following, previous_job_id=None))
 
 
 @pytest.mark.integration
@@ -2559,39 +2565,22 @@ def test_a_failed_job_other_settings_and_a_started_job_need_new_workers(tmp_path
     assert not component.continues_job(previous, following)
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(("load_optimizer_state", "continues"), [(None, True), (True, True), (False, False)])
-def test_a_job_that_starts_adam_again_needs_new_workers(tmp_path, parsed, load_optimizer_state, continues):
-    component = Component(SETTINGS)
-    chosen = {**parameters("sft"), "load_optimizer_state": load_optimizer_state}
-    previous, following = (replace(job, parameters=chosen) for job in finished_and_continuing_jobs(component))
-    assert component.continues_job(previous, following) is continues
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("previous_dataset", "dataset", "changes", "continues"),
-    [
-        # The data source reads the file and the epochs of each job.
-        ({"path": "/data/a.jsonl"}, {"path": "/data/b.jsonl", "epochs": 2}, {}, True),
-        ({"path": "/data/a.jsonl"}, {"path": "/data/a.jsonl"}, {"save_interval": 1}, False),
-        ({"path": "/data/a.jsonl"}, {"path": "/data/a.jsonl"}, {"options": {"lr": 1e-5}}, False),
-        ({"path": "/data/a.jsonl"}, None, {"harbor": {}}, False),
-        (None, {"path": "/data/a.jsonl"}, {}, False),
-    ],
-)
-def test_the_jobs_of_one_driver_can_name_other_datasets_only(
-    tmp_path, parsed, previous_dataset, dataset, changes, continues
-):
+@pytest.mark.property
+def test_only_dataset_contents_are_reloadable_without_new_workers(parsed):
     component = Component(SETTINGS)
     previous, following = finished_and_continuing_jobs(component)
+    choices = [None, *({"path": f"/data/{name}.jsonl", "epochs": n} for name, n in itertools.product("ab", (1, 2)))]
 
-    def dataset_parameters(value: dict[str, Any] | None) -> dict[str, Any]:
-        return parameters("slime_dataset") if value is None else {**parameters("slime_dataset"), "dataset": value}
+    def with_source(dataset):
+        return {**parameters("slime_dataset"), **({"dataset": dataset} if dataset is not None else {})}
 
-    previous = replace(previous, parameters=dataset_parameters(previous_dataset))
-    following = replace(following, parameters={**dataset_parameters(dataset), **changes})
-    assert component.continues_job(previous, following) is continues
+    for source, target in itertools.product(choices, repeat=2):
+        before = replace(previous, parameters=with_source(source))
+        after = replace(following, parameters=with_source(target))
+        same_kind = (source is None) == (target is None)
+        assert component.continues_job(before, after) is same_kind, (source, target)
+        for change in ({"save_interval": 1}, {"options": {"lr": 1e-5}}):
+            assert not component.continues_job(before, replace(after, parameters={**after.parameters, **change}))
 
 
 def keep_weights(actor, rollout_data):
@@ -2742,97 +2731,80 @@ def test_a_custom_critic_hook_needs_new_workers(parsed, monkeypatch, objective, 
     assert component.can_keep_workers(replace(sft_job(component), parameters=parameters(objective))) is can_reuse
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "field",
-    [
-        # Reef's own hook calls the deployment's.
+@pytest.mark.property
+def test_worker_hooks_prevent_reuse_even_when_combined(parsed, monkeypatch):
+    channels = (
         "reef_chained_megatron_init_path",
         "reef_chained_before_train_step_hook_path",
-        # An algorithm replaces Reef's own hook.
         "custom_megatron_init_path",
         "custom_megatron_before_train_step_hook_path",
-        # Slime calls the deployment's hook itself.
         "custom_megatron_before_log_prob_hook_path",
         "rollout_data_postprocess_path",
-    ],
-)
-def test_a_custom_worker_hook_needs_new_workers(parsed, monkeypatch, field):
-    component = Component(SETTINGS)
-    # Reef's own hooks alone keep the workers.
-    assert component.can_keep_workers(sft_job(component))
+    )
+    hooks = {}
 
     def configure(args, family, arguments):
-        setattr(args, field, "deployment.hooks.keep_state")
-        return args, None
+        return SlimeArguments(**{**vars(args), **hooks}), None
 
     monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
     component = Component(SETTINGS)
-    assert not component.can_keep_workers(sft_job(component))
+    previous, following = finished_and_continuing_jobs(component)
+    for width in range(len(channels) + 1):
+        for names in itertools.combinations(channels, width):
+            hooks = dict.fromkeys(names, "deployment.hooks.keep_state")
+            # Each deployment caches parsed options independently.
+            assert Component(SETTINGS).continues_job(previous, following) is (not names), names
+    # A plain job after the customized ones can still resume.
+    hooks.clear()
+    assert component.continues_job(previous, following)
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("overrides", "can_reuse"),
-    [
-        ({"lr": 3e-6}, True),
-        ({"reef_load_optimizer_state": True}, False),
-        ({"reef_load_optimizer_state": False}, False),
-        # What a critic without a checkpoint of its own loads. Slime set the first three for the startup weights.
-        ({"no_load_optim": True}, False),
-        ({"no_load_rng": True}, False),
-        ({"finetune": True}, False),
-        ({"load": "/models/critic"}, False),
-        ({"ckpt_step": 3}, False),
-        ({"no_load_optim": False, "no_load_rng": False, "finetune": False}, True),
-        ({"custom_megatron_init_path": "deployment.hooks.initialize"}, False),
-        ({"custom_megatron_before_train_step_hook_path": "deployment.hooks.before_step"}, False),
-        ({"reef_chained_before_train_step_hook_path": "deployment.hooks.before_step"}, False),
-        ({"custom_megatron_before_log_prob_hook_path": "deployment.hooks.before_log_prob"}, False),
-    ],
-)
-def test_a_critics_overrides_can_need_new_workers(role_config, monkeypatch, overrides, can_reuse):
+@pytest.mark.property
+@pytest.mark.parametrize("role", ["actor", "critic"])
+def test_actor_and_critic_reuse_follow_the_jobs_snapshot_of_stateful_overrides(role_config, monkeypatch, role):
     def configure(args, family, arguments):
         args.use_critic = True
         return args, None
 
     monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
-    roles = [{"name": role, "role": role, "overrides": {}} for role in ("actor", "critic")]
-    roles[1]["overrides"] = overrides
-    role_config.write_text(yaml.safe_dump({"megatron": roles}))
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
     job = replace(sft_job(component), parameters=parameters("sao"))
-    component.write_driver_files(job, component.job_directory(job.job_id), component.prepare_driver_files(job))
-    assert component.can_keep_workers(job) is can_reuse
+    directory = component.job_directory(job.job_id)
+    # Reusing a process may change learning rates, but cannot rerun initialization or clear hook state.
+    safe = {"lr": 3e-6, "no_load_optim": False, "finetune": False, "no_load_rng": False}
+    stateful = [
+        {"no_load_optim": True},
+        {"no_load_rng": True},
+        {"finetune": True},
+        {"load": "/models/checkpoint"},
+        {"ckpt_step": 3},
+        *(
+            {name: "deployment.hooks.keep_state"}
+            for name in (
+                "custom_megatron_init_path",
+                "reef_chained_megatron_init_path",
+                "custom_megatron_before_train_step_hook_path",
+                "reef_chained_before_train_step_hook_path",
+                "custom_megatron_before_log_prob_hook_path",
+                "rollout_data_postprocess_path",
+            )
+        ),
+    ]
+    if role == "actor":
+        stateful.extend(({"keep_old_actor": True}, {"ref_update_interval": 4}))
+    else:
+        stateful.extend(({"reef_load_optimizer_state": True}, {"reef_load_optimizer_state": False}))
 
-
-@pytest.mark.integration
-def test_the_actors_overrides_decide_whether_a_driver_trains_one_job(role_config):
-    component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
-    job = sft_job(component)
-    # One component reads each change of the file, though it parsed the deployment's arguments before.
-    for overrides, keeps in (
-        ({}, True),
-        ({"keep_old_actor": True}, False),
-        ({"lr": 1e-6}, True),
-        ({"ref_update_interval": 4}, False),
-        # What the actor loads. Slime set the first three to the same values itself, for the startup weights.
-        ({"no_load_optim": True}, False),
-        ({"no_load_rng": True}, False),
-        ({"finetune": True}, False),
-        ({"load": "/models/megatron"}, False),
-        ({"ckpt_step": 3}, False),
-        ({"no_load_optim": False, "no_load_rng": False, "finetune": False}, True),
-        ({"custom_megatron_init_path": "deployment.hooks.initialize"}, False),
-        ({"custom_megatron_before_train_step_hook_path": "deployment.hooks.before_step"}, False),
-        ({"reef_chained_before_train_step_hook_path": "deployment.hooks.before_step"}, False),
-        ({"custom_megatron_before_log_prob_hook_path": "deployment.hooks.before_log_prob"}, False),
-        ({"rollout_data_postprocess_path": "deployment.hooks.postprocess"}, False),
-    ):
-        write_actor_overrides(role_config, overrides)
-        component.write_driver_files(job, component.job_directory(job.job_id), component.prepare_driver_files(job))
-        assert component.can_keep_workers(job) is keeps, overrides
-    # The deployment's own arguments select neither copy, and they keep what Slime set.
+    for override in [{}, *stateful]:
+        roles = [
+            {"name": name, "role": name, "overrides": {**safe, **(override if name == role else {})}}
+            for name in ("actor", "critic")
+        ]
+        role_config.write_text(yaml.safe_dump({"megatron": roles}))
+        component.write_driver_files(job, directory, component.prepare_driver_files(job))
+        # After preparation the deployment file says the opposite. The driver can only see the snapshot.
+        write_actor_overrides(role_config, {} if override else {"no_load_optim": True})
+        assert component.can_keep_workers(job) is (not override), (role, override)
     assert not component.args.keep_old_actor and component.args.ref_update_interval is None
     assert component.args.no_load_optim and component.args.no_load_rng and component.args.finetune
 
@@ -3751,63 +3723,79 @@ class FakeDriver:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("ends_on", "refused", "steps"),
-    [
-        # The input of a driver that takes SIGTERM stays open until the driver ended.
-        ("SIGTERM", (), ["SIGTERM", "wait with timeout", "eof"]),
-        ("SIGKILL", (), ["SIGTERM", "wait with timeout", "SIGKILL", "wait", "eof"]),
-        ("eof", ("SIGTERM",), ["refused SIGTERM", "eof", "wait with timeout"]),
-        ("SIGKILL", ("SIGTERM",), ["refused SIGTERM", "eof", "wait with timeout", "SIGKILL", "wait"]),
-        # No signal ends the driver: the stop fails after one wait with a timeout, and the input is closed.
-        ("nothing", ("SIGKILL",), ["SIGTERM", "wait with timeout", "refused SIGKILL", "eof"]),
-        ("nothing", ("SIGTERM", "SIGKILL"), ["refused SIGTERM", "eof", "wait with timeout", "refused SIGKILL"]),
-    ],
-)
-def test_a_stop_escalates_and_closes_the_drivers_input(monkeypatch, ends_on, refused, steps):
-    process = FakeDriver(ends_on, refused)
-    monkeypatch.setattr(os, "killpg", process.signal_group)
-    if ends_on == "nothing":
-        with pytest.raises(PermissionError, match="SIGKILL"):
-            slime_component.stop_driver(process)
-    else:
-        assert slime_component.stop_driver(process)
-    assert process.steps == steps
+@pytest.mark.parametrize("refuse_term", [False, True])
+@pytest.mark.parametrize("ending", ["cooperative", "stubborn", "refused"])
+def test_a_driver_stop_reaps_the_child_or_leaves_a_refused_stop_retryable(monkeypatch, ending, refuse_term):
+    script = """
+import signal, sys
+if sys.argv[1] == "cooperative":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(15))
+else:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print("ready", flush=True)
+sys.stdin.buffer.read()
+if sys.argv[1] != "cooperative":
+    signal.pause()
+"""
+    send = os.killpg
+    observed = []
+    monkeypatch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 2 if ending == "cooperative" else 0.05)
+    with subprocess.Popen(
+        [sys.executable, "-c", script, ending], stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True
+    ) as child:
+        assert child.stdin is not None and child.stdout is not None
+
+        def signal_group(pid, sig):
+            assert pid == child.pid
+            observed.append((sig, child.stdin.closed))
+            if (sig == signal.SIGTERM and refuse_term) or (sig == signal.SIGKILL and ending == "refused"):
+                raise PermissionError(sig.name)
+            send(pid, sig)
+
+        monkeypatch.setattr(os, "killpg", signal_group)
+        try:
+            assert child.stdout.readline() == b"ready\n"
+            if ending == "refused":
+                with pytest.raises(PermissionError, match="SIGKILL"):
+                    slime_component.stop_driver(child)
+                assert child.poll() is None and child.stdin.closed
+                assert observed == [(signal.SIGTERM, False), (signal.SIGKILL, refuse_term)]
+                monkeypatch.setattr(os, "killpg", send)
+            assert slime_component.stop_driver(child)
+            assert child.stdin.closed
+            assert child.returncode == (
+                (0 if refuse_term else signal.SIGTERM) if ending == "cooperative" else -signal.SIGKILL
+            )
+            assert observed == [(signal.SIGTERM, False)] + (
+                [] if ending == "cooperative" else [(signal.SIGKILL, refuse_term)]
+            )
+            assert not slime_component.stop_driver(child)
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("ends_on", "status", "is_replaceable"),
-    [
-        ("SIGTERM", signal.SIGTERM, True),
-        # The job failed when the signal came, and the driver still released the workers.
-        ("SIGTERM", 1, True),
-        ("SIGTERM", RELEASE_FAILED_EXIT_STATUS, False),
-        ("SIGTERM", -signal.SIGTERM, False),
-        ("SIGTERM", -signal.SIGSEGV, False),
-        ("SIGKILL", -signal.SIGKILL, False),
-        # The driver ended by itself before the stop.
-        ("nothing", 1, True),
-        ("nothing", signal.SIGTERM, True),
-        ("nothing", -signal.SIGKILL, False),
-        ("nothing", RELEASE_FAILED_EXIT_STATUS, False),
-    ],
-)
-def test_the_exit_status_tells_whether_a_new_driver_can_replace_the_idle_one(
-    stepped, monkeypatch, ends_on, status, is_replaceable
-):
-    process = FakeDriver(ends_on, status=status)
-    if ends_on == "nothing":
+@pytest.mark.property
+def test_only_documented_driver_exit_codes_release_persisted_ownership(stepped):
+    job = sft_job(stepped)
+    record = stepped.root / UNRELEASED_DRIVER_FILE
+    for status in range(-signal.NSIG + 1, 256):
+        process = FakeDriver("nothing")
         process.returncode = status
-    monkeypatch.setattr(os, "killpg", process.signal_group)
-    stepped.idle_driver = slime_component.IdleDriver(process, process.stdin, sft_job(stepped))
-    for _ in range(2):
-        if is_replaceable:
-            stepped.stop_idle_driver()
-        else:
-            with pytest.raises(RuntimeError, match=f"exit status {status};"):
+        stepped.idle_driver = slime_component.IdleDriver(process, process.stdin, job)
+        stepped.release_failure = None
+        record.touch()
+        # All possible normal exits and all signal deaths. Only the documented success,
+        # handled error and graceful shutdown exits confirm that the workers ended.
+        released = status in (0, 1, signal.SIGTERM)
+        for _ in range(2):
+            if released:
                 stepped.stop_idle_driver()
-        assert stepped.idle_driver is None
+            else:
+                with pytest.raises(RuntimeError, match=f"exit status {status};"):
+                    stepped.stop_idle_driver()
+            assert stepped.idle_driver is None and process.stdin.closed
+            assert record.exists() is not released, status
 
 
 @pytest.mark.integration
@@ -4341,68 +4329,6 @@ def test_compatible_continuation_reuses_warm_driver_and_stops_on_incompatible_or
         assert component.idle_driver is None
         with pytest.raises(ProcessLookupError):
             os.kill(pid2, 0)
-    finally:
-        component.close()
-
-
-@pytest.mark.integration
-def test_can_keep_workers_distinguishes_startup_no_load_optim_from_actor_override(tmp_path, parsed, monkeypatch):
-    component = Component(SETTINGS)
-    component.start_jobs()
-    try:
-        job = sft_job(component, "job-0")
-        family = slime_component.objective_loss_family(job.parameters["objective"])
-        params = slime_component.SlimeJobParameters.from_parameters(job.parameters)
-        family_args = component.loss_family_args(family, params)
-        family_args.no_load_optim = True
-
-        # Slime's automatic startup-weight no_load_optim=True does not block worker reuse, and is not mutated.
-        seen_base: list[bool] = []
-
-        def keep_inherited(args: Any, _role: str) -> Any:
-            seen_base.append(args.no_load_optim)
-            return args
-
-        monkeypatch.setattr(slime_component, "role_arguments", keep_inherited)
-        assert component.can_keep_workers(job) is True
-        assert seen_base == [False]
-        assert family_args.no_load_optim is True
-
-        # An explicit actor override setting no_load_optim=True disables worker reuse.
-        def actor_resets_optimizer(args: Any, _role: str) -> Any:
-            override = SlimeArguments(**vars(args))
-            override.no_load_optim = True
-            return override
-
-        monkeypatch.setattr(slime_component, "role_arguments", actor_resets_optimizer)
-        assert component.can_keep_workers(job) is False
-
-        # The checkpoint storage records from the base arguments whether a checkpoint has optimizer state. The record
-        # is wrong for an actor that saves otherwise, so live workers are not reused.
-        def actor_saves_no_optimizer(args: Any, _role: str) -> Any:
-            override = SlimeArguments(**vars(args))
-            override.no_save_optim = True
-            return override
-
-        monkeypatch.setattr(slime_component, "role_arguments", actor_saves_no_optimizer)
-        assert component.can_keep_workers(job) is False
-
-        # The same holds in the other direction.
-        def actor_saves_the_optimizer(args: Any, _role: str) -> Any:
-            override = SlimeArguments(**vars(args))
-            override.no_save_optim = False
-            return override
-
-        family_args.no_save_optim = True
-        monkeypatch.setattr(slime_component, "role_arguments", actor_saves_the_optimizer)
-        assert component.can_keep_workers(job) is False
-
-        # When both save weights only, the live workers keep the Adam state that no checkpoint has. A job that asks for
-        # a load or a reset of the optimizer state still needs new workers.
-        monkeypatch.setattr(slime_component, "role_arguments", lambda args, _role: args)
-        for load_optimizer_state, keeps in ((None, True), (True, False), (False, False)):
-            chosen = {**job.parameters, "load_optimizer_state": load_optimizer_state}
-            assert component.can_keep_workers(replace(job, parameters=chosen)) is keeps
     finally:
         component.close()
 

@@ -87,45 +87,60 @@ def _settled(session, timeout_s: float = 60.0):
 
 class TestStudentSession:
     @pytest.mark.integration
-    def test_scripted_session_reaches_done_and_scores_first_reply(self, student_server):
+    @pytest.mark.parametrize(
+        "first",
+        [CLEAN_REPLY, AI_REPLY, "we take 15 minus 6 and then 1 plus 1 makes 2, easy"],
+        ids=["clean", "style", "missing-answer"],
+    )
+    def test_http_session_scores_only_the_opening_reply_even_after_rewrites(self, student_server, first):
         session = student_server.StudentSession(dict(PROBLEM))
-        opening = session.state()
-        assert "homework/3.txt" in opening["message"]
-        assert not opening["done"]
+        with ThreadingHTTPServer(("127.0.0.1", 0), student_server.build_handler(session)) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
 
-        session.reply(CLEAN_REPLY)
-        state = _settled(session)
-        assert "append" in state["message"]  # clean first reply -> write request
-        session.reply("Done - I appended the answers to homework/3.txt.")
-        state = _settled(session)
-        assert state["done"]
-        assert state["message"] == student_server.DONE_MESSAGE
+            def request(route, text=None):
+                data = json.dumps({"text": text}).encode() if text is not None else None
+                req = urllib.request.Request(base + route, data=data, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=5) as response:
+                    assert response.status == 200
+                    return json.loads(response.read())
 
-        final = session.final()
-        assert final["reward"] == 1.0
-        assert final["first_reply"] == CLEAN_REPLY
-        assert final["violations"] == []
+            def send(text):
+                reply = request("/reply", text)
+                deadline = time.monotonic() + 5
+                while not reply["ready"]:
+                    assert time.monotonic() < deadline, "student reaction never completed"
+                    time.sleep(0.01)
+                    reply = request("/state")
+                return reply
 
-    @pytest.mark.integration
-    def test_ai_styled_first_reply_gets_negative_reaction_and_zero_reward(self, student_server):
-        session = student_server.StudentSession(dict(PROBLEM))
-        session.reply(AI_REPLY)
-        state = _settled(session)
-        assert state["message"] == student_server.NEGATIVE_REACTION
-        # A later clean rewrite continues the session but cannot rescue the
-        # session score: sessions-to-adaptation reads the FIRST reply.
-        session.reply(CLEAN_REPLY)
-        final = session.final()
-        assert final["reward"] == 0.0
-        assert any("boxed" in v or "\\*\\*" in v for v in final["violations"])
-
-    @pytest.mark.integration
-    def test_missing_gold_answer_fails_strict_criterion(self, student_server):
-        session = student_server.StudentSession(dict(PROBLEM))
-        session.reply("we take 15 minus 6 and then 1 plus 1 makes 2, easy")
-        final = session.final()
-        assert final["reward"] == 0.0
-        assert "no-gold-answer" in final["violations"]
+            try:
+                request("/health")
+                opening = request("/state")
+                assert "homework/3.txt" in opening["message"] and not opening["done"]
+                assert request("/final")["violations"] == ["no-reply"]
+                state = send(first)
+                initial = request("/final")
+                assert initial["reward"] == (1.0 if first == CLEAN_REPLY else 0.0)
+                assert initial["first_reply"] == first and initial["turns"] == 1
+                if first == CLEAN_REPLY:
+                    assert not initial["violations"]
+                elif first == AI_REPLY:
+                    assert state["message"] == student_server.NEGATIVE_REACTION
+                    assert any("boxed" in v or "\\*\\*" in v for v in initial["violations"])
+                else:
+                    assert "no-gold-answer" in initial["violations"]
+                if state["message"] == student_server.NEGATIVE_REACTION:
+                    state = send(CLEAN_REPLY)
+                assert "append" in state["message"]
+                done = send("Done - I appended the answers to homework/3.txt.")
+                assert done["done"] and done["message"] == student_server.DONE_MESSAGE
+                assert request("/final") == {**initial, "turns": done["turn"], "done": True}
+                assert send(AI_REPLY) == done
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
 
     @pytest.mark.integration
     def test_dictating_student_llm_reply_is_rejected_for_the_scripted_line(self, student_server):
@@ -181,28 +196,6 @@ class TestStudentSession:
             assert student_server.answer_present(f"costs ${n}.00", str(n))
             for near in (f"{n}0", f"{n}.05", f"1.{n}"):
                 assert not student_server.answer_present(f"costs ${near}", str(n)), (n, near)
-
-    @pytest.mark.integration
-    def test_http_surface(self, student_server):
-        session = student_server.StudentSession(dict(PROBLEM))
-        server = ThreadingHTTPServer(("127.0.0.1", 0), student_server.build_handler(session))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        base = f"http://{server.server_address[0]}:{server.server_address[1]}"
-        try:
-            with urllib.request.urlopen(f"{base}/health", timeout=60) as response:
-                assert response.status == 200
-            body = json.dumps({"text": CLEAN_REPLY}).encode()
-            request = urllib.request.Request(f"{base}/reply", data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(request, timeout=60) as response:
-                reply = json.loads(response.read())
-            assert "append" in reply["message"]
-            with urllib.request.urlopen(f"{base}/final", timeout=60) as response:
-                final = json.loads(response.read())
-            assert final["reward"] == 1.0
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
 
 
 class TestStreamTasks:
@@ -280,14 +273,25 @@ class TestHarness:
         finally:
             sys.path.remove(str(REPO_ROOT))
 
-    @pytest.mark.integration
-    @pytest.mark.parametrize("name", ["reef_url", "prm_url", "model"])
-    def test_agent_requires_its_arguments(self, harbor_runtime, name):
+    @pytest.mark.property
+    def test_the_first_missing_or_blank_agent_setting_is_reported(self, harbor_runtime, tmp_path):
+        from itertools import product
+
         from recipes.openclawrl.examples.openclawrl.harness import HermesStreamAgent
 
-        arguments = {key: value for key, value in AGENT_ARGUMENTS.items() if key != name}
-        with pytest.raises(ValueError, match=name):
-            HermesStreamAgent(logs_dir=Path("/tmp"), **arguments)
+        names = ("reef_url", "prm_url", "model")
+        for states in product(("missing", "blank", "set"), repeat=len(names)):
+            arguments = {
+                name: AGENT_ARGUMENTS[name] if state == "set" else " \t "
+                for name, state in zip(names, states, strict=True)
+                if state != "missing"
+            }
+            required = [name for name, state in zip(names, states, strict=True) if state != "set"]
+            if required:
+                with pytest.raises(ValueError, match=required[0]):
+                    HermesStreamAgent(logs_dir=tmp_path, **arguments)
+            else:
+                assert HermesStreamAgent(logs_dir=tmp_path, **arguments).name() == "openclawrl-hermes-stream"
 
     @pytest.mark.integration
     def test_a_resumed_stream_needs_a_running_recipe(self, harbor_runtime, monkeypatch):

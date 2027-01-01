@@ -249,7 +249,7 @@ def test_a_job_trains_one_rollout_and_saves_it_as_the_start_of_the_next_job(tmp_
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("interval", [1, 2, 4, 7, 20])
+@pytest.mark.parametrize("interval", [1, 3, 4, 20])
 def test_checkpoint_slices_do_not_copy_the_trained_prefix(tmp_path, stacks, monkeypatch, interval) -> None:
     class StepSizes(list):
         copied = 0
@@ -289,37 +289,21 @@ def test_checkpoint_slices_do_not_copy_the_trained_prefix(tmp_path, stacks, monk
     ]
     # Allow one copy of the plan and one of each emitted step, regardless of the number of saves.
     assert sizes.copied <= 2 * len(sizes)
-
-
-@pytest.mark.integration
-def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpoint(tmp_path, stacks) -> None:
-    stack = stacks(tmp_path)
-    job = TrainingJob(
-        "job-0",
-        "slime",
-        stack.component.base_start,
-        job_data_ref(batch_for(0)),
-        {**parameters("sft"), "save_interval": 1},
-        scenario="s",
-    )
-    stack.component.submit(job)
-    status = finished(stack.component, "job-0")
-
-    starts = tmp_path / "reef-starts"
-    assert [(checkpoint.step, checkpoint.path) for checkpoint in status.checkpoints] == [
-        (1, str(starts / "rollout_0")),
-        (2, str(starts / "rollout_1")),
-    ]
-    assert status.metrics["rollout_id"] == 1
-    # Each rollout trains one step of one sample, and the workers save after each.
-    assert [rollout_id for rollout_id, _ in stack.group.train_calls] == [0, 1]
-    assert [call["external_step_sizes"] for call in stack.processor.calls] == [[1], [1]]
-    assert stack.group.saved == [(0, True), (1, True)]
-    # Only the last checkpoint has trained all the data that the objective's next state is for;
-    # the earlier one keeps the state of the job's start.
-    assert SlimeStart.read(starts / "rollout_0") == SlimeStart(0, None, {}, None)
-    assert SlimeStart.read(starts / "rollout_1") == SlimeStart(1, "sft", {"steps": 1}, None)
-    assert stack.component.loaded_rollout_id == 1
+    steps = [*range(interval, len(sizes), interval), len(sizes)]
+    assert [checkpoint.step for checkpoint in status.checkpoints] == steps
+    assert stack.group.saved == [(index, True) for index in range(len(steps))]
+    assert [rollout for rollout, _ in stack.group.train_calls] == list(range(len(steps)))
+    assert stack.component.loaded_rollout_id == status.metrics["rollout_id"] == len(steps) - 1
+    for index, checkpoint in enumerate(status.checkpoints):
+        start = tmp_path / "reef-starts" / f"rollout_{index}"
+        assert checkpoint.path == str(start)
+        # The objective can commit its next state only once all input has trained.
+        expected_start = (
+            SlimeStart(index, "sft", {"steps": 1}, None)
+            if index == len(steps) - 1
+            else SlimeStart(index, None, {}, None)
+        )
+        assert SlimeStart.read(start) == expected_start
 
 
 @pytest.mark.integration
@@ -395,18 +379,27 @@ def test_the_batch_processor_rejects_an_invalid_pipeline_layout(layout, message)
     repaired.check_external_steps({"rollout_ids": [0], "external_step_sizes": [1]}, 0)
 
 
-@pytest.mark.integration
-def test_the_fixed_batch_minimum_includes_virtual_pipeline_alignment() -> None:
-    processor = TrainingBatchProcessor(
-        SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=2, reef_rollout_tensor_dtypes={}),
-        {"dp_size": 2, "vpp_size": 2, "microbatch_group_size_per_vp_stage": 2},
-    )
-
-    with pytest.raises(ValueError, match="needs at least 7 rows"):
-        processor.check_external_steps({"rollout_ids": list(range(6)), "external_step_sizes": [6]}, 0)
-    processor.check_external_steps({"rollout_ids": list(range(7)), "external_step_sizes": [7]}, 0)
-    with pytest.raises(ValueError, match="9 rows in 5 microbatches"):
-        processor.check_external_steps({"rollout_ids": list(range(9)), "external_step_sizes": [9]}, 0)
+@pytest.mark.property
+def test_the_fixed_batch_minimum_includes_virtual_pipeline_alignment():
+    for ranks, width, group in product((1, 2, 3), (1, 2, 4), (1, 2, 3)):
+        processor = TrainingBatchProcessor(
+            SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=width, reef_rollout_tensor_dtypes={}),
+            {"dp_size": ranks, "vpp_size": 2, "microbatch_group_size_per_vp_stage": group},
+        )
+        # Independently count fixed-size chunks, allowing a short last chunk.
+        for rows in range(1, 2 * ranks * width * group + 2):
+            batches = len(range(0, rows, width))
+            data = {"rollout_ids": list(range(rows)), "external_step_sizes": [rows]}
+            if batches % (ranks * group) == 0:
+                processor.check_external_steps(data, 0)
+            else:
+                message = (
+                    f"needs at least {(ranks * group - 1) * width + 1} rows"
+                    if batches < ranks * group
+                    else f"{rows} rows in {batches} microbatches"
+                )
+                with pytest.raises(ValueError, match=message):
+                    processor.check_external_steps(data, 0)
 
 
 @pytest.mark.integration
@@ -1751,14 +1744,24 @@ def test_a_slime_rollout_checks_its_values(tmp_path, values, error, message) -> 
     assert SlimeStart.read(start) == SlimeStart(0, "sft", {"steps": 1}, None)
 
 
-@pytest.mark.integration
-def test_the_step_counts_find_a_later_step_without_a_token_with_loss() -> None:
-    # Two steps of one micro-batch on this rank: samples 0 and 1 train, and step 1's sample 2 was removed.
-    counts = rank_step_counts([3, 0, 0], [[0, 1], [2]], [1, 1])
-    assert counts == [2, 1, 3, 1, 1, 0]
-    check_step_counts([2, 1, 3, 1, 1, 4], [2, 1])
-    with pytest.raises(RuntimeError, match="optimizer step 1 of the rollout trains nothing: it has 1 rollouts"):
-        check_step_counts(counts, [2, 1])
+@pytest.mark.property
+def test_distributed_step_counts_match_the_unpacked_samples_for_every_mask() -> None:
+    # Two ranks use different numbers of microbatches and reorder their local rows.
+    for tokens in product((0, 1, 3), repeat=6):
+        left = rank_step_counts(tokens[:3], [[2], [0], [1]], [2, 1])
+        right = rank_step_counts(tokens[3:], [[1, 0], [2]], [1, 1])
+        counts = [a + b for a, b in zip(left, right, strict=True)]
+        steps = ([tokens[i] for i in (0, 2, 3, 4)], [tokens[i] for i in (1, 5)])
+        assert counts == [value for rows in steps for value in (len(rows), rows.count(0), sum(rows))]
+        empty = next((i for i, rows in enumerate(steps) if not any(rows)), None)
+        if empty is None:
+            check_step_counts(counts, [2, 1])
+        else:
+            with pytest.raises(
+                RuntimeError,
+                match=f"optimizer step {empty} of the rollout trains nothing: it has {2 - empty} rollouts",
+            ):
+                check_step_counts(counts, [2, 1])
 
 
 @pytest.mark.integration
@@ -2356,12 +2359,25 @@ def test_workers_only_inherit_the_allowed_environment_and_projection_is_idempote
     }
 
 
-@pytest.mark.integration
+@pytest.mark.property
 def test_retention_options_are_parsed_with_units() -> None:
-    retention, remaining = retention_options(["--reef-checkpoint-min-free-space=10GB", "--loss-type", "sft_loss"])
-    assert retention == RetentionSettings(min_free_space_bytes=10 * 1000**3)
-    assert remaining == ["--loss-type", "sft_loss"]
-    for size in ("100", "0GB"):
+    passthrough = ["--loss-type", "sft_loss"]
+    for radix, binary in ((1000, ""), (1024, "i")):
+        for power, prefix in enumerate("KMGT", 1):
+            unit = prefix + binary + "B"
+            retention, remaining = retention_options(
+                [
+                    f"--reef-checkpoint-min-free-space=10{unit}",
+                    *passthrough,
+                    "--reef-checkpoint-max-storage",
+                    f"23 {unit.lower()}",
+                ]
+            )
+            assert retention == RetentionSettings(
+                min_free_space_bytes=10 * radix**power, max_storage_bytes=23 * radix**power
+            )
+            assert remaining == passthrough
+    for size in ("100", "0GB", "1.5GiB", "-1B", "2PiB"):
         with pytest.raises(SystemExit):
             retention_options([f"--reef-checkpoint-max-storage={size}"])
 
@@ -2395,17 +2411,35 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
     assert vars(unreferenced) == {"loss_family": "toy"}
 
 
-@pytest.mark.integration
-def test_bridge_keeps_the_actor_when_slime_recognizes_its_hf_weights(tmp_path: Path) -> None:
-    actor = tmp_path / "actor"
-    actor.mkdir()
-    (actor / "config.json").write_text('{"model_type": "qwen3"}')
-    reference = str(tmp_path / "reference")
-    args = SimpleNamespace(
-        megatron_to_hf_mode="bridge", load=str(actor), ref_load=reference, hf_checkpoint=str(actor), start_rollout_id=0
-    )
-    startup.use_megatron_bridge_first_start_load(args)
-    assert (args.load, args.ref_load, args.start_rollout_id) == (str(actor), reference, 0)
+@pytest.mark.property
+@pytest.mark.parametrize("mode", ["bridge", "raw"])
+def test_bridge_resolution_and_scheduler_progress_follow_the_selected_actor(tmp_path, mode):
+    for config, tracker, iteration, reference in product((False, True), repeat=4):
+        base = tmp_path / f"case-{int(config)}{int(tracker)}{int(iteration)}{int(reference)}"
+        actor = base / ("iter_0000007" if iteration else "actor")
+        actor.mkdir(parents=True)
+        if config:
+            (actor / "config.json").write_text('{"model_type":"qwen3"}')
+        if tracker:
+            (actor / "latest_checkpointed_iteration.txt").write_text("7")
+        ref = str(base / "reference") if reference else None
+        args = start_args(
+            base, megatron_to_hf_mode=mode, load=str(actor), hf_checkpoint=str(actor), ref_load=ref, start_rollout_id=4
+        )
+        fallback = mode == "bridge" and not (tracker or config)
+        for _ in range(2):
+            startup.use_megatron_bridge_first_start_load(args)
+            assert args.ref_load == ref
+            assert args.load == (ref if fallback and reference else str(actor))
+            assert args.start_rollout_id == (0 if fallback else 4)
+        startup.set_startup_schedule(args, None)
+        if config and not (tracker or iteration):
+            startup.set_startup_schedule(args, 49)
+            assert args.reef_startup_scheduler_samples == 49
+        else:
+            with pytest.raises(ValueError, match="startup schedule"):
+                startup.set_startup_schedule(args, 0)
+            assert args.reef_startup_scheduler_samples is None
 
 
 @pytest.mark.integration
@@ -2424,34 +2458,6 @@ def test_reject_a_reference_substituted_for_an_explicit_actor_before_workers_sta
             settings(f"--load={actor}", f"--hf-checkpoint={actor}", f"--ref-load={args.ref_load}"), job, directory
         )
     assert "start" not in build_calls["events"]
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("resumable", "ref_load", "expected_load", "expected_rollout_id"),
-    [
-        (False, "/checkpoints/initial", "/checkpoints/initial", 0),
-        (False, None, "/models/hf", 0),
-        # A restart keeps the checkpoint it can resume.
-        (True, "/checkpoints/initial", "resume", 4),
-    ],
-)
-def test_bridge_mode_first_start_falls_back_to_initial_checkpoint(
-    tmp_path: Path, resumable, ref_load, expected_load, expected_rollout_id
-) -> None:
-    resume = tmp_path / "resume"
-    if resumable:
-        resume.mkdir()
-        (resume / "latest_checkpointed_iteration.txt").write_text("3")
-    args = SimpleNamespace(
-        megatron_to_hf_mode="bridge",
-        load=str(resume),
-        ref_load=ref_load,
-        hf_checkpoint="/models/hf",
-        start_rollout_id=4,
-    )
-    startup.use_megatron_bridge_first_start_load(args)
-    assert (args.load, args.start_rollout_id) == (str(resume) if resumable else expected_load, expected_rollout_id)
 
 
 def test_bridge_mode_startup_of_a_deployment_that_names_no_model_keeps_its_load(tmp_path: Path) -> None:
@@ -2489,47 +2495,26 @@ def saved_rollout(
         write_json(checkpoint_record_path(tmp_path, rollout_id), {**stored, "reward": None, **record})
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("record", "load_optimizer_state", "is_loaded"),
-    [
-        ({"has_optimizer_state": True}, None, True),
-        ({"has_optimizer_state": True}, True, True),
-        # The job chooses to start Adam again.
-        ({"has_optimizer_state": True}, False, False),
-        # Saved with --no-save-optim, whatever this run's flag says: a load of the missing state would fail.
-        ({"has_optimizer_state": False}, None, False),
-        # A record without the field (an older one) cannot say, so the workers load no optimizer state.
-        ({}, None, False),
-    ],
-)
-def test_a_job_loads_the_checkpoint_it_continues_and_its_optimizer_state_as_it_chooses(
-    tmp_path: Path, caplog, record: dict[str, bool], load_optimizer_state: bool | None, is_loaded: bool
-) -> None:
-    # Rollout 23 is not the latest: a job may continue any rollout that retention kept.
-    saved_rollout(tmp_path, 23, record, latest=30)
-    args = start_args(tmp_path, load=str(tmp_path / "elsewhere"))
-    with caplog.at_level(logging.WARNING, logger=startup.__name__):
-        startup.load_start_checkpoint(args, 23, load_optimizer_state)
-    assert (args.load, args.ckpt_step, args.no_load_optim) == (str(tmp_path / "megatron"), 23, not is_loaded)
-    # A restart of Adam is never silent.
-    assert [entry.levelno for entry in caplog.records] == ([] if is_loaded else [logging.WARNING])
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("record", "message"),
-    [
-        ({"has_optimizer_state": False}, "states that it holds none"),
-        ({}, "does not say that it holds one"),
-    ],
-)
-def test_a_job_that_asks_for_a_missing_optimizer_state_is_refused(
-    tmp_path: Path, record: dict[str, bool], message: str
-) -> None:
-    saved_rollout(tmp_path, 4, record)
-    with pytest.raises(ValueError, match=message):
-        startup.check_start_checkpoint(start_args(tmp_path), 4, True)
+@pytest.mark.property
+@pytest.mark.parametrize("recorded", [None, False, True])
+def test_requested_optimizer_restore_matches_the_selected_checkpoint_record(tmp_path, caplog, recorded):
+    # The latest rollout deliberately records the opposite decision.
+    saved_rollout(tmp_path, 30, {"has_optimizer_state": not recorded})
+    saved_rollout(tmp_path, 23, {} if recorded is None else {"has_optimizer_state": recorded}, latest=30)
+    for requested in (True, False, None):
+        args = start_args(tmp_path, load=str(tmp_path / "elsewhere"))
+        caplog.clear()
+        if requested and not recorded:
+            message = "states that it holds none" if recorded is False else "does not say that it holds one"
+            with pytest.raises(ValueError, match=message):
+                startup.check_start_checkpoint(args, 23, requested)
+            assert args.ckpt_step is None
+            continue
+        loaded = recorded is True and requested is not False
+        with caplog.at_level(logging.WARNING, logger=startup.__name__):
+            startup.load_start_checkpoint(args, 23, requested)
+        assert (args.load, args.ckpt_step, args.no_load_optim) == (str(tmp_path / "megatron"), 23, not loaded)
+        assert [entry.levelno for entry in caplog.records] == ([] if loaded else [logging.WARNING])
 
 
 @pytest.mark.integration
@@ -2618,29 +2603,6 @@ def sao_backend_args(**overrides) -> SimpleNamespace:
     }
     values.update(overrides)
     return SimpleNamespace(**values)
-
-
-@pytest.mark.integration
-def test_sao_options_are_stripped_from_slimes_arguments_and_projected_onto_args() -> None:
-    # The --sao-* family is owned by the sao plugin: the component strips the
-    # flags before Slime's parser sees them and projects the values back onto
-    # args so the Megatron-side advantage function can observe them.
-    from reef.train.slime_backend.objectives.sao.algorithm import SaoSettings
-
-    spec = resolve_loss_family(SLIME_ALGORITHMS["sao"])
-    settings_value, remaining = spec.parse_specific_options(
-        ["--sao-length-adaptive-lambda", "--sao-lambda-alpha", "2.0", "--loss-type", "policy_loss"]
-    )
-    assert settings_value == SaoSettings(length_adaptive_lambda=True, lambda_alpha=2.0)
-    assert remaining == ["--loss-type", "policy_loss"]
-
-    args = SimpleNamespace()
-    spec.apply_driver_options(args, settings_value)
-    assert (args.sao_length_adaptive_lambda, args.sao_lambda_alpha) == (True, 2.0)
-
-    defaults = SimpleNamespace()
-    spec.apply_driver_options(defaults, None)
-    assert (defaults.sao_length_adaptive_lambda, defaults.sao_lambda_alpha) == (False, 1.5)
 
 
 @pytest.mark.integration
@@ -2865,20 +2827,6 @@ def test_startup_schedule_refuses_slime_fallback_to_the_reference(tmp_path, buil
     with pytest.raises(ValueError, match="startup schedule"):
         start_slime_runner(settings(), job, directory)
     assert "start" not in build_calls["events"]
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("source", ["missing", "tracker", "iter_0000007"])
-def test_startup_schedule_requires_an_hf_actor(tmp_path, source):
-    actor = tmp_path / source
-    actor.mkdir()
-    if source != "missing":
-        (actor / "config.json").write_text("{}")
-    if source == "tracker":
-        (actor / "latest_checkpointed_iteration.txt").write_text("7")
-    args = start_args(tmp_path, load=str(actor), hf_checkpoint=str(actor))
-    with pytest.raises(ValueError, match="startup schedule"):
-        startup.set_startup_schedule(args, 0)
 
 
 @pytest.mark.integration

@@ -168,35 +168,6 @@ def test_pinned_vllm_chat_sends_the_selected_weight_name_and_the_base_model() ->
 
 
 @pytest.mark.integration
-def test_developer_message_reaches_the_template_as_a_system_message() -> None:
-    async def run(base_url, received):
-        tokenizer = FakeTokenizer()
-        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer)
-        response = await backend.inference(
-            live_artifact(),
-            "/v1/chat/completions",
-            {
-                "model": "served-model",
-                "messages": [
-                    {"role": "developer", "content": "Answer in French."},
-                    {"role": "user", "content": "hello"},
-                ],
-                "max_tokens": 2,
-            },
-        )
-        assert tokenizer.rendered_messages == (
-            [
-                {"role": "system", "content": "Answer in French."},
-                {"role": "user", "content": "hello"},
-            ],
-            {},
-        )
-        assert response["choices"][0]["message"]["content"] == "<20><21>"
-
-    asyncio.run(serve(generate_response(), run))
-
-
-@pytest.mark.integration
 def test_vllm_facade_answers_from_engine_ids_without_retokenizing() -> None:
     async def run(base_url, received):
         tokenizer = FakeTokenizer()
@@ -240,86 +211,65 @@ def test_vllm_facade_answers_from_engine_ids_without_retokenizing() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("messages", "rendered"),
-    [
-        (
-            [{"role": "user", "content": [{"type": "text", "text": "Say hi."}]}],
-            [{"role": "user", "content": "Say hi."}],
-        ),
-        (
-            [
-                {"role": "system", "content": [{"type": "text", "text": "Be brief."}]},
-                {"role": "user", "content": [{"type": "text", "text": "Go."}]},
-            ],
-            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Go."}],
-        ),
-        (
-            [
-                {"role": "user", "content": "Go."},
-                {
-                    "role": "assistant",
-                    "content": [{"type": "text", "text": "One."}, {"type": "text", "text": "Two."}],
-                },
-                {"role": "user", "content": "On."},
-            ],
-            [
-                {"role": "user", "content": "Go."},
-                {"role": "assistant", "content": "One.\nTwo."},
-                {"role": "user", "content": "On."},
-            ],
-        ),
-        (
-            [
-                {"role": "user", "content": "Go."},
-                {"role": "assistant", "content": None, "tool_calls": [TOOL_CALL]},
-                {"role": "tool", "tool_call_id": "c", "content": [{"type": "text", "text": "42"}]},
-            ],
-            [
-                {"role": "user", "content": "Go."},
-                {"role": "assistant", "content": None, "tool_calls": [RENDERED_TOOL_CALL]},
-                {"role": "tool", "tool_call_id": "c", "content": "42"},
-            ],
-        ),
-    ],
-)
-def test_vllm_facade_renders_content_of_text_parts_as_one_string(messages, rendered) -> None:
+def test_vllm_facade_renders_content_of_text_parts_as_one_string() -> None:
     """pi sends each user message as a list of text parts, which a chat template takes as one string."""
+
+    def parts(*values: str):
+        return [{"type": "text", "text": value} for value in values]
+
+    messages = [
+        {"role": "developer", "content": "Be brief."},
+        {"role": "user", "content": parts("Go.", "¿Qué?")},
+        {"role": "assistant", "content": parts("One.", "Two.")},
+        {"role": "user", "content": "On."},
+        {"role": "assistant", "content": None, "tool_calls": [TOOL_CALL]},
+        {"role": "tool", "tool_call_id": "c", "content": parts("42")},
+    ]
+    rendered = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Go.\n¿Qué?"},
+        {"role": "assistant", "content": "One.\nTwo."},
+        {"role": "user", "content": "On."},
+        {"role": "assistant", "content": None, "tool_calls": [RENDERED_TOOL_CALL]},
+        {"role": "tool", "tool_call_id": "c", "content": "42"},
+    ]
 
     async def run(base_url, received) -> None:
         tokenizer = FakeTokenizer()
         backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer)
-        response = await backend.inference(
-            live_artifact(),
-            "/v1/chat/completions",
-            {"model": "served-model", "messages": messages, "max_completion_tokens": 2},
-        )
-        assert tokenizer.rendered_messages == (rendered, {})
-        assert response["choices"][0]["message"]["content"] == "<20><21>"
+        for history in (messages, [{**messages[0], "role": "system", "content": parts("Be brief.")}, *messages[1:]]):
+            response = await backend.inference(
+                live_artifact(),
+                "/v1/chat/completions",
+                {"model": "served-model", "messages": history, "max_completion_tokens": 2},
+            )
+            assert tokenizer.rendered_messages == (rendered, {})
+            assert response["choices"][0]["message"]["content"] == "<20><21>"
 
     asyncio.run(serve(generate_response(), run))
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "content",
-    [
-        [],
-        [{"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}],
-        [{"type": "text", "text": "hi"}, {"type": "image_url"}],
-        [{"type": "text"}],
-        [{"type": "text", "text": 7}],
-    ],
-)
-def test_vllm_facade_rejects_content_that_is_not_text_alone(content: object) -> None:
+@pytest.mark.property
+def test_vllm_refuses_invalid_parts_in_every_position_before_rendering() -> None:
     async def run() -> None:
-        backend = VLLMInferenceHandler("http://127.0.0.1:9", model_path="model", tokenizer=FakeTokenizer())
-        with pytest.raises(ValueError, match="text-only message content"):
-            await backend.inference(
-                live_artifact(),
-                "/v1/chat/completions",
-                {"messages": [{"role": "user", "content": content}], "max_completion_tokens": 2},
-            )
+        tokenizer = FakeTokenizer()
+        backend = VLLMInferenceHandler("http://127.0.0.1:9", model_path="model", tokenizer=tokenizer)
+        valid = [{"type": "text", "text": str(i)} for i in range(3)]
+        invalid = [
+            {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}},
+            {"type": "image_url"},
+            {"type": "text"},
+            {"type": "text", "text": 7},
+        ]
+        variants = [[*valid[:index], part, *valid[index:]] for part in invalid for index in range(len(valid) + 1)]
+        for content in ([], *variants, *([part] for part in invalid)):
+            with pytest.raises(ValueError, match="text-only message content"):
+                await backend.inference(
+                    live_artifact(),
+                    "/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": content}], "max_completion_tokens": 2},
+                )
+            assert not getattr(tokenizer, "rendered_messages", None)
 
     asyncio.run(run())
 
@@ -1725,12 +1675,16 @@ def test_vllm_stream_capture_preserves_stop_reason_across_trailing_usage_event(s
             ],
         }
     )
-    capture.accept(
-        {
-            "request_id": "vllm-stop-1",
-            "choices": [],
-            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
-        }
-    )
-    captured = VLLMGenerateClient().parse(capture.response())
-    assert captured.public_meta["stop_reason"] == stop_reason
+    for trailing in range(5):
+        captured = VLLMGenerateClient().parse(capture.response())
+        assert captured.public_meta["stop_reason"] == stop_reason
+        assert captured.public_meta["finish_reason"] == "stop"
+        if trailing == 4:
+            break
+        capture.accept(
+            {
+                "request_id": "vllm-stop-1",
+                "choices": [],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            }
+        )

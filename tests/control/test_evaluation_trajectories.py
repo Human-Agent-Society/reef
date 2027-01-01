@@ -105,11 +105,8 @@ def test_the_calls_of_each_attempt_stitch_into_one_trajectory_and_the_scored_att
     ]
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(("score", "reward", "scored"), [("failed", None, False), (0.0, 0.0, True)])
-def test_only_a_rollout_with_a_number_score_has_scored_trajectories(
-    score: float | str, reward: float | None, scored: bool
-) -> None:
+@pytest.mark.property
+def test_only_a_rollout_with_a_number_score_has_scored_trajectories() -> None:
     rollout = EvaluationRollout(
         "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
     )
@@ -123,17 +120,19 @@ def test_only_a_rollout_with_a_number_score_has_scored_trajectories(
         started_at=1.0,
         ended_at=2.0,
         attempt_count=1,
-        result={"score": score},
+        result={"score": 0.0},
     )
     calls = [
         chat_call(1, 0, [{"role": "user", "content": "solve add"}], "ls"),
         chat_call(1, 1, [{"role": "user", "content": "summarize"}], "done"),
     ]
-    trajectories = attempt_trajectories("s", "e1", item, calls)
-    assert [
-        (trajectory["extra"]["reef"]["reward"], trajectory["extra"]["reef"]["evaluation"]["scored"])
-        for trajectory in trajectories
-    ] == [(reward, scored), (reward, scored)]
+    for score in ("failed", *(number / 10 for number in range(11))):
+        finished = replace(item, result={"score": score})
+        trajectories = attempt_trajectories("s", "e1", finished, calls)
+        expected = (None, False) if score == "failed" else (score, True)
+        assert [
+            (row["extra"]["reef"]["reward"], row["extra"]["reef"]["evaluation"]["scored"]) for row in trajectories
+        ] == [expected, expected]
 
 
 class Messages(list):

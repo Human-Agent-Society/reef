@@ -825,74 +825,72 @@ def test_a_calibration_that_starts_again_keeps_its_end(calibrating: Callable[...
     assert step() == "ended" and "did not end in time" in slot["reason"] and len(reef.keys) == 4
 
 
-@pytest.mark.integration
-def test_an_attempt_after_a_stop_takes_no_rewards_of_another_version(calibrating: Callable[..., Any]) -> None:
-    reef, slot, step = calibrating(None, None, None)
-    saved = json.dumps(slot)
-    step()
-    # The attempt stopped before it saved the slot. The same one again finds the evaluation, and after a person activated
-    # another version, the attempt starts one of its own.
-    slot.clear()
-    slot.update(json.loads(saved))
-    step()
-    assert reef.keys[0] == reef.keys[1]
-    slot.clear()
-    slot.update(json.loads(saved))
-    reef.round.serving_artifact = "v2"
-    step()
-    assert reef.keys[2] != reef.keys[0]
+@pytest.mark.property
+def test_a_replayed_calibration_reuses_its_key_only_for_the_same_version(calibrating) -> None:
+    from itertools import product
+
+    for history in product(("v1", "v2", "v3"), repeat=3):
+        reef, slot, step = calibrating(*[None] * len(history))
+        saved = json.dumps(slot)
+        keys = {}
+        for version in history:
+            slot.clear()
+            slot.update(json.loads(saved))
+            reef.round.serving_artifact = version
+            assert step() == "calibrates"
+            assert keys.setdefault(version, reef.keys[-1]) == reef.keys[-1]
+            assert len(set(keys.values())) == len(keys)
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("answer", [None, NOT_READY], ids=("rollouts", "model"))
-def test_a_calibration_without_an_end_ends_at_its_time(calibrating: Callable[..., Any], answer: Any) -> None:
-    # The artifact of a job would wait for it.
-    _, slot, step = calibrating(answer, answer)
-    assert step() == "calibrates"
-    slot["calibration"]["until"] = time.time()
-    assert step() == "ended" and slot["result"] == "variant_refused" and "did not end in time" in slot["reason"]
+@pytest.mark.property
+def test_expired_calibrations_only_accept_decisive_results_from_the_open_request(calibrating) -> None:
+    from itertools import product
 
-
-@pytest.mark.integration
-def test_rollouts_that_end_late_count_and_no_more_start(calibrating: Callable[..., Any]) -> None:
-    _, slot, step = calibrating(None, [1.0, 1.0, 0.0, 0.0])
-    assert step() == "calibrates"
-    slot["calibration"]["until"] = time.time()
-    assert step() == "ended" and slot["result"] == "variant"
-    # A mean on the edge of the band asks for more.
-    reef, slot, step = calibrating(None, [1.0, 0.0, 0.0, 0.0], [1.0] * 4)
-    assert step() == "calibrates"
-    slot["calibration"]["until"] = time.time()
-    assert step() == "ended" and "did not end in time" in slot["reason"] and len(set(reef.keys)) == 1
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("answers", "found"),
-    [
-        ([ReefClientError(400, "the scenario serves no model")], "the policy cannot run it"),
-        ([[1.0, 1.0, 1.0, 1.0]], "is above the band"),
-        ([None], "did not end in time"),
-    ],
-    ids=("model", "band", "time"),
-)
-def test_a_calibration_that_only_measures_refuses_no_variant(
-    calibrating: Callable[..., Any], capsys: pytest.CaptureFixture[str], answers: list[Any], found: str
-) -> None:
-    _, slot, step = calibrating(*answers, *answers, is_refusing=False)
-    if step() == "calibrates":
+    for answer in (None, NOT_READY, *product((0.0, 1.0), repeat=4)):
+        late = list(answer) if isinstance(answer, tuple) else answer
+        reef, slot, step = calibrating(None, late, [1.0] * 4)
+        assert step() == "calibrates"
         slot["calibration"]["until"] = time.time()
-        step()
-    assert (slot["stage"], slot["result"], slot["task"]) == ("ended", "variant", "t")
-    assert found in capsys.readouterr().out
+        assert step() == "ended"
+        assert len(reef.keys) == 2 and len(set(reef.keys)) == 1
+        passed = sum(late) if isinstance(late, list) else None
+        if passed == 2:
+            assert slot["result"] == "variant"
+        else:
+            assert slot["result"] == "variant_refused"
+            if passed in (0, 4):
+                assert "the band" in slot["reason"]
+            else:
+                assert "did not end in time" in slot["reason"]
 
 
-@pytest.mark.integration
-def test_an_evaluation_that_ran_nothing_says_why(calibrating: Callable[..., Any]) -> None:
-    _, slot, step = calibrating("the service has no sandboxes", "the same again")
-    assert step() == "ended" and slot["result"] == "variant_refused"
-    assert "0 of 8 calibration rollouts gave a score" in slot["reason"]
-    assert "the service has no sandboxes" in slot["reason"]
+@pytest.mark.property
+def test_measurement_and_enforcement_agree_on_the_calibration_failure(calibrating, capsys) -> None:
+    failures = (
+        ([ReefClientError(400, "the scenario serves no model")], "the policy cannot run it"),
+        ([[1.0] * 4], "is above the band"),
+        ([[0.0] * 4], "is below the band"),
+        ([None, None], "did not end in time"),
+        (["the service has no sandboxes", "the same again"], "0 of 8 calibration rollouts gave a score"),
+    )
+    for answers, found in failures:
+        for enforcing in (True, False):
+            reef, slot, step = calibrating(*answers, is_refusing=enforcing)
+            if step() == "calibrates":
+                slot["calibration"]["until"] = time.time()
+                step()
+            output = capsys.readouterr().out
+            assert slot["stage"] == "ended"
+            if enforcing:
+                assert slot["result"] == "variant_refused"
+                diagnostic = slot["reason"]
+            else:
+                assert (slot["result"], slot["task"]) == ("variant", "t")
+                diagnostic = output
+            assert found in diagnostic
+            if isinstance(answers[0], str):
+                assert len(set(reef.keys)) == 2
+                assert answers[0] in diagnostic and answers[1] not in diagnostic
 
 
 NO_SCORE = [None] * 4
@@ -902,17 +900,6 @@ NO_SCORE = [None] * 4
 @pytest.mark.parametrize(
     ("band", "policy", "counts", "rewards", "defect"),
     [
-        ((0.25, 0.75), [1, 0, 1, 0], [4], 4, None),
-        ((0.25, 0.75), [1, 1, 1, 1], [4], 4, "is above the band"),
-        ((0.25, 0.75), [0, 0, 0, 0], [4], 4, "is below the band"),
-        ((0.25, 0.75), [0.5] * 4, [4], 4, "do not vary"),
-        # A mean near an edge of the band, on either side of it, or exactly the margin from it.
-        ((0.25, 0.75), [1, 1, 1, 0, 1, 0, 0, 1], [4, 4], 8, None),
-        ((0.25, 0.75), [0, 1, 0, 0, 0, 0, 0, 0], [4, 4], 8, "is below the band"),
-        ((0.25, 0.75), [0.5, 0.7] * 4, [4, 4], 8, None),
-        # A bound of null is no edge.
-        ((None, None), [1, 1, 1, 0], [4], 4, None),
-        ((0.25, None), [1, 1, 1, 0], [4], 4, None),
         # A rollout without a score runs once more, also one of those near an edge.
         ((0.25, 0.75), [None, 1, 0, 1, 0], [4, 1], 4, None),
         ((0.25, 0.75), [None, 1, 0, 1, None, 1, 0, 1, 0, 1], [4, 1, 5], 8, None),
@@ -921,7 +908,7 @@ NO_SCORE = [None] * 4
         ((0.25, 0.75), [*NO_SCORE, None, 1, None, None], [4, 4], 1, "too few to measure it: sandbox failed"),
     ],
 )
-def test_a_calibration_runs_more_rollouts_near_an_edge_and_those_without_a_score_again(
+def test_a_calibration_retries_only_the_unscored_rollouts(
     monkeypatch: pytest.MonkeyPatch,
     band: tuple[float | None, float | None],
     policy: list[float | None],
@@ -941,8 +928,43 @@ def test_a_calibration_runs_more_rollouts_near_an_edge_and_those_without_a_score
         if not rule.take(calibration, [{"score": score, "error": "sandbox failed"} for score in scores]):
             break
     assert asked == counts and len(calibration["rewards"]) == rewards
+    assert calibration["asked"] == sum(counts)
+    assert calibration["rewards"] == [score for score in policy if score is not None]
     found = rule.defect(calibration)
     assert found is None if defect is None else defect in str(found)
+
+
+@pytest.mark.property
+def test_calibration_takes_extra_scores_only_near_an_enabled_edge(monkeypatch) -> None:
+    from itertools import product
+
+    monkeypatch.syspath_prepend(str(SRC))
+    from calibration import CalibrationRule
+    from pool import Band
+
+    # With rewards expressed in tenths, the 0.15 margin is six points in four rollouts.
+    for low, high in product((None, 0.25), (None, 0.75)):
+        rule = CalibrationRule(4, 8, 0.15, 0.1, Band(low, high), True, {})
+        for points in product((0, 5, 7, 10), repeat=4):
+            scores = [{"score": value / 10, "error": ""} for value in points]
+            state = rule.new("v1")
+            total = sum(points)
+            extra = (low is not None and 4 <= total <= 16) or (high is not None and 24 <= total <= 36)
+            assert rule.take(state, scores) is extra, (low, high, points)
+            if extra:
+                assert state["count"] == 4
+                assert not rule.take(state, scores[::-1])
+            assert state["asked"] == len(state["rewards"]) == (8 if extra else 4)
+            defect = rule.defect(state)
+            if low is not None and total < 10:
+                assert "below the band" in defect
+            elif high is not None and total > 30:
+                assert "above the band" in defect
+            # Population variance in tenths, compared against one squared tenth.
+            elif 4 * sum(value**2 for value in points) - total**2 < 16:
+                assert "do not vary" in defect
+            else:
+                assert defect is None, (low, high, points)
 
 
 # ------------------------------------------------------------------------------------------- the batches and the jobs
@@ -1251,64 +1273,78 @@ def changed(document: Mapping[str, Any], part: str, name: str | None, text: str 
 FROM = "FROM python:3.12-slim\nRUN apt-get install -y tmux\n"
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("part", "name", "text", "reasons"),
-    [
-        ("instruction", None, "Too short.", ["the instruction has fewer than 80 characters"]),
-        ("instruction", None, None, ["the reply's instruction must be non-empty text"]),
-        ("environment", "Dockerfile", None, ["the reply's environment must hold a non-empty Dockerfile"]),
+@pytest.mark.property
+def test_admission_reports_independent_task_defects_together() -> None:
+    from itertools import product
+
+    dockerfiles = (
+        (DOCUMENT["environment"]["Dockerfile"], []),
+        ("FROM python:3.12-slim\nRUN apt-get install -y curl\n", ["does not install tmux"]),
+        ("FROM tmux\n", ["needs FROM and one of RUN, COPY, ADD or ENV"]),
         (
-            "environment",
-            "Dockerfile",
-            "FROM python:3.12-slim\nRUN apt-get install -y curl\n",
-            ["does not install tmux"],
-        ),
-        ("environment", "Dockerfile", "FROM tmux\n", ["needs FROM and one of RUN, COPY, ADD or ENV"]),
-        (
-            "environment",
-            "Dockerfile",
             FROM + "RUN cat > /x <<EOF\nhello there\nEOF\n",
             ["Dockerfile: hello there (a heredoc body", "Dockerfile: EOF (a heredoc body"],
         ),
         (
-            "environment",
-            "Dockerfile",
             FROM + "COPY a.txt b.txt /x/\nCOPY ./fixtures/ /f/\nCOPY --from=x /a /b\n",
             ["COPY 'a.txt' names no file", "COPY 'b.txt' names no file", "COPY './fixtures/' names no file"],
         ),
         (
-            "environment",
-            "Dockerfile",
             FROM + 'COPY ["missing.txt", "/x"]\nADD https://example.com/x /x\nCOPY *.md /x\n',
             ["COPY 'missing.txt' names no file", "COPY '*.md' names no file"],
         ),
         (
-            "environment",
-            "Dockerfile",
             FROM + "# Install or copy over any environment dependencies here\n",
             ["an untouched scaffold line in Dockerfile"],
         ),
-        ("environment", "../x", "text", ["environment names a file the task cannot hold: '../x'"]),
-        ("tests", "test.sh", "exit 0\n", ["no file under tests/ names /logs/verifier/reward.txt or reward.json"]),
-        ("tests", "a/b/c/d/e", "text", ["tests names a file the task cannot hold: 'a/b/c/d/e'"]),
-        ("solution", "solve.sh", "#!/bin/sh\n# nothing\n", ["solution/solve.sh has no command"]),
-        (
-            "solution",
-            "solve.sh",
-            "# Use this file to solve the task\nls\n",
-            ["an untouched scaffold line in solution/solve.sh"],
-        ),
-        ("solution", "hint.txt", "text", ["solution must not name hint.txt", "the hint has its own key"]),
-    ],
-)
-def test_a_task_is_refused_with_its_reasons(part: str, name: str | None, text: str | None, reasons: list[str]) -> None:
-    with pytest.raises(admission.AdmissionError) as refusal:
-        admission.task_files(changed(DOCUMENT, part, name, text))
-    found = str(refusal.value).removeprefix("the reply is not a substantive task: ").split("; ")
-    assert len(found) == len(reasons), found
-    for defect, reason in zip(found, reasons, strict=True):
-        assert reason in defect
+    )
+    solutions = (
+        (DOCUMENT["solution"]["solve.sh"], []),
+        ("#!/bin/sh\n# nothing\n", ["solution/solve.sh has no command"]),
+        ("# Use this file to solve the task\nls\n", ["an untouched scaffold line in solution/solve.sh"]),
+    )
+    for (dockerfile, image_errors), (solution, script_errors), length, score in product(
+        dockerfiles, solutions, (10, 79, 80, 81), (True, False)
+    ):
+        task = {
+            **DOCUMENT,
+            "instruction": "x" * length,
+            "environment": {"Dockerfile": dockerfile},
+            "solution": {"solve.sh": solution},
+            "tests": DOCUMENT["tests"] if score else {"test.sh": "exit 0\n"},
+        }
+        reasons = [*image_errors, *script_errors]
+        if length < 80:
+            reasons.append("the instruction has fewer than 80 characters")
+        if not score:
+            reasons.append("no file under tests/ names /logs/verifier/reward.txt or reward.json")
+        if not reasons:
+            assert admission.task_files(task)["instruction.md"] == task["instruction"] + "\n"
+            continue
+        with pytest.raises(admission.AdmissionError) as refusal:
+            admission.task_files(task)
+        found = str(refusal.value).removeprefix("the reply is not a substantive task: ").split("; ")
+        assert len(found) == len(reasons), found
+        for reason in reasons:
+            assert sum(reason in defect for defect in found) == 1, found
+
+
+@pytest.mark.property
+def test_admission_refuses_missing_or_misplaced_files_in_every_section() -> None:
+    for section, required in (("solution", "solve.sh"), ("environment", "Dockerfile"), ("tests", "test.sh")):
+        for content in (None, "", " \t "):
+            with pytest.raises(
+                admission.AdmissionError, match=f"the reply's {section} must hold a non-empty {required}"
+            ):
+                admission.task_files(changed(DOCUMENT, section, required, content))
+        for invalid in ("../x", "a/b/c/d/e", "a/../b"):
+            with pytest.raises(admission.AdmissionError) as refusal:
+                admission.task_files(changed(DOCUMENT, section, invalid, "text"))
+            assert f"{section} names a file the task cannot hold: {invalid!r}" in str(refusal.value)
+    with pytest.raises(admission.AdmissionError, match="the reply's instruction must be non-empty text"):
+        admission.task_files(changed(DOCUMENT, "instruction", None, None))
+    with pytest.raises(admission.AdmissionError, match=r"solution must not name hint\.txt; the hint has its own key"):
+        admission.task_files(changed(DOCUMENT, "solution", "hint.txt", "text"))
 
 
 @pytest.mark.integration
@@ -1350,37 +1386,39 @@ def test_an_admitted_task_has_its_files_and_the_limits_of_its_parent(
     }
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("stdout", "is_timeout", "expected"),
-    [
-        (result_json(), False, "stands"),
-        ("some output\n" + result_json(), False, "stands"),
-        ("", True, "stands"),
-        ("", False, "outage"),
-        ("no json", False, "outage"),
-        (result_json("error_max_turns", True), False, "stands"),
-        (result_json("error_during_execution", True, errors=["the plan is spent"]), False, "outage"),
-        (
-            result_json(is_error=True, result="API Error: Opus's safeguards flagged this message. Try"),
-            False,
-            "refused",
-        ),
-        (result_json(is_error=True, result="API Error: 529 overloaded"), False, "outage"),
-        (result_json(result="API Error: 500"), False, "outage"),
-        (result_json(result="Not logged in. Please run /login"), False, "outage"),
-        (result_json(is_error=True, stop_reason="refusal", result="declined"), False, "refused"),
-        (result_json(api_error_status=429), False, "outage"),
-    ],
-)
-def test_the_end_of_a_run_is_a_task_a_refusal_or_an_outage(stdout: str, is_timeout: bool, expected: str) -> None:
+@pytest.mark.property
+def test_the_last_complete_result_determines_run_outcome_unless_time_expires() -> None:
+    from itertools import product
+
     designer = claude.Designer(token=CLAUDE_TOKEN, api_key="k", model="opus", max_turns=1, agent_seconds=1)
-    end = {"stdout": stdout, "stderr": "", "exit_code": 1, "is_timeout": is_timeout}
-    if expected == "stands":
-        designer.check_end(end)
-        return
-    with pytest.raises(claude.RunRefusedError if expected == "refused" else claude.OutageError):
-        designer.check_end(end)
+    results = {
+        result_json(): None,
+        result_json("error_max_turns", True): None,
+        result_json("error_during_execution", True, errors=["the plan is spent"]): claude.OutageError,
+        result_json(
+            is_error=True, result="API Error: Opus's safeguards flagged this message. Try"
+        ): claude.RunRefusedError,
+        result_json(is_error=True, result="API Error: 529 overloaded"): claude.OutageError,
+        result_json(result="API Error: 500"): claude.OutageError,
+        result_json(result="Not logged in. Please run /login"): claude.OutageError,
+        result_json(is_error=True, stop_reason="refusal", result="declined"): claude.RunRefusedError,
+        result_json(api_error_status=429): claude.OutageError,
+    }
+    # Logging, partial final lines, and older results cannot replace the last valid answer.
+    for first, last, timeout, noise in product(
+        ["", "some output", *results], ["", "no json", *results], (False, True), (False, True)
+    ):
+        expected = results.get(last, results.get(first, claude.OutageError))
+        lines = [first, last]
+        if noise:
+            lines.extend(['{"type":"progress"}', '{"type":'])
+        stdout = "\n".join(lines).strip()
+        end = {"stdout": stdout, "stderr": "", "exit_code": 1, "is_timeout": timeout}
+        if timeout or expected is None:
+            designer.check_end(end)
+        else:
+            with pytest.raises(expected):
+                designer.check_end(end)
 
 
 @pytest.mark.integration

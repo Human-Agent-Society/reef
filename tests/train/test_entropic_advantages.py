@@ -147,8 +147,14 @@ def test_group_attempts_refuses_malformed_segment_runs(segments, message: str) -
         if segment is not None:
             sample = sample.with_training(segment=segment)
         samples.append(sample)
-    with pytest.raises(ValueError, match=message):
-        group_attempts(samples)
+    # Corruption must be reported even when the decoder has already finished other attempts.
+    for a, b in product(range(3), repeat=2):
+        prefix = [segmented_attempt(name, 0.5, length) for name, length in (("a", a), ("b", b)) if length]
+        valid = [sample for run in prefix for sample in run]
+        if valid:
+            assert group_attempts(valid) == tuple(prefix)
+        with pytest.raises(ValueError, match=message):
+            group_attempts([*valid, *samples])
 
 
 @pytest.mark.property

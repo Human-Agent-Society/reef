@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from enum import Enum
-from itertools import product
+from itertools import pairwise, product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1509,58 +1509,51 @@ class EndTokenChat(Chat):
 
 
 @pytest.mark.integration
-def test_the_next_prompt_repeats_a_reply_with_one_end_of_turn_token() -> None:
-    # Slime's own sampling options of a rollout.
+def test_the_next_prompt_repeats_a_reply_with_one_end_of_turn_token():
     chat = EndTokenChat((200, None))
-    trial = TrialEngineChat(chat, {"skip_special_tokens": False, "no_stop_trim": True})
-    messages = [{"role": "user", "content": "hi"}]
-    _, first = trial.answer("/v1/chat/completions", {"messages": messages})
-    reply = first["choices"][0]["message"]
-    assert reply == {"role": "assistant", "content": "ok"}
-    trial.answer("/v1/chat/completions", {"messages": [*messages, reply, {"role": "user", "content": "go"}]})
-    trained = first["training"]["tokens"]
-    assert trained[-3:] == [ord("o"), ord("k"), 9]
-    assert chat.bodies[1]["input_ids"] == [*trained, ord("g"), ord("o"), 9]
-
-
-@pytest.mark.integration
-def test_a_trial_keeps_the_stop_list_it_received() -> None:
-    chat = Chat((200, GENERATED))
     stops = ["end"]
-    trial = TrialEngineChat(chat, {"stop": stops})
-    stops.append("short")
-    assert trial.answer("/v1/chat/completions", CHAT)[0] == 200
-    assert chat.bodies[0]["sampling_params"]["stop"] == ["end"]
+    trial = TrialEngineChat(chat, {"skip_special_tokens": False, "no_stop_trim": True, "stop": stops})
+    messages = []
+    trained = []
+    for turn in ("hi", "go", "again", "last"):
+        stops.append(turn)
+        messages.append({"role": "user", "content": turn})
+        status, body = trial.answer("/v1/chat/completions", {"messages": messages})
+        assert status == 200
+        sent = chat.bodies[-1]
+        assert sent["sampling_params"]["stop"] == ["end"]
+        assert sent["input_ids"] == [*trained, *map(ord, turn), 9]
+        reply = body["choices"][0]["message"]
+        assert reply == {"role": "assistant", "content": "ok"}
+        messages.append(reply)
+        trained = body["training"]["tokens"]
+        assert trained == [*sent["input_ids"], ord("o"), ord("k"), 9]
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("messages", "options", "prompt_length"),
-    [
-        # 1 role token, 7 characters and the generation prompt's token: 9 tokens leave 1 of the 10.
-        ([{"role": "user", "content": "abcdefg"}], {}, 9),
-        ([{"role": "user", "content": "abcdefgh"}], {}, 10),
-        # A prefill continues the assistant's message, with no generation prompt after it.
-        ([{"role": "user", "content": "abcd"}, {"role": "assistant", "content": "efg"}], {}, 9),
-        # The template options count: an empty think block takes 2 tokens.
-        ([{"role": "user", "content": "abcdef"}], {"chat_template_kwargs": {"enable_thinking": False}}, 10),
-    ],
-)
-def test_the_rollout_context_bounds_the_rendered_prompt_and_its_reply(messages, options, prompt_length) -> None:
-    chat = CharacterChat("ok", max_context_tokens=10)
-    status, body = chat.answer("/v1/chat/completions", {"messages": messages, **options})
-    if prompt_length >= 10:
-        # The prompt fills the context: the engines never get it, and the agent reads an OpenAI context overflow.
-        assert chat.bodies == [] and status == 400
-        assert (body["error"]["type"], body["error"]["code"]) == ("invalid_request_error", "context_length_exceeded")
-        assert body["error"]["message"].startswith("context_length_exceeded: the prompt exceeds this model's maximum")
-        assert f"{prompt_length} prompt tokens fill the rollout context of 10 tokens" in body["error"]["message"]
-    else:
-        assert len(chat.bodies) == 1
-        sent = chat.bodies[0]
-        assert (len(sent["input_ids"]), sent["sampling_params"]["max_new_tokens"]) == (prompt_length, 1)
-        assert status == 200 and body["choices"][0]["finish_reason"] == "length"
-        assert body["usage"]["total_tokens"] == len(body["training"]["tokens"]) == 10
+@pytest.mark.property
+def test_the_rollout_context_bounds_the_rendered_prompt_and_its_reply():
+    for characters, prefill, thinking in product(range(1, 12), (True, False), (True, False)):
+        messages = [{"role": "user", "content": "a" * characters}]
+        if prefill:
+            messages.append({"role": "assistant", "content": "b"})
+        options = {"chat_template_kwargs": {"enable_thinking": thinking}}
+        # One token per role or character. A generation prompt adds an assistant role and
+        # optionally two empty-think tokens. An assistant prefill omits that prompt.
+        prompt_length = characters + 1 + (2 if prefill else (1 if thinking else 3))
+        chat = CharacterChat("ok", max_context_tokens=10)
+        status, body = chat.answer("/v1/chat/completions", {"messages": messages, **options})
+        if prompt_length >= 10:
+            assert chat.bodies == [] and status == 400
+            error = body["error"]
+            assert (error["type"], error["code"]) == ("invalid_request_error", "context_length_exceeded")
+            assert error["message"].startswith("context_length_exceeded: the prompt exceeds this model's maximum")
+            assert f"{prompt_length} prompt tokens fill the rollout context of 10 tokens" in error["message"]
+            continue
+        (sent,) = chat.bodies
+        room = 10 - prompt_length
+        assert (len(sent["input_ids"]), sent["sampling_params"]["max_new_tokens"]) == (prompt_length, room)
+        assert status == 200 and body["choices"][0]["finish_reason"] == ("length" if room < 2 else "stop")
+        assert body["usage"]["total_tokens"] == len(body["training"]["tokens"]) == prompt_length + min(room, 2)
 
 
 @pytest.mark.property
@@ -1676,7 +1669,15 @@ def test_the_engine_chat_records_the_engines_heads() -> None:
     ],
 )
 def test_the_engine_chat_answers_each_call_with_its_status(path, payload, answer, status) -> None:
-    assert Chat(answer).answer(path, payload)[0] == status
+    chat = Chat(answer)
+    trial = TrialEngineChat(chat, {})
+    actual, error = trial.answer(path, payload)
+    assert actual == status and "error" in error and "training" not in error
+    # Invalid client requests stop before generation. Malformed or refused replies reached the engine.
+    assert len(chat.bodies) == int(answer != (200, GENERATED))
+    chat.reply = (200, GENERATED)
+    repaired, reply = trial.answer("/v1/chat/completions", CHAT)
+    assert repaired == 200 and reply["training"]["tokens"][-2:] == [7, 8]
 
 
 def slime_builder() -> Any:
@@ -1710,24 +1711,25 @@ def assembled(reward: float) -> SampleFields:
 
 
 @pytest.mark.integration
-def test_slime_centers_the_rollouts_that_ran_without_the_removed_sample() -> None:
+def test_slime_group_normalization_ignores_removed_rows_at_every_position():
     builder = slime_builder()
-    samples = slime_samples([assembled(1.0), assembled(0.0), removed_fields("failed", 0)])
-    train_data = builder.convert(samples)
-    # The group's mean is 0.5 over the two rollouts that ran; the removed sample's reward 0 would make it 1/3.
-    assert train_data["rewards"][0] == pytest.approx(-train_data["rewards"][1])
-    assert train_data["rewards"][2] == 0.0
-    assert train_data["loss_masks"] == [[1, 0, 1], [1, 0, 1], [0]]
-    assert train_data["rollout_mask_sums"] == [2, 2, 0]
-    assert train_data["rollout_log_probs"][0] == [-0.1, 0.0, -0.2]
-    assert train_data["response_lengths"] == [3, 3, 1]
-
-
-@pytest.mark.integration
-def test_slime_gives_a_lone_rollout_of_a_group_no_advantage() -> None:
-    builder = slime_builder()
-    samples = slime_samples([assembled(1.0), removed_fields("a", 0), removed_fields("b", 0)])
-    assert builder.convert(samples)["rewards"] == [0.0, 0.0, 0.0]
+    for active in product((False, True), repeat=3):
+        if not any(active):
+            continue
+        fields = [assembled(float(i)) if keep else removed_fields("failed", 0) for i, keep in enumerate(active)]
+        data = builder.convert(slime_samples(fields))
+        rewards = data["rewards"]
+        assert sum(rewards) == pytest.approx(0.0, abs=1e-6)
+        selected = [value for value, keep in zip(rewards, active, strict=True) if keep]
+        assert all(x < y for x, y in pairwise(selected))
+        for index, keep in enumerate(active):
+            if not keep or len(selected) == 1:
+                assert rewards[index] == 0.0
+            assert data["loss_masks"][index] == ([1, 0, 1] if keep else [0])
+            assert data["rollout_mask_sums"][index] == (2 if keep else 0)
+            assert data["response_lengths"][index] == (3 if keep else 1)
+            if keep:
+                assert data["rollout_log_probs"][index] == [-0.1, 0.0, -0.2]
 
 
 @pytest.mark.parametrize(

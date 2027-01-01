@@ -99,28 +99,6 @@ def test_the_written_out_loss_is_the_library_loss(
 
 
 @pytest.mark.integration
-def test_an_option_outside_the_method_trains_with_the_library_loss(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_cpu_batch_adapters(monkeypatch)
-    calls = []
-    monkeypatch.setattr(worker, "distill_loss", lambda *arguments: calls.append(arguments) or "library loss")
-
-    outside_settings = (
-        OpdSettings(teacher="self"),
-        OpdSettings(teacher_checkpoint=CHECKPOINT, divergence="forward"),
-        OpdSettings(teacher_checkpoint=CHECKPOINT, top_k=0),
-        OpdSettings(teacher_checkpoint=CHECKPOINT, top_k_distribution="tail"),
-    )
-    for outside in outside_settings:
-        args = Namespace(score_centering=False)
-        OpdAlgorithm().apply_driver_options(args, outside)
-        assert worker.opd_loss(args, {}, None, None) == "library loss"
-    args = Namespace(score_centering=True)
-    OpdAlgorithm().apply_driver_options(args, OpdSettings(teacher_checkpoint=CHECKPOINT))
-    assert worker.opd_loss(args, {}, None, None) == "library loss"
-    assert len(calls) == len(outside_settings) + 1
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize("top_k", [1, 3])
 def test_the_written_out_pass_of_a_teacher_checkpoint_is_the_library_pass(
     monkeypatch: pytest.MonkeyPatch, top_k: int

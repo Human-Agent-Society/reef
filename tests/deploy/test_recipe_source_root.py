@@ -94,10 +94,19 @@ def test_source_root_is_appended_to_pythonpath_once(
     service = {"name": "reef", "env": service_env}
 
     env = stack._process_env(service)
+    paths = [str(root) if path == "<root>" else path for path in expected]
+    assert env["PYTHONPATH"].split(os.pathsep) == paths
+    for _ in range(5):
+        monkeypatch.setenv("PYTHONPATH", env["PYTHONPATH"])
+        env = stack._process_env(service)
+        assert env["PYTHONPATH"].split(os.pathsep) == paths
+    # The actual interpreter started with this environment sees the configured priority order.
+    import subprocess
+    import sys
 
-    assert env["PYTHONPATH"].split(os.pathsep) == [str(root) if path == "<root>" else path for path in expected]
-    monkeypatch.setenv("PYTHONPATH", env["PYTHONPATH"])
-    assert stack._process_env(service)["PYTHONPATH"] == env["PYTHONPATH"]
+    code = "import sys; print(*sys.path[1:1+int(sys.argv[1])], sep='\\n')"
+    seen = subprocess.check_output([sys.executable, "-S", "-c", code, str(len(paths))], env=env, text=True)
+    assert seen.splitlines() == paths
 
 
 @pytest.mark.property
