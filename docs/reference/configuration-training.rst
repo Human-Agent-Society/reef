@@ -175,6 +175,15 @@ Count a partial final batch as one input step. Count a batch even when the optim
 A dataset rollout must consume a fixed number of prompts. An external offset cannot restore a partial rollout,
 dynamic filtering, oversampling or a custom rollout function.
 
+For file datasets, ``best_reward`` ranks checkpoints by ``rollout/trained_reward``. Each distinct
+rollout with at least one planned token with loss contributes once, even when its segments span
+several ranks. Removed, fully masked and omitted samples cannot change the score. The metric
+``rollout/trained_rollouts`` counts these outcomes. Slime's ``rollout/raw_reward`` remains the
+whole-batch diagnostic. If a save is interrupted, the driver restores the diagnostic and the trained
+score separately. Older journals keep their single reported reward. Workers predating the trained
+metrics still use their reported reward.
+Harbor task jobs continue to use verifier scores.
+
 The input step alone cannot restore the learning rate. For a standalone runner, keep the result of
 ``SaveRoot.schedule_progress(rollout_id)`` beside the matching weights. On a fresh worker, call
 ``SaveRoot.write_base_start(schedule_progress=progress)`` before submitting the job. The record carries the
