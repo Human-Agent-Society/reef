@@ -19,7 +19,7 @@ import pytest
 import yarl
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.recipe.rounds.worker import named_models_url, round_routes_url, served_model_url
@@ -128,15 +128,50 @@ def test_a_round_runs_in_one_sandbox_and_its_network_closes_before_a_script_star
     assert "models.test" not in machine.task["task.toml"] and "reef.test" not in machine.task["task.toml"]
 
 
-@pytest.mark.unit
-def test_a_round_without_tests_and_egress_has_no_internet_and_no_verification(tmp_path: Path) -> None:
-    task, manifest = plain_round(tmp_path, tests=False)
-    machine = Machine(left={"result.json": trial_result(), "verifier/decision.json": "{}"})
-    run(tmp_path, machine, task, manifest)
-    assert machine.hosts == ()
-    assert ["--disable-verification" in command for command, *_ in machine.commands if "harbor run" in command] == [
-        True
-    ]
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(
+    st.booleans(),
+    st.lists(st.sampled_from(["pypi.org", "huggingface.co"]), unique=True),
+    st.integers(15, 900),
+    st.booleans(),
+)
+@example(False, [], 900, False)
+@example(True, [], 900, True)
+def test_build_time_reserves_each_script_and_close_failures_preserve_the_verified_result(
+    tests, hosts, extra, close_fails
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        task, manifest = plain_round(root, tests=tests, egress=hosts)
+        reserved = 150.0 if tests else 100.0
+        for remaining in (0, extra):
+            left = {"result.json": trial_result(rewards={"reward": 1.0}), "artifacts/work/notes": "saved"}
+            if not tests:
+                left["verifier/decision.json"] = "{}"
+            machine = Machine(left=left, close_error=ProgramLaunchError("no answer") if close_fails else None)
+            trials = MachineTrials(MachineExecutor(machine=machine), root / "work")
+            jobs = root / "jobs"
+            if not remaining:
+                with pytest.raises(RoundTrialError, match="the round's image did not build: no time was left"):
+                    trials.run(task, manifest, TOKENS, jobs, reef=REEF, secrets={}, timeout_seconds=reserved)
+                assert not jobs.exists() and machine.steps == [*ROUND_STEPS[:5], "close"]
+            else:
+                result = trials.run(
+                    task, manifest, TOKENS, jobs, reef=REEF, secrets={}, timeout_seconds=reserved + remaining
+                )
+                assert machine.steps == ROUND_STEPS and machine.hosts == tuple(hosts)
+                (build,) = [time for command, _, time in machine.commands if "docker build --tag" in command]
+                (harbor,) = [command for command, _, _ in machine.commands if "harbor run" in command]
+                assert 0 < build <= remaining
+                assert ("--disable-verification" in harbor) == (not tests)
+                assert [path.read_text() for path in result.carried.values()] == ["saved"]
+                if tests:
+                    assert result.check is not None and result.check.reward == 1.0
+                else:
+                    assert result.check is None
+            assert machine.closed
+            wait_until(lambda: not list((root / "work").iterdir()))
 
 
 def failed(stderr: str) -> ProcessOutcome:
@@ -206,25 +241,6 @@ def test_the_output_of_the_scripts_comes_back_after_a_failed_harbor_run(
     check_nothing_is_left(tmp_path, slow)
 
 
-@pytest.mark.unit
-def test_the_build_of_the_image_never_takes_the_time_of_the_scripts(tmp_path: Path) -> None:
-    task, manifest = plain_round(tmp_path)
-    machine = Machine()
-    with pytest.raises(RoundTrialError, match="the round's image did not build: no time was left"):
-        MachineTrials(MachineExecutor(machine=machine), tmp_path / "work").run(
-            task, manifest, TOKENS, tmp_path / "jobs", reef=REEF, secrets={}, timeout_seconds=150.0
-        )
-    assert machine.steps[-1] == "close"
-
-
-@pytest.mark.unit
-def test_a_sandbox_that_is_not_deleted_does_not_lose_the_round(tmp_path: Path) -> None:
-    task, manifest = plain_round(tmp_path)
-    left = {"result.json": trial_result(rewards={"reward": 1.0})}
-    trial = run(tmp_path, Machine(left=left, close_error=ProgramLaunchError("no answer")), task, manifest)
-    assert trial.check is not None and trial.check.reward == 1.0
-
-
 #: Each call of a round that can wait for the provider: the start of the sandbox, an upload, the start of a command, a
 #: command, a change of the network, and a download.
 CALLS = ("open", "command -v dockerd", "write", "start", "docker build", "limit", "forward", "harbor run", "read")
@@ -282,45 +298,57 @@ def test_a_round_in_a_stopped_scope_never_opens_a_sandbox(tmp_path: Path) -> Non
         CURRENT_PROCESS_SCOPE.reset(binding)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("pending", CALLS)
-def test_the_limit_ends_the_round_whatever_call_waits(tmp_path: Path, monkeypatch, pending: str) -> None:
-    task, manifest = plain_round(tmp_path)
-    monkeypatch.setattr(round_machine, "COPY_SECONDS", SHORT_COPY)
-    machine = Machine(pending=pending)
-    with pytest.raises(RoundTrialError, match="did not finish in time"):
-        run(tmp_path, machine, task, manifest)
-    check_nothing_is_left(tmp_path, machine)
+@pytest.mark.integration
+def test_a_late_reply_at_every_provider_boundary_cannot_publish_over_the_next_round(
+    tmp_path: Path, monkeypatch
+) -> None:
+    for pending in ROUND_STEPS[:-1]:
+        root = tmp_path / pending
+        task, manifest = plain_round(root)
+        expired = Machine(pending=pending, left={"result.json": trial_result(rewards={"reward": 0.0})})
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(round_machine, "COPY_SECONDS", SHORT_COPY)
+                with pytest.raises(RoundTrialError, match="did not finish in time"):
+                    run(root, expired, task, manifest)
+            assert expired.waiting.is_set() and not (root / "jobs").exists()
+            current = Machine(left={"result.json": trial_result(rewards={"reward": 1.0})})
+            result = run(root, current, task, manifest)
+            assert result.check is not None and result.check.reward == 1.0
+        finally:
+            expired.released.set()
+
+        def work_is_empty(folder: Path = root) -> bool:
+            return not list((folder / "work").iterdir())
+
+        wait_until(work_is_empty)
+        assert expired.steps == [*ROUND_STEPS[: ROUND_STEPS.index(pending) + 1], "close"]
+        assert current.steps == ROUND_STEPS and current.closed and expired.closed
+        assert (result.trial_directory / "result.json").read_text() == current.left["result.json"]
 
 
-@pytest.mark.unit
-def test_a_recipe_with_secrets_gets_no_value_and_no_sandbox(tmp_path: Path) -> None:
-    task, manifest = plain_round(tmp_path, secrets=["HF_TOKEN"])
-    machine = Machine()
-    trials = MachineTrials(MachineExecutor(machine=machine), tmp_path / "work")
+@pytest.mark.integration
+def test_rejected_secrets_and_compose_never_open_a_machine_or_poison_a_corrected_submission(tmp_path: Path) -> None:
+    invalid, named = plain_round(tmp_path / "secret", secrets=["HF_TOKEN"])
+    task, manifest = plain_round(tmp_path / "plain")
+    machine = Machine(left={"result.json": trial_result(rewards={"reward": 0.0})})
+    jobs, work = tmp_path / "jobs", tmp_path / "work"
+    trials = MachineTrials(MachineExecutor(machine=machine), work)
     with pytest.raises(RoundTrialError, match=r"gets no secrets, and the recipe names \['HF_TOKEN'\]"):
-        trials.secrets(manifest)
-    with pytest.raises(ValueError, match="gets no secrets"):
-        trials.run(
-            task,
-            manifest,
-            TOKENS,
-            tmp_path / "jobs",
-            reef=REEF,
-            secrets={"HF_TOKEN": "value"},
-            timeout_seconds=TIMEOUT,
-        )
-    assert machine.steps == []
-
-
-@pytest.mark.unit
-def test_an_environment_that_needs_more_than_its_dockerfile_gets_no_sandbox(tmp_path: Path) -> None:
-    task, manifest = plain_round(tmp_path)
-    (task.directory / "environment" / "docker-compose.yaml").write_text("services: {}\n")
-    machine = Machine()
+        trials.secrets(named)
+    assert trials.secrets(manifest) == {}
+    for recipe, config in [(invalid, named), (task, manifest)]:
+        with pytest.raises(ValueError, match="gets no secrets"):
+            trials.run(recipe, config, TOKENS, jobs, reef=REEF, secrets={"HF_TOKEN": "value"}, timeout_seconds=TIMEOUT)
+    compose = task.directory / "environment" / "docker-compose.yaml"
+    compose.write_text("services: {}\n")
     with pytest.raises(RoundTrialError, match="builds environment/Dockerfile only"):
-        run(tmp_path, machine, task, manifest)
-    assert machine.steps == []
+        trials.run(task, manifest, TOKENS, jobs, reef=REEF, secrets={}, timeout_seconds=TIMEOUT)
+    assert machine.steps == [] and not jobs.exists() and not work.exists()
+    compose.unlink()
+    result = trials.run(task, manifest, TOKENS, jobs, reef=REEF, secrets={}, timeout_seconds=TIMEOUT)
+    assert machine.steps == ROUND_STEPS and result.check is not None and result.check.reward == 0.0
+    assert all("HF_TOKEN" not in env for _, env, _ in machine.commands)
 
 
 # The provider that a deployment selects.
@@ -545,7 +573,7 @@ def test_round_reserves_copy_time_without_shortening_the_provider_lifetime(tmp_p
 
 
 # Fixes: 18cd4804d
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=10, deadline=None)
 @given(st.integers(1, 125), st.sampled_from(("docker", "harbor", "python3", "dockerd")), st.booleans())
 def test_each_round_checks_its_own_image_before_uploading(code, missing, tests):
@@ -557,3 +585,12 @@ def test_each_round_checks_its_own_image_before_uploading(code, missing, tests):
         with pytest.raises(RoundTrialError, match=f"exit code {code}: {missing} unavailable"):
             run(root, machine, task, manifest)
         assert machine.steps == ["open", step, "close"]
+
+        assert not machine.task and not (root / "jobs").exists()
+        # Retrying after the image is fixed must recheck that image and upload only to the new sandbox.
+        replacement = Machine(left={"result.json": trial_result(rewards={"reward": 0.5})})
+        result = run(root, replacement, task, manifest)
+        wait_until(lambda: not list((root / "work").iterdir()))
+        assert replacement.steps == ROUND_STEPS
+        assert replacement.task and not machine.task
+        assert result.src_error is None and (result.check is not None) == tests

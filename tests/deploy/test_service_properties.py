@@ -190,11 +190,11 @@ def test_open_file_limit_never_decreases_or_changes_the_hard_limit(low, extra, i
             assert limits == (low if refusal else expected, high)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=8, deadline=None)
 @given(explicit=st.booleans(), starts=st.integers(2, 5))
 @example(explicit=False, starts=2)
-def test_an_evaluation_service_only_reaps_trials_when_no_peer_is_running(explicit, starts):
+def test_evaluation_lease_excludes_a_peer_then_is_released_on_failure_and_normal_shutdown(explicit, starts):
     from reef.execution.sandbox.e2b import trial
 
     with TemporaryDirectory() as folder, patch.dict(os.environ), pytest.MonkeyPatch.context() as changes:
@@ -219,24 +219,28 @@ def test_an_evaluation_service_only_reaps_trials_when_no_peer_is_running(explici
             if len(launched) == 1:
                 assert orchestrator.run_one_service(None, overrides, "evaluation") == 0
                 assert reaped == [owner]
+                raise RuntimeError("first listener failed")
 
         changes.setattr(trial, "reap_trial_sandboxes", reaped.append)
         changes.setattr(orchestrator, "raise_open_file_limit", lambda: None)
         changes.setattr("reef.deploy.server.services.build_service_app", lambda name, settings: settings)
         changes.setattr("aiohttp.web.run_app", serve)
+        with pytest.raises(RuntimeError, match="first listener failed"):
+            orchestrator.run_one_service(None, overrides, "evaluation")
+        assert os.environ.get(TRIAL_OWNER_ENV) == ("selected" if explicit else None)
         for _ in range(starts):
             assert orchestrator.run_one_service(None, overrides, "evaluation") == 0
-        assert len(launched) == starts + 1
-        assert reaped == [launched[0]] * starts
+        assert len(launched) == starts + 2
+        assert reaped == [launched[0]] * (starts + 1)
         assert os.environ.get(TRIAL_OWNER_ENV) == ("selected" if explicit else None)
         if explicit:
             assert launched[0] == "selected"
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=8, deadline=None)
 @given(provider=st.sampled_from(["docker", "modal"]), source=st.sampled_from(["key", "owner", "class", "none"]))
-def test_request_overrides_share_the_e2b_trial_lease_across_default_providers(provider, source):
+def test_request_overrides_hold_the_trial_lease_across_nested_peers_and_restore_the_previous_owner(provider, source):
     from reef.execution.sandbox.e2b import trial
     from reef.execution.sandbox.task_environment import E2B_TRIAL_ENVIRONMENT_VARIABLE, service_trial_sandboxes
 
@@ -259,19 +263,24 @@ def test_request_overrides_share_the_e2b_trial_lease_across_default_providers(pr
                 assert owner is None and not reaped and not work.exists()
                 return
             assert owner and reaped == [owner]
-            with service_trial_sandboxes("e2b", work):
+            with pytest.raises(RuntimeError, match="peer failed"), service_trial_sandboxes("e2b", work):
                 assert reaped == [owner]
+                raise RuntimeError("peer failed")
+            assert os.environ[TRIAL_OWNER_ENV] == owner
+            with service_trial_sandboxes(provider, work):
+                assert reaped == [owner]
+        assert os.environ.get(TRIAL_OWNER_ENV) == ("shared" if source == "owner" else None)
         with service_trial_sandboxes(provider, work):
             assert reaped == [owner, owner]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=6, deadline=None)
 @given(
     provider=st.sampled_from(["docker", "modal", "e2b"]),
     error=st.sampled_from(["AuthenticationException", "ServiceBusyException"]),
 )
-def test_a_refused_trial_listing_still_allows_startup_and_protects_the_owner(provider, error):
+def test_a_refused_trial_listing_retries_only_after_the_last_peer_releases_the_owner(provider, error):
     e2b = pytest.importorskip("e2b")
     from reef.execution.sandbox.task_environment import service_trial_sandboxes
 
@@ -289,4 +298,11 @@ def test_a_refused_trial_listing_still_allows_startup_and_protects_the_owner(pro
             with service_trial_sandboxes("e2b", Path(folder)):
                 assert os.environ[TRIAL_OWNER_ENV] == owner
                 assert listing.call_count == 1
+        assert TRIAL_OWNER_ENV not in os.environ
+        listing.side_effect = None
+        listing.return_value = SimpleNamespace(has_next=False)
+        with service_trial_sandboxes(provider, Path(folder)):
+            assert os.environ[TRIAL_OWNER_ENV] == owner
+            assert listing.call_count == 2 and warn.call_count == 1
+            assert listing.call_args_list[0] == listing.call_args_list[1]
         assert TRIAL_OWNER_ENV not in os.environ

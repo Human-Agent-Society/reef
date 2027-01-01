@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from aiohttp import ClientSession, web
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
@@ -1508,72 +1508,61 @@ def test_old_remote_keys_warn_once_only_after_validation_and_never_log_urls(capl
 
 
 @pytest.mark.property
-@given(st.integers(min_value=0, max_value=12), st.sampled_from(["slot-urls", "slot_urls"]))
-def test_remote_component_upgrade_preserves_slot_order_and_omits_old_keys(slots, key):
-    urls = [f"https://host-{i}.example" for i in range(slots + 1)]
-    older = RemoteInferenceSettings.from_mapping({"url": urls[0], key: urls[1:]})
-    current = older.to_dict()
-    assert "url" not in current and "slot_urls" not in current and "slot-urls" not in current
-    assert [entry["url"] for entry in current["components"]] == urls
-    assert RemoteInferenceSettings.from_mapping(current) == older
-
-
-@pytest.mark.unit
-def test_settings_read_dashed_keys_and_the_older_url_form():
-    settings = RemoteInferenceSettings.from_mapping(
-        {
-            "components": [{"url": "https://host.example/", "num-gpus": 8}],
-            "control-token-env": "A",
-            "inference-token-env": "B",
-        }
+@settings(max_examples=40, deadline=None)
+@given(
+    slots=st.integers(0, 12),
+    key=st.sampled_from(["slot-urls", "slot_urls"]),
+    capacity=st.integers(1, 64),
+    group=st.integers(1, 16),
+    shared=st.booleans(),
+    timeout=st.integers(1, 4000).map(lambda n: n / 2),
+)
+@example(slots=1, key="slot-urls", capacity=8, group=2, shared=True, timeout=90.5)
+@example(slots=2, key="slot-urls", capacity=1, group=2, shared=False, timeout=1.0)
+def test_legacy_slots_and_dashed_components_round_trip_to_the_same_deployment(
+    slots, key, capacity, group, shared, timeout
+):
+    urls = ["https://host.example", *(f"http://host-{i}.example:8000" for i in range(slots))]
+    options = {
+        "control-token-env": "A",
+        "inference-token-env": "B",
+        "shared-filesystem": shared,
+        "startup-timeout-s": timeout,
+    }
+    legacy = RemoteInferenceSettings.from_mapping(
+        {"url": urls[0] + "/", key: [url + "/" for url in urls[1:]], **options}
     )
-    assert (settings.url, settings.control_token_env, settings.inference_token_env) == (
-        "https://host.example",
-        "A",
-        "B",
-    )
-    assert settings.components == (RemoteComponent("https://host.example", num_gpus=8),)
-    # A component without num-gpus holds one engine group; one with num-gpus as many as fit.
-    assert [component.engine_groups(2) for component in (RemoteComponent("https://a"), settings.components[0])] == [
-        1,
-        4,
-    ]
-    # The older form names the same components, each without num-gpus.
-    older = RemoteInferenceSettings.from_mapping(
-        {"url": "https://host.example", "slot-urls": ["https://b.example/", "http://c.example:8000"]}
-    )
-    assert older.components == tuple(
-        RemoteComponent(url) for url in ("https://host.example", "https://b.example", "http://c.example:8000")
-    )
-    # Resolution stores the fields under their own names as JSON values: the components are a list of objects.
-    full = RemoteInferenceSettings.from_mapping(
-        {
-            "url": "https://host.example/",
-            "slot-urls": ["https://b.example/"],
-            "control-token-env": "A",
-            "inference-token-env": "B",
-            "startup-timeout-s": 90.5,
-            "shared-filesystem": True,
-        }
-    )
-    assert full.to_dict() == {
-        "components": [
-            {"url": "https://host.example", "num_gpus": None},
-            {"url": "https://b.example", "num_gpus": None},
-        ],
+    listed = [{"url": url + "/"} for url in urls]
+    current = RemoteInferenceSettings.from_mapping({"components": listed, **options})
+    assert legacy == current
+    assert current.url == urls[0]
+    assert current.components == tuple(RemoteComponent(url) for url in urls)
+    assert all(component.engine_groups(group) == 1 for component in current.components)
+    expected = {
+        "components": [{"url": url, "num_gpus": None} for url in urls],
         "control_token_env": "A",
         "inference_token_env": "B",
-        "startup_timeout_s": 90.5,
-        "shared_filesystem": True,
+        "startup_timeout_s": timeout,
+        "shared_filesystem": shared,
     }
-    assert settings.shared_filesystem is False
-    # A deployment file holds the mapping unchanged, and the mapping reads back as the same settings.
-    for value in (settings, older, full):
+    assert current.to_dict() == expected
+
+    listed[0]["num-gpus"] = capacity
+    sized = RemoteInferenceSettings.from_mapping(
+        {"components": listed, "control-token-env": "A", "inference-token-env": "B"}
+    )
+    head, *tail = sized.components
+    assert sized.shared_filesystem is False
+    assert head == RemoteComponent(urls[0], num_gpus=capacity)
+    assert tuple(tail) == legacy.components[1:]
+    used = head.engine_groups(group) * group
+    assert used <= capacity < used + group
+
+    for value in (legacy, sized):
         wire = value.to_dict()
-        assert RemoteInferenceSettings.from_mapping(wire) == value
-        assert json.loads(json.dumps(wire)) == wire
-        assert yaml.safe_load(yaml.safe_dump(wire)) == wire
-        assert RemoteInferenceSettings.from_mapping(yaml.safe_load(yaml.safe_dump(wire))) == value
+        for loaded in (json.loads(json.dumps(wire)), yaml.safe_load(yaml.safe_dump(wire))):
+            assert loaded == wire
+            assert RemoteInferenceSettings.from_mapping(loaded) == value
 
 
 def test_rollout_engines_refuse_more_than_one_component_before_they_read_a_token(monkeypatch):

@@ -887,26 +887,6 @@ def external_worker(root, component, queue, backends):
     )
 
 
-@pytest.mark.unit
-def test_external_stop_precedes_delayed_submission(tmp_path):
-    backends = registered_backends(tmp_path / "artifacts")
-    queue = memory_coordination(lease_seconds=30).work_queue
-    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
-    component = ExternalSteps(tmp_path)
-    worker = external_worker(tmp_path, component, queue, backends)
-    worker.start()
-    try:
-        assert component.submitting.wait(WAIT_SECONDS)
-        assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
-        wait_until(lambda: bool(component.calls) and component.fence(component.calls[0]).exists())
-        wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
-    finally:
-        component.release.set()
-        worker.stop()
-    assert len(component.calls) == 1
-    assert not component.marker.exists()
-
-
 @pytest.mark.property
 @settings(max_examples=10, deadline=None)
 @given(st.booleans(), st.integers(1, 4), st.booleans())
@@ -1063,116 +1043,169 @@ def test_a_refusal_deadline_releases_the_only_slot_and_preserves_stop_delivery(o
             worker.stop()
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("interruption", ["unconfirmed", "lost_reply", "cancel"])
-def test_refusal_reads_external_records_only_after_the_attempt_confirms_termination(
-    tmp_path, monkeypatch, interruption
-):
-    queue = memory_coordination(lease_seconds=30).work_queue
-    worker, component = refused_external_job(tmp_path, queue, monkeypatch)
-    backends = worker.backends
-    records = tmp_path / "records"
-    records.mkdir()
-    (records / "reason.txt").write_text("refused")
-    reads = []
-    uploads = []
-    store = worker.store_content
-    locked = noted_row_locks(monkeypatch, queue)
-    stop = component.stop_attempt
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(st.lists(st.sampled_from(["unconfirmed", "lost_reply"]), max_size=3), st.booleans())
+@example(["unconfirmed"], False)
+@example(["lost_reply"], False)
+@example([], True)
+@example(["lost_reply", "unconfirmed"], True)
+def test_refusal_publishes_records_only_for_confirmed_attempts_across_restarts(outages, cancel):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        records = root / "records"
+        records.mkdir()
+        (records / "reason.txt").write_text("refused")
+        with closing(SQLiteCoordinationDatabase(root / "c")) as database:
+            queue = SQLWorkQueue(database, lease_seconds=30)
+            worker, component = refused_external_job(root, queue, patch)
+            locked = noted_row_locks(patch, queue)
+            now = queue.current_time()
+            patch.setattr(database, "current_time", lambda: now)
+            stop, store = component.stop_attempt, worker.store_content
+            reads, uploads = [], []
 
-    def confirm_on_retry(attempt):
-        assert not locked
-        if not component.calls:
-            if interruption == "cancel":
-                assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
-            elif interruption == "lost_reply":
-                assert stop(attempt)
-                raise ConnectionError("lost reply")
-        component.reply = interruption != "unconfirmed" or bool(component.calls)
-        return stop(attempt)
+            def confirm_on_retry(attempt):
+                nonlocal now
+                assert not locked
+                index = len(component.calls)
+                if index < len(outages):
+                    # Move the queue clock to the next delivery without sleeping in the worker.
+                    now += 2**index
+                    component.reply = outages[index] == "lost_reply"
+                    if stop(attempt):
+                        raise ConnectionError("lost reply")
+                    return False
+                if cancel:
+                    assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
+                component.reply = True
+                return stop(attempt)
 
-    def after_stop(job_id):
-        reads.append((job_id, component.marker.exists()))
-        return None if component.marker.exists() else records
+            def after_stop(job_id):
+                reads.append((job_id, component.marker.exists(), queue.training_stops.pending(component.calls[-1])))
+                return records
 
-    def save(item, name, directory):
-        uploads.append(name)
-        store(item, name, directory)
+            def save(item, name, directory):
+                uploads.append(name)
+                store(item, name, directory)
 
-    monkeypatch.setattr(component, "stop_attempt", confirm_on_retry)
-    monkeypatch.setattr(component, "job_records", after_stop)
-    monkeypatch.setattr(worker, "store_content", save)
-    try:
-        assert worker.run_once()
-        item = queue.read(JOBS_QUEUE, "j1")
-        if interruption == "cancel":
-            assert item.cancelled and not reads and not uploads
+            patch.setattr(component, "stop_attempt", confirm_on_retry)
+            patch.setattr(component, "job_records", after_stop)
+            patch.setattr(worker, "store_content", save)
+            try:
+                assert worker.run_once()
+                item = queue.read(JOBS_QUEUE, "j1")
+                wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+                attempt = TrainingAttempt("j1", item.created_sequence, item.attempt_count)
+                assert component.calls == [attempt] * (len(outages) + 1)
+                assert item.metadata[RECORD_UPLOADS_KEY] == {str(item.attempt_count): "absent" if cancel else "stored"}
+                if cancel:
+                    assert item.cancelled and not reads and not uploads
+                else:
+                    assert item.state == "failed" and "refused checkpoint 2" in item.error
+                    assert reads == [("j1", False, False)]
+                    assert uploads == [
+                        job_records_content("j1", created_sequence=item.created_sequence, attempt=item.attempt_count)
+                    ]
+                assert queue.maintenance.delete_final(finished_before=now + 1) == 1
+            finally:
+                worker.stop()
+
+        with closing(SQLiteCoordinationDatabase(root / "c")) as reopened:
+            restored = SQLWorkQueue(reopened)
+            assert not restored.training_stops.pending(attempt)
+            selected = restored.retained_job_records("s", "j1")
+            if cancel:
+                assert selected == job_records_content("j1")
+            else:
+                assert selected == uploads[0]
+                assert (worker.backends("s").contents.materialize(selected) / "reason.txt").read_text() == "refused"
+
+
+@pytest.mark.property
+@settings(max_examples=4, deadline=None)
+@given(st.booleans(), st.lists(st.sampled_from(["unconfirmed", "lost_ack"]), min_size=1, max_size=4))
+@example(False, ["unconfirmed", "lost_ack"])
+@example(True, ["lost_ack", "unconfirmed", "lost_ack"])
+def test_delayed_external_submission_and_offline_cancel_are_fenced_across_worker_restarts(recreate, outages):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        backends = registered_backends(root / "artifacts")
+        now = 100
+
+        @contextmanager
+        def restart():
+            with closing(SQLiteCoordinationDatabase(root / "c")) as database, pytest.MonkeyPatch.context() as patch:
+                patch.setattr(database, "current_time", lambda: now)
+                queue = SQLWorkQueue(database, lease_seconds=30)
+                component = ExternalSteps(root)
+                worker = external_worker(root, component, queue, backends)
+                try:
+                    yield queue, component, worker, patch
+                finally:
+                    component.release.set()
+                    worker.stop()
+
+        # Stop delivery must run even while the training thread is blocked inside submit_attempt.
+        with restart() as (queue, original, worker, _):
+            first = queue.append(queued_step())
+            worker.start()
+            assert original.submitting.wait(WAIT_SECONDS)
+            assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
+            predecessor = TrainingAttempt("j1", first.created_sequence, 1)
+            wait_until(original.fence(predecessor).exists)
             wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
-            return
-        assert item.state == "failed" and "refused checkpoint 2" in item.error
-        assert reads == [("j1", False)]
-        assert component.calls == [TrainingAttempt("j1", item.created_sequence, item.attempt_count)] * 2
-        [name] = uploads
-        assert (backends("s").contents.materialize(name) / "reason.txt").read_text() == "refused"
-    finally:
-        worker.stop()
+        assert original.calls == [predecessor] and not original.marker.exists()
 
+        with restart() as (queue, current, worker, _):
+            if recreate:
+                assert queue.maintenance.delete_final(finished_before=now + 1) == 1
+                queue.append(queued_step())
+            else:
+                queue.retry(JOBS_QUEUE, "j1")
+            current.release.set()
+            worker.start()
+            wait_until(current.marker.exists)
+        assert not current.calls
 
-@pytest.mark.unit
-def test_external_stop_reopens_after_offline_cancel_and_lost_reply(tmp_path, monkeypatch):
-    backends = registered_backends(tmp_path / "artifacts")
-    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
-        queue = SQLWorkQueue(database, lease_seconds=30)
-        queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
-        component = ExternalSteps(tmp_path)
-        component.release.set()
-        worker = external_worker(tmp_path, component, queue, backends)
-        worker.start()
-        try:
-            wait_until(component.marker.exists)
-        finally:
-            worker.stop()
-        assert component.marker.exists()
-        assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
-        assert queue.maintenance.delete_final(finished_before=queue.current_time() + 10) == 1
-
-    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
-        queue = SQLWorkQueue(database, lease_seconds=30)
-        replacement = ExternalSteps(tmp_path)
-        worker = external_worker(tmp_path, replacement, queue, backends)
-        replacement.reply = False
-        now = queue.current_time()
-        monkeypatch.setattr(database, "current_time", lambda: now)
-        try:
-            worker.stop_worker.run_round()
+        # Neither worker is online when the second cancellation and retention sweep commit.
+        with restart() as (queue, _, worker, _):
+            cancelled = queue.cancel(JOBS_QUEUE, "j1", "cancelled")
+            attempt = TrainingAttempt("j1", cancelled.created_sequence, cancelled.attempt_count)
+            assert attempt != predecessor and current.marker.read_text() == repr(attempt)
+            assert queue.maintenance.delete_final(finished_before=now + 1) == 1
             assert worker.health_snapshot()["training_stops_pending"] == 1
-            assert replacement.marker.read_text() == repr(replacement.calls[0])
-            replacement.reply = True
-            now += 5
 
-            def unavailable(*args):
-                raise ConnectionError("lost reply")
-
-            monkeypatch.setattr(queue.training_stops, "acknowledge", unavailable)
-            with pytest.raises(ConnectionError, match="lost reply"):
+        stopped = False
+        for index, outage in enumerate(outages):
+            with restart() as (queue, replacement, worker, patch):
+                assert queue.read(JOBS_QUEUE, "j1") is None
+                replacement.reply = outage == "lost_ack"
+                if replacement.reply:
+                    patch.setattr(queue.training_stops, "acknowledge", Mock(side_effect=ConnectionError("lost reply")))
+                    with pytest.raises(ConnectionError, match="lost reply"):
+                        worker.stop_worker.run_round()
+                    stopped = True
+                else:
+                    worker.stop_worker.run_round()
                 worker.stop_worker.run_round()
-            assert not replacement.marker.exists()
-            assert worker.health_snapshot()["training_stops_repeated"] == 1
-        finally:
-            worker.stop()
+                assert replacement.calls == [attempt]
+                assert replacement.fence(attempt).exists() == stopped
+                assert replacement.marker.exists() != stopped
+                snapshot = worker.health_snapshot()
+                assert snapshot["training_stops_pending"] == 1
+                assert snapshot["training_stops_repeated"] == int(index > 0)
+            now += 2**index
 
-    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
-        queue = SQLWorkQueue(database, lease_seconds=30)
-        monkeypatch.setattr(database, "current_time", lambda: now + 10)
-        final = ExternalSteps(tmp_path)
-        worker = external_worker(tmp_path, final, queue, backends)
-        worker.start()
-        try:
+        with restart() as (queue, final, worker, _):
+            worker.start()
             wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
-            assert final.calls == [replacement.calls[0]]
-            assert replacement.calls == final.calls * 2
-        finally:
-            worker.stop()
+            assert final.calls == [attempt] and not final.marker.exists()
+        with restart() as (queue, replay, worker, _):
+            now += 60
+            worker.stop_worker.run_round()
+            assert not replay.calls and not queue.training_stops.pending(attempt)
+            assert replay.fence(predecessor).exists() and replay.fence(attempt).exists()
 
 
 class HeldSteps(StepComponent):

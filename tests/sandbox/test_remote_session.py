@@ -24,8 +24,6 @@ from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.remote import LoopbackPort, RelayDestination, RemoteExecutor, TunnelPump
 from tests.support.local_session import LocalSession
 
-pytestmark = pytest.mark.unit
-
 
 class Service:
     """A service of the Reef host. ``seen`` holds the method, target, body and cookie of each request."""
@@ -125,95 +123,59 @@ class RoundRoutes(RelayDestination):
         return f"http://127.0.0.1:{self.port}/v1/scenarios/s{target}"
 
 
-def test_a_destination_answers_at_another_address_of_the_sandbox_and_only_for_its_routes(
+@pytest.mark.integration
+def test_parallel_relays_isolate_their_routes_and_preserve_request_and_redirect_targets(
     service: Service, session: LocalSession
 ) -> None:
-    # macOS has one loopback address; there, the relay listens on every address.
-    address, called = ("127.0.0.2",) * 2 if sys.platform == "linux" else ("0.0.0.0", "127.0.0.1")
-    port, tunnel_port = free_ports(2)
-    session.forward_to(RoundRoutes(service.port), port, tunnel_port, address=address)
-    for method in ("GET", "POST", "PUT", "DELETE"):
-        body = b"state" if method in ("POST", "PUT") else None
-        assert ask(called, port, method, "/round/state?key=a%2Fb", body)[:2] == (200, method.encode())
-    assert [seen[:3] for seen in service.seen] == [
-        (method, "/v1/scenarios/s/round/state?key=a%2Fb", b"state" if method in ("POST", "PUT") else b"")
-        for method in ("GET", "POST", "PUT", "DELETE")
-    ]
-    assert ask(called, port, "HEAD", "/round/state")[:2] == (200, b"")
-    # No cookie of one answer goes with a later request: the pump serves every process of the sandbox.
-    assert {seen[3] for seen in service.seen} == {None}
-    service.seen.clear()
+    class Encoded(RelayDestination):
+        def url(self, method: str, target: object) -> str:
+            return f"http://127.0.0.1:{service.port}/a b\r\nX: é"
+
+    port, other, first, second = free_ports(4)
+    # Linux lets the two actual listeners bind the same port on different loopback addresses.
+    address, restricted = ("127.0.0.2", port) if sys.platform == "linux" else ("127.0.0.1", other)
+    session.forward_to(RoundRoutes(service.port), restricted, first, address=address)
+    if address != "127.0.0.1":
+        with pytest.raises(ConnectionRefusedError):
+            ask("127.0.0.1", port, "GET", "/round/state")
+    session.forward(port, second)
+    session.pumps[1].destination = LoopbackPort(service.port)
+    for tunnel, pump in zip((first, second), session.pumps, strict=True):
+        secret_file = session.home / f"reef-relay-{tunnel}.secret"
+        assert secret_file.stat().st_mode & 0o777 == 0o600
+        assert secret_file.read_text() == pump.headers[remote.RELAY_SECRET_HEADER] and pump.url.endswith(f":{tunnel}")
+    expected = []
+    for method in ("GET", "POST", "PUT", "DELETE", "HEAD"):
+        body = b"state" if method in ("POST", "PUT") else b""
+        assert ask(address, restricted, method, "/round/state?key=a%2Fb", body)[:2] == (
+            200,
+            b"" if method == "HEAD" else method.encode(),
+        )
+        expected.append((method, "/v1/scenarios/s/round/state?key=a%2Fb", body, None))
+    location = f"http://127.0.0.1:{service.port}/admin"
+    assert ask("127.0.0.1", port, "POST", "/moved", b"x") == (302, b"POST", location)
+    path = "/a/../b/%2e%2e/c%2Fd//e?x=/../y"
+    assert ask("127.0.0.1", port, "GET", path)[0] == 200
+    expected.extend([("POST", "/moved", b"x", None), ("GET", path, b"", None)])
     for method, target in (("GET", "/admin"), ("PATCH", "/round/state"), ("GET", f"http://127.0.0.1:{service.port}/")):
-        assert ask(called, port, method, target) == (
+        assert ask(address, restricted, method, target) == (
             400,
             f"{method} {target} is not a route of the round".encode(),
             None,
         )
-    assert service.seen == []
-    if address != "0.0.0.0":
-        with pytest.raises(ConnectionRefusedError):
-            ask("127.0.0.1", port, "GET", "/round/state")
-
-
-def test_a_redirect_goes_back_and_the_target_reaches_the_destination_unchanged(
-    service: Service, session: LocalSession
-) -> None:
-    port, tunnel_port = free_ports(2)
-    session.forward(port, tunnel_port)
-    session.pumps[0].destination = LoopbackPort(service.port)
-    location = f"http://127.0.0.1:{service.port}/admin"
-    assert ask("127.0.0.1", port, "POST", "/moved", b"x") == (302, b"POST", location)
-    assert ask("127.0.0.1", port, "GET", "/a/../b/%2e%2e/c%2Fd//e?x=/../y")[0] == 200
-    assert [seen[:2] for seen in service.seen] == [("POST", "/moved"), ("GET", "/a/../b/%2e%2e/c%2Fd//e?x=/../y")]
-
-
-def test_two_destinations_share_a_port_at_two_addresses(monkeypatch, session: LocalSession) -> None:
-    started: list[tuple[str, str]] = []
-
-    class RecordingPump:
-        def __init__(self, url: str, secret: str, destination: RelayDestination, *, tunnel_headers) -> None:
-            started.append((url, secret))
-
-        def start(self) -> None:
-            pass
-
-        def stop(self) -> None:
-            pass
-
-    commands: list[str] = []
-    monkeypatch.setattr(remote, "TunnelPump", RecordingPump)
-    monkeypatch.setattr(session, "start", lambda command, as_root: commands.append(command))
-    session.forward(80, 21080)
-    session.forward_to(LoopbackPort(81), 80, 21081, address="172.17.0.1")
-    assert [command.split(" --address ")[1] for command in commands] == ["127.0.0.1", "172.17.0.1"]
-    for command, (url, secret) in zip(commands, started, strict=True):
-        secret_file = command.split("--secret-file ")[1].split()[0]
-        assert session.read_file(secret_file).decode() == secret and url.rsplit(":", 1)[1] in secret_file
-
-
-def test_a_tree_goes_in_and_an_untrusted_one_comes_back(tmp_path: Path, session: LocalSession) -> None:
-    task = tmp_path / "task"
-    (task / "src").mkdir(parents=True)
-    (task / "src" / "run.sh").write_text("#!/bin/sh\n")
-    (task / "src" / "run.sh").chmod(0o755)
-    place = tmp_path / "sandbox's tree"
-    session.write_tree(task, str(place))
-    # A second copy goes over the first one and keeps what is there.
-    (place / "kept").write_text("")
-    session.write_tree(task, str(place))
-    assert (place / "kept").exists() and (place / "src" / "run.sh").stat().st_mode & 0o777 == 0o755
-    (place / "out").symlink_to("/etc")
-    (place / "kept").unlink()
-    copy = tmp_path / "copies" / "round"
-    session.read_tree(str(place), copy, max_bytes=100_000, max_files=10)
-    assert sorted(path.relative_to(copy).as_posix() for path in copy.rglob("*")) == ["src", "src/run.sh"]
-    # Neither copy leaves its archive behind.
-    assert list(session.home.iterdir()) == [] and list(copy.parent.iterdir()) == [copy]
-    with pytest.raises(FileExistsError):
-        session.read_tree(str(place), copy, max_bytes=100_000, max_files=10)
+    session.pumps[1].destination = Encoded()
+    assert ask("127.0.0.1", port, "GET", "/")[0] == 200
+    expected.append(("GET", "/a%20b%0D%0AX:%20%C3%A9", b"", None))
+    assert ask(address, restricted, "GET", "/round/ok")[0] == 200
+    assert service.seen == [*expected, ("GET", "/v1/scenarios/s/round/ok", b"", None)]
+    pumps = list(session.pumps)
+    session.close()
+    assert len(pumps) == 2 and all(pump.loop.is_closed() and not pump.thread.is_alive() for pump in pumps)
+    assert all(process.poll() is not None for process in session.relays)
 
 
 # Fixes: b4881694c
+@pytest.mark.property
 @settings(deadline=None, max_examples=12)
 @given(
     st.sampled_from([0o022, 0o027, 0o077]),
@@ -225,146 +187,171 @@ def test_copying_a_task_keeps_its_file_modes_under_the_session_mask(mask, modes)
         def execute(self, command, *, env, timeout):
             return super().execute(f"umask {mask:o}; {command}", env=env, timeout=timeout)
 
-    with TemporaryDirectory() as directory, closing(MaskedSession(Path(directory))) as local:
+    with TemporaryDirectory() as directory, closing(MaskedSession(Path(directory) / "home")) as local:
+        local.home.mkdir()
         source = Path(directory) / "source"
-        source.mkdir()
+        (source / "src").mkdir(parents=True)
+        script = source / "src" / "run.sh"
+        script.write_text("#!/bin/sh\n")
+        script.chmod(0o755)
         for index, mode in enumerate(modes):
             path = source / str(index)
             path.write_bytes(b"task")
             path.chmod(mode)
-        target = Path(directory) / "task"
+        target = Path(directory) / "sandbox's tree"
+        blocked = Path(directory) / "file"
+        blocked.touch()
+        with pytest.raises(ProgramLaunchError, match=r"could not copy .*/file to the local sandbox"):
+            local.write_tree(source, str(blocked))
+        assert not list(local.home.iterdir())
         local.write_tree(source, str(target))
         assert [(target / str(i)).stat().st_mode & 0o777 for i in range(len(modes))] == modes
+        (target / "kept").write_text("keep")
+        for i in range(len(modes)):
+            (source / str(i)).write_text(f"updated {i}")
+        local.write_tree(source, str(target))
+        assert [(target / str(i)).stat().st_mode & 0o777 for i in range(len(modes))] == modes
+        assert (target / "kept").read_text() == "keep"
+        assert (target / "src" / "run.sh").stat().st_mode & 0o777 == 0o755
+        (target / "out").symlink_to(source)
+        copy = Path(directory) / "copies" / "round"
+        local.read_tree(str(target), copy, max_bytes=100000, max_files=len(modes) + 5)
+        assert not (copy / "out").is_symlink() and not (copy / "out").exists()
+        assert {p.relative_to(copy).as_posix(): p.read_text() for p in copy.rglob("*") if p.is_file()} == {
+            "kept": "keep",
+            "src/run.sh": script.read_text(),
+            **{str(i): f"updated {i}" for i in range(len(modes))},
+        }
+        with pytest.raises(FileExistsError):
+            local.read_tree(str(target), copy, max_bytes=100000, max_files=10)
+        assert not list(local.home.iterdir()) and list(copy.parent.iterdir()) == [copy]
 
 
-def test_a_tree_over_a_limit_is_refused_without_reading_on(tmp_path: Path, monkeypatch, session: LocalSession) -> None:
-    place = tmp_path / "tree"
-    place.mkdir()
-    (place / "zeros").write_bytes(b"\0" * 5000)
-    copy = tmp_path / "copy"
-    with pytest.raises(
-        ProgramLaunchError, match=r"refused .*/tree of the local sandbox: it holds more than 4000 bytes"
-    ):
-        session.read_tree(str(place), copy, max_bytes=4000, max_files=10)
-    with pytest.raises(ProgramLaunchError, match="more than 1 files"):
-        session.read_tree(str(place), copy, max_bytes=100_000, max_files=1)
-    with pytest.raises(ProgramLaunchError, match=r"could not pack .*/missing"):
-        session.read_tree(str(tmp_path / "missing"), copy, max_bytes=100_000, max_files=10)
-    # The packed copy counts too: the sandbox can give bytes without an end.
-    session.pieces_read = 0
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(st.integers(2500, 8000), st.integers(400, 1250))
+@example(4000, 1000)
+def test_a_partial_download_leaves_no_tree_and_retry_at_the_exact_limit_succeeds(limit, chunk):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        place, copy, home = root / "tree", root / "copy", root / "home"
+        home.mkdir()
+        place.mkdir()
+        (place / "zeros").write_bytes(b"\0" * (limit + 1000))
+        with closing(LocalSession(home)) as local:
 
-    def endless(path: str):
-        while True:
-            session.pieces_read += 1
-            yield b"\0" * 1000
+            def rejected(source, match, size, count=10):
+                with pytest.raises(ProgramLaunchError, match=match):
+                    local.read_tree(str(source), copy, max_bytes=size, max_files=count)
+                assert not copy.exists() and not list(home.iterdir())
 
-    monkeypatch.setattr(session, "read_stream", endless)
-    with pytest.raises(ProgramLaunchError, match="more than 4000 bytes"):
-        session.read_tree(str(place), copy, max_bytes=4000, max_files=10)
-    assert session.pieces_read == 5
+            rejected(place, f"refused .*/tree of the local sandbox: it holds more than {limit} bytes", limit)
+            rejected(place, "more than 1 files", 100000, 1)
+            rejected(root / "missing", r"could not pack .*/missing", 100000)
+            reads = []
 
-    def dropped(path: str):
-        yield b"\0"
-        raise OSError("connection lost")
+            def endless(path):
+                for i in range(limit // chunk + 1):
+                    reads.append(i)
+                    yield b"\0" * chunk
+                raise AssertionError("read past the first excess byte")
 
-    monkeypatch.undo()
-    monkeypatch.setattr(session, "read_stream", dropped)
-    with pytest.raises(ProgramLaunchError, match="connection lost"):
-        session.read_tree(str(place), copy, max_bytes=100_000, max_files=10)
-    assert not copy.exists() and list(session.home.iterdir()) == []
+            def dropped(path):
+                yield b"\0"
+                raise OSError("connection lost")
+
+            with patch.object(local, "read_stream", endless):
+                rejected(place, f"more than {limit} bytes", limit)
+                assert len(reads) == limit // chunk + 1
+            with patch.object(local, "read_stream", dropped):
+                rejected(place, "connection lost", 100000)
+            # GNU tar marks a complete archive of a changing log with exit code 1.
+            execute = local.execute
+
+            def changed(command, **options):
+                outcome = execute(command, **options)
+                if "tar czf" in command:
+                    return remote.ProcessOutcome(1, outcome.stdout, "file changed as we read it")
+                return outcome
+
+            with patch.object(local, "execute", changed):
+                local.read_tree(str(place), copy, max_bytes=limit + 1000, max_files=2)
+            assert (copy / "zeros").read_bytes() == (place / "zeros").read_bytes()
+            assert not list(home.iterdir())
 
 
-def test_a_tree_that_changes_while_it_is_packed_still_comes(
-    tmp_path: Path, monkeypatch, session: LocalSession
+@pytest.mark.integration
+def test_all_closers_wait_for_the_provider_and_release_both_running_and_late_pumps(
+    monkeypatch, session: LocalSession
 ) -> None:
-    place = tmp_path / "tree"
-    place.mkdir()
-    (place / "log").write_text("line")
-    ran = session.execute
+    stopping, release_stop, starting, release_start = (threading.Event() for _ in range(4))
+    stops = []
+    stopped = []
 
-    def changed(command: str, **options):
-        outcome = ran(command, **options)
-        return remote.ProcessOutcome(1 if "tar czf" in command else 0, outcome.stdout, "file changed as we read it")
-
-    monkeypatch.setattr(session, "execute", changed)
-    session.read_tree(str(place), tmp_path / "copy", max_bytes=100_000, max_files=10)
-    assert (tmp_path / "copy" / "log").read_text() == "line"
-
-
-def test_a_tree_that_the_sandbox_cannot_take_raises(tmp_path: Path, monkeypatch, session: LocalSession) -> None:
-    (tmp_path / "file").write_text("")
-    task = tmp_path / "task"
-    task.mkdir()
-    with pytest.raises(ProgramLaunchError, match=r"could not copy .*/file to the local sandbox"):
-        session.write_tree(task, str(tmp_path / "file"))
-    # The archive does not stay, also when the sandbox could not unpack it.
-    assert list(session.home.iterdir()) == []
-
-
-def test_two_threads_can_close_a_session(monkeypatch, session: LocalSession) -> None:
-    stops: list[str] = []
-    stopping, go_on = threading.Event(), threading.Event()
-
-    def stop() -> None:
+    def stop_provider():
         stops.append("stop")
         stopping.set()
-        assert go_on.wait(10)
+        assert release_stop.wait(10)
 
-    monkeypatch.setattr(session, "stop", stop)
-    contenders = threading.Barrier(4, timeout=10)
+    def start(pump):
+        if session.pumps:
+            starting.set()
+            assert release_start.wait(10)
 
-    def close_together():
-        contenders.wait()
-        session.close()
-        return session.closed
-
-    with ThreadPoolExecutor(4) as pool:
-        closers = [pool.submit(close_together) for _ in range(4)]
-        try:
-            assert stopping.wait(10)
-            assert not any(closer.done() for closer in closers)
-        finally:
-            go_on.set()
-        assert all(closer.result(10) for closer in closers)
-    session.close()
-    assert stops == ["stop"] and session.closed
-
-
-def test_a_session_closes_while_its_tunnel_starts_and_keeps_no_tunnel(monkeypatch, session: LocalSession) -> None:
-    starting, go_on = threading.Event(), threading.Event()
-    stopped: list[TunnelPump] = []
-
-    def start(pump: TunnelPump) -> None:
-        starting.set()
-        assert go_on.wait(10)
-
-    monkeypatch.setattr(TunnelPump, "start", start)
     original_stop = TunnelPump.stop
 
     def stop(pump):
         stopped.append(pump)
         original_stop(pump)
 
-    monkeypatch.setattr(TunnelPump, "stop", stop)
+    monkeypatch.setattr(session, "stop", stop_provider)
     monkeypatch.setattr(session, "start", lambda command, as_root: None)
-    with ThreadPoolExecutor(1) as pool:
-        forward = pool.submit(session.forward, 80, 21080)
-        assert starting.wait(10)
+    monkeypatch.setattr(TunnelPump, "start", start)
+    monkeypatch.setattr(TunnelPump, "stop", stop)
+    session.forward(80, 21080)
+    (first,) = session.pumps
+    contenders = threading.Barrier(4, timeout=10)
+
+    def compete():
+        contenders.wait()
         session.close()
-        assert session.closed and not forward.done()
-        go_on.set()
+        return session.closed
+
+    with ThreadPoolExecutor(5) as pool:
+        late = pool.submit(session.forward, 81, 21081)
+        try:
+            assert starting.wait(10)
+            closers = [pool.submit(compete) for _ in range(4)]
+            assert stopping.wait(10)
+            assert stopped == [first] and not any(result.done() for result in closers)
+            release_stop.set()
+            assert all(result.result(10) for result in closers)
+            assert session.closed and not late.done()
+        finally:
+            release_stop.set()
+            release_start.set()
         with pytest.raises(ProgramLaunchError, match="the local sandbox is closed"):
-            forward.result(10)
-    assert len(stopped) == 1 and session.pumps == []
+            late.result(10)
+    session.close()
+    assert stops == ["stop"] and not session.pumps
+    assert len(set(stopped)) == len(stopped) == 2 and all(p.loop.is_closed() for p in stopped)
 
 
-def test_a_provider_without_the_parts_of_a_container_run_says_so() -> None:
+@pytest.mark.integration
+def test_a_provider_refused_for_rounds_cannot_start_any_step_through_its_session() -> None:
     from reef.core.plugins import PluginConfigError
-    from reef.execution.sandbox.config import round_executor_class
+    from reef.execution.sandbox.config import round_executor, round_executor_class
 
     assert not RemoteExecutor.limits_network and not ModalExecutor.limits_network
     with pytest.raises(PluginConfigError, match="cannot limit the network"):
         round_executor_class({"provider": ModalExecutor.provider, "modal_image": "registry/recipe:1"})
+    with TemporaryDirectory() as directory:
+        anchor = Path(directory) / "rounds"
+        with pytest.raises(PluginConfigError, match="cannot limit the network"):
+            round_executor(
+                {"provider": ModalExecutor.provider, "modal_image": "registry/recipe:1"}, {}, owner_anchor=anchor
+            )
+        assert not anchor.exists()
     session = ModalSession(None)
     with pytest.raises(ProgramLaunchError, match="a Modal sandbox cannot limit its network"):
         session.limit_network(["example.com"])
@@ -372,33 +359,37 @@ def test_a_provider_without_the_parts_of_a_container_run_says_so() -> None:
         session.execute("true", env={}, timeout=1)
     with pytest.raises(ProgramLaunchError, match="a Modal sandbox cannot give a file piece by piece"):
         session.read_stream("/etc/hostname")
-
-
-def test_the_url_of_a_target_with_characters_no_request_line_holds_is_encoded(
-    service: Service, session: LocalSession
-) -> None:
-    class Injected(RelayDestination):
-        def url(self, method: str, target: object) -> str:
-            return f"http://127.0.0.1:{service.port}/a b\r\nX: é"
-
-    port, tunnel_port = free_ports(2)
-    session.forward_to(Injected(), port, tunnel_port)
-    assert ask("127.0.0.1", port, "GET", "/")[0] == 200
-    assert [seen[1] for seen in service.seen] == ["/a%20b%0D%0AX:%20%C3%A9"]
+    assert not session.pumps
 
 
 # Fixes: c8a361d37
-@given(st.booleans(), st.integers(1, 4))
-def test_a_pump_creates_its_coroutine_only_if_its_thread_starts(started, stops):
-    with patch.object(TunnelPump, "main", autospec=True) as main:
-        main.side_effect = lambda pump: pump.ready.set()
-        pump = TunnelPump("http://relay.invalid", "local", LoopbackPort(8000))
-        try:
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(st.lists(st.booleans(), min_size=1, max_size=5), st.integers(1, 4))
+@example([True, False], 4)
+def test_a_pump_creates_its_coroutine_only_if_its_thread_starts(starts, stops):
+    ran = []
+    with TemporaryDirectory() as directory, closing(LocalSession(Path(directory))) as session:
+        pumps = [TunnelPump("http://relay.invalid", "local", LoopbackPort(8000)) for _ in starts]
+        session.pumps.extend(pumps)
+        with patch.object(TunnelPump, "main", autospec=True) as main:
+
+            def ready(pump):
+                ran.append(threading.current_thread())
+                pump.ready.set()
+
+            main.side_effect = ready
             main.assert_not_called()
-            if started:
-                pump.start(timeout=5)
-        finally:
-            for _ in range(stops):
-                pump.stop()
-        assert main.call_count == main.await_count == int(started)
-        assert pump.loop.is_closed() and not pump.thread.is_alive()
+            for pump, started in zip(pumps, starts, strict=True):
+                if started:
+                    pump.start(timeout=5)
+            # The public close operation serializes callers while it drains the pumps.
+            with ThreadPoolExecutor(stops) as pool:
+                list(pool.map(lambda _: session.close(), range(stops)))
+            assert main.call_count == main.await_count == sum(starts)
+            assert ran == [p.thread for p, s in zip(pumps, starts, strict=True) if s]
+            assert not session.pumps
+            for pump in pumps:
+                for _ in range(stops):
+                    pump.stop()
+                assert pump.loop.is_closed() and not pump.thread.is_alive()
