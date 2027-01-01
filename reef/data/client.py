@@ -15,8 +15,9 @@ from typing import ClassVar
 
 import httpx
 
-from reef.core.http.data import log_line, optional_time, parse_log_line, task_incarnation, utc_time
+from reef.core.http.data import log_line, object_value, optional_time, parse_log_line, task_incarnation, utc_time
 from reef.core.http.resources import data_path
+from reef.core.messages import read_optional_text
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
 from reef.core.work.training import JOBS_QUEUE
 from reef.data.client_reads import RemoteWorkReads
@@ -422,6 +423,17 @@ class RemoteWorkQueue(RemoteWorkReads):
             missing_ok=True,
         )
         return None if value is None else self.response_item(value)
+
+    def retained_job_records(self, scenario: str, job_id: str) -> str | None:
+        value = self.http.request_json(
+            "POST", data_path("maintenance", "job-records"), {"scenario": scenario, "job_id": job_id}
+        )
+        if value is None or "content" not in value:
+            raise ValueError("a job records response must include content")
+        return read_optional_text(object_value(value, "job records"), "content")
+
+    def forget_job_records(self, scenario: str) -> None:
+        self.http.request_json("POST", data_path("maintenance", "forget-job-records"), {"scenario": scenario})
 
     def write_metadata(
         self,

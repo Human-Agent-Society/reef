@@ -619,7 +619,7 @@ class TrainingComponent(ABC):
         kept none, the default.
 
         The training worker stores the directory in the artifact store of the job's scenario when the job ends
-        (``reef.train.service.worker.job_records_content``), where control reads it for its pages.
+        (``reef.core.work.training.job_records_content``), where control reads it for its pages.
         """
         return None
 

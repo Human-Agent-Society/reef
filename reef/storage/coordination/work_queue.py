@@ -502,7 +502,20 @@ class WorkQueue(ABC):
         string.
 
         The queue reserves ``TAKE_RESERVED_METADATA`` for take. Setting one here raises ValueError.
+        Registering a record upload requires the current jobs claim, including its creation sequence.
         """
+
+    @abstractmethod
+    def retained_job_records(self, scenario: str, job_id: str) -> str | None:
+        """The name of the selected job records, None for explicit absence, or the legacy name for old history.
+
+        A worker's terminal finish or failure selects the records of its own attempt in the same transaction.
+        The selection stays until the scenario is deleted, even after the job expires.
+        """
+
+    @abstractmethod
+    def forget_job_records(self, scenario: str) -> None:
+        """Forget the selected job records of a deleted scenario after its jobs have been cancelled."""
 
     @abstractmethod
     def read(self, queue: str, item_id: str) -> WorkItem | None:
