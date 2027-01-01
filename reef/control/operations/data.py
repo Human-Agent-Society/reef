@@ -132,6 +132,20 @@ def sync_touched(data: DataAccess, owner: str, scenarios: Iterable[str], *, wait
     return not pending
 
 
+def repair_sync(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    """Queue a wake for one known scenario without loading it or modifying any data."""
+    check_owner(owner)
+    store = data.require_store()
+    if body.keys() != {"scenario"}:
+        raise ValueError("a sync names one scenario")
+    scenario = check_owner(body["scenario"])
+    if data.scenarios.scenario_owner(scenario) != owner:
+        raise ItemNotFoundError("no such scenario for this owner")
+    recorded = store.uses.request_sync(owner, scenario)
+    item = request_data_sync(data.queue, owner, scenario)
+    return {"owner": owner, "scenario": scenario, "sync_id": item.id, "recorded": recorded}
+
+
 def check_uses(data: DataAccess, owner: str, uses: Mapping[str, list[Use]]) -> None:
     """Check the new uses of each scenario, step 1 of every write.
 
@@ -734,6 +748,7 @@ __all__ = [
     "query_items",
     "read_item",
     "read_items",
+    "repair_sync",
     "requested_filter",
     "store_items",
     "update_item_lists",

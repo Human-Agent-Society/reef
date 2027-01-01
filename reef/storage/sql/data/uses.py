@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from itertools import batched
 from typing import Any
 
-from sqlalchemy import bindparam, delete, func, insert, select
+from sqlalchemy import bindparam, delete, func, insert, select, tuple_
 from sqlalchemy.engine import Connection
 
 from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
@@ -68,6 +68,21 @@ class SQLItemUses(ItemUses):
     def __init__(self, database: SQLDataDatabase, item_sets: ItemSets) -> None:
         self.database = database
         self.item_sets = item_sets
+
+    def sync_revisions(self, scopes: Sequence[tuple[str, str]]) -> dict[tuple[str, str], tuple[str, float]]:
+        if not scopes:
+            return {}
+        if len(scopes) > MAX_QUERY_LIMIT:
+            raise ValueError(f"a sync check names at most {MAX_QUERY_LIMIT} scenarios")
+        table = self.database.sync_revisions_table
+        with self.database.transaction(single_read=True) as connection:
+            rows = connection.execute(select(table).where(tuple_(table.c.owner, table.c.scenario).in_(scopes)))
+            return {(row.owner, row.scenario): (row.revision, row.changed_at) for row in rows}
+
+    def request_sync(self, owner: str, scenario: str) -> bool:
+        with self.database.transaction() as connection:
+            self.database.mark_sync(connection, check_owner(owner), [check_owner(scenario)])
+        return True
 
     def page(
         self,
@@ -188,6 +203,7 @@ class SQLItemUses(ItemUses):
             for scenario, held_set, split in sorted(current[item_id] - kept)
         ]
         if ended:
+            self.database.mark_sync(connection, owner, (row["row_scenario"] for row in ended))
             connection.execute(
                 delete(uses).where(
                     uses.c.owner == owner,
@@ -212,6 +228,7 @@ class SQLItemUses(ItemUses):
         ]
         if begun:
             connection.execute(insert(uses), begun)
+            self.database.mark_sync(connection, owner, (str(row["scenario"]) for row in begun))
 
     def lock_uses(
         self, connection: Connection, owner: str, metadata: Iterable[Mapping[str, Any]]
@@ -257,3 +274,4 @@ class SQLItemUses(ItemUses):
         connection.execute(delete(uses).where(*where))
         if begun:
             connection.execute(insert(uses), begun)
+            self.database.mark_sync(connection, owner, (str(row["scenario"]) for row in begun))

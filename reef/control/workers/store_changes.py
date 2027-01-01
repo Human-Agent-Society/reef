@@ -12,9 +12,13 @@ second wake changes nothing.
 from __future__ import annotations
 
 import logging
+import time
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Sequence
 from threading import Lock
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
@@ -25,6 +29,7 @@ from reef.core.work.recipe_rounds import RECIPE_ROUNDS_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, CheckMetadata
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.execution.workers import IntervalWorker
+from reef.protocol.base import ReefError
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.artifact_items import request_artifact_copy
 from reef.storage.data.store import DataStore
@@ -35,6 +40,10 @@ logger = logging.getLogger(__name__)
 #: The recipe rounds that one round of the watcher reads at most. The item of a round holds the files that it carries,
 #: up to 2 MiB, and the first rounds of a control process read every round that the queue still holds.
 ROUNDS_PER_READ = 20
+
+#: Check loaded scenarios in bounded groups without polling every trainer.
+DATA_SWEEP_SECONDS = 5.0
+DATA_WAKES_PER_ROUND = 64
 
 
 class StoreChanges(ABC):
@@ -47,6 +56,10 @@ class StoreChanges(ABC):
     @abstractmethod
     def retry_owner_copies(self) -> None:
         """Retry incomplete owner copies for scenarios that are still loaded."""
+
+    def reconcile_data(self) -> None:
+        """Recover missed data syncs when this control has a data store."""
+        return
 
     @abstractmethod
     def wake_training(self, scenario: str) -> None:
@@ -79,6 +92,57 @@ class ScenarioWork(StoreChanges):
         self.data_store = data_store
         self.copy_retries: set[str] = set()
         self.retry_lock = Lock()
+        # Only this control's watcher uses these. A restarted control checks all loaded scenarios again.
+        self.next_data_sweep = 0.0
+        self.data_wakes: deque[tuple[str, str]] = deque()
+        self.delivered: dict[tuple[str, str], str] = {}
+        self.failed_wakes: dict[tuple[str, str], int] = {}
+
+    def reconcile_data(self) -> None:
+        """Recover a missing sync even if the writer stopped before enqueue or a different control took the item.
+
+        Read only tokens for loaded scopes. A failed read or wake must not delay the regular queue checks.
+        Each sweep forgets unloaded scenarios. Loading already reads current data.
+        """
+        if self.data_store is None:
+            return
+        registry = self.access.registry
+        now = time.monotonic()
+        if not self.data_wakes and now >= self.next_data_sweep:
+            scopes = {(current.data_owner, current.name) for current in registry.loaded_scenarios()}
+            self.delivered = {key: value for key, value in self.delivered.items() if key in scopes}
+            self.failed_wakes = {key: value for key, value in self.failed_wakes.items() if key in scopes}
+            self.data_wakes.extend(sorted(scopes))
+            self.next_data_sweep = now + DATA_SWEEP_SECONDS
+        if not self.data_wakes:
+            return
+        batch = [self.data_wakes.popleft() for _ in range(min(DATA_WAKES_PER_ROUND, len(self.data_wakes)))]
+        try:
+            revisions = self.data_store.uses.sync_revisions(batch)
+        except (OSError, ReefError, SQLAlchemyError):
+            logger.exception("could not read data sync revisions, will retry next sweep")
+            return
+        for scope in batch:
+            pending = revisions.get(scope)
+            if pending is None or self.delivered.get(scope) == pending[0]:
+                continue
+            revision, changed_at = pending
+            owner, name = scope
+            current = registry.get_optional(name)
+            if current is None or current.data_owner != owner:
+                continue
+            age = max(0.0, time.time() - changed_at)
+            retries = self.failed_wakes.get(scope, 0)
+            try:
+                self.local_workers.wake(current)
+            except (RuntimeError, OSError, ReefError):
+                self.failed_wakes[scope] = retries + 1
+                logger.exception("scenario %r: data wake failed, age %.1fs, retries %d", name, age, retries)
+                continue
+            # Mark only the token we read. A change during wake remains visible on the next sweep.
+            self.delivered[scope] = revision
+            self.failed_wakes.pop(scope, None)
+            logger.debug("scenario %r: data wake delivered, age %.1fs, retries %d", name, age, retries)
 
     def copy_for_owner(self, scenario: str, *, just_loaded: bool) -> None:
         """Request artifact items under the scenario lock. A queue outage must not prevent loading."""
@@ -185,6 +249,7 @@ class StoreChangesWatcher(IntervalWorker):
 
         A sequence advances only after its report returns, so a report that raises comes again next round.
         """
+        self.changes.reconcile_data()
         self.changes.retry_owner_copies()
         while changed := self.queue.read_changes(JOBS_QUEUE, self.jobs_sequence):
             for scenario in sorted({item.scenario for item in changed if item.final or item.progress}):

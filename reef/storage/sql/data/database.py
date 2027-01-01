@@ -15,8 +15,10 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Literal, NamedTuple
 
-from sqlalchemy import Table, Text, any_, bindparam, insert, select
+from sqlalchemy import Text, any_, bindparam, insert, select
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -33,6 +35,7 @@ from reef.storage.data.segments import (
     segment_lines,
 )
 from reef.storage.data.tasks import TaskFileStore
+from reef.storage.sql.data.schema import DataTables
 from reef.storage.sql.data.trajectory_nodes import NodeContent, TrajectoryNodes, row_line
 from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import ScopedTable, batches
@@ -40,6 +43,8 @@ from reef.storage.sql.tables import ScopedTable, batches
 #: The ``Connection.info`` flag marking a transaction that deleted or purged rows in ``data_item`` or
 #: ``data_deleted_item``.
 DELETED_ROWS_INFO_KEY = "reef_deleted_rows"
+#: Owner and scenario pairs whose uses changed in the current transaction.
+SYNC_SCOPES_INFO_KEY = "reef_sync_scopes"
 #: The ``Connection.info`` flag marking a transaction that inserted, purged, or restored rows in ``data_deleted_item``.
 INACTIVE_ROWS_INFO_KEY = "reef_inactive_rows_changed"
 
@@ -111,30 +116,27 @@ class SQLDataDatabase(ABC):
 
     def __init__(
         self,
-        tables: tuple[
-            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
-        ],
+        tables: DataTables,
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: DirectoryStore | None = None,
     ) -> None:
-        (
-            self.items_table,
-            self.uses_table,
-            self.nodes_table,
-            self.segment_table,
-            self.job_directory_table,
-            self.generations_table,
-            self.losses_table,
-            self.collections_table,
-            self.holds_table,
-            self.item_sets_table,
-            self.deleted_table,
-            self.call_totals_table,
-            self.call_total_fill_table,
-            self.stored_sets_table,
-            self.segment_reclaim_table,
-        ) = tables
+        self.items_table = tables.items
+        self.uses_table = tables.uses
+        self.nodes_table = tables.nodes
+        self.segment_table = tables.segments
+        self.job_directory_table = tables.job_directories
+        self.generations_table = tables.generations
+        self.losses_table = tables.losses
+        self.collections_table = tables.collections
+        self.holds_table = tables.holds
+        self.item_sets_table = tables.item_sets
+        self.deleted_table = tables.deleted
+        self.call_totals_table = tables.call_totals
+        self.call_total_fill_table = tables.call_total_fill
+        self.stored_sets_table = tables.stored_sets
+        self.segment_reclaim_table = tables.segment_reclaims
+        self.sync_revisions_table = tables.sync_revisions
         self.task_files = task_files
         self.segments = segments
         self.delete_generation_lock = Lock()
@@ -148,6 +150,34 @@ class SQLDataDatabase(ABC):
         else:
             self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
             self.job_directory_store = LocalDirectoryStore(self.private_job_directory)
+
+    def mark_sync(self, connection: Connection, owner: str, scenarios: Iterable[str]) -> None:
+        """Coalesce use changes until the transaction has finished taking its item and scenario locks."""
+        scopes = connection.info.setdefault(SYNC_SCOPES_INFO_KEY, set())
+        scopes.update((owner, scenario) for scenario in scenarios)
+
+    def write_sync_revisions(self, connection: Connection) -> None:
+        """Publish one new token per changed scope, in lock order, as the last write before commit.
+
+        A fresh token also distinguishes the first change after a scenario was deleted and recreated.
+        No consumer deletes or updates this row when it wakes a trainer.
+        """
+        scopes = connection.info.pop(SYNC_SCOPES_INFO_KEY, None)
+        if not scopes:
+            return
+        table = self.sync_revisions_table
+        upsert = sqlite_insert(table) if self.sqlite else postgresql_insert(table)
+        now = time.time()
+        connection.execute(
+            upsert.on_conflict_do_update(
+                index_elements=[table.c.owner, table.c.scenario],
+                set_={"revision": upsert.excluded.revision, "changed_at": upsert.excluded.changed_at},
+            ),
+            [
+                {"owner": owner, "scenario": name, "revision": uuid.uuid4().hex, "changed_at": now}
+                for owner, name in sorted(scopes)
+            ],
+        )
 
     def mark_delete(self, connection: Connection) -> None:
         """Record that ``connection`` deleted or purged rows so ``delete_generation`` advances once it commits."""
@@ -171,6 +201,7 @@ class SQLDataDatabase(ABC):
         """
         if connection.invalidated:
             return
+        connection.info.pop(SYNC_SCOPES_INFO_KEY, None)
         deleted = connection.info.pop(DELETED_ROWS_INFO_KEY, False)
         inactive_changed = connection.info.pop(INACTIVE_ROWS_INFO_KEY, False)
         if committed and (deleted or inactive_changed):

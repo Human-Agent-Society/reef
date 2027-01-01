@@ -23,6 +23,18 @@ class ItemUses(ABC):
     only the uses of the items of that owner. An invalid owner, cursor or limit is a ``ValueError``.
     """
 
+    def sync_revisions(self, scopes: Sequence[tuple[str, str]]) -> dict[tuple[str, str], tuple[str, float]]:
+        """The latest wake token and Unix time for each requested (owner, scenario) with a pending or past change.
+
+        A store that supports recovery changes the token in the transaction that begins or ends a use.
+        Each control tracks its own last delivered token. Other stores return an empty mapping.
+        """
+        return {}
+
+    def request_sync(self, owner: str, scenario: str) -> bool:
+        """Change the wake token without modifying uses. Return False if the store only supports queued syncs."""
+        return False
+
     @abstractmethod
     def page(
         self,

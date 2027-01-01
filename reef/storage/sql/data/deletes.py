@@ -112,6 +112,8 @@ class ItemDeletes(DeletedItems):
                     ),
                     rewritten,
                 )
+            revisions = self.database.sync_revisions_table
+            connection.execute(delete(revisions).where(revisions.c.owner == owner, revisions.c.scenario == scenario))
             if not rows:
                 return 0
             values = []
@@ -194,8 +196,10 @@ class ItemDeletes(DeletedItems):
         released: list[int] = []
         deleted_at = time.time()
         for batch in batches(kept):
-            for table in (self.database.uses_table, self.database.item_sets_table):
-                connection.execute(delete(table).where(table.c.owner == owner, table.c.item_id.in_(batch)))
+            uses, sets = self.database.uses_table, self.database.item_sets_table
+            ended = delete(uses).where(uses.c.owner == owner, uses.c.item_id.in_(batch)).returning(uses.c.scenario)
+            self.database.mark_sync(connection, owner, connection.execute(ended).scalars())
+            connection.execute(delete(sets).where(sets.c.owner == owner, sets.c.item_id.in_(batch)))
             chosen = (items.c.owner == owner, items.c.item_id.in_(batch))
             if not permanent:
                 connection.execute(

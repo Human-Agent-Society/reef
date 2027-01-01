@@ -146,6 +146,70 @@ def open_durable_store(request, tmp_path):
     task_files.close()
 
 
+def test_sync_revisions_follow_direct_marks_holds_and_lost_uses(open_durable_store, monkeypatch):
+    scopes = [("acme", "direct"), ("acme", "holder")]
+    with closing(open_durable_store()) as store, closing(open_durable_store()) as reader:
+        store.holds.hold("acme", "holder", "trajectory_set", "set", "train")
+        original = trajectory("t", scenarios={"direct": "train"}, trajectory_sets=["set"], note="original")
+        before = reader.uses.sync_revisions(scopes)
+        (first,) = store.create("acme", [original])
+        created = reader.uses.sync_revisions(scopes)
+        assert set(created) == set(scopes)
+        assert all(created[key] != before.get(key) for key in scopes)
+        assert reader.uses.sync_revisions([("other", "direct")]) == {}
+
+        # No use changed on an idempotent retry.
+        store.create("acme", [original])
+        assert reader.uses.sync_revisions(scopes) == created
+        assert store.delete("acme", "t")
+        removed = reader.uses.sync_revisions(scopes)
+        assert all(removed[key][0] != created[key][0] for key in scopes)
+
+        # Fail after recording notifications, before commit. Even a subsequent write cannot leak them.
+        write = store.write_sync_revisions
+
+        def fail(connection):
+            write(connection)
+            raise InterruptedError("before commit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "write_sync_revisions", fail)
+            with pytest.raises(InterruptedError):
+                store.deleted_items.restore("acme", ["t"])
+        store.create("acme", [trajectory("unmarked")])
+        assert reader.read("acme", "t") is None
+        assert reader.uses.sync_revisions(scopes) == removed
+        store.deleted_items.restore("acme", ["t"])
+        restored = reader.uses.sync_revisions(scopes)
+        assert all(restored[key][0] != removed[key][0] for key in scopes)
+        assert reader.read("acme", "t").metadata == first.metadata
+
+        store.update("acme", ["t"], {"scenarios": {"direct": None}})
+        edited = reader.uses.sync_revisions(scopes)
+        assert edited[scopes[0]] != restored[scopes[0]]
+        assert edited[scopes[1]] == restored[scopes[1]]
+        store.delete_scenario(*scopes[0])
+        assert reader.uses.sync_revisions(scopes) == {scopes[1]: edited[scopes[1]]}
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.sampled_from(["direct", "holder", "other"]), min_size=1, max_size=12))
+def test_sync_repairs_change_only_the_requested_scope_and_preserve_uses(names):
+    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as store:
+        scopes = [("acme", "direct"), ("acme", "holder"), ("other", "direct")]
+        store.holds.hold("acme", "holder", "trajectory_set", "held", "train")
+        store.create("acme", [trajectory("t", scenarios={"direct": "train"}, trajectory_sets=["held"])])
+        original = [store.uses.page(*scope, kinds=["trajectory"]) for scope in scopes]
+        previous = store.uses.sync_revisions(scopes)
+        for name in names:
+            requested = ("other", "direct") if name == "other" else ("acme", name)
+            assert store.uses.request_sync(*requested)
+            current = store.uses.sync_revisions(scopes)
+            assert {scope for scope in scopes if current.get(scope) != previous.get(scope)} == {requested}
+            previous = current
+        assert [store.uses.page(*scope, kinds=["trajectory"]) for scope in scopes] == original
+
+
 def test_created_items_keep_their_content_and_arrival_order(store):
     first, second = store.create("acme", [trajectory("t1", "one"), trajectory("t2", "two", note="kept")])
     assert first.sequence < second.sequence

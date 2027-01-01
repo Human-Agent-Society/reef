@@ -103,3 +103,83 @@ def test_dispatcher_settings_sync_items_wakes_without_taking_scenario_lock(tmp_p
         assert woken == ["missing", "slow"]
     finally:
         dispatcher.close()
+
+
+def test_after_commit_before_queue_or_ack_each_control_recovers_its_own_wake(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+    from tests.support.trajectory_uploads import atif
+
+    from reef.control.data_access import DataAccess
+    from reef.control.operations import data as operations
+    from reef.control.operations.data_sets import restore_items
+    from reef.control.workers.store_changes import ScenarioWork
+    from reef.storage.data.items import NewItem
+
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(SQLiteDataStore(tmp_path / "data", files)) as store,
+        closing(SQLiteCoordinationDatabase(None)) as first,
+        closing(SQLiteCoordinationDatabase(None)) as second,
+    ):
+        queue = SQLWorkQueue(first)
+        remote = SQLWorkQueue(second)
+        data = DataAccess(
+            store, queue, SimpleNamespace(scenario_owner=lambda name: "acme", check_use=lambda *args: None)
+        )
+        store.holds.hold("acme", "held", "trajectory_set", "day", "train")
+        metadata = {"kind": "trajectory", "trajectory_sets": ["day"], "scenarios": {"direct": "train"}}
+        store.create("acme", [NewItem("t", atif("t"), metadata)])
+        store.delete("acme", "t")
+
+        def crash(*args):
+            raise InterruptedError("before enqueue")
+
+        monkeypatch.setattr(operations, "request_data_sync", crash)
+        with pytest.raises(InterruptedError):
+            restore_items(data, "acme", {"ids": ["t"]})
+        assert not queue.items(DATA_SYNC_QUEUE)
+        used = store.uses.page("acme", "held", kinds=["trajectory"])
+        assert used[0].held_set == "day"
+
+        def consumer(work_queue, names, wake):
+            loaded = {name: SimpleNamespace(name=name, data_owner="acme") for name in names}
+            registry = SimpleNamespace(loaded_scenarios=loaded.values, get_optional=loaded.get)
+            workers = SimpleNamespace(registry=registry, wake=wake)
+            return ScenarioWork(SimpleNamespace(registry=registry), work_queue, workers, store)
+
+        def sweep(control):
+            control.next_data_sweep = 0
+            control.reconcile_data()
+
+        # No global acknowledgement. Even a control with a different queue sees the committed change.
+        seen = []
+        unloaded = consumer(queue, [], seen.append)
+        sweep(unloaded)
+        assert not seen
+        control = consumer(queue, ["held", "direct"], lambda current: seen.append(current.name))
+        sweep(control)
+        sweep(control)
+        assert seen == ["direct", "held"]
+        independent = consumer(remote, ["held"], lambda current: seen.append(current.name))
+        sweep(independent)
+        assert seen == ["direct", "held", "held"]
+
+        # A queued wake survives a lost reply. Failure and a concurrent second revision both need another wake.
+        request_data_sync(queue, "acme", "held")
+        restarts = []
+
+        def interrupted(current):
+            restarts.append(current.name)
+            if len(restarts) == 1:
+                raise RuntimeError("worker temporarily unavailable")
+            if len(restarts) == 2:
+                store.uses.request_sync("acme", "held")
+
+        restarted = consumer(queue, ["held"], interrupted)
+        for _ in range(4):
+            sweep(restarted)
+        assert restarts == ["held"] * 3
+        assert store.uses.page("acme", "held", kinds=["trajectory"]) == used
+        assert store.read("acme", "t").metadata == used[0].item.metadata
