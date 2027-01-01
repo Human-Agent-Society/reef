@@ -189,3 +189,35 @@ def test_an_evaluation_service_only_reaps_trials_when_no_peer_is_running(explici
         assert os.environ.get(trial.TRIAL_OWNER_ENV) == ("selected" if explicit else None)
         if explicit:
             assert launched[0] == "selected"
+
+
+@pytest.mark.unit
+@settings(max_examples=8, deadline=None)
+@given(provider=st.sampled_from(["docker", "modal"]), source=st.sampled_from(["key", "owner", "class", "none"]))
+def test_request_overrides_share_the_e2b_trial_lease_across_default_providers(provider, source):
+    from reef.execution.sandbox.e2b import trial
+    from reef.execution.sandbox.task_environment import E2B_TRIAL_ENVIRONMENT_VARIABLE, service_trial_sandboxes
+
+    with TemporaryDirectory() as folder, patch.dict(os.environ), pytest.MonkeyPatch.context() as changes:
+        changes.setitem(sys.modules, "e2b", SimpleNamespace(SandboxException=RuntimeError))
+        for name in ("E2B_API_KEY", trial.TRIAL_OWNER_ENV, E2B_TRIAL_ENVIRONMENT_VARIABLE):
+            changes.delenv(name, raising=False)
+        if source == "key":
+            changes.setenv("E2B_API_KEY", "test")
+        elif source == "owner":
+            changes.setenv(trial.TRIAL_OWNER_ENV, "shared")
+        elif source == "class":
+            changes.setenv(E2B_TRIAL_ENVIRONMENT_VARIABLE, "example:Trial")
+        reaped = []
+        changes.setattr(trial, "reap_trial_sandboxes", reaped.append)
+        work = Path(folder) / "work"
+        with service_trial_sandboxes(provider, work):
+            owner = trial.trial_sandbox_metadata("task", "session").get(trial.TRIAL_OWNER_METADATA_KEY)
+            if source == "none":
+                assert owner is None and not reaped and not work.exists()
+                return
+            assert owner and reaped == [owner]
+            with service_trial_sandboxes("e2b", work):
+                assert reaped == [owner]
+        with service_trial_sandboxes(provider, work):
+            assert reaped == [owner, owner]

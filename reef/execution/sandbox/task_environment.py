@@ -48,6 +48,8 @@ HARBOR_E2B_ENVIRONMENT = "reef.execution.sandbox.e2b.trial:E2BTrialEnvironment"
 #: The variable that names the E2B trial environment of a process, as ``module:Class``, in place of
 #: ``HARBOR_E2B_ENVIRONMENT`` (``e2b_trial_environment``).
 E2B_TRIAL_ENVIRONMENT_VARIABLE = "REEF_E2B_TRIAL_ENVIRONMENT"
+#: The deployment owner inherited by Harbor trial processes.
+TRIAL_OWNER_ENV = "REEF_TRIAL_SANDBOX_OWNER"
 #: Modal trial environment stored in Harbor configurations. It reports capacity refusals as Reef sandbox errors.
 HARBOR_MODAL_ENVIRONMENT = "reef.execution.sandbox.modal.trial:ModalTrialEnvironment"
 #: The variable of a training process that names the manifest of its tasks' prepared images
@@ -63,23 +65,18 @@ def service_trial_sandboxes(provider: str, work_directory: Path) -> Iterator[Non
     while it has exclusive use of the deployment directory. Overlapping replicas share the lock while
     they serve, so a peer can neither reap live trials nor start trials during an earlier startup sweep.
     """
-    if provider != "e2b":
+    # The provider is only a default. An evaluation can request E2B on a Docker or Modal deployment.
+    previous = os.environ.get(TRIAL_OWNER_ENV)
+    if provider != "e2b" and not (
+        (previous or "").strip()
+        or os.environ.get(E2B_TRIAL_ENVIRONMENT_VARIABLE, "").strip()
+        or all(os.environ.get(name, "").strip() for name in REMOTE_TASK_ENVIRONMENTS["e2b"])
+    ):
         yield
         return
 
     from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, flock
 
-    try:
-        import httpx
-        from e2b import SandboxException
-
-        from reef.execution.sandbox.e2b.trial import TRIAL_OWNER_ENV, reap_trial_sandboxes
-    except ImportError as error:
-        logging.getLogger(__name__).warning("Cannot check E2B trial sandboxes without the provider: %s", error)
-        yield
-        return
-
-    previous = os.environ.get(TRIAL_OWNER_ENV)
     owner = (previous or "").strip() or deployment_owner(work_directory)
     work_directory.mkdir(parents=True, exist_ok=True)
     with (work_directory / ".trial-owner.lock").open("a") as lease:
@@ -88,10 +85,7 @@ def service_trial_sandboxes(provider: str, work_directory: Path) -> Iterator[Non
         except BlockingIOError:
             pass
         else:
-            try:
-                reap_trial_sandboxes(owner)
-            except (SandboxException, httpx.HTTPError, OSError, ValueError) as exc:
-                logging.getLogger(__name__).warning("Could not list E2B trial sandboxes for %s: %s", owner, exc)
+            reap_service_trial_sandboxes(owner)
         flock(lease, LOCK_SH)
         os.environ[TRIAL_OWNER_ENV] = owner
         try:
@@ -101,6 +95,22 @@ def service_trial_sandboxes(provider: str, work_directory: Path) -> Iterator[Non
                 os.environ.pop(TRIAL_OWNER_ENV, None)
             else:
                 os.environ[TRIAL_OWNER_ENV] = previous
+
+
+def reap_service_trial_sandboxes(owner: str) -> None:
+    """Try the optional provider only when a service has exclusive use of the deployment directory."""
+    try:
+        import httpx
+        from e2b import SandboxException
+
+        from reef.execution.sandbox.e2b.trial import reap_trial_sandboxes
+    except ImportError as error:
+        logging.getLogger(__name__).warning("Cannot check E2B trial sandboxes without the provider: %s", error)
+        return
+    try:
+        reap_trial_sandboxes(owner)
+    except (SandboxException, httpx.HTTPError, OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Could not list E2B trial sandboxes for %s: %s", owner, exc)
 
 
 def checked_task_environment(environment: object, label: str = "the Harbor environment") -> str:
@@ -379,6 +389,7 @@ __all__ = [
     "SANDBOX_LIFETIME_MARGIN_S",
     "SANDBOX_LIFETIME_MAX_S",
     "TASK_IMAGES_VARIABLE",
+    "TRIAL_OWNER_ENV",
     "HarborEnvironmentConfig",
     "checked_task_environment",
     "e2b_trial_environment",
