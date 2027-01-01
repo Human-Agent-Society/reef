@@ -1,28 +1,12 @@
 name: Docs Build
 
 on:
-  # Run on every pull request so docs-gate is always available as a stable
-  # required check. The path filter remains on main pushes to avoid needless
-  # post-merge builds.
+  # Every tracked file can affect the wording and link checks. Only the site build is path-filtered.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
     branches:
       - main
-    paths:
-      - "README.md"
-      - "docs/**"
-      - "docker/**/*.md"
-      - "recipes/**/*.md"
-      - "reef/**/*.md"
-      # The data service API check imports the live queue registry and message parsers.
-      - "reef/**/*.py"
-      - "pyproject.toml"
-      - "recipes/basic/examples/arithmetic/serve-sglang.yaml"
-      - "reef/deploy/**"
-      - "reef/routing/**"
-      - "reef/control/api/app.py"
-      - ".github/workflows/docs-build.yml"
   workflow_dispatch:
 
 permissions:
@@ -46,13 +30,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            # Compare returns at most 300 files. A truncated list must select the full build.
+            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" \
+              --jq 'if (.files | length) >= 300 then "docs/" else .files[] | .filename, (.previous_filename // empty) end')
+          else
             echo "docs=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
-            --jq '.[] | .filename, (.previous_filename // empty)')
           docs=false
           while IFS= read -r file; do
             case "$file" in
@@ -65,7 +55,6 @@ jobs:
   build:
     name: Build documentation
     needs: [changes]
-    if: needs.changes.outputs.docs == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     defaults:
@@ -90,28 +79,33 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Check documentation links
-        run: node scripts/check-doc-links.mjs
+      - name: Check repository wording and documentation links
+        run: npm run check:docs
 
       - name: Set up Python for the data service API check
+        if: needs.changes.outputs.docs == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Validate the internal data service API
+        if: needs.changes.outputs.docs == 'true'
         working-directory: .
         run: |
           python -m pip install -e . -r docs/reference/data-service-rest/validation-requirements.txt
           python docs/reference/data-service-rest/validate.py
 
       - name: Lint documentation site
+        if: needs.changes.outputs.docs == 'true'
         run: npm run lint
 
       - name: Build documentation site
+        if: needs.changes.outputs.docs == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: npm run build
       - name: Check the exported site in Chrome
+        if: needs.changes.outputs.docs == 'true'
         run: |
           if [ -x /usr/bin/google-chrome ]; then
             export CHROME_BIN=/usr/bin/google-chrome
@@ -141,9 +135,5 @@ jobs:
             exit 0
           fi
           test "$CHANGES_RESULT" = success
-          if [ "$DOCS_CHANGED" = true ]; then
-            test "$BUILD_RESULT" = success
-          else
-            test "$DOCS_CHANGED" = false
-            test "$BUILD_RESULT" = skipped
-          fi
+          test "$DOCS_CHANGED" = true || test "$DOCS_CHANGED" = false
+          test "$BUILD_RESULT" = success

@@ -150,3 +150,16 @@ def test_copying_a_property_from_an_unchanged_file_cannot_cover_a_fix(source_dir
         assert not fixes.added(base, head)
         with pytest.raises(ValueError, match="distinct new"):
             fixes.required(base, head)
+
+
+def test_each_unchanged_blob_is_parsed_once_without_sharing_result_mutations():
+    path = str(FILE)
+    fixes.property_entries.cache_clear()
+    original = fixes.parse_properties(path, FIRST)
+    assert list(original) == [f"{path}::test_first"]
+    original.clear()
+    again = fixes.parse_properties(path, FIRST)
+    assert list(again) == [f"{path}::test_first"]
+    assert fixes.property_entries.cache_info().hits == 1
+    assert list(fixes.parse_properties(path, SECOND)) == [f"{path}::test_second"]
+    assert list(fixes.parse_properties("other.py", FIRST)) == ["other.py::test_first"]
