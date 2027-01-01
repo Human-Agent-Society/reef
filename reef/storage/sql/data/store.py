@@ -50,7 +50,7 @@ from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind
 from reef.protocol.base import ReefError
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
-from reef.storage.data.items import ItemGroup, NewItem, StoredItem
+from reef.storage.data.items import ItemGroup, NewItem, SetMembers, StoredItem
 from reef.storage.data.job_data import JOB_DATA_PREFIX, job_task_files
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
 from reef.storage.data.metadata import ListChange
@@ -245,6 +245,9 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def last_sequence(self, owner: str, item_filter: ItemFilter) -> int:
         return self.item_reads.last_sequence(owner, item_filter)
+
+    def set_members(self, owner: str, scenario: str, sets: Sequence[tuple[str, str | None]]) -> SetMembers:
+        return self.uses.set_members(owner, scenario, sets)
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
         return self.holds.benchmark_item_ids(owner, benchmarks)

@@ -24,6 +24,7 @@ from reef.core.training_request import TrainingRequest
 from reef.observability.base import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.protocol.records import AgentRecord
+from reef.storage.data.items import SetMembers
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.record_items import used_record
 from reef.storage.scenario.records import RecordStore
@@ -475,14 +476,14 @@ class Trainer(TrainerJobsBase):
                 self.pending_commit is not None or self.job_data.next_request() is not None
             )
 
-    def check_request(self, request: TrainingRequest) -> TrainingRequest:
+    def check_request(self, request: TrainingRequest, members: SetMembers | None = None) -> TrainingRequest:
         """Raise ``ValueError`` unless this trainer can run ``request`` (``RequestJobData.check_request``)."""
         with self._lock:
             if self.job_data is None:
                 raise ValueError("this scenario trains nothing")
             if request.train_from is None and JobLoopState.from_dict(self._state).start is None:
                 raise ValueError("select a training artifact or specify train_from before training")
-            return self.job_data.check_request(request)
+            return self.job_data.check_request(request, members)
 
     def record_loss_status(self) -> Mapping[str, Any]:
         """The records that retention removed before a trainer read them, for the scenario's status; empty when there

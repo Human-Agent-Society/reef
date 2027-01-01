@@ -20,6 +20,7 @@ from reef.core.work.training_requests import DataProgress, DataProgressSink
 from reef.protocol.samples import Sample, SampleKind, TrajectorySample
 from reef.protocol.training.modalities import MODALITIES
 from reef.storage.data.item_kinds import task_partition
+from reef.storage.data.items import SetMembers
 from reef.storage.data.job_data import JobDataRef, SampleBatches, job_task_files
 from reef.storage.data.job_directories import JobDirectories
 from reef.storage.data.tasks import TaskStoreError
@@ -251,19 +252,24 @@ class RequestJobData:
             return listed.component == self.samples.trainer
         return listed.kind == "trajectory" or (listed.split == "train" and self.inputs.imported_tasks)
 
-    def listed_samples(self, request: TrainingRequest, *, all_stored: bool) -> tuple[ListedSample, ...]:
+    def listed_samples(
+        self, request: TrainingRequest, *, all_stored: bool, members: SetMembers | None = None
+    ) -> tuple[ListedSample, ...]:
         """The samples of ``request`` that the scenario uses. ``RequestDataError`` when this trainer cannot train one
         of them, when they are of two kinds, when the scenario uses none, and, with ``all_stored``, when it does not
         use each. A request that names none needs a trainer whose jobs read the request.
 
         It reads the listing of the samples, not their content: a request can name tens of thousands of trajectories,
-        whose content is gigabytes.
+        whose content is gigabytes. With ``members``, it lists the samples of that snapshot (``SampleStore.listed_members``).
         """
         if not request.samples:
             if self.inputs.request_text:
                 return ()
             raise RequestDataError("the request names no samples to train; name trajectory sets or benchmarks in sets")
-        listed = self.samples.listed(request.samples)
+        if members is None:
+            listed = self.samples.listed(request.samples)
+        else:
+            listed = self.samples.listed_members(request.samples, members)
         used = {entry.sample_id for entry in listed}
         unknown = sorted(set(request.samples) - used)
         # Keep the specific all-deleted error at dispatch, even for an exact selection.
@@ -300,9 +306,10 @@ class RequestJobData:
         fields = [store.owner, store.scenario, self.samples.trainer, request.component, rows]
         return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
 
-    def check_request(self, request: TrainingRequest) -> TrainingRequest:
-        """Check the request and keep the identity of this listing with it for dispatch."""
-        listed = self.listed_samples(request, all_stored=True)
+    def check_request(self, request: TrainingRequest, members: SetMembers | None = None) -> TrainingRequest:
+        """Check the request and keep the identity of this listing with it for dispatch. ``members`` is the snapshot
+        that resolved the sets of the request, or None to read its samples now."""
+        listed = self.listed_samples(request, all_stored=True, members=members)
         if not listed:
             return request
         digest = self.selection_digest(request, listed)
