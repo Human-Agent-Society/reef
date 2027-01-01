@@ -12,7 +12,6 @@ import yaml
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.recipe import Reef
-from tests.support.guide_code_blocks import code_blocks
 
 from reef.core.recipe_rounds.manifest import RECIPE_ACTIONS, RecipeBudget, RecipeManifest, read_recipe_manifest
 from reef.core.recipe_rounds.report_schema import (
@@ -27,6 +26,7 @@ from reef.core.recipe_rounds.report_schema import (
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, task_config
 from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.protocol.reports import ReportValidationError
+from tests.support.guide_code_blocks import code_blocks
 
 PAGES = Path(__file__).resolve().parents[2] / "docs" / "user-guide" / "recipes"
 #: The page of ``recipe.yml``, and the page of the scripts and their container.
@@ -177,4 +177,4 @@ def test_the_documented_decision_compares_with_served_history_only_and_writes_bo
         assert json.loads((tmp_path / "logs" / "decision.json").read_text())["activate"] == activate
         assert json.loads((tmp_path / "logs" / "reward.json").read_text()) == {"reward": score or 0.0}
         decision = json.loads((tmp_path / "logs" / "decision.json").read_text())
-        assert decision["reason"] == f"scored {score or 0.0}, the best before is {best/100}"
+        assert decision["reason"] == f"scored {score or 0.0}, the best before is {best / 100}"

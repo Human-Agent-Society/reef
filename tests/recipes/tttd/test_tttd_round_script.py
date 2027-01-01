@@ -7,12 +7,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.records import inference, report
-from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
-from tests.support.stale_samples import StaleSampleTests
 
 from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.trajectory.atif import trajectory_reward
+from tests.support.records import inference, report
+from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
+from tests.support.stale_samples import StaleSampleTests
 
 TTTD = Path(__file__).resolve().parents[3] / "recipes" / "tttd"
 RECIPE = TTTD / "recipe"

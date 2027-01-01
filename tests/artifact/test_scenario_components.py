@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-
 import pytest
 
 from reef.artifact.artifact import Artifact

@@ -12,17 +12,19 @@ takes ``expected_generation`` or whose ``DataStore.update`` / ``DataStore.update
 (RFC #3475) checks the argument with ``check_expected_generation`` or ``check_expected_revisions``. Reef passes each
 optional precondition keyword only when a client sends one, so a store without the keyword serves unconditional writes.
 
+A worker that requires its claim to cover the data commit uses ``TrajectoryPublisher`` with the queue and store on
+one PostgreSQL database. Each ``TrajectoryReceipt`` identifies the committed group even after work cancellation.
+
 The base classes of this kind: ``SegmentStore``, ``DirectoryStore``, ``TaskFileStore``.
 """
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.data import MAX_ITEMS_PER_CREATE
 from reef.core.evaluation.calls import EvaluationCallTotals
 from reef.core.messages import Message
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
-from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
+from reef.core.work.data import MAX_ITEMS_PER_CREATE, MAX_QUERY_LIMIT, check_owner
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
 from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.deleted_items import DeletedItems, ItemLifecycle
@@ -99,6 +101,7 @@ from reef.storage.scenario.record_items import (
     run_session_trajectories,
 )
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.trajectory_publication import TrajectoryPublisher, TrajectoryReceipt
 
 __all__ = [
     "MAX_ITEMS_PER_CREATE",
@@ -173,6 +176,8 @@ __all__ = [
     "TaskLimitError",
     "TaskStoreError",
     "TrainingJob",
+    "TrajectoryPublisher",
+    "TrajectoryReceipt",
     "check_expected_generation",
     "check_expected_instance_id",
     "check_expected_instances",

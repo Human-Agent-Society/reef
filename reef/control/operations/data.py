@@ -20,6 +20,7 @@ from reef.core.values import finite_json_number, reject_json_constant
 from reef.core.work.data import (
     DATA_SYNC_QUEUE,
     ITEM_KINDS,
+    MAX_ITEMS_PER_CREATE,
     MAX_QUERY_LIMIT,
     ItemKind,
     check_owner,
@@ -41,9 +42,6 @@ from reef.storage.data.sets import SET_KEYS, check_expected_instances, held_sets
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import request_data_sync
 from reef.storage.data.tasks import SPLIT_NAMES, SplitName
-
-#: The most items in one create call: the most trajectories of one upload before RFC #1028.
-MAX_ITEMS_PER_CREATE = 1000
 
 #: The item kinds by name, so that a query parameter becomes an ``ItemKind``.
 KINDS: dict[str, ItemKind] = {kind: kind for kind in ITEM_KINDS}
@@ -227,23 +225,13 @@ def create_trajectory_items(
     return store_items(data, owner, items, set_instances=set_instances, wait=wait)
 
 
-def store_items(
+def check_items(
     data: DataAccess,
     owner: str,
     items: Sequence[NewItem],
-    *,
-    set_instances: Mapping[str, Mapping[str, str]] | None = None,
-    wait: bool = True,
-) -> dict[str, Any]:
-    """Check and store 1 to ``MAX_ITEMS_PER_CREATE`` trajectory, record and artifact items of ``owner`` in one
-    transaction, then sync the scenarios that they name; return ``{owner, items, synced}``, without content.
-
-    Each item's metadata passes ``created_metadata``, and its content follows the rules of its kind
-    (``reef.storage.data.item_kinds``), which the store checks. ``set_instances`` is None, or the instance ID that the
-    client read for each of some stored sets of the items (``check_expected_instances``, RFC #2953): the store then
-    stores the items only while each set has that instance, else ``SetRevisionConflictError``. ``wait`` is as in
-    ``sync_touched``.
-    """
+    set_instances: Mapping[str, Mapping[str, str]] | None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]] | None]:
+    """Check uses, image support and set instance inputs for uploads and worker publications alike."""
     if not 1 <= len(items) <= MAX_ITEMS_PER_CREATE:
         raise ValueError(f"a create call holds 1 to {MAX_ITEMS_PER_CREATE} items")
     uses: dict[str, list[Use]] = {}
@@ -277,6 +265,27 @@ def store_items(
         for scenario in checked["scenarios"]:
             uses.setdefault(scenario, []).append(new_use(checked["kind"]))
     check_uses(data, owner, uses)
+    return created, expected
+
+
+def store_items(
+    data: DataAccess,
+    owner: str,
+    items: Sequence[NewItem],
+    *,
+    set_instances: Mapping[str, Mapping[str, str]] | None = None,
+    wait: bool = True,
+) -> dict[str, Any]:
+    """Check and store 1 to ``MAX_ITEMS_PER_CREATE`` trajectory, record and artifact items of ``owner`` in one
+    transaction, then sync the scenarios that they name; return ``{owner, items, synced}``, without content.
+
+    Each item's metadata passes ``created_metadata``, and its content follows the rules of its kind
+    (``reef.storage.data.item_kinds``), which the store checks. ``set_instances`` is None, or the instance ID that the
+    client read for each of some stored sets of the items (``check_expected_instances``, RFC #2953): the store then
+    stores the items only while each set has that instance, else ``SetRevisionConflictError``. ``wait`` is as in
+    ``sync_touched``.
+    """
+    created, expected = check_items(data, owner, items, set_instances)
     store = data.require_store()
     # A store plugin whose create lacks the keyword still serves a create without set_instances.
     if expected is None:
@@ -720,7 +729,6 @@ def parsed_set_instances(text: str | None) -> dict[str, dict[str, str]] | None:
 
 __all__ = [
     "FILTER_FIELDS",
-    "MAX_ITEMS_PER_CREATE",
     "SYNC_WAIT_SECONDS",
     "count_items",
     "create_items",

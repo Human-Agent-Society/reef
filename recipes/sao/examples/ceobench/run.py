@@ -26,9 +26,8 @@ import time
 import urllib.error
 from pathlib import Path
 
-from reef_eval import Lab
-
 from harness.report import ScenarioStatus
+from reef_eval import Lab
 
 MODEL = "reef"  # model name the agent sends; Reef's SGLang serves it
 

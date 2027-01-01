@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+
 from verification.retired.snapshot import functions
 
 

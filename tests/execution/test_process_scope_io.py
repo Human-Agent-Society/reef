@@ -21,7 +21,6 @@ from unittest.mock import patch
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.polling import wait_until, written_pid
 
 from reef.execution import processes
 from reef.execution.processes import (
@@ -34,6 +33,7 @@ from reef.execution.processes import (
     open_exit_watcher,
     queued_pipe_bytes,
 )
+from tests.support.polling import wait_until, written_pid
 
 
 def request(tmp_path: Path, source: str, **changes: object) -> ProcessRequest:

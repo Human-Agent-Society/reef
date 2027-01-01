@@ -11,11 +11,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from reef_terminus.tree import ENVIRONMENT_ENV, TerminusTreeError, extension_source
-
 from reef.execution.sandbox.process import ProgramExecutor, ProgramLaunchError, SandboxExecutor
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.harness.adapters.descriptor import ExecutionValidator
+from reef_terminus.tree import ENVIRONMENT_ENV, TerminusTreeError, extension_source
 
 
 class TerminusExecutionValidator(ExecutionValidator):

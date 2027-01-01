@@ -582,6 +582,9 @@ Evaluation service and Harbor task imports.
    ``evaluation.pin-task-files`` : boolean : false
        Use the task files selected at evaluation acceptance for all attempts of that evaluation.
 
+   ``evaluation.require-pinned-inputs`` : boolean : false
+       Pin every new evaluation, require input digests on automatic policies and refuse work without saved task versions.
+
    ``task-import.manifest`` : string : unset
        Split manifest of the Harbor tasks that each scenario imports into its samples. Set it together with task-import.tasks-root.
 
