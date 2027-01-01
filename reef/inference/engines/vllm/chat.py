@@ -239,6 +239,11 @@ class DeferredStreamingToolParser(StreamingToolParser):
         return "", []
 
 
+def complete_prefix(text: str) -> str:
+    """Hold back the replacement characters that decoding an incomplete UTF-8 suffix can produce."""
+    return text.rstrip("\ufffd")
+
+
 class IncrementalTokenDecoder:
     """Decode appended token IDs incrementally without splitting UTF-8 sequences.
 
@@ -251,8 +256,8 @@ class IncrementalTokenDecoder:
     character boundary.
 
     ``push`` appends ``new_ids`` and returns the newly completed text suffix, or ``""`` when ``new_ids`` is empty,
-    when the decoded window ends with the UTF-8 replacement character ``\\ufffd``, or when the decoded window does
-    not start with ``prefix_text``. It advances the anchor to the newest token when that token decodes on its own
+    or when the decoded window does not start with ``prefix_text``. A split UTF-8 character holds back only its
+    unfinished suffix. It advances the anchor to the newest token when that token decodes on its own
     to non-whitespace text without ``\\ufffd``, keeping SentencePiece-style leading spaces intact. When the trailing
     window exceeds ``MAX_DECODE_WINDOW_TOKENS``, it trims the window to ``MAX_DECODE_WINDOW_TOKENS // 2`` tokens
     only when the trimmed suffix decodes without ``\\ufffd`` and matches the tail of the current window; without an
@@ -297,9 +302,15 @@ class IncrementalTokenDecoder:
         else:
             decode_ids = [self.anchor_id, *self.token_ids[self.tail_offset :]]
         window = self.tokenizer.decode(decode_ids, skip_special_tokens=self.skip_special_tokens)
-        if window.endswith("\ufffd") or not window.startswith(self.prefix_text):
+        if not window.startswith(self.prefix_text):
             return ""
-        delta = window[len(self.prefix_text) :]
+        complete = complete_prefix(window)
+        delta = complete[len(self.prefix_text) :]
+        if complete != window:
+            # Commit the complete characters now, before the next event can cross min_tokens. Keep
+            # the window and anchor so the next decode can finish the trailing character.
+            self.prefix_text = complete
+            return delta
         last_index = len(self.token_ids) - 1
         if self.anchor_id is None or last_index > self.prefix_offset:
             anchor = self.tokenizer.decode(self.token_ids[last_index:], skip_special_tokens=self.skip_special_tokens)
@@ -587,7 +598,7 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
                         captured.output_ids[:minimum], skip_special_tokens=call.tool_parser is None
                     )
                 # A partially decoded UTF-8 character is not part of the protected text yet.
-                after = len(prefix.rstrip("\ufffd"))
+                after = len(complete_prefix(prefix))
             match = first_stop(text, stops, after=after)
             if match is not None:
                 end, stop = match

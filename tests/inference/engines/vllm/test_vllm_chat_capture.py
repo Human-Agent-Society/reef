@@ -11,7 +11,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.provider_protocol import SSEFrameDecoder, fold_stream, stream_events
 from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
@@ -118,7 +118,7 @@ def stream_events_for(body):
     return events
 
 
-async def serve(handler_body, run):
+async def serve(handler_body, run, *, events_for=stream_events_for):
     """Run ``run(base_url, requests)`` against a fake engine answering JSON or incremental SSE."""
     received = []
 
@@ -131,7 +131,7 @@ async def serve(handler_body, run):
             return web.json_response(body)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
-        for event in stream_events_for(body):
+        for event in events_for(body):
             await response.write(f"data: {json.dumps(event)}\n\n".encode())
         await response.write(b"data: [DONE]\n\n")
         return response
@@ -1941,3 +1941,35 @@ def test_parser_visible_terminal_stop_tokens_follow_the_requested_inclusion(text
     body = generate_response(token_ids=tokenizer.encode(text + stop), stop_reason=ord(stop))
     for message in asyncio.run(serve(body, run)):
         assert message["content"] == text + (stop if include else "")
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=14)
+@given(st.text(alphabet="abc", max_size=6), st.sampled_from(["é", "☂", "🐟"]), st.booleans())
+@example("", "é", False)
+def test_stop_boundary_survives_a_batched_incomplete_utf8_character(prefix, character, include):
+    class ByteTokenizer(FakeTokenizer):
+        def decode(self, token_ids, *, skip_special_tokens=False):
+            return bytes(token_ids).decode(errors="replace")
+
+    stop = "aX" + character
+    ids = list((prefix + stop).encode())
+    minimum = len(ids) - 1
+
+    def grouped(body):
+        # One event ends exactly at min_tokens, with all but the last byte of a multibyte character.
+        events = stream_events_for(body)
+        first = events[0]["choices"][0]
+        first["token_ids"] = ids[:minimum]
+        first["logprobs"]["content"] = [event["choices"][0]["logprobs"]["content"][0] for event in events[:-1]]
+        return [events[0], events[-1]]
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(base_url, model_path="model", tokenizer=ByteTokenizer(), force_reasoning=False)
+        return await buffered_and_streamed_messages(
+            handler, stop=["X", stop], include_stop_str_in_output=include, vllm_sampling_params={"min_tokens": minimum}
+        )
+
+    response = generate_response(token_ids=ids, stop_reason=stop)
+    for message in asyncio.run(serve(response, run, events_for=grouped)):
+        assert (message.get("content") or "") == prefix + (stop if include else "")
