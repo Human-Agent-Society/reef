@@ -19,3 +19,14 @@ def test_variants_inherit_both_seed_deadlines(agent: int, verifier: int) -> None
         parent = tomllib.loads(admission.task_toml(parent, {"depth": str(depth)}))
         assert parent["agent"]["timeout_sec"] == agent
         assert parent["verifier"]["timeout_sec"] == verifier
+
+
+@pytest.mark.unit
+@given(st.integers(1, 128), st.integers(1, 1024))
+def test_variant_preserves_old_harbor_resource_names(memory, storage) -> None:
+    from harbor.models.task.config import EnvironmentConfig
+
+    limits = {"memory": f"{memory}G", "storage": f"{storage}G"}
+    child = tomllib.loads(admission.task_toml({"environment": limits}, {}))
+    environment = EnvironmentConfig.model_validate(child["environment"])
+    assert (environment.memory_mb, environment.storage_mb) == (1024 * memory, 1024 * storage)

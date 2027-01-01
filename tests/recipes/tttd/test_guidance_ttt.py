@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from email.message import Message
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -211,7 +212,12 @@ def test_one_step_links_only_guidance_receipts_and_skips_executor_on_bad_format(
         max_workers=4,
     )
 
-    results = harness.run_step(0)
+    with (
+        patch.object(library, "_save", wraps=library._save) as save,
+        patch.object(library, "_load", wraps=library._load) as load,
+    ):
+        results = harness.run_step(0)
+    assert save.call_count == load.call_count == 1
 
     assert len(results) == 4
     assert len(reef.inferences) == 4
@@ -1240,3 +1246,18 @@ def test_harbor_agent_submits_solutions_larger_than_arg_limit(
     written = workspace / f"solution{seed_file.suffix}"
     assert written.read_bytes() == program.strip().encode("utf-8")
     assert (len(commands) > 1) is expect_chunked
+
+
+def test_failed_step_saves_work_so_far_and_releases_the_archive(tmp_path: Path) -> None:
+    path = tmp_path / "library.json"
+    library = prepare_library(seed_path=SEED, run_path=path, groups_per_step=1, rollouts_per_group=2)
+    with pytest.raises(RuntimeError, match="outage"), library.step():
+        parent = library.acquire_group("1:0", visible_timestep_exclusive=1, require_solution=True)
+        library.submit_child("1:0", _entry(parent.id, "one"))
+        with pytest.raises(RuntimeError, match="already running"), library.step():
+            pytest.fail("a nested step would lock twice")
+        raise RuntimeError("outage")
+    resumed = GuidanceLibrary(path)
+    assert resumed.snapshot()["groups"]["1:0"]["submitted"] == 1
+    resumed.submit_child("1:0", _entry(parent.id, "two"))
+    assert library.snapshot()["groups"]["1:0"]["submitted"] == 2

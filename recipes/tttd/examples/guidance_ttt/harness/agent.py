@@ -152,26 +152,27 @@ class ReefGuidanceTTTHarness(SearchHarness):
     def run_step(self, step: int) -> tuple[GuidanceRolloutResult, ...]:
         if step < 0:
             raise ValueError("step must be non-negative")
-        archive_timestep = step + 1
-        groups = tuple(self._prepare_group(group, archive_timestep) for group in range(self.groups_per_step))
-        tasks = [(context, rollout) for context in groups for rollout in range(self.rollouts_per_group)]
-        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(tasks))) as pool:
-            futures = [
-                pool.submit(self._rollout, context, step, archive_timestep, rollout) for context, rollout in tasks
-            ]
-            results = tuple(future.result() for future in futures)
-        if len(results) != self.groups_per_step * self.rollouts_per_group:
-            raise RuntimeError("Guidance-TTT step returned the wrong rollout count")
-        self.library.assert_runtime_config(
-            rollout_n=self.rollouts_per_group,
-            puct_c=self.library.puct_c,
-            puct_q_mode="best_child",
-            max_buffer_size=self.library.max_buffer_size,
-            topk_children=self.library.topk_children,
-            discover_compat=True,
-            groups_per_batch=self.groups_per_step,
-            score_direction=self.contract.score_direction,
-        )
+        with self.library.step():
+            archive_timestep = step + 1
+            groups = tuple(self._prepare_group(group, archive_timestep) for group in range(self.groups_per_step))
+            tasks = [(context, rollout) for context in groups for rollout in range(self.rollouts_per_group)]
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(tasks))) as pool:
+                futures = [
+                    pool.submit(self._rollout, context, step, archive_timestep, rollout) for context, rollout in tasks
+                ]
+                results = tuple(future.result() for future in futures)
+            if len(results) != self.groups_per_step * self.rollouts_per_group:
+                raise RuntimeError("Guidance-TTT step returned the wrong rollout count")
+            self.library.assert_runtime_config(
+                rollout_n=self.rollouts_per_group,
+                puct_c=self.library.puct_c,
+                puct_q_mode="best_child",
+                max_buffer_size=self.library.max_buffer_size,
+                topk_children=self.library.topk_children,
+                discover_compat=True,
+                groups_per_batch=self.groups_per_step,
+                score_direction=self.contract.score_direction,
+            )
         return results
 
     def _prepare_group(self, group: int, archive_timestep: int) -> _GroupContext:

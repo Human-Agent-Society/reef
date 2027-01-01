@@ -51,9 +51,18 @@ def serving_artifact() -> str:
 
 def last_loss() -> float | None:
     """The training loss of the newest training commit that reports one."""
-    commits = client.get(f"/reef/scenarios/{SCENARIO}/commits")["commits"]
-    losses = [commit["metrics"]["train/loss"] for commit in commits if "train/loss" in (commit["metrics"] or {})]
-    return losses[-1] if losses else None
+    endpoint = f"/reef/scenarios/{SCENARIO}/commits"
+    page = client.get(endpoint)
+    loss = None
+    while True:
+        for commit in page["commits"]:
+            reported = (commit["metrics"] or {}).get("train/loss")
+            if reported is not None:
+                loss = reported
+        cursor = page.get("next_after_commit_number")
+        if cursor is None:
+            return loss
+        page = client.get(f"{endpoint}?after_commit_number={cursor}")
 
 
 # A scenario holds one workload: its records, its samples and its versions.
