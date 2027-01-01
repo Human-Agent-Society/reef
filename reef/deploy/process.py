@@ -88,6 +88,7 @@ class ProcessWorker:
         # direct child has gone, and shutdown must still reach those workers.
         self._process_groups: dict[str, int] = {}
         self._log_fps: dict[str, TextIO] = {}
+        self.log_starts: dict[str, int] = {}
         self._names = [process["name"] for process in processes]
         self.routing_owner_descriptors: list[int] = []
 
@@ -130,6 +131,7 @@ class ProcessWorker:
         # would close it under the running process.
         log_fp = open(self._log_file(name), "a")  # noqa: SIM115
         self._log_fps[name] = log_fp
+        self.log_starts[name] = os.fstat(log_fp.fileno()).st_size
         # Logs stay on the worker node and are tailed through Executor RPC.
         read_descriptor: int | None = None
         write_descriptor: int | None = None
@@ -357,14 +359,16 @@ class ProcessWorker:
     def tree_alive(self) -> bool:
         return any(self._process_tree_alive(name, proc) for name, proc in self._procs.items())
 
-    def read_log(self, name: str, offset: int = 0) -> tuple[str, int]:
+    def read_log(self, name: str, offset: int = 0) -> tuple[bytes, int]:
+        """Read one chunk and report the current log length. Both offsets count bytes since this start."""
         path = self._log_file(name)
-        if not path.exists():
-            return "", offset
+        start = self.log_starts.get(name)
+        if start is None or not path.exists():
+            return b"", offset
         with path.open("rb") as handle:
-            handle.seek(offset)
-            content = handle.read(65536)
-            return content.decode("utf-8", errors="replace"), handle.tell()
+            size = os.fstat(handle.fileno()).st_size - start
+            handle.seek(start + offset)
+            return handle.read(min(65536, max(0, size - offset))), size
 
 
 class RayProcessWorker(ProcessWorker):
