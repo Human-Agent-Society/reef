@@ -78,9 +78,12 @@ def listed_sets(
 class EvaluationTaskPins(ABC):
     """References held outside the data store by the deployment's scenario databases."""
 
+    #: The dispatcher sets the same retry window that its work sweeper uses.
+    work_retention_seconds: float = 7 * 24 * 3600.0
+
     @abstractmethod
     def pinned_task_digests(self) -> set[str]:
-        """All files pinned by queued or running evaluations, including deferred rollouts."""
+        """Files needed by active evaluations and by evaluations still within their retry window."""
 
 
 class DataStore(ABC):
@@ -199,7 +202,7 @@ class DataStore(ABC):
     startup and closes it at shutdown.
     """
 
-    #: The deployment's scenario storage supplies the digests of active evaluations, including deferred work.
+    #: The deployment's scenario storage supplies digests pinned for evaluation and retry.
     evaluation_task_pins: EvaluationTaskPins | None = None
 
     @abstractmethod

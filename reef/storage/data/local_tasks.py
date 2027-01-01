@@ -435,7 +435,7 @@ class LocalTaskFileStore(TaskFileStore):
         root = self.partition_directory(partition)
         marker = root / ".partition"
         # Record even a digest already present before this feature or uploaded directly by a client.
-        if not marker.is_file():
+        if self.recorded_partition(root) != partition:
             root.mkdir(parents=True, exist_ok=True)
             temporary = root / f".partition-{uuid.uuid4().hex}"
             try:
@@ -445,16 +445,27 @@ class LocalTaskFileStore(TaskFileStore):
                 temporary.unlink(missing_ok=True)
         (root / ".unused" / digest).unlink(missing_ok=True)
 
+    def recorded_partition(self, root: Path) -> str | None:
+        """Unknown partitions stay out of the sweep until a publisher confirms their name."""
+        marker = root / ".partition"
+        try:
+            if not stat.S_ISREG(marker.lstat().st_mode):
+                return None
+            name = json.loads(marker.read_text(encoding="utf-8"))
+            if isinstance(name, str) and name and self.partition_directory(name) == root:
+                return name
+        except (OSError, ValueError, RecursionError):
+            return None
+        return None
+
     def partitions(self) -> tuple[str, ...]:
         """Only consider partitions whose recorded name matches the hashed directory."""
         names = []
         for root in self.directory.glob("*"):
             if not root.is_dir() or root.is_symlink() or not FILES_DIGEST_PATTERN.fullmatch(root.name):
                 continue
-            with suppress(FileNotFoundError):
-                partition = json.loads((root / ".partition").read_text(encoding="utf-8"))
-                if self.partition_directory(partition) == root:
-                    names.append(partition)
+            if (partition := self.recorded_partition(root)) is not None:
+                names.append(partition)
         return tuple(names)
 
     def digests(self, *, before: float | None = None) -> tuple[tuple[str, str], ...]:

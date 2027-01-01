@@ -7,9 +7,12 @@ import tracemalloc
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Self
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.config.settings import ServiceSettings
 from reef.core.config import config_option
@@ -384,3 +387,26 @@ def test_disappearing_digests_do_not_interrupt_reclamation(tmp_path, monkeypatch
 
     monkeypatch.setattr(Path, "lstat", missing)
     assert files.digests() == (("data/other", other),)
+
+
+@pytest.mark.unit
+@settings(deadline=None)
+@given(damaged=st.sampled_from([b"", b"null", b"{}", b"[]", b"0", b'""', b'"data/other"', b"\xff", b"1e400"]))
+@example(damaged=b"")
+@example(damaged=b"null")
+def test_an_invalid_partition_is_retained_without_stopping_valid_sweeps(damaged):
+    with TemporaryDirectory() as folder, closing(LocalTaskFileStore(Path(folder) / "files")) as files:
+        source = Path(folder) / "task"
+        source.mkdir()
+        digest = files.write("data/acme", source)
+        other = files.write("data/other", source)
+        marker = files.partition_directory("data/acme") / ".partition"
+        marker.write_bytes(damaged)
+        assert files.partitions() == ("data/other",)
+        assert files.reclaim_unused(lambda candidates: set(), now=100, ttl=0) == 1
+        assert files.path("data/acme", digest).is_dir()
+        assert not (files.partition_directory("data/other") / other).exists()
+        assert marker.read_bytes() == damaged
+        assert files.write("data/acme", source) == digest
+        assert set(files.partitions()) == {"data/acme", "data/other"}
+        assert files.digests() == (("data/acme", digest),)

@@ -494,11 +494,15 @@ class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
             raise
 
     def pinned_task_digests(self) -> set[str]:
-        """The queued and running evaluations of every current generation."""
+        """Active and recently ended evaluations of every current generation."""
         database = self._database
         stores = database._stores
         query = (
-            active_task_digests(database.evaluation_table, database.evaluation_digest_table)
+            active_task_digests(
+                database.evaluation_table,
+                database.evaluation_digest_table,
+                finished_since=time.time() - self.work_retention_seconds,
+            )
             .join(stores, stores.c.storage_id == database.evaluation_table.c.storage_id)
             .where(stores.c.active_key.is_not(None))
         )

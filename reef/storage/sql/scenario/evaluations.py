@@ -53,12 +53,12 @@ from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.tables import ScopedTable, batches
 
 
-def active_task_digests(table: Table, digests: Table) -> Select[Any]:
-    """All pinned tasks of open evaluations, including work not yet queued."""
+def active_task_digests(table: Table, digests: Table, *, finished_since: float) -> Select[Any]:
+    """Match the work sweeper's inclusive cutoff, including deferred rollouts and retryable ends."""
     return (
         select(digests.c.task_digests_json)
         .join(table, table.c.sequence == digests.c.sequence)
-        .where(table.c.state.in_(("queued", "running")))
+        .where(table.c.finished_at.is_(None) | (table.c.finished_at >= finished_since))
     )
 
 
