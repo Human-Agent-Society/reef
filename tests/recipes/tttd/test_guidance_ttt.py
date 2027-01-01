@@ -969,9 +969,9 @@ def test_executor_outage_does_not_become_a_zero_reward(tmp_path: Path) -> None:
     )
     with pytest.raises(ExecutorUnavailableError, match="HTTP 402"):
         harness.run_step(0)
-    # The first malformed guidance legitimately gets zero. The failed service
-    # call for the second receipt must not complete the training batch.
-    assert len(client.reports) == 1
+    # Keep the partial step for diagnosis without publishing any training reports.
+    assert library.snapshot()["groups"]["1:0"]["submitted"] == 1
+    assert not client.reports
 
 
 def test_openai_finish_reason_reports_normal_abnormal_and_stop_string_ends() -> None:
@@ -1287,3 +1287,45 @@ def test_guidance_step_saves_every_rollout_in_a_single_write(valid: list[bool]) 
         assert persisted["groups"]["1:0"]["submitted"] == len(valid)
         assert persisted["groups"]["1:0"]["finalized"]
         assert persisted["entries"] == expected["entries"]
+
+
+@settings(max_examples=8, deadline=None)
+@given(groups=st.integers(1, 2), rollouts=st.integers(2, 5))
+def test_no_guidance_reports_escape_a_failed_archive_save(groups: int, rollouts: int) -> None:
+    with TemporaryDirectory() as folder:
+        library = prepare_library(
+            seed_path=SEED, run_path=Path(folder) / "library.json", groups_per_step=groups, rollouts_per_group=rollouts
+        )
+        client = _ReefClient()
+        harness = ReefGuidanceTTTHarness(
+            client,
+            _ExecutionClient(),
+            library,
+            scenario="guidance-smoke",
+            model="test-guidance",
+            contract=_contract(),
+            scorer=_LengthScorer(),
+            groups_per_step=groups,
+            rollouts_per_group=rollouts,
+        )
+        before = library.snapshot()
+        with patch.object(library, "_save", side_effect=OSError("full")), pytest.raises(OSError, match="full"):
+            harness.run_step(0)
+        assert len(client.inferences) == groups * rollouts
+        assert client.reports == []
+        assert library.snapshot() == before
+
+
+def test_a_snapshot_keeps_its_original_rollout_counts_inside_a_step(tmp_path: Path) -> None:
+    library = prepare_library(
+        seed_path=SEED, run_path=tmp_path / "library.json", groups_per_step=1, rollouts_per_group=2
+    )
+    with library.step():
+        parent = library.acquire_group("1:0", visible_timestep_exclusive=1, require_solution=True)
+        snapshot = library.snapshot()
+        original = json.dumps(snapshot, sort_keys=True)
+        library.submit_child("1:0", _entry(parent.id, "one"))
+        assert snapshot["groups"]["1:0"]["submitted"] == 0
+        library.submit_child("1:0", _entry(parent.id, "two"))
+        assert snapshot["puct_n"] == snapshot["puct_m"] == {}
+        assert json.dumps(snapshot, sort_keys=True) == original

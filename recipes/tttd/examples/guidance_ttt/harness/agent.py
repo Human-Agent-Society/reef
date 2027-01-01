@@ -173,6 +173,9 @@ class ReefGuidanceTTTHarness(SearchHarness):
                 groups_per_batch=self.groups_per_step,
                 score_direction=self.contract.score_direction,
             )
+        # A full grid of reports can start training immediately. Publish only after the archive save succeeds.
+        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(results))) as pool:
+            list(pool.map(self._report, results))
         return results
 
     def _prepare_group(self, group: int, archive_timestep: int) -> _GroupContext:
@@ -321,33 +324,9 @@ class ReefGuidanceTTTHarness(SearchHarness):
             },
         )
         child = self.library.submit_child(context.group_uid, entry)
-        comparison_set = f"tttd-step-{step}-group-{context.group}"
         score = float(verification.reward)
         if not math.isfinite(score):
             raise RuntimeError(f"verifier returned a non-finite reward: {score!r}")
-        self.client.report(
-            self.scenario,
-            {
-                "score": score,
-                "feedback": f"{verification.status}: {verification.message}",
-                "references": [agent_record_id],
-                "metadata": {
-                    "comparison_set": comparison_set,
-                    "algorithm": "ttt-discover",
-                    "step": step,
-                    "group": context.group,
-                    "rollout": rollout,
-                    "groups_per_step": self.groups_per_step,
-                    "rollouts_per_group": self.rollouts_per_group,
-                    "parent_id": context.parent.id,
-                    "search_value": verification.raw_score,
-                    "guidance_ttt": True,
-                    "prompt_mode": "summary_only",
-                    "archive_timestep": archive_timestep,
-                    "library_entry_id": entry.id,
-                },
-            },
-        )
         return GuidanceRolloutResult(
             step=step,
             group=context.group,
@@ -361,4 +340,30 @@ class ReefGuidanceTTTHarness(SearchHarness):
             entry_id=entry.id,
             child_node_id=None if child is None else child.id,
             guidance_finish_reason=guidance_finish_reason,
+        )
+
+    def _report(self, result: GuidanceRolloutResult) -> None:
+        verification = result.verification
+        self.client.report(
+            self.scenario,
+            {
+                "score": result.reward,
+                "feedback": f"{verification.status}: {verification.message}",
+                "references": [result.agent_record_id],
+                "metadata": {
+                    "comparison_set": f"tttd-step-{result.step}-group-{result.group}",
+                    "algorithm": "ttt-discover",
+                    "step": result.step,
+                    "group": result.group,
+                    "rollout": result.rollout,
+                    "groups_per_step": self.groups_per_step,
+                    "rollouts_per_group": self.rollouts_per_group,
+                    "parent_id": result.parent_node_id,
+                    "search_value": verification.raw_score,
+                    "guidance_ttt": True,
+                    "prompt_mode": "summary_only",
+                    "archive_timestep": result.step + 1,
+                    "library_entry_id": result.entry_id,
+                },
+            },
         )

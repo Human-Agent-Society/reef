@@ -5,6 +5,7 @@ import json
 import math
 import threading
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from fcntl import LOCK_EX, LOCK_UN, flock
 from pathlib import Path
 from typing import Any
@@ -811,13 +812,13 @@ class GuidanceLibrary:
         store = {
             "nodes": {node_id: node.to_dict() for node_id, node in self._nodes.items()},
             "entries": {entry_id: entry.to_dict() for entry_id, entry in self._entries.items()},
-            "groups": self._groups,
+            "groups": deepcopy(self._groups),
             "best_node_id": self._best_node_id,
             "config": config,
             "rollout_n": self.rollout_n,
             "puct_c": self.puct_c,
-            "puct_n": self._puct_n,
-            "puct_m": self._puct_m,
+            "puct_n": self._puct_n.copy(),
+            "puct_m": self._puct_m.copy(),
             "puct_T": self._puct_T,
         }
         if self.puct_q_mode != PUCT_Q_BLEND:
