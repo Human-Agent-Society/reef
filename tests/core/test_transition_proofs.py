@@ -1,7 +1,8 @@
 """SMT obligations for abstract transitions, paired with concrete tests in control, execution and storage.
 
-Integer counts have no upper bound in these models. A transition is atomic. These are proofs of the
-models, not of the Python interpreter, thread interleavings, a database implementation or real time.
+Integer counts have no upper bound in these models. A transition is atomic. A PR number identifies
+a conditional design and its companion tests in verification/README.md. The proof does not require
+that PR to be present in this checkout or establish that the implementation refines the model.
 """
 
 import pytest
@@ -355,31 +356,51 @@ def test_shared_node_is_charged_once_independent_of_eviction_order_or_paging():
 
 
 @pytest.mark.unit
-def test_unacknowledged_operation_never_reuses_a_durable_commit_number():
-    """One owner. A lost reply can hide one committed nontraining operation.
+def test_a_stale_append_conflicts_and_a_marked_outage_requires_recovery():
+    """One writer, at most one lost reply, and a distinct next operation.
 
-    A failed history read or reload must preserve uncertainty across any number
-    of attempts. A successful reload reconstructs the durable prefix.
+    Without a marker an activation can leave memory one behind the store. The checked append rejects
+    a different operation at that number. With #3583, CommitSequence.append marks a durable
+    nontraining operation before calling the store. A failed serialized reload leaves the marker set.
     """
     memory, durable = Ints("memory durable")
-    pending, available, persisted, reply = Bools("pending available persisted reply")
+    tracked, pending, available, persisted, reply = Bools("tracked pending available persisted reply")
     ready = Or(Not(pending), available)
     current = If(And(ready, pending), durable, memory)
-    accepted = And(ready, persisted)
-    end = If(accepted, durable + 1, durable)
-    visible = If(And(accepted, reply), current + 1, current)
-    uncertain = Or(Not(ready), And(ready, Not(And(persisted, reply))))
+    target = current + 1
+    conflict = And(ready, target <= durable)
+    accepted = And(ready, Not(conflict), persisted)
+    end = If(accepted, target, durable)
+    visible = If(And(accepted, reply), target, current)
+    uncertain = And(tracked, Not(And(accepted, reply)))
+
+    def valid(local, stored, marked):
+        return And(
+            local >= 0,
+            local <= stored,
+            stored <= local + 1,
+            Implies(marked, tracked),
+            Implies(And(tracked, local < stored), marked),
+        )
+
+    domain = valid(memory, durable, pending)
     prove(
-        [memory >= 0, durable >= memory, durable <= memory + 1, Implies(durable > memory, pending)],
-        Implies(ready, current + 1 == durable + 1),
+        [domain],
+        valid(visible, end, uncertain),
+        Implies(accepted, target == durable + 1),
+        Implies(conflict, And(visible == memory, end == durable)),
+        Implies(And(tracked, ready), target == durable + 1),
         Implies(Not(ready), And(visible == memory, end == durable, uncertain)),
-        And(visible <= end, end <= visible + 1, Implies(visible < end, uncertain)),
     )
+    # A committed activation with a lost reply and no marker leaves the next writer targeting that same slot.
+    witness = Solver()
+    witness.add(domain, Not(tracked), durable > memory)
+    assert witness.check(persisted, target == durable, conflict) == sat
 
 
 @pytest.mark.unit
 def test_upload_without_a_head_change_requires_only_the_final_publication_fence():
-    """Reader owns a continuous interval. The upload modifies no visible state.
+    """Publication fence in #3583. The reader owns a continuous interval. The upload modifies no visible state.
 
     A writer holds the publication lock from record append through sequence advance.
     A reader may inspect the three fields in any order inside its interval.
@@ -402,13 +423,15 @@ def test_upload_without_a_head_change_requires_only_the_final_publication_fence(
 
 
 @pytest.mark.unit
-def test_process_log_drain_partitions_this_start_and_decreases_the_snapshot_backlog():
-    """ProcessWorker.read_log and _Stack._drain_log under one reader lock on an append-only file.
+def test_process_log_drain_partitions_the_selected_prefix_and_decreases_the_snapshot_backlog():
+    """Absolute offsets at 6b3e27707. In #3557 ProcessWorker records the launch size before spawning.
 
-    The initial offset is zero. A successful nonempty read advances by the number of bytes copied.
-    The file may grow between RPCs, but the first observed end remains fixed for this drain.
+    Under the drain lock in #3557, the file may grow between reads but the initial backlog stays fixed.
+    Both protocols begin at offset zero. Only a launch-relative seek skips an existing prefix.
     """
-    start, offset, end, size, count, byte = Ints("start offset end size count byte")
+    launch, offset, end, size, count, byte = Ints("launch offset end size count byte")
+    relative = Bool("relative")
+    start = If(relative, launch, 0)
     position = start + offset
     available = size - position
     request = If(available > 65536, 65536, available)
@@ -417,19 +440,23 @@ def test_process_log_drain_partitions_this_start_and_decreases_the_snapshot_back
     copied = And(position <= byte, byte < position + count)
     prefix = And(start <= byte, byte < start + after)
     remaining = If(after < end, end - after, 0)
+    domain = [launch >= 0, launch <= size, offset >= 0, offset < end, start + end <= size, count > 0, count <= request]
     prove(
-        [start >= 0, offset >= 0, offset < end, start + end <= size, count > 0, count <= request],
+        domain,
         If(prior, 1, 0) + If(copied, 1, 0) == If(prefix, 1, 0),
-        Implies(byte < start, Not(copied)),
+        Implies(And(relative, byte < launch), Not(copied)),
         start + after <= size,
         And(remaining >= 0, remaining < end - offset),
         Implies(And(size == start + end, remaining == 0), start + after == size),
     )
+    witness = Solver()
+    witness.add(*domain, Not(relative), offset == 0, launch == 4, size == 8)
+    assert witness.check(byte < launch, copied) == sat
 
 
 @pytest.mark.unit
 def test_trial_sweep_never_overlaps_a_serving_peer_in_the_same_work_directory():
-    """One service_trial_sandboxes lease file, initially empty. Model successful flock operations only.
+    """The service_trial_sandboxes design in #3566. Model successful flock operations on one lease file.
 
     Release of an exclusive lock and acquisition of a shared lock are separate actions so another process
     can intervene. A replica enters service only after acquiring its own shared lock and stops before
@@ -445,6 +472,7 @@ def test_trial_sweep_never_overlaps_a_serving_peer_in_the_same_work_directory():
     def valid(readers, workers, sweeping):
         return And(workers >= 0, workers <= readers, Implies(sweeping, readers == 0))
 
+    prove([], valid(0, 0, False))
     prove(
         [
             valid(shared, serving, exclusive),
@@ -463,7 +491,7 @@ def test_trial_sweep_never_overlaps_a_serving_peer_in_the_same_work_directory():
 
 @pytest.mark.unit
 def test_retry_of_a_stopped_prefix_does_not_admit_its_missing_suffix():
-    """A retained cancelled item or the retry marker suffices until explicit resume."""
+    """Under #3581 a retained cancelled item or the retry marker suffices until explicit resume."""
     total, queued, cancelled, limit = Ints("total queued cancelled limit")
     resume = Bool("resume")
     missing = total - queued
@@ -508,12 +536,17 @@ def test_a_completed_submission_cannot_execute_twice_under_the_run_lock():
 
 @pytest.mark.unit
 def test_a_stop_crossing_the_decode_boundary_cannot_retract_visible_text():
-    """StopBuffer.feed before any complete match. Positions count decoded characters, with an exclusive end."""
-    decoded, longest, size, end = Ints("decoded longest size end")
-    before = [decoded >= 0, longest >= size, size >= 1, end > decoded, end >= size]
-    visible = If(decoded < longest, 0, decoded - longest + 1)
+    """StopBuffer.feed in #3563 before the first eligible match. Count decoded characters, end exclusive."""
+    prior, delta, longest, size, end = Ints("prior delta longest size end")
+    decoded = prior + delta
+    before = [prior >= 0, delta >= 0, longest >= size, size >= 1, end > decoded, end >= size]
+    hold = longest - 1
+    published = If(prior < hold, 0, prior - hold)
+    buffered = prior - published + delta
+    visible = published + If(buffered < hold, 0, buffered - hold)
     prove(
         before,
+        visible == If(decoded < hold, 0, decoded - hold),
         And(visible >= 0, visible <= decoded),
         decoded - visible <= longest - 1,
         visible <= end - size,
@@ -526,11 +559,31 @@ def test_a_stop_crossing_the_decode_boundary_cannot_retract_visible_text():
 
 
 @pytest.mark.unit
-def test_a_responses_release_preserves_exactly_the_unpublished_indices():
-    """ResponsesCall.event_frames inserts at most one new index, then drains one position at a time.
+def test_responses_frame_numbers_follow_emission_order_independent_of_output_indices():
+    """ResponsesCall.event_frames at 6b3e27707 emits one frame immediately and increments event_count.
 
-    Start with no received or pending indices and frontier zero. The probe is arbitrary. A drain step
-    with no new insertion models another iteration of the while loop.
+    In #3338 numbered_frame does the same per emitted frame. A number describes emission order only.
+    """
+    count, probe, index = Ints("count probe index")
+    indices = Array("indices", IntSort(), IntSort())
+    numbered = Store(indices, count, index)
+    after = count + 1
+    prove(
+        [count >= 0, probe >= 0, index >= 0],
+        Implies(probe < count, numbered[probe] == indices[probe]),
+        Implies(And(probe >= count, probe < after), And(probe == count, numbered[probe] == index)),
+    )
+    # Immediate emission can number the second output before the first.
+    witness = Solver()
+    assert witness.check(count == 1, indices[0] == 1, index == 0, numbered[0] > numbered[1]) == sat
+
+
+@pytest.mark.unit
+def test_buffering_finished_responses_items_preserves_exactly_the_unpublished_indices():
+    """The response.output_item.done branch of ResponsesCall.event_frames in #3338.
+
+    pending represents finished and frontier represents next_output. Received is the history of
+    accepted indices. Start empty at zero. After insertion each loop iteration drains one index.
     """
     frontier, incoming, probe = Ints("frontier incoming probe")
     adding = Bool("adding")
@@ -565,7 +618,7 @@ def test_a_responses_release_preserves_exactly_the_unpublished_indices():
 
 @pytest.mark.unit
 def test_reusing_the_first_copy_bounds_automatic_paths_by_twice_the_number_of_lengths():
-    """A root has depth one and one distinct request length. Each edge preserves or increases length.
+    """Oldest-copy selection proposed in #3567. The root has depth one and one distinct request length.
 
     Equal-length edges retry exactly the same request. The first copy cannot itself be a retry.
     The bound excludes explicit parent declarations and pre-existing chains.
@@ -580,7 +633,7 @@ def test_reusing_the_first_copy_bounds_automatic_paths_by_twice_the_number_of_le
         depth + 1 <= 2 * next_levels - If(retry, 0, 1),
         Implies(retry, depth + 1 <= 2 * levels),
     )
-    # The old newest-copy rule allows a third node with only one request length.
+    # Newest-copy selection at 6b3e27707 allows a third node with only one request length.
     witness = Solver()
     witness.add(*valid)
     assert witness.check(copied, retry, levels == 1, depth + 1 > 2 * next_levels) == sat
@@ -588,11 +641,11 @@ def test_reusing_the_first_copy_bounds_automatic_paths_by_twice_the_number_of_le
 
 @pytest.mark.unit
 def test_keyed_evaluation_admission_survives_every_interruption_before_acknowledgement():
-    """One eligible publication with a retained start key, stable revision and no deletion.
+    """SQL journal and AutomaticEvaluations.deliver in #3584. Exclude in-memory notifications.
 
-    SQL atomically creates the pending document. Admission may get ahead of
-    acknowledgement. A crash preserves only committed writes. Apply this step
-    repeatedly for lost replies, duplicate wakeups or unavailable reads.
+    One eligible publication, a retained key, stable settings and revision, and no deletion.
+    Commit atomically creates the pending document. Admission can precede acknowledgement.
+    A crash preserves only committed writes. The invariant allows a pending, already admitted start.
     """
     starts = Int("starts")
     published, pending, commit, available, accepted, reply, ack = Bools(
@@ -622,7 +675,7 @@ def test_keyed_evaluation_admission_survives_every_interruption_before_acknowled
 
 @pytest.mark.unit
 def test_checkout_retirement_cannot_remove_the_tree_under_a_reader():
-    """Successful acquisitions are ordered on the same marker until its unlink.
+    """POSIX pin_checkout and retire_checkout in #3585. Successful locks share a marker until unlink.
 
     A waiter can have opened the old inode before it was unlinked. A subsequent
     checkout can be pinned on a new inode while that waiter owns the old lock.
