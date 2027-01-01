@@ -93,7 +93,9 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
         self.uses = uses
         self.ttl_seconds = ttl_seconds
         self.writers = writers
-        self.open_job_keys: ContextVar[frozenset[str]] = ContextVar("open_job_keys", default=frozenset())
+        self.sweep_protection: ContextVar[tuple[float, frozenset[str]]] = ContextVar(
+            "sweep_protection", default=(float("inf"), frozenset())
+        )
 
     def write(self, data: JobData) -> JobDataRef:
         """The reference of the job data directory of ``data``. The directory is written only when the store does
@@ -182,18 +184,16 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
         )
 
     @contextmanager
-    def hold_open_jobs(self, references: Iterable[Mapping[str, Any]]) -> Iterator[None]:
-        """Renew open jobs and keep their keys for this sweep, even if renewal takes longer than the TTL."""
-        keys = set()
-        for reference in references:
-            opened = self.open(reference)
-            # A newer writer may enqueue a physical directory key distinct from the canonical sample key.
-            keys.add(reference.get("directory_key", opened.key))
-        token = self.open_job_keys.set(self.open_job_keys.get() | keys)
+    def hold_open_jobs(self, references: Iterable[Mapping[str, Any]], *, started_at: float) -> Iterator[None]:
+        """Protect the queue snapshot and uses since its start, even when renewal takes longer than the TTL."""
+        keys = frozenset(self.open(reference).directory_key for reference in references)
+        earlier, protected = self.sweep_protection.get()
+        cutoff = min(earlier, started_at - self.ttl_seconds)
+        token = self.sweep_protection.set((cutoff, protected | keys))
         try:
             yield
         finally:
-            self.open_job_keys.reset(token)
+            self.sweep_protection.reset(token)
 
     def delete_unused(self, time: float) -> int:
         """Delete each directory whose last use is before ``time``, with its use record. Return how many went.
@@ -202,12 +202,14 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
         does not stop the deletes of the other directories, nor the other work of ``DataStore.maintain``.
         """
         deleted = 0
-        protected = self.open_job_keys.get()
-        for key in self.uses.unused_since(time):
+        # Selection and the transactional recheck must use the same bound.
+        earliest, protected = self.sweep_protection.get()
+        cutoff = min(earliest, time)
+        for key in self.uses.unused_since(cutoff):
             if key in protected:
                 continue
             try:
-                deleted += self.uses.delete_expired(key, time, self.directories)
+                deleted += self.uses.delete_expired(key, cutoff, self.directories)
             except OSError:
                 logger.warning(
                     "could not delete the job data directory %s; the next cleanup tries again", key, exc_info=True

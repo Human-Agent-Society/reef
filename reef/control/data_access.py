@@ -1,5 +1,6 @@
 """Stores and policy shared by the data operations of a deployment."""
 
+import time
 from dataclasses import dataclass
 
 from reef.core.errors import ServiceUnavailableError
@@ -50,9 +51,11 @@ def maintain_training_data(store: DataStore, queue: WorkQueue) -> None:
     Reading the queue first also protects jobs on the first sweep after a long shutdown. A failed read prevents
     this sweep from deleting data it could not check. Several jobs can share a directory.
     """
+    # A directory published after this point may be missing from the queue snapshot.
+    started_at = time.time()
     jobs = queue.items(JOBS_QUEUE, states=OPEN_STATES)
     references = [JOB_KIND_CONTRACT.payload_of(item).data for item in jobs]
     # The canonical sample key can refer to more than one on-disk ordering.
     unique = {str(data["uri"]): data for data in references}
-    with store.job_directories.hold_open_jobs(unique.values()):
+    with store.job_directories.hold_open_jobs(unique.values(), started_at=started_at):
         store.maintain()

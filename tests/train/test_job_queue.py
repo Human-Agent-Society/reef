@@ -1904,3 +1904,56 @@ def test_discard_ended_content_filters_final_states_without_payloads(tmp_path, m
     now = time.time()
     assert discard_ended_content(queue, backends, ended_before=now, give_up_before=now) == ()
     assert calls == [((JOBS_QUEUE,), {"states": FINAL_STATES, "payload": False})]
+
+
+@pytest.mark.unit
+@settings(max_examples=6, deadline=None)
+@given(delay=st.integers(3, 10000), during_queue_read=st.booleans())
+@example(delay=3, during_queue_read=True)
+@example(delay=3, during_queue_read=False)
+def test_a_job_queued_after_the_snapshot_survives_a_long_sweep(delay, during_queue_read):
+    with (
+        TemporaryDirectory() as root,
+        closing(memory_coordination()) as coordination,
+        closing(LocalTaskFileStore()) as files,
+        closing(SQLiteDataStore(Path(root), files, job_directory_ttl_seconds=2)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        clock = time.time()
+        patch.setattr(time, "time", lambda: clock)
+        queue = coordination.work_queue
+        sample = policy_trajectory("s-j", (1, 2, 3), (1, 1), (-0.1, -0.2), 1.0, artifact_id="v1")
+
+        def submit(name, count):
+            data = store.job_directories.write(JobData(name, (sample,) * count))
+            payload = JobPayload.of(replace(job(name), data=data))
+            queue.append(NewWork(JOBS_QUEUE, name, "s", job_kind("steps"), payload.to_json()))
+            return data.path
+
+        original = submit("original", 1)
+        stale = store.job_directories.write(JobData("stale", (sample,) * 3)).path
+        clock += delay
+        arrivals = []
+        owner, method = (queue, "items") if during_queue_read else (store.job_directories, "open")
+        operation = getattr(owner, method)
+
+        def slow_snapshot_or_renewal(*args, **kwargs):
+            nonlocal clock
+            result = operation(*args, **kwargs)
+            if not arrivals:
+                clock += 1
+                arrivals.append(submit("late", 2))
+                clock += delay
+            return result
+
+        patch.setattr(owner, method, slow_snapshot_or_renewal)
+        maintain_training_data(store, queue)
+        assert queue.read(JOBS_QUEUE, "late").state == "queued"
+        assert arrivals[0].is_dir()
+        assert original.is_dir()
+        assert not stale.exists()
+        queue.cancel(JOBS_QUEUE, "late", "stopped")
+        clock += delay
+        maintain_training_data(store, queue)
+        assert not arrivals[0].exists()
+        assert original.is_dir()

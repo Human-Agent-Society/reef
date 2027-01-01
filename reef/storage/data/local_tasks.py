@@ -359,7 +359,9 @@ class LocalTaskFileStore(TaskFileStore):
             self.directory = Path(self.temporary.name)
         else:
             self.temporary = None
-            self.directory = Path(directory)
+            # The operator may point the root at a mounted volume through a symlink.
+            # Resolve only that trusted path. Locks on digest directories still refuse links.
+            self.directory = Path(directory).resolve()
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, directory: Path) -> Self:

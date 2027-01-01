@@ -466,3 +466,36 @@ def test_registering_preexisting_files_flushes_the_marker_and_partition(tmp_path
         monkeypatch.setattr(os, "fsync", observe)
         assert files.write("data/acme", source) == digest
         assert flushed.index(marker.stat().st_ino) < flushed.index(root.stat().st_ino)
+
+
+@pytest.mark.unit
+@settings(deadline=None)
+@given(relative=st.booleans(), depth=st.integers(1, 3))
+@example(relative=True, depth=1)
+def test_only_the_configured_task_file_root_can_be_a_link_when_locking(relative, depth):
+    with TemporaryDirectory() as folder:
+        base = Path(folder)
+        source = base / "outside" / "task"
+        source.mkdir(parents=True)
+        mounted = base / "mounted"
+        mounted.mkdir()
+        root = mounted
+        for index in range(depth):
+            link = base / f"files-{index}"
+            link.symlink_to(root.name if relative else root, target_is_directory=True)
+            root = link
+        with closing(LocalTaskFileStore(root)) as files:
+            partition = "data/acme"
+            digest = files.write(partition, source)
+            path = files.path(partition, digest)
+            assert path.is_relative_to(mounted.resolve())
+            # A digest-shaped link below the configured root is never a task directory.
+            linked = path.parent.parent / ("0" * 64)
+            linked.symlink_to(source.parent, target_is_directory=True)
+            assert files.digests() == ((partition, digest),)
+            with pytest.raises(OSError), files.hold(linked / source.name):
+                pytest.fail("held a linked digest directory")
+            with files.hold(path):
+                assert files.reclaim_unused(lambda _: set(), now=100, ttl=0) == 0
+            assert files.reclaim_unused(lambda _: set(), now=101, ttl=0) == 1
+            assert linked.is_symlink() and source.is_dir()
