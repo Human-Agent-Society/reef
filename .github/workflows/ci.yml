@@ -26,7 +26,8 @@ env:
   UV_INSTALL_DIR: ${{ github.workspace }}/.ci-uv
 
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
+  # After a merge, a PR label or edit can carry the base branch ref. Only cancel runs of that PR.
+  group: "${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number || github.ref) || github.ref }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
