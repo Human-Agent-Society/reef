@@ -5,7 +5,25 @@ models, not of the Python interpreter, thread interleavings, a database implemen
 """
 
 import pytest
-from z3 import And, Array, Bool, Bools, If, Implies, Int, Ints, IntSort, Not, Or, Reals, Solver, Store, sat, unsat
+from z3 import (
+    And,
+    Array,
+    Bool,
+    Bools,
+    BoolSort,
+    If,
+    Implies,
+    Int,
+    Ints,
+    IntSort,
+    Not,
+    Or,
+    Reals,
+    Solver,
+    Store,
+    sat,
+    unsat,
+)
 
 from reef.core.work.queue import MAX_LOG_LINES
 from reef.execution.work_logs import MAX_FLUSH_RETRIES
@@ -334,3 +352,297 @@ def test_shared_node_is_charged_once_independent_of_eviction_order_or_paging():
         Implies(first + second < refs, forward == 0),
         Implies(first + second == refs, forward == size),
     )
+
+
+@pytest.mark.unit
+def test_unacknowledged_operation_never_reuses_a_durable_commit_number():
+    """One owner. A lost reply can hide one committed nontraining operation.
+
+    A failed history read or reload must preserve uncertainty across any number
+    of attempts. A successful reload reconstructs the durable prefix.
+    """
+    memory, durable = Ints("memory durable")
+    pending, available, persisted, reply = Bools("pending available persisted reply")
+    ready = Or(Not(pending), available)
+    current = If(And(ready, pending), durable, memory)
+    accepted = And(ready, persisted)
+    end = If(accepted, durable + 1, durable)
+    visible = If(And(accepted, reply), current + 1, current)
+    uncertain = Or(Not(ready), And(ready, Not(And(persisted, reply))))
+    prove(
+        [memory >= 0, durable >= memory, durable <= memory + 1, Implies(durable > memory, pending)],
+        Implies(ready, current + 1 == durable + 1),
+        Implies(Not(ready), And(visible == memory, end == durable, uncertain)),
+        And(visible <= end, end <= visible + 1, Implies(visible < end, uncertain)),
+    )
+
+
+@pytest.mark.unit
+def test_upload_without_a_head_change_requires_only_the_final_publication_fence():
+    """Reader owns a continuous interval. The upload modifies no visible state.
+
+    A writer holds the publication lock from record append through sequence advance.
+    A reader may inspect the three fields in any order inside its interval.
+    """
+    upload, append, move, advance = Reals("upload append move advance")
+    start, end, log_read, head_read, number_read = Reals("start end log_read head_read number_read")
+    times = [upload < append, append <= move, move <= advance]
+    reads = [And(start <= read, read <= end) for read in (log_read, head_read, number_read)]
+    exclusion = Or(end < append, start > advance)
+    prove(
+        [*times, *reads, exclusion],
+        (log_read >= append) == (head_read >= move),
+        (head_read >= move) == (number_read >= advance),
+    )
+    # A read can finish during staging. Without the fence a mixed read exists.
+    witness = Solver()
+    witness.add(*times, *reads)
+    assert witness.check(start > upload, end < append, exclusion) == sat
+    assert witness.check(log_read >= append, number_read < advance) == sat
+
+
+@pytest.mark.unit
+def test_process_log_drain_partitions_this_start_and_decreases_the_snapshot_backlog():
+    """ProcessWorker.read_log and _Stack._drain_log under one reader lock on an append-only file.
+
+    The initial offset is zero. A successful nonempty read advances by the number of bytes copied.
+    The file may grow between RPCs, but the first observed end remains fixed for this drain.
+    """
+    start, offset, end, size, count, byte = Ints("start offset end size count byte")
+    position = start + offset
+    available = size - position
+    request = If(available > 65536, 65536, available)
+    after = offset + count
+    prior = And(start <= byte, byte < position)
+    copied = And(position <= byte, byte < position + count)
+    prefix = And(start <= byte, byte < start + after)
+    remaining = If(after < end, end - after, 0)
+    prove(
+        [start >= 0, offset >= 0, offset < end, start + end <= size, count > 0, count <= request],
+        If(prior, 1, 0) + If(copied, 1, 0) == If(prefix, 1, 0),
+        Implies(byte < start, Not(copied)),
+        start + after <= size,
+        And(remaining >= 0, remaining < end - offset),
+        Implies(And(size == start + end, remaining == 0), start + after == size),
+    )
+
+
+@pytest.mark.unit
+def test_trial_sweep_never_overlaps_a_serving_peer_in_the_same_work_directory():
+    """One service_trial_sandboxes lease file, initially empty. Model successful flock operations only.
+
+    Release of an exclusive lock and acquisition of a shared lock are separate actions so another process
+    can intervene. A replica enters service only after acquiring its own shared lock and stops before
+    releasing it. A startup sweep runs entirely inside an exclusive interval.
+    """
+    shared, serving = Ints("shared serving")
+    exclusive = Bool("exclusive")
+    begin, finish, acquire, enter, leave, release = Bools("begin finish acquire enter leave release")
+    next_exclusive = Or(begin, And(exclusive, Not(finish)))
+    next_shared = shared + If(acquire, 1, 0) - If(release, 1, 0)
+    next_serving = serving + If(enter, 1, 0) - If(leave, 1, 0)
+
+    def valid(readers, workers, sweeping):
+        return And(workers >= 0, workers <= readers, Implies(sweeping, readers == 0))
+
+    prove(
+        [
+            valid(shared, serving, exclusive),
+            sum(If(op, 1, 0) for op in (begin, finish, acquire, enter, leave, release)) == 1,
+            Implies(begin, And(Not(exclusive), shared == 0)),
+            Implies(finish, exclusive),
+            Implies(acquire, Not(exclusive)),
+            Implies(Or(enter, release), shared > serving),
+            Implies(leave, serving > 0),
+        ],
+        valid(next_shared, next_serving, next_exclusive),
+        Implies(Or(exclusive, next_exclusive), And(serving == 0, next_serving == 0)),
+        Implies(serving > 0, Not(begin)),
+    )
+
+
+@pytest.mark.unit
+def test_retry_of_a_stopped_prefix_does_not_admit_its_missing_suffix():
+    """A retained cancelled item or the retry marker suffices until explicit resume."""
+    total, queued, cancelled, limit = Ints("total queued cancelled limit")
+    resume = Bool("resume")
+    missing = total - queued
+    remaining_cancelled = If(resume, 0, cancelled)
+    mark = If(And(Not(resume), cancelled == 0), missing, 0)
+    held = Or(remaining_cancelled > 0, mark > 0)
+    offered = If(held, 0, If(missing < limit, missing, limit))
+    domain = [queued > 0, total > queued, cancelled >= 0, cancelled <= queued, limit > 0]
+    prove(
+        domain,
+        Implies(Not(resume), offered == 0),
+        Implies(resume, And(offered > 0, offered <= limit, queued + offered <= total)),
+    )
+    # Previously a cancel between rollouts left no item to hold the suffix.
+    witness = Solver()
+    witness.add(*domain, Not(resume), cancelled == 0)
+    assert witness.check(remaining_cancelled == 0, missing > 0) == sat
+
+
+@pytest.mark.unit
+def test_a_completed_submission_cannot_execute_twice_under_the_run_lock():
+    """One directory and identity, serial claims, durable result before releasing the lock.
+
+    A crash between execution and durable result publication is outside this claim.
+    """
+    count, original, mtime, stamp, rewritten = Ints("count original mtime stamp rewritten")
+    published, adopted, claimed, eligible, dated = Bools("published adopted claimed eligible dated")
+    execute = And(claimed, eligible, Not(published))
+    runs = count + If(execute, 1, 0)
+    result = Or(published, execute)
+    prior = If(dated, stamp, mtime)
+    after_stamp = If(adopted, prior, stamp)
+    after_mtime = If(adopted, rewritten, mtime)
+    after_time = If(Or(adopted, dated), after_stamp, after_mtime)
+    prove(
+        [count >= 0, count <= 1, published == (count == 1), original == prior],
+        And(runs >= 0, runs <= 1, result == (runs == 1)),
+        Implies(published, runs == count),
+        after_time == original,
+    )
+
+
+@pytest.mark.unit
+def test_a_stop_crossing_the_decode_boundary_cannot_retract_visible_text():
+    """StopBuffer.feed before any complete match. Positions count decoded characters, with an exclusive end."""
+    decoded, longest, size, end = Ints("decoded longest size end")
+    before = [decoded >= 0, longest >= size, size >= 1, end > decoded, end >= size]
+    visible = If(decoded < longest, 0, decoded - longest + 1)
+    prove(
+        before,
+        And(visible >= 0, visible <= decoded),
+        decoded - visible <= longest - 1,
+        visible <= end - size,
+        Implies(And(decoded >= longest, size == longest, end == decoded + 1), visible == end - size),
+    )
+    # Withholding even one fewer character can reveal a future stop.
+    witness = Solver()
+    witness.add(*before)
+    assert witness.check(visible < decoded, visible + 1 > end - size) == sat
+
+
+@pytest.mark.unit
+def test_a_responses_release_preserves_exactly_the_unpublished_indices():
+    """ResponsesCall.event_frames inserts at most one new index, then drains one position at a time.
+
+    Start with no received or pending indices and frontier zero. The probe is arbitrary. A drain step
+    with no new insertion models another iteration of the while loop.
+    """
+    frontier, incoming, probe = Ints("frontier incoming probe")
+    adding = Bool("adding")
+    received = Array("received", IntSort(), BoolSort())
+    pending = Array("pending", IntSort(), BoolSort())
+    seen = If(adding, Store(received, incoming, True), received)
+    queued = If(adding, Store(pending, incoming, True), pending)
+    release = queued[frontier]
+    after = frontier + If(release, 1, 0)
+    waiting = If(release, Store(queued, frontier, False), queued)
+
+    def accounted(index):
+        return And(
+            Implies(index < frontier, received[index]),
+            pending[index] == And(received[index], index >= frontier),
+        )
+
+    prove(
+        [
+            frontier >= 0,
+            probe >= 0,
+            accounted(probe),
+            accounted(frontier),
+            Implies(adding, And(incoming >= frontier, Not(pending[incoming]))),
+        ],
+        Implies(probe < after, seen[probe]),
+        waiting[probe] == And(seen[probe], probe >= after),
+        Implies(And(probe >= frontier, probe < after), And(probe == frontier, queued[probe])),
+        Implies(Not(release), Not(seen[frontier])),
+    )
+
+
+@pytest.mark.unit
+def test_reusing_the_first_copy_bounds_automatic_paths_by_twice_the_number_of_lengths():
+    """A root has depth one and one distinct request length. Each edge preserves or increases length.
+
+    Equal-length edges retry exactly the same request. The first copy cannot itself be a retry.
+    The bound excludes explicit parent declarations and pre-existing chains.
+    """
+    levels, depth = Ints("levels depth")
+    copied, retry = Bools("copied retry")
+    # Reserve one slot for a retry after every first copy.
+    valid = [levels >= 1, depth >= 1, depth <= 2 * levels - If(copied, 0, 1)]
+    next_levels = levels + If(retry, 0, 1)
+    prove(
+        [*valid, Implies(retry, Not(copied))],
+        depth + 1 <= 2 * next_levels - If(retry, 0, 1),
+        Implies(retry, depth + 1 <= 2 * levels),
+    )
+    # The old newest-copy rule allows a third node with only one request length.
+    witness = Solver()
+    witness.add(*valid)
+    assert witness.check(copied, retry, levels == 1, depth + 1 > 2 * next_levels) == sat
+
+
+@pytest.mark.unit
+def test_keyed_evaluation_admission_survives_every_interruption_before_acknowledgement():
+    """One eligible publication with a retained start key, stable revision and no deletion.
+
+    SQL atomically creates the pending document. Admission may get ahead of
+    acknowledgement. A crash preserves only committed writes. Apply this step
+    repeatedly for lost replies, duplicate wakeups or unavailable reads.
+    """
+    starts = Int("starts")
+    published, pending, commit, available, accepted, reply, ack = Bools(
+        "published pending commit available accepted reply ack"
+    )
+
+    def valid(recorded, waiting, count):
+        return And(count >= 0, count <= 1, recorded == Or(waiting, count == 1))
+
+    recorded = Or(published, commit)
+    waiting = Or(pending, And(commit, Not(published)))
+    admitted = And(waiting, available, accepted)
+    count = If(And(admitted, starts == 0), starts + 1, starts)
+    remaining = And(waiting, Not(And(admitted, reply, ack)))
+    prove([], valid(False, False, 0))
+    prove(
+        [valid(published, pending, starts)],
+        valid(recorded, remaining, count),
+        Implies(And(recorded, Not(remaining)), count == 1),
+        Implies(And(recorded, available, accepted, reply, ack), And(count == 1, Not(remaining))),
+    )
+    # Volatile notification loses a start. Unkeyed replay duplicates an accepted start.
+    witness = Solver()
+    assert witness.check(commit, Not(published), Not(valid(recorded, False, 0))) == sat
+    assert witness.check(valid(published, pending, starts), admitted, starts + 1 > 1) == sat
+
+
+@pytest.mark.unit
+def test_checkout_retirement_cannot_remove_the_tree_under_a_reader():
+    """Successful acquisitions are ordered on the same marker until its unlink.
+
+    A waiter can have opened the old inode before it was unlinked. A subsequent
+    checkout can be pinned on a new inode while that waiter owns the old lock.
+    Both paths validate their locked inode against the current marker.
+    """
+    opened, linked = Ints("opened linked")
+    lock, check, rename, unlock = Reals("lock check rename unlock")
+    acquired, verified, read, release = Reals("acquired verified read release")
+    intervals = [
+        lock <= check,
+        check <= rename,
+        rename <= unlock,
+        acquired <= verified,
+        verified <= read,
+        read <= release,
+        Implies(opened == linked, Or(unlock < acquired, release < lock)),
+    ]
+    # The reader checked the tree before retirement and relies on the name through read.
+    prove([*intervals, opened == linked, verified < rename], read < rename)
+    # Without the recheck a stale exclusive lock can rename a newly pinned checkout.
+    witness = Solver()
+    witness.add(*intervals, opened != linked)
+    assert witness.check(verified < rename, rename < read) == sat
