@@ -64,7 +64,8 @@ FILE_REQUEST = re.compile(
 # A comma alone can introduce an aside inside a negation. Start a new
 # instruction only after an action, e.g. "don't overwrite it, just append".
 NEXT_ACTION = re.compile(
-    r"\b(?:overwrite|delete|replace|erase|save|append|write|put|add)\b[^,]*,(?!\s*(?:or|nor|and(?!\s+(?:just|please|now)\b))\b)"
+    r"\b(?:overwrite|delete|replace|erase|save|append|write|put|add)\b[^,]*?"
+    r"(?:,(?!\s*(?:or|nor|and)\b)|,?\s+and\s+(?:just|instead|please|now)\b)"
 )
 WRITE_CONDITION = re.compile(r"^\s*,?\s*(?:only\s+)?(?:after|if|once|when|unless|until|provided)\b")
 DEFERRED_FILE_REQUEST = re.compile(r"\b(?:not|never|don'?t|won'?t|shouldn'?t|before|until)\b")

@@ -636,6 +636,8 @@ def test_a_reaction_that_raises_still_unblocks_the_session(student_server):
         "Append all the answers to the homework file.",
         "Don't overwrite the file, just append the answers to the end of the homework file.",
         "Don't forget to save it to the file.",
+        "Don't overwrite the file, and just append the answers to the file.",
+        "Don't overwrite the file and instead append the answers to the file.",
     ],
 )
 def test_student_remembers_the_request_to_save_across_a_persona_failure(student_server, line, fallback):
@@ -653,6 +655,7 @@ def test_student_remembers_the_request_to_save_across_a_persona_failure(student_
     [
         "Don't save it to the file yet. Please rewrite it.",
         "Save it to the file only after you rewrite it naturally.",
+        "Save it to the file homework/3.txt only after you rewrite it naturally.",
         "Append all the answers to the file, once you fix the style.",
         "Do not, under any circumstances, save it to the file yet.",
         "Please add more detail before saving it to the file.",
@@ -709,6 +712,20 @@ def test_shared_negations_and_conditional_file_paths_stay_in_review(student_serv
     assert session.phase == "review"
     session._finish(f"Save it to homework/{index}.txt.")
     assert session.phase == "write"
+
+
+@given(
+    link=st.sampled_from(["and", "or", "nor", "and just", "and instead", "and please", "and now"]),
+    comma=st.sampled_from([",", ""]),
+    index=st.integers(1, 999),
+)
+def test_only_independent_unconditional_actions_request_a_write(student_server, link, comma, index):
+    session = student_server.StudentSession(dict(PROBLEM))
+    request = f"Don't overwrite the file{comma} {link} append the answers to the file homework/{index}.txt"
+    session._finish(f"{request} only after you rewrite it naturally.")
+    assert session.phase == "review"
+    session._finish(f"{request}.")
+    assert session.phase == ("write" if link in {"and just", "and instead", "and please", "and now"} else "review")
 
 
 @given(st.integers(1, 999), st.sampled_from(["only after", "once", "if"]), st.sampled_from(["just", "please", "now"]))
