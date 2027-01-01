@@ -24,10 +24,11 @@ import os
 import subprocess
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 
+import psutil
 import pytest
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
@@ -410,34 +411,38 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
     assert not list(control_directory.rglob("checkpoints"))
 
 
-def scenario_files(directory: Path, scenario: str, commits: tuple[str, ...] = ()) -> list[str]:
+def scenario_files(directory: Path, scenario: str, commits: tuple[str, ...] = ()) -> list[Path]:
     """The scenario's files, including its clone and cached commits, outside archived directories."""
     encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
     names = {scenario, encoded, *commits}
     return sorted(
-        str(path.relative_to(directory))
+        path
         for path in directory.rglob("*")
         if "archived" not in path.relative_to(directory).parts and any(name in path.name for name in names)
     )
 
 
 def wait_for_removal(root: Path, scenario: str, services: tuple[str, ...]) -> tuple[str, ...]:
-    # The sweep has archived the scenario. All services share its immutable history, but each
-    # has a different directory to clean up, so only the filesystem scan needs polling.
+    # Only the service directories change while polling. The archived history is shared and immutable.
     encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
     refs = f"--glob=refs/reef/archived/{encoded}/*"
-    commits = tuple(
-        subprocess.check_output(["git", "--git-dir", root / "artifacts.git", "rev-list", refs], text=True).split()
-    )
+    history = subprocess.check_output(["git", "--git-dir", root / "artifacts.git", "rev-list", refs], text=True)
+    commits = tuple(history.split())
     assert commits, "no archived commits to check for cached copies"
+    remaining: list[Path] = []
 
-    def remaining() -> dict[str, list[str]]:
-        return {service: scenario_files(root / service, scenario, commits) for service in services}
+    def removed() -> bool:
+        remaining[:] = [path for service in services for path in scenario_files(root / service, scenario, commits)]
+        return not remaining
 
-    if not became_true(
-        lambda: not any(remaining().values()), timeout_seconds=WAIT_SECONDS, interval_seconds=POLL_SECONDS
-    ):
-        raise AssertionError(f"a service kept a file of the deleted scenario: {remaining()}")
+    if not became_true(removed, timeout_seconds=WAIT_SECONDS, interval_seconds=POLL_SECONDS):
+        error = AssertionError(f"deleted scenario files still present: {remaining}")
+        with suppress(OSError, psutil.Error):
+            opened = [Path(file.path) for file in psutil.Process().open_files()]
+            for path in remaining:
+                if path.parent.name == ".checkouts":
+                    error.add_note(f"{path}: {path.stat().st_size} bytes, {opened.count(path)} local handles")
+        raise error
     return commits
 
 
