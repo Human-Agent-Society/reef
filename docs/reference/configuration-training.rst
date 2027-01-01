@@ -70,6 +70,15 @@ Slime's native flags go in two places, without the leading ``--``:
 A malformed deployment option fails startup. A job whose options Slime cannot parse fails its check, before its
 driver starts. A worker-specific error fails the job.
 
+Reef warns at submission when a known option belongs to another job kind. These settings still pass
+through to Slime during the transition. Remove them before a future release refuses them.
+
+- For trajectories, remove ``over-sampling-batch-size``, ``rollout-top-k``, ``rollout-max-response-len``
+  and ``rollout-max-context-len``. They control generation. Temperature and top-p can affect training
+  on existing samples.
+- For file datasets and Harbor tasks, remove ``critic-lr``, ``critic-steps-per-actor`` and
+  ``num-critic-only-steps``. These jobs train only an actor. The task-specific checks below still apply.
+
 The options that most deployments set:
 
 .. list-table::
@@ -177,7 +186,7 @@ dynamic filtering, oversampling or a custom rollout function.
 
 For file datasets, ``best_reward`` ranks checkpoints by ``rollout/trained_reward``. Each distinct
 rollout with at least one planned token with loss contributes once, even when its segments span
-several ranks. Removed, fully masked and omitted samples cannot change the score. The metric
+several ranks. Removed and fully masked samples cannot change the score. The metric
 ``rollout/trained_rollouts`` counts these outcomes. Slime's ``rollout/raw_reward`` remains the
 whole-batch diagnostic. If a save is interrupted, the driver restores the diagnostic and the trained
 score separately. Older journals keep their single reported reward. Workers predating the trained
@@ -199,6 +208,24 @@ With ``--override-opt-param-scheduler``, a local optimizer resume uses the new s
 sample count. If an older checkpoint lacks that count, an optimizer resume keeps the position Megatron loads.
 A weights-only resume from such a checkpoint estimates the count from the rollout size. These older checkpoints
 cannot export exact progress. Start a new input plan at zero if you cannot verify the original progress.
+
+Rollout limits in the training image
+-----------------------------------
+
+Rebuild the Slime training image and restart its serving session to apply these limits.
+
+- Slime's synchronous loop can draw up to ten times the larger of ``rollout-batch-size`` and
+  ``over-sampling-batch-size`` prompt groups per rollout. This leaves room for rejected groups and
+  always allows the configured initial draw. If a filter still cannot fill the batch, the job fails
+  before training. Check the filter acceptance rate and the dataset before restarting.
+- The built-in HTTP client allows 30 minutes per generation POST, including connection waits and retries.
+  It makes at most three attempts and retries only connection setup and pool acquisition failures.
+  A read failure, an HTTP error or a failed distributed request may follow generation, so Slime
+  propagates the error without sending the prompt again. Custom generators supply their own limits.
+- For custom rollout functions the workers compare the samples converted for training with the
+  samples assigned to optimizer steps across all data-parallel ranks. A mismatch fails the rollout
+  before training. Return complete steps for ``global-batch-size``. The ``rollout/dropped_samples``
+  metric remains zero on successful rollouts.
 
 What a job of trajectories trains
 ---------------------------------
@@ -438,8 +465,6 @@ Batches and iterations
 - With Slime's built-in rollout function, ``global-batch-size`` must divide
   ``rollout-batch-size * n-samples-per-prompt``, or the job's check fails. Otherwise Slime would drop the samples after the
   last full optimizer step.
-- With another rollout function, the workers report the dropped samples as the ``rollout/dropped_samples`` metric,
-  and warn when the count is not zero.
 - Each job runs ``ceil(tasks / rollout-batch-size)`` rollout iterations. The last batch repeats tasks to fill it.
   ``save_interval`` counts iterations.
 - If an iteration has no trainable group, the job fails with its first rollout error.

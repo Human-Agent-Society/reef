@@ -724,7 +724,7 @@ def test_actor_sampler_slices_reassemble_every_response_and_keep_row_flags(rows)
 
 
 @pytest.mark.integration
-def test_step_filter_rejection_precedes_a_rank_recovery_with_observable_drops(monkeypatch) -> None:
+def test_step_filter_rejection_precedes_a_rank_recovery_without_drops(monkeypatch) -> None:
     module = _load_train_actor(monkeypatch)
     reduced_groups: list[str] = []
 
@@ -787,33 +787,27 @@ def test_step_filter_rejection_precedes_a_rank_recovery_with_observable_drops(mo
         log_correct_samples=False,
     )
 
-    for step, count in enumerate((3, 2, 6), 7):
-        loaded = load_on_rank_zero(monkeypatch, module, reduced_groups, other_rank_mask=[1], raw_reward_count=count)
-        _stub_module(monkeypatch, "slime.backends.megatron_utils.cp_utils", get_sum_of_sample_mean=None)
-        loaded.update(response_lengths=[3], total_lengths=[5])
-        namespace["log_rollout_data"](step, args, loaded)
-    assert reduced_groups == ["dp"] * 4
-    assert [(entry["rollout/step"], entry["rollout/dropped_samples"]) for entry in logged] == [
-        (7, 1.0),
-        (8, 0.0),
-        (9, 4.0),
-    ]
+    loaded = load_on_rank_zero(monkeypatch, module, reduced_groups, other_rank_mask=[1])
+    _stub_module(monkeypatch, "slime.backends.megatron_utils.cp_utils", get_sum_of_sample_mean=None)
+    loaded.update(response_lengths=[3], total_lengths=[5])
+    namespace["log_rollout_data"](7, args, loaded)
+    assert reduced_groups == ["dp"] * 2
+    assert [(entry["rollout/step"], entry["rollout/dropped_samples"]) for entry in logged] == [(7, 0.0)]
 
 
 @pytest.mark.property
-def test_step_plan_reports_exactly_the_number_of_converted_samples_it_drops(monkeypatch, caplog):
-    module = _load_train_actor(monkeypatch)
-    with caplog.at_level("WARNING", logger=module.__name__):
-        for converted in range(2, 9):
-            caplog.clear()
-            groups = []
-            loaded = load_on_rank_zero(monkeypatch, module, groups, other_rank_mask=[1], raw_reward_count=converted)
-            assert groups == ["dp"] and loaded["global_batch_sizes"] == [2]
-            assert loaded[module.DROPPED_SAMPLES_KEY].item() == converted - 2
-            if converted > 2:
-                assert f"trains 2 of its {converted} samples, in steps of [2] rollouts" in caplog.text
-            else:
-                assert "step plan" not in caplog.text
+@settings(max_examples=8, deadline=None)
+@given(st.integers(3, 20))
+def test_an_incomplete_plan_fails_after_the_collective_before_recording_a_reward(converted):
+    with pytest.MonkeyPatch.context() as patch:
+        module = _load_train_actor(patch)
+        recorded = []
+        patch.setattr(module, "record_worker_metrics", recorded.append)
+        groups = []
+        with pytest.raises(RuntimeError, match=f"plans 2 of {converted} converted samples"):
+            load_on_rank_zero(patch, module, groups, other_rank_mask=[1], raw_reward_count=converted)
+        assert groups == ["dp"]
+        assert not recorded
 
 
 @pytest.mark.integration
