@@ -137,7 +137,7 @@ def tinker_parameters_schema(kind: SampleKind) -> dict[str, Any]:
                 "type": ["number", "null"],
                 "exclusiveMinimum": 0,
                 "description": (
-                    "Launch cutoff in seconds checked between task batches; the first batch always runs. "
+                    "Launch cutoff in seconds checked before each new task. The first task always runs. "
                     "Null sets no cutoff."
                 ),
             },

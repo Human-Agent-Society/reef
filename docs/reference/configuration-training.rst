@@ -385,7 +385,9 @@ these:
 
 - ``rollouts_per_task``, at least 2, in place of Slime's option ``n-samples-per-prompt``. It is required.
 - ``max_failed_fraction``, between 0 and 1: the job fails before it trains when a larger share of its rollouts failed.
-- ``step_deadline_seconds``. Slime's ``harbor`` refuses it.
+- ``step_deadline_seconds`` sets the cutoff for starting the next task. The first task always runs.
+  Every task that starts finishes all of its rollouts, which can extend the step past the cutoff.
+  Slime's ``harbor`` refuses this setting.
 
 The objective is then an algorithm of Tinker, such as ``group_mean_baseline``. Tinker trains a task only when at least
 two of its rollouts give a training sample.
