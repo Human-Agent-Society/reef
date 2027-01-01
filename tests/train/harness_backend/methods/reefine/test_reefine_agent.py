@@ -13,8 +13,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from hypothesis import given, settings
@@ -954,20 +956,36 @@ def test_node_helper_skips_when_node_cannot_load_typescript(
 
 
 def test_a_long_trace_reaches_the_agent_without_using_a_long_argument(tmp_path, upstream, monkeypatch) -> None:
+    assert read_long_trace(tmp_path, upstream, monkeypatch, "回" * 50000) == 0
+
+
+@settings(max_examples=4, deadline=None)
+@given(character=st.sampled_from(["x", "回", "🐠", "é"]), length=st.integers(65537, 75000))
+def test_oversized_single_lines_are_read_in_full(character, length):
+    with TemporaryDirectory() as root, closing(Upstream()) as server, pytest.MonkeyPatch.context() as patch:
+        assert read_long_trace(Path(root), server, patch, character * length) == 0
+
+
+def read_long_trace(tmp_path, upstream, monkeypatch, trace):
     workspace, services = agent_step(tmp_path, served_of(upstream))
-    trace = "回" * 50000
     monkeypatch.setattr(reefine_agent, "failures_section", lambda traces: trace)
     binary = fake_pi(tmp_path, "idle")
     binary.write_text(
         binary.read_text().replace(
             'if mode == "sleep":',
             'assert "../scratch/reference/request.md" in sys.argv[-1]\n'
-            '    assert "回" * 50000 in pathlib.Path("../scratch/reference/request.md").read_text()\n'
+            "    import subprocess, shlex\n"
+            '    command = shlex.split(sys.argv[-1].split("empty: ")[-1])[:-1]\n'
+            '    expected = pathlib.Path("../scratch/reference/request.md").read_text()\n'
+            "    chunks = [subprocess.check_output([*command, str(i)]) for i in range(len(expected)//8192+2)]\n"
+            "    assert not chunks[-1] and max(map(len, chunks)) < 51200\n"
+            '    assert b"".join(chunks).decode() == expected\n'
+            f"    assert {trace[0]!r} * {len(trace)} in expected\n"
             '    if mode == "sleep":',
         )
     )
     answer = answer_with_agent(workspace, services, TREE, ASK, agent_of(binary))
-    assert answer.notes["agent"]["exit_code"] == 0
+    return answer.notes["agent"]["exit_code"]
 
 
 @settings(max_examples=12, deadline=None)
