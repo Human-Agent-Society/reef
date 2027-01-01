@@ -7,6 +7,7 @@ test is the check that the patches still apply to the Slime pin after each other
 from __future__ import annotations
 
 import importlib.util
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -19,29 +20,34 @@ from tests.support.slime_image_patches import (
     image_patches,
 )
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture
 def installed_slime(tmp_path) -> Path:
     spec = importlib.util.find_spec("slime")
-    if spec is None:
+    if spec is None or spec.origin is None:
         pytest.skip("Slime is not installed")
     copy_installed_slime(Path(spec.origin).parents[1], tmp_path)
     return tmp_path
 
 
-def test_every_image_patch_applies_in_dockerfile_order(installed_slime):
+@pytest.mark.integration
+def test_docker_patch_sequence_can_be_rebuilt_and_rejects_duplicate_context(installed_slime):
     patches = image_patches()
     assert sorted(patch.name for patch in patches) == sorted(path.name for path in (DOCKER / "patch").glob("*.patch"))
 
+    def contents():
+        return {
+            path.relative_to(installed_slime): sha256(path.read_bytes()).digest()
+            for path in installed_slime.rglob("*")
+            if path.is_file()
+        }
+
     apply_image_patches(installed_slime, patches)
-
-
-def test_a_patch_that_does_not_apply_fails_with_its_name(installed_slime):
-    # A patch applied twice finds its change in place of its context, as a patch does after a conflicting one. In
-    # the image, whose Slime has every patch, the second removal of the patch fails in the same way.
-    mismatch_patch = next(patch for patch in image_patches() if patch.name == "slime_mismatch_metrics.patch")
-
+    built = contents()
+    # A failed application must leave every installed file unchanged.
+    mismatch = next(p for p in patches if p.name == "slime_mismatch_metrics.patch")
     with pytest.raises(PatchRejectedError, match=r"^slime_mismatch_metrics\.patch: error: patch failed"):
-        apply_image_patches(installed_slime, [mismatch_patch, mismatch_patch])
+        mismatch.apply(installed_slime)
+    assert contents() == built
+    apply_image_patches(installed_slime, patches)
+    assert contents() == built

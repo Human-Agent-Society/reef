@@ -8,8 +8,8 @@ import threading
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
-from tests.support.trajectory_uploads import TOKEN, UploadComponent, dispatcher_for, served, upload_trajectories
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -17,6 +17,8 @@ from reef.control.api.app import create_app
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.work.training_requests import request_failure
 from reef.protocol.base import ReefError
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
+from tests.support.trajectory_uploads import TOKEN, UploadComponent, dispatcher_for, served, upload_trajectories
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
@@ -140,11 +142,14 @@ def test_a_first_job_binds_the_deployments_one_training_also_after_a_restart(dis
         second.close()
 
 
-@pytest.mark.unit
-def test_one_of_two_scenarios_that_bind_at_the_same_time_holds_the_training() -> None:
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.lists(st.from_regex("[a-z]{1,8}", fullmatch=True), unique=True, min_size=2, max_size=5))
+@example(["s", "other"])
+def test_only_one_scenario_binds_and_stale_jobs_cannot_retake_the_slot_after_release(names: list[str]) -> None:
     component = UploadComponent([], DefaultStart())
     slot = TrainingSlot(StubInferenceRuntime(shared_by_training_scenarios=False), component.facts.name)
-    both_ready = threading.Barrier(2)
+    both_ready = threading.Barrier(len(names))
     bound: list[str] = []
     refused: list[str] = []
 
@@ -157,16 +162,26 @@ def test_one_of_two_scenarios_that_bind_at_the_same_time_holds_the_training() ->
         else:
             bound.append(scenario)
 
-    threads = [threading.Thread(target=bind, args=(name,)) for name in ("s", "other")]
+    threads = [threading.Thread(target=bind, args=(name,)) for name in names]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(30)
-    assert len(bound) == 1 and len(refused) == 1
-    # The holder binds again; deleting it frees the training for the other scenario.
-    slot.bind(bound[0], component, 0)
-    slot.release(bound[0])
-    slot.bind(refused[0], component, 0)
+        assert not thread.is_alive()
+    (holder,) = bound
+    assert set(refused) == set(names) - {holder}
+    # Rotate the slot through the losers. A late bind for any previous life is harmless.
+    for successor in refused:
+        slot.bind(holder, component, 0)
+        with pytest.raises(ReefError, match="already bound"):
+            slot.check(successor, component)
+        slot.release(holder)
+        assert slot.life(holder) == 1
+        slot.bind(holder, component, 0)
+        slot.bind(successor, component, 0)
+        with pytest.raises(ReefError, match="already bound"):
+            slot.bind(holder, component, 1)
+        holder = successor
 
 
 @pytest.mark.integration

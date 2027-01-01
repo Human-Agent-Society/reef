@@ -1,12 +1,12 @@
 """The ``opd`` algorithm's same-prefix contracts, from the samples that a round of the OPD recipe registers through
 Slime settings."""
 
-from types import SimpleNamespace
+from argparse import Namespace
 from typing import Any
 
 import pytest
-from tests.support.chat_templates import CharTemplate
-from tests.support.trajectories import recorded_trajectory
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.protocol.training.job_data import JobData
@@ -16,6 +16,8 @@ from reef.train.slime_backend.objectives.loss_families import resolve_loss_famil
 from reef.train.slime_backend.objectives.opd.algorithm import OpdSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
+from tests.support.chat_templates import CharTemplate
+from tests.support.trajectories import recorded_trajectory
 
 #: The built-in name of the OPD algorithm on Slime: each job's objective, and the workers' loss family.
 OPD = "opd"
@@ -41,55 +43,43 @@ def text_call() -> dict[str, Any]:
     }
 
 
-@pytest.mark.unit
-def test_exact_student_tokens_and_no_scalar_reward_reach_slime() -> None:
-    # The training component renders the student, and the teacher sequence is that same sequence.
+@pytest.mark.property
+@settings(max_examples=15, deadline=None)
+@given(
+    st.text(max_size=12),
+    st.sampled_from(["stop", "length"]),
+    st.lists(st.integers(0, 160000), min_size=1, max_size=12),
+)
+@example("Okay", "stop", [151667, 35439, 151645])
+@example("", "stop", [151645])
+@example("Okay", "length", [151667, 35439])
+def test_recorded_and_rendered_replies_keep_their_exact_tokens_through_a_mixed_job(content, reason, reply):
+    prompt = [11, 12, 13]
+    choice = {"message": {"role": "assistant", "content": content}, "finish_reason": reason, "token_ids": reply}
+    captured = {
+        "messages": QUESTION,
+        "return_token_ids": True,
+        "response": {"prompt_token_ids": prompt, "choices": [choice]},
+    }
+    first = student_job(text_call()).samples[0]
+    request = TeacherRequest().as_json()
+    second = recorded_trajectory("i2", captured, 0.0).with_metadata(teacher=request, records=[{"payload": captured}])
     template = CharTemplate()
-    rendered, left_out = rendered_job_data(student_job(text_call()), template)
-    assert left_out == ()
-    tokens = template.render([*QUESTION, {"role": "assistant", "content": REPLY}], None, prompt=False)
+    rendered, left = rendered_job_data(JobData("math:data:2", (first, second)), template)
+    assert left == ()
+    text = template.render([*QUESTION, {"role": "assistant", "content": REPLY}], None, prompt=False)
+    expected = {"i1": [text, [1]], "i2": [prompt + reply, [1] * len(reply)]}
+    assert rendered.samples[1].training["loss_mask"] == [1] * len(reply)
     prepared = prepare_slime_job(rendered, OPD, {}, StepScheduling(), step_size=1)
     payload = prepared.payload
-    assert payload is not None
-    assert "advantages" not in payload
-    # No rollout log-probabilities: Slime recomputes them with the training weights.
-    assert payload["samples"] == [["i1", tokens, [1], [], 0.0, tokens, 1.0]]
+    assert payload is not None and "advantages" not in payload
+    names = [s[0] for s in payload["samples"]]
+    assert sorted(names) == ["i1", "i2"]
+    assert payload["samples"] == [[name, *expected[name], [], 0.0, expected[name][0], 1.0] for name in names]
     data = to_slime_rollout_data(payload, resolve_loss_family(OPD))
-    assert data["teacher_tokens"] == data["tokens"] == [tokens]
-    assert data["response_lengths"] == [1]
-    assert data["distill_sample_weights"] == [1.0]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("content", "finish_reason", "reply_ids"),
-    [("Okay", "stop", [151667, 35439, 151645]), ("", "stop", [151645]), ("Okay", "length", [151667, 35439])],
-)
-def test_opd_scores_the_sampled_reply_even_when_text_cannot_reproduce_it(
-    content: str, finish_reason: str, reply_ids: list[int]
-) -> None:
-    # The text omits the thinking and stop tokens. A length-capped reply has no stop token.
-    prompt_ids = [11, 12, 13]
-    choice = {
-        "message": {"role": "assistant", "content": content},
-        "finish_reason": finish_reason,
-        "token_ids": reply_ids,
-    }
-    batch = student_job(
-        {
-            "messages": QUESTION,
-            "return_token_ids": True,
-            "response": {"prompt_token_ids": prompt_ids, "choices": [choice]},
-        }
-    )
-    rendered, left_out = rendered_job_data(batch, CharTemplate())
-    assert left_out == ()
-    prepared = prepare_slime_job(rendered, OPD, {}, StepScheduling(), step_size=1)
-    assert prepared.payload is not None
-    data = to_slime_rollout_data(prepared.payload, resolve_loss_family(OPD))
-    assert data["tokens"] == data["teacher_tokens"] == [prompt_ids + reply_ids]
-    assert data["response_lengths"] == [len(reply_ids)]
-    assert rendered.samples[0].training["loss_mask"] == [1] * len(reply_ids)
+    assert data["teacher_tokens"] == data["tokens"] == [expected[name][0] for name in names]
+    assert data["response_lengths"] == [len(expected[name][1]) for name in names]
+    assert data["distill_sample_weights"] == [1.0, 1.0]
 
 
 @pytest.mark.integration
@@ -111,30 +101,40 @@ def test_algorithm_trains_every_job_and_refuses_a_job_without_samples() -> None:
     assert data["teacher_tokens"] == data["tokens"]
 
 
-@pytest.mark.unit
-def test_driver_parses_required_checkpoint_before_validating_defaults() -> None:
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(st.integers(1, 12), st.text(alphabet="abc-012", min_size=1, max_size=10))
+@example(1, "teacher")
+def test_checkpoint_settings_replace_previous_job_options_without_losing_the_path(clip, name) -> None:
+    checkpoint = "/" + name
     family = resolve_loss_family(OPD)
-    settings, remaining = family.parse_driver_options(["--opd-teacher-checkpoint=/teacher", "--lr=0.00005"])
+    settings, remaining = family.parse_driver_options([f"--opd-teacher-checkpoint={checkpoint}", "--lr=0.00005"])
     assert isinstance(settings, OpdSettings)
     assert remaining == ["--lr=0.00005"]
     assert (settings.teacher, settings.teacher_checkpoint, settings.teacher_update_rate) == (
         "separate",
-        "/teacher",
+        checkpoint,
         0.0,
     )
     assert (settings.divergence, settings.top_k, settings.importance_sampling_cap) == ("reverse", 1, 0.0)
     assert settings.advantage_clip == 0.0
-    args = SimpleNamespace()
+    args = Namespace()
     family.apply_driver_options(args, settings)
-    assert args.distill_teacher_checkpoint == "/teacher"
+    assert args.distill_teacher_checkpoint == checkpoint
     assert args.distill_divergence == "reverse"
     assert args.distill_top_k == 1
     assert args.distill_importance_sampling_cap == 0.0
     assert args.distill_advantage_clip == 0.0
-    clipped, remaining = family.parse_driver_options(["--opd-teacher-checkpoint=/teacher", "--opd-advantage-clip=1.0"])
+    clipped, remaining = family.parse_driver_options(
+        [f"--opd-teacher-checkpoint={checkpoint}", f"--opd-advantage-clip={clip}"]
+    )
     assert remaining == []
     family.apply_driver_options(args, clipped)
-    assert args.distill_advantage_clip == 1.0
-    assert settings_from_args(args).advantage_clip == 1.0
+    assert args.distill_advantage_clip == clip
+    assert settings_from_args(args).advantage_clip == clip
     with pytest.raises(ValueError, match="teacher_checkpoint"):
         family.parse_driver_options([])
+
+    family.apply_driver_options(args, settings)
+    assert settings_from_args(args).advantage_clip == 0.0
+    assert settings_from_args(args).teacher_checkpoint == checkpoint

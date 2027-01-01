@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import build_harness_backend, harness_jobs
 
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
 from reef.evaluation.harness.runner import EvaluationWorkerPool, evaluation_selection
@@ -16,6 +15,7 @@ from reef.evaluation.harness.scoring import TaskScorer
 from reef.execution.executor.base import WorkerSpec
 from reef.execution.executor.config import ExecutorSettings
 from reef.execution.executor.failure import ExecutorFailedError
+from tests.support.harness_jobs import build_harness_backend, harness_jobs
 
 
 def run_requests(evaluator, *pairings):
@@ -240,9 +240,8 @@ class GraceSubprocessWorker:
 def test_pool_cancel_stops_active_in_process_subprocess_before_returning(tmp_path: Path):
     import signal
 
-    from tests.support.polling import wait_for_value
-
     from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+    from tests.support.polling import wait_for_value
 
     pid_file = tmp_path / "eval.pid"
     selection, requirements = evaluation_selection(Scorer(), ExecutorSettings("uni", workers=1))
@@ -289,85 +288,15 @@ def test_pool_cancel_stops_active_in_process_subprocess_before_returning(tmp_pat
         pool.close()
 
 
-def test_pool_cancel_during_submission_waits_for_batch_scope_cleanup(tmp_path: Path):
+@pytest.mark.parametrize("phase", ["submission", "collection"])
+def test_pool_waits_for_batch_scope_cleanup_after_cancellation(tmp_path: Path, phase: str):
     import signal
-    from collections.abc import Mapping
     from typing import Any
-
-    from tests.support.polling import wait_for_value
-
-    from reef.execution.executor.uniproc import UniProcExecutor
-    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
-
-    pid_file = tmp_path / "eval.pid"
-    ready_file = tmp_path / "eval.ready"
-    selection, requirements = evaluation_selection(Scorer(), ExecutorSettings("uni", workers=1))
-    pool = EvaluationWorkerPool(selection, requirements, WorkerSpec(GraceSubprocessWorker, args=(0.5,)))
-    scopes: list[ProcessScope] = []
-    pids: list[int] = []
-
-    class CancellingBeforeSecondRpcExecutor(UniProcExecutor):
-        calls = 0
-
-        def rpc(
-            self,
-            rank: int,
-            method: str,
-            *,
-            args: tuple[Any, ...] = (),
-            kwargs: Mapping[str, Any] | None = None,
-            timeout: float | None = None,
-            non_block: bool = False,
-        ) -> Any:
-            if self.calls == 1:
-                wait_for_value(
-                    lambda: (ready_file.is_file() and ready_file.read_text().strip() == "ready") or None,
-                    timeout_seconds=5.0,
-                    interval_seconds=0.02,
-                    message="evaluation subprocess never ignored SIGTERM",
-                )
-                pid = read_pid_file(pid_file)
-                assert pid is not None
-                pids.append(pid)
-                scope = CURRENT_PROCESS_SCOPE.get()
-                assert scope is not None
-                scopes.append(scope)
-                pool.cancel()
-                wait_for_value(
-                    lambda: self._closed or None,
-                    timeout_seconds=5.0,
-                    interval_seconds=0.005,
-                    message="pool cancellation never closed executor",
-                )
-                assert not scope.wait_closed(0)
-            self.calls += 1
-            return super().rpc(rank, method, args=args, kwargs=kwargs, timeout=timeout, non_block=non_block)
-
-    pool.executor = CancellingBeforeSecondRpcExecutor.from_workers([GraceSubprocessWorker(0.5)], owned=True)
-    try:
-        with pytest.raises(RuntimeError, match="executor is shut down"):
-            pool.run_batch([(pid_file, ready_file), (pid_file, ready_file)], None)
-        assert len(scopes) == 1 and scopes[0].wait_closed(0)
-        assert len(pids) == 1
-        with pytest.raises(ProcessLookupError):
-            os.kill(pids[0], 0)
-    finally:
-        for pid in pids:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
-        pool.close()
-
-
-def test_pool_interrupt_during_collection_waits_for_batch_scope_cleanup(tmp_path: Path):
-    import signal
-    from collections.abc import Mapping
-    from typing import Any
-
-    from tests.support.polling import wait_for_value
 
     from reef.execution.executor.base import ExecutorFuture
     from reef.execution.executor.uniproc import UniProcExecutor
     from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+    from tests.support.polling import wait_for_value
 
     pid_file = tmp_path / "eval.pid"
     ready_file = tmp_path / "eval.ready"
@@ -376,51 +305,53 @@ def test_pool_interrupt_during_collection_waits_for_batch_scope_cleanup(tmp_path
     scopes: list[ProcessScope] = []
     pids: list[int] = []
 
-    class InterruptingFuture(ExecutorFuture):
-        def __init__(self, executor: UniProcExecutor) -> None:
-            self.executor = executor
+    def cancel_during_run(executor: UniProcExecutor) -> None:
+        wait_for_value(
+            lambda: (ready_file.is_file() and ready_file.read_text().strip() == "ready") or None,
+            timeout_seconds=5.0,
+            interval_seconds=0.02,
+            message="evaluation subprocess never ignored SIGTERM",
+        )
+        pid = read_pid_file(pid_file)
+        assert pid is not None
+        pids.append(pid)
+        scope = CURRENT_PROCESS_SCOPE.get()
+        assert scope is not None
+        scopes.append(scope)
+        pool.cancel()
+        wait_for_value(
+            lambda: executor._closed or None,
+            timeout_seconds=5.0,
+            interval_seconds=0.005,
+            message="pool cancellation never closed executor",
+        )
+        assert not scope.wait_closed(0)
 
+    class InterruptingFuture(ExecutorFuture):
         def result(self, timeout: float | None = None) -> Any:
-            wait_for_value(
-                lambda: (ready_file.is_file() and ready_file.read_text().strip() == "ready") or None,
-                timeout_seconds=5.0,
-                interval_seconds=0.02,
-                message="evaluation subprocess never ignored SIGTERM",
-            )
-            pid = read_pid_file(pid_file)
-            assert pid is not None
-            pids.append(pid)
-            scope = CURRENT_PROCESS_SCOPE.get()
-            assert scope is not None
-            scopes.append(scope)
-            pool.cancel()
-            wait_for_value(
-                lambda: self.executor._closed or None,
-                timeout_seconds=5.0,
-                interval_seconds=0.005,
-                message="pool cancellation never closed executor",
-            )
-            assert not scope.wait_closed(0)
+            cancel_during_run(executor)
             raise KeyboardInterrupt
 
-    class InterruptingExecutor(UniProcExecutor):
-        def rpc(
-            self,
-            rank: int,
-            method: str,
-            *,
-            args: tuple[Any, ...] = (),
-            kwargs: Mapping[str, Any] | None = None,
-            timeout: float | None = None,
-            non_block: bool = False,
-        ) -> Any:
-            super().rpc(rank, method, args=args, kwargs=kwargs, timeout=timeout, non_block=non_block)
-            return InterruptingFuture(self)
+    class CancellingExecutor(UniProcExecutor):
+        submitted = False
 
-    pool.executor = InterruptingExecutor.from_workers([GraceSubprocessWorker(0.5)], owned=True)
+        def rpc(self, *args, **kwargs):
+            if self.submitted:
+                cancel_during_run(self)
+            pending = super().rpc(*args, **kwargs)
+            self.submitted = True
+            return InterruptingFuture() if phase == "collection" else pending
+
+    executor = CancellingExecutor.from_workers([GraceSubprocessWorker(0.5)], owned=True)
+    pool.executor = executor
+    task = (pid_file, ready_file)
     try:
-        with pytest.raises(KeyboardInterrupt):
-            pool.run_batch([(pid_file, ready_file)], None)
+        if phase == "submission":
+            with pytest.raises(RuntimeError, match="executor is shut down"):
+                pool.run_batch([task, task], None)
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                pool.run_batch([task], None)
         assert len(scopes) == 1 and scopes[0].wait_closed(0)
         assert len(pids) == 1
         with pytest.raises(ProcessLookupError):
@@ -540,14 +471,13 @@ def test_task_evaluation_worker_is_pickleable_and_cancel_stops_active_scope(tmp_
     import signal
     import sys
 
-    from tests.support.polling import wait_for_value
-
     from reef.evaluation.harness.runner import TaskEvaluationWorker, TaskRun
     from reef.evaluation.harness.scoring import ScoredRun
     from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest
     from reef.execution.sandbox.process import LocalExecutor
     from reef.harness.adapters import get_adapter
     from reef.protocol.evaluation.scores import RolloutScore
+    from tests.support.polling import wait_for_value
 
     worker = TaskEvaluationWorker(
         descriptor=get_adapter("pi"),

@@ -41,6 +41,8 @@ DATA_SYNC_QUEUE = "data_sync"
 ARTIFACT_COPY_KIND = "artifact_copy"
 #: The ``DATA_QUEUE`` kind that imports the files at a URI as items of one owner.
 DATA_IMPORT_KIND = "data_import"
+#: The claim-installed selection of a trajectory import. An empty object precedes selection and all item writes.
+IMPORT_SNAPSHOT = "import_snapshot"
 #: The ``DATA_QUEUE`` kind that writes items of one owner to a tar.gz at a URI.
 DATA_EXPORT_KIND = "data_export"
 #: Transfers are scoped to the data owner. An export can also filter by scenario.
@@ -541,6 +543,9 @@ DATA_CONTRACT = QueueContract(
     ("control", "data"),
     ("data",),
     (ARTIFACT_COPY_KIND_CONTRACT, DATA_IMPORT_KIND_CONTRACT, DATA_EXPORT_KIND_CONTRACT),
+    metadata={
+        IMPORT_SNAPSHOT: "A trajectory import's source manifest digest and optional Hub commit, fixed before the first batch."
+    },
 )
 #: A ``data_sync`` item; its result is ``{}``.
 DATA_SYNC_KIND_CONTRACT = WorkKind(
@@ -558,6 +563,21 @@ DATA_SYNC_CONTRACT = QueueContract(
     ("control",),
     (DATA_SYNC_KIND_CONTRACT,),
 )
+
+
+def check_import_snapshot(value: JsonValue) -> None:
+    """Accept an empty selection marker or a verified manifest digest and optional Hub revision."""
+    if value == {}:
+        return
+    if not isinstance(value, dict) or value.keys() - {"digest", "commit"}:
+        raise ValueError("invalid import snapshot")
+    digest = value.get("digest")
+    if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ValueError("invalid import snapshot digest")
+    if "commit" in value:
+        commit = value["commit"]
+        if not isinstance(commit, str) or not re.fullmatch("[a-f0-9]{40}", commit):
+            raise ValueError("invalid import snapshot commit")
 
 
 def check_owner(owner: object) -> str:
@@ -588,6 +608,7 @@ __all__ = [
     "EXPORT_SET_KINDS",
     "IMPORT_ITEM_KINDS",
     "IMPORT_SET_KEYS",
+    "IMPORT_SNAPSHOT",
     "INSTANCE_ID_PATTERN",
     "ITEM_KINDS",
     "MAX_ITEMS_PER_CREATE",

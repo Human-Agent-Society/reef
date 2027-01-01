@@ -13,11 +13,6 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.polling import became_true
-from tests.support.recipe_sources import tar_gz
-from tests.support.records import inference
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.evaluations.results import EvaluationResults
@@ -39,6 +34,11 @@ from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE,
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.data.training_job import TrainingJob
+from tests.support.polling import became_true
+from tests.support.recipe_sources import tar_gz
+from tests.support.records import inference
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 SRC_ONLY = b"""\
 schema: reef.recipe/1

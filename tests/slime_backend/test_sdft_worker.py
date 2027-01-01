@@ -13,9 +13,14 @@ import sys
 from argparse import Namespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
+from reef.train.slime_backend.objectives.distill import objective
+from reef.train.slime_backend.objectives.sdft import worker
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
 from tests.support.distill_cpu import install_cpu_batch_adapters, student_and_teacher_rows
 from tests.support.distill_worker_cpu import (
     PASS_VOCAB_SIZE,
@@ -25,10 +30,6 @@ from tests.support.distill_worker_cpu import (
     loss_and_gradient,
     two_step_teacher_passes,
 )
-
-from reef.train.slime_backend.objectives.distill import objective
-from reef.train.slime_backend.objectives.sdft import worker
-from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
 
 
 def loss_inputs(settings: SdftSettings, *, rollout_log_probs: bool) -> tuple[Namespace, dict]:
@@ -97,6 +98,65 @@ def test_the_written_out_loss_is_the_library_loss(
     assert ("distill_is_weight" in metrics) == (cap > 0)
     # The skipped tokens leave a copy of the masks, not the batch's own.
     assert torch.equal(batch["loss_masks"][0], torch.tensor([1.0, 0.0, 1.0]))
+
+
+@pytest.mark.property
+@settings(max_examples=18, deadline=None)
+@given(
+    recorded=st.lists(st.booleans(), min_size=1, max_size=6),
+    level=st.sampled_from(["token", "sequence"]),
+    actor=st.booleans(),
+)
+@example(recorded=[True, False], level="sequence", actor=True)
+@example(recorded=[False, True], level="token", actor=False)
+def test_distill_importance_weights_select_the_reference_per_row(recorded, level, actor):
+    # Student p=0.5, recorded q=0.25, actor q=1.0. Only absent rows can use the actor or student.
+    lengths = list(range(1, len(recorded) + 1))
+    masks = [torch.ones(n) for n in lengths]
+    student = [torch.full((n,), 0.5).log().requires_grad_() for n in lengths]
+    sampler = [torch.full((n,), 0.25 if present else 1.0).log() for n, present in zip(lengths, recorded, strict=True)]
+    batch = {}
+    if actor:
+        batch["log_probs"] = [torch.zeros(n) for n in lengths]
+    if all(recorded):
+        batch["rollout_log_probs"] = sampler
+    elif any(recorded):
+        batch.update(distill_sampler_present=recorded, distill_sampler_log_probs=sampler)
+
+    def reduce(values):
+        return sum(row.mean() for row in values.split(lengths))
+
+    weights, metrics = objective.truncated_importance_weights(
+        Namespace(), batch, torch.empty(0), masks, reduce, cap=2.0, level=level, student_log_probs=student
+    )
+    expected = [2.0 if present else (0.5 if actor else 1.0) for present in recorded]
+    for weight, value in zip(weights, expected, strict=True):
+        assert not weight.requires_grad
+        torch.testing.assert_close(weight, torch.full_like(weight, value))
+    assert metrics["distill_is_weight"].item() == pytest.approx(sum(expected))
+
+
+@pytest.mark.property
+def test_mixed_sampler_gradients_match_an_explicit_per_row_reference(monkeypatch):
+    install_cpu_batch_adapters(monkeypatch)
+    for level in ("token", "sequence"):
+        config = SdftSettings(importance_sampling_cap=2.0, importance_sampling_level=level)
+        args, batch = loss_inputs(config, rollout_log_probs=True)
+        for index in (0, 1):
+            for offset in (-1.0, 0.25, 1.0):
+                reference = list(batch["log_probs"])
+                reference[index] = reference[index] - offset
+                expected = loss_and_gradient(worker.sdft_loss, args, {**batch, "rollout_log_probs": reference})
+                # The placeholder in an unrecorded row must have no influence on loss or gradient.
+                for fill in (0.0, -90.0):
+                    mixed = {
+                        **batch,
+                        "distill_sampler_present": [index == 0, index == 1],
+                        "distill_sampler_log_probs": [
+                            row if i == index else torch.full_like(row, fill) for i, row in enumerate(reference)
+                        ],
+                    }
+                    assert_same_loss(loss_and_gradient(worker.sdft_loss, args, mixed), expected)
 
 
 @pytest.mark.integration

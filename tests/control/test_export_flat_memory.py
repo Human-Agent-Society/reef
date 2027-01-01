@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from tests.support.harbor_tasks import task_for
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.control.data_access import DataAccess
 from reef.control.evaluation_reads import EvaluationReads
@@ -33,6 +34,7 @@ from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
+from tests.support.harbor_tasks import task_for
 
 
 def trajectory_doc(session_id: str, marker: str) -> dict[str, object]:
@@ -292,94 +294,76 @@ class StubEvaluationSource:
         return self.owner
 
 
-@pytest.mark.unit
-def test_exported_rollouts_omits_payloads_and_reads_one_rollout_payload_at_a_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.property
+@settings(deadline=None, max_examples=8)
+@given(st.lists(st.integers(1, 3), min_size=3, max_size=6), st.booleans())
+@example([2, 1, 1], True)
+@example([1, 3, 2], False)
+def test_export_reads_one_payload_per_rollout_and_scores_only_its_final_attempt(attempts, records):
     with (
         closing(SQLiteCoordinationDatabase(None)) as database,
         closing(SQLiteDataStore(None, LocalTaskFileStore())) as store,
+        pytest.MonkeyPatch.context() as patch,
     ):
         queue = SQLWorkQueue(database)
-        large_harness = {"name": "tree", "files": {"skills/s0/SKILL.md": "x" * 16_384}}
-        rollouts = [
-            EvaluationRollout(
-                "s", "e1", "a1", "weights", index, f"task-{index}", 0, PolicyModel("m"), large_harness, "docker", {}
+        harness = {"name": "tree", "files": {"skills/s0/SKILL.md": "x" * 16_384}}
+        calls = []
+        for index, count in enumerate(attempts):
+            rollout = EvaluationRollout(
+                "s", "e1", "a1", "weights", index, f"task-{index}", 0, PolicyModel("m"), harness, "docker", {}
             )
-            for index in range(3)
-        ]
-        for index, rollout in enumerate(rollouts):
             queue.append(
                 NewWork(EVALUATIONS_QUEUE, rollout.item_id(), "s", EVALUATION_ROLLOUT_KIND, rollout.to_json())
             )
-            attempts = 2 if index == 0 else 1
-            for attempt in range(attempts):
+            for attempt in range(1, count + 1):
                 taken = queue.take(EVALUATIONS_QUEUE, "w1", [EVALUATION_ROLLOUT_KIND])
-                assert taken is not None
-                if attempt < attempts - 1:
+                assert taken.id == rollout.item_id() and taken.attempt_count == attempt
+                if attempt < count:
                     queue.fail(EVALUATIONS_QUEUE, taken.id, "w1", "retry", retryable=True)
                 else:
                     queue.finish(EVALUATIONS_QUEUE, taken.id, "w1", {"score": float(index)})
-        store.create(
-            "o",
-            [
-                evaluation_call_item("s", "a1", "e1", chat_call(0, 0, 1, 0, "try 1", "old")),
-                evaluation_call_item("s", "a1", "e1", chat_call(0, 0, 2, 0, "try 2", "ok-0")),
-                evaluation_call_item("s", "a1", "e1", chat_call(1, 0, 1, 0, "solve 1", "ok-1")),
-                evaluation_call_item("s", "a1", "e1", chat_call(2, 0, 1, 0, "solve 2", "ok-2")),
-            ],
-        )
-
+                call = chat_call(index, 0, attempt, 0, f"try {attempt}", f"reply {index}/{attempt}")
+                calls.append(evaluation_call_item("s", "a1", "e1", call))
+        store.create("o", calls)
         reads = EvaluationReads(cast(EvaluationSource, StubEvaluationSource("e1", "o")), queue, store)
-        full_items = reads.rollouts("e1", "s", payload=True)
+        full = reads.rollouts("e1", "s", payload=True)
+        flags, read_ids = [], []
+        items, read = queue.items, queue.read
 
-        items_payload_flags: list[bool] = []
-        read_ids: list[str] = []
-        original_items = queue.items
-        original_read = queue.read
+        def list_items(*args, payload=True, **kwargs):
+            flags.append(payload)
+            return items(*args, payload=payload, **kwargs)
 
-        def spy_items(queue_name, *, scenario=None, kind=None, id_prefix=None, states=None, payload=True, **kwargs):
-            items_payload_flags.append(payload)
-            return original_items(
-                queue_name, scenario=scenario, kind=kind, id_prefix=id_prefix, states=states, payload=payload, **kwargs
-            )
-
-        def spy_read(queue_name, item_id):
+        def read_one(queue_name, item_id):
             read_ids.append(item_id)
-            return original_read(queue_name, item_id)
+            return read(queue_name, item_id)
 
-        monkeypatch.setattr(queue, "items", spy_items)
-        monkeypatch.setattr(queue, "read", spy_read)
-
+        patch.setattr(queue, "items", list_items)
+        patch.setattr(queue, "read", read_one)
         assert reads.exported_rollouts("s", "missing") is None
         exported = reads.exported_rollouts("s", "e1")
-        assert exported is not None
-        assert items_payload_flags == [False]
-        assert len(exported) == 3
-        assert all(item.payload == {} for item in exported)
-        assert read_ids == []
-
-        # Full-payload items do not trigger queue.read.
-        expected_latest = [reads.rollout_trajectories("s", "e1", item, every_attempt=False) for item in full_items]
-        expected_all = [reads.rollout_trajectories("s", "e1", item, every_attempt=True) for item in full_items]
-        assert read_ids == []
-
-        # Payload-less items load their payload one rollout at a time and produce identical trajectories.
-        actual_latest = [reads.rollout_trajectories("s", "e1", item, every_attempt=False) for item in exported]
-        assert read_ids == [item.id for item in exported]
-        assert actual_latest == expected_latest
-
-        read_ids.clear()
-        actual_all = [reads.rollout_trajectories("s", "e1", item, every_attempt=True) for item in exported]
-        assert read_ids == [item.id for item in exported]
-        assert actual_all == expected_all
-
-        # State, attempt count, and result come from the first read (the passed-in item), not the re-read copy.
-        overridden = replace(exported[1], result={"score": 0.25})
+        assert flags == [False] and not read_ids
+        assert len(exported) == len(attempts) and all(x.payload == {} for x in exported)
+        for i, (complete, short) in enumerate(zip(full, exported, strict=True)):
+            assert complete.id == short.id and short.attempt_count == attempts[i]
+            for every in (False, True):
+                read_ids.clear()
+                options = {"every_attempt": every, "include_records": records}
+                expected = reads.rollout_trajectories("s", "e1", complete, **options)
+                assert not read_ids
+                actual = list(reads.iter_rollout_trajectories("s", "e1", short, **options))
+                assert read_ids == [short.id] and actual == expected
+                details = [line["extra"]["reef"] for line in actual]
+                assert all(("records" in d) == records for d in details)
+                numbers = list(range(1, attempts[i] + 1)) if every else [attempts[i]]
+                assert [d["evaluation"]["attempt"] for d in details] == numbers
+                assert [d["evaluation"]["scored"] for d in details] == [n == attempts[i] for n in numbers]
+                assert details[-1]["reward"] == float(i)
+        # A reread contributes only the payload. The export uses the original attempt and score.
+        overridden = replace(exported[1], attempt_count=1, result={"score": 0.25})
         [scored] = reads.rollout_trajectories("s", "e1", overridden, every_attempt=False)
         assert scored["extra"]["reef"]["reward"] == 0.25
-
-        # A rollout removed between exported_rollouts and export yields no lines.
+        assert scored["extra"]["reef"]["evaluation"]["attempt"] == 1
         deleted = replace(exported[2], id=f"{exported[2].id}-gone")
         assert reads.rollout_trajectories("s", "e1", deleted, every_attempt=False) == []
         assert list(reads.iter_rollout_trajectories("s", "e1", deleted, every_attempt=True)) == []

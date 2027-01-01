@@ -9,12 +9,14 @@ from __future__ import annotations
 from argparse import Namespace
 
 import pytest
-from tests.support.trajectories import recorded_trajectory
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
+from tests.support.trajectories import recorded_trajectory
 
 #: The built-in name of the SDPO algorithm on Slime: each job's objective, and the workers' loss family.
 SDPO = "sdpo"
@@ -45,17 +47,23 @@ def test_algorithm_trains_every_step_and_refuses_a_job_without_samples() -> None
         assert signal.metrics["samples"] == width and signal.advantages is None
 
 
-@pytest.mark.unit
-def test_sdpo_settings_roundtrip_and_training_requirements() -> None:
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(1, 4096), st.integers(0, 100))
+@example(20, 5)
+def test_sdpo_validates_the_saved_student_support_before_and_after_a_bad_job(width, rate) -> None:
     family = SdpoAlgorithm()
-    settings, remaining = family.parse_driver_options(["--sdpo-top-k=20", "--lr=1e-5"])
+    settings, remaining = family.parse_driver_options(
+        [f"--sdpo-top-k={width}", "--lr=1e-5", f"--sdpo-teacher-update-rate={rate / 100}"]
+    )
     args = Namespace(
         num_steps_per_rollout=1, calculate_per_token_loss=False, attention_dropout=0.0, hidden_dropout=0.0
     )
     family.apply_driver_options(args, settings)
     assert remaining == ["--lr=1e-5"]
     actual = settings_from_args(args)
-    assert (actual.top_k, actual.top_k_source, actual.top_k_distribution) == (20, "student", "tail")
+    assert (actual.top_k, actual.top_k_source, actual.top_k_distribution) == (width, "student", "tail")
+    assert actual.teacher_update_rate == rate / 100
     assert actual.importance_sampling_level == "token"
     family.validate_specific_args(args, "test")
     # The base refuses dropout while the student selects the support; the family refuses Slime's per-token mean.
@@ -68,7 +76,15 @@ def test_sdpo_settings_roundtrip_and_training_requirements() -> None:
     assert family.rollout_data_keys == (
         "teacher_tokens",
         "distill_sample_weights",
+        "distill_sampler_present",
+        "distill_sampler_log_probs",
         "distill_teacher_topk_ids",
         "distill_teacher_topk_log_probs",
         "distill_teacher_sampled_log_probs",
     )
+
+    args.calculate_per_token_loss = False
+    family.apply_driver_options(args, None)
+    family.validate_specific_args(args, "recovered")
+    fresh = settings_from_args(args)
+    assert fresh.top_k == 100 and fresh.teacher_update_rate == 0.05 and fresh.top_k_source == "student"

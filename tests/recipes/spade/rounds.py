@@ -16,16 +16,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from tests.support.artifact_evaluations import ArtifactHandler, LoadingRuntime
-from tests.support.harbor_tasks import DOCUMENT
-from tests.support.held_jobs import HeldComponent, task_name
-from tests.support.runtime_stubs import live_objects
-from tests.support.script_process import run_script
-from tests.support.script_stops import ScriptStops, Stop
-from tests.support.served_app import Served
-from tests.support.serving import wait_for_serving
-from tests.support.trajectory_uploads import dispatcher_for
-
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -42,6 +32,15 @@ from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
+from tests.support.artifact_evaluations import ArtifactHandler, LoadingRuntime
+from tests.support.harbor_tasks import DOCUMENT
+from tests.support.held_jobs import HeldComponent, task_name
+from tests.support.runtime_stubs import live_objects
+from tests.support.script_process import run_script
+from tests.support.script_stops import ScriptStops, Stop
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
+from tests.support.trajectory_uploads import dispatcher_for
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "spade" / "recipe"
@@ -255,7 +254,8 @@ class Rounds:
         evaluation ended, and the job that the script filed runs in the component."""
         if self.runtime.loads.is_set():
             wait_for_serving(self.dispatcher, SCENARIO)
-        deadline = time.monotonic() + 30
+        # Cold evaluation workers may spend the first round loading dependencies on a busy host.
+        deadline = time.monotonic() + 120
         waits_for = str((self.resume() or {}).get("done", ""))
         jobs = int(waits_for.removeprefix("job-")) + 1 if waits_for.startswith("job-") else 0
         while True:

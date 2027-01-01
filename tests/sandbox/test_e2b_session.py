@@ -17,10 +17,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.support.polling import wait_until
 
 from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
 from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
+from tests.support.polling import wait_until
 
 e2b = pytest.importorskip("e2b")
 commands = pytest.importorskip("reef.execution.sandbox.e2b.commands")
@@ -341,6 +341,7 @@ def test_a_steady_stream_ends_an_outage(session: E2BSession, sandbox: Sandbox, m
 
 def test_the_network_is_limited_to_the_hosts_or_closed(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
     from pathlib import PurePosixPath
+
     from reef.core.recipe_rounds.manifest import SrcLimits
 
     assert E2BExecutor.limits_network

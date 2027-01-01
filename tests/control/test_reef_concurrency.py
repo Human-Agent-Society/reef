@@ -18,14 +18,9 @@ from unittest.mock import patch
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
-from tests.support.request_training import file_request, trained_sessions
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.artifact.repository import Repository
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import recipe_sets
@@ -36,6 +31,10 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types.results import TrainingCommit
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
+from tests.support.request_training import file_request, trained_sessions
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 
 class CountingComponent(StubTrainingComponent):
@@ -71,7 +70,7 @@ COMMITS_PER_JOB = 3
 def wait_for_jobs(dispatcher: Dispatcher, expected: int) -> None:
     """Wait until the scenario's trainer has finished ``expected`` jobs."""
     wait_until(
-        lambda: dispatcher.lifecycle.registry.get_or_create("math").trainer.state["finished_jobs"] == expected,
+        lambda: dispatcher.lifecycle.registry.require("math").trainer.state["finished_jobs"] == expected,
         timeout_seconds=60.0,
         message=f"math did not finish exactly {expected} training jobs",
     )
@@ -89,27 +88,8 @@ def poll_jobs_quickly(dispatcher: Dispatcher) -> None:
             worker.poll_seconds = 0.01
 
 
-@pytest.mark.unit
-def test_activate_requires_the_observed_head(tmp_path) -> None:
-    initial = tmp_path / "initial"
-    initial.mkdir()
-    backend = InMemoryRepositoryBackend("math", directory=tmp_path / "repository")
-    head = backend.register(Artifact.local(initial), metadata={})
-    repository = Repository(backend, head, current_artifact=head, checkpoint_artifact=head)
-
-    stale = SnapshotRef(revision="stale", parent_revision=None)
-    advanced = SnapshotRef(revision="live:proc:w1:1", parent_revision=head.revision)
-    with pytest.raises(ArtifactConflictError, match="active artifact moved"):
-        repository.activate(advanced, expected=stale)
-
-    assert repository.current_artifact == head
-
-    repository.activate(advanced, expected=head)
-    assert repository.current_artifact == advanced
-
-
-@pytest.mark.unit
-def test_concurrent_requests_train_and_commit_exactly_once_each(tmp_path, monkeypatch) -> None:
+@pytest.mark.integration
+def test_concurrent_requests_charge_one_submission_checkpoint_and_finish_per_session(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = CountingComponent(tmp_path / "checkpoints")
     requests_per_thread = 2
@@ -124,7 +104,7 @@ def test_concurrent_requests_train_and_commit_exactly_once_each(tmp_path, monkey
         ).start()
     ) as dispatcher:
         poll_jobs_quickly(dispatcher)
-        dispatcher.lifecycle.registry.get_or_create("math")
+        assert dispatcher.lifecycle.registry.get_or_create("math") is not None
 
         def worker(seed: int) -> None:
             for offset in range(requests_per_thread):
@@ -135,7 +115,7 @@ def test_concurrent_requests_train_and_commit_exactly_once_each(tmp_path, monkey
 
         total = requests_per_thread * thread_count
         wait_for_jobs(dispatcher, total)
-        scenario = dispatcher.lifecycle.registry.get_or_create("math")
+        scenario = dispatcher.lifecycle.registry.require("math")
         assert component.train_calls == total
         assert len({job.job_id for job in component.submitted}) == total
         assert sorted(session for job in component.submitted for session in trained_sessions(job)) == [
@@ -144,12 +124,22 @@ def test_concurrent_requests_train_and_commit_exactly_once_each(tmp_path, monkey
         assert scenario.trainer.state["jobs"] == []
         assert scenario.commit_number == COMMITS_PER_JOB * total
         # Each job published one saved checkpoint; the head is the last one.
-        head = Path(scenario.repository.materialize(scenario.repository.require_current_artifact()).local_path)
+        head = scenario.repository.materialize(scenario.repository.require_current_artifact()).local_path
+        assert head is not None
         assert (head / "model.txt").read_text() == f"w{total}"
+        history = scenario.store.history()
+        assert [row.commit_number for row in history] == list(range(1, COMMITS_PER_JOB * total + 1))
+        # Check each request against its durable records, since aggregate counts can hide a duplicate and an omission.
+        for index, job in enumerate(component.submitted, 1):
+            rows = [row for row in history if row.training_job_id == job.job_id]
+            assert len(rows) == COMMITS_PER_JOB
+            assert [row.checkpoint for row in rows] == [False, True, False]
+            path = scenario.repository.materialize(rows[1].snapshot).local_path
+            assert path is not None and (path / "model.txt").read_text() == f"w{index}"
 
 
-@pytest.mark.unit
-def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
+@pytest.mark.integration
+def test_concurrent_commits_form_one_chain_and_only_one_writer_can_activate_from_its_tip(tmp_path) -> None:
     with closing(
         assemble_dispatcher(
             backend_factory=InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
@@ -158,7 +148,8 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
             coordination=memory_coordination(),
         ).start()
     ) as dispatcher:
-        dispatcher.lifecycle.registry.get_or_create("chat")
+        registry = dispatcher.lifecycle.registry
+        assert registry.get_or_create("chat") is not None
         commits_per_thread = 3
         thread_count = 4
 
@@ -168,14 +159,14 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
                 candidate = tmp_path / f"candidate-{index}"
                 candidate.mkdir()
                 (candidate / "model.txt").write_text(f"v{index}")
-                dispatcher.lifecycle.registry.get("chat").training_commits.commit(
+                registry.require("chat").training_commits.commit(
                     TrainingCommit(state=None, artifact=Artifact.local(candidate))
                 )
 
         run_workers(thread_count, worker)
 
         total = commits_per_thread * thread_count
-        scenario = dispatcher.lifecycle.registry.get_or_create("chat")
+        scenario = registry.require("chat")
         assert scenario.commit_number == total
 
         backend = scenario.repository.backend
@@ -184,17 +175,46 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
         # the chain from the tip reaches the root snapshot in total + 1 hops, with no
         # forks or skipped links.
         node = backend.current()
-        nodes = 0
-        while True:
-            nodes += 1
-            if node.parent_revision is None:
-                break
+        chain = []
+        versions = set()
+        while node.parent_revision is not None:
+            path = backend.materialize(node).local_path
+            assert path is not None
+            versions.add((path / "model.txt").read_text())
+            chain.append(node)
+            assert len(chain) <= total, "cycle in the snapshot chain"
             node = backend.resolve_snapshot(node.parent_revision)
-        assert nodes == total + 1
+        assert versions == {f"v{i}" for i in range(total)}
+        assert [commit.snapshot for commit in scenario.store.history()] == chain[::-1]
+        assert len(chain) == total
+        # All contenders read the same tip. Only the first valid swap may move it.
+        repository = scenario.repository
+        head = chain[0]
+        stale = SnapshotRef(revision="stale", parent_revision=None)
+        with pytest.raises(ArtifactConflictError, match="active artifact moved"):
+            repository.activate(node, expected=stale)
+        assert repository.current_artifact == head
+        winners: list[SnapshotRef] = []
+
+        def activate(seed: int) -> None:
+            candidate = chain[seed + 1]
+            try:
+                repository.activate(candidate, expected=head)
+            except ArtifactConflictError as exc:
+                assert "active artifact moved" in str(exc)
+            else:
+                winners.append(candidate)
+
+        run_workers(thread_count, activate)
+        (winner,) = winners
+        assert repository.require_current_artifact() == winner
+        assert backend.current() == repository.require_checkpoint_artifact() == head
+        repository.activate(head, expected=winner)
+        assert repository.current_artifact == head
 
 
 # Fixes: a4518b4ce
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=3, deadline=None)
 @given(st.lists(st.permutations(("desired", "sets", "publish")), min_size=1, max_size=5))
 @example([("desired", "sets", "publish")] * 15)
@@ -203,7 +223,8 @@ def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(orders)
         tmp_path = Path(directory)
         with closing(
             assemble_dispatcher(
-                InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+                live=live_objects(),
+                backend_factory=InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
                 local_artifact_dir=tmp_path / "staged",
                 scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
                 coordination=memory_coordination(),
@@ -212,6 +233,11 @@ def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(orders)
             dispatcher.lifecycle.registry.get_or_create("chat")
             publisher = dispatcher.lifecycle.publisher
             assert publisher is not None
+            initial = publisher.desired("chat")
+            assert initial is not None and initial.request is not None
+            original = dispatcher.lifecycle.registry.require("chat")
+            snapshots = []
+            reloaded = threading.Event()
             stop = threading.Event()
             errors: list[BaseException] = []
 
@@ -219,15 +245,17 @@ def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(orders)
                 try:
                     while not stop.is_set():
                         dispatcher.lifecycle.registry.reload("chat")
+                        reloaded.set()
                 except BaseException as exc:
                     errors.append(exc)
 
             def reader() -> None:
                 try:
+                    assert reloaded.wait(timeout=10)
                     for order in orders:
                         for action in order:
                             if action == "desired":
-                                publisher.desired("chat")
+                                snapshots.append(publisher.desired("chat"))
                             elif action == "sets":
                                 recipe_sets.set_trajectories(dispatcher, "chat", ["missing"], {})
                             else:
@@ -248,6 +276,11 @@ def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(orders)
             t1.join(timeout=15)
             assert not t1.is_alive() and not t2.is_alive()
             assert errors == []
+            assert snapshots == [initial] * len(orders)
+            current = dispatcher.lifecycle.registry.require("chat")
+            assert current is not original and current.commit_number == 0
+            assert current.repository.current_artifact == original.repository.current_artifact
+            assert publisher.desired("chat") == initial
 
 
 def publication_dispatcher(root):

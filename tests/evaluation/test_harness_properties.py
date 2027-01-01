@@ -8,7 +8,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.harness_jobs import PI_SEED, harness_backend
 
 from reef.core.model_metadata import ModelMetadata
 from reef.evaluation.harness import runner as runner_module
@@ -21,11 +20,11 @@ from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult
 from reef.harness.runs.trajectory import final_assistant_text, reader_for
 from reef.protocol.evaluation.scores import RolloutScore
-
-pytestmark = pytest.mark.unit
+from tests.support.harness_jobs import PI_SEED, harness_backend
 
 
 # Fixes: 01912698e, 426e0116f
+@pytest.mark.property
 @settings(max_examples=40, deadline=None)
 @given(
     st.lists(st.sets(st.integers(0, 500), min_size=1, max_size=5), min_size=1, max_size=4),
@@ -45,11 +44,17 @@ def test_each_dsh_session_contributes_only_its_latest_log(generations, separator
                 (path / name).write_text(json.dumps(event, ensure_ascii=False) + '\n{"truncated":', encoding="utf-8")
             for invalid in ("v099", "v9007199254740992"):
                 (path / f"session.{invalid}.jsonl").write_text("{}\n")
-        events = reader_for("deepseek-session-jsonl")(root)
+        reader = reader_for("deepseek-session-jsonl")
+        events = reader(root)
+        for session in range(len(generations)):
+            path = root / str(session) / "session.v501.jsonl"
+            path.write_text(json.dumps({"type": "session", "data": {"id": f"new-{session}"}}) + "\n")
+        assert [event["id"] for event in reader(root)] == [f"new-{i}" for i in range(len(generations))]
     assert [e["id"] for e in events] == [f"{i}{separator}{max(row)}" for i, row in enumerate(generations)]
 
 
 # Fixes: f1d2b45d2
+@pytest.mark.property
 @given(
     st.lists(
         st.tuples(st.integers(0, 1000), st.integers(0, 1000), st.integers(0, 4), st.booleans()),
@@ -85,9 +90,16 @@ def test_pi_usage_is_conserved_across_cache_and_summary_events(rows):
             "output_tokens": sum(row[1] for row in rows),
         }
     }
+    # A recorded run consumed by another process must conserve the same totals.
+    reader = reader_for("pi-session-jsonl")
+    with TemporaryDirectory() as root:
+        path = Path(root)
+        (path / "session.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+        assert reader.agent_work(reader(path)) == work
 
 
 # Fixes: c721354f6, 425337fe9
+@pytest.mark.property
 @given(st.integers(4, 2**22), st.none() | st.integers(4, 2**22))
 @example(262144, 65536)
 @example(1048576, None)
@@ -101,8 +113,13 @@ def test_claude_window_and_default_reply_budget_share_the_effective_model_limit(
     ((_, config),) = binding.config_overlays(get_adapter("claude"))
     assert config["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == str(effective)
     assert binding.reply_tokens == min(effective // 4, 128000)
+    explicit = binding.with_env_limits({"REEF_MAX_OUTPUT_TOKENS": "3"})
+    assert explicit.reply_tokens == 3 and explicit.context_window_tokens == effective
+    assert explicit.with_env_limits({"REEF_CONTEXT_WINDOW": "16"}).reply_tokens == 3
+    assert binding.reply_tokens == min(effective // 4, 128000)
 
 
+@pytest.mark.property
 @settings(max_examples=20, deadline=None)
 @example(["a", "", "b"])
 @given(st.lists(st.text(alphabet="abc", max_size=5), min_size=1, max_size=8).map(lambda items: ["a", *items, "b"]))
@@ -116,9 +133,16 @@ def test_dsh_final_reply_preserves_empty_block_boundaries_in_both_formats(texts)
         (path / "session.jsonl").write_text(json.dumps(event) + "\n")
         (document,) = reader.to_atif(path)
         assert final_assistant_text(reader(path)) == document["steps"][0]["message"] == "\n".join(texts)
+        newer = {**message, "content": blocks[::-1]}
+        with (path / "session.jsonl").open("a") as f:
+            f.write(json.dumps({"type": "assistant/message", "data": {"message": newer}}) + "\n")
+        (extended,) = reader.to_atif(path)
+        assert final_assistant_text(reader(path)) == extended["steps"][-1]["message"] == "\n".join(texts[::-1])
+        assert extended["steps"][0]["message"] == "\n".join(texts)
 
 
 # Fixes: ba7a14756
+@pytest.mark.property
 @settings(max_examples=18, deadline=None)
 @given(st.lists(st.booleans(), min_size=1, max_size=7), st.integers(1, 3))
 @example([True, False, True], 2)
@@ -149,10 +173,13 @@ def test_a_wave_retries_only_the_missing_task_repeats(completed, repeats):
             records = backend.evaluator.runs(PI_SEED, tasks, repeats=repeats, step=2)
             assert [(record.task, record.repeat) for record in records] == expected
             assert [record.step for record in records] == [1 if done else 2 for done in successes]
-            assert calls == [[task for task, _ in expected], [task for task, _ in missed]]
+            replay = backend.evaluator.runs(PI_SEED, tasks, repeats=repeats, step=3)
+            assert replay == records and len(backend.history.runs) == len(expected)
+            assert not any(calls[2:])
+            assert calls[:2] == [[task for task, _ in expected], [task for task, _ in missed]]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(
     cancel_stage=st.sampled_from(["before_keep", "during_keep", "during_score"]),
@@ -241,6 +268,8 @@ def test_cancelled_evaluation_run_leaves_record_dir_absent_for_next_run(cancel_s
             CURRENT_PROCESS_SCOPE.reset(token)
         assert not record_dir.exists()
 
+        payload = json.dumps({"type": "agent_end", "seq": events_written, "retry": True}) + "\n"
+
         def fake_clean_run(*args, keep_dir: Path | None = None, **kwargs):
             if keep_dir is not None:
                 keep_dir.mkdir(parents=True, exist_ok=True)
@@ -252,4 +281,6 @@ def test_cancelled_evaluation_run_leaves_record_dir_absent_for_next_run(cancel_s
         scored = worker.run_and_score({}, "task", record_dir, None)
         assert scored.score.value == 1.0
         assert (record_dir / "session.jsonl").read_text(encoding="utf-8") == payload
-        assert (record_dir / runner_module.RECORD_RUN_FILE).is_file()
+        record = json.loads((record_dir / runner_module.RECORD_RUN_FILE).read_text())
+        assert (record["task"], record["score"], record["exit_code"], record["failure"]) == ("task", 1.0, 0, None)
+        assert {p.name for p in record_dir.iterdir()} == {"session.jsonl", runner_module.RECORD_RUN_FILE}

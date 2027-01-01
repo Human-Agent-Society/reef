@@ -11,7 +11,6 @@ from pathlib import Path
 
 from reef.artifact.artifact import ArtifactPublicationError, ArtifactSourceError
 
-
 #: Git configuration entries applied by default so global or system line-ending settings cannot alter bytes.
 DEFAULT_GIT_CONFIG: Mapping[str, str] = {
     "core.autocrlf": "false",

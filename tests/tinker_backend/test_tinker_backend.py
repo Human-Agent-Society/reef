@@ -8,23 +8,16 @@ import runpy
 import sys
 import threading
 import time
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
-from tests.support.job_data import content_job_id, job_data_ref
-from tests.support.local_rounds import run_rounds
-from tests.support.round_scripts import TOKEN
-from tests.support.served_app import Served
-from tests.support.serving import wait_for_serving
-from tests.support.tinker_client import MODEL, UNTRAINED, ModelClients, ModelSamplers, RemoteClient, SameSampler
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -72,6 +65,15 @@ from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.parameters import TinkerJobParameters
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.settings import TinkerSettings
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.job_data import content_job_id, job_data_ref
+from tests.support.local_rounds import run_rounds
+from tests.support.round_scripts import TOKEN
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
+from tests.support.tinker_client import MODEL, UNTRAINED, ModelClients, ModelSamplers, RemoteClient, SameSampler
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 class SampleObjective(ImportanceSamplingLoss):
@@ -690,8 +692,8 @@ def test_schedule_keeps_comparison_sets_and_handles_epochs():
         )
 
 
-@pytest.mark.unit
-def test_a_sample_longer_than_the_models_context_window_is_left_out_before_the_steps(component, client, objective):
+@pytest.mark.integration
+def test_context_shrink_skips_a_job_and_later_expansion_accepts_the_boundary(component, client, objective):
     # Tinker refuses a whole step for one row whose targets exceed the model's context window, and a long multi-turn
     # rollout can have such a row.
     longer = item(group="long")
@@ -712,6 +714,11 @@ def test_a_sample_longer_than_the_models_context_window_is_left_out_before_the_s
     )
     assert status.state == "finished" and status.metrics["unrenderable_samples"] == 2, status.error
     assert len(client.calls) == 1, "a job whose every sample is too long trains nothing"
+    assert not status.checkpoints
+    client.window = 5
+    boundary = train(component, JobData("fits", (longer,)), reference(objective), batch_size=2)
+    assert boundary.state == "finished" and len(boundary.checkpoints) == 1
+    assert [[row.tokens for row in step] for step in client.calls[-1][1]] == [[(10, 11, 20, 21, 22, 23)]]
 
 
 def rewarded_sample(
@@ -729,87 +736,48 @@ def rewarded_sample(
     return sample if segment is None else sample.with_training(segment=segment)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("oversized_index", [0, 1])
-def test_a_partially_fitting_multi_segment_attempt_is_left_out_atomically(component, client, oversized_index):
-    partial_attempt = tuple(
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.integers(2, 6), st.integers(0, 5), st.integers(3, 4))
+@example(2, 0, 4)
+@example(2, 1, 4)
+@example(6, 5, 3)
+def test_context_filter_discards_the_whole_attempt_before_both_group_objectives(count, position, window):
+    partial = tuple(
         rewarded_sample(
-            "partial",
-            1.0,
-            token=20 + index,
-            oversized=index == oversized_index,
-            segment={"index": index, "count": 2},
+            "partial", 1.0, token=40 + i, oversized=i == position % count, segment={"index": i, "count": count}
         )
-        for index in range(2)
+        for i in range(count)
     )
-    client.window = 4
-    data = JobData(
-        "partial-gmb",
-        (
-            *partial_attempt,
-            rewarded_sample("partial", 1.0, token=22),
-            rewarded_sample("valid", 1.0, token=23),
-            rewarded_sample("valid", 0.0, token=24),
-        ),
-    )
-    status = train(component, data, "group_mean_baseline", batch_size=3)
-    assert status.state == "finished" and len(status.checkpoints) == 1, status.error
-    assert status.metrics["unrenderable_samples"] == 2
-    assert status.metrics["constant_groups"] == 1
-    ((_, steps, _),) = client.calls
-    assert [(row.tokens, row.advantage) for rows in steps for row in rows] == [
-        ((10, 11, 22, 21), 0.0),
-        ((10, 11, 23, 21), 0.5),
-        ((10, 11, 24, 21), -0.5),
-    ]
+    client = RemoteClient()
+    client.window = window
+    with (
+        TemporaryDirectory() as directory,
+        closing(
+            TinkerTrainingComponent(MODEL, TinkerSettings(state_dir=directory), SingleModelClients(MODEL, client))
+        ) as component,
+    ):
+        component.start_jobs()
+        only = train(component, JobData("only-partial", partial), "group_mean_baseline", batch_size=2)
+        assert only.state == "finished" and only.metrics["unrenderable_samples"] == count
+        assert not client.calls and not only.checkpoints
 
-    only_partial = train(component, JobData("only-partial", partial_attempt), "group_mean_baseline", batch_size=2)
-    assert only_partial.state == "finished" and only_partial.metrics["unrenderable_samples"] == 2
-    assert len(client.calls) == 1, "a job whose only multi-segment attempt overflows trains nothing"
+        def train_groups(objective, metric, survivors, rewards, expected):
+            rows = tuple(
+                rewarded_sample("partial" if i < survivors else "valid", r, token=22 + i)
+                for i, r in enumerate(rewards)
+            )
+            status = train(component, JobData(objective, (*partial, *rows)), objective, batch_size=3)
+            assert status.state == "finished" and len(status.checkpoints) == 1, status.error
+            assert status.metrics["unrenderable_samples"] == count and status.metrics[metric] == 1
+            trained = [row for step in client.calls[-1][1] for row in step]
+            assert [row.tokens for row in trained] == [(10, 11, 22 + i, 21) for i in range(len(rows))]
+            assert [row.advantage for row in trained] == pytest.approx(expected)
 
-
-@pytest.mark.unit
-@pytest.mark.parametrize("oversized_index", [0, 1])
-def test_a_partially_fitting_multi_segment_attempt_drops_before_tttd_comparison_sets(
-    component, client, oversized_index
-):
-    partial_attempt = tuple(
-        rewarded_sample(
-            "partial",
-            1.0,
-            token=20 + index,
-            oversized=index == oversized_index,
-            segment={"index": index, "count": 2},
-        )
-        for index in range(2)
-    )
-    client.window = 4
-    data = JobData(
-        "partial-tttd",
-        (
-            *partial_attempt,
-            rewarded_sample("partial", 1.0, token=22),
-            rewarded_sample("partial", 0.0, token=23),
-            rewarded_sample("valid", 0.0, token=24),
-            rewarded_sample("valid", 0.5, token=25),
-            rewarded_sample("valid", 1.0, token=26),
-        ),
-    )
-    status = train(component, data, "tttd", batch_size=3)
-    assert status.state == "finished" and len(status.checkpoints) == 1, status.error
-    assert status.metrics["unrenderable_samples"] == 2
-    assert status.metrics["small_groups"] == 1
-    expected_valid, _ = adaptive_entropic_advantages([0.0, 0.5, 1.0])
-    ((_, steps, _),) = client.calls
-    rows = [row for step in steps for row in step]
-    assert [row.tokens for row in rows] == [
-        (10, 11, 22, 21),
-        (10, 11, 23, 21),
-        (10, 11, 24, 21),
-        (10, 11, 25, 21),
-        (10, 11, 26, 21),
-    ]
-    assert [row.advantage for row in rows] == pytest.approx([0.0, 0.0, *expected_valid])
+        train_groups("group_mean_baseline", "constant_groups", 1, [1.0, 1.0, 0.0], [0.0, 0.5, -0.5])
+        signal, _ = adaptive_entropic_advantages([0.0, 0.5, 1.0])
+        train_groups("tttd", "small_groups", 2, [1.0, 0.0, 0.0, 0.5, 1.0], [0.0, 0.0, *signal])
+        assert len(client.calls) == 2
 
 
 def test_loss_alignment_mask_and_ttdd_centered_kl():
@@ -1073,14 +1041,13 @@ def test_tinker_serves_its_snapshots_with_the_training_options_as_cli_text_gives
 
 
 def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(dispatcher_stack, tmp_path, objective):
-    from tests.support.request_training import request_body, scenario_samples
-
     from reef.artifact.memory import InMemoryRepositoryBackend
     from reef.control.assembly import assemble_dispatcher
     from reef.protocol.records import AgentRecord, RequestType
     from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
     from reef.storage.data.items import NewItem
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+    from tests.support.request_training import request_body, scenario_samples
 
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     settings = TinkerSettings(state_dir=str(tmp_path / "runtime"))
@@ -1467,8 +1434,8 @@ def test_a_job_closes_its_session_after_the_last_durable_checkpoint(
     assert sdk.events == [*expected, ("close", "control", "success")]
 
 
-@pytest.mark.unit
-def test_served_tinker_endpoint_returns_upstream_status_and_reason(tmp_path):
+@pytest.mark.integration
+def test_served_tinker_preserves_upstream_errors_and_recovers_on_the_same_route(tmp_path):
     import httpx
 
     class FailingSampler(RemoteClient):
@@ -1493,6 +1460,7 @@ def test_served_tinker_endpoint_returns_upstream_status_and_reason(tmp_path):
         wait_for_serving(dispatcher)
         headers = {"Authorization": f"Bearer {TOKEN}", "x-reef-scenario": "math"}
         chat = {"messages": [{"role": "user", "content": "hi"}]}
+        url = f"http://127.0.0.1:{served.port}/v1/chat/completions"
         for status, expected, message, retry_after in (
             (402, 402, "billing required", None),
             (403, 403, "forbidden key", None),
@@ -1501,13 +1469,16 @@ def test_served_tinker_endpoint_returns_upstream_status_and_reason(tmp_path):
             (504, 502, "upstream timed out", None),
         ):
             remote.error = UpstreamStatusError(message, status=status, retry_after_seconds=retry_after)
-            answer = httpx.post(
-                f"http://127.0.0.1:{served.port}/v1/chat/completions", json=chat, headers=headers, timeout=30
-            )
+            answer = httpx.post(url, json=chat, headers=headers, timeout=30)
             assert answer.status_code == expected
             assert message in answer.text
             if retry_after is not None:
                 assert answer.headers["Retry-After"] == "7"
+            remote.error = None
+            recovered = httpx.post(url, json=chat, headers=headers, timeout=30)
+            assert recovered.status_code == 200 and "Retry-After" not in recovered.headers
+            assert recovered.json()["choices"][0]["message"]["content"] == "hello"
+        assert len(remote.sampled) == 5
     finally:
         served.close()
         dispatcher.close()

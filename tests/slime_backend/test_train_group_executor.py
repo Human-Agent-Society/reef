@@ -4,12 +4,12 @@ from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
-from tests.support.executor_helpers import AttachedTestGroup
 
 from reef.execution.executor.base import Executor, ExecutorFuture, resolve
 from reef.execution.executor.failure import ExecutorFailureListener
 from reef.train.slime_backend.reef_adapters import train_groups
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
+from tests.support.executor_helpers import AttachedTestGroup
 
 
 class _Worker:
@@ -30,7 +30,7 @@ class _Worker:
 
     def parallel_layout(self):
         self.layout_calls += 1
-        return {"dp_size": 2, "cp_size": 1}
+        return {"dp_size": 2, "cp_size": 2 if self.args.split_layout and self.rank else 1}
 
     def train(self, rollout_id, data, *, external_data):
         self.train_calls.append((rollout_id, data, external_data))
@@ -93,6 +93,7 @@ def make_group():
             "launches": [],
             "start_ids": [4, 4],
             "fail_init_rank": None,
+            "split_layout": False,
             "fail_save_rank": None,
             "train_barrier": None,
         }
@@ -118,10 +119,26 @@ def make_group():
         group.release()
 
 
-@pytest.mark.unit
-def test_custom_executor_starts_the_workers_once_and_reads_their_parallel_layout(make_group) -> None:
-    group = make_group()
-
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ({"fail_init_rank": 1}, "worker init failed"),
+        ({"start_ids": [4, 5]}, "disagree on start rollout"),
+        ({"split_layout": True}, "disagree on training parallel config"),
+    ],
+)
+def test_executor_restart_uses_fresh_workers_after_partial_initialization(make_group, fault, reason):
+    group = make_group(**fault)
+    with pytest.raises(RuntimeError, match=reason):
+        group.create()
+    (failed,) = group.args.launches
+    assert [worker.shutdown_calls for worker in failed.workers] == [1, 1]
+    with pytest.raises(RuntimeError, match="not running"):
+        _ = group.executor
+    group.args.fail_init_rank = None
+    group.args.start_ids = [4, 4]
+    group.args.split_layout = False
     assert group.create() == [4, 4]
     assert group.train_parallel_config == {"dp_size": 2, "cp_size": 1}
     executor = group.executor
@@ -132,8 +149,9 @@ def test_custom_executor_starts_the_workers_once_and_reads_their_parallel_layout
         assert worker.init_calls == [("initial-checkpoint", "actor", True, True)]
         assert worker.layout_calls == 1
     assert group.create() is None
-    assert len(group.args.launches) == 1
+    assert len(group.args.launches) == 2
 
+    assert resolve(group.async_train(4, "retry")) == [{"rank": rank, "external_data": None} for rank in range(2)]
     assert group.save_model(4, force_sync=True) == [0, 1]
     group.release()
     group.release()
@@ -141,7 +159,8 @@ def test_custom_executor_starts_the_workers_once_and_reads_their_parallel_layout
     # Released workers stay released: a group never starts its workers again on its own.
     with pytest.raises(RuntimeError, match="not running"):
         group.async_train(5, "batch")
-    assert len(group.args.launches) == 1
+    assert len(group.args.launches) == 2
+    assert all(not w.train_calls and not w.save_calls and w.shutdown_calls == 1 for w in failed.workers)
 
 
 @pytest.mark.integration
@@ -206,22 +225,9 @@ def test_a_save_leaves_the_checkpoint_load_arguments_as_they_are(make_group) -> 
     ) == before
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("overrides", [{"fail_init_rank": 1}, {"start_ids": [4, 5]}])
-def test_failed_or_inconsistent_initialization_releases_the_entire_group(make_group, overrides) -> None:
-    group = make_group(**overrides)
-
-    with pytest.raises(RuntimeError):
-        group.create()
-
-    assert [worker.shutdown_calls for worker in group.args.launches[0].workers] == [1, 1]
-    with pytest.raises(RuntimeError, match="not running"):
-        _ = group.executor
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", ["critic_config", "critic_init"])
-def test_create_train_groups_releases_actor_when_critic_setup_fails(
+def test_critic_setup_failure_rolls_back_both_groups_before_recovery(
     make_group,
     monkeypatch: pytest.MonkeyPatch,
     failure,
@@ -265,6 +271,16 @@ def test_create_train_groups_releases_actor_when_critic_setup_fails(
             assert args.launches[1].launch_options["role"] == "critic"
         for launched in args.launches:
             assert [worker.shutdown_calls for worker in launched.workers] == [1, 1]
+        assert args.start_rollout_id is None
+        monkeypatch.setattr(train_groups, "prepare_critic_args", lambda config: SimpleNamespace(**vars(config)))
+        actor, critic = train_groups.create_train_groups(
+            args, {"actor": "shared-placement", "critic": "shared-placement"}, actor_cls=_Worker
+        )
+        assert critic is not None and args.start_rollout_id == 4
+        assert [actor.save_model(4), critic.save_model(4)] == [[0, 1], [0, 1]]
+        actor.release()
+        critic.release()
+        assert all(worker.shutdown_calls == 1 for launch in args.launches for worker in launch.workers)
     finally:
         for launched in args.launches:
             launched.shutdown()
@@ -289,6 +305,7 @@ def test_create_train_groups_validates_actor_weight_sync_override_before_launchi
     make_group, tmp_path, monkeypatch: pytest.MonkeyPatch, overrides, refusal
 ) -> None:
     import yaml
+
     from tests.support.slime_component import install_slime_parser_stubs
 
     install_slime_parser_stubs()
@@ -356,6 +373,7 @@ def test_create_train_groups_resolves_default_scheduler_override_after_role_over
     expected_critic: tuple[bool, bool],
 ) -> None:
     import yaml
+
     from tests.support.slime_component import install_slime_parser_stubs
 
     install_slime_parser_stubs()

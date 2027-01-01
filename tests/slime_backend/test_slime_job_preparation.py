@@ -6,11 +6,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.chat_templates import CharTemplate
-from tests.support.conversations import conversation
-from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PgAlgorithm
-from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.trajectories import policy_trajectory
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import rendered_job_data
@@ -21,6 +18,11 @@ from reef.train.slime_backend.objectives.loss_families import resolve_loss_famil
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
+from tests.support.chat_templates import CharTemplate
+from tests.support.conversations import conversation
+from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PgAlgorithm
+from tests.support.objectives import SLIME_ALGORITHMS
+from tests.support.trajectories import policy_trajectory
 
 SFT_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:SampleSftObjective"
 TWO_EPOCH_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:TwoEpochObjective"
@@ -189,7 +191,7 @@ def test_a_recorded_rollout_trains_once_it_is_rendered_and_its_action_mask_is_it
     """A trajectory of recorded calls carries no tensors and no action mask. The training component renders it; every
     trained token of the ``sao`` row is then an action."""
     batch = JobData("d", (make_trajectory((conversation("c1", 3),), 1.0),))
-    (sample,) = batch.samples
+    (sample,) = trajectories(batch)
     assert not {"tokens", "action_mask"} & set(sample.training)
     objective = SLIME_ALGORITHMS["sao"]
     unrendered = prepare_slime_job(batch, objective, {}, StepScheduling(), step_size=1)
@@ -208,16 +210,20 @@ def test_a_recorded_rollout_trains_once_it_is_rendered_and_its_action_mask_is_it
     assert data["response_lengths"] == [len(loss_mask)] and data["tokens"] == [row[1]]
 
 
-@pytest.mark.unit
-def test_sao_preparation_counts_the_jobs_in_its_state() -> None:
-    batch = JobData(
-        "math:data:1",
-        (policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5, action_mask=(1,)),),
-    )
-
-    first = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1)
-    second = prepare_slime_job(batch, "sao", first.next_algorithm_state, StepScheduling(), step_size=1)
-
-    assert first.metrics == {"steps": 1, "rollouts": 1, "optimizer_steps": 1}
-    assert first.next_algorithm_state == {"steps": 1}
-    assert second.next_algorithm_state == {"steps": 2}
+@pytest.mark.property
+@given(st.integers(0, 100), st.lists(st.integers(1, 6), min_size=1, max_size=5))
+@example(0, [1, 1])
+@example(3, [4, 1, 6])
+def test_sao_job_count_advances_once_per_batch_independently_of_optimizer_steps(initial, widths):
+    state = {"steps": initial} if initial else {}
+    for count, width in enumerate(widths, initial + 1):
+        batch = JobData(
+            f"math:data:{count}",
+            tuple(policy_trajectory(f"i{i}", (5, 1), (1,), (-0.1,), 0.5, action_mask=(1,)) for i in range(width)),
+        )
+        before = dict(state)
+        job = prepare_slime_job(batch, "sao", state, StepScheduling(), step_size=1)
+        assert state == before
+        assert job.metrics == {"steps": count, "rollouts": width, "optimizer_steps": width}
+        assert job.next_algorithm_state == {"steps": count}
+        state = job.next_algorithm_state

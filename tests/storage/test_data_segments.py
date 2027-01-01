@@ -14,7 +14,6 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import event, func, select
-from tests.support.conversations import calls
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.server.startup import build_dispatcher
@@ -30,10 +29,10 @@ from reef.storage.data.segments import (
     SegmentStore,
     segment_lines,
 )
-from reef.storage.sql.data import compaction
+from reef.storage.sql.data import compaction, writes
 from reef.storage.sql.data import store as sql_data
-from reef.storage.sql.data import writes
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
+from tests.support.conversations import calls
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}}
 

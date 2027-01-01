@@ -1,7 +1,28 @@
 from __future__ import annotations
 
+import json
+from contextlib import closing
+from itertools import permutations
+from pathlib import Path
+
 import pytest
 from sqlalchemy import select
+
+from reef.artifact.components import ComponentSpec, ScenarioComponents
+from reef.control.trainers.builder import TrainerSpec, build_trainers
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
+from reef.control.trainers.trainer import Trainer
+from reef.control.trainers.trainer_types import PendingTrainingResult
+from reef.core.errors import TrainingStartRefusedError
+from reef.core.tasks.harbor import write_harbor_task
+from reef.core.training_request import TrainingRequest
+from reef.protocol.samples import TrajectorySample
+from reef.storage.data.items import NewItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.train.component import ScenarioRoot
+from reef.train.types.commits import PreparedCommit
+from reef.train.types.results import TrainingCommit
 from tests.support.component_trainers import advance_job
 from tests.support.harbor_tasks import task_for
 from tests.support.records import memory_records
@@ -9,44 +30,24 @@ from tests.support.request_training import queue_trainer_request, request_traine
 from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
 from tests.support.samples import open_sample_store
 
-from reef.artifact.components import ComponentSpec, ScenarioComponents
-from reef.control.trainers.builder import TrainerSpec, build_trainers
-from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.control.trainers.trainer import ComponentTrainer, Trainer
-from reef.control.trainers.trainer_types import PendingTrainingResult
-from reef.core.errors import TrainingStartRefusedError
-from reef.core.tasks.harbor import write_harbor_task
-from reef.core.training_request import TrainingRequest
-from reef.storage.data.items import NewItem
-from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.sql.data.store import SQLiteDataStore
-from reef.train.component import ScenarioRoot
-from reef.train.types.commits import PreparedCommit
-from reef.train.types.results import TrainingCommit
 
-
-@pytest.mark.unit
-def test_one_trainer_spec_is_bound_to_the_component_it_trains_or_to_the_records() -> None:
-    spec = TrainerSpec()
-
-    def components(*names: str) -> ScenarioComponents:
-        return ScenarioComponents({name: ComponentSpec() for name in names})
-
-    def build(served: ScenarioComponents) -> tuple[ComponentTrainer, ...]:
-        return build_trainers(spec, "math", memory_records("math"), components=served, algorithm_states={})
-
-    for served, bound in ((components(), "records"), (components("weights"), "weights")):
-        (component_trainer,) = build(served)
-        assert component_trainer.component == bound and not component_trainer.trainer.trains
-        component_trainer.trainer.close()
-    # Of several components, a trainer binds the one that it trains, and a trainer that trains none the records.
-    (records,) = build(components("weights", "harness"))
-    assert records.component == "records"
-    records.trainer.close()
-    spec = TrainerSpec(component="harness")
-    (harness,) = build(components("weights", "harness"))
-    assert harness.component == "harness"
-    harness.trainer.close()
+@pytest.mark.property
+def test_single_trainer_binding_is_independent_of_component_order() -> None:
+    names = ("weights", "harness", "tools")
+    for count in range(len(names) + 1):
+        for order in permutations(names, count):
+            served = ScenarioComponents({name: ComponentSpec() for name in order})
+            for trained in (None, *names):
+                (bound,) = build_trainers(
+                    TrainerSpec(component=trained),
+                    "math",
+                    memory_records("math"),
+                    components=served,
+                    algorithm_states={},
+                )
+                with closing(bound.trainer):
+                    expected = trained if trained in order else order[0] if len(order) == 1 else "records"
+                    assert bound.component == expected and not bound.trainer.trains
 
 
 def finish(trainer: Trainer) -> None:
@@ -62,14 +63,14 @@ def test_pending_result_requires_matching_snapshot_state_and_job() -> None:
     result = TrainingCommit({"steps": 1}, training_job_id="job-1")
     for steps in (0, 1, 2):
         for job_id in (None, "job-1", "job-2"):
-            prepared = PreparedCommit({"steps": steps}, 0, 0, training_job_id=job_id)
+            prepared = PreparedCommit({"steps": steps}, training_job_id=job_id)
             if steps == 1 and job_id == "job-1":
                 PendingTrainingResult(result, prepared_commit=prepared)
             else:
                 with pytest.raises(ValueError, match=r"prepared.*match.*result"):
                     PendingTrainingResult(result, prepared_commit=prepared)
     with pytest.raises(TypeError, match=r"state.*mapping"):
-        PendingTrainingResult(TrainingCommit(None), prepared_commit=PreparedCommit({}, 0, 0))
+        PendingTrainingResult(TrainingCommit(None), prepared_commit=PreparedCommit({}))
 
 
 class _RefusingRoots(RecordingComponent):
@@ -79,13 +80,9 @@ class _RefusingRoots(RecordingComponent):
         raise ValueError("the root holds other weights")
 
 
-@pytest.mark.unit
-def test_a_new_trainer_starts_from_its_root_and_a_refused_root_refuses_the_trainer() -> None:
-    """A trainer without committed state starts at the component's start of its scenario's root; it needs the root,
-    and a root that the component cannot start from is a ``TrainingStartRefusedError`` that names the root."""
-    _, samples = open_sample_store(None, "math")
-    trainer = request_trainer("math", RecordingComponent(), samples)
-    assert JobLoopState.from_dict(trainer.state).start == "recording:base"
+@pytest.mark.integration
+def test_trainer_restarts_from_its_last_commit_even_if_the_root_becomes_unreadable() -> None:
+    session, samples = open_sample_store(None, "math")
     with pytest.raises(ValueError, match="starts from the scenario's root: give root"):
         Trainer.build(
             "math",
@@ -96,34 +93,27 @@ def test_a_new_trainer_starts_from_its_root_and_a_refused_root_refuses_the_train
         TrainingStartRefusedError, match=r"from its root snapshot local:.*: the root holds other weights"
     ):
         request_trainer("math", _RefusingRoots(), samples)
-    # Committed state wins: the root is not read.
-    committed = JobLoopState("committed").to_dict()
-    restored = request_trainer("math", _RefusingRoots(), samples, state=committed)
-    assert restored.state == committed
 
-
-@pytest.mark.unit
-def test_a_restored_trainer_trains_the_next_request_from_its_committed_state() -> None:
-    """The committed state is all that a new trainer needs: it reads no root, and it counts on from the finished
-    jobs."""
-    session, samples = open_sample_store(None, "math")
     component = RecordingComponent()
-    first = request_trainer("math", component, samples)
-    queue_trainer_request(first, "t1", request_id="r1")
-    first.jobs.settle_commit(first.jobs.prepare_commit(advance_job(first.jobs)))
-    finish(first)
-    state = first.algorithm_state_dict()
-    assert JobLoopState.from_dict(state).finished_jobs == 1
-
-    second = request_trainer("math", component, samples, state=state)
-    assert second.state == state
-    queue_trainer_request(second, "t2", request_id="r2")
-    second.jobs.settle_commit(second.jobs.prepare_commit(advance_job(second.jobs)))
-    finish(second)
-    assert JobLoopState.from_dict(second.state).finished_jobs == 2
-    assert [batch.request_id for batch in component.batches] == ["r1", "r2"]
-    assert [sample.trajectory["session_id"] for sample in component.batches[1].samples] == ["t2"]
-    session.close()
+    with closing(session):
+        with closing(request_trainer("math", component, samples)) as first:
+            assert JobLoopState.from_dict(first.state).start == "recording:base"
+            queue_trainer_request(first, "t1", request_id="r1")
+            first.jobs.settle_commit(first.jobs.prepare_commit(advance_job(first.jobs)))
+            finish(first)
+            state = json.loads(json.dumps(first.algorithm_state_dict()))
+            assert JobLoopState.from_dict(state).finished_jobs == 1
+        fresh = _RefusingRoots()
+        with closing(request_trainer("math", fresh, samples, state=state)) as second:
+            assert second.state == state
+            queue_trainer_request(second, "t2", request_id="r2")
+            second.jobs.settle_commit(second.jobs.prepare_commit(advance_job(second.jobs)))
+            finish(second)
+            assert JobLoopState.from_dict(second.state).finished_jobs == 2
+            assert [batch.request_id for batch in component.batches + fresh.batches] == ["r1", "r2"]
+            (trained,) = fresh.batches[0].samples
+            assert isinstance(trained, TrajectorySample) and trained.trajectory["session_id"] == "t2"
+            assert fresh.submitted[0].previous_job_id == component.submitted[0].job_id
 
 
 def test_a_trainer_that_trains_needs_the_samples_and_a_lone_job_loop_gets_them_in_memory() -> None:
@@ -154,75 +144,44 @@ def test_a_trainer_that_trains_needs_the_samples_and_a_lone_job_loop_gets_them_i
     idle.close()
 
 
-@pytest.mark.unit
-def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_data_store(tmp_path) -> None:
-    _session, samples = open_sample_store(tmp_path / "records", "math")
-    job_store = SQLiteDataStore(
-        tmp_path / "jobs",
-        samples.data.task_files,
-        job_directories=samples.data.job_directories.directories,
-    )
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["trajectory", "task"])
+def test_job_store_owns_the_materialized_rows_across_retries(tmp_path, kind) -> None:
+    session, samples = open_sample_store(tmp_path / "records", "math")
+    content: Path | dict
+    assert isinstance(samples.data, SQLiteDataStore)
+    if kind == "task":
+        files = LocalTaskFileStore(tmp_path / "job-tasks")
+        store = SQLiteDataStore(tmp_path / "jobs", files)
+        content = write_harbor_task(task_for("sample", "record-1", 9000), tmp_path)
+    else:
+        store = SQLiteDataStore(
+            tmp_path / "jobs", samples.data.task_files, job_directories=samples.data.job_directories.directories
+        )
+        content = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1}]}
     try:
         samples.data.create(
-            samples.owner,
-            [
-                NewItem(
-                    "t1",
-                    {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1}]},
-                    {"kind": "trajectory", "scenarios": {"math": "train"}},
-                )
-            ],
+            samples.owner, [NewItem("sample", content, {"kind": kind, "scenarios": {"math": "train"}})]
         )
-
-        trainer = request_trainer("math", RecordingComponent(), samples, data_store=job_store)
-        request = TrainingRequest.from_json(
-            {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {}, "samples": ["t1"]},
-            request_id="req-1",
-        )
-        trainer.queue_requests([request])
-        written = trainer.job_data.write(request)
-
-        assert written.directory.reader is job_store.job_directories
-        with job_store.transaction() as connection:
-            job_keys = list(connection.scalars(select(job_store.job_directory_table.c.key)))
-        with samples.data.transaction() as connection:
-            sample_keys = list(connection.scalars(select(samples.data.job_directory_table.c.key)))
-        assert job_keys == [written.directory.directory_key]
-        assert sample_keys == []
+        with closing(request_trainer("math", RecordingComponent(), samples, data_store=store)) as trainer:
+            request = TrainingRequest("train", "s-1", "r-1", id="req", samples=("sample",))
+            trainer.queue_requests([request])
+            assert trainer.job_data is not None
+            written = trainer.job_data.write(request)
+            assert trainer.job_data.write(request) is written
+            assert written.directory.reader is store.job_directories
+            assert written.directory.kind == kind and written.directory.read().sample_count == 1
+            with store.transaction() as connection:
+                assert list(connection.scalars(select(store.job_directory_table.c.key))) == [
+                    written.directory.directory_key
+                ]
+            with samples.data.transaction() as connection:
+                assert list(connection.scalars(select(samples.data.job_directory_table.c.key))) == []
+            trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
+            finish(trainer)
+            assert JobLoopState.from_dict(trainer.state).finished_jobs == 1
     finally:
-        job_store.close()
-
-
-@pytest.mark.unit
-def test_a_batched_task_request_copies_task_files_to_a_separate_job_store(tmp_path) -> None:
-    _session, samples = open_sample_store(tmp_path / "records", "math")
-    job_tasks = LocalTaskFileStore(tmp_path / "job-tasks")
-    job_store = SQLiteDataStore(tmp_path / "jobs", job_tasks)
-    try:
-        samples.data.create(
-            samples.owner,
-            [
-                NewItem(
-                    "task-a",
-                    write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path),
-                    {"kind": "task", "scenarios": {"math": "train"}},
-                )
-            ],
-        )
-
-        trainer = request_trainer("math", RecordingComponent(), samples, data_store=job_store)
-        request = TrainingRequest.from_json(
-            {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {}, "samples": ["task-a"]},
-            request_id="req-task",
-        )
-        trainer.queue_requests([request])
-        written = trainer.job_data.write(request)
-
-        assert written.directory.reader is job_store.job_directories
-        assert written.directory.read().sample_count == 1
-        with job_store.transaction() as connection:
-            job_keys = list(connection.scalars(select(job_store.job_directory_table.c.key)))
-        assert job_keys == [written.directory.directory_key]
-    finally:
-        job_store.close()
-        job_tasks.close()
+        store.close()
+        if kind == "task":
+            files.close()
+        session.close()

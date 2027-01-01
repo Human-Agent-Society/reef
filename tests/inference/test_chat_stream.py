@@ -4,13 +4,15 @@ import json
 from itertools import combinations, product
 
 import pytest
-from reef_client.provider_protocol import SSEFrameDecoder, frame_data
-from tests.support.json_reads import count_json_reads
+from hypothesis import example, given
+from hypothesis import strategies as st
+from reef_client.provider_protocol import SSEFrameDecoder, StreamFold, frame_data, stream_events
 
 from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
 from reef.inference.chat_streaming import (
     ChatStreamRelay,
     StreamedToolCall,
+    StreamingToolParser,
     _AnthropicEventWriter,
     _OpenAIChunkWriter,
     _sse_event,
@@ -21,6 +23,7 @@ from reef.inference.chat_streaming import (
     stream_error_frame,
 )
 from reef.inference.dialects import event_bytes
+from tests.support.json_reads import count_json_reads
 
 
 @pytest.mark.property
@@ -119,7 +122,7 @@ def test_stream_error_frame_is_detected_by_sse_failure(path: str, event_type: st
     assert sse_failure(frame) == "the provider reported a stream error"
     for cut in range(len(frame) + 1):
         decoder = SSEFrameDecoder()
-        (event,) = (*decoder.feed(frame[:cut]), *decoder.feed(frame[cut:]))
+        (event,) = decoder.feed(frame[:cut]) + decoder.feed(frame[cut:])
         assert json.loads(frame_data(event)) == payload
         assert sse_failure(event) == "the provider reported a stream error"
 
@@ -138,7 +141,7 @@ def test_a_frame_that_json_cannot_read_ends_a_stream_only_with_an_event_of_its_o
                 start = wire.index(terminal.encode())
                 for cut in range(start - len(separator) - 6, start + len(terminal) + 1):
                     decoder = SSEFrameDecoder()
-                    (frame,) = (*decoder.feed(wire[:cut]), *decoder.feed(wire[cut:]))
+                    (frame,) = decoder.feed(wire[:cut]) + decoder.feed(wire[cut:])
                     assert sse_payloads(frame) == expected
                     assert frame_ends_stream(path, frame) is (len(expected) == 2)
     terminal = '{"type": "response.completed"}'
@@ -205,7 +208,7 @@ def test_sse_frame_writes_one_data_line_in_the_form_that_its_caller_asks_for(
     assert frame == expected
     for cut in range(len(frame) + 1):
         decoder = SSEFrameDecoder()
-        (decoded,) = (*decoder.feed(frame[:cut]), *decoder.feed(frame[cut:]))
+        (decoded,) = decoder.feed(frame[:cut]) + decoder.feed(frame[cut:])
         assert json.loads(frame_data(decoded)) == payload
         assert decoder.finish() == b""
 
@@ -227,7 +230,7 @@ def test_a_frame_named_by_its_type_keeps_its_event_line_when_the_type_is_null(wr
         assert json.loads(frame.split(b"data: ")[1]) == {"type": kind}
 
 
-class FixedToolParser:
+class FixedToolParser(StreamingToolParser):
     """Supply a fixed list of streamed tool calls for one chunk."""
 
     def __init__(self, calls: list[StreamedToolCall]) -> None:
@@ -269,58 +272,103 @@ def test_only_a_cut_reply_may_omit_a_streamed_call_with_valid_json(finish_reason
 
 @pytest.mark.property
 @pytest.mark.parametrize("streamed", [0, 1, 2])
-def test_calls_after_a_broken_one_keep_distinct_wire_ids_and_indices(streamed: int) -> None:
+@given(st.lists(st.text(max_size=24), max_size=4), st.integers(1, 64))
+@example([], 1)
+def test_calls_after_a_broken_one_keep_distinct_wire_ids_and_indices(
+    streamed: int, extra: list[str], width: int
+) -> None:
     # SGLang can skip broken JSON in the completed parse after streaming it.
     broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
     functions = [{"name": "bash", "arguments": '{"command": "ls"}'}, {"name": "read", "arguments": '{"path": "a.py"}'}]
+    functions.extend({"name": "read", "arguments": json.dumps({"path": path}, ensure_ascii=False)} for path in extra)
     valid = [StreamedToolCall(i, f["name"], f["arguments"]) for i, f in enumerate(functions, 1)]
     relay = openai_relay(StreamedToolCall(0, "write_file", broken), *valid[:streamed])
     calls = [{"id": f"call-{i}", "type": "function", "function": f} for i, f in enumerate(functions, 1)]
-    sent = tool_deltas(relay.piece("text", "<tool_call>"))
-    assert len(sent) == streamed + 1
-    sent.extend(tool_deltas(relay.reconcile({"content": None, "tool_calls": calls})))
-    assert len({call["id"] for call in sent}) == 3
+    frames = relay.piece("text", "<tool_call>")
+    assert len(tool_deltas(frames)) == streamed + 1
+    frames.extend(relay.reconcile({"content": None, "tool_calls": calls}))
+    sent = tool_deltas(frames)
+    assert len({call["id"] for call in sent}) == 1 + len(functions)
     assert sent[0]["index"] == 0 and sent[0]["function"]["arguments"] == broken
     assert sent[1:] == [{"index": i, **call} for i, call in enumerate(calls, 1)]
+    wire = b"".join(frames)
+    fold = StreamFold()
+    for event in stream_events(wire[i : i + width] for i in range(0, len(wire), width)):
+        fold.add(event)
+    assert fold.response is not None
+    received = fold.response["choices"][0]["message"]["tool_calls"]
+    assert received[0]["function"] == {"name": "write_file", "arguments": broken}
+    assert received[1:] == calls
 
 
 @pytest.mark.property
 def test_two_calls_of_one_tool_match_in_order_for_every_prefix_of_the_first() -> None:
     first, second = json.dumps({"path": 'a file "é"'}, ensure_ascii=False), '{"path": "b"}'
-    for cut in range(len(first) + 1):
-        relay = openai_relay(StreamedToolCall(0, "read", first[:cut]), StreamedToolCall(1, "read", second))
-        sent = tool_deltas(relay.piece("text", "<tool_call>"))
+    for cut, other in product(range(len(first) + 1), range(len(second) + 1)):
+        relay = openai_relay(StreamedToolCall(0, "read", first[:cut]), StreamedToolCall(1, "read", second[:other]))
+        frames = relay.piece("text", "<tool_call>")
+        sent = tool_deltas(frames)
         calls = [
             {"id": "unset", "type": "function", "function": {"name": "read", "arguments": arguments}}
             for arguments in (first, second)
         ]
-        rest = tool_deltas(relay.reconcile({"content": None, "tool_calls": calls}))
+        rest = relay.reconcile({"content": None, "tool_calls": calls})
         assert [call["id"] for call in calls] == [delta["id"] for delta in sent]
+        assert len({call["id"] for call in calls}) == 2
         assert [delta["index"] for delta in sent] == [0, 1]
-        assert sent[1]["function"]["arguments"] == second
-        assert [delta["index"] for delta in rest] == ([0] if cut < len(first) else [])
-        assert "".join(delta["function"]["arguments"] for delta in [sent[0], *rest]) == first
+        assert [delta["function"]["arguments"] for delta in sent] == [first[:cut], second[:other]]
+        assert tool_deltas(rest) == [
+            {"index": i, "function": {"arguments": suffix}}
+            for i, suffix in enumerate((first[cut:], second[other:]))
+            if suffix
+        ]
+        fold = StreamFold()
+        for event in stream_events(frames + rest):
+            fold.add(event)
+        assert fold.response is not None and fold.response["choices"][0]["message"]["tool_calls"] == calls
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("after", ["text", "tool_use", "finish"])
-def test_an_anthropic_stream_writer_emits_signature_delta_before_closing_thinking(after: str) -> None:
+@pytest.mark.property
+@given(
+    plan=st.lists(st.text(min_size=1, max_size=30), min_size=1, max_size=6),
+    after=st.sampled_from(["text", "tool_use", "finish"]),
+    width=st.integers(1, 128),
+)
+@example(plan=["plan"], after="text", width=1)
+@example(plan=["plan"], after="tool_use", width=2)
+@example(plan=["plan"], after="finish", width=3)
+def test_thinking_has_one_signature_before_close_and_folds_back_to_the_original_plan(plan, after, width):
     writer = _AnthropicEventWriter("msg-1", model="model", input_tokens=1)
-    frames = [*writer.start(), *writer.thinking("plan")]
+    frames = writer.start()
+    for piece in plan:
+        frames.extend(writer.thinking(piece))
     if after == "text":
         frames.extend(writer.text("answer"))
     elif after == "tool_use":
-        frames.extend(writer.tool_call(0, "call-1", "bash", "{}", announced=True))
+        frames.extend(writer.tool_call(0, "call-1", "bash", "{", announced=True))
+        frames.extend(writer.tool_call(0, "call-1", "bash", "}", announced=False))
     frames.extend(writer.finish({"stop_reason": "end_turn", "stop_sequence": None}, output_tokens=2))
-    events = [json.loads(line[6:]) for frame in frames for line in frame.splitlines() if line.startswith(b"data: {")]
-    thinking_events = [event for event in events if event.get("index") == 0]
-    kinds = [
-        event["delta"]["type"] if event["type"] == "content_block_delta" else event["type"]
-        for event in thinking_events
+    wire = b"".join(frames)
+    events = list(stream_events(wire[i : i + width] for i in range(0, len(wire), width)))
+    first = [event for event in events if event.get("index") == 0]
+    assert first[0]["type"] == "content_block_start" and first[0]["content_block"]["signature"] == ""
+    assert first[-1]["type"] == "content_block_stop"
+    assert all(event["type"] == "content_block_delta" for event in first[1:-1])
+    assert [event["delta"] for event in first[1:-1]] == [
+        *({"type": "thinking_delta", "thinking": piece} for piece in plan),
+        {"type": "signature_delta", "signature": LOCAL_THINKING_SIGNATURE},
     ]
-    assert kinds == ["content_block_start", "thinking_delta", "signature_delta", "content_block_stop"]
-    assert thinking_events[0]["content_block"]["signature"] == ""
-    assert thinking_events[2]["delta"]["signature"] == LOCAL_THINKING_SIGNATURE
+    fold = StreamFold()
+    for event in events:
+        fold.add(event)
+    assert events[-1]["type"] == "message_stop" and fold.response is not None
+    thinking, *remaining = fold.response["content"]
+    assert thinking == {"type": "thinking", "thinking": "".join(plan), "signature": LOCAL_THINKING_SIGNATURE}
+    assert [item["type"] for item in remaining] == ([] if after == "finish" else [after])
+    if after == "tool_use":
+        assert remaining[0]["input"] == {} and remaining[0]["id"] == "call-1"
+    elif after == "text":
+        assert remaining[0]["text"] == "answer"
 
 
 # Fixes: 8eb099207, 4cae813ad

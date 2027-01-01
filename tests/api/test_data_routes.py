@@ -19,18 +19,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.harbor_tasks import task_for
-from tests.support.runtime_stubs import StubFacts
-from tests.support.trajectory_uploads import (
-    TOKEN,
-    dispatcher_for,
-    install_policy,
-    served,
-    trajectory_lines,
-    upload_live,
-    upload_trajectories,
-)
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -50,6 +38,18 @@ from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.harbor_tasks import task_for
+from tests.support.runtime_stubs import StubFacts
+from tests.support.trajectory_uploads import (
+    TOKEN,
+    dispatcher_for,
+    install_policy,
+    served,
+    trajectory_lines,
+    upload_live,
+    upload_trajectories,
+)
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
@@ -1481,20 +1481,22 @@ def test_empty_data_service_url_is_refused():
         DataClient("", token=TOKEN)
 
 
-@pytest.mark.unit
-def test_collections_use_aggregate_counts_and_batched_export_and_sync(
+@pytest.mark.integration
+def test_collection_sync_and_batched_export_preserve_archive_order_and_replay_without_rereading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from contextlib import closing
     from types import SimpleNamespace
+    from unittest.mock import Mock
 
     from reef.control.operations import data_transfer
     from reef.control.operations.collections import add_to_scenario, list_collections, read_collection, save_collection
     from reef.control.operations.data import delete_item, delete_items, sync_touched
-    from reef.control.operations.data_transfer import run_export
+    from reef.control.operations.data_transfer import ArchiveWriters, run_export
     from reef.core.work.data import DataExportRequest
     from reef.storage.data.items import NewItem
     from reef.storage.data.local_tasks import LocalTaskFileStore
+    from reef.storage.data.sync import ScenarioUses
     from reef.storage.scenario.record_items import record_item
     from reef.storage.sql.data.store import SQLiteDataStore
 
@@ -1545,8 +1547,9 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
                 return tuple(SimpleNamespace(id=item_id, final=self.states[item_id]) for item_id in item_ids)
 
         queue = FakeQueue()
-        scenarios = SimpleNamespace(scenario_owner=lambda scenario: "acme", check_use=lambda *args: None)
-        data = SimpleNamespace(require_store=lambda: store, queue=queue, scenarios=scenarios)
+        scenarios = Mock(spec=ScenarioUses)
+        scenarios.scenario_owner.return_value = "acme"
+        data = DataAccess(store, Mock(spec=WorkQueue, wraps=queue), scenarios)
 
         monkeypatch.setattr(
             store,
@@ -1584,23 +1587,14 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
         monkeypatch.setattr(
             store, "read", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected store.read call"))
         )
-        written: list[bytes] = []
-
-        class FakeWriters:
-            """An archive writer: ``write`` adds the bytes of ``source`` to ``written``, and writes nothing to ``uri``."""
-
-            def write(self, uri, source):
-                written.append(Path(source).read_bytes())
-
-            def write_export(self, uri, source):
-                self.write(uri, source)
-                return
-
-        export_req = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1"))
-        result = run_export(data, FakeWriters(), export_req)
+        writers = ArchiveWriters()
+        export_req = DataExportRequest(
+            owner="acme", uri=(tmp_path / "two.tar.gz").as_uri(), ids=("s/rec-2", "s/rec-1")
+        )
+        result = run_export(data, writers, export_req)
         assert result.items == 2
         assert read_many_calls == [["s/rec-2", "s/rec-1"]]
-        assert written
+        assert (tmp_path / "two.tar.gz").is_file()
         # The export reads ``EXPORT_READ_ITEMS`` items at a time. When it reads the next ones, it holds only the item
         # that it wrote last of the earlier ones.
         read_many_calls.clear()
@@ -1616,10 +1610,26 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
 
         monkeypatch.setattr(store, "read_many", lifetime_read_many)
         monkeypatch.setattr(data_transfer, "EXPORT_READ_ITEMS", 2)
-        three = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1", "s/rec-2"))
-        assert run_export(data, FakeWriters(), three).items == 3
+        archive = tmp_path / "three.tar.gz"
+        three = DataExportRequest(owner="acme", uri=archive.as_uri(), ids=("s/rec-2", "s/rec-1", "s/rec-2"))
+        completed = run_export(data, writers, three, export_id="repeat")
+        assert completed.items == 3
         assert read_many_calls == [["s/rec-2", "s/rec-1"], ["s/rec-2"]]
         assert held == [0, 1]
+        with tarfile.open(archive) as saved:
+            manifest = saved.extractfile("manifest.jsonl")
+            assert manifest is not None
+            rows = [json.loads(line) for line in manifest]
+            assert tuple(row["id"] for row in rows) == three.ids
+            payloads = []
+            for row in rows:
+                member = saved.extractfile(row["path"])
+                assert member is not None
+                payloads.append(json.load(member))
+            assert payloads == [rec2.content, rec1.content, rec2.content]
+        read_many_calls.clear()
+        assert run_export(data, writers, three, export_id="repeat") == completed
+        assert not read_many_calls
 
         # A delete that another write overlapped answers not found, after it syncs the scenario that uses the item.
         monkeypatch.setattr(store, "delete", lambda owner, item_id: False)
@@ -1865,5 +1875,37 @@ def test_metadata_updates_enforce_expected_revisions(tmp_path: Path, monkeypatch
                 json={"ids": ["old/t2"], "lists": {"tags": {"add": ["plain"]}}},
             )
         ).status == 200
+
+    served(dispatcher, check)
+
+
+def test_a_sync_repair_is_scoped_to_one_known_scenario_and_changes_no_item(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        route = f"{base}/sync"
+        for scenario, owner in (("math", "acme"), ("other", "beta")):
+            response = await client.post("/reef/scenarios", headers=AUTH, json={"name": scenario, "owner": owner})
+            assert response.status == 201, await response.text()
+        await upload_trajectories(client, AUTH, "t", scenario="math", base=base)
+        store = dispatcher.data.require_store()
+        before = store.uses.page("acme", "math", kinds=["trajectory"])
+        initial = store.uses.sync_revisions([("acme", "math")])
+        assert (await client.post(route, json={"scenario": "math"})).status == 401
+        for body in ({}, {"scenario": "a/b"}, {"scenario": ["math"]}, {"scenario": "math", "extra": 1}):
+            assert (await client.post(route, headers=AUTH, json=body)).status == 400
+        for scenario in ("unknown", "other"):
+            response = await client.post(route, headers=AUTH, json={"scenario": scenario})
+            assert response.status == 404
+            assert "beta" not in await response.text()
+        assert store.uses.sync_revisions([("acme", "math")]) == initial
+        response = await client.post(route, headers=AUTH, json={"scenario": "math"})
+        assert response.status == 202, await response.text()
+        receipt = await response.json()
+        assert receipt["owner"] == "acme" and receipt["scenario"] == "math"
+        assert receipt["recorded"] and receipt["sync_id"]
+        assert store.uses.sync_revisions([("acme", "math")]) != initial
+        assert store.uses.page("acme", "math", kinds=["trajectory"]) == before
 
     served(dispatcher, check)

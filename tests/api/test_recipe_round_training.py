@@ -11,10 +11,6 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.harbor_tasks import task_for
-from tests.support.round_scripts import TOKEN, bearer
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.trajectory_uploads import dispatcher_for, served
 
 from reef.control.operations.recipe_rounds import ANSWERED_ROUNDS
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -24,6 +20,10 @@ from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_jobs import JobStatus
 from reef.protocol.samples import TaskSample
 from reef.storage.data.training_job import TrainingJob
+from tests.support.harbor_tasks import task_for
+from tests.support.round_scripts import TOKEN, bearer
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.trajectory_uploads import dispatcher_for, served
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/s/data"

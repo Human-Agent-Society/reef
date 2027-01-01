@@ -4,11 +4,13 @@ import types
 from itertools import product
 
 import pytest
-from tests.support.stub_engine import bare_worker
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
 from reef.inference.engines.sglang.config import SGLangSettings
+from tests.support.stub_engine import bare_worker
 
 torch = pytest.importorskip("torch")
 ray = pytest.importorskip("ray", reason="requires the optional Ray runtime")
@@ -17,7 +19,10 @@ pytest.importorskip("slime")
 from slime.utils import dp_schedule, misc
 
 from reef.inference.engines.sglang import worker as sglang_worker
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
+from reef.train.slime_backend.preparation import to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters import batches
+from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
 
 @pytest.fixture
@@ -150,16 +155,15 @@ def test_recovery_starts_only_dead_engines(killed):
 
 @pytest.mark.integration
 def test_reef_external_fields_are_tensorized_without_patching_slime() -> None:
-    data = {
+    data: dict[str, list] = {
         "action_masks": [[1, 0]],
         "advantages": [[0.5, -0.25]],
         "topk_indices": [[[3, 7], [4, 8]]],
         "prm_teacher_topk_log_probs_cand": [[[[-0.1, -0.2], [-0.3, -0.4]]]],
     }
 
-    from tests.support.objectives import SLIME_ALGORITHMS
-
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+    from tests.support.objectives import SLIME_ALGORITHMS
 
     # Each family declares its own columns; the manager applies whatever the
     # active family declared. Both sets here, so one call covers the table.
@@ -203,57 +207,35 @@ def test_uncertain_weight_update_synchronously_retires_engine_handles(killed) ->
     assert len(killed) == len(engines)
 
 
-@pytest.mark.unit
-def test_recovered_engine_is_paused_before_an_in_place_update_continues(killed) -> None:
-    lifecycle: list[str] = []
+@pytest.mark.property
+def test_publication_pause_reaches_survivors_and_replacements_before_resume(killed):
+    from unittest.mock import Mock, call
 
-    class RecordingRemote:
-        def __init__(self, event: str) -> None:
-            self.event = event
-
-        def remote(self, *args):
-            lifecycle.append(f"{self.event}:{','.join(map(str, args))}")
-            return self.event
-
-    class DeadServerGroup(_ServerGroup):
+    class RecoveringGroup(_ServerGroup):
         def recover(self):
-            self.all_engines[:] = [
-                types.SimpleNamespace(check_health=_RemoteMethod(object()), pause_generation=RecordingRemote("pause"))
-            ]
+            self.all_engines[:] = [engine or Mock() for engine in self.all_engines]
 
-    manager = _worker(DeadServerGroup([None]))
-    manager.control.paused = True
-
-    manager.recover_updatable_engines()
-
-    assert lifecycle == ["pause:in_place"]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("pause_mode", ["retract", "in_place"])
-def test_a_pause_before_a_publication_reaches_each_live_engine_in_the_configured_mode(killed, pause_mode: str) -> None:
-    """Each engine actor clears its own cache in a retracting pause (``tests/inference/engines/sglang/test_sglang_engine.py``)."""
-    calls: list[str] = []
-
-    class RecordingRemote:
-        def __init__(self, event: str) -> None:
-            self.event = event
-
-        def remote(self, *args):
-            calls.append(":".join((self.event, *map(str, args))))
-            return self.event
-
-    engines = [
-        types.SimpleNamespace(check_health=_RemoteMethod(object()), pause_generation=RecordingRemote("pause"))
-        for _ in range(2)
-    ]
-    # The dead slot recovers later; the pause fences the engines that survive.
-    group = _ServerGroup([*engines, None])
-    manager = _worker(group, SGLangSettings("model", 1, 1, 1, pause_mode=pause_mode))
-
-    manager.pause_generation_for_update()
-
-    assert calls == [f"pause:{pause_mode}"] * 2
+    for mode in ("in_place", "retract"):
+        for present in product((False, True), repeat=3):
+            group = RecoveringGroup([Mock() if alive else None for alive in present])
+            worker = _worker(group, SGLangSettings("model", 1, 1, 1, pause_mode=mode))
+            worker.pause_generation_for_update()
+            for engine in group.all_engines:
+                if engine is not None:
+                    engine.pause_generation.remote.assert_called_once_with(mode)
+            missing = present.count(False)
+            assert worker.recover_updatable_engines() == missing
+            assert worker.recover_updatable_engines() == 0
+            assert worker.control.paused and worker.control.pause_confirmed
+            for alive, engine in zip(present, group.all_engines, strict=True):
+                count = 2 if alive and missing else 1
+                assert engine.pause_generation.remote.call_args_list == [call(mode)] * count
+                engine.continue_generation.remote.assert_not_called()
+            worker.continue_generation_after_update()
+            assert not worker.control.paused and not worker.control.pause_confirmed
+            for engine in group.all_engines:
+                engine.continue_generation.remote.assert_called_once_with()
+    assert killed == []
 
 
 @pytest.mark.property
@@ -270,6 +252,7 @@ def test_the_artifact_id_follows_each_sample_through_partial_multi_step_partitio
                 "producing_artifact_ids": artifacts,
             }
         )
+        assert len(packed) == 2
         for rank, fields in enumerate(packed):
             expected = ids[: sizes[0]][rank::2] + ids[sizes[0] :][rank::2]
             assert fields["partition"] == expected
@@ -289,7 +272,7 @@ def _manager_for_schedule(monkeypatch: pytest.MonkeyPatch, *, global_batch_size:
     monkeypatch.setattr(dp_schedule, "build_dp_schedule", _round_robin_dp_schedule)
     monkeypatch.setattr(ray, "put", lambda value, **_kwargs: value)
     monkeypatch.setattr(misc, "Box", lambda value: value)
-    args = types.SimpleNamespace(
+    args = SlimeArguments(
         global_batch_size=global_batch_size,
         rollout_data_transport="object-store",
         custom_rollout_data_keys=keys,
@@ -298,41 +281,43 @@ def _manager_for_schedule(monkeypatch: pytest.MonkeyPatch, *, global_batch_size:
     return batches.TrainingBatchProcessor(args, {"dp_size": 2})
 
 
-@pytest.mark.unit
-def test_dp_packaging_splices_reef_step_sizes_with_a_partial_tail(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = _manager_for_schedule(monkeypatch, global_batch_size=99)
+@pytest.mark.property
+@settings(max_examples=16, deadline=None)
+@given(st.lists(st.booleans(), min_size=0, max_size=7))
+@example([False, True])
+def test_distillation_sampler_rows_follow_noncontiguous_rank_partitions(flags):
+    with pytest.MonkeyPatch.context() as patch:
+        family = SdftAlgorithm()
+        recorded_rows = [True, False, *flags]
+        size = len(recorded_rows)
+        manager = _manager_for_schedule(patch, global_batch_size=size, keys=family.rollout_data_keys)
+        manager.tensor_dtypes = dict(family.rollout_tensor_dtypes)
+        rows = []
+        for number, recorded in enumerate(recorded_rows, 1):
+            tokens = [0, *range(number)]
+            probabilities = [-float(number)] * number if recorded else []
+            rows.append([f"s{number}", tokens, [1] * number, probabilities, 1.0, tokens, 1.0])
+        payload = {"loss": "sdft", "samples": rows, "rollout_ids": list(range(size)), "external_step_sizes": [size]}
+        packed = manager.prepare_external_train_data(to_slime_rollout_data(payload, family))
+        assert len(packed) == 2
+        for rank, fields in enumerate(packed):
+            assert fields["partition"] == list(range(rank, size, 2))
+            assert "rollout_log_probs" not in fields
+            for local, index in enumerate(fields["partition"]):
+                values = fields["distill_sampler_log_probs"][local]
+                assert values.dtype == torch.float32
+                assert fields["distill_sampler_present"][local] == bool(rows[index][3])
+                assert values.tolist() == (rows[index][3] or [0.0] * (index + 1))
 
-    packed = manager._split_train_data_by_dp(
-        {
-            "tokens": [[10], [11], [20], [30], [31], [40]],
-            "rollout_ids": [0, 0, 1, 2, 2, 3],
-            "external_step_sizes": [2, 2],
-        }
-    )
 
-    # step 0 = rollouts {0, 1} = samples [0, 1, 2]; step 1 = rollouts {2, 3} = samples [3, 4, 5]
-    assert [rank["partition"] for rank in packed] == [[0, 2, 3, 5], [1, 4]]
-    assert [[row.tolist() for row in rank["tokens"]] for rank in packed] == [[[10], [20], [30], [40]], [[11], [31]]]
-    assert [rank["micro_batch_indices"] for rank in packed] == [[[0, 1], [2, 3]], [[0], [1]]]
-    assert packed[0]["num_microbatches"] == [1, 1]
-    assert packed[0]["global_batch_sizes"] == [2, 2]
-
-    partial = manager._split_train_data_by_dp(
-        {"tokens": [[1], [2], [3], [4], [5]], "rollout_ids": [0, 1, 2, 3, 4], "external_step_sizes": [3, 2]}
-    )
-    assert partial[0]["global_batch_sizes"] == [3, 2]
-    assert [rank["partition"] for rank in partial] == [[0, 2, 3], [1, 4]]
-
-
-@pytest.mark.unit
-def test_packing_many_steps_visits_each_rollout_row_a_bounded_number_of_times(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.lists(st.integers(2, 6), min_size=1, max_size=8), st.lists(st.integers(0, 31), max_size=20), st.booleans())
+@example([2, 2], [0, 2], True)
+@example([3, 2], [], False)
+@example([2] * 32, list(range(64)), False)
+def test_partitioned_rollouts_reconstruct_each_step_with_linear_row_visits(sizes, duplicates, adjacent):
     class RolloutIds(list[int]):
-        """An ordered list of integer rollout IDs, with repeats allowed.
-
-        Each instance starts with zero visits. Each iterator yields IDs in list order and increments
-        the same instance counter once per ID yielded, including on repeated or partial traversals.
-        """
-
         visits = 0
 
         def __iter__(self):
@@ -340,20 +325,27 @@ def test_packing_many_steps_visits_each_rollout_row_a_bounded_number_of_times(mo
                 self.visits += 1
                 yield rollout_id
 
-    # The second row of each rollout comes after all the first rows.
-    rollouts = RolloutIds([*range(64), *range(64)])
-    processor = _manager_for_schedule(monkeypatch, global_batch_size=2)
-    ranks = processor.prepare_external_train_data(
-        {
-            "tokens": [[index] for index in range(len(rollouts))],
-            "rollout_ids": rollouts,
-            "external_step_sizes": [2] * 32,
-        }
-    )
-
-    assert ranks[0]["partition"] == [row for index in range(0, 64, 2) for row in (index, index + 64)]
-    assert ranks[1]["partition"] == [row for index in range(1, 64, 2) for row in (index, index + 64)]
-    assert rollouts.visits <= 4 * len(rollouts)
+    # Assign ownership before interleaving extra rows. Each rank's microbatch should
+    # reconstruct exactly its share of each step, regardless of earlier uneven splits.
+    owners = [step for step, size in enumerate(sizes) for _ in range(size)]
+    ids = [*range(len(owners)), *(i % len(owners) for i in duplicates)]
+    if adjacent:
+        ids.sort()
+    rollouts = RolloutIds(ids)
+    data = {"tokens": [[i] for i in range(len(ids))], "rollout_ids": rollouts, "external_step_sizes": sizes}
+    with pytest.MonkeyPatch.context() as patch:
+        ranks = _manager_for_schedule(patch, global_batch_size=99).prepare_external_train_data(data)
+    assert rollouts.visits <= 4 * len(ids)
+    assert len(ranks) == 2
+    for rank, result in enumerate(ranks):
+        assert result["global_batch_sizes"] == sizes
+        assert result["num_microbatches"] == [1] * len(sizes)
+        batches = result["micro_batch_indices"]
+        assert [i for batch in batches for i in batch] == list(range(len(result["partition"])))
+        assert [row.item() for row in result["tokens"]] == result["partition"]
+        for step, batch in enumerate(batches):
+            rows = [i for i, rid in enumerate(ids) if owners[rid] == step]
+            assert [result["partition"][i] for i in batch] == rows[rank::2]
 
 
 def test_shutdown_retires_the_engines_and_the_router_once(killed):

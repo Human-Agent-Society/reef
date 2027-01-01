@@ -23,11 +23,14 @@ import types
 from itertools import product
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
 
-def _install_single_rank_mpu() -> None:
+@pytest.fixture(autouse=True)
+def single_rank_mpu(monkeypatch):
     """Provide a cp_size=1 ``megatron.core.mpu`` so the helpers take the
     no-context-parallel path without a real Megatron install.
 
@@ -44,19 +47,15 @@ def _install_single_rank_mpu() -> None:
         pass
     else:
         return
-    core = types.ModuleType("megatron.core")
+    core = types.SimpleNamespace()
     core.mpu = types.SimpleNamespace(
         get_context_parallel_world_size=lambda: 1,
         get_context_parallel_rank=lambda: 0,
     )
-    sys.modules["megatron.core"] = core
+    monkeypatch.setitem(sys.modules, "megatron.core", core)
 
-
-_install_single_rank_mpu()
 
 from argparse import Namespace
-
-from tests.support.reference_algorithms import sao
 
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sao.worker import (
@@ -64,6 +63,7 @@ from reef.train.slime_backend.objectives.sao.worker import (
     get_skip_observation_advantages_and_returns,
     sao_advantages,
 )
+from tests.support.reference_algorithms import sao
 
 pytestmark = pytest.mark.usefixtures("without_torch_compile")
 
@@ -174,8 +174,8 @@ def test_sao_advantages_hook_fixed_lambda_matches_reference() -> None:
     args = _sao_hook_args(lambd=0.9, gamma=0.99)
     samples = [([1.0, 2.0, 3.0], mask, 5.0) for mask in product((0, 1), repeat=3)]
     samples.append(([0.5, -0.5], (1, 1), -1.0))
-    values, masks, rewards = zip(*samples, strict=True)
-    data = _hook_rollout_data(values, rewards, masks)
+    rows, masks, rewards = zip(*samples, strict=True)
+    data = _hook_rollout_data(rows, rewards, masks)
     sao_advantages(args, data)
 
     for i, (values, mask, reward) in enumerate(samples):
@@ -252,37 +252,37 @@ def test_sao_advantages_hook_requires_critic_values() -> None:
     assert policy.grad.tolist() == pytest.approx([-0.75])
 
 
-@pytest.mark.unit
-def test_critic_role_uses_lambda_one_while_actor_adapts_on_the_same_batch() -> None:
-    # Role separation (paper: lambda_critic = 1, lambda_policy length-adaptive):
-    # the critic role's args come out of configure_critic_args with the
-    # adaptive lambda disabled and lambd pinned to sao_critic_lambda, so the
-    # same hook produces MC-flavoured value targets for the critic and
-    # length-adaptive advantages for the actor on the same synthetic batch.
-    values, reward, mask = [1.0, -2.0, 3.0, 0.5], 4.0, [1, 0, 1, 1]
-    actor_args = _sao_hook_args(sao_length_adaptive_lambda=True, sao_lambda_alpha=1.5, sao_critic_lambda=1.0)
-    critic_args = _sao_hook_args(sao_length_adaptive_lambda=True, sao_lambda_alpha=1.5, sao_critic_lambda=1.0)
-    resolve_loss_family(SAO).configure_critic_args(critic_args)
-
-    actor_data = _hook_rollout_data([values], [reward], [mask])
-    critic_data = _hook_rollout_data([values], [reward], [mask])
-    sao_advantages(actor_args, actor_data)
-    sao_advantages(critic_args, critic_data)
-
-    actor_lambda = 1 - 1 / (1.5 * len(values))
-    ref_actor_adv, _ = _reference_gae(values, reward, mask, 1.0, actor_lambda)
-    _, ref_critic_ret = _reference_gae(values, reward, mask, 1.0, 1.0)
-
-    assert actor_data["advantages"][0].tolist() == pytest.approx(ref_actor_adv, abs=1e-9)
-    assert critic_data["returns"][0].tolist() == pytest.approx(ref_critic_ret, abs=1e-9)
-    # The separation must be observable: the two lambdas differ, so the
-    # critic's value targets differ from what the actor's lambda would give.
-    _, actor_lambda_ret = _reference_gae(values, reward, mask, 1.0, actor_lambda)
-    assert critic_data["returns"][0].tolist() != pytest.approx(actor_lambda_ret, abs=1e-9)
+@pytest.mark.property
+@settings(max_examples=24, deadline=None)
+@given(
+    st.lists(st.tuples(st.integers(-10, 10), st.integers(0, 1)), min_size=1, max_size=20),
+    st.integers(-8, 8),
+    st.sampled_from([1.0, 1.5, 3.0]),
+)
+@example([(2, 1), (-4, 0), (6, 1), (1, 1)], 4, 1.5)
+def test_actor_and_critic_resolve_different_return_horizons_for_each_sample(rows, reward, alpha):
+    values = [x / 2 for x, _ in rows]
+    mask = [flag for _, flag in rows]
+    # Include a two-step action with a known nonzero bootstrapping difference.
+    samples = [(values, reward, mask), ([0.0, 1.0], 2.0, [1, 1])]
+    for critic in (True, False):
+        args = _sao_hook_args(sao_length_adaptive_lambda=True, sao_lambda_alpha=alpha, sao_critic_lambda=1.0)
+        if critic:
+            resolve_loss_family(SAO).configure_critic_args(args)
+        data = _hook_rollout_data(*zip(*samples, strict=True))
+        sao_advantages(args, data)
+        for i, (states, score, actions) in enumerate(samples):
+            lambd = 1.0 if critic else 1 - 1 / (alpha * len(states))
+            advantages, returns = _reference_gae(states, score, actions, 1.0, lambd)
+            assert data["advantages"][i].tolist() == pytest.approx(advantages, abs=1e-9)
+            assert data["returns"][i].tolist() == pytest.approx(returns, abs=1e-9)
 
 
-@pytest.mark.unit
-def test_skip_observation_gae_runs_without_host_sync() -> None:
+@pytest.mark.property
+@settings(max_examples=16, deadline=None)
+@given(st.lists(st.tuples(st.integers(-20, 20), st.integers(0, 1)), min_size=1, max_size=20))
+@example([(1, 1), (-1, 0), (4, 1), (-2, 0), (0, 1), (6, 0)])
+def test_masked_gae_stays_on_device_across_empty_and_ragged_responses(rows):
     from tests.slime_backend.sync_guard import HostSyncError, forbid_host_sync
 
     with pytest.raises(HostSyncError), forbid_host_sync():
@@ -292,16 +292,17 @@ def test_skip_observation_gae_runs_without_host_sync() -> None:
     with pytest.raises(HostSyncError), forbid_host_sync():
         _ = torch.nonzero(torch.tensor([0, 1, 0]))
 
-    values = torch.tensor([0.5, -0.5, 2.0, -1.0, 0.0, 3.0], dtype=torch.float64)
-    mask = torch.tensor([1, 0, 1, 0, 1, 0], dtype=torch.int64)
+    values = torch.tensor([v / 2 for v, _ in rows], dtype=torch.float64)
+    mask = torch.tensor([flag for _, flag in rows], dtype=torch.int64)
+    n = len(rows)
     with forbid_host_sync():
-        adv, ret = get_skip_observation_advantages_and_returns(6, 6, values, -2.0, mask, 0.99, 0.95)
+        adv, ret = get_skip_observation_advantages_and_returns(n, n, values, -2.0, mask, 0.99, 0.95)
         empty_adv, empty_ret = get_skip_observation_advantages_and_returns(
-            6, 6, values, 3.0, torch.zeros_like(mask), 0.99, 0.95
+            n, n, values, 3.0, torch.zeros_like(mask), 0.99, 0.95
         )
         zero_adv, zero_ret = get_skip_observation_advantages_and_returns(0, 0, values[:0], 3.0, mask[:0], 0.99, 0.95)
     ref_adv, ref_ret = _reference_gae(values.tolist(), -2.0, mask.tolist(), 0.99, 0.95)
     assert adv.tolist() == pytest.approx(ref_adv, abs=1e-9)
     assert ret.tolist() == pytest.approx(ref_ret, abs=1e-9)
-    assert empty_adv.tolist() == [0.0] * 6 and empty_ret.tolist() == [0.0] * 6
+    assert empty_adv.tolist() == [0.0] * n and empty_ret.tolist() == [0.0] * n
     assert zero_adv.numel() == 0 and zero_ret.numel() == 0

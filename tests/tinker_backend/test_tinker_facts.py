@@ -6,16 +6,14 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-from tests.support.hugging_face_hub import COMMIT
-from tests.support.scenario_roots import refusal
-from tests.support.spindle import BASE
-from tests.support.spindle import MODEL as SPINDLE_MODEL
-from tests.support.spindle import SPINDLE, Exporter, SpindleClient
-from tests.support.spindle import settings as spindle_settings
-from tests.support.tinker_client import MODEL, RemoteClient
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -33,6 +31,12 @@ from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerDeployment
 from reef.train.tinker_backend.parameters import TinkerJobDefaults, tinker_parameters_schema
 from reef.train.tinker_backend.settings import TinkerSettings
+from tests.support.hugging_face_hub import COMMIT
+from tests.support.scenario_roots import refusal
+from tests.support.spindle import BASE, SPINDLE, Exporter, SpindleClient
+from tests.support.spindle import MODEL as SPINDLE_MODEL
+from tests.support.spindle import settings as spindle_settings
+from tests.support.tinker_client import MODEL, RemoteClient
 
 ITEM = RootSource("item", item="upload-1", uri="file:///upload/", version="")
 #: The job defaults of a deployment that sets none of them: the defaults of ``TinkerServiceSettings``.
@@ -75,54 +79,58 @@ def assert_same_answers(
     assert all(mine == theirs for mine, theirs in answers)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("options", "service"), [({"lora_rank": 8}, None), ({"lora_rank": 32, "base_url": SPINDLE}, SPINDLE)]
-)
-def test_the_tinker_facts_of_a_config_answer_as_the_component_of_the_same_config(tmp_path, options, service) -> None:
-    config = {"type": TinkerDeployment.component_type, "state_dir": str(tmp_path / "state"), **options}
-    # No API key: the facts need no client.
-    facts = training_backend_facts(config, model_path=MODEL, environ={})
-    assert facts == TinkerFacts(MODEL, service, options["lora_rank"], DEFAULTS)
-    assert facts.artifact_format is None
-    assert facts.default_start_inputs == {
-        "model": MODEL,
-        "lora_rank": str(options["lora_rank"]),
-        **({} if service is None else {"service": service}),
-    }
-    client = RemoteClient()
-    component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "state"), **options), SingleModelClients(MODEL, client)
-    )
-    try:
-        assert component.facts == facts
-        rank = options["lora_rank"]
-        roots = [
-            manifest_root(
-                tmp_path / "same", TinkerCheckpoint(MODEL, rank, "tinker://a/state", "tinker://a/s", service=service)
-            ),
-            manifest_root(
-                tmp_path / "rank", TinkerCheckpoint(MODEL, 4, "tinker://b/state", "tinker://b/s", service=service)
-            ),
-            # A LoRA of another model trains with the clients of that model.
-            manifest_root(
-                tmp_path / "model",
-                TinkerCheckpoint("other/model", rank, "tinker://c/state", "tinker://c/s", service=service),
-            ),
-            reference_root(tmp_path / "empty", None),
-            default_root(tmp_path / "default", facts),
-        ]
-        assert_same_answers(facts, component, roots, [True, False, True, False, True])
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(1, 64), st.sampled_from([None, SPINDLE]), st.integers(1, 16), st.floats(1e-6, 1e-2))
+@example(8, None, 1, 1e-4)
+@example(32, SPINDLE, 1, 1e-4)
+@example(8, None, 4, 0.001)
+def test_tinker_deployment_admits_the_same_models_and_defaults_as_its_component(rank, service, batch, rate):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        options = {
+            "state_dir": str(root / "state"),
+            "lora_rank": rank,
+            "batch_size": batch,
+            "learning_rate": rate,
+            "base_url": service,
+        }
+        config = {"type": TinkerDeployment.component_type, **options}
+        facts = training_backend_facts(config, model_path=MODEL, environ={})
+        assert facts == TinkerFacts(MODEL, service, rank, TinkerJobDefaults(batch, rate, 0.0))
+        assert facts.artifact_format is None
+        assert facts.default_start_inputs == {
+            "model": MODEL,
+            "lora_rank": str(rank),
+            **({} if service is None else {"service": service}),
+        }
         assert dict(facts.default_start().files) == {BASE_FILE: BaseRoot(facts.default_start_inputs).to_text()}
-        # A job from the default start trains a new LoRA of the model. Nothing called the service.
-        assert component.start_at(Path(component.root_start(roots[-1]))) == FreshStart(MODEL)
-        assert client.initializations == 0
-    finally:
-        component.close()
+        for kind in ("trajectory", "task"):
+            assert facts.job_defaults(kind) == {"batch_size": batch, "learning_rate": rate, "kl_coef": 0.0}
+            assert set(facts.job_defaults(kind)) <= set(tinker_parameters_schema(kind)["properties"])
+        client = RemoteClient()
+        with closing(
+            TinkerTrainingComponent(MODEL, TinkerSettings(**options), SingleModelClients(MODEL, client))
+        ) as component:
+            same = TinkerCheckpoint(MODEL, rank, "tinker://a/state", "tinker://a/s", service=service)
+            other = replace(same, base_model="other/model")
+            roots = [
+                manifest_root(root / "same", same),
+                manifest_root(root / "rank", replace(same, lora_rank=4 if rank != 4 else 8)),
+                manifest_root(root / "model", other),
+                manifest_root(root / "service", replace(same, service=SPINDLE if service is None else None)),
+                reference_root(root / "empty", None),
+                default_root(root / "default", facts),
+            ]
+            assert_same_answers(facts, component, roots, [True, False, True, False, False, True])
+            assert component.start_at(Path(component.root_start(roots[-1]))) == FreshStart(MODEL)
+            assert component.start_at(Path(component.root_start(roots[0]))) == same
+            assert component.start_at(Path(component.root_start(roots[2]))) == other
+            assert client.initializations == 0
 
 
-@pytest.mark.unit
-def test_the_spindle_facts_of_a_config_answer_as_the_component_of_the_same_config(tmp_path) -> None:
+@pytest.mark.integration
+def test_spindle_reference_and_default_converge_while_a_checkpoint_resumes(tmp_path) -> None:
     settings = spindle_settings(tmp_path)
     config = {
         "type": SpindleFullDeployment.component_type,
@@ -156,7 +164,13 @@ def test_the_spindle_facts_of_a_config_answer_as_the_component_of_the_same_confi
         assert_same_answers(facts, component, roots, [True, False, True, False, True, True])
         # The default start is the reference to the base revision, and a job from it starts the base's own weights.
         assert dict(facts.default_start().files) == {REFERENCE_FILE: json.dumps(revision.to_dict()) + "\n"}
-        assert component.start_at(Path(component.root_start(roots[-1]))) == FreshStart(SPINDLE_MODEL)
+        default = component.root_start(roots[-1])
+        assert component.start_at(Path(default)) == FreshStart(SPINDLE_MODEL)
+        assert component.start_at(Path(component.root_start(roots[2]))) == FreshStart(SPINDLE_MODEL)
+        assert component.start_at(Path(component.root_start(roots[0]))) == TinkerCheckpoint(
+            SPINDLE_MODEL, None, "tinker://a/state", "tinker://a/s", service=SPINDLE
+        )
+        assert component.root_start(roots[-1]) == default
     finally:
         component.close()
 
@@ -173,27 +187,9 @@ def test_the_facts_check_their_values() -> None:
     with pytest.raises(ValueError, match="is not the repo of the base"):
         SpindleFullFacts("other/model", SPINDLE, HuggingFaceRevision.parse(BASE), DEFAULTS)
     with pytest.raises(TypeError, match="defaults must be a TinkerJobDefaults"):
-        TinkerFacts(MODEL, None, 8, None)
+        TinkerFacts(MODEL, None, 8, json.loads("null"))
     with pytest.raises(ValueError, match="learning_rate must be positive"):
         TinkerJobDefaults(1, 0.0, 0.0)
-
-
-@pytest.mark.unit
-def test_the_facts_state_the_default_job_parameters_of_the_deployment(tmp_path) -> None:
-    config = {
-        "type": TinkerDeployment.component_type,
-        "state_dir": str(tmp_path / "state"),
-        "lora_rank": 8,
-        "batch_size": 4,
-        "learning_rate": 0.001,
-    }
-    facts = training_backend_facts(config, model_path=MODEL, environ={})
-    defaults = facts.job_defaults("trajectory")
-    # kl_coef keeps the settings' default, which the deployment does not set.
-    assert defaults == {"batch_size": 4, "learning_rate": 0.001, "kl_coef": 0.0}
-    assert facts.job_defaults("task") == defaults
-    # A default that the schema does not admit would fail every job that took it.
-    assert set(defaults) <= set(tinker_parameters_schema("trajectory")["properties"])
 
 
 def test_the_facts_need_no_sdk_or_training_framework(tmp_path) -> None:

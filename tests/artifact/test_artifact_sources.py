@@ -25,7 +25,6 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.hugging_face_hub import COMMIT, MemoryHub
 
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.files import DirectoryFiles, directory_checksum
@@ -34,7 +33,6 @@ from reef.artifact.sources import (
     ArtifactSourceReader,
     ArtifactSources,
     DownloadedSnapshot,
-    HuggingFaceReader,
     HuggingFaceRevision,
     HuggingFaceRevisionFiles,
     S3Reader,
@@ -42,6 +40,7 @@ from reef.artifact.sources import (
     model_directory,
     read_reference,
 )
+from tests.support.hugging_face_hub import COMMIT, MemoryHub
 
 
 class MemoryFiles(SourceFiles):
@@ -120,19 +119,26 @@ def test_the_checksum_covers_the_files_and_their_paths_only(parents, weights) ->
 
 @pytest.mark.integration
 def test_a_file_uri_import_survives_source_edits_and_keeps_ordinary_permissions(tmp_path: Path) -> None:
+    modes = {"config.json": 0o4600, "sub/weights.bin": 0o2640, "run.sh": 0o6755}
     originals = {"config.json": b"{}", "sub/weights.bin": b"w", "run.sh": b"#!/bin/sh\n"}
-    source = write_tree(tmp_path / "my source", originals)
-    (source / "run.sh").chmod(0o755 | stat.S_ISUID | stat.S_ISGID)
+    source = write_tree(tmp_path / "my source #1", originals)
+    for name, mode in modes.items():
+        (source / name).chmod(mode)
     assert "%20" in source.as_uri()
-    files = ArtifactSources.from_setting(()).open(source.as_uri())
+    sources = ArtifactSources.from_setting(())
+    files = sources.open(source.as_uri())
     assert (files.version, files.reference, files.paths()) == ("", None, tuple(sorted(originals)))
     checksum = files.checksum()
     target = copied(files, tmp_path / "target")
-    for name, content in originals.items():
+    for name in originals:
         (source / name).write_bytes(b"changed")
-        assert (target / name).read_bytes() == content
-    assert directory_checksum(target) == checksum
-    assert stat.S_IMODE((target / "run.sh").stat().st_mode) == 0o755
+    # A second import must keep the ordinary bits even after the original files have changed.
+    second = copied(sources.open(target.as_uri()), tmp_path / "second")
+    for directory in (target, second):
+        assert directory_checksum(directory) == checksum
+        assert {key: (directory / key).read_bytes() for key in tree(directory)} == originals
+        for key, mode in modes.items():
+            assert stat.S_IMODE((directory / key).stat().st_mode) == mode & 0o777
 
 
 @pytest.mark.integration
@@ -147,8 +153,6 @@ def test_a_file_uri_requires_an_absolute_directory(name) -> None:
         path = Path(root) / name
         uri = path.as_uri()
         with pytest.raises(ValueError, match="absolute directory"):
-            sources.open("file://relative/path")
-        with pytest.raises(ValueError, match="absolute directory"):
             sources.open(uri)
         path.write_bytes(b"weights")
         with pytest.raises(ValueError, match="absolute directory"):
@@ -161,16 +165,13 @@ def test_a_file_uri_requires_an_absolute_directory(name) -> None:
 @pytest.mark.integration
 def test_a_uri_goes_to_the_reader_of_its_scheme(tmp_path: Path) -> None:
     sources = ArtifactSources.from_setting([f"{__name__}:MemoryReader"])
-    # A configured reader replaces the built-in reader of a scheme it reads.
-    assert sorted(type(reader).__name__ for reader in sources.readers) == [
-        "FileReader",
-        "HuggingFaceReader",
-        "MemoryReader",
-    ]
+    with pytest.raises(ValueError, match="absolute directory"):
+        sources.open("file://relative/path")
     for name in ("model", "model 2", "weights-β"):
         folder = write_tree(tmp_path / name, {"uri.txt": name.encode()})
         for uri, expected, version in (
             (folder.as_uri(), name.encode(), ""),
+            (f"mem://{name}", f"mem://{name}".encode(), "v1"),
             (f"s3://bucket/{name}", f"s3://bucket/{name}".encode(), "v1"),
         ):
             files = sources.open(uri)
@@ -612,7 +613,8 @@ def test_a_commit_is_kept_by_reference_and_a_branch_is_copied_at_its_commit(
     monkeypatch.setattr(
         "reef.artifact.sources.download_huggingface_snapshot", lambda source: DownloadedSnapshot(snapshot, COMMIT)
     )
-    reader = HuggingFaceReader()
+    # Replacing the S3 reader must leave Hub revisions accessible.
+    reader = ArtifactSources.from_setting([f"{__name__}:MemoryReader"])
 
     pinned = reader.open(f"hf://org/model@{COMMIT}")
     assert pinned.version == COMMIT and pinned.reference is not None

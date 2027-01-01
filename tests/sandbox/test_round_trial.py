@@ -11,12 +11,12 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.round_trials import trial_result
 
 from reef.core.recipe_rounds.manifest import RecipeManifest, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
 from reef.execution.sandbox.harbor_cli import failure_output, harbor_environment
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrial, RoundTrialError, run_round_trial
+from tests.support.round_trials import trial_result
 
 FAKE_HARBOR = '''#!{python}
 """A stand in for harbor: records its arguments and the round's variables, then writes the trial of its script."""
@@ -127,7 +127,9 @@ def test_a_round_gives_harbor_the_tokens_and_secrets_and_reads_the_decision(tmp_
 def test_a_round_without_tests_runs_with_verification_off_and_has_no_check(tmp_path, monkeypatch):
     monkeypatch.setenv("HARBOR_TELEMETRY", "1")
     task, manifest = round_task(tmp_path, tests=False)
-    harbor, record_path = fake_harbor(tmp_path, result=trial_result())
+    # Even if a runner writes a valid decision, a round without tests cannot authorize activation.
+    files = {"verifier/decision.json": DECISION, "artifacts/workspace/notes/next.txt": "retry"}
+    harbor, record_path = fake_harbor(tmp_path, result=trial_result(rewards={"reward": 1.0}), files=files)
 
     trial = run_round(tmp_path, harbor, task, manifest)
 
@@ -135,6 +137,9 @@ def test_a_round_without_tests_runs_with_verification_off_and_has_no_check(tmp_p
     assert record["env"]["HARBOR_TELEMETRY"] == "1"
     assert record["arguments"][-2:] == ["--yes", "--disable-verification"]
     assert trial.check is None and trial.src_error is None
+    assert (trial.trial_directory / "verifier" / "decision.json").read_text() == DECISION
+    assert set(trial.carried) == {PurePosixPath("/workspace/notes")}
+    assert (trial.carried[PurePosixPath("/workspace/notes")] / "next.txt").read_text() == "retry"
 
 
 @pytest.mark.unit

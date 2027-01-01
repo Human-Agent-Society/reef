@@ -159,31 +159,17 @@ reef = [
     "train/harness_backend/methods/reefine/harness_facts/*.yaml",
 ]
 
-[tool.isort]
-profile = "black"  # black-compatible
-line_length = 119  # should match black parameters
-ignore_whitespace = true  # ignore whitespace for compatibility with the initial style
-py_version = 312  # sync with requires-python in [project]
-sections = ["FUTURE", "STDLIB", "THIRDPARTY", "FIRSTPARTY", "LOCALFOLDER"]
-default_section = "THIRDPARTY"
-known_first_party = ["reef", "recipes"]
-known_third_party = ["megatron", "wandb", "ray", "transformers"]
-src_paths = ["reef", "recipes"]
 # Files no formatter touches (vendored benchmark content, saved result programs)
 # are listed once, in .pre-commit-config.yaml's top-level `exclude`.
-
-
-[tool.black]
-line_length = 119
-
 [tool.ruff]
 target-version = "py312"  # sync with requires-python in [project]
-line-length = 119  # sync with [tool.black] and [tool.isort]
+line-length = 119
 
 [tool.ruff.lint]
 select = [
     "E", "W",  # pycodestyle
     "F",       # pyflakes
+    "I",       # isort
     "B",       # flake8-bugbear
     "UP",      # pyupgrade
     "C4",      # flake8-comprehensions
@@ -206,7 +192,7 @@ select = [
 ignore = [
     # E402: module-import-not-at-top-of-file
     "E402",
-    # E501: line too long - black handles wrapping; long strings and URLs stay readable
+    # E501: line too long - ruff format handles wrapping; long strings and URLs stay readable
     "E501",
     # UP046/UP047: PEP 695 type parameter syntax; the codebase declares TypeVars, and mypy reads both forms
     "UP046",
@@ -218,6 +204,10 @@ ignore = [
 # flagged; these three only trip RUF002/003 because they have ASCII lookalikes.
 allowed-confusables = ["α", "γ", "−"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["reef", "recipes"]
+known-third-party = ["megatron", "wandb", "ray", "transformers"]
+
 [tool.ruff.lint.per-file-ignores]
 # Test code: perf lint and strict class/branch shape rules add churn, not safety.
 "tests/**/*.py" = ["ASYNC", "FURB", "G", "N806", "PERF", "RUF012", "SIM108"]
@@ -228,7 +218,7 @@ allowed-confusables = ["α", "γ", "−"]
 [tool.mypy]
 # Reef's training adapters are checked with the rest of the package; the
 # runtime remains a separately installed distribution.
-files = ["reef"]
+files = ["reef", ".github/scripts/check_code_conventions.py"]
 python_version = "3.12"  # sync with requires-python in [project]
 ignore_missing_imports = true
 

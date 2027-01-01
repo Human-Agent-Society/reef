@@ -14,6 +14,7 @@ import ast
 import io
 import re
 import subprocess
+import symtable
 import sys
 import tokenize
 from collections import Counter
@@ -191,110 +192,228 @@ def broad_argument(argument: ast.expr) -> bool:
     return isinstance(argument, ast.Name) and argument.id in {"Exception", "BaseException"}
 
 
-def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
-    """Track possible contextlib aliases in execution order, deferring only function and generator bodies."""
-    delayed: list[ast.AST] = []
+def irrefutable(pattern: ast.pattern) -> bool:
+    """Whether a pattern always matches its subject, before evaluating a guard."""
+    if isinstance(pattern, ast.MatchAs):
+        return pattern.pattern is None or irrefutable(pattern.pattern)
+    return isinstance(pattern, ast.MatchOr) and any(irrefutable(part) for part in pattern.patterns)
 
-    def bind(names: set[str], name: str) -> None:
-        names.difference_update((name, f"{name}.suppress"))
 
-    def scan(nodes: Iterable[ast.AST], names: set[str], local_imports: set[str] | None) -> Iterator[ast.Call]:
+def named_scopes(table: symtable.SymbolTable) -> Iterator[tuple[tuple[int, str], symtable.SymbolTable]]:
+    """Index Python's lexical scope information for named definitions."""
+    for child in table.get_children():
+        if isinstance(child, (symtable.Function, symtable.Class)):
+            yield (child.get_lineno(), child.get_name()), child
+        yield from named_scopes(child)
+
+
+# A module binding has no local owner. The same spelling can coexist in several lexical scopes.
+Aliases = set[tuple[ast.AST | None, str]]
+
+
+def broad_suppressions(
+    scope: ast.AST,
+    inherited: Aliases,
+    bindings: dict[tuple[int, str], symtable.SymbolTable],
+    enclosing: dict[str, ast.AST],
+    private_class: str = "",
+) -> Iterator[ast.Call]:
+    """Find broad suppress calls using lexical bindings and a single pass over each suite.
+
+    Alternative suites retain possible aliases. Deferred bodies use their enclosing scope's final bindings.
+    This rule does not infer call timing, arbitrary side effects or path reachability.
+    """
+    delayed: list[tuple[ast.AST, str]] = []
+
+    def namespace(
+        node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, parent: dict[str, ast.AST]
+    ) -> dict[str, ast.AST]:
+        owners = parent.copy()
+        for symbol in bindings[node.lineno, node.name].get_symbols():
+            if symbol.is_local():
+                owners[symbol.get_name()] = node
+            elif symbol.is_global():
+                owners.pop(symbol.get_name(), None)
+        return owners
+
+    lexical = (
+        namespace(scope, enclosing) if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) else enclosing.copy()
+    )
+    current = lexical
+
+    def key(target: str) -> tuple[ast.AST | None, str]:
+        # The AST preserves the spelling in source. The symbol table mangles private names in class context.
+        name, dot, attribute = target.partition(".")
+        if private_class and name.startswith("__") and not name.endswith("__"):
+            name = f"_{private_class}{name}"
+        return current.get(name), name + dot + attribute
+
+    def bind(names: Aliases, name: str) -> None:
+        owner, name = key(name)
+        names.difference_update(((owner, name), (owner, f"{name}.suppress")))
+
+    def delete(names: Aliases, name: str) -> None:
+        bind(names, name)
+        owner, name = key(name)
+        if isinstance(owner, ast.ClassDef):
+            # Only deleted class attributes fall back to the module.
+            for alias in (name, f"{name}.suppress"):
+                if (None, alias) in names:
+                    names.add((owner, alias))
+
+    def alternatives(paths: Iterable[Iterable[ast.AST]], names: Aliases) -> Iterator[ast.Call]:
+        """Keep any alias live on a possible exit after scanning each path from the same entry."""
+        surviving: Aliases = set()
+        for path in paths:
+            branch = names.copy()
+            yield from scan(path, branch)
+            surviving.update(branch)
+        names.clear()
+        names.update(surviving)
+
+    def scan(nodes: Iterable[ast.AST], names: Aliases) -> Iterator[ast.Call]:
+        nonlocal current, private_class
         for node in nodes:
             if isinstance(node, (ast.If, ast.IfExp)):
-                yield from scan([node.test], names, local_imports)
-                # Each branch starts with the same bindings. Either branch can leave an alias live.
-                positive = names.copy()
-                imports = None if local_imports is None else local_imports.copy()
-                yield from scan(node.body if isinstance(node, ast.If) else [node.body], positive, imports)
-                yield from scan(node.orelse if isinstance(node, ast.If) else [node.orelse], names, local_imports)
-                names.update(positive)
-                if local_imports is not None and imports:
-                    local_imports.update(imports)
+                yield from scan([node.test], names)
+                yes, no = (node.body, node.orelse) if isinstance(node, ast.If) else ([node.body], [node.orelse])
+                yield from alternatives([yes, no], names)
+            elif isinstance(node, ast.BoolOp):
+                # An expression may stop after any operand.
+                exits: Aliases = set()
+                for value in node.values:
+                    yield from scan([value], names)
+                    exits.update(names)
+                names.update(exits)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                # An exception can leave the try suite after any prefix. Only success enters else.
+                interrupted = names.copy()
+                for statement in node.body:
+                    yield from scan([statement], names)
+                    interrupted.update(names)
+                yield from scan(node.orelse, names)
+                for handler in node.handlers:
+                    if handler.type:
+                        yield from scan([handler.type], interrupted)
+                    handled = interrupted.copy()
+                    if handler.name:
+                        bind(handled, handler.name)
+                    yield from scan(handler.body, handled)
+                    if handler.name:
+                        delete(handled, handler.name)  # Python deletes the exception target on exit.
+                    names.update(handled)
+                    if isinstance(node, ast.TryStar):
+                        # Several except* suites may run for the same group.
+                        interrupted.update(handled)
+                yield from scan(node.finalbody, names)
+            elif isinstance(node, ast.Match):
+                yield from scan([node.subject], names)
+                remaining = names.copy()
+                names.clear()
+                for case in node.cases:
+                    matched = remaining.copy()
+                    yield from scan([case.pattern], matched)
+                    if case.guard:
+                        yield from scan([case.guard], matched)
+                    if irrefutable(case.pattern):
+                        # A false guard leaves any captures bound for the next case.
+                        remaining = matched.copy() if case.guard else set()
+                    yield from scan(case.body, matched)
+                    names.update(matched)
+                names.update(remaining)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+                yield from scan(ast.iter_child_nodes(node), names)
+                captured = node.rest if isinstance(node, ast.MatchMapping) else node.name
+                if captured:
+                    bind(names, captured)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 # Decorators and defaults see the enclosing bindings, even in a class.
                 if not isinstance(node, ast.Lambda):
-                    yield from scan(node.decorator_list, names, local_imports)
-                yield from scan([node.args], names, local_imports)
+                    yield from scan(node.decorator_list, names)
+                yield from scan([node.args], names)
                 if not isinstance(node, ast.Lambda):
                     if node.returns:
-                        yield from scan([node.returns], names, local_imports)
+                        yield from scan([node.returns], names)
                     bind(names, node.name)
-                delayed.append(node)
+                delayed.append((node, private_class))
             elif isinstance(node, ast.ClassDef):
-                yield from scan([*node.decorator_list, *node.bases, *node.keywords], names, local_imports)
-                # Methods close over the enclosing function or module, outside this class namespace.
-                yield from scan(node.body, names.copy(), None)
+                yield from scan([*node.decorator_list, *node.bases, *node.keywords], names)
+                # Class suites execute now. Nested bodies close over the lexical parent, skipping attributes.
+                previous = current, private_class
+                current, private_class = namespace(node, lexical), node.name.lstrip("_")
+                for name, owner in current.items():
+                    if owner is node:
+                        delete(names, name)
+                yield from scan(node.body, names)
+                names.difference_update({entry for entry in names if entry[0] is node})
+                current, private_class = previous
                 bind(names, node.name)
-            elif isinstance(node, ast.GeneratorExp):
-                # Only the outermost iterable is evaluated when a generator expression is created.
-                yield from scan([node.generators[0].iter], names, local_imports)
-                delayed.append(node)
-            elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
-                yield from broad_suppressions(node, names)
+            elif isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+                yield from scan([node.generators[0].iter], names)
+                if isinstance(node, ast.GeneratorExp):
+                    delayed.append((node, private_class))
+                else:
+                    yield from broad_suppressions(node, names, bindings, lexical, private_class)
             elif isinstance(node, ast.AnnAssign) and node.value is None:
-                if (
-                    local_imports is not None
-                    and isinstance(node.target, ast.Name)
-                    and node.target.id not in local_imports
-                ):
-                    # A local annotation shadows an outer name, but does not replace a local import.
-                    bind(names, node.target.id)
-                elif not isinstance(node.target, ast.Name):
-                    yield from scan([node.target], names, local_imports)
-                yield from scan([node.annotation], names, local_imports)
-            elif isinstance(node, (ast.For, ast.AsyncFor)):
-                yield from scan([node.iter], names, local_imports)
-                empty = names.copy()
-                yield from scan([node.target, *node.body], names, local_imports)
-                names.update(empty)
-                yield from scan(node.orelse, names, local_imports)
+                # A bare annotation does not replace a value already bound in this scope.
+                if not isinstance(node.target, ast.Name):
+                    yield from scan([node.target], names)
+                yield from scan([node.annotation], names)
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                if isinstance(node, ast.While):
+                    yield from scan([node.test], names)
+                    iteration: list[ast.AST] = list(node.body)
+                else:
+                    yield from scan([node.iter], names)
+                    iteration = [node.target, *node.body]
+                if isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value:
+                    yield from scan(iteration, names)
+                else:
+                    yield from alternatives([[], iteration], names)
+                yield from scan(node.orelse, names)
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign)):
                 # Python evaluates the right side before binding targets, unlike AST field order.
                 if node.value is not None:
-                    yield from scan([node.value], names, local_imports)
-                yield from scan(
-                    (child for child in ast.iter_child_nodes(node) if child is not node.value), names, local_imports
-                )
+                    yield from scan([node.value], names)
+                yield from scan((child for child in ast.iter_child_nodes(node) if child is not node.value), names)
             elif isinstance(node, (ast.ImportFrom, ast.Import)):
                 for alias in node.names:
                     name = alias.asname or alias.name.split(".")[0]
                     bind(names, name)
-                    if local_imports is not None:
-                        local_imports.add(name)
                     if isinstance(node, ast.Import) and alias.name == "contextlib":
-                        names.add(f"{name}.suppress")
+                        names.add(key(f"{name}.suppress"))
                     elif isinstance(node, ast.ImportFrom) and node.module == "contextlib" and alias.name == "suppress":
-                        names.add(name)
+                        names.add(key(name))
             else:
-                if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del):
+                    delete(names, node.id)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                     bind(names, node.id)
-                elif isinstance(node, ast.ExceptHandler) and node.name:
-                    bind(names, node.name)
                 elif (
                     isinstance(node, ast.Call)
                     and any(broad_argument(argument) for argument in node.args)
-                    and ast.unparse(node.func) in names
+                    and key(ast.unparse(node.func)) in names
                 ):
                     yield node
-                yield from scan(ast.iter_child_nodes(node), names, local_imports)
+                yield from scan(ast.iter_child_nodes(node), names)
 
     names = inherited.copy()
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-        # The enclosing scope has already evaluated the signature.
+        # Parameters include those of anonymous functions, which can share a line.
         for parameter in ast.iter_child_nodes(scope.args):
             if isinstance(parameter, ast.arg):
-                bind(names, parameter.arg)
-        yield from scan([scope.body] if isinstance(scope, ast.Lambda) else scope.body, names, set())
+                lexical[key(parameter.arg)[1]] = scope
+        yield from scan([scope.body] if isinstance(scope, ast.Lambda) else scope.body, names)
     elif isinstance(scope, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
         for index, generator in enumerate(scope.generators):
-            if index or not isinstance(scope, ast.GeneratorExp):
-                yield from scan([generator.iter], names, None)
-            yield from scan([generator.target, *generator.ifs], names, None)
-        yield from scan([scope.key, scope.value] if isinstance(scope, ast.DictComp) else [scope.elt], names, None)
+            if index:
+                yield from scan([generator.iter], names)
+            yield from scan([generator.target, *generator.ifs], names)
+        yield from scan([scope.key, scope.value] if isinstance(scope, ast.DictComp) else [scope.elt], names)
     else:
-        yield from scan(ast.iter_child_nodes(scope), names, None)
-    for child in delayed:
-        yield from broad_suppressions(child, names)
+        yield from scan(ast.iter_child_nodes(scope), names)
+    for child, context in delayed:
+        yield from broad_suppressions(child, names, bindings, lexical, context)
 
 
 def inspect_source(source: str, path: str) -> list[Finding]:
@@ -306,10 +425,12 @@ def inspect_source(source: str, path: str) -> list[Finding]:
             found.append((line, "underscore-name", name))
         if name not in TECHNICAL_NAMES and UNCOMMON_WORDS & {word.lower() for word in WORD_BOUNDARY.split(name)}:
             found.append((line, "uncommon-word", name))
-    if "suppress" in source:
-        suppressors = {"suppress", "contextlib.suppress"}
+    if "suppress" in source and path.startswith(RULES["broad-except"].roots):
+        bindings = dict(named_scopes(symtable.symtable(source, path, "exec")))
+        suppressors: Aliases = {(None, "suppress"), (None, "contextlib.suppress")}
         found.extend(
-            (call.lineno, "broad-except", ast.unparse(call)) for call in broad_suppressions(tree, suppressors)
+            (call.lineno, "broad-except", ast.unparse(call))
+            for call in broad_suppressions(tree, suppressors, bindings, {})
         )
     for node in ast.walk(tree):
         if isinstance(node, (ast.arg, ast.AnnAssign)) and is_bare_any(node.annotation):

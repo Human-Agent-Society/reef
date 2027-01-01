@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock, Thread, current_thread, main_thread
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live
-from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
@@ -32,6 +32,8 @@ from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupR
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live
+from tests.support.coordination import memory_coordination
 
 
 def make_dispatcher(tmp_path: Path, *, work_retention_seconds: float = 3600.0) -> Dispatcher:
@@ -44,62 +46,70 @@ def make_dispatcher(tmp_path: Path, *, work_retention_seconds: float = 3600.0) -
     )
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("hold_local_cycles", [False, True])
-@pytest.mark.parametrize("fail_launch", [False, True])
-def test_preloaded_training_waits_for_control_start(
-    tmp_path: Path, hold_local_cycles: bool, fail_launch: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(st.integers(1, 3), st.booleans(), st.booleans())
+@example(2, False, False)
+@example(2, True, False)
+@example(2, False, True)
+@example(2, True, True)
+def test_preloaded_trainers_start_only_after_control_and_never_duplicate_on_retry(
+    count: int, held: bool, fail_launch: bool
 ) -> None:
-    with assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(),
-        live=two_trainer_live({name: ComponentJobs(name, tmp_path / "candidates") for name in (WEIGHTS, HARNESS)}),
-        local_artifact_dir=tmp_path / "artifacts",
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-        coordination=memory_coordination(),
-        hold_local_cycles=hold_local_cycles,
-    ) as dispatcher:
-        # Each scenario has a trainer for each of its two components.
-        dispatcher.lifecycle.registry.get_or_create("math")
-        dispatcher.lifecycle.registry.get_or_create("code")
-        assert not dispatcher.lifecycle.local_workers.workers
-        dispatcher.open_local_cycles()
-        assert not dispatcher.lifecycle.local_workers.cycles_run()
-        if not fail_launch:
-            dispatcher.start()
-            assert dispatcher.lifecycle.local_workers.cycles_run() is not hold_local_cycles
-            if hold_local_cycles:
-                dispatcher.open_local_cycles()
-            assert dispatcher.lifecycle.local_workers.cycles_run()
-            assert len(dispatcher.lifecycle.local_workers.workers) == 4
-            return
-        if hold_local_cycles:
-            dispatcher.start()
-            assert dispatcher.coordination.control_lease.current() is not None
-            assert not dispatcher.lifecycle.local_workers.cycles_run()
-
-        class FailedSecondTrainer(Thread):
-            def start(self) -> None:
-                if len(dispatcher.lifecycle.local_workers.workers) == 2:
-                    assert dispatcher.lifecycle.local_workers.phase != "running"
-                    raise RuntimeError("cannot start trainer")
-                super().start()
-
-        with monkeypatch.context() as patch:
-            patch.setattr(training, "Thread", FailedSecondTrainer)
-            with pytest.raises(RuntimeError, match="cannot start trainer"):
-                if hold_local_cycles:
-                    dispatcher.open_local_cycles()
-                else:
-                    dispatcher.start()
-        assert not dispatcher.lifecycle.local_workers.cycles_run()
-        if hold_local_cycles:
+    with TemporaryDirectory() as root:
+        tmp_path = Path(root)
+        dispatcher = assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(),
+            live=two_trainer_live({name: ComponentJobs(name, tmp_path / "candidates") for name in (WEIGHTS, HARNESS)}),
+            local_artifact_dir=tmp_path / "artifacts",
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+            coordination=memory_coordination(),
+            hold_local_cycles=held,
+        )
+        local = dispatcher.lifecycle.local_workers
+        names = ("math", "code", "writing")[:count]
+        expected = set(product(names, (WEIGHTS, HARNESS)))
+        with dispatcher:
+            for name in names:
+                assert dispatcher.lifecycle.registry.get_or_create(name) is not None
             dispatcher.open_local_cycles()
-            assert dispatcher.lifecycle.local_workers.cycles_run()
-            assert len(dispatcher.lifecycle.local_workers.workers) == 4
-        else:
-            assert dispatcher.closed
-            assert dispatcher.lifecycle.publisher is not None
-            assert not dispatcher.lifecycle.publisher.held
+            assert not local.workers and not local.cycles_run()
+            if held:
+                dispatcher.start()
+                assert dispatcher.coordination.control_lease.current() is not None
+                assert not local.cycles_run()
+            if fail_launch:
+
+                class FailedSecondTrainer(Thread):
+                    def start(self) -> None:
+                        if len(local.workers) == 2:
+                            assert local.phase != "running"
+                            raise RuntimeError("cannot start trainer")
+                        super().start()
+
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(training, "Thread", FailedSecondTrainer)
+                    with pytest.raises(RuntimeError, match="cannot start trainer"):
+                        if held:
+                            dispatcher.open_local_cycles()
+                        else:
+                            dispatcher.start()
+                assert not local.cycles_run()
+                if not held:
+                    assert dispatcher.closed and dispatcher.lifecycle.publisher is not None
+                    assert not dispatcher.lifecycle.publisher.held
+                    with pytest.raises(RuntimeError, match="dispatcher is closed"):
+                        dispatcher.start()
+                    return
+            if not held:
+                dispatcher.start()
+                assert local.cycles_run()
+            dispatcher.open_local_cycles()
+            assert local.cycles_run() and set(local.workers) == expected
+            workers = dict(local.workers)
+            dispatcher.start().open_local_cycles()
+            assert workers == local.workers and all(w.thread.is_alive() for w in workers.values())
+        assert dispatcher.close_done.is_set() and all(not w.thread.is_alive() for w in workers.values())
 
 
 @pytest.mark.property
@@ -112,243 +122,172 @@ def test_dispatcher_rejects_invalid_idle_intervals_before_start(idle_dispatcher:
         assert configured.scenario_idle_unload_seconds == scale
 
 
-@pytest.mark.unit
-def test_scenario_work_rejects_workers_for_another_registry(tmp_path: Path) -> None:
-    with (
-        make_dispatcher(tmp_path / "first") as first,
-        make_dispatcher(tmp_path / "second") as second,
-        pytest.raises(ValueError, match="same scenario registry"),
-    ):
-        ScenarioWork(
-            first.lifecycle.access, first.coordination.work_queue, second.lifecycle.local_workers, first.data.store
-        )
+@pytest.mark.integration
+def test_independent_registries_reject_cross_wiring_and_close_only_their_own_threads(tmp_path: Path) -> None:
+    with make_dispatcher(tmp_path / "idle") as idle:
+        with make_dispatcher(tmp_path / "active") as active:
+            for first, second in ((idle, active), (active, idle)):
+                assert not first.started and not first.closed and not first.workers.started
+                assert first.coordination.control_lease.current() is None
+                assert first.lifecycle.publisher is not None and first.lifecycle.publisher.thread is None
+                background = first.background_threads
+                assert background.preload_thread is background.metrics_thread is background.idle_unload_thread is None
+                with pytest.raises(ValueError, match="same scenario registry"):
+                    ScenarioWork(
+                        first.lifecycle.access,
+                        first.coordination.work_queue,
+                        second.lifecycle.local_workers,
+                        first.data.store,
+                    )
+                with pytest.raises(ValueError, match="same scenario registry"):
+                    EvaluationActivations(first.lifecycle.access, second.serving, Lock())
+            assert active.start() is active and active.started and active.workers.started
+            assert active.coordination.control_lease.current() is not None
+            assert active.lifecycle.publisher is not None
+            publisher = active.lifecycle.publisher.thread
+            preload = active.background_threads.preload_thread
+            assert publisher is not None and preload is not None
+            assert active.start() is active
+            assert (
+                active.lifecycle.publisher.thread is publisher and active.background_threads.preload_thread is preload
+            )
+        assert not publisher.is_alive() and not preload.is_alive()
+        assert not idle.started and not idle.closed
+    for dispatcher in (active, idle):
+        assert dispatcher.closed and dispatcher.close_done.is_set()
+        assert dispatcher.lifecycle.publisher is not None and not dispatcher.lifecycle.publisher.held
+        with pytest.raises(RuntimeError, match="dispatcher is closed"):
+            dispatcher.start()
 
 
-@pytest.mark.unit
-def test_activation_rejects_serving_from_another_registry(tmp_path: Path) -> None:
-    with (
-        make_dispatcher(tmp_path / "first") as first,
-        make_dispatcher(tmp_path / "second") as second,
-        pytest.raises(ValueError, match="same scenario registry"),
-    ):
-        EvaluationActivations(first.lifecycle.access, second.serving, Lock())
-
-
-@pytest.mark.unit
-def test_dispatcher_assembly_starts_no_threads_or_workers(tmp_path: Path) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    try:
-        assert dispatcher.started is False
-        assert dispatcher.closed is False
-        assert dispatcher.workers.started is False
-        assert dispatcher.lifecycle.publisher is not None
-        assert dispatcher.lifecycle.publisher.thread is None
-        assert dispatcher.background_threads.preload_thread is None
-        assert dispatcher.background_threads.metrics_thread is None
-        assert dispatcher.background_threads.idle_unload_thread is None
-
-        assert dispatcher.coordination.control_lease.current() is None
-        returned = dispatcher.start()
-        assert dispatcher.coordination.control_lease.current() is not None
-        assert returned is dispatcher
-        assert dispatcher.started is True
-        assert dispatcher.workers.started is True
-        publisher_thread = dispatcher.lifecycle.publisher.thread
-        assert publisher_thread is not None
-        preload = dispatcher.background_threads.preload_thread
-        assert preload is not None
-
-        # A second start() call is idempotent and keeps the same threads.
-        assert dispatcher.start() is dispatcher
-        assert dispatcher.background_threads.preload_thread is preload
-        assert dispatcher.lifecycle.publisher.thread is publisher_thread
-    finally:
-        dispatcher.close()
-
-    assert dispatcher.closed is True
-    assert dispatcher.lifecycle.publisher.held is False
-    with pytest.raises(RuntimeError, match="dispatcher is closed"):
-        dispatcher.start()
-
-
-@pytest.mark.unit
-def test_dispatcher_context_manager_closes_without_starting(tmp_path: Path) -> None:
-    with make_dispatcher(tmp_path) as dispatcher:
-        assert dispatcher.started is False
-        assert dispatcher.workers.started is False
-        assert dispatcher.lifecycle.publisher is not None
-        assert dispatcher.lifecycle.publisher.thread is None
-        assert dispatcher.background_threads.preload_thread is None
-    assert dispatcher.closed is True
-    assert dispatcher.lifecycle.publisher.held is False
-
-
-@pytest.mark.unit
-def test_dispatcher_closes_a_deployment_data_store_apart_from_the_scenario_storage(tmp_path: Path) -> None:
-    storage = SQLiteScenarioStorage(tmp_path / "records")
-    data = SQLiteDataStore(tmp_path / "data", storage.task_files)
-    dispatcher = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(),
-        live=LiveObjects(data_store=data),
-        scenario_storage=storage,
-        coordination=memory_coordination(),
-    )
-
-    assert dispatcher.job_directory_store is data
-    dispatcher.close()
-
-    assert data.connection is None
-    assert storage.data.connection is None
-
-
-@pytest.mark.unit
-def test_dispatcher_leaves_a_caller_owned_scenario_data_store_open_without_live_data_store(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_only_owned_databases_close_across_dispatcher_lifetimes(tmp_path: Path) -> None:
     task_files = LocalTaskFileStore(tmp_path / "files")
-    data = SQLiteDataStore(tmp_path / "data", task_files)
-    storage = SQLiteScenarioStorage(tmp_path / "records", task_files=task_files, data=data)
-    dispatcher = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(),
-        scenario_storage=storage,
-        coordination=memory_coordination(),
-    )
-
+    borrowed = SQLiteDataStore(tmp_path / "borrowed", task_files)
     try:
-        assert dispatcher.job_directory_store is data
-        dispatcher.close()
-        assert data.connection is not None
+        for start in (False, True):
+            for external in (True, False):
+                root = tmp_path / f"{start}-{external}"
+                if external:
+                    storage = SQLiteScenarioStorage(root / "records", task_files=task_files, data=borrowed)
+                    data = borrowed
+                else:
+                    storage = SQLiteScenarioStorage(root / "records")
+                    data = SQLiteDataStore(root / "data", storage.task_files)
+                with assemble_dispatcher(
+                    InMemoryRepositoryBackend.factory(),
+                    live=LiveObjects(data_store=None if external else data),
+                    scenario_storage=storage,
+                    coordination=memory_coordination(),
+                ) as dispatcher:
+                    assert dispatcher.job_directory_store is data
+                    if start:
+                        dispatcher.start()
+                dispatcher.close()
+                assert (data.connection is not None) == external
+                assert isinstance(storage.data, SQLiteDataStore)
+                assert (storage.data.connection is not None) == external
+                assert borrowed.connection is not None
     finally:
-        data.close()
+        borrowed.close()
         task_files.close()
 
 
-@pytest.mark.unit
-def test_dispatcher_start_failure_closes_and_is_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    assert dispatcher.lifecycle.publisher is not None
-    publisher_threads_during_discovery: list[Thread | None] = []
-
-    def fail_registrations() -> list[str]:
-        assert dispatcher.lifecycle.publisher is not None
-        publisher_threads_during_discovery.append(dispatcher.lifecycle.publisher.thread)
-        raise RuntimeError("list registrations failed")
-
-    monkeypatch.setattr(dispatcher.backend_factory, "list_registrations", fail_registrations)
-    with pytest.raises(RuntimeError, match="list registrations failed"):
-        dispatcher.start()
-
-    assert len(publisher_threads_during_discovery) == 1
-    assert publisher_threads_during_discovery[0] is not None
-    assert not publisher_threads_during_discovery[0].is_alive()
-    assert dispatcher.started is False
-    assert dispatcher.closed is True
-    assert dispatcher.lifecycle.publisher.thread is None
-    assert dispatcher.lifecycle.publisher.held is False
-    with pytest.raises(RuntimeError, match="dispatcher is closed"):
-        dispatcher.start()
-
-
-@pytest.mark.unit
-def test_dispatcher_start_failure_after_preload_stops_started_threads(
+@pytest.mark.integration
+def test_partial_startup_always_releases_the_lease_and_joins_started_threads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    assert dispatcher.lifecycle.publisher is not None
-
-    def fail_workers() -> None:
-        assert dispatcher.coordination.control_lease.current() is not None
-        dispatcher.open_local_cycles()
-        assert not dispatcher.lifecycle.local_workers.cycles_run()
-        raise RuntimeError("worker start failed")
-
-    monkeypatch.setattr(dispatcher.workers, "start", fail_workers)
-    with pytest.raises(RuntimeError, match="worker start failed"):
-        dispatcher.start()
-
-    assert dispatcher.started is False
-    assert dispatcher.closed is True
-    assert dispatcher.background_threads.preload_thread is not None
-    assert not dispatcher.background_threads.preload_thread.is_alive()
-    assert dispatcher.lifecycle.publisher.held is False
-    with pytest.raises(RuntimeError, match="dispatcher is closed"):
-        dispatcher.start()
-
-
-@pytest.mark.unit
-def test_dispatcher_thread_start_failure_cleans_up_without_joining_unstarted_thread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    assert dispatcher.lifecycle.publisher is not None
-
     class FailingThread(Thread):
         def start(self) -> None:
             raise RuntimeError("cannot start thread")
 
-    monkeypatch.setattr(dispatcher_module, "Thread", FailingThread)
-    with pytest.raises(RuntimeError, match="cannot start thread"):
-        dispatcher.start()
+    for stage in ("list registrations", "cannot start thread", "worker start"):
+        dispatcher = make_dispatcher(tmp_path / stage)
+        publisher = dispatcher.lifecycle.publisher
+        assert publisher is not None
+        registrations = dispatcher.backend_factory.list_registrations
+        observed: list[Thread] = []
 
-    assert dispatcher.started is False
-    assert dispatcher.closed is True
-    assert dispatcher.background_threads.preload_thread is None
-    assert dispatcher.lifecycle.publisher.held is False
+        def discover(stage=stage, publisher=publisher, registrations=registrations, observed=observed):
+            thread = publisher.thread
+            assert thread is not None and thread.is_alive()
+            observed.append(thread)
+            if stage == "list registrations":
+                raise RuntimeError(stage)
+            return registrations()
+
+        def fail_workers(dispatcher=dispatcher):
+            assert dispatcher.coordination.control_lease.current() is not None
+            dispatcher.open_local_cycles()
+            assert not dispatcher.lifecycle.local_workers.cycles_run()
+            raise RuntimeError("worker start")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dispatcher.backend_factory, "list_registrations", discover)
+            if stage == "cannot start thread":
+                patch.setattr(dispatcher_module, "Thread", FailingThread)
+            if stage == "worker start":
+                patch.setattr(dispatcher.workers, "start", fail_workers)
+            with pytest.raises(RuntimeError, match=stage):
+                dispatcher.start()
+        (thread,) = observed
+        assert not thread.is_alive()
+        preload = dispatcher.background_threads.preload_thread
+        if stage == "worker start":
+            assert preload is not None and not preload.is_alive()
+        else:
+            assert preload is None
+        assert not dispatcher.started and dispatcher.closed and dispatcher.close_done.is_set()
+        assert publisher.thread is None and not publisher.held
+        dispatcher.close()
+        with pytest.raises(RuntimeError, match="dispatcher is closed"):
+            dispatcher.start()
 
 
-@pytest.mark.unit
-def test_dispatcher_close_runs_the_later_steps_after_the_experiment_reports_fail(
+@pytest.mark.integration
+def test_unstarted_threads_and_failed_reports_do_not_skip_or_repeat_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    closed: list[str] = []
-    close_reports = dispatcher.lifecycle.registry.experiment_reports.close
-    close_coordination = dispatcher.coordination.close
-
-    def fail_after_close() -> None:
-        close_reports()
-        raise RuntimeError("the reports did not close")
-
-    def record_close() -> None:
-        close_coordination()
-        closed.append("coordination")
-
-    monkeypatch.setattr(dispatcher.lifecycle.registry.experiment_reports, "close", fail_after_close)
-    monkeypatch.setattr(dispatcher.coordination, "close", record_close)
-    with pytest.raises(RuntimeError, match="the reports did not close"):
-        dispatcher.close()
-    assert closed == ["coordination"]
-
-
-@pytest.mark.unit
-def test_dispatcher_close_skips_unstarted_background_thread(tmp_path: Path) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    assert dispatcher.lifecycle.publisher is not None
-    dispatcher.background_threads.preload_thread = Thread(target=lambda: None, name="reef-preload-unstarted")
-    dispatcher.close()
-
-    assert dispatcher.closed is True
-    assert dispatcher.lifecycle.publisher.held is False
-
-
-@pytest.mark.unit
-def test_dispatcher_close_skips_unstarted_local_worker_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from threading import Event
 
     from reef.control.workers.training import LocalBackendWorker
 
-    dispatcher = make_dispatcher(tmp_path)
-    assert dispatcher.lifecycle.publisher is not None
-    unstarted = LocalBackendWorker(ready=Event(), thread=Thread(target=lambda: None, name="reef-local-unstarted"))
-    monkeypatch.setattr(dispatcher.lifecycle.local_workers, "begin_close", lambda: (unstarted,))
-    dispatcher.close()
+    for fail_reports in (False, True):
+        dispatcher = make_dispatcher(tmp_path / str(fail_reports))
+        preload = Thread(name="reef-preload-unstarted")
+        worker = LocalBackendWorker(ready=Event(), thread=Thread(name="reef-local-unstarted"))
+        dispatcher.background_threads.preload_thread = preload
+        local = dispatcher.lifecycle.local_workers
+        begin_close = local.begin_close
+        reports = dispatcher.lifecycle.registry.experiment_reports
+        close_reports = reports.close
+        coordination_close = Mock(wraps=dispatcher.coordination.close)
 
-    assert dispatcher.closed is True
-    assert dispatcher.lifecycle.publisher.held is False
+        def stop_reports(close_reports=close_reports, fail_reports=fail_reports):
+            close_reports()
+            if fail_reports:
+                raise RuntimeError("the reports did not close")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                local, "begin_close", lambda begin_close=begin_close, worker=worker: (*begin_close(), worker)
+            )
+            patch.setattr(reports, "close", stop_reports)
+            patch.setattr(dispatcher.coordination, "close", coordination_close)
+            if fail_reports:
+                with pytest.raises(RuntimeError, match="the reports did not close"):
+                    dispatcher.close()
+            else:
+                dispatcher.close()
+            assert dispatcher.closed and dispatcher.close_done.is_set()
+            dispatcher.close()
+            coordination_close.assert_called_once_with()
+        assert worker.thread.ident is preload.ident is None
+        assert dispatcher.lifecycle.publisher is not None and not dispatcher.lifecycle.publisher.held
 
 
-@pytest.mark.unit
-def test_scenario_serving_publishes_once_on_activate_and_set_served(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.integration
+def test_every_serving_change_publishes_only_its_scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with assemble_dispatcher(
         InMemoryRepositoryBackend.factory(),
         live=two_trainer_live({name: ComponentJobs(name, tmp_path / "candidates") for name in (WEIGHTS, HARNESS)}),
@@ -357,9 +296,11 @@ def test_scenario_serving_publishes_once_on_activate_and_set_served(
         coordination=memory_coordination(),
     ) as dispatcher:
         dispatcher.start()
-        current = dispatcher.lifecycle.registry.get_or_create("math")
-        root_id = current.artifact_status()[WEIGHTS]["active"]
-        assert root_id is not None
+        scenarios = {}
+        for name in ("math", "code"):
+            current = dispatcher.lifecycle.registry.get_or_create(name)
+            assert current is not None
+            scenarios[name] = current
         assert dispatcher.lifecycle.publisher is not None
         calls: list[str] = []
         real_publish = dispatcher.lifecycle.publisher.publish
@@ -371,17 +312,24 @@ def test_scenario_serving_publishes_once_on_activate_and_set_served(
 
         monkeypatch.setattr(dispatcher.lifecycle.publisher, "publish", tracked_publish)
 
-        dispatcher.serving.activate("math", root_id, WEIGHTS)
-        assert calls == ["math"]
-        calls.clear()
-        dispatcher.serving.set_served("math", {root_id: 100}, WEIGHTS)
-        assert calls == ["math"]
-        calls.clear()
-        dispatcher.serving.set_served("math", {})
-        assert calls == ["math"]
-        calls.clear()
-        dispatcher.lifecycle.scenario_committed(current)
-        assert calls == ["math"]
+        expected = []
+        for name in ("math", "code", "math"):
+            current = scenarios[name]
+            root_id = current.artifact_status()[WEIGHTS]["active"]
+            assert root_id is not None
+            dispatcher.serving.activate(name, root_id, WEIGHTS)
+            expected.append(name)
+            assert calls == expected
+            dispatcher.serving.set_served(name, {root_id: 100}, WEIGHTS)
+            expected.append(name)
+            assert calls == expected
+            dispatcher.serving.set_served(name, {})
+            expected.append(name)
+            assert calls == expected
+            dispatcher.lifecycle.scenario_committed(current)
+            expected.append(name)
+            assert calls == expected
+            assert current.artifact_status()[WEIGHTS]["active"] == root_id
 
 
 class MarkReads:
@@ -411,8 +359,8 @@ class MarkReads:
         return self.has_mark(scenario)
 
 
-@pytest.mark.unit
-def test_the_deletes_queue_answers_for_a_loaded_scenario_until_it_holds_an_item_or_the_mark_read_is_old(
+@pytest.mark.integration
+def test_negative_deletion_cache_expires_on_any_clock_and_falls_back_when_the_queue_is_down(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with make_dispatcher(tmp_path) as dispatcher:
@@ -433,6 +381,13 @@ def test_the_deletes_queue_answers_for_a_loaded_scenario_until_it_holds_an_item_
         assert not registry.was_deleted("math")
         assert len(reads.scenarios) == 4, "the queue answered after a wall clock that stepped back"
 
+        # Queue sweep time is independent of either host clock.
+        for change in (59.0, 1.0, -1.0, 60.0):
+            before = len(reads.scenarios)
+            reads.queue_now += change
+            assert not registry.was_deleted("math") and not registry.was_deleted("math")
+            assert len(reads.scenarios) == before + int(change != 59.0)
+        reads.scenarios.clear()
         with monkeypatch.context() as patch:
             failed_reads: list[str] = []
 
@@ -442,73 +397,49 @@ def test_the_deletes_queue_answers_for_a_loaded_scenario_until_it_holds_an_item_
 
             patch.setattr(queue, "items", failed_read)
             assert not registry.was_deleted("math") and not registry.was_deleted("math")
-            assert len(reads.scenarios) == 6, "the artifact store did not answer for the queue"
+            assert len(reads.scenarios) == 2, "the artifact store did not answer for the queue"
             # A failed read of the queue costs its retries, so the next checks read the artifact store alone.
             assert failed_reads == ["items"]
             reads.elapsed += QUEUE_RETRY_SECONDS
             assert not registry.was_deleted("math")
-            assert failed_reads == ["items", "items"] and len(reads.scenarios) == 7
+            assert failed_reads == ["items", "items"] and len(reads.scenarios) == 3
         reads.elapsed += QUEUE_RETRY_SECONDS
 
         # The delete of another process stops between its cleanup item and its mark, then goes on.
         request_cleanup(queue, "math")
         assert not registry.was_deleted("math") and not registry.was_deleted("math")
-        assert len(reads.scenarios) == 9
+        assert len(reads.scenarios) == 5
         reads.backends.archive_registration("math")
         assert registry.was_deleted("math")
+        assert registry.drop_deleted("math")
+        assert registry.get_optional("math") is None and registry.was_deleted("math")
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("step_seconds", [60.0, -1.0])
-def test_the_deletes_queue_does_not_answer_after_a_step_of_its_own_clock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step_seconds: float
-) -> None:
-    """The retention of the queue's items uses the queue's clock, such as the clock of a database server. When it
-    steps forward, a sweep can remove a cleanup item while the clocks of this host say that the mark read is recent."""
-    with make_dispatcher(tmp_path) as dispatcher:
-        registry = dispatcher.lifecycle.registry
-        reads = MarkReads(registry, monkeypatch)
-        assert registry.get_or_create("math") is not None
-        reads.scenarios.clear()
-        assert not registry.was_deleted("math") and not registry.was_deleted("math")
-        assert reads.scenarios == ["math"]
-        reads.queue_now += step_seconds
-        assert not registry.was_deleted("math")
-        assert reads.scenarios == ["math", "math"]
-
-
-@pytest.mark.unit
-def test_a_follower_drops_a_scenario_whose_mark_the_cached_answer_does_not_show_yet(
+@pytest.mark.integration
+def test_cached_absence_cannot_hide_a_deletion_after_detach_or_follower_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with make_dispatcher(tmp_path) as dispatcher:
         registry = dispatcher.lifecycle.registry
         reads = MarkReads(registry, monkeypatch)
-        assert registry.get_or_create("math") is not None
-        assert not registry.was_deleted("math")
-        # The cleanup item of the delete already left the queue, so the queue still answers for the scenario.
-        reads.backends.archive_registration("math")
-        assert not registry.was_deleted("math")
-        assert registry.drop_deleted("math") and registry.get_optional("math") is None
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("leave", [ScenarioRegistry.unload, ScenarioRegistry.remove])
-def test_the_artifact_store_answers_for_a_scenario_that_is_not_loaded_any_more(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leave: Callable[[ScenarioRegistry, str], Scenario | None]
-) -> None:
-    with make_dispatcher(tmp_path) as dispatcher:
-        registry = dispatcher.lifecycle.registry
-        reads = MarkReads(registry, monkeypatch)
-        assert registry.get_or_create("math") is not None
-        assert not registry.was_deleted("math")
-        with registry.lock_for("math"):
-            left = leave(registry, "math")
-        assert left is not None
-        left.close()
-        reads.scenarios.clear()
-        assert not registry.was_deleted("math")
-        assert reads.scenarios == ["math"]
+        for name in ("unloaded", "removed", "follower"):
+            assert registry.get_or_create(name) is not None
+            assert not registry.was_deleted(name)
+            if name == "follower":
+                reads.backends.archive_registration(name)
+                assert not registry.was_deleted(name)
+                assert registry.drop_deleted(name)
+            else:
+                with registry.lock_for(name):
+                    left = registry.unload(name) if name == "unloaded" else registry.remove(name)
+                assert left is not None
+                left.close()
+                reads.scenarios.clear()
+                assert not registry.was_deleted(name)
+                assert reads.scenarios == [name]
+                reads.backends.archive_registration(name)
+            assert registry.get_optional(name) is None
+            assert registry.was_deleted(name) and registry.was_deleted(name)
 
 
 @pytest.mark.property
@@ -529,16 +460,26 @@ def test_the_registry_refuses_a_work_retention_that_is_not_positive(
         assert 0 < with_retention(scale).queue_answer_seconds <= scale / 2
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("asleep_in", ["no read", "queue read", "mark read"])
-@pytest.mark.parametrize("work_retention_seconds", [10.0, 3600.0])
-def test_a_deleted_scenario_is_found_after_its_cleanup_item_left_the_queue(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, work_retention_seconds: float, asleep_in: str
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(st.integers(2, 7200), st.sampled_from(["no read", "queue read", "mark read"]))
+@example(10, "no read")
+@example(10, "queue read")
+@example(10, "mark read")
+@example(3600, "no read")
+@example(3600, "queue read")
+@example(3600, "mark read")
+def test_swept_cleanup_is_detected_even_when_a_read_outlives_retention(
+    work_retention_seconds: float, asleep_in: str
 ) -> None:
     """Another process deletes a scenario that this process holds loaded, and its cleanup item goes after the work
     retention. This process did not look meanwhile, or it slept through that time in its read of the queue or of the
     mark."""
-    with make_dispatcher(tmp_path, work_retention_seconds=work_retention_seconds) as dispatcher:
+    with (
+        TemporaryDirectory() as root,
+        pytest.MonkeyPatch.context() as monkeypatch,
+        make_dispatcher(Path(root), work_retention_seconds=work_retention_seconds) as dispatcher,
+    ):
         registry, queue = dispatcher.lifecycle.registry, dispatcher.coordination.work_queue
         reads = MarkReads(registry, monkeypatch)
         assert registry.get_or_create("math") is not None
@@ -574,6 +515,9 @@ def test_a_deleted_scenario_is_found_after_its_cleanup_item_left_the_queue(
         elif asleep_in == "no read":
             delete_and_wait_for_the_retention()
         assert registry.was_deleted("math")
+        assert registry.drop_deleted("math")
+        assert registry.get_optional("math") is None
+        assert registry.was_deleted("math") and registry.drop_deleted("math")
 
 
 @pytest.mark.integration
@@ -584,7 +528,9 @@ def test_preload_scenarios_prioritizes_requested_scenario_and_stops_when_closed(
     preload exits promptly once ``local_workers.closed`` is set."""
     import asyncio
     from threading import Event
+
     from aiohttp import web
+
     from reef.control.api.app import PreloadPriorityListener
     from reef.core.errors import MissingResourceError
     from reef.inference.api.row_selection import RowSelection
@@ -614,7 +560,7 @@ def test_preload_scenarios_prioritizes_requested_scenario_and_stops_when_closed(
         )
         preload.start()
         assert entered_first.wait(timeout=10)
-        priorities = []
+        priorities: list[str] = []
         worker = SimpleNamespace(prioritize_scenario=priorities.append)
 
         async def demand(state, name, listener):
@@ -673,6 +619,7 @@ def test_preload_scenarios_prioritizes_requested_scenario_and_stops_when_closed(
 def test_preload_scenarios_preserves_priority_during_capacity_retry_wait(during_load, during_wait):
     """Competing requests for already-deferred and in-flight loads retain first-demand order across retries."""
     from tempfile import TemporaryDirectory
+
     from reef.control.dispatcher_lifecycle import PRELOAD_RETRY_SECONDS
     from reef.core.errors import ScenarioCapacityFullError
 

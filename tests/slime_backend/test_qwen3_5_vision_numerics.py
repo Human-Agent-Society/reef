@@ -16,7 +16,7 @@ Remove these tests with the module and the patch when the Slime pin has the chan
 from __future__ import annotations
 
 import importlib.util
-from itertools import accumulate, product
+from itertools import accumulate, permutations, product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +29,7 @@ PATCH_DIR = Path(__file__).resolve().parents[2] / "docker" / "patch"
 MODULE_SPEC = importlib.util.spec_from_file_location(
     "slime_qwen3_5_vision_numerics", PATCH_DIR / "slime_qwen3_5_vision_numerics.py"
 )
+assert MODULE_SPEC is not None and MODULE_SPEC.loader is not None
 numerics = importlib.util.module_from_spec(MODULE_SPEC)
 MODULE_SPEC.loader.exec_module(numerics)
 
@@ -174,19 +175,23 @@ def test_block_diagonal_mask():
         assert torch.equal(mask, (image[:, None] == image[None, :]).unsqueeze(0))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_bilinear_weights_follow_hf_order():
     supported_transformers()
     from transformers.vision_utils import get_vision_bilinear_indices_and_weights
 
-    grid = torch.tensor(GRIDS)
-    _, hf_weights = get_vision_bilinear_indices_and_weights(grid, num_grid_per_side=4, spatial_merge_size=2)
-    weights = numerics.sglang_bilinear_weights(grid, num_grid_per_side=4, spatial_merge_size=2)
-    assert weights.dtype == torch.bfloat16
-    torch.testing.assert_close(weights.float(), hf_weights.float(), atol=2**-8, rtol=0)
+    # Reordering images must only permute complete blocks of coefficients, including repeated frames.
+    blocks = [numerics.sglang_bilinear_weights(torch.tensor([shape]), 4, 2) for shape in GRIDS]
+    for order in permutations(range(len(GRIDS))):
+        grid = torch.tensor([GRIDS[i] for i in order])
+        _, hf_weights = get_vision_bilinear_indices_and_weights(grid, num_grid_per_side=4, spatial_merge_size=2)
+        weights = numerics.sglang_bilinear_weights(grid, 4, 2)
+        assert weights.dtype == torch.bfloat16 and torch.equal(weights, torch.cat([blocks[i] for i in order], dim=1))
+        torch.testing.assert_close(weights.float(), hf_weights.float(), atol=2**-8, rtol=0)
+        torch.testing.assert_close(weights.float().sum(0), torch.ones(weights.size(1)), atol=2**-8, rtol=0)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_rotary_uses_fp32_inv_freq_in_bf16_model():
     supported_transformers()
     model = tiny_vision_model(torch.bfloat16)
@@ -194,24 +199,36 @@ def test_rotary_uses_fp32_inv_freq_in_bf16_model():
     assert numerics.match_sglang_vision_numerics(model, rope_apply=numerics.get_local_rope_apply())
     positions = torch.arange(32).view(16, 2)
     inv_freq = 1.0 / (rotary.theta ** (torch.arange(0, rotary.dim, 2, dtype=torch.float) / rotary.dim))
-    assert torch.equal(rotary(positions), (positions.unsqueeze(-1) * inv_freq).flatten(1))
+    # Include duplicate coordinates, non-monotone order and distances beyond bf16 integer precision.
+    for offset in (0, 257, 4093, 65519):
+        rows = positions + offset
+        angles = rotary(rows)
+        assert angles.dtype == torch.float32
+        assert torch.equal(angles, (rows.unsqueeze(-1) * inv_freq).flatten(1))
+        indices = torch.tensor([15, 0, 15, 5, 2])
+        assert torch.equal(rotary(rows[indices]), angles[indices])
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_tower_matches_hf_in_fp32():
     supported_transformers()
     reference = tiny_vision_model(torch.float32)
     patched = tiny_vision_model(torch.float32)
     assert numerics.match_sglang_vision_numerics(patched, rope_apply=numerics.get_local_rope_apply())
     pixels = random_pixels(reference, torch.float32)
-    with torch.no_grad():
-        expected = reference(pixels, grid_thw=torch.tensor(GRIDS)).pooler_output
-        actual = patched(pixels, grid_thw=torch.tensor(GRIDS)).pooler_output
-    # Only rounding differs. The bilinear weights are rounded to bf16, so the tolerance is loose.
+    # A single image's training signal cannot leak into the other images in the packed tensor.
+    left = pixels.clone().requires_grad_(True)
+    right = pixels.clone().requires_grad_(True)
+    expected = reference(left, grid_thw=torch.tensor(GRIDS)).pooler_output
+    actual = patched(right, grid_thw=torch.tensor(GRIDS)).pooler_output
     torch.testing.assert_close(actual, expected, atol=5e-3, rtol=5e-3)
+    expected[6:12].sum().backward()
+    actual[6:12].sum().backward()
+    torch.testing.assert_close(right.grad, left.grad, atol=5e-3, rtol=5e-3)
+    assert not right.grad[:24].any() and not right.grad[48:].any() and right.grad[24:48].any()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_tower_calls_the_hf_forward_once_per_image_with_sglang_weights(monkeypatch):
     supported_transformers()
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
@@ -228,7 +245,7 @@ def test_tower_calls_the_hf_forward_once_per_image_with_sglang_weights(monkeypat
     assert numerics.match_sglang_vision_numerics(model, rope_apply=numerics.get_local_rope_apply())
     pixels = random_pixels(model, torch.bfloat16)
     with torch.no_grad():
-        model(pixels, grid_thw=torch.tensor(GRIDS))
+        packed = model(pixels, grid_thw=torch.tensor(GRIDS))
     assert [(rows, grid) for rows, grid, _ in calls] == [(t * h * w, [[t, h, w]]) for t, h, w in GRIDS]
     for _, grid, weights in calls:
         expected = numerics.sglang_bilinear_weights(
@@ -236,14 +253,19 @@ def test_tower_calls_the_hf_forward_once_per_image_with_sglang_weights(monkeypat
         )
         assert weights.dtype == torch.bfloat16
         assert torch.equal(weights, expected)
+    with torch.no_grad():
+        chunks = pixels.split([t * h * w for t, h, w in GRIDS])
+        alone = [model(chunk, grid_thw=torch.tensor([shape])) for chunk, shape in zip(chunks, GRIDS, strict=True)]
+    for key in ("pooler_output", "last_hidden_state"):
+        assert torch.equal(packed[key], torch.cat([image[key] for image in alone]))
     with pytest.raises(ValueError, match="pixel rows"):
         model(pixels, grid_thw=torch.tensor(GRIDS[:2]))
     with pytest.raises(ValueError, match="pixel rows"):
         model(pixels[:-8], grid_thw=torch.tensor(GRIDS))
 
 
-@pytest.mark.unit
-def test_patch_embedding_matches_sglang():
+@pytest.mark.integration
+def test_patch_embedding_matches_sglang_for_mixed_precision_pixels_and_permutations():
     supported_transformers()
     conv = pytest.importorskip("sglang.srt.layers.conv")
 
@@ -260,10 +282,12 @@ def test_patch_embedding_matches_sglang():
     with torch.no_grad():
         expected = conv.Conv3dLayer._forward_mulmat(sglang_conv, pixels.view(-1, 3, 2, 16, 16)).reshape(-1, 768)
         assert torch.equal(patch_embed(pixels), expected)
+        order = torch.randperm(len(pixels), generator=torch.Generator().manual_seed(2))
+        assert torch.equal(patch_embed(pixels[order].float()), expected[order])
 
 
-@pytest.mark.unit
-def test_position_embedding_matches_sglang():
+@pytest.mark.integration
+def test_position_embedding_matches_sglang_for_reordered_video_batches():
     supported_transformers()
     qwen3_vl = pytest.importorskip("sglang.srt.models.qwen3_vl")
     from transformers.vision_utils import get_vision_bilinear_indices_and_weights
@@ -288,10 +312,14 @@ def test_position_embedding_matches_sglang():
         patched = (model.pos_embed(indices) * weights[:, :, None]).sum(0)
         expected = qwen3_vl.Qwen3VLMoeVisionModel.fast_pos_embed_interpolate_from_list(sglang_model, grids)
     assert torch.equal(patched, expected)
+    blocks = expected.split(grid.prod(1).tolist())
+    with torch.no_grad():
+        reordered = qwen3_vl.Qwen3VLMoeVisionModel.fast_pos_embed_interpolate_from_list(sglang_model, grids[::-1])
+    assert torch.equal(reordered, torch.cat(blocks[::-1]))
 
 
-@pytest.mark.unit
-def test_block_attention_matches_sglang():
+@pytest.mark.integration
+def test_block_attention_matches_sglang_and_isolates_neighboring_images():
     supported_transformers()
     vision_attention = pytest.importorskip("sglang.srt.layers.attention.vision")
     rotary_utils = pytest.importorskip("sglang.srt.layers.rotary_embedding.utils")
@@ -317,3 +345,10 @@ def test_block_attention_matches_sglang():
         expected = attention.proj(sdpa(q, k, v, bsz=1, cu_seqlens=cu_seqlens).reshape(80, -1))
         patched = attention(hidden_states, cu_seqlens=cu_seqlens, position_embeddings=(angles.cos(), angles.sin()))
     assert torch.equal(patched, expected)
+    # Corrupt only the middle image. Other images must remain bit-identical.
+    hidden_states[24:48].neg_()
+    with torch.no_grad():
+        changed = attention(hidden_states, cu_seqlens=cu_seqlens, position_embeddings=(angles.cos(), angles.sin()))
+    assert torch.equal(changed[:24], expected[:24])
+    assert torch.equal(changed[48:], expected[48:])
+    assert not torch.equal(changed[24:48], expected[24:48])

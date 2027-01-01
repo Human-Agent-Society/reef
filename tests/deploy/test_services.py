@@ -20,19 +20,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given
 from hypothesis import strategies as st
-from tests.support.artifact_versions import ImportingComponent
-from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import runtime
-from tests.support.polling import async_wait_until, became_true
-from tests.support.runtime_stubs import (
-    VERSION_FILE,
-    DeclaredFacts,
-    StubInferenceRuntime,
-    StubTrainingComponent,
-    live_objects,
-)
-from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
-from tests.support.trajectories import policy_trajectory
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.files import DirectoryFiles
@@ -93,15 +80,27 @@ from reef.train.service.job_queue import JobQueueComponent
 from reef.train.service.worker import TrainingJobWorker
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerComponentFactory
+from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import runtime
+from tests.support.polling import async_wait_until, became_true
+from tests.support.runtime_stubs import (
+    VERSION_FILE,
+    DeclaredFacts,
+    StubInferenceRuntime,
+    StubTrainingComponent,
+    live_objects,
+)
+from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
+from tests.support.trajectories import policy_trajectory
 
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 TOKEN = "service-token"
 import signal
 
-from tests.support.job_data import job_data_ref
-
 from reef.control.assembly import assemble_dispatcher
 from reef.protocol.base import ReefError
+from tests.support.job_data import job_data_ref
 
 
 def settings(tmp_path: Path) -> ServiceSettings:

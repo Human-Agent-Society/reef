@@ -4,14 +4,14 @@ from dataclasses import replace
 from itertools import batched, chain
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.schedule import schedule_job_data as slime_schedule
 from reef.train.step_scheduling import StepScheduling, pack_rollouts, plan_rollout_steps
 from reef.train.tinker_backend.schedule import schedule_job_data as tinker_schedule
+from tests.support.trajectories import policy_trajectory
 
 
 @pytest.mark.property
@@ -49,13 +49,30 @@ def job_data(groups, counts, prefix="r") -> JobData:
 
 @pytest.mark.integration
 @pytest.mark.parametrize("schedule", [slime_schedule, tinker_schedule], ids=["slime", "tinker"])
-def test_backends_reject_empty_data_and_invalid_step_sizes(schedule) -> None:
+@given(
+    size=st.integers(max_value=0) | st.booleans() | st.floats() | st.text(max_size=6),
+    unit=st.sampled_from(["sample", "comparison_set"]),
+    packing=st.none() | st.integers(1, 6),
+)
+@example(0, "sample", None)
+@example(-1, "sample", None)
+@example(True, "sample", None)
+@example("4", "sample", None)
+def test_backends_reject_empty_data_and_invalid_step_sizes(schedule, size, unit, packing) -> None:
+    policy = StepScheduling(packing_length=packing)
     with pytest.raises(ValueError, match="empty job data"):
-        schedule(JobData("empty", ()), "sample", StepScheduling(), step_size=1)
+        schedule(JobData("empty", ()), unit, policy, step_size=1)
     data = job_data(("a", "b"), (2, 2))
-    for size in (0, -1, True, "4"):
-        with pytest.raises(ValueError, match="step_size must be a positive int"):
-            schedule(data, "sample", StepScheduling(), step_size=size)
+    with pytest.raises(ValueError, match="step_size must be a positive int"):
+        schedule(data, unit, policy, step_size=size)
+    # The smallest legal step trains both rows together only if a pack can hold both.
+    recovered = schedule(data, unit, policy, step_size=1)
+    expected = 1 if packing and packing >= 4 else 2
+    if schedule is slime_schedule:
+        assert recovered.optimizer_steps == expected
+        assert recovered.row_indices == (0, 1)
+    else:
+        assert recovered.steps == (((0, 1),) if expected == 1 else ((0,), (1,)))
 
 
 @pytest.mark.property
@@ -110,25 +127,50 @@ def test_both_backends_keep_whole_packs_at_every_step_boundary(unit, packing, pa
             index for index, group in enumerate(chain.from_iterable(expected)) for _ in groups[group]
         )
 
+        # Shuffling may change which packs share a step, never the packs or the discarded tail.
+        shuffled = replace(policy, shuffle=True)
+        shuffled_slime = slime_schedule(data, unit, shuffled, step_size=size)
+        shuffled_tinker = tinker_schedule(data, unit, shuffled, step_size=size)
+        assert shuffled_slime.row_indices == tuple(chain.from_iterable(shuffled_tinker.steps))
+        assert shuffled_slime.dropped_rollouts == shuffled_tinker.dropped_rollouts == dropped
+        kept = packs[: len(packs) - len(packs) % size] if dropped else packs
+        for epoch in batched(shuffled_tinker.steps, len(expected) // policy.epochs):
+            assert sorted(chain.from_iterable(epoch)) == sorted(chain.from_iterable(rows[: len(epoch)]))
+            for pack in kept:
+                members = tuple(row for group in pack for row in groups[group])
+                assert any(
+                    members == step[start : start + len(members)] for step in epoch for start in range(len(step))
+                )
+
 
 @pytest.mark.property
-def test_shuffle_is_replayable_across_backends_and_job_renumbering() -> None:
-    data = job_data((None,) * 32, (2,) * 32)
+@settings(deadline=None)
+@given(count=st.integers(16, 45), size=st.integers(1, 16))
+@example(count=16, size=5)
+@example(count=32, size=8)
+def test_shuffle_is_replayable_across_backends_and_job_renumbering(count, size) -> None:
+    data = job_data((None,) * count, (2,) * count)
     policy = StepScheduling(epochs=2, shuffle=True)
-    slime = slime_schedule(data, "sample", policy, step_size=8)
-    tinker = tinker_schedule(data, "sample", policy, step_size=8)
-    assert tinker.steps == tuple(batched(slime.row_indices, 8))
-    assert slime.step_sizes == (8,) * 8
-    assert slime.rollout_ids == tuple(range(64))
-    first, second = batched(slime.row_indices, 32)
-    assert sorted(first) == sorted(second) == list(range(32))
+    slime = slime_schedule(data, "sample", policy, step_size=size)
+    tinker = tinker_schedule(data, "sample", policy, step_size=size)
+    first, second = batched(slime.row_indices, count)
+    assert sorted(first) == sorted(second) == list(range(count))
     assert first != second
+    assert tinker.steps == (*batched(first, size), *batched(second, size))
+    assert slime.step_sizes == tuple(map(len, tinker.steps))
+    assert slime.rollout_ids == tuple(range(count * 2))
 
     reloaded = replace(data, data_id="another-job")
-    other = job_data((None,) * 32, (2,) * 32, prefix="other")
+    other = job_data((None,) * count, (2,) * count, prefix="other")
     for schedule, expected in ((slime_schedule, slime), (tinker_schedule, tinker)):
-        assert schedule(reloaded, "sample", policy, step_size=8) == expected
-        assert schedule(other, "sample", policy, step_size=8) != expected
+        assert schedule(reloaded, "sample", policy, step_size=size) == expected
+        assert schedule(other, "sample", policy, step_size=size) != expected
+
+    # Rebatching a resumed job and extending its horizon preserve the shuffle of completed epochs.
+    longer = replace(policy, epochs=3)
+    assert slime_schedule(reloaded, "sample", longer, step_size=size + 1).row_indices[: 2 * count] == slime.row_indices
+    rebatched = tinker_schedule(reloaded, "sample", longer, step_size=size + 1)
+    assert tuple(chain.from_iterable(rebatched.steps))[: 2 * count] == slime.row_indices
 
 
 @pytest.mark.property

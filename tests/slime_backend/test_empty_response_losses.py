@@ -10,10 +10,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from tests.support.distill_cpu import install_cpu_batch_adapters
-
 from reef.train.slime_backend.objectives.importance_sampling.objective import importance_sampling_loss
 from reef.train.slime_backend.objectives.tttd.worker import tttd_loss
+from tests.support.distill_cpu import install_cpu_batch_adapters
 
 
 def empty_responses(logits, **kwargs):
@@ -71,12 +70,17 @@ def empty_loss(name, logits, monkeypatch):
 @pytest.mark.parametrize("name", ["importance_sampling", "tttd", "openclawrl"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_empty_response_loss_keeps_a_zero_gradient_for_any_finite_prompt(name, dtype, monkeypatch):
-    for value in (0.0, 4.0, torch.finfo(dtype).max / 2):
-        # All four values are finite. Their sum can overflow before multiplication by zero.
-        logits = torch.full((1, 2, 2), value, dtype=dtype, requires_grad=True)
-        with monkeypatch.context() as patch:
-            loss = empty_loss(name, logits, patch)
-            loss.backward()
-        assert loss.item() == 0.0
-        assert logits.grad is not None
-        torch.testing.assert_close(logits.grad, torch.zeros_like(logits))
+    for value in (0.0, 4.0, torch.finfo(dtype).max / 2, -torch.finfo(dtype).max / 2):
+        # The values are finite, but a reduction can overflow before multiplication by zero.
+        for prompt in ([value] * 4, [0.0, value, -value, 4.0]):
+            logits = torch.tensor(prompt, dtype=dtype).view(1, 2, 2).transpose(1, 2).requires_grad_()
+            with monkeypatch.context() as patch:
+                loss = empty_loss(name, logits, patch)
+                assert loss.item() == 0.0
+                (gradient,) = torch.autograd.grad(loss, logits, retain_graph=True)
+                torch.testing.assert_close(gradient, torch.zeros_like(logits), rtol=0, atol=0)
+                # Sharing a graph with a non-empty objective must leave its gradient intact.
+                (loss + 0.5 * logits[0, 1, 0]).backward()
+                expected = torch.zeros_like(logits)
+                expected[0, 1, 0] = 0.5
+                torch.testing.assert_close(logits.grad, expected, rtol=0, atol=0)

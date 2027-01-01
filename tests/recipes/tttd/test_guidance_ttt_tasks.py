@@ -65,7 +65,7 @@ def test_fixed_program_evaluation_cli(task, judge_endpoint):
     assert all(record["result"]["score"] == 1.5 for record in records)
     assert all(record["result"]["artifacts"]["score_unbounded"] == 1000 for record in records)
     contract = json.loads((EXAMPLE_DIR / "harbor" / task / "contract.json").read_text())
-    assert all(f'\r\n\r\n{contract["judge_problem_id"]}\r\n' in submission for submission in submissions)
+    assert all(f"\r\n\r\n{contract['judge_problem_id']}\r\n" in submission for submission in submissions)
     manifest = json.loads((EXAMPLE_DIR / "solutions/manifest.json").read_text())
     source = (EXAMPLE_DIR / "solutions" / manifest["solutions"][task]["file"]).read_text()
     assert len(submissions) == 2
@@ -726,60 +726,65 @@ runpy.run_path("run.py", run_name="__main__")
 
 
 @pytest.mark.parametrize(
-    ("dotenv_contents", "initial_env", "expected_url"),
+    ("dotenv_contents", "extra_env", "expected_url"),
     [
-        ("GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", None, "http://from-dotenv:9999"),
-        ("export GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", None, "http://from-dotenv:9999"),
+        ("GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", {}, "http://from-dotenv:9999"),
+        ("export GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", {}, "http://from-dotenv:9999"),
         (
             'export GUIDANCE_JUDGE_CONTAINER_URL="http://from-dotenv:9999/v1#frag" # comment\n',
-            None,
+            {},
             "http://from-dotenv:9999/v1#frag",
         ),
         (
             "GUIDANCE_JUDGE_CONTAINER_URL='http://from-dotenv:9999' # comment\n",
-            None,
+            {},
             "http://from-dotenv:9999",
         ),
         (
             "GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999 # comment\n",
-            None,
+            {},
             "http://from-dotenv:9999",
         ),
         (
             "GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999#frag\n",
-            None,
+            {},
             "http://from-dotenv:9999#frag",
         ),
         (
             'GUIDANCE_JUDGE_CONTAINER_URL="http://from-dotenv:9999/\\"q\\""\n',
-            None,
+            {},
             'http://from-dotenv:9999/"q"',
         ),
         (
             "export GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n",
-            "",
+            {"GUIDANCE_JUDGE_CONTAINER_URL": ""},
             "http://from-dotenv:9999",
         ),
-        ('GUIDANCE_JUDGE_CONTAINER_URL="" # empty\n', None, "http://host.docker.internal:8082"),
+        ('GUIDANCE_JUDGE_CONTAINER_URL="" # empty\n', {}, "http://host.docker.internal:8082"),
         (
             "GUIDANCE_JUDGE_CONTAINER_URL=http://old:1\nGUIDANCE_JUDGE_CONTAINER_URL=\n",
-            None,
+            {},
             "http://host.docker.internal:8082",
         ),
         (
             "# GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n",
-            None,
+            {},
             "http://host.docker.internal:8082",
         ),
         (
             "GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n",
+            {"GUIDANCE_JUDGE_CONTAINER_URL": "http://from-shell:7777"},
             "http://from-shell:7777",
-            "http://from-shell:7777",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT}\n",
+            {"JUDGE_PORT": "7777"},
+            "http://custom:7777",
         ),
     ],
 )
 def test_run_py_preserves_judge_container_url_from_dotenv(
-    tmp_path, dotenv_contents: str, initial_env: str | None, expected_url: str
+    tmp_path, dotenv_contents: str, extra_env: dict[str, str], expected_url: str
 ):
     import os
 
@@ -814,8 +819,7 @@ runpy.run_path("run.py", run_name="__main__")
         for key, value in os.environ.items()
         if key not in {"GUIDANCE_JUDGE_CONTAINER_URL", "FRONTIERCS_JUDGE_URL", "FRONTIERCS_PROBLEM_ID"}
     }
-    if initial_env is not None:
-        env["GUIDANCE_JUDGE_CONTAINER_URL"] = initial_env
+    env.update(extra_env)
     env.update(
         GUIDANCE_TASK="lasso_path",
         GUIDANCE_STATE_DIR=str(tmp_path / "state"),
@@ -931,11 +935,6 @@ runpy.run_path("run.py", run_name="__main__")
             "http://custom:9999",
         ),
         (
-            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT}\n",
-            {"JUDGE_PORT": "7777"},
-            "http://custom:7777",
-        ),
-        (
             "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT:-8082}\n",
             {"JUDGE_PORT": ""},
             "http://custom:8082",
@@ -958,62 +957,19 @@ runpy.run_path("run.py", run_name="__main__")
     ],
 )
 def test_run_py_expands_dotenv_references_with_compose_precedence(
-    tmp_path, dotenv_contents: str, extra_env: dict[str, str], expected_url: str
+    tmp_path, monkeypatch, dotenv_contents: str, extra_env: dict[str, str], expected_url: str
 ):
-    import os
+    from types import SimpleNamespace
 
-    example_root = tmp_path / "example"
-    env_dir = example_root / "harbor" / "lasso_path" / "environment"
-    env_dir.mkdir(parents=True)
-    (env_dir / ".env").write_text(dotenv_contents, encoding="utf-8")
+    from recipes.tttd.examples.guidance_ttt.harness import config
 
-    stub = """
-import json, os, runpy, sys
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
-import harness.config as config_module
-
-fake_task_dir = Path(os.environ["FAKE_TASK_DIR"])
-config_module.RunConfig.task_dir = property(lambda self: fake_task_dir)
-
-class _StubLab:
-    def __init__(self, path):
-        self.store = SimpleNamespace(delete_prefix=lambda _key: None)
-    async def run(self, task_dir, agent):
-        print(json.dumps({"url": os.environ.get("GUIDANCE_JUDGE_CONTAINER_URL")}))
-        return SimpleNamespace(key="k", tags={}, rewards={"reward": 1.0}, uri="u")
-
-reef_eval = ModuleType("reef_eval")
-reef_eval.Lab = _StubLab
-sys.modules["reef_eval"] = reef_eval
-runpy.run_path("run.py", run_name="__main__")
-"""
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key
-        not in {
-            "GUIDANCE_JUDGE_CONTAINER_URL",
-            "FRONTIERCS_JUDGE_URL",
-            "FRONTIERCS_PROBLEM_ID",
-            "JUDGE_PORT",
-            "MISSING",
-            "EMPTY",
-            "SET",
-            "RAW",
-            "BASE",
-        }
-    }
-    env.update(extra_env)
-    env.update(
-        GUIDANCE_TASK="lasso_path",
-        GUIDANCE_STATE_DIR=str(tmp_path / "state"),
-        FAKE_TASK_DIR=str(example_root / "harbor" / "lasso_path"),
-        PYTHONPATH=str(EXAMPLE_DIR),
-    )
-    done = subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
-    assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.splitlines()[0]) == {"url": expected_url}
+    # Load the example without starting a trial or requiring the optional Harbor runtime.
+    monkeypatch.setitem(sys.modules, "reef_eval", SimpleNamespace(Lab=None))
+    monkeypatch.setitem(sys.modules, "harness.config", config)
+    dotenv_value = runpy.run_path(str(EXAMPLE_DIR / "run.py"))["dotenv_value"]
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(dotenv_contents, encoding="utf-8")
+    assert dotenv_value(dotenv, "GUIDANCE_JUDGE_CONTAINER_URL", extra_env) == expected_url
 
 
 @pytest.mark.parametrize("initial_env", [None, ""])

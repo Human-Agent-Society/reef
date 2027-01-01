@@ -11,13 +11,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs
-from tests.support.component_trainers import _dispatcher as two_trainer_dispatcher
-from tests.support.component_trainers import _scenario as two_trainer_scenario
-from tests.support.component_trainers import component_files, component_id, finish_job, train, wait_for_job_check
-from tests.support.request_training import queue_request
-from tests.support.runtime_stubs import StubInferenceRuntime
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
@@ -28,6 +21,21 @@ from reef.control.training_errors import local_error_source
 from reef.core.errors import TrainingStartRefusedError
 from reef.evaluation.activation import NeverActivate
 from reef.protocol.base import ReefError
+from tests.support.component_trainers import (
+    HARNESS,
+    WEIGHTS,
+    ComponentJobs,
+    component_files,
+    component_id,
+    finish_job,
+    train,
+    wait_for_job_check,
+)
+from tests.support.component_trainers import _dispatcher as two_trainer_dispatcher
+from tests.support.component_trainers import _scenario as two_trainer_scenario
+from tests.support.request_training import queue_request
+from tests.support.runtime_stubs import StubInferenceRuntime
+from tests.support.serving import wait_for_serving
 
 
 class RefusingImports(ComponentJobs):

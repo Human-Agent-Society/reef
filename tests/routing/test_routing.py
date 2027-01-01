@@ -10,10 +10,12 @@ from collections.abc import Callable
 from dataclasses import FrozenInstanceError, replace
 from itertools import permutations, product
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
-from tests.routing.routing_fakes import preview_reply
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.http.errors import translate_model_error
 from reef.inference.http import HttpInferenceHandler
@@ -27,12 +29,12 @@ from reef.routing.manifest import (
     check_policy_change,
 )
 from reef.routing.preview import checked_selection
+from tests.routing.routing_fakes import preview_reply
 
 ROUTER_HASH = "3" * 64
 
 
-@pytest.fixture
-def manifest() -> dict[str, object]:
+def manifest_values() -> dict[str, object]:
     """Online OPD: each Scenario serves its student and escalates marked requests to its teacher."""
     return {
         "schema_version": 2,
@@ -89,6 +91,11 @@ def manifest() -> dict[str, object]:
             },
         },
     }
+
+
+@pytest.fixture
+def manifest() -> dict[str, object]:
+    return manifest_values()
 
 
 @pytest.fixture
@@ -297,20 +304,47 @@ def test_the_router_image_may_be_named_by_digest_or_local_id_or_omitted_and_is_h
     assert RoutingSnapshot.load(manifest_path) == snapshot
 
 
-@pytest.mark.unit
-def test_snapshot_and_handlers_are_immutable_and_do_not_reload(adapter: RoutingAdapter, manifest_path: Path) -> None:
-    decision = automatic_decision(adapter, "code-opd", "default", "code-student")
-    with pytest.raises(FrozenInstanceError):
-        decision.target.revision = "changed"
-    with pytest.raises(TypeError):
-        adapter.snapshot.targets["new"] = decision.target
-    with pytest.raises(TypeError):
-        adapter.snapshot.scenarios["new"] = adapter.snapshot.scenarios["code-opd"]
-    with pytest.raises(TypeError):
-        adapter.handlers["new"] = adapter.handler_for(decision)
-    manifest_path.write_text("invalid replacement", encoding="utf-8")
-    assert automatic_decision(adapter, "code-opd", "default", "code-student") == decision
-    assert adapter.handlers["code-student"] is not adapter.handlers["code-teacher"]
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(revision=st.integers(3, 2**32), prefix=st.sampled_from(["code", "math"]))
+@example(revision=3, prefix="code")
+def test_live_snapshot_and_handlers_survive_mutation_and_refuse_a_new_revision(prefix: str, revision: int) -> None:
+    with TemporaryDirectory() as directory:
+        manifest_path = Path(directory) / "routing.json"
+        values = json.loads(json.dumps(manifest_values()))
+        manifest_path.write_text(json.dumps(values))
+
+        def load() -> RoutingAdapter:
+            return RoutingAdapter.from_manifest(
+                manifest_path, router_config_hash=ROUTER_HASH, environ={"STUDENT_TOKEN": "private-test-key"}
+            )
+
+        adapter = load()
+        scenario, target = f"{prefix}-opd", f"{prefix}-student"
+        decision = automatic_decision(adapter, scenario, "default", target)
+        handler = adapter.handler_for(decision)
+        with pytest.raises(FrozenInstanceError):
+            decision.target.revision = "changed"
+        with pytest.raises(TypeError):
+            adapter.snapshot.targets["new"] = decision.target
+        with pytest.raises(TypeError):
+            adapter.snapshot.scenarios["new"] = adapter.snapshot.scenarios["code-opd"]
+        with pytest.raises(TypeError):
+            adapter.handlers["new"] = adapter.handler_for(decision)
+        manifest_path.write_text("invalid replacement", encoding="utf-8")
+
+        assert automatic_decision(adapter, scenario, "default", target) == decision
+        assert handler is not adapter.handlers[f"{prefix}-teacher"]
+        values["targets"][target]["revision"] = f"r{revision}"
+        manifest_path.write_text(json.dumps(values))
+        fresh = load()
+        changed = automatic_decision(fresh, scenario, "default", target)
+        assert changed.target.revision == f"r{revision}" and changed.snapshot_version != decision.snapshot_version
+        assert adapter.handler_for(decision) is handler and fresh.handler_for(changed) is not handler
+        for current, stale in ((adapter, changed), (fresh, decision)):
+            with pytest.raises(RoutingRequestError, match="another snapshot") as error:
+                current.handler_for(stale)
+            assert (error.value.status, error.value.code) == (409, "snapshot_mismatch")
 
 
 @pytest.mark.property
@@ -603,10 +637,12 @@ def test_readiness_probes_a_shared_endpoint_once_and_requires_every_enabled_mode
                 with pytest.raises(RoutingRequestError, match=error) as captured:
                     await adapter.check_ready()
                 assert (captured.value.status, captured.value.code) == (503, "target_unavailable")
+                body = listing(available)
+                await adapter.check_ready()
 
             body = listing([*reversed(available), "other"])
             await adapter.check_ready()
-            assert calls == ["Bearer readiness-secret"] * (len(failures) + 2)
+            assert calls == ["Bearer readiness-secret"] * (2 * len(failures) + 2)
 
     asyncio.run(run())
 
@@ -867,27 +903,42 @@ def native_domain_reply(scenario: str, rule: str, target: str, label: str) -> di
     }
 
 
-@pytest.mark.unit
-def test_a_native_domain_preview_passes_the_unchanged_selection_check(manifest: dict[str, object]) -> None:
-    snapshot = RoutingSnapshot.from_mapping(with_rules(manifest, [MATH_RULE]))
+@pytest.mark.property
+@settings(max_examples=12)
+@given(
+    prefix=st.sampled_from(["code", "math"]),
+    confidence=st.floats(0, 1),
+    label=st.text(alphabet="abcxyz", min_size=1, max_size=12),
+)
+@example(prefix="code", confidence=0.9969121217727661, label="biology")
+def test_native_domain_trace_cannot_override_the_manifest_or_selected_target(
+    prefix: str, confidence: float, label: str
+) -> None:
+    scenario_id, teacher, student = f"{prefix}-opd", f"{prefix}-teacher", f"{prefix}-student"
+    rule = {**MATH_RULE, "target": teacher}
+    snapshot = RoutingSnapshot.from_mapping(with_rules(manifest_values(), [rule], scenario=scenario_id))
     adapter = RoutingAdapter(snapshot, ROUTER_HASH, {})
-    scenario = snapshot.scenarios["code-opd"]
-    decision = checked_selection(
-        adapter, scenario, native_domain_reply("code-opd", "math_request", "code-teacher", "math"), [ROUTER_HASH]
-    )
-    assert (decision.reason, decision.rule_name, decision.target.target_id) == ("rule", "math_request", "code-teacher")
-    assert decision.metadata()["policy_id"] == "static"
-    # A predicted label no rule names reaches the catch-all; the trace does not make it a rule decision.
-    default = checked_selection(
-        adapter, scenario, native_domain_reply("code-opd", "default", "code-student", "biology"), [ROUTER_HASH]
-    )
-    assert (default.reason, default.rule_name, default.target.target_id) == ("default", "default", "code-student")
-    # Classifier errors and state-dependent selections are still refused.
-    for changes in (
-        {"signal_errors": {"domain": "classifier failed"}},
-        {"selection_provenance": {"mode": "read_only_snapshot", "config_hash": ROUTER_HASH, "state_dependent": True}},
-        {"selected_model": "code-student"},
+    scenario = snapshot.scenarios[scenario_id]
+    for name, target, other, domain, reason in (
+        ("math_request", teacher, student, "math", "rule"),
+        ("default", student, teacher, label, "default"),
     ):
-        reply = {**native_domain_reply("code-opd", "math_request", "code-teacher", "math"), **changes}
-        with pytest.raises(RoutingRequestError):
-            checked_selection(adapter, scenario, reply, [ROUTER_HASH])
+        reply = native_domain_reply(scenario_id, name, target, domain)
+        reply["signal_confidences"] = {f"domain:{domain if name == 'default' else name}": confidence}
+        decision = checked_selection(adapter, scenario, reply, [ROUTER_HASH])
+        assert (decision.reason, decision.rule_name, decision.target.target_id) == (reason, name, target)
+        assert decision.metadata()["policy_id"] == "static"
+        for changes in (
+            {"signal_errors": {"domain": "classifier failed"}},
+            {
+                "selection_provenance": {
+                    "mode": "read_only_snapshot",
+                    "config_hash": ROUTER_HASH,
+                    "state_dependent": True,
+                }
+            },
+            {"selected_model": other},
+            {"selected_model": other, "recommended_models": [other]},
+        ):
+            with pytest.raises(RoutingRequestError):
+                checked_selection(adapter, scenario, {**reply, **changes}, [ROUTER_HASH])

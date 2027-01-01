@@ -10,9 +10,6 @@ from itertools import batched, product
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.chat_templates import CharTemplate
-from tests.support.conversations import conversation
-from tests.support.trajectories import recorded_trajectory
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import rendered_job_data
@@ -24,6 +21,9 @@ from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.preparation import prepare_tinker_job
+from tests.support.chat_templates import CharTemplate
+from tests.support.conversations import conversation
+from tests.support.trajectories import recorded_trajectory
 
 
 @pytest.mark.property
@@ -66,7 +66,7 @@ def test_adaptive_entropic_advantages_refuse_a_group_of_two() -> None:
     # The KL of two rollouts never reaches log(2), so the winner's advantage approaches 1 / epsilon = 1e12.
     for pair in product((-1.0, 0.0, 1.0), repeat=2):
         with pytest.raises(ValueError, match="at least three"):
-            adaptive_entropic_advantages(pair)
+            adaptive_entropic_advantages(list(pair))
 
 
 @pytest.mark.property
@@ -163,13 +163,23 @@ def test_attempt_reward_checks_every_segment() -> None:
 
 
 @pytest.mark.integration
-def test_small_groups_count_attempts_even_when_their_segments_could_fill_a_group() -> None:
-    pair = (*segmented_attempt("a", 1.0, 3, group="pair"), *segmented_attempt("b", 0.0, 1, group="pair"))
-    solo = segmented_attempt("c", 1.0, 3, group="solo")
+@given(a=st.integers(2, 8), b=st.integers(1, 8), c=st.integers(3, 8), d=st.integers(1, 8))
+@example(a=3, b=1, c=3, d=1)
+def test_small_groups_count_attempts_even_when_their_segments_could_fill_a_group(a, b, c, d) -> None:
+    pair = (*segmented_attempt("a", 1.0, a, group="pair"), *segmented_attempt("b", 0.0, b, group="pair"))
+    solo = segmented_attempt("c", 1.0, c, group="solo")
     for samples, sizes in ((pair, "[2]"), (solo, "[1]"), (pair + solo, "[2, 1]")):
         with pytest.raises(ValueError, match="no comparison set of the job has 3 rollouts") as refused:
             comparison_set_advantages(JobData("small", samples))
         assert f"the sets have {sizes}" in str(refused.value)
+
+    # One new attempt enables only its own group. Segment counts cannot bias its normalization.
+    third = segmented_attempt("d", 0.5, d, group="pair")
+    actual, metrics = comparison_set_advantages(JobData("ready", pair + third + solo))
+    (first, second, last), beta = adaptive_entropic_advantages([1.0, 0.0, 0.5])
+    assert actual == pytest.approx((first,) * a + (second,) * b + (last,) * d + (0.0,) * c)
+    assert metrics["adaptive_betas"] == pytest.approx((beta, 0.0))
+    assert metrics["small_groups"] == 1
 
 
 @pytest.mark.integration
@@ -218,12 +228,12 @@ def test_each_backend_preserves_attempt_advantages_through_rendering_and_optimiz
 
 
 # Fixes: 8f3c96e86
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.lists(st.tuples(st.integers(-5, 5), st.integers(1, 6)), min_size=1, max_size=8))
 @example([(0, 1), (1, 4), (2, 2)])
 @example([(0, 4), (1, 3)])
 @example([(2, 4), (2, 1), (2, 2)])
-def test_segment_counts_do_not_reweight_group_baselines_or_entropic_advantages(attempts):
+def test_resegmenting_attempts_broadcasts_the_unsegmented_objective(attempts):
     """Each reward contributes once to the baseline. Every segment receives its attempt's advantage."""
     from reef.train.tinker_backend.objectives.group_mean_baseline import GroupMeanBaselineAlgorithm
 
@@ -236,12 +246,17 @@ def test_segment_counts_do_not_reweight_group_baselines_or_entropic_advantages(a
     def broadcast(values):
         return tuple(value for value, (_, count) in zip(values, attempts, strict=True) for _ in range(count))
 
-    signal = GroupMeanBaselineAlgorithm().prepare_job(data, {"steps": 3})
+    collapsed = JobData("original", tuple(segmented_attempt(f"a{i}", r, 1)[0] for i, r in enumerate(rewards)))
+    baseline = GroupMeanBaselineAlgorithm()
+    signal = baseline.prepare_job(data, {"steps": 3})
+    original = baseline.prepare_job(collapsed, {"steps": 3})
+    assert signal.action == original.action and signal.next_algorithm_state == original.next_algorithm_state
     if len(set(rewards)) == 1:
         assert (signal.action, signal.next_algorithm_state) == ("skip", {"steps": 3})
     else:
         mean = sum(rewards) / len(rewards)
         assert signal.action == "train"
+        assert signal.advantages == broadcast(original.advantages)
         assert signal.advantages == pytest.approx(broadcast([r - mean for r in rewards]))
 
     if len(attempts) < 3:
@@ -252,3 +267,6 @@ def test_segment_counts_do_not_reweight_group_baselines_or_entropic_advantages(a
         values, metrics = comparison_set_advantages(data)
         assert values == broadcast(expected)
         assert metrics["adaptive_betas"] == (beta,)
+        raw, unsegmented_metrics = comparison_set_advantages(collapsed)
+        assert values == broadcast(raw)
+        assert metrics["adaptive_betas"] == unsegmented_metrics["adaptive_betas"]

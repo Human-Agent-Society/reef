@@ -454,19 +454,26 @@ def test_ray_launch_uses_the_original_arguments_and_resources_for_each_rank(fake
     workers.clear()
     defaults.clear()
 
-    executor = Executor.create(launch)
-    assert fake_ray.options == [
+    expected = [
         {"num_cpus": 2, "num_gpus": 1, "max_restarts": 0, "max_task_retries": 0},
         {"num_cpus": 2, "num_gpus": 2, "max_restarts": 0, "max_task_retries": 0},
     ]
-    fake_ray.events.clear()
-    future = executor.collective_rpc("compute", args=(4,), non_block=True)
-    assert fake_ray.events == [("submit", 0, "compute"), ("submit", 1, "compute")]
-    assert resolve(future, timeout=5) == [(0, 4), (1, 6)]
-    assert fake_ray.events[-1][0] == "wait"
-    assert executor.rpc(1, "compute", args=(3,), kwargs={"scale": 2}) == (1, 10)
-    executor.shutdown()
-    assert fake_ray.killed == list(executor.workers)
+    # Relaunching the saved specification must create fresh actors with the same resource requests.
+    for attempt in (1, 2):
+        executor = Executor.create(launch)
+        try:
+            assert fake_ray.options == expected * attempt
+            assert all(actor not in fake_ray.killed for actor in executor.workers)
+            fake_ray.events.clear()
+            future = executor.collective_rpc("compute", args=(4,), non_block=True)
+            assert fake_ray.events == [("submit", 0, "compute"), ("submit", 1, "compute")]
+            assert resolve(future, timeout=5) == [(0, 4), (1, 6)]
+            assert fake_ray.events[-1][0] == "wait"
+            assert executor.rpc(1, "compute", args=(3,), kwargs={"scale": 2}) == (1, 10)
+            assert [actor.worker.calls for actor in executor.workers] == [1, 2]
+        finally:
+            executor.shutdown()
+        assert fake_ray.killed == fake_ray.created
 
 
 @pytest.mark.unit
@@ -657,11 +664,17 @@ def test_rpc_dispatches_only_to_valid_integer_ranks(fake_ray, backend, size):
     workers = tuple(WorkerSpec(Worker, (rank,)) for rank in range(size))
     executor = Executor.create(ExecutorLaunch(backend=backend, workers=workers))
     try:
+        targets = [actor.worker for actor in fake_ray.created] if backend == "ray" else executor.workers
+        pending = [executor.rpc(rank, "compute", args=(rank + 1,), non_block=True) for rank in range(size)]
         for rank in (-size, -1, size, size + 1, False, True, "0", 0.0):
-            with pytest.raises(IndexError, match="outside the executor group"):
-                executor.rpc(rank, "compute", args=(0,))
-        for rank in range(size):
+            for async_call in (True, False):
+                with pytest.raises(IndexError, match="outside the executor group"):
+                    executor.rpc(rank, "compute", args=(0,), non_block=async_call)
+        # Invalid submissions neither dispatch to a worker nor disturb outstanding calls.
+        for rank in reversed(range(size)):
+            assert resolve(pending[rank], timeout=5) == (rank, rank + 1)
             assert executor.rpc(rank, "compute", args=(42,)) == (rank, 42)
+        assert [target.calls for target in targets] == [2] * size
         assert executor.failure is None
     finally:
         executor.shutdown()

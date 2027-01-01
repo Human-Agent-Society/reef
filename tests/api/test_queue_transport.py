@@ -14,18 +14,25 @@ from urllib.parse import quote
 import httpx
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.queue_transport import expire_lease, headers, queue_server, remote
 
 from reef.control.workers.serving import QueueStartupReporter
 from reef.core.http.data import task_incarnation, task_response, utc_time
 from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobPayload, JobResult, StoredCheckpoint
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
-from reef.core.work.training import FAILED_METRICS_KEY, JOB_KIND_CONTRACT, ExperimentRun, JobMetadata
+from reef.core.work.training import (
+    FAILED_METRICS_KEY,
+    JOB_KIND_CONTRACT,
+    RECORD_UPLOADS_KEY,
+    ExperimentRun,
+    JobMetadata,
+    job_records_content,
+)
 from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.data.sync import data_sync_key
+from tests.support.queue_transport import expire_lease, headers, queue_server, remote
 
 KIND = "training_job:tinker"
 
@@ -369,6 +376,49 @@ def test_a_request_with_the_key_of_another_resource_and_untyped_annotations_are_
                 with pytest.raises(ValueError):
                     await asyncio.to_thread(control.write_metadata, "jobs", queued.id, "experiment", 0)
                 assert local.read("jobs", queued.id) == queued
+
+    asyncio.run(run())
+
+
+def test_training_record_selection_survives_remote_retention_and_restart(tmp_path):
+    async def run():
+        path = tmp_path / "coordination"
+        async with queue_server(path) as (server, _):
+            with closing(remote(server, "control")) as control, closing(remote(server, "training")) as training:
+                queued = await asyncio.to_thread(control.append, job())
+                claim = await asyncio.to_thread(training.take, "jobs", "worker", [KIND])
+                assert claim is not None
+                with pytest.raises(ValueError):
+                    await asyncio.to_thread(
+                        control.write_metadata, "jobs", queued.id, RECORD_UPLOADS_KEY, {"1": "stored"}
+                    )
+                for invalid in ({"1": "stored"}, {"2": "uploading"}, {"1": "invalid"}):
+                    with pytest.raises(ValueError):
+                        await asyncio.to_thread(
+                            training.write_metadata, "jobs", claim.id, RECORD_UPLOADS_KEY, invalid, lease=claim
+                        )
+                for state in ("uploading", "stored"):
+                    await asyncio.to_thread(
+                        training.write_metadata, "jobs", claim.id, RECORD_UPLOADS_KEY, {"1": state}, lease=claim
+                    )
+                await asyncio.to_thread(
+                    training.finish, "jobs", claim.id, "worker", JobResult().to_json(), claim=claim
+                )
+                assert await asyncio.to_thread(control.maintenance.delete_final, finished_before=time.time() + 1) == 1
+
+        async with queue_server(path) as (server, _):
+            with closing(remote(server, "control")) as control, closing(remote(server, "training")) as training:
+                assert await asyncio.to_thread(control.read, "jobs", queued.id) is None
+                with pytest.raises(PermissionError):
+                    await asyncio.to_thread(training.retained_job_records, queued.scenario, queued.id)
+                with pytest.raises(PermissionError):
+                    await asyncio.to_thread(training.forget_job_records, queued.scenario)
+                selected = await asyncio.to_thread(control.retained_job_records, queued.scenario, queued.id)
+                assert selected == job_records_content(queued.id, created_sequence=queued.created_sequence, attempt=1)
+                await asyncio.to_thread(control.forget_job_records, queued.scenario)
+                assert await asyncio.to_thread(
+                    control.retained_job_records, queued.scenario, queued.id
+                ) == job_records_content(queued.id)
 
     asyncio.run(run())
 

@@ -3,23 +3,27 @@ from __future__ import annotations
 import importlib
 import sys
 import types
+from argparse import Namespace
 from itertools import product
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+
 from tests.support.objectives import SLIME_ALGORITHMS
 
 torch = pytest.importorskip("torch")
+from torch import Tensor
 
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES
 from reef.train.slime_backend.reef_adapters import worker_hooks
 
 
-def family_args(loss_family: str, **values: object) -> SimpleNamespace:
+def family_args(loss_family: str, **values: object) -> Namespace:
     """A worker's arguments for a family, a built-in or a recipe's: its name and the reference that the driver
     stamps."""
     reference = SLIME_ALGORITHMS.get(loss_family) or BUILTIN_LOSS_FAMILIES[loss_family]
-    return SimpleNamespace(loss_family=loss_family, loss_family_ref=reference, **values)
+    return Namespace(loss_family=loss_family, loss_family_ref=reference, **values)
 
 
 def _stub_module(monkeypatch: pytest.MonkeyPatch, name: str, **attributes):
@@ -47,7 +51,7 @@ def test_node_address_honors_deployment_override(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.integration
 def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[object] = []
+    seen: list[tuple[list[str], tuple[object, ...], dict[str, object]]] = []
 
     def get_batch(_iterator, keys, *args, **kwargs):
         seen.append((keys, args, kwargs))
@@ -95,13 +99,18 @@ def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.M
     assert model.loss_function is wrapped_loss
 
 
-@pytest.mark.unit
-def test_metric_and_rollout_logging_hooks_keep_reef_fields_local(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_metric_hooks_forward_raw_inputs_and_drain_only_local_fields(monkeypatch: pytest.MonkeyPatch) -> None:
     logged: list[object] = []
+
+    def log(args, metrics, step):
+        logged.append((args, metrics, step))
+        return "logged"
+
     logging_utils = _stub_module(
         monkeypatch,
         "slime.observability.logging_utils",
-        log=lambda args, metrics, step: logged.append((args, metrics, step)) or "logged",
+        log=log,
     )
     worker_hooks.drain_worker_metrics()
     worker_hooks._install_metric_capture()
@@ -120,11 +129,21 @@ def test_metric_and_rollout_logging_hooks_keep_reef_fields_local(monkeypatch: py
     }
     assert worker_hooks.drain_worker_metrics() == {}
 
-    captured: list[dict[str, object]] = []
+    assert logged == [
+        ("args", {"loss": 1.5, "flag": True, "name": "x"}, "train"),
+        ("args", {"train/loss": 1.0, "train/step": 0, "name": "x"}, "train/step"),
+        ("args", {"train/loss": 0.8, "train/step": 1}, "train/step"),
+    ]
+    captured: list[dict[str, Any]] = []
+
+    def capture(_rollout_id, _args, values):
+        captured.append(values)
+        return "stored"
+
     data = _stub_module(
         monkeypatch,
         "slime.observability.train_metric_utils",
-        log_rollout_data=lambda _rollout_id, _args, values: captured.append(values) or "stored",
+        log_rollout_data=capture,
     )
     worker_hooks._install_rollout_logging()
     values = {
@@ -155,6 +174,10 @@ def test_metric_and_rollout_logging_hooks_keep_reef_fields_local(monkeypatch: py
     assert "rollout_created_ats" not in captured[1]
     assert "tokens" in captured[1]
     assert captured[1]["action_masks"][0].dtype == torch.float32
+    assert sao_values["action_masks"][0].dtype == torch.int32
+    assert sao_values["rollout_created_ats"] == [None]
+    assert values["topk_log_probs"][0].shape == (1, 1)
+    assert worker_hooks.drain_worker_metrics() == {}
 
 
 @pytest.mark.integration
@@ -208,7 +231,7 @@ def test_critic_metric_hook_reports_masked_explained_variance(monkeypatch: pytes
 
 @pytest.mark.integration
 def test_critic_hf_bootstrap_keeps_the_new_value_head_bias_local(monkeypatch: pytest.MonkeyPatch) -> None:
-    loaded: list[torch.Tensor] = []
+    loaded: list[Tensor] = []
 
     def load_model_hf_weights(_args, _model, _path, _config, get_hf_tensor):
         loaded.append(get_hf_tensor("module.output_layer.bias", None, None))
@@ -245,8 +268,10 @@ def test_critic_hf_bootstrap_keeps_the_new_value_head_bias_local(monkeypatch: py
     assert plain.load_model_hf_weights is load_model_hf_weights
 
 
-@pytest.mark.unit
-def test_lora_hf_bootstrap_loads_wrapped_base_and_skips_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_lora_bootstrap_restores_original_parameter_lookup_after_a_failed_weight_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     parameter = torch.nn.Parameter(torch.zeros(1))
     named = [
         ("decoder.layers.0.self_attention.linear_proj.to_wrap.weight", parameter),
@@ -262,6 +287,10 @@ def test_lora_hf_bootstrap_loads_wrapped_base_and_skips_adapters(monkeypatch: py
     loaded: list[str] = []
 
     def load_model_hf_weights(*_args, **_kwargs):
+        if not loaded:
+            loaded.append("failed")
+            assert update_common.named_params_and_buffers is not original_named
+            raise OSError("incomplete weights")
         loaded.extend(name for name, _ in update_common.named_params_and_buffers(None, None))
 
     hf_to_megatron = _stub_module(
@@ -277,9 +306,20 @@ def test_lora_hf_bootstrap_loads_wrapped_base_and_skips_adapters(monkeypatch: py
     worker_hooks._install_lora_hf_bootstrap(args)
     assert hf_to_megatron.load_model_hf_weights is wrapped
 
+    with pytest.raises(OSError, match="incomplete weights"):
+        wrapped(None, None, None, None, None)
+    assert update_common.named_params_and_buffers is original_named
+    named.extend(
+        [("embedding.weight", parameter), ("decoder.layers.1.self_attention.linear_proj.to_wrap.weight", parameter)]
+    )
     wrapped(None, None, None, None, None)
 
-    assert loaded == ["decoder.layers.0.self_attention.linear_proj.weight"]
+    assert loaded == [
+        "failed",
+        "decoder.layers.0.self_attention.linear_proj.weight",
+        "embedding.weight",
+        "decoder.layers.1.self_attention.linear_proj.weight",
+    ]
     assert update_common.named_params_and_buffers is original_named
 
 
@@ -315,10 +355,9 @@ def test_policy_gradient_hook_replaces_only_worker_globals(
 
 @pytest.mark.integration
 def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.train.slime_backend.objectives.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY, term
     from tests.support.distill_cpu import install_cpu_batch_adapters
     from tests.support.slime_launch import sao_args
-
-    from reef.train.slime_backend.objectives.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY, term
 
     install_cpu_batch_adapters(monkeypatch)
     loss = sys.modules["slime.backends.megatron_utils.loss"]
@@ -330,8 +369,10 @@ def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatc
         return base, {"loss": base.detach(), "pg_loss": base.detach()}
 
     monkeypatch.setattr(loss, "policy_loss_function", base_loss, raising=False)
-    policy = sao_args(loss_type="policy_loss", score_centering_top_k=3)
-    custom = sao_args(loss_type="custom_loss", custom_loss_function_path="family.loss", score_centering_top_k=3)
+    policy = Namespace(**vars(sao_args(loss_type="policy_loss", score_centering_top_k=3)))
+    custom = Namespace(
+        **vars(sao_args(loss_type="custom_loss", custom_loss_function_path="family.loss", score_centering_top_k=3))
+    )
     for args in (policy, custom):
         worker_hooks._install_score_centering(args)
         worker_hooks._install_score_centering(args)
@@ -456,6 +497,11 @@ def test_learning_rate_schedule_sets_each_optimizer_step_and_chains_the_user_hoo
     )
 
     logged = []
+
+    def log(args, metrics, step):
+        logged.append((args, metrics, step))
+        return "logged"
+
     logging_utils = _stub_module(
         monkeypatch, "slime.observability.logging_utils", log=lambda args, metrics, step: logged.append(metrics)
     )

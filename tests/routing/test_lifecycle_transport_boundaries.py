@@ -16,6 +16,10 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
+
+from reef.control.api.app import CONTROL_APPLICATION, create_app
+from reef.control.dispatcher import Dispatcher
+from reef.routing.lifecycle import LifecycleSettings
 from tests.routing.routing_fakes import (
     OPEN_DEADLINE,
     ROUTER_HASH,
@@ -27,11 +31,6 @@ from tests.routing.routing_fakes import (
     running_router,
 )
 
-from reef.control.api.app import CONTROL_APPLICATION, create_app
-from reef.control.dispatcher import Dispatcher
-from reef.routing.lifecycle import LifecycleSettings
-
-pytestmark = pytest.mark.unit
 CHAT_PATH = "/v1/chat/completions"
 LARGE_PROMPT = "transport-large-response"
 CONTROL_HEADERS = {"Authorization": "Bearer control"}
@@ -118,10 +117,8 @@ def sse_receipt(body: bytes) -> str | None:
     return None
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_a_large_response_keeps_its_admission_after_its_record_and_close_rejects_the_next(
-    tmp_path: Path, stream: bool
-) -> None:
+@pytest.mark.integration
+def test_closed_deployment_drains_json_and_sse_independently_before_reopening(tmp_path: Path) -> None:
     async def run() -> None:
         size = 1024 * 1024
         provider = LargeProvider(size)
@@ -145,7 +142,7 @@ def test_a_large_response_keeps_its_admission_after_its_record_and_close_rejects
                         preview=router.settings,
                         lifecycle=lifecycle,
                     )
-                    await serve_large_response(app, dispatcher, provider, stream)
+                    await serve_large_responses(app, dispatcher, provider)
                     # The pin never asks the router; it saw only the readiness previews.
                     assert router.selections == []
             finally:
@@ -154,16 +151,14 @@ def test_a_large_response_keeps_its_admission_after_its_record_and_close_rejects
     asyncio.run(run())
 
 
-async def serve_large_response(
-    app: web.Application, dispatcher: Dispatcher, provider: LargeProvider, stream: bool
-) -> None:
-    transport: asyncio.Transport | None = None
+async def serve_large_responses(app: web.Application, dispatcher: Dispatcher, provider: LargeProvider) -> None:
+    transports: list[asyncio.Transport] = []
 
     async def limit_send_buffer(request: web.Request, response: web.StreamResponse) -> None:
-        nonlocal transport
-        if transport is None and request.path == CHAT_PATH:
+        if request.path == CHAT_PATH and request.transport not in transports:
             transport = request.transport
             assert transport is not None
+            transports.append(transport)
             transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER_BYTES)
             transport.set_write_buffer_limits(high=SEND_BUFFER_BYTES)
 
@@ -186,36 +181,63 @@ async def serve_large_response(
             json={**command, "action": "open", "open_deadline_monotonic": OPEN_DEADLINE},
         )
         assert opened.status == 200, await opened.text()
-        client = await asyncio.to_thread(PausedClient, server.port)
+
+        assert server.port is not None
+        clients: list[PausedClient] = []
         try:
-            response = await asyncio.to_thread(client.send, LARGE_PROMPT, stream)
-            assert response.status == 200
-            async with asyncio.timeout(10):
-                while transport is None or transport.get_write_buffer_size() <= SEND_BUFFER_BYTES:
-                    await asyncio.sleep(0.01)
-            # The record is durable, yet the request still holds its admission while its response is unsent.
-            records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
-            status = await lifecycle_status()
-            assert (status["active_requests"], status["pending_writes"], len(records)) == (1, 0, 1)
+            responses = []
+            scenario = dispatcher.lifecycle.registry.get_or_create("coding")
+            assert scenario is not None
+            ids = []
+            for stream in (False, True):
+                client = await asyncio.to_thread(PausedClient, server.port)
+                clients.append(client)
+                response = await asyncio.to_thread(client.send, LARGE_PROMPT, stream)
+                assert response.status == 200
+                responses.append(response)
+                async with asyncio.timeout(10):
+                    while transports[-1].get_write_buffer_size() <= SEND_BUFFER_BYTES:
+                        await asyncio.sleep(0.01)
+                records = list(scenario.records.replay("coding"))
+                status = await lifecycle_status()
+                assert (status["active_requests"], status["pending_writes"], len(records)) == (
+                    len(clients),
+                    0,
+                    len(clients),
+                )
+                ids.append(records[-1].agent_record_id)
+            assert len(set(ids)) == 2
             closed = await control.post(
                 control_url, headers=CONTROL_HEADERS, json={**command, "action": "close", "control_revision": 1}
             )
             assert closed.status == 200
-            body = await asyncio.to_thread(client.read, response)
-            if stream:
-                assert body.endswith(terminal_frame(provider.size_bytes))
-                assert sse_receipt(body) == records[0].agent_record_id
-            else:
-                assert json.loads(body)["choices"][0]["message"]["content"] == "x" * provider.size_bytes
-                assert response.getheader("x-reef-agent-record-id") == records[0].agent_record_id
-            assert (await lifecycle_status())["active_requests"] == 0
-            # A closed deployment refuses the next request on the same open connection, before any model call.
-            first_socket = client.connection.sock
-            refused = await asyncio.to_thread(client.send, "after close", False)
-            await asyncio.to_thread(refused.read)
-            assert refused.status == 503
-            assert client.connection.sock is first_socket
-            assert provider.completions == 1
-            assert len(list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))) == 1
+
+            # Finish the second response first. Only the matching admission may be released.
+            for index in (1, 0):
+                client, response = clients[index], responses[index]
+                body = await asyncio.to_thread(client.read, response)
+                if index == 1:
+                    assert body.endswith(terminal_frame(provider.size_bytes))
+                    assert sse_receipt(body) == ids[index]
+                else:
+                    assert json.loads(body)["choices"][0]["message"]["content"] == "x" * provider.size_bytes
+                    assert response.getheader("x-reef-agent-record-id") == ids[index]
+                assert (await lifecycle_status())["active_requests"] == index
+                refused = await asyncio.to_thread(client.send, "after close", False)
+                await asyncio.to_thread(refused.read)
+                assert refused.status == 503 and client.connection.sock is client.socket
+                assert provider.completions == len(list(scenario.records.replay("coding"))) == 2
+
+            reopened = await control.post(
+                control_url,
+                headers=CONTROL_HEADERS,
+                json={**command, "control_revision": 2, "action": "open", "open_deadline_monotonic": OPEN_DEADLINE},
+            )
+            assert reopened.status == 200
+            resumed = await asyncio.to_thread(clients[0].send, "after reopen", False)
+            assert resumed.status == 200 and clients[0].connection.sock is clients[0].socket
+            assert json.loads(await asyncio.to_thread(resumed.read))["choices"][0]["message"]["content"] == "x" * 8
+            assert provider.completions == len(list(scenario.records.replay("coding"))) == 3
         finally:
-            client.close()
+            for client in clients:
+                client.close()

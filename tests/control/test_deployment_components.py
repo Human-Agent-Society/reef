@@ -10,16 +10,13 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
-from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent
-from tests.support.serving import wait_for_serving
-from tests.support.trajectory_uploads import atif
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.backend import DefaultStart
@@ -33,36 +30,19 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, check_root_start, harness_served_model
 from reef.core.snapshot import RootSource
-from reef.core.training_jobs import SavedCheckpoint
-from reef.deploy.server.startup_objects import with_harness_components
 from reef.evaluation.activation import NeverActivate
-from reef.execution.workers import ServiceSet
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HarnessFiles
 from reef.inference.contracts import InferenceHandler
 from reef.storage.data.items import NewItem
-from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
-from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.types.results import TrainingCommit
-
-
-class FileJobs(StubTrainingComponent):
-    """A training component named ``label`` whose ``n``-th job saves one text file, ``<label>.txt`` =
-    ``<label> step <n>``. Its facts declare ``spec``."""
-
-    def __init__(self, label: str, artifact_dir: Path, *, spec: ComponentSpec | None = None) -> None:
-        super().__init__(artifact_dir, name=label, shares_scenarios=True, artifact_format=None, spec=spec)
-        self.label = label
-
-    def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
-        step = len(self.submitted)
-        path = self.checkpoint_root / self.label / str(step)
-        path.mkdir(parents=True)
-        (path / f"{self.label}.txt").write_text(f"{self.label} step {step}", encoding="utf-8")
-        return (SavedCheckpoint(0, str(path), str(path)),)
-
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent
+from tests.support.serving import wait_for_serving
+from tests.support.trajectory_uploads import atif
 
 LOCAL_TRAINING = "tests.support.training_deployment:LocalDeployment"
 #: The settings file of the weights component.
@@ -96,12 +76,6 @@ def composite_live(seed: Mapping[str, str] | None = None, **live: Any) -> LiveOb
         **live,
     }
     return LiveObjects(**fields)
-
-
-def file_jobs_live(tmp_path: Path) -> LiveObjects:
-    """The live objects of ``composite_live`` whose harness training component is a ``FileJobs`` named
-    ``harness``, which saves under ``tmp_path / "steps"``."""
-    return composite_live(harness=FileJobs("harness", tmp_path / "steps", spec=TREE_SPEC))
 
 
 def serve(
@@ -141,38 +115,46 @@ class RootFiles(StubTrainingComponent):
         return self.base_start
 
 
-@pytest.mark.unit
-def test_each_component_of_an_item_root_is_checked_by_its_own_backend(tmp_path: Path) -> None:
-    def root(name: str, weights_file: str, harness_file: str) -> ScenarioRoot:
-        for component, file_name in (("weights", weights_file), ("harness", harness_file)):
-            (tmp_path / name / component).mkdir(parents=True)
-            (tmp_path / name / component / file_name).write_text("x", encoding="utf-8")
-        components = {component: Artifact.local(tmp_path / name / component) for component in ("weights", "harness")}
-        return ScenarioRoot(
-            compose_snapshot(components, directory=tmp_path / name / "root"),
-            RootSource("item", item="item-1", uri="file:///item", version=""),
-        )
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.binary(max_size=128), st.text("abcde", min_size=1, max_size=8))
+@example(b"\0" * 16, "x")
+def test_composing_a_snapshot_preserves_links_and_checks_each_backend_in_isolation(data, text):
+    with TemporaryDirectory() as root:
+        directory = Path(root)
+        weights, harness = RootFiles("stub", "manifest.json"), RootFiles("harness", "rules.md")
+        live = LiveObjects(runtime=StubInferenceRuntime(), training=weights, harness=harness)
+        source = RootSource("item", item="item-1", uri="file:///item", version="")
+        flat, tree = directory / "flat", directory / "tree"
+        flat.mkdir()
+        manifest = flat / "manifest.json"
+        manifest.write_text(text)
+        check_root_start(replace(live, harness=None), ScenarioRoot(Artifact.local(flat), source))
+        assert weights.checked == [["manifest.json"]]
+        components = {"weights": Artifact.local(flat), "harness": Artifact.local(tree)}
+        binary = flat / "adapter.bin"
+        binary.write_bytes(data)
+        empty = compose_snapshot(components, directory=directory / "empty")
+        linked = directory / "empty/weights/adapter.bin"
+        assert linked.read_bytes() == data and linked.samefile(binary) and linked.stat().st_nlink == 2
+        assert (directory / "empty/harness").is_dir() and TextFileTree().read_files(empty.component("harness")) is None
+        binary.unlink()
+        tree.mkdir()
+        (tree / "notes.txt").write_text(text)
 
-    weights, harness = RootFiles("stub", "manifest.json"), RootFiles("harness", "rules.md")
-    live = LiveObjects(runtime=StubInferenceRuntime(), training=weights, harness=harness)
-    # The facts of the weight backend check the weights alone: the harness tree holds no manifest of theirs.
-    check_root_start(live, root("good", "manifest.json", "rules.md"))
-    assert weights.checked == [["manifest.json"]]
-    assert harness.checked == [["rules.md"]]
-    with pytest.raises(ValueError, match=r"artifact is missing manifest\.json"):
-        check_root_start(live, root("no-weights", "notes.txt", "rules.md"))
-    with pytest.raises(ValueError, match=r"artifact is missing rules\.md"):
-        check_root_start(live, root("no-tree", "manifest.json", "notes.txt"))
-    # A deployment that declares the weights alone starts from a flat root, which the weight backend checks whole.
-    weights_only = replace(live, harness=None)
-    flat = tmp_path / "flat"
-    flat.mkdir()
-    (flat / "manifest.json").write_text("x", encoding="utf-8")
-    check_root_start(
-        weights_only,
-        ScenarioRoot(Artifact.local(flat), RootSource("item", item="item-1", uri="file:///item", version="")),
-    )
-    assert weights.checked[-1] == ["manifest.json"]
+        def check(name):
+            check_root_start(live, ScenarioRoot(compose_snapshot(components, directory=directory / name), source))
+
+        with pytest.raises(ValueError, match=r"artifact is missing rules\.md"):
+            check("no-tree")
+        (tree / "notes.txt").rename(tree / "rules.md")
+        manifest.rename(flat / "notes.txt")
+        with pytest.raises(ValueError, match=r"artifact is missing manifest\.json"):
+            check("no-weights")
+        (flat / "notes.txt").rename(manifest)
+        check("good")
+        assert weights.checked[-1] == ["manifest.json"] and harness.checked[-1] == ["rules.md"]
+        assert linked.read_bytes() == data and TextFileTree().read_files(empty.component("harness")) is None
 
 
 class EchoHandler(InferenceHandler):
@@ -189,12 +171,9 @@ class EchoHandler(InferenceHandler):
         raise NotImplementedError
 
 
-@pytest.mark.unit
-def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_new_flat_heads_replace_the_served_and_rendered_tree_without_a_durable_log(tmp_path: Path) -> None:
     """The harness head of a flat scenario is the served artifact, found on the chain when the log keeps no rows."""
-    tree = tmp_path / "seed"
-    tree.mkdir()
-    (tree / "rules.md").write_text("seed")
     dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(harness=tree_facts({"rules.md": "seed"})),
@@ -205,30 +184,31 @@ def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: P
     try:
         scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None and not scenario.store.durable
-        evolved = tmp_path / "evolved"
-        evolved.mkdir()
-        (evolved / "rules.md").write_text("evolved")
-        scenario.training_commits.commit(TrainingCommit(state={}, artifact=Artifact.local(evolved)))
-        head = scenario.repository.require_current_artifact().revision
-        source = harness_manifest(dispatcher, "agent", form="source")
-        assert source["files"] == {"rules.md": "evolved"}
-        artifact_id = source["artifact_id"]
-        assert artifact_id != head
-        assert scenario.artifact_selection().components["harness"] == artifact_id
-        assert any(
-            row["artifact_id"] == artifact_id and row["active"] for row in scenario.artifact_catalog.artifacts()
-        )
-        assert (
-            harness_manifest(dispatcher, "agent", artifact_id=artifact_id, form="source")["files"] == source["files"]
-        )
-        # The default form renders the source tree for the adapter.
-        assert harness_manifest(dispatcher, "agent")["files"]["plugin/rules.md"].startswith("evolved")
+        previous = None
+        for text in ("evolved", "newer"):
+            tree = tmp_path / text
+            tree.mkdir()
+            (tree / "rules.md").write_text(text)
+            scenario.training_commits.commit(TrainingCommit(state={}, artifact=Artifact.local(tree)))
+            source = harness_manifest(dispatcher, "agent", form="source")
+            assert source["files"] == {"rules.md": text}
+            current = source["artifact_id"]
+            assert current != previous and current != scenario.repository.require_current_artifact().revision
+            previous = current
+            assert scenario.artifact_selection().components["harness"] == current
+            assert [row["artifact_id"] for row in scenario.artifact_catalog.artifacts() if row["active"]] == [current]
+            assert harness_manifest(dispatcher, "agent")["files"]["plugin/rules.md"].startswith(text)
+            assert (
+                harness_manifest(dispatcher, "agent", artifact_id=current, form="source")["files"] == source["files"]
+            )
     finally:
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_the_evaluation_route_serves_a_loaded_scenario_and_records_nothing(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_only_inference_is_recorded_and_evaluation_cannot_revive_a_deleting_scenario(tmp_path, monkeypatch):
+    started, rollout_done = threading.Event(), threading.Event()
+    path = "/reef/scenarios/agent/evaluation/v1/chat/completions"
     with closing(serve(tmp_path, live=composite_live({"AGENTS.md": "seed"}))) as dispatcher:
         scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
@@ -236,9 +216,7 @@ def test_the_evaluation_route_serves_a_loaded_scenario_and_records_nothing(tmp_p
 
         async def run() -> None:
             async with TestClient(TestServer(create_app(dispatcher, inference_handler=EchoHandler()))) as client:
-                response = await client.post(
-                    "/reef/scenarios/agent/evaluation/v1/chat/completions", json={"messages": []}
-                )
+                response = await client.post(path, json={"messages": []})
                 assert response.status == 200, await response.text()
                 assert "x-reef-agent-record-id" not in response.headers
                 assert (await response.json())["choices"][0]["message"]["content"] == "ok"
@@ -256,15 +234,35 @@ def test_the_evaluation_route_serves_a_loaded_scenario_and_records_nothing(tmp_p
                 )
                 assert served.status == 200, await served.text()
                 assert "x-reef-agent-record-id" in served.headers
+                assert scenario.records.count("agent") == 1
+                close = scenario.trainer.close
+
+                def close_after_rollout():
+                    started.set()
+                    rollout_done.wait(20)
+                    close()
+
+                monkeypatch.setattr(scenario.trainer, "close", close_after_rollout)
+                deleting = asyncio.create_task(asyncio.to_thread(dispatcher.lifecycle.delete_scenario, "agent"))
+                try:
+                    assert await asyncio.to_thread(started.wait, 10)
+                    during = await asyncio.wait_for(client.post(path, json={"messages": []}), timeout=5)
+                    assert during.status == 404 and not deleting.done()
+                finally:
+                    rollout_done.set()
+                    deleted = await asyncio.wait_for(deleting, timeout=10)
+                assert deleted["scenario"] == "agent"
+                after = await client.post(path, json={"messages": []})
+                assert after.status == 404
 
         asyncio.run(run())
-        assert scenario.records.count("agent") == 1
+        assert dispatcher.lifecycle.registry.get_or_create("agent", allow_implicit_creation=False) is None
         assert dispatcher.lifecycle.registry.get_or_create("other", allow_implicit_creation=False) is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("composite", [True, False])
-def test_only_a_deployment_of_several_components_evaluates_through_the_service(
+def test_dispatcher_builds_the_harness_endpoint_only_for_a_composite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, composite: bool
 ) -> None:
     """A deployment of several components (a training backend and a harness section) sends its evaluation calls back
@@ -273,147 +271,87 @@ def test_only_a_deployment_of_several_components_evaluates_through_the_service(
     from reef.config.settings import ServiceSettings
     from reef.deploy.server import startup as assembly
 
-    built: dict[str, Any] = {}
-
-    def dispatcher(*args: Any, **kwargs: Any) -> SimpleNamespace:
-        built.update(live=kwargs["live"], hold=kwargs["hold_local_cycles"])
-        fake = SimpleNamespace(services=ServiceSet.of(kwargs["components"]), close=lambda: None)
-        fake.start = lambda: fake
-        return fake
-
-    monkeypatch.setattr(assembly, "deployment_objects", lambda *args, **kwargs: LiveObjects())
-    monkeypatch.setattr(assembly, "harness_components", lambda live, *args, **kwargs: live)
-    monkeypatch.setattr(assembly, "assemble_dispatcher", dispatcher)
+    monkeypatch.setattr(
+        assembly,
+        "deployment_objects",
+        lambda *args, **kwargs: LiveObjects(runtime=StubInferenceRuntime(), training=config_facts()),
+    )
     monkeypatch.setattr(
         GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()
     )
     settings = ServiceSettings(
         agent_record_dir=str(tmp_path),
+        artifact_cache_dir=str(tmp_path / "cache"),
         port=8900,
         training_backend=LOCAL_TRAINING,
         harness_settings={"adapter": "pi"} if composite else None,
     )
-    assembly.build_dispatcher(
-        settings, hold_local_cycles=True, evaluation_token="rollout", components=frozenset({"control"})
-    )
-    if composite:
-        assert built["hold"] is True
-        assert built["live"].served_endpoint == ServedEndpoint("http://127.0.0.1:8900", token="rollout")
-    else:
-        assert built["hold"] is False and built["live"].served_endpoint is None
+    with closing(
+        assembly.build_dispatcher(
+            settings, hold_local_cycles=True, evaluation_token="rollout", components=frozenset({"control"})
+        )
+    ) as dispatcher:
+        live = dispatcher.live
+        assert dispatcher.lifecycle.local_workers.cycles_run() is not composite
+        if composite:
+            served = harness_served_model(live, "agent", "harness")
+            assert harness_served_model(live, "agent", "weights") is None
+            assert served is not None and (served.base_url, served.api_key) == (
+                "http://127.0.0.1:8900/reef/scenarios/agent/components/harness/evaluation",
+                "rollout",
+            )
+            assert live.served_endpoint == ServedEndpoint("http://127.0.0.1:8900", token="rollout")
+        else:
+            assert live.served_endpoint is None
+        dispatcher.open_local_cycles()
+        assert dispatcher.lifecycle.local_workers.cycles_run()
 
 
-@pytest.mark.unit
-def test_a_deployment_of_weights_and_a_harness_names_its_harness_component_in_its_served_endpoint() -> None:
-    live = LiveObjects(
-        runtime=StubInferenceRuntime(),
-        training=config_facts(),
-        served_endpoint=ServedEndpoint("http://127.0.0.1:8900", token="t"),
-    )
-    # The service builds the deployment's harness models with the name of the harness component.
-    built = with_harness_components(live, HarnessDeploymentSettings(), {}, runs_training=False)
-    served = harness_served_model(built, "agent", "harness")
-    assert harness_served_model(built, "agent", "weights") is None
-    # The evaluation calls of the harness go to the service's route that names the component.
-    assert served is not None
-    assert (served.base_url, served.api_key) == (
-        "http://127.0.0.1:8900/reef/scenarios/agent/components/harness/evaluation",
-        "t",
-    )
-
-
-@pytest.mark.unit
-def test_composed_snapshot_links_carried_files_and_tolerates_an_empty_component(tmp_path: Path) -> None:
-    weights = tmp_path / "w"
-    weights.mkdir()
-    (weights / "adapter.bin").write_bytes(b"\x00" * 16)
-    harness = Artifact.local(tmp_path / "missing")
-    composed = compose_snapshot({"weights": Artifact.local(weights), "harness": harness}, directory=tmp_path / "r")
-    linked = tmp_path / "r" / "weights" / "adapter.bin"
-    assert linked.read_bytes() == b"\x00" * 16
-    assert linked.stat().st_nlink == 2
-    assert (tmp_path / "r" / "harness").is_dir()
-    assert TextFileTree().read_files(composed.component("harness")) is None
-
-
-@pytest.mark.unit
-def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_scenario_back(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A delete closes the scenario's trainer, which can wait for the evaluation rollout in flight; the rollout's
-    call must not wait for the scenario the delete holds, and must not create the scenario again once the delete
-    ends."""
-    closing, rollout_done = threading.Event(), threading.Event()
-    dispatcher = serve(tmp_path, live=composite_live({"AGENTS.md": "seed"}))
-    path = "/reef/scenarios/agent/evaluation/v1/chat/completions"
-
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, inference_handler=EchoHandler()))) as client:
-            trainer = dispatcher.lifecycle.registry.get_or_create("agent").trainer
-            close = trainer.close
-
-            def close_after_rollout() -> None:
-                closing.set()
-                rollout_done.wait(10)
-                close()
-
-            monkeypatch.setattr(trainer, "close", close_after_rollout)
-            deleting = asyncio.create_task(asyncio.to_thread(dispatcher.lifecycle.delete_scenario, "agent"))
-            assert await asyncio.to_thread(closing.wait, 10)
-            try:
-                # The rollout's call answers while the delete still waits for it: the scenario is gone.
-                during = await asyncio.wait_for(client.post(path, json={"messages": []}), timeout=5)
-                assert during.status == 404, await during.text()
-            finally:
-                rollout_done.set()
-            deleted = await asyncio.wait_for(deleting, timeout=10)
-            assert deleted["scenario"] == "agent"
-            after = await client.post(path, json={"messages": []})
-            assert after.status == 404, await after.text()
-
-    try:
-        asyncio.run(run())
-        assert dispatcher.lifecycle.registry.get_or_create("agent", allow_implicit_creation=False) is None
-    finally:
-        rollout_done.set()
-        dispatcher.close()
-
-
-class WeightJobs(FileJobs):
+class WeightJobs(StubTrainingComponent):
     """Weight jobs whose scenarios start from the settings file (``CONFIG_START``)."""
 
     def stub_default_start(self) -> DefaultStart:
         return CONFIG_START
 
 
-@pytest.mark.unit
-def test_a_request_trains_the_weights_and_carries_the_harness_tree(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_training_preserves_the_harness_across_weights_updates_and_repeated_requests(tmp_path: Path) -> None:
     """A deployment that trains weights and declares a harness, whose scenario runs no recipe: a request's job makes
     a weights artifact, and the snapshot that publishes it carries the tree."""
-    weights = WeightJobs("weights", tmp_path / "steps")
+    weights = WeightJobs(tmp_path / "steps", name="weights", shares_scenarios=True, artifact_format=None)
     live = composite_live({"AGENTS.md": "seed"}, training=weights)
     with closing(serve(tmp_path, live=live)) as dispatcher:
         scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         wait_for_serving(dispatcher, "agent")
+        assert scenario is not None
         assert ("weights", True) in [(each.component, each.trainer.trains) for each in scenario.trainers]
         artifact = Artifact(scenario.repository.require_current_artifact(), scenario.repository)
         local = artifact.component("weights").materialize().local_path
+        assert local is not None
         assert json.loads((local / CONFIG_FILE).read_text()) == {"request_defaults": {"temperature": 0.2}}
         before = scenario.artifact_status()
 
         samples = dispatcher.storage.sample_store("agent", scenario.store)
         metadata = {"kind": "trajectory", "scenarios": {"agent": "train"}, "trajectory_sets": ["pick"]}
+        assert samples is not None
         samples.data.create(samples.owner, [NewItem("t1", atif("t1"), metadata)])
         body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
-        dispatcher.records.accept_request("agent", body, request_id="one")
-        wait_until(lambda: dispatcher.training_status.build()["scenarios"]["agent"]["finished_jobs"] == 1)
-        after = scenario.artifact_status()
-        assert after["weights"]["active"] != before["weights"]["active"]
-        assert after["harness"] == before["harness"]
+        for count, request_id in enumerate(("one", "two"), 1):
+            dispatcher.records.accept_request("agent", body, request_id=request_id)
+
+            def finished(expected: int = count) -> bool:
+                return dispatcher.training_status.build()["scenarios"]["agent"]["finished_jobs"] == expected
+
+            wait_until(finished)
+            current = scenario.artifact_status()
+            assert current["harness"] == before["harness"]
+            assert current["weights"]["active"] != before["weights"]["active"]
+            before = current
+
         manifest = harness_manifest(dispatcher, "agent", form="source")
         assert manifest["files"] == {"AGENTS.md": "seed"}
         assert set(manifest["components"]) == {"harness", "weights"}
-        assert manifest["components"]["harness"] == after["harness"]["active"]
+        assert manifest["components"]["harness"] == before["harness"]["active"]
 
 
 class CountedChecks(ArtifactValidator):
@@ -430,8 +368,10 @@ class CountedChecks(ArtifactValidator):
             raise ValueError("validator refused the artifact")
 
 
-@pytest.mark.unit
-def test_the_check_of_a_component_judges_each_tree_of_a_commit_once_and_no_carried_component(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_validation_runs_once_per_new_tree_and_never_again_on_reactivation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The facts of the harness backend declare the check of the harness component. It admits each commit of that
     component before the commit is stored, and a tree that it refuses is not published. An activation runs no check,
     of an earlier version or of a held one: the commit of the version admitted each component."""
@@ -464,9 +404,12 @@ def test_the_check_of_a_component_judges_each_tree_of_a_commit_once_and_no_carri
                 "agent", tree("imported", "unvetted"), "harness", source={"uri": "file:x", "version": ""}
             )
         assert dispatcher.artifacts.list_artifacts("agent") == listed
+        checks.count = 0
         commit(tree("first", "one"))
+        assert checks.count == 1
         first = scenario.repository.materialize(current()).component("harness").artifact_id
         commit(tree("second", "two"))
+        assert checks.count == 2
         checks.count = 0
         dispatcher.serving.activate("agent", first, "harness")
         assert scenario.repository.materialize(current()).component("harness").artifact_id == first
@@ -480,3 +423,26 @@ def test_the_check_of_a_component_judges_each_tree_of_a_commit_once_and_no_carri
         held = scenario.repository.materialize(scenario.store.history()[-1].snapshot).component("harness").artifact_id
         assert dispatcher.serving.activate("agent", held, "harness").artifact_id == held
         assert checks.count == 1
+
+        assert dispatcher.serving.activate("agent", first, "harness").artifact_id == first
+        assert checks.count == 1
+        assert harness_manifest(dispatcher, "agent", form="source")["files"] == {"notes.txt": "one"}
+
+        # The activation committed but its reply was lost. Recovering the selection cannot run
+        # a fresh validation of a tree the service already admitted.
+        registry = dispatcher.lifecycle.registry
+        with registry.lock_for("agent"):
+            append = scenario.commits.append
+
+            def lost(record):
+                append(record)
+                raise ConnectionError("reply lost")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(scenario.commits, "append", lost)
+                with pytest.raises(ConnectionError, match="reply lost"):
+                    dispatcher.serving.activate("agent", held, "harness")
+            recovered = registry.get_settled("agent")
+            assert recovered is not None and recovered is not scenario
+            assert recovered.active_artifact_ids()["harness"] == held
+            assert checks.count == 1

@@ -50,12 +50,17 @@ import os
 import re
 import sys
 import types
+from copy import copy
 from dataclasses import asdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pytest
 import yaml
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+
 from tests.support.config_helpers import load_deployment
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -307,6 +312,12 @@ EXPANDABLE_SEGMENTS_EXAMPLES = frozenset(
 )
 
 
+SAO_CRITIC_CONFIGS = {
+    REPO_ROOT / "recipes/sao/examples/imo_answerbench" / name
+    for name in ("serve.yaml", "serve-30b.yaml", "serve-30b-multi.yaml")
+}
+
+
 def _install_slime_parser_stubs() -> None:
     """Make ``slime.utils.arguments`` importable without a GPU image.
 
@@ -499,6 +510,7 @@ def test_cookbook_training_configs_are_discovered() -> None:
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
     }
     assert paths >= EXPANDABLE_SEGMENTS_EXAMPLES
+    assert set(TRAINING_CONFIGS) >= SAO_CRITIC_CONFIGS
     # The two discoveries read YAML and raw text independently.
     assert set(TRAINING_CONFIGS) < set(EXAMPLE_DEPLOYMENTS)
 
@@ -570,7 +582,7 @@ def test_user_facing_example_deployment_resolves(config_path: Path, tmp_path: Pa
     sources = DirectorySources(tmp_path)
     digest = source_digest(data)
     sources.put(digest, data)
-    components = {}
+    components: dict[str, None] = {}
     if settings.training_backend is not None:
         components["weights"] = None
     if settings.harness_settings is not None:
@@ -584,25 +596,35 @@ def test_user_facing_example_deployment_resolves(config_path: Path, tmp_path: Pa
         assert_one_optimizer_step(manifest.config)
 
 
-@pytest.mark.unit
-def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> None:
+@pytest.mark.property
+@settings(deadline=None, max_examples=5)
+@given(
+    st.tuples(st.text("abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=6), st.integers(0, 9)).map(
+        lambda parts: f"{parts[0]} {parts[1]}"
+    )
+)
+@example("state")
+def test_tttd_checkout_and_checkpoint_paths_follow_the_selected_root_across_reloads(name):
     from reef.config.parsing import service_config_from_mapping
 
-    with patch.dict(os.environ, _CONFIG_ENV, clear=False):
-        config = load_deployment(REPO_ROOT / "recipes" / "tttd" / "examples" / "tttd" / "serve.yaml")
+    with TemporaryDirectory() as directory:
+        original = Path(_CONFIG_ENV["TTTD_STATE_DIR"])
+        for state_dir in (original, Path(directory) / name, original):
+            with patch.dict(os.environ, {**_CONFIG_ENV, "TTTD_STATE_DIR": str(state_dir)}):
+                config = load_deployment(REPO_ROOT / "recipes/tttd/examples/tttd/serve.yaml")
+                parsed = service_config_from_mapping(config)
+            assert Path(parsed.artifact_repository) == state_dir / "artifacts.git"
+            assert Path(parsed.artifact_work_dir) == state_dir / "artifact-work"
+            assert Path(parsed.artifact_cache_dir) == state_dir / "artifact-cache"
+            assert Path(parsed.agent_record_dir) == state_dir / "agent-record"
+            assert Path(config["training"]["checkpoint_dir"]) == state_dir / "checkpoints"
 
-    settings = service_config_from_mapping(config)
-    state_dir = Path(_CONFIG_ENV["TTTD_STATE_DIR"])
-    assert Path(settings.artifact_repository) == state_dir / "artifacts.git"
-    assert Path(settings.artifact_work_dir) == state_dir / "artifact-work"
-    assert Path(settings.artifact_cache_dir) == state_dir / "artifact-cache"
-    assert Path(settings.agent_record_dir) == state_dir / "agent-record"
-    assert Path(config["training"]["checkpoint_dir"]) == state_dir / "checkpoints"
 
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
-def test_cookbook_training_config_parses_and_validates(config_path: Path) -> None:
+def test_each_training_deployment_projects_its_loss_family_and_rejects_unsafe_worker_settings(
+    config_path: Path,
+) -> None:
     pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.loss_families import loss_family_reference
     from reef.train.slime_backend.reef_adapters.preflight import (
@@ -644,28 +666,31 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
         # A task job's options pass the check that refuses them at its first submit.
         check_task_job_options(args)
 
+    # The SAO critic offloads its trainer but keeps the CPU copy.
+    if config_path in SAO_CRITIC_CONFIGS:
+        assert args.offload_train is True
+        assert args.custom_advantage_function_path is None
+        assert args.disable_grad_buffers_cpu_backup is False
+        validate_training_worker_environment(args, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "config",
-    [
-        "recipes/sao/examples/imo_answerbench/serve.yaml",
-        "recipes/sao/examples/imo_answerbench/serve-30b.yaml",
-        "recipes/sao/examples/imo_answerbench/serve-30b-multi.yaml",
-    ],
-)
-def test_an_example_whose_offloaded_critic_keeps_the_cpu_copy_keeps_expandable_segments(config: str) -> None:
-    from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
-
-    args, _, _ = _parse_config(REPO_ROOT / config)
-    _apply_validation_derivations(args)
-
-    # --use-critic offloads the trainer, but without --colocate, --offload or ppo its buffers keep the CPU copy.
-    assert args.offload_train is True
-    # The critic of the sao family makes the advantages, not a function of the deployment.
-    assert args.custom_advantage_function_path is None
-    assert args.disable_grad_buffers_cpu_backup is False
-    validate_training_worker_environment(args, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
+    for buffer in ("disable_grad_buffers_cpu_backup", "disable_param_buffers_cpu_backup"):
+        worker = copy(args)
+        worker.offload_train = True
+        worker.disable_grad_buffers_cpu_backup = False
+        worker.disable_param_buffers_cpu_backup = False
+        setattr(worker, buffer, True)
+        variable = "PYTORCH_CUDA_ALLOC_CONF"
+        inherited = {variable: "expandable_segments:True"}
+        worker.train_env_vars = {}
+        with pytest.raises(ValueError, match="without a CPU copy"):
+            validate_training_worker_environment(worker, inherited)
+        worker.train_env_vars = {variable: "expandable_segments:False"}
+        validate_training_worker_environment(worker, inherited)
+        worker.train_env_vars = inherited
+        with pytest.raises(ValueError, match="--train-env-vars"):
+            validate_training_worker_environment(worker, {})
+        setattr(worker, buffer, False)
+        validate_training_worker_environment(worker, {})
 
 
 # The parser marks a handful of flags required; standalone parses (outside a
@@ -681,11 +706,15 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     parser = _build_slime_parser()
+    from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
+
     family = resolve_loss_family("sao")
     for override in (None, 1, 2, 3, 5):
         flags = [] if override is None else [f"--critic-steps-per-actor={override}"]
         args, _ = parser.parse_known_args([*_REQUIRED_BASELINE, *flags])
         assert args.critic_steps_per_actor == override
         bound = family.bind(critic_steps_per_actor=args.critic_steps_per_actor)
+        assert isinstance(bound, SaoAlgorithm)
         assert bound.schedule.critic_steps_per_actor == (2 if override is None else override)
-    assert family.bind(critic_steps_per_actor=None).schedule.critic_steps_per_actor == 2
+    default = family.bind(critic_steps_per_actor=None)
+    assert isinstance(default, SaoAlgorithm) and default.schedule.critic_steps_per_actor == 2

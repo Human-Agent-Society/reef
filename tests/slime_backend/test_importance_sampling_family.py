@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import math
 import sys
-from types import ModuleType, SimpleNamespace
+from argparse import Namespace
+from types import ModuleType
 
 import pytest
-
-from tests.support.slime_launch import sao_args
 
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.score_centering import ROLLOUT_KEYS
+from tests.support.slime_launch import sao_args
 
 
 @pytest.fixture
@@ -49,7 +49,7 @@ def test_the_loss_truncates_the_ratio_at_tis_clip_on_reefs_advantages(slime_loss
     for exponent in range(-3, 4):
         ratio = 2.0**exponent
         logits = torch.tensor([0.0, math.log(ratio)], requires_grad=True)
-        loss, metrics = importance_sampling_loss(SimpleNamespace(tis_clip=2.0), batch(torch), logits, torch.mean)
+        loss, metrics = importance_sampling_loss(Namespace(tis_clip=2.0), batch(torch), logits, torch.mean)
         weight = min(ratio, 2.0)
         assert loss.item() == pytest.approx(1.5 * weight * math.log(ratio))
         assert metrics["importance_ratio"].item() == pytest.approx((1 + ratio) / 2)
@@ -61,6 +61,7 @@ def test_the_loss_truncates_the_ratio_at_tis_clip_on_reefs_advantages(slime_loss
 @pytest.mark.property
 def test_the_loss_trains_only_rows_with_the_samplers_log_probs(slime_loss):
     from itertools import product
+
     from reef.train.slime_backend.objectives.importance_sampling.objective import importance_sampling_loss
 
     torch = slime_loss
@@ -71,7 +72,7 @@ def test_the_loss_trains_only_rows_with_the_samplers_log_probs(slime_loss):
             data["rollout_log_probs"] = None
         if not advantage:
             data["advantages"] = None
-        args = SimpleNamespace(tis_clip=2.0)
+        args = Namespace(tis_clip=2.0)
         if sampler and advantage:
             loss, _ = importance_sampling_loss(args, data, logits, torch.mean)
             loss.backward()
@@ -82,9 +83,9 @@ def test_the_loss_trains_only_rows_with_the_samplers_log_probs(slime_loss):
             assert logits.grad is None
 
 
-@pytest.mark.unit
-def test_the_family_declares_its_truncation_so_score_centering_can_correct_it() -> None:
-    pytest.importorskip("torch")
+@pytest.mark.integration
+def test_configured_clip_drives_both_the_gradient_and_the_score_centering_weight(slime_loss) -> None:
+    from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
     spec = resolve_loss_family("importance_sampling")
@@ -94,16 +95,37 @@ def test_the_family_declares_its_truncation_so_score_centering_can_correct_it() 
         "required",
         False,
     )
-    assert spec.policy_gradient_weight(SimpleNamespace(tis_clip=1.5)) == PolicyGradientWeight("truncated", upper=1.5)
+    assert spec.policy_gradient_weight(Namespace(tis_clip=1.5)) == PolicyGradientWeight("truncated", upper=1.5)
     for cap in (math.inf, 0.0, math.nan):
         with pytest.raises(RuntimeError, match="--tis-clip, which must be finite and > 0"):
-            spec.validate_specific_args(SimpleNamespace(tis_clip=cap), "the recipe")
+            spec.validate_specific_args(Namespace(tis_clip=cap), "the recipe")
 
     # The driver stamps a built-in family's reference too.
-    args = sao_args(
-        loss_family="importance_sampling",
-        loss_family_ref="reef.train.slime_backend.objectives.importance_sampling:ImportanceSamplingAlgorithm",
-        tis_clip=2.0,
-    )
-    configure_reef_loss_args(args)
-    assert set(ROLLOUT_KEYS) <= set(args.custom_rollout_data_keys)
+    torch = slime_loss
+    from reef.train.slime_backend.objectives.importance_sampling.objective import importance_sampling_loss
+    from reef.train.slime_backend.objectives.score_centering.term import importance_weight
+
+    for cap in (0.25, 1.0, 1.5, 2.0, 4.0):
+        args = SlimeArguments(
+            **vars(
+                sao_args(
+                    loss_family="importance_sampling",
+                    loss_family_ref="reef.train.slime_backend.objectives.importance_sampling:ImportanceSamplingAlgorithm",
+                    tis_clip=cap,
+                )
+            )
+        )
+        configure_reef_loss_args(args)
+        assert args.custom_rollout_data_keys is not None
+        assert set(ROLLOUT_KEYS) <= set(args.custom_rollout_data_keys)
+
+        logits = torch.tensor([math.log(0.5), math.log(3.0)], requires_grad=True)
+        data = batch(torch)
+        loss, metrics = importance_sampling_loss(args, data, logits, torch.mean)
+        loss.backward()
+        expected = torch.tensor([min(0.5, cap), min(3.0, cap)])
+        torch.testing.assert_close(
+            importance_weight(logits.detach().exp(), spec.policy_gradient_weight(args)), expected
+        )
+        torch.testing.assert_close(logits.grad, expected * torch.tensor([-1.0, 1.5]))
+        assert metrics["truncated_fraction"].item() == ((cap < 0.5) + (cap < 3.0)) / 2

@@ -13,12 +13,12 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from tests.support.example_entrypoints import load_harness
-from tests.support.records import inference
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, response_finish_reason
 from reef.core.trajectory.rendering import trained_turns
+from tests.support.example_entrypoints import load_harness
+from tests.support.records import inference
 
 SAO = Path(__file__).resolve().parents[3] / "recipes" / "sao"
 
@@ -106,6 +106,10 @@ def reef_trains(response: dict) -> bool:
 def test_the_recipe_recognizes_provider_failures_and_response_statuses(response: dict, trains: bool) -> None:
     assert reef_trains(response) == trains
     assert replies.ended_normally(response) == trains
+    restored = json.loads(json.dumps(response))
+    for complete in (False, True):
+        delivered = {**restored, "stream_delivery": {"complete": complete}}
+        assert replies.ended_normally(delivered) == reef_trains(delivered) == (trains and complete)
 
 
 @pytest.mark.property

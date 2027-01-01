@@ -15,16 +15,16 @@ from unittest.mock import patch
 
 import pytest
 from reef_client import ReefClient
+
+from recipes.opd.examples.math.prepare import OPENTHOUGHTS3_DUPLICATE_IDS, select_prompts
+from recipes.opd.examples.math.run import Campaign, boxed_answer, served_history
+from reef.config.parsing import service_config_from_mapping
 from tests.support.config_helpers import load_deployment
 from tests.support.openai_stub import StubOpenAI
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, TOKEN, ServedReef, accept_reports
 from tests.support.running_rounds import RunningRounds
 from tests.support.serving import wait_for_serving
-
-from recipes.opd.examples.math.prepare import OPENTHOUGHTS3_DUPLICATE_IDS, select_prompts
-from recipes.opd.examples.math.run import Campaign, boxed_answer, served_history
-from reef.config.parsing import service_config_from_mapping
 
 EXAMPLE_CONFIG = Path(__file__).resolve().parents[3] / "recipes" / "opd" / "examples" / "math" / "serve.yaml"
 ROUTING_TUTORIAL = Path(__file__).resolve().parents[3] / "tutorials" / "semantic-router" / "opd"
@@ -655,8 +655,8 @@ def test_the_routing_tutorial_waits_until_the_artifact_of_its_reports_serves(
         routing_driver["await_update"](client, history, ["report-left-out", "report-taken"], 60)
 
 
-@pytest.mark.unit
-def test_the_routing_tutorial_waits_until_the_student_serves_before_calling_infer(
+@pytest.mark.integration
+def test_routing_restarts_after_stop_and_timeout_without_calling_an_unready_student(
     routing_driver, tmp_path, monkeypatch
 ) -> None:
     import argparse
@@ -754,6 +754,7 @@ def test_the_routing_tutorial_waits_until_the_student_serves_before_calling_infe
         assert state["inferred_when_ready"]
         assert all(ready for _, ready in state["inferred_when_ready"])
 
+        first_inferences = list(state["inferred_when_ready"])
         # A stopped recipe run fails fast while engines are still starting.
         state.update(
             created=False, status_reads=0, run_reads=1, ready=False, run_state="stopped", inferred_when_ready=[]
@@ -778,15 +779,22 @@ def test_the_routing_tutorial_waits_until_the_student_serves_before_calling_infe
         with pytest.raises(TimeoutError, match="Timed out waiting for s to serve a0"):
             routing_driver["run"](args, questions, tmp_path / "timeout", None)
         assert state["inferred_when_ready"] == []
+        monkeypatch.setitem(globals_dict, "serves", real_serves)
+        state.update(
+            created=False, status_reads=0, run_reads=0, ready=False, run_state="running", inferred_when_ready=[]
+        )
+        restarted = tmp_path / "restarted"
+        restarted.mkdir()
+        routing_driver["run"](args, questions, restarted, None)
+        assert state["status_reads"] == 3
+        assert state["inferred_when_ready"] == first_inferences
     finally:
         server.shutdown()
         server.server_close()
 
 
-@pytest.mark.unit
-def test_the_routing_tutorial_serves_the_example_deployment_and_trains_four_samples_a_job(
-    tmp_path, monkeypatch
-) -> None:
+@pytest.mark.integration
+def test_the_tutorial_regenerates_deployment_settings_without_changing_optimizer_steps(tmp_path, monkeypatch) -> None:
     models = {}
     for name in ("student", "teacher"):
         models[name] = tmp_path / name
@@ -820,3 +828,27 @@ def test_the_routing_tutorial_serves_the_example_deployment_and_trains_four_samp
     options = config["job_parameters"]["options"]
     assert (options["rollout-batch-size"], options["global-batch-size"]) == (4, 4)
     assert (options["rollout-max-response-len"], options["rollout-max-context-len"]) == (256, 2048)
+
+    previous = (run / "config.json").read_bytes()
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / "config.json").write_text("{}")
+    next_run = tmp_path / "next-run"
+    environment["OPD_RUN_DIR"] = str(next_run)
+    environment.update(OPD_TEACHER_PATH=str(replacement), OPD_RECIPE_API_URL="http://172.17.0.1:8999")
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    subprocess.run(
+        ["bash", str(ROUTING_TUTORIAL / "serve-native.sh"), "--config-only"],
+        env={**os.environ, **environment, "REEF_PYTHON": sys.executable},
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+
+    updated = service_config_from_mapping(load_deployment(next_run / "serve.yaml"))
+    assert updated.teacher_model_path == str(replacement)
+    assert updated.recipe_api_url == "http://172.17.0.1:8999"
+    assert (run / "config.json").read_bytes() == previous
+    assert (next_run / "config.json").read_bytes() == previous
+    assert settings.teacher_model_path == str(models["teacher"])

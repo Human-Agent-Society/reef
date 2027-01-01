@@ -16,7 +16,9 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-torch = pytest.importorskip("torch")
+pytest.importorskip("torch")
+
+import torch
 
 from reef.train.slime_backend.reef_adapters.megatron import response_logits
 
@@ -83,13 +85,17 @@ class LinearHead(torch.nn.Module):
         return output, None
 
 
+class HeadOwner(torch.nn.Module):
+    mtp_process: bool
+
+
 class WrappedChunk(torch.nn.Module):
     """Nested wrapper mimicking ``DDP(Float16Module(GPTModel))`` or a VLM wrapper."""
 
     def __init__(self, head: torch.nn.Module, *, config: Any = None, vlm: bool = False, mtp_process: bool = False):
         super().__init__()
         inner = torch.nn.Module()
-        owner = torch.nn.Module()
+        owner = HeadOwner()
         owner.output_layer = head
         owner.config = config
         owner.mtp_process = mtp_process
@@ -108,10 +114,8 @@ def load_real_slime_loss(monkeypatch: pytest.MonkeyPatch, mpu: FakeMpu) -> tuple
     if slime_spec is None or slime_spec.origin is None:
         pytest.skip("Slime is not installed")
     pkg_dir = Path(slime_spec.origin).parent / "backends" / "megatron_utils"
-    megatron_core = types.ModuleType("megatron.core")
-    megatron_core.mpu = mpu
-    megatron_mod = types.ModuleType("megatron")
-    megatron_mod.core = megatron_core
+    megatron_core = SimpleNamespace(mpu=mpu)
+    megatron_mod = SimpleNamespace(core=megatron_core)
     monkeypatch.setitem(sys.modules, "megatron", megatron_mod)
     monkeypatch.setitem(sys.modules, "megatron.core", megatron_core)
 
@@ -208,7 +212,7 @@ def pack_zigzag_cp(
 def run_step(
     head: LinearHead,
     hidden: torch.Tensor,
-    model_mod: types.ModuleType,
+    model_mod: SimpleNamespace,
     loss_mod: types.ModuleType,
     batch_data: dict[str, Any],
     args: Namespace,
@@ -345,26 +349,45 @@ def check_cp1_step(
     assert not torch.allclose(logs_bad["values"], logs_ref["values"], rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("cp_rank", [0, 1])
-@pytest.mark.parametrize("recompute", [False, True])
-@pytest.mark.parametrize("with_top_p", [False, True])
-def test_zigzag_cp2_response_only_logits_match_full_values_and_gradients(
-    monkeypatch: pytest.MonkeyPatch,
-    cp_rank: int,
-    recompute: bool,
-    with_top_p: bool,
-) -> None:
-    torch.manual_seed(11 + cp_rank)
+ZIGZAG_MASK = [False, True, True, False, True, True, False, True, False, True]
+
+
+@pytest.mark.property
+@pytest.mark.usefixtures("without_torch_compile")
+@settings(max_examples=14, deadline=None)
+@given(
+    mask=st.lists(st.booleans(), min_size=1, max_size=12),
+    prompt=st.integers(2, 10),
+    padding=st.integers(0, 5),
+    recompute=st.booleans(),
+    top_p=st.booleans(),
+)
+@example(mask=ZIGZAG_MASK, prompt=2, padding=3, recompute=False, top_p=False)
+@example(mask=ZIGZAG_MASK, prompt=2, padding=3, recompute=False, top_p=True)
+@example(mask=ZIGZAG_MASK, prompt=2, padding=3, recompute=True, top_p=False)
+@example(mask=ZIGZAG_MASK, prompt=2, padding=3, recompute=True, top_p=True)
+@example(mask=[], prompt=1, padding=2, recompute=False, top_p=False)
+def test_zigzag_projection_matches_dense_gradients_on_both_ranks(mask, prompt, padding, recompute, top_p):
+    # One rank only sees the prompt of the first sample, even when the second is omitted.
+    for rank in (0, 1):
+        with pytest.MonkeyPatch.context() as patch, torch.random.fork_rng(devices=[]):
+            check_zigzag_step(patch, rank, recompute, top_p, mask, prompt, padding)
+
+
+def check_zigzag_step(monkeypatch, cp_rank, recompute, with_top_p, mask, prompt, padding):
+    torch.manual_seed(11 + cp_rank if mask else 17)
     mpu = FakeMpu(cp_size=2, cp_rank=cp_rank)
     cp_utils, loss_mod = load_real_slime_loss(monkeypatch, mpu)
     monkeypatch.setattr(response_logits, "STATE", response_logits.ResponseLogitState())
     hidden_size, vocab_size = 12, 19
-    # Sample 0 has a long prompt and short reply so cp_rank=1 owns zero response rows;
-    # sample 1 has a longer reply so cp_rank=1 owns response rows across halves.
-    tokens_list = [torch.randint(0, vocab_size, (20,)), torch.randint(0, vocab_size, (12,))]
-    response_lengths = [2, 10]
-    raw_batch = pack_zigzag_cp(cp_utils, tokens_list, response_lengths, pad_tokens=3)
+    tokens_list = [torch.randint(0, vocab_size, (20,))]
+    response_lengths = [2]
+    if mask:
+        tokens_list.append(torch.randint(0, vocab_size, (prompt + len(mask),)))
+        response_lengths.append(len(mask))
+    raw_batch = pack_zigzag_cp(cp_utils, tokens_list, response_lengths, pad_tokens=padding)
+    if mask:
+        raw_batch["loss_masks"][1] = torch.tensor(mask, dtype=torch.int)
     raw_batch["advantages"] = [
         cp_utils.slice_log_prob_with_cp(torch.randn(r), int(t.numel()), r)
         for t, r in zip(tokens_list, response_lengths, strict=True)
@@ -373,7 +396,6 @@ def test_zigzag_cp2_response_only_logits_match_full_values_and_gradients(
         cp_utils.slice_log_prob_with_cp(torch.randn(r), int(t.numel()), r)
         for t, r in zip(tokens_list, response_lengths, strict=True)
     ]
-    raw_batch["loss_masks"][1][[0, 3, 6, 8]] = 0
     if with_top_p:
         raw_batch["rollout_top_p_token_ids"] = [
             torch.tensor([i % vocab_size for i in range(r * 2)], dtype=torch.long) for r in response_lengths
@@ -410,7 +432,14 @@ def test_zigzag_cp2_response_only_logits_match_full_values_and_gradients(
     response_logits.install_response_only_logits([WrappedChunk(head_opt)], args)
     head_opt.seen_rows.clear()
     compact_batch = model_mod.get_batch(None, ["tokens", "rollout_mask_sums"])
-    assert compact_batch["response_lengths"][1] == (10 if with_top_p else 7)
+    if mask:
+        # Zigzag compaction can only discard an equal count from each of four chunks.
+        width = (prompt + len(mask) + 3) // 4
+        predictors = [False] * (prompt - 1) + mask
+        drop = 0 if with_top_p else min(predictors[i : i + width].count(False) for i in range(0, 4 * width, width))
+        dropped_prompt = sum(min(drop, prompt - 1 - i) for i in range(0, prompt - 1, width))
+        assert compact_batch["response_lengths"][1] == len(mask) - 4 * drop + dropped_prompt
+        assert compact_batch["loss_masks"][1].sum().item() == sum(mask)
     logits_opt, _ = head_opt(hidden_opt)
     loss_opt, _, logs_opt = loss_mod.loss_function(
         args, compact_batch, 1, len(tokens_list), logits_opt.transpose(0, 1).contiguous().float()
@@ -423,45 +452,13 @@ def test_zigzag_cp2_response_only_logits_match_full_values_and_gradients(
     torch.testing.assert_close(logs_opt["values"], logs_ref["values"], rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(hidden_opt.grad, d_hidden_ref, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(head_opt.weight.grad, d_weight_ref, rtol=1e-5, atol=1e-6)
+    if not mask and cp_rank == 1:
+        assert head_opt.seen_rows == [1] and loss_opt.item() == 0.0
+        assert not hidden_opt.grad.any() and not head_opt.weight.grad.any()
 
 
-@pytest.mark.unit
-def test_zigzag_cp2_all_prompt_rank_uses_dummy_row_with_zero_gradient(monkeypatch: pytest.MonkeyPatch) -> None:
-    torch.manual_seed(17)
-    mpu = FakeMpu(cp_size=2, cp_rank=1)
-    cp_utils, loss_mod = load_real_slime_loss(monkeypatch, mpu)
-    monkeypatch.setattr(response_logits, "STATE", response_logits.ResponseLogitState())
-    hidden_size, vocab_size = 8, 13
-    tokens_list = [torch.randint(0, vocab_size, (20,))]
-    response_lengths = [2]  # lies entirely in cp_rank=0's tail chunk
-    raw_batch = pack_zigzag_cp(cp_utils, tokens_list, response_lengths, pad_tokens=2)
-    raw_batch["advantages"] = [cp_utils.slice_log_prob_with_cp(torch.randn(2), 20, 2)]
-    raw_batch["log_probs"] = [cp_utils.slice_log_prob_with_cp(torch.randn(2), 20, 2)]
-    args = base_args()
-
-    head = LinearHead(hidden_size, vocab_size)
-    hidden = torch.randn(raw_batch["tokens"].size(1), 1, hidden_size, requires_grad=True)
-    model_mod = types.SimpleNamespace(
-        get_batch=lambda _it, _keys: dict(raw_batch), loss_function=loss_mod.loss_function
-    )
-    response_logits.install_get_batch_hook(model_mod, args)
-    response_logits.install_compact_cp_loss_hooks(loss_mod, model_mod)
-    response_logits.install_response_only_logits([WrappedChunk(head)], args)
-
-    batch = model_mod.get_batch(None, ["tokens"])
-    logits, _ = head(hidden)
-    loss, _, _ = loss_mod.loss_function(args, batch, 1, 1, logits.transpose(0, 1).contiguous().float())
-    loss.backward()
-
-    assert head.seen_rows == [1]
-    assert loss.item() == 0.0
-    assert hidden.grad is not None and head.weight.grad is not None
-    torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
-    torch.testing.assert_close(head.weight.grad, torch.zeros_like(head.weight))
-
-
-@pytest.mark.unit
-def test_zigzag_cp2_forward_only_hook_handles_interleaved_non_last_stage(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_interleaved_forward_releases_compact_rows_on_failure_before_retrying(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(23)
     mpu = FakeMpu(cp_size=2, cp_rank=0)
     cp_utils, loss_mod = load_real_slime_loss(monkeypatch, mpu)
@@ -505,6 +502,8 @@ def test_zigzag_cp2_forward_only_hook_handles_interleaved_non_last_stage(monkeyp
         batch = model_mod.get_batch(None, ["tokens"])
         assert model is model_chunks
         logits, _ = head_opt(hidden)
+        if fail:
+            raise RuntimeError("stage failed")
         _, result = f(
             logits.transpose(0, 1).contiguous().float(),
             args=args,
@@ -524,9 +523,15 @@ def test_zigzag_cp2_forward_only_hook_handles_interleaved_non_last_stage(monkeyp
     response_logits.install_forward_only_hook(model_mod)
     response_logits.install_compact_cp_loss_hooks(loss_mod, model_mod)
 
+    fail = True
+    with pytest.raises(RuntimeError, match="stage failed"):
+        model_mod.forward_only(loss_mod.get_log_probs_and_entropy, args, model_chunks, [], [1])
+    assert not response_logits.STATE.forward_only_compact_queue
+    assert response_logits.STATE.forward_only_depth == 0
+    fail = False
     opt_out = model_mod.forward_only(loss_mod.get_log_probs_and_entropy, args, model_chunks, [], [1])
 
-    assert head_opt.seen_rows[0] < head_ref.seen_rows[0]
+    assert head_opt.seen_rows[0] == head_opt.seen_rows[1] < head_ref.seen_rows[0]
     for key in ("log_probs", "entropy"):
         for got, expected in zip(opt_out[key], ref_out[key], strict=True):
             torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-6)
@@ -560,13 +565,9 @@ def test_sequence_parallel_head_gathers_without_double_reduction_and_restores_fl
         gathered_grad_flags.append(tensor_parallel_output_grad)
         return input_.repeat(2, 1, 1)
 
-    mappings = types.ModuleType("megatron.core.tensor_parallel.mappings")
-    mappings.gather_from_sequence_parallel_region = fake_gather
-    tp_mod = types.ModuleType("megatron.core.tensor_parallel")
-    tp_mod.mappings = mappings
-    megatron_core = types.ModuleType("megatron.core")
-    megatron_core.mpu = mpu
-    megatron_core.tensor_parallel = tp_mod
+    mappings = SimpleNamespace(gather_from_sequence_parallel_region=fake_gather)
+    tp_mod = SimpleNamespace(mappings=mappings)
+    megatron_core = SimpleNamespace(mpu=mpu, tensor_parallel=tp_mod)
     monkeypatch.setitem(sys.modules, "megatron", types.SimpleNamespace(core=megatron_core))
     monkeypatch.setitem(sys.modules, "megatron.core", megatron_core)
     monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel", tp_mod)
@@ -685,10 +686,16 @@ def test_response_only_logits_disables_unsupported_modes(
         assert response_logits.STATE.pending is None
 
 
-@pytest.mark.unit
-def test_openclawrl_teacher_reads_sq_by_schedule_order_with_new_token_tensors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(st.permutations([0, 1, 2, 3]), st.integers(1, 3), st.sampled_from([0.5, 0.8, 1.0, 1.5]))
+@example([2, 0, 3, 1], 2, 0.8)
+def test_teacher_schedule_preserves_full_vocab_scores_across_sliced_and_reordered_batches(order, split, temperature):
+    with pytest.MonkeyPatch.context() as patch:
+        check_teacher_schedule(patch, [order[:split], order[split:]], temperature)
+
+
+def check_teacher_schedule(monkeypatch, schedule, temperature):
     vocab_size = 16
     mpu = FakeMpu(cp_size=1, cp_rank=0)
 
@@ -697,11 +704,18 @@ def test_openclawrl_teacher_reads_sq_by_schedule_order_with_new_token_tensors(
             self.data = data
             self.indices = indices
 
+    candidates = [
+        [[5, 6, 1, 2, 3]],
+        [[7, 2, 3, 4, 5], [8, 9, 2, 3, 4, 5]],
+        [[10, 3, 4, 5, 6]],
+    ]
+
     def make_logits(tokens_list: list[torch.Tensor]) -> torch.Tensor:
-        packed = torch.cat(tokens_list).float()
+        # Distinct hints must change the next-token scores even for identical response suffixes.
+        packed = torch.cat([tokens.cumsum(0) for tokens in tokens_list]).float()
         return torch.outer(packed, torch.arange(1, vocab_size + 1).float()).sin()[None]
 
-    def run_teacher(slice_tokens: bool, schedule: list[list[int]]) -> dict[str, list[torch.Tensor]]:
+    def run_teacher(slice_tokens: bool, schedule: list[list[int]]) -> dict[str, list]:
         def fake_forward(callback, args, _model, iterators, _num_mbs):
             collected: dict[str, list[torch.Tensor]] = {}
             data = iterators[0].data
@@ -757,18 +771,18 @@ def test_openclawrl_teacher_reads_sq_by_schedule_order_with_new_token_tensors(
         monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
 
         module_name = "reef.train.slime_backend.objectives.openclawrl.teacher"
-        sys.modules.pop(module_name, None)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
         teacher_mod = importlib.import_module(module_name)
         monkeypatch.setattr(teacher_mod, "pack_forward_schedule", lambda _lengths, _budget: schedule)
 
         actor = SimpleNamespace(
-            args=Namespace(seq_length=32, max_tokens_per_gpu=64, rollout_temperature=0.8),
+            args=Namespace(seq_length=32, max_tokens_per_gpu=64, rollout_temperature=temperature),
             model=None,
             weights_backuper=SimpleNamespace(backup=lambda _tag: None),
             _switch_model=lambda _tag: None,
         )
 
-        rollout_data = {
+        rollout_data: dict[str, list] = {
             "tokens": [torch.tensor([1, 2, 3]), torch.tensor([2, 3, 4, 5]), torch.tensor([3, 4, 5, 6])],
             "response_lengths": [1, 2, 2],
             "loss_masks": [torch.ones(1), torch.ones(2), torch.ones(2)],
@@ -777,20 +791,33 @@ def test_openclawrl_teacher_reads_sq_by_schedule_order_with_new_token_tensors(
                 torch.tensor([[2, 3], [4, 5]]),
                 torch.tensor([[6, 7], [8, 9]]),
             ],
-            "teacher_tokens_cand": [
-                [[5, 6, 1, 2, 3]],
-                [[7, 2, 3, 4, 5], [8, 9, 2, 3, 4, 5]],
-                [[10, 3, 4, 5, 6]],
-            ],
+            "teacher_tokens_cand": candidates,
         }
         try:
             teacher_mod.compute_openclaw_teacher_cands(actor, rollout_data)
+            # A malformed microbatch consumes its slot. Once exhausted, the schedule cannot be reused.
+            if slice_tokens:
+                callback = teacher_mod.TeacherRowsAtSelectedIds(
+                    [schedule[0]], [rollout_data["topk_indices"][i] for i in [0, 1, 1, 2]]
+                )
+
+                def submit(n):
+                    callback(
+                        torch.zeros(1, 2 * n, 4),
+                        args=actor.args,
+                        unconcat_tokens=[torch.tensor([1, 2])] * n,
+                        total_lengths=[2] * n,
+                        response_lengths=[1] * n,
+                    )
+
+                with pytest.raises(ValueError, match="packing schedule"):
+                    submit(len(schedule[0]) + 1)
+                with pytest.raises(RuntimeError, match="more microbatches"):
+                    submit(1)
         finally:
             sys.modules.pop(module_name, None)
         return rollout_data
 
-    # Reordered multi-microbatch schedule over 4 flattened candidates.
-    schedule = [[2, 0], [3, 1]]
     full = run_teacher(slice_tokens=False, schedule=schedule)
     compact = run_teacher(slice_tokens=True, schedule=schedule)
 
@@ -801,38 +828,20 @@ def test_openclawrl_teacher_reads_sq_by_schedule_order_with_new_token_tensors(
     ):
         for got, expected in zip(compact[key], full[key], strict=True):
             torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-6)
-
-
-@pytest.mark.unit
-def test_openclawrl_teacher_callback_validates_schedule_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=FakeMpu()))
-    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.data", SimpleNamespace(DataIterator=object))
-    monkeypatch.setitem(
-        sys.modules, "slime.backends.megatron_utils.model", SimpleNamespace(forward_only=lambda *a: {})
-    )
-    module_name = "reef.train.slime_backend.objectives.openclawrl.teacher"
-    sys.modules.pop(module_name, None)
-    teacher_mod = importlib.import_module(module_name)
-    try:
-        callback = teacher_mod.TeacherRowsAtSelectedIds([[0]], [torch.tensor([[0, 1]])])
-        with pytest.raises(ValueError, match="packing schedule"):
-            callback(
-                torch.zeros(1, 3, 4),
-                args=Namespace(rollout_temperature=1.0),
-                unconcat_tokens=[torch.tensor([1, 2]), torch.tensor([1, 2])],
-                total_lengths=[2, 2],
-                response_lengths=[1, 1],
-            )
-        with pytest.raises(RuntimeError, match="more microbatches"):
-            callback(
-                torch.zeros(1, 2, 4),
-                args=Namespace(rollout_temperature=1.0),
-                unconcat_tokens=[torch.tensor([1, 2])],
-                total_lengths=[2],
-                response_lengths=[1],
-            )
-    finally:
-        sys.modules.pop(module_name, None)
+    # Both callback paths could share an offset or temperature error. Use unbatched dense logits as an oracle.
+    for i, (hints, width, ids) in enumerate(
+        zip(candidates, full["response_lengths"], full["topk_indices"], strict=True)
+    ):
+        # Score one prefix at a time without packing or slicing any concatenated logits.
+        prefixes = torch.tensor(
+            [[sum(tokens[:end]) for end in range(len(tokens) - width, len(tokens))] for tokens in hints]
+        )
+        scores = (prefixes[..., None] * torch.arange(1, vocab_size + 1)).float().sin() / temperature
+        selected = ids.expand(len(hints), -1, -1)
+        expected = scores.log_softmax(-1).gather(-1, selected)
+        torch.testing.assert_close(full["prm_teacher_topk_log_probs_cand"][i], expected)
+        torch.testing.assert_close(full["prm_teacher_native_topk_indices_cand"][i], scores.topk(ids.size(-1)).indices)
+        torch.testing.assert_close(full["prm_teacher_topk_indices_cand"][i], selected)
 
 
 @given(prompt=st.integers(1, 48), mask=st.lists(st.booleans(), min_size=1, max_size=80), cp_size=st.integers(1, 8))

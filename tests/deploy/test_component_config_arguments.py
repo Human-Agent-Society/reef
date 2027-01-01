@@ -24,7 +24,6 @@ from reef.execution.executor.config import executor_settings
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 
-
 #: The ``runtime`` setting that selects the test's runtime (the fixture ``extension``).
 EXTENSION = {"type": "reef_config_extension:Runtime"}
 

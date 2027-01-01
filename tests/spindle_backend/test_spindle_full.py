@@ -5,16 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import sys
 import time
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.support.hugging_face_hub import COMMIT, MemoryHub
-from tests.support.job_data import content_job_id, job_data_ref
-from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
-from tests.support.tinker_client import SameSampler
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -47,6 +44,10 @@ from reef.train.tinker_backend.client import TinkerSDKClient
 from reef.train.tinker_backend.launch import service_settings
 from reef.train.tinker_backend.objectives.base import TokenRow
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
+from tests.support.hugging_face_hub import COMMIT, MemoryHub
+from tests.support.job_data import content_job_id, job_data_ref
+from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
+from tests.support.tinker_client import SameSampler
 
 FILES = {"config.json": b"{}", "model.safetensors": b"base-weights"}
 
@@ -56,11 +57,6 @@ class Objective(ImportanceSamplingLoss):
 
     def prepare_job(self, batch, state):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
-
-
-@pytest.fixture
-def objective():
-    return Objective()
 
 
 @pytest.fixture
@@ -126,51 +122,60 @@ def train(component, start=None):
     return status
 
 
-@pytest.mark.unit
-def test_the_base_is_a_reference_to_the_base_revision_and_a_job_from_it_starts_fresh(
-    component, client, exporter, objective
+@pytest.mark.integration
+def test_spindle_restart_changes_the_base_but_keeps_the_saved_sampler_and_training_state(tmp_path, client, exporter):
+    revision = HuggingFaceRevision(MODEL, COMMIT)
+    with contextlib.closing(SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter)) as component:
+        component.start_jobs()
+        assert component.facts.artifact_format == ArtifactFormat("full")
+        base = component.facts.default_start()
+        assert dict(base.files) == {REFERENCE_FILE: json.dumps(revision.to_dict()) + "\n"}
+        assert base.inputs == {"model": BASE, "service": SPINDLE}
+        reference = Path(component.base_start)
+        assert read_reference(reference) == revision and component.start_at(reference) == FreshStart(MODEL)
+        status = train(component)
+        assert client.starts == [FreshStart(MODEL)]
+        snapshot = Path(status.checkpoints[0].artifact_path)
+        saved = TinkerCheckpoint.read(snapshot)
+        assert saved.lora_rank is None and saved.service == SPINDLE
+        assert exporter.exported == [(saved.state_path, revision)]
+        assert read_reference(snapshot) == HuggingFaceRevision(RELEASES, f"{1:040x}")
+
+    later = HuggingFaceRevision(MODEL, "f" * 40)
+    with contextlib.closing(
+        SpindleFullTrainingComponent(MODEL, settings(tmp_path, base=later.uri), client, exporter)
+    ) as restarted:
+        restarted.start_jobs()
+        assert read_reference(Path(restarted.base_start)) == later
+        assert restarted.start_at(Path(restarted.base_start)) == FreshStart(MODEL)
+        resumed = train(restarted, start=str(snapshot))
+        assert client.starts == [FreshStart(MODEL), saved]
+        successor = Path(resumed.checkpoints[0].artifact_path)
+        assert read_reference(successor) == HuggingFaceRevision(RELEASES, f"{2:040x}")
+        assert exporter.exported[-1] == (TinkerCheckpoint.read(successor).state_path, later)
+    runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE, weight_kind="model")
+    lora = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE)
+    try:
+        assert runtime.served_weight_kind == "model"
+        assert runtime.artifact_model(Artifact.local(reference)) == PolicyModel(MODEL)
+        for path in (snapshot, successor):
+            assert runtime.artifact_model(Artifact.local(path)) == PolicyModel(
+                TinkerCheckpoint.read(path).sampler_path
+            )
+        with pytest.raises(ValueError, match=r"missing tinker-checkpoint\.json"):
+            lora.artifact_model(Artifact.local(reference))
+        (reference / REFERENCE_FILE).write_text(json.dumps(HuggingFaceRevision("other/model", COMMIT).to_dict()))
+        with pytest.raises(ValueError, match="not to the base model"):
+            runtime.artifact_model(Artifact.local(reference))
+    finally:
+        runtime.shutdown()
+        lora.shutdown()
+
+
+@pytest.mark.integration
+def test_spindle_import_validates_remote_weights_then_restores_a_durable_local_manifest(
+    component, client, hub, tmp_path
 ):
-    assert component.facts.artifact_format == ArtifactFormat("full")
-    base = component.facts.default_start()
-    assert dict(base.files) == {REFERENCE_FILE: json.dumps(HuggingFaceRevision(MODEL, COMMIT).to_dict()) + "\n"}
-    assert base.inputs == {"model": BASE, "service": SPINDLE}
-    # The base start holds the same reference, and a job from it starts the base's own weights.
-    assert read_reference(Path(component.base_start)) == HuggingFaceRevision(MODEL, COMMIT)
-    assert component.start_at(Path(component.base_start)) == FreshStart(MODEL)
-
-    status = train(component)
-    assert client.starts == [FreshStart(MODEL)]
-    artifact_dir = Path(status.checkpoints[0].artifact_path)
-    saved = TinkerCheckpoint.read(artifact_dir)
-    assert saved.lora_rank is None and saved.service == SPINDLE
-    # The snapshot refers to the checkpoint's weights, which the exporter put in the snapshot repo.
-    assert exporter.exported == [(saved.state_path, HuggingFaceRevision(MODEL, COMMIT))]
-    assert read_reference(artifact_dir) == HuggingFaceRevision(RELEASES, f"{1:040x}")
-
-    # A job from a saved snapshot restores its checkpoint, whatever its reference names.
-    train(component, start=str(artifact_dir))
-    assert client.starts[-1] == saved
-
-
-@pytest.mark.unit
-def test_a_new_base_commit_replaces_the_base_reference_in_the_state_dir(tmp_path, client, exporter):
-    # The deployment restarts with a later commit of the same repo in its config.
-    first = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter)
-    try:
-        assert read_reference(Path(first.base_start)) == HuggingFaceRevision(MODEL, COMMIT)
-    finally:
-        first.close()
-    later = "f" * 40
-    component = SpindleFullTrainingComponent(MODEL, settings(tmp_path, base=f"hf://{MODEL}@{later}"), client, exporter)
-    try:
-        assert read_reference(Path(component.base_start)) == HuggingFaceRevision(MODEL, later)
-        assert component.start_at(Path(component.base_start)) == FreshStart(MODEL)
-    finally:
-        component.close()
-
-
-@pytest.mark.unit
-def test_an_import_is_a_full_parameter_manifest_or_the_bases_files(component, client, hub, tmp_path):
     full = TinkerCheckpoint(MODEL, None, "tinker://f/state", "tinker://f/sampler", service=SPINDLE)
     full.write(tmp_path / "full")
     with pytest.raises(ValueError, match=f"holds {REFERENCE_FILE} beside its manifest"):
@@ -179,10 +184,15 @@ def test_an_import_is_a_full_parameter_manifest_or_the_bases_files(component, cl
     (tmp_path / "full" / REFERENCE_FILE).write_text(json.dumps(HuggingFaceRevision(MODEL, COMMIT).to_dict()))
     TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "full"))
     assert client.checked[-1] == full
-    del hub.files["config.json"]
-    with pytest.raises(ValueError, match="holds no full weights"):
-        TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "full"))
-    hub.files["config.json"] = b"{}"
+    start = Path(component.import_start(tmp_path / "full"))
+    assert start.parent == component.state_dir / "imported" and component.start_at(start) == full
+    assert component.import_start(tmp_path / "full") == str(start)
+    # Losing either half of the remote release invalidates future imports.
+    for name in FILES:
+        saved = hub.files.pop(name)
+        with pytest.raises(ValueError, match="holds no full weights"):
+            TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "full"))
+        hub.files[name] = saved
     TinkerCheckpoint(MODEL, 32, "tinker://l/state", "tinker://l/sampler", service=SPINDLE).write(tmp_path / "lora")
     with pytest.raises(ValueError, match="rank 32 LoRA, not all the parameters"):
         TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "lora"))
@@ -200,12 +210,6 @@ def test_an_import_is_a_full_parameter_manifest_or_the_bases_files(component, cl
     (tmp_path / "base-root" / BASE_FILE).write_text(BaseRoot(component.facts.default_start_inputs).to_text())
     with pytest.raises(ValueError, match=f"trains only its base {BASE}"):
         TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "base-root"))
-
-
-@pytest.mark.unit
-def test_train_from_takes_a_manifest_or_the_base(component, tmp_path):
-    TinkerCheckpoint(MODEL, None, "tinker://f/state", "tinker://f/sampler", service=SPINDLE).write(tmp_path / "full")
-    assert Path(component.import_start(tmp_path / "full")).parent == component.state_dir / "imported"
     reference = tmp_path / "reference"
     reference.mkdir()
     (reference / REFERENCE_FILE).write_text(json.dumps(HuggingFaceRevision(MODEL, COMMIT).to_dict()))
@@ -213,46 +217,14 @@ def test_train_from_takes_a_manifest_or_the_base(component, tmp_path):
     (reference / REFERENCE_FILE).write_text(json.dumps(HuggingFaceRevision(MODEL, "f" * 40).to_dict()))
     with pytest.raises(ValueError, match="starts only from its base"):
         component.import_start(reference)
+    (tmp_path / "full" / REFERENCE_FILE).unlink()
+    assert component.start_at(start) == full
+    train(component, start=str(start))
+    assert client.starts == [full]
 
 
-@pytest.mark.unit
-def test_the_component_trains_the_repo_of_its_base_on_a_spindle_deployment(tmp_path, client):
-    with pytest.raises(ValueError, match="not the repo of the base"):
-        SpindleFullTrainingComponent("other/model", settings(tmp_path), client, Exporter())
-    with pytest.raises(ValueError, match="requires base_url"):
-        SpindleFullSettings(state_dir=str(tmp_path), base=BASE, release_repo=RELEASES)
-    with pytest.raises(ValueError, match="40-digit commit SHA"):
-        settings(tmp_path, base=f"hf://{MODEL}@main")
-
-
-@pytest.mark.unit
-def test_spindles_sampler_serves_the_base_as_the_base_model_and_a_snapshot_by_its_sampler(client, tmp_path):
-    runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE, weight_kind="model")
-    lora_runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE)
-    try:
-        assert runtime.served_weight_kind == "model"
-        reference = tmp_path / "reference"
-        reference.mkdir()
-        (reference / REFERENCE_FILE).write_text(json.dumps(HuggingFaceRevision(MODEL, COMMIT).to_dict()))
-        assert runtime.artifact_model(Artifact.local(reference)) == PolicyModel(MODEL)
-        full = TinkerCheckpoint(MODEL, None, "tinker://f/state", "tinker://f/sampler", service=SPINDLE)
-        full.write(tmp_path / "full")
-        assert runtime.artifact_model(Artifact.local(tmp_path / "full")) == PolicyModel("tinker://f/sampler")
-        # A LoRA's runtime serves manifests only, and a full-parameter runtime only its base model's weights.
-        with pytest.raises(ValueError, match=r"missing tinker-checkpoint\.json"):
-            lora_runtime.artifact_model(Artifact.local(reference))
-        (reference / REFERENCE_FILE).write_text(json.dumps(HuggingFaceRevision("other/model", COMMIT).to_dict()))
-        with pytest.raises(ValueError, match="not to the base model"):
-            runtime.artifact_model(Artifact.local(reference))
-    finally:
-        runtime.shutdown()
-        lora_runtime.shutdown()
-
-
-@pytest.mark.unit
-def test_the_sdk_client_creates_a_full_parameter_model_and_restores_only_full_parameter_checkpoints(
-    tmp_path, monkeypatch
-):
+@pytest.mark.integration
+def test_sdk_sessions_release_only_loaded_models_and_can_restore_after_load_failure(tmp_path, monkeypatch):
     created = []
     trainer = SimpleNamespace(
         holder=None,
@@ -277,13 +249,20 @@ def test_the_sdk_client_creates_a_full_parameter_model_and_restores_only_full_pa
     monkeypatch.setattr(
         client_module, "unload_model", lambda sdk, holder, model_id, *, timeout_seconds: unloaded.append(model_id)
     )
+    ended = []
     infos = []
+    restored = []
+
+    def restore(path):
+        restored.append(path)
+        return FailedLoad() if len(restored) == 1 else trainer
+
     service = SimpleNamespace(
         create_rest_client=lambda: SimpleNamespace(
             get_weights_info_by_tinker_path=lambda path: SimpleNamespace(result=lambda timeout: infos[-1])
         ),
-        create_training_client_from_state_with_optimizer=lambda path: trainer,
-        close=lambda status: SimpleNamespace(result=lambda timeout: None),
+        create_training_client_from_state_with_optimizer=restore,
+        close=lambda status: SimpleNamespace(result=lambda timeout: ended.append(status)),
     )
     sdk = SimpleNamespace(
         Datum=lambda **fields: fields,
@@ -305,10 +284,16 @@ def test_the_sdk_client_creates_a_full_parameter_model_and_restores_only_full_pa
     assert created == [MODEL] and unloaded == ["model-7"]
     assert checkpoint == TinkerCheckpoint(MODEL, None, "tinker://s/state", "tinker://s/sampler", service=SPINDLE)
     infos.append(SimpleNamespace(base_model=MODEL, is_lora=False, lora_rank=None))
+    with pytest.raises(RuntimeError, match="no engine"):
+        full.train(checkpoint, [[row]], ImportanceSamplingLoss(), [1e-6], kl_coef=0.0)
+    assert ended == ["success", "errored"] and unloaded == ["model-7"]
     full.train(checkpoint, [[row]], ImportanceSamplingLoss(), [1e-6], kl_coef=0.0)
     infos.append(SimpleNamespace(base_model=MODEL, is_lora=True, lora_rank=32))
     with pytest.raises(ValueError, match="is no full-parameter checkpoint"):
         full.train(checkpoint, [[row]], ImportanceSamplingLoss(), [1e-6], kl_coef=0.0)
+    assert restored == [checkpoint.state_path] * 2
+    assert unloaded == ["model-7"] * 2 and created == [MODEL]
+    assert ended == ["success", "errored", "success", "errored"]
 
 
 class FailedLoad:
@@ -316,33 +301,6 @@ class FailedLoad:
 
     def __getattr__(self, name):
         raise RuntimeError("no engine")
-
-
-@pytest.mark.unit
-def test_a_checkpoint_that_does_not_load_still_ends_the_session(tmp_path, monkeypatch) -> None:
-    ended = []
-    info = SimpleNamespace(base_model=MODEL, is_lora=False, lora_rank=None)
-    service = SimpleNamespace(
-        create_rest_client=lambda: SimpleNamespace(
-            get_weights_info_by_tinker_path=lambda path: SimpleNamespace(result=lambda timeout: info)
-        ),
-        create_training_client_from_state_with_optimizer=lambda path: FailedLoad(),
-        close=lambda status: SimpleNamespace(result=lambda timeout: ended.append(status)),
-    )
-    sdk = SimpleNamespace(
-        Datum=lambda **fields: fields,
-        ModelInput=SimpleNamespace(from_ints=list),
-        AdamParams=lambda **fields: fields,
-        ServiceClient=lambda **fields: service,
-        NotFoundError=LookupError,
-    )
-    monkeypatch.setattr(client_module, "tinker_sdk", lambda: sdk)
-    checkpoint = TinkerCheckpoint(MODEL, None, "tinker://s/state", "tinker://s/sampler", service=SPINDLE)
-    full = TinkerSDKClient(MODEL, settings(tmp_path), "key", lora_rank=None)
-    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
-    with pytest.raises(RuntimeError, match="no engine"):
-        full.train(checkpoint, [[row]], ImportanceSamplingLoss(), [1e-6], kl_coef=0.0)
-    assert ended == ["errored"]
 
 
 class SessionHolder:
@@ -360,7 +318,7 @@ class SessionHolder:
 
     def run_coroutine_threadsafe(self, coroutine) -> Future:
         # As in the SDK, the future, not the call, gives the error of the coroutine.
-        answered = Future()
+        answered: Future[object] = Future()
         try:
             answered.set_result(asyncio.run(coroutine))
         except Exception as exc:
@@ -381,246 +339,187 @@ class SessionHolder:
         yield SimpleNamespace(models=SimpleNamespace(get_info=get_info))
 
 
-@pytest.mark.unit
-def test_the_pinned_sdk_accepts_the_full_parameter_client_that_reef_builds(monkeypatch) -> None:
+@pytest.mark.integration
+def test_sdk_reclaims_undescribed_models_without_masking_the_error_then_accepts_a_retry(monkeypatch):
     tinker = pytest.importorskip("tinker")
-    model_data = tinker.types.ModelData(model_name=MODEL)
-    info = tinker.types.GetInfoResponse(model_id="model-7", model_data=model_data)
-    sent = []
-
-    def create_model(sdk, holder, path, body, response_type):
-        sent.append((path, body["base_model"], body["parameterization"]))
-        return sdk.types.CreateModelResponse(model_id="model-7")
-
-    monkeypatch.setattr(client_module, "post_request", create_model)
-    service = SimpleNamespace(holder=SessionHolder(info))
-    trainer = client_module.create_full_training_client(tinker, service, MODEL, timeout_seconds=5)
-    assert sent == [("/api/v1/create_model", MODEL, {"type": "full"})]
-    assert isinstance(trainer, tinker.TrainingClient) and trainer.model_id == "model-7"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("unload_error", [None, "timeout", "fatal status", "expired result", "failed request"])
-def test_a_new_model_without_a_description_is_unloaded(monkeypatch, unload_error) -> None:
-    tinker = pytest.importorskip("tinker")
-    # Each error that the pinned SDK gives for the result of a request.
-    unload_error = {
-        None: None,
-        "timeout": TimeoutError(),
-        "fatal status": ValueError("Error retrieving result: no such model with status 404"),
-        "expired result": tinker.lib.retryable_exception.RetryableException("Promise expired/broken"),
-        "failed request": tinker.RequestFailedError(
-            "no such model", request_id="r-1", category=tinker.types.RequestErrorCategory.User
-        ),
-    }[unload_error]
     sent = []
 
     def answer(sdk, holder, path, body, response_type, *, timeout_seconds=None):
         sent.append((path, body.get("model_id")))
         if path == "/api/v1/create_model":
+            assert body["base_model"] == MODEL and body["parameterization"] == {"type": "full"}
+            assert body["session_id"] == "session-1" and body["model_seq_id"] == 3
+            assert timeout_seconds is None
             return sdk.types.CreateModelResponse(model_id="model-7")
         assert timeout_seconds == 5
-        if unload_error is not None:
-            raise unload_error
+        if holder.unload_error is not None:
+            raise holder.unload_error
         return sdk.types.UnloadModelResponse(model_id="model-7")
 
     monkeypatch.setattr(client_module, "post_request", answer)
-    service = SimpleNamespace(holder=SessionHolder(LookupError("no description")))
-    # The job reports why it has no client, also when the unload fails.
-    with pytest.raises(LookupError, match="no description"):
-        client_module.create_full_training_client(tinker, service, MODEL, timeout_seconds=5)
-    assert sent == [("/api/v1/create_model", None), ("/api/v1/unload_model", "model-7")]
+    holder = SessionHolder(LookupError("no description"))
+    service = SimpleNamespace(holder=holder)
+    for failure_on_unload in (
+        None,
+        TimeoutError(),
+        ValueError("Error retrieving result: no such model with status 404"),
+        tinker.lib.retryable_exception.RetryableException("Promise expired/broken"),
+        tinker.RequestFailedError("no such model", request_id="r-1", category=tinker.types.RequestErrorCategory.User),
+    ):
+        holder.unload_error = failure_on_unload
+        failure = LookupError("no description")
+        holder.info = failure
+        with pytest.raises(LookupError, match="no description") as raised:
+            client_module.create_full_training_client(tinker, service, MODEL, timeout_seconds=5)
+        assert raised.value is failure
+        assert sent == [("/api/v1/create_model", None), ("/api/v1/unload_model", "model-7")]
+        sent.clear()
+        holder.info = tinker.types.GetInfoResponse(
+            model_id="model-7", model_data=tinker.types.ModelData(model_name=MODEL)
+        )
+        trainer = client_module.create_full_training_client(tinker, service, MODEL, timeout_seconds=5)
+        assert sent == [("/api/v1/create_model", None)]
+        assert isinstance(trainer, tinker.TrainingClient) and trainer.model_id == "model-7"
+        sent.clear()
 
 
-@pytest.mark.unit
-def test_the_deployment_trains_on_spindle_and_serves_through_its_sampler() -> None:
-    assert isinstance(training_deployment_for("spindle_full"), SpindleFullDeployment)
+@pytest.mark.integration
+def test_deployment_resolves_one_pinned_model_for_trainer_and_sampler(tmp_path, monkeypatch, client) -> None:
+    monkeypatch.setenv("TINKER_API_KEY", "spindle-key")
+    deployment = training_deployment_for("spindle_full")
+    assert isinstance(deployment, SpindleFullDeployment)
     options = {
-        "state-dir": "/tmp/state",
+        "state-dir": str(tmp_path / "state"),
         "base-url": SPINDLE,
         "base": BASE,
         "release-repo": RELEASES,
         "learning-rate": "1e-6",
     }
-    settings = service_settings(options, SpindleFullSettings)
-    assert (settings.base_revision, settings.learning_rate) == (HuggingFaceRevision(MODEL, COMMIT), 1e-6)
-    serving = SpindleFullDeployment().trainer_serving_config({"training_backend_options": options})
+    config_settings = service_settings(options, SpindleFullSettings)
+    assert (config_settings.base_revision, config_settings.learning_rate) == (HuggingFaceRevision(MODEL, COMMIT), 1e-6)
+    serving = deployment.trainer_serving_config({"training_backend_options": options})
     assert (serving["type"], serving["base_url"], serving["parameterization"]) == ("tinker", SPINDLE, "full")
-
-
-@pytest.mark.unit
-def test_the_export_commits_exactly_the_checkpoints_weights_and_the_bases_tokenizer(tmp_path, monkeypatch):
-    assert checkpoint_directory("tinker://model-7/weights/step-2") == "step-2/model-7"
-    with pytest.raises(ValueError, match="no Spindle checkpoint path"):
-        checkpoint_directory("tinker://model-7/sampler_weights/step-2")
-    checkpoint = tmp_path / "volume" / "step-2" / "model-7"
-    checkpoint.mkdir(parents=True)
-    for name, data in {
-        "model.safetensors": b"trained",
-        "config.json": b"{}",
-        "checkpoint_rank0.pt": b"state",
-        "metadata.json": b"{}",
-    }.items():
-        (checkpoint / name).write_bytes(data)
-    base = tmp_path / "base"
-    base.mkdir()
-    (base / "tokenizer.json").write_text("{}")
-    (base / "config.json").write_text('{"base": true}')
-    (base / "generation_config.json").write_text('{"eos_token_id": [1, 8]}')
-    uploads = []
-
-    class Hub:
-        def create_repo(self, repo, *, private, exist_ok):
-            assert private and exist_ok
-
-        def upload_folder(self, *, repo_id, folder_path, commit_message, delete_patterns):
-            uploads.append((repo_id, sorted(path.name for path in Path(folder_path).iterdir()), delete_patterns))
-            assert (
-                Path(folder_path) / "config.json"
-            ).read_text() == "{}", "the checkpoint's config replaces the base's"
-            assert (Path(folder_path) / "generation_config.json").read_text() == '{"eos_token_id": [1, 8]}'
-            return SimpleNamespace(oid="c" * 40)
-
-    monkeypatch.setattr("huggingface_hub.HfApi", Hub)
-    patterns = []
-
-    def snapshot_download(repo, revision, allow_patterns):
-        patterns.extend(allow_patterns)
-        return str(base)
-
-    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
-    upload = checkpoint_upload()
-    commit = upload(
-        str(tmp_path / "volume"), "step-2/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-2"
-    )
-    assert commit == "c" * 40
-    # The training state stays behind, the base's generation config comes along since Spindle saves none, and the
-    # commit replaces every file of the previous one.
-    assert "generation_config.json" in patterns
-    assert uploads == [
-        (RELEASES, ["config.json", "generation_config.json", "model.safetensors", "tokenizer.json"], ["*"])
-    ]
-    with pytest.raises(FileNotFoundError, match="holds no Hugging Face weights"):
-        upload(str(tmp_path / "volume"), "step-3/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-3")
-
-
-@pytest.mark.unit
-def test_a_spindle_deployment_takes_its_model_from_its_base(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("TINKER_API_KEY", "spindle-key")
-    options = {"state-dir": str(tmp_path / "state"), "base-url": SPINDLE, "base": BASE, "release-repo": RELEASES}
     raw = {"training": {"backend": "spindle_full", "options": options}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert config["reef"]["model_path"] == MODEL
     # The base is the deployment's one model: the deployment file names none.
     with pytest.raises(DeployConfigError, match=r"inference\.model-path was removed"):
         resolve_deployment_config({**raw, "inference": {"model-path": MODEL}}, None, tmp_path / "other.yaml")
+    with contextlib.closing(
+        SpindleFullTrainingComponent(config["reef"]["model_path"], config_settings, client, Exporter())
+    ) as app:
+        assert app.facts.default_start().inputs == {"model": BASE, "service": serving["base_url"]}
+        assert app.start_at(Path(app.base_start)) == FreshStart(MODEL)
+    with pytest.raises(ValueError, match="not the repo of the base"):
+        SpindleFullTrainingComponent("other/model", settings(tmp_path), client, Exporter())
+    with pytest.raises(ValueError, match="requires base_url"):
+        SpindleFullSettings(state_dir=str(tmp_path), base=BASE, release_repo=RELEASES)
+    with pytest.raises(ValueError, match="40-digit commit SHA"):
+        settings(tmp_path, base=f"hf://{MODEL}@main")
 
 
-@pytest.mark.unit
-def test_checkpoint_upload_caches_base_files_on_volume_and_cleans_staging(tmp_path, monkeypatch) -> None:
+@pytest.mark.integration
+def test_volume_publication_reloads_each_checkpoint_and_reuses_only_matching_base_files(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
     volume = tmp_path / "volume"
-    checkpoint = volume / "step-2" / "model-7"
-    checkpoint.mkdir(parents=True)
-    (checkpoint / "model.safetensors").write_bytes(b"trained")
-    (checkpoint / "config.json").write_bytes(b"{}")
+    path = "tinker://model-7/weights/step-2"
+    directory = checkpoint_directory(path)
+    assert directory == "step-2/model-7"
+    with pytest.raises(ValueError, match="no Spindle checkpoint path"):
+        checkpoint_directory("tinker://model-7/sampler_weights/step-2")
+    checkpoint = volume / directory
+    reloads = []
+
+    def reload_volume():
+        reloads.append(len(reloads) + 1)
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        for name, data in {
+            "model.safetensors": bytes(reloads),
+            "config.json": b"{}",
+            "checkpoint_rank0.pt": b"state",
+            "metadata.json": b"{}",
+        }.items():
+            (checkpoint / name).write_bytes(data)
+
+    modal = Mock()
+    modal.Volume.from_name.return_value.reload.side_effect = reload_volume
+    monkeypatch.setitem(sys.modules, "modal", modal)
     base = tmp_path / "base"
     base.mkdir()
-    (base / "tokenizer.json").write_text("{}")
-    (base / "generation_config.json").write_text("{}")
-    downloads: list[tuple[str, str]] = []
-    uploaded_files: list[list[str]] = []
+    (base / "config.json").write_text('{"base": true}')
+    (base / "generation_config.json").write_text('{"eos_token_id": [1, 8]}')
+    downloads = []
 
-    def snapshot_download(repo, revision, allow_patterns):
+    def download(repo, revision, allow_patterns):
+        assert "generation_config.json" in allow_patterns
         downloads.append((repo, revision))
+        (base / "tokenizer.json").write_text(revision)
         return str(base)
 
-    class Hub:
-        def create_repo(self, repo, *, private, exist_ok):
-            assert private and exist_ok
-
-        def upload_folder(self, *, repo_id, folder_path, commit_message, delete_patterns):
-            uploaded_files.append(sorted(path.name for path in Path(folder_path).iterdir()))
-            return SimpleNamespace(oid="a" * 40)
-
-    monkeypatch.setattr("huggingface_hub.HfApi", Hub)
-    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
-    upload = checkpoint_upload()
-    upload(str(volume), "step-2/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-2")
-    upload(str(volume), "step-2/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-2")
-
-    assert downloads == [(MODEL, COMMIT)]
-    assert uploaded_files == [
-        ["config.json", "generation_config.json", "model.safetensors", "tokenizer.json"],
-        ["config.json", "generation_config.json", "model.safetensors", "tokenizer.json"],
-    ]
-    assert BASE_CACHE_READY not in uploaded_files[0]
-    assert any((volume / BASE_CACHE_DIR).rglob(BASE_CACHE_READY))
-
-
-@pytest.mark.unit
-def test_checkpoint_upload_reloads_its_volume_before_it_reads_a_checkpoint(tmp_path, monkeypatch) -> None:
-    import sys
-
-    volume = tmp_path / "volume"
-    reloads: list[tuple[str, str | None]] = []
-
-    class Volume:
-        def __init__(self, name: str, environment: str | None) -> None:
-            self.name, self.environment = name, environment
-
-        def reload(self) -> None:
-            # A checkpoint that another container committed appears at the reload.
-            reloads.append((self.name, self.environment))
-            checkpoint = volume / "step-2" / "model-7"
-            checkpoint.mkdir(parents=True)
-            (checkpoint / "model.safetensors").write_bytes(b"trained")
-
-    fake_modal = SimpleNamespace(
-        Volume=SimpleNamespace(from_name=lambda name, *, environment_name: Volume(name, environment_name))
-    )
-    monkeypatch.setitem(sys.modules, "modal", fake_modal)
-    base = tmp_path / "base"
-    base.mkdir()
-    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda repo, revision, allow_patterns: str(base))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    staging = []
 
     class Hub:
         def create_repo(self, repo, *, private, exist_ok):
-            pass
+            assert repo == RELEASES and private and exist_ok
 
         def upload_folder(self, *, repo_id, folder_path, commit_message, delete_patterns):
-            return SimpleNamespace(oid="b" * 40)
+            staging.append(folder_path)
+            assert repo_id == RELEASES and delete_patterns == ["*"] and path in commit_message
+            assert {p.name: p.read_bytes() for p in folder_path.iterdir()} == {
+                "model.safetensors": bytes(range(1, len(staging) + 1)),
+                "config.json": b"{}",
+                "generation_config.json": b'{"eos_token_id": [1, 8]}',
+                "tokenizer.json": revision.encode(),
+            }
+            if len(staging) == 2:
+                raise OSError("hub busy")
+            return SimpleNamespace(oid=f"{len(staging):040x}")
 
     monkeypatch.setattr("huggingface_hub.HfApi", Hub)
-    upload = checkpoint_upload("checkpoints", "research")
-    assert upload(str(volume), "step-2/model-7", RELEASES, MODEL, COMMIT, "tinker://m/weights/step-2") == "b" * 40
-    assert reloads == [("checkpoints", "research")]
+    publish = checkpoint_upload("checkpoints", "research")
+    later = "c" * 40
+    for attempt, revision in enumerate([COMMIT, COMMIT, later, COMMIT], 1):
+        args = (str(volume), directory, RELEASES, MODEL, revision, path)
+        if attempt == 2:
+            with pytest.raises(OSError, match="hub busy"):
+                publish(*args)
+        else:
+            assert publish(*args) == f"{attempt:040x}"
+        assert not staging[-1].exists()
+        assert len(reloads) == attempt
+        modal.Volume.from_name.assert_called_with("checkpoints", environment_name="research")
+    assert downloads == [(MODEL, COMMIT), (MODEL, later)]
+    assert len(list((volume / BASE_CACHE_DIR).rglob(BASE_CACHE_READY))) == 2
+    with pytest.raises(FileNotFoundError, match="holds no Hugging Face weights"):
+        checkpoint_upload()(str(volume), "step-3/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-3")
 
 
 @pytest.mark.integration
 def test_component_reuses_the_exporter_then_recovers_and_closes_its_session(tmp_path, monkeypatch, client) -> None:
-    import sys
 
     class FakeModalError(Exception):
         pass
 
-    state = {"runs": 0, "exits": 0, "calls": 0, "fail": None}
+    state = SimpleNamespace(runs=0, exits=0, calls=0, fail=None)
 
     class FakeRemote:
         def remote(self, *args):
-            state["calls"] += 1
-            if state["fail"] is not None:
-                exc = state["fail"]
-                state["fail"] = None
+            state.calls += 1
+            if state.fail is not None:
+                exc = state.fail
+                state.fail = None
                 raise exc
-            return f"{state['calls']:040x}"
+            return f"{state.calls:040x}"
 
     class FakeRun:
         def __enter__(self):
-            state["runs"] += 1
+            state.runs += 1
             return self
 
         def __exit__(self, *_exc):
-            state["exits"] += 1
+            state.exits += 1
             return False
 
     class FakeApp:
@@ -648,17 +547,17 @@ def test_component_reuses_the_exporter_then_recovers_and_closes_its_session(tmp_
     first = exporter.export("tinker://m/weights/s1", base)
     second = exporter.export("tinker://m/weights/s2", base)
     assert (first.commit, second.commit) == (f"{1:040x}", f"{2:040x}")
-    assert (state["runs"], state["exits"]) == (1, 0)
+    assert (state.runs, state.exits) == (1, 0)
 
-    state["fail"] = FileNotFoundError("no weights")
+    state.fail = FileNotFoundError("no weights")
     with pytest.raises(ValueError, match="no weights"):
         exporter.export("tinker://m/weights/s3", base)
-    assert (state["runs"], state["exits"]) == (1, 0)
+    assert (state.runs, state.exits) == (1, 0)
 
-    state["fail"] = FakeModalError("rpc dropped")
+    state.fail = FakeModalError("rpc dropped")
     with pytest.raises(RuntimeError, match="rpc dropped"):
         exporter.export("tinker://m/weights/s4", base)
-    assert (state["runs"], state["exits"]) == (1, 1)
+    assert (state.runs, state.exits) == (1, 1)
 
     # The next snapshot goes through the component, which owns the replacement session.
     snapshot = tmp_path / "snapshot"
@@ -666,7 +565,7 @@ def test_component_reuses_the_exporter_then_recovers_and_closes_its_session(tmp_
     checkpoint.write(snapshot)
     with contextlib.closing(SpindleFullTrainingComponent(MODEL, config, client, exporter)) as component:
         component.complete_artifact(checkpoint, snapshot)
-        assert (state["runs"], state["exits"]) == (2, 1)
+        assert (state.runs, state.exits) == (2, 1)
         assert read_reference(snapshot) == HuggingFaceRevision(RELEASES, f"{5:040x}")
         assert component.start_at(snapshot) == checkpoint
-    assert (state["runs"], state["exits"]) == (2, 2)
+    assert (state.runs, state.exits) == (2, 2)

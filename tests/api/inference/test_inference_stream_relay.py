@@ -27,10 +27,7 @@ from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.provider_protocol import frame_data
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
 
-from reef.artifact.artifact import Artifact
 from reef.core.errors import ServiceUnavailableError
 from reef.core.http.wire import parse_request_headers
 from reef.core.serving import ServedArtifact
@@ -50,6 +47,8 @@ from reef.protocol.base import ReefError
 from reef.protocol.records import RequestType
 from reef.storage.coordination.store import Coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
 #: One OpenRouter web search item, in the shape the OpenRouter SDK documents:
 #: the action already matches OpenAI's ``web_search_call.action``.
@@ -106,7 +105,7 @@ def _frames(body: str) -> list[dict[str, Any]]:
     """The JSON payload of each SSE frame in the body, in order."""
     parsed: list[dict[str, Any]] = []
     for frame in body.split("\n\n"):
-        for line in frame.splitlines():
+        for line in frame.split("\n"):
             if line.startswith("data: "):
                 value = json.loads(line[len("data: ") :])
                 assert isinstance(value, dict)
@@ -131,22 +130,43 @@ def test_frame_for_codex_leaves_every_other_frame_untouched(text: str) -> None:
 
 
 class ScriptedStreamHandler(InferenceHandler):
-    """An engine handler that answers every stream with ``OPENROUTER_SSE``."""
+    """Serve pre-split SSE chunks, optionally failing before the terminal or reporting a captured reply."""
 
-    def __init__(self, cuts: tuple[int, ...] = FRAME_BOUNDARIES) -> None:
-        self.cuts = cuts
+    def __init__(
+        self,
+        wire: bytes = OPENROUTER_WIRE,
+        cuts: tuple[int, ...] = FRAME_BOUNDARIES,
+        *,
+        failure: Exception | None = None,
+        capture: dict[str, Any] | None = None,
+    ) -> None:
+        self.wire, self.cuts, self.failure, self.capture = wire, cuts, failure, capture
+        self.closed = 0
 
-    async def inference(self, artifact: Artifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise AssertionError("the relay tests only stream")
 
-    async def inference_stream(self, artifact: Artifact, path: str, payload: dict[str, Any]) -> InferenceStream:
+    async def inference_stream(
+        self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
+    ) -> InferenceStream:
         async def chunks() -> AsyncIterator[bytes]:
             start = 0
-            for stop in (*self.cuts, len(OPENROUTER_WIRE)):
-                yield OPENROUTER_WIRE[start:stop]
+            for stop in (*self.cuts, len(self.wire)):
+                yield self.wire[start:stop]
                 start = stop
+            if self.failure is not None:
+                raise self.failure
 
-        return InferenceStream(status=200, headers={"content-type": "text/event-stream"}, chunks=chunks())
+        async def close() -> None:
+            self.closed += 1
+
+        return InferenceStream(
+            status=200,
+            headers={"content-type": "text/event-stream"},
+            chunks=chunks(),
+            record_response=self.capture,
+            close=close,
+        )
 
 
 @pytest.fixture
@@ -165,7 +185,9 @@ def relay_client(
     *,
     stream_rewrites: tuple[str, ...] = (),
 ) -> TestClient:
-    number = coordination.control_lease.acquire("control-1").number
+    acquired = coordination.control_lease.acquire("control-1")
+    assert acquired is not None
+    number = acquired.number
     coordination.served_models.write(
         ScenarioModel("reef-codex", ACTIVE),
         ServedArtifact("artifact-1", "http://engine.invalid", "anthropic/claude"),
@@ -189,36 +211,54 @@ def recorded_responses(storage: SQLiteScenarioStorage) -> list[Mapping[str, Any]
         store.close()
 
 
-def _post_codex_stream(client: TestClient) -> Any:
+def checked_record(storage: SQLiteScenarioStorage, receipt: str) -> Mapping[str, Any]:
+    """Look up the wire receipt independently of replay order."""
+    with closing(storage.open("reef-codex")) as store:
+        item = store.records.read("reef-codex", receipt)
+        assert item is not None
+        return item.payload["response"]
+
+
+def _post_codex_stream(client: TestClient, *, client_records: bool = False) -> Any:
+    headers = {"x-reef-scenario": "reef-codex"}
+    if client_records:
+        headers["x-reef-client-records-cut"] = "1"
     return client.post(
         "/v1/responses",
         json={"stream": True, "model": "anthropic/claude", "input": []},
-        headers={"x-reef-scenario": "reef-codex"},
+        headers=headers,
     )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
-@given(st.sets(st.integers(1, len(OPENROUTER_WIRE) - 1), max_size=24))
-@example(set())
-@example(set(FRAME_BOUNDARIES))
-@example({OPENROUTER_WIRE.index(b"openrouter:") + 3, len(OPENROUTER_WIRE) - 1})
-def test_only_the_codex_wire_view_rewrites_web_search_across_chunk_boundaries(cuts: set[int]) -> None:
+@given(st.sets(st.integers(1, len(OPENROUTER_WIRE) - 1), max_size=24), st.text(max_size=30))
+@example(set(), "")
+@example({1}, "\u0085\u2028\u2029")
+@example(set(FRAME_BOUNDARIES), "")
+@example({OPENROUTER_WIRE.index(b"openrouter:") + 3, len(OPENROUTER_WIRE) - 1}, "")
+def test_codex_changes_only_the_three_search_items_and_its_receipt_replays_the_exact_upstream_bytes(
+    cuts: set[int], suffix: str
+) -> None:
+    original = OPENROUTER_SSE.replace("reef openrouter codex", "reef openrouter codex" + json.dumps(suffix)[1:-1])
+
     async def run(codex: bool) -> None:
         with (
             TemporaryDirectory() as folder,
             closing(memory_coordination()) as coordination,
             closing(SQLiteScenarioStorage(Path(folder) / "records")) as storage,
         ):
-            handler = ScriptedStreamHandler(tuple(sorted(cuts)))
+            handler = ScriptedStreamHandler(original.encode(), tuple(sorted(cuts)))
             rewrites = get_adapter("codex").stream_rewrites if codex else ()
             async with relay_client(coordination, storage, handler, stream_rewrites=rewrites) as client:
                 response = await _post_codex_stream(client)
                 assert response.status == 200
                 received = _frames(await response.text())
 
-            assert received[-1].pop("reef")["agent_record_id"]
-            expected = _frames(OPENROUTER_SSE)
+            assert handler.closed == 1
+            receipt = received[-1].pop("reef")["agent_record_id"]
+            assert receipt
+            expected = _frames(original)
             if codex:
                 # The added item, finished item and terminal output are the only differences.
                 expected[1]["item"]["type"] = "web_search_call"
@@ -226,7 +266,8 @@ def test_only_the_codex_wire_view_rewrites_web_search_across_chunk_boundaries(cu
                 expected[-1]["response"]["output"][0]["type"] = "web_search_call"
             assert received == expected
             (recorded,) = recorded_responses(storage)
-            assert recorded["body"] == OPENROUTER_SSE
+            assert recorded["body"] == original and recorded["complete"]
+            assert checked_record(storage, receipt) == recorded
 
     for codex in (False, True):
         asyncio.run(run(codex))
@@ -254,166 +295,154 @@ async def relay(
     )
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "failure",
-    [
-        RuntimeError("bad headers"),
-        # The relay ends a started stream on a ValueError; before the response starts, it must raise it.
-        ValueError("bad header value"),
-        ConnectionResetError("reset"),
-        asyncio.CancelledError(),
-    ],
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(
+    failure=st.sampled_from([RuntimeError, ValueError, ConnectionResetError, asyncio.CancelledError]),
+    preparing=st.booleans(),
 )
-def test_stream_setup_failure_closes_the_provider_and_records_once(
-    relay_stores: tuple[Coordination, SQLiteScenarioStorage], monkeypatch: pytest.MonkeyPatch, failure: BaseException
-) -> None:
-    async def run() -> None:
-        handler = ScriptedStreamHandler()
-        stream = await handler.inference_stream(InferenceArtifact("artifact-1"), "/v1/responses", {})
+@example(failure=RuntimeError, preparing=False)
+@example(failure=ValueError, preparing=False)
+@example(failure=ConnectionResetError, preparing=False)
+@example(failure=asyncio.CancelledError, preparing=False)
+def test_setup_failure_closes_once_and_next_request_can_write_a_complete_record(failure, preparing):
+    handler = ScriptedStreamHandler()
+    problem = failure("bad headers")
 
-        async def open_stream(*args: object) -> InferenceStream:
-            return stream
+    class BrokenPrepare(web.StreamResponse):
+        async def prepare(self, request):
+            raise problem
 
-        def fail_response(**kwargs: object) -> web.StreamResponse:
-            raise failure
+    def refuse(**kwargs):
+        raise problem
 
-        close_count = 0
-
-        async def close() -> None:
-            nonlocal close_count
-            close_count += 1
-
-        monkeypatch.setattr(handler, "inference_stream", open_stream)
-        monkeypatch.setattr(stream, "close", close)
-        monkeypatch.setattr(web, "StreamResponse", fail_response)
-        with pytest.raises(type(failure)) as raised:
-            await relay(relay_stores, handler)
-        assert raised.value is failure
-        assert close_count == 1
-        [recorded] = recorded_responses(relay_stores[1])
-        assert recorded["complete"] is False
+    async def run():
+        with closing(memory_coordination()) as coordination, closing(SQLiteScenarioStorage()) as storage:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(web, "StreamResponse", BrokenPrepare if preparing else refuse)
+                # A reset after obtaining a response belongs to the disconnected client.
+                if preparing and failure is ConnectionResetError:
+                    await relay((coordination, storage), handler)
+                else:
+                    with pytest.raises(failure) as raised:
+                        await relay((coordination, storage), handler)
+                    assert raised.value is problem
+            (failed,) = recorded_responses(storage)
+            assert handler.closed == 1 and failed["complete"] is False and not failed["body"]
+            async with relay_client(coordination, storage, handler) as client:
+                answer = await _post_codex_stream(client)
+                receipt = _frames(await answer.text())[-1]["reef"]["agent_record_id"]
+            original, recovered = recorded_responses(storage)
+            assert handler.closed == 2 and original == failed
+            assert checked_record(storage, receipt) == recovered
+            assert recovered["complete"] and recovered["body"] == OPENROUTER_SSE
 
     asyncio.run(run())
 
 
-class FailingStreamHandler(ScriptedStreamHandler):
-    """An engine handler whose stream breaks with ``failure`` after its first frame."""
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(reset=st.booleans(), end=st.sampled_from(FRAME_BOUNDARIES), client_records=st.booleans())
+@example(reset=False, end=FRAME_BOUNDARIES[0], client_records=True)
+@example(reset=True, end=FRAME_BOUNDARIES[0], client_records=True)
+def test_engine_failure_keeps_the_exact_failed_prefix_and_recovery_gets_its_own_receipt(reset, end, client_records):
+    failure = ConnectionResetError("the engine reset") if reset else aiohttp.ClientPayloadError("the engine broke off")
+    handler = ScriptedStreamHandler(OPENROUTER_WIRE[:end], (), failure=failure)
 
-    def __init__(self, failure: Exception) -> None:
-        self.failure = failure
-
-    async def inference_stream(self, artifact: Artifact, path: str, payload: dict[str, Any]) -> InferenceStream:
-        async def chunks() -> AsyncIterator[bytes]:
-            yield OPENROUTER_SSE.split("\n\n")[0].encode() + b"\n\n"
-            raise self.failure
-
-        return InferenceStream(status=200, headers={"content-type": "text/event-stream"}, chunks=chunks())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "failure", [aiohttp.ClientPayloadError("the engine broke off"), ConnectionResetError("the engine reset")]
-)
-def test_a_client_that_records_its_cuts_still_gets_the_record_of_an_engine_failure(
-    relay_stores: tuple[Coordination, SQLiteScenarioStorage], failure: Exception
-) -> None:
-    async def run() -> None:
-        coordination, storage = relay_stores
-        async with relay_client(coordination, storage, FailingStreamHandler(failure)) as client:
-            response = await client.post(
-                "/v1/responses",
-                json={"stream": True, "model": "anthropic/claude", "input": []},
-                headers={"x-reef-scenario": "reef-codex", "x-reef-client-records-cut": "1"},
-            )
-            with pytest.raises(aiohttp.ClientPayloadError):
-                await response.read()
-
-        [recorded] = recorded_responses(storage)
-        assert recorded["complete"] is False
-        if isinstance(failure, aiohttp.ClientPayloadError):
-            assert recorded["error"] == "the engine broke off"
+    async def run():
+        with closing(memory_coordination()) as coordination, closing(SQLiteScenarioStorage()) as storage:
+            async with relay_client(coordination, storage, handler) as client:
+                response = await _post_codex_stream(client, client_records=client_records)
+                with pytest.raises(aiohttp.ClientPayloadError):
+                    await response.read()
+                assert handler.closed == 1
+                handler.wire, handler.failure = OPENROUTER_WIRE, None
+                retry = await _post_codex_stream(client)
+                receipt = _frames(await retry.text())[-1]["reef"]["agent_record_id"]
+            failed, recovered = recorded_responses(storage)
+            assert handler.closed == 2 and failed["complete"] is False
+            assert failed["body"] == OPENROUTER_SSE[:end]
+            if not reset:
+                assert failed["error"] == "the engine broke off"
+            assert recovered["complete"] and recovered["body"] == OPENROUTER_SSE
+            assert checked_record(storage, receipt) == recovered
 
     asyncio.run(run())
-
-
-class EndedStreamHandler(ScriptedStreamHandler):
-    """An engine handler whose stream sends ``frame`` and whose capture reports ``record_response``."""
-
-    def __init__(self, frame: bytes, record_response: dict[str, Any] | None = None) -> None:
-        self.frame, self.record_response = frame, record_response
-
-    async def inference_stream(self, artifact: Artifact, path: str, payload: dict[str, Any]) -> InferenceStream:
-        async def chunks() -> AsyncIterator[bytes]:
-            yield self.frame
-
-        return InferenceStream(
-            status=200,
-            headers={"content-type": "text/event-stream"},
-            chunks=chunks(),
-            record_response=self.record_response,
-        )
 
 
 ENGINE_ERROR_FRAME = b'event: error\ndata: {"type":"error","error":{"message":"engine down"}}\n\n'
-ENGINE_ERROR = EndedStreamHandler(ENGINE_ERROR_FRAME)
-#: One chunk with a frame of the answer and then the engine's error.
-ENGINE_ERROR_AFTER_A_FRAME = EndedStreamHandler(
-    OPENROUTER_SSE.split("\n\n")[0].encode() + b"\n\n" + ENGINE_ERROR_FRAME
-)
-CAPTURED_ABORT = EndedStreamHandler(
-    OPENROUTER_SSE.split("\n\n")[0].encode() + b"\n\n", {"choices": [{"index": 0, "finish_reason": "abort"}]}
-)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("cut", [ConnectionResetError("reset"), asyncio.CancelledError()])
-@pytest.mark.parametrize(
-    ("handler", "client_records_cut", "recorded"),
-    [
-        (ScriptedStreamHandler(), False, {"complete": False}),
-        (ScriptedStreamHandler(), True, None),
-        # The engine had already failed or aborted at the cut, so the client's cut is not the end of the call.
-        (ENGINE_ERROR, True, {"complete": False}),
-        (CAPTURED_ABORT, True, {"choices": [{"index": 0, "finish_reason": "abort"}]}),
-        # The cut is at the frame before the engine's error, so the relay has not read the error: the cut ends the call.
-        (ENGINE_ERROR_AFTER_A_FRAME, True, None),
-    ],
-    ids=["reef-records", "client-records", "engine-error", "captured-abort", "engine-error-after-the-cut"],
+@pytest.mark.property
+@pytest.mark.parametrize("cancel", [False, True])
+@settings(max_examples=6, deadline=None)
+@given(
+    reason=st.sampled_from(["cut", "error", "abort", "later", "receipt"]),
+    client_records=st.booleans(),
+    position=st.integers(0, len(FRAME_BOUNDARIES) - 1),
 )
-def test_a_stream_that_the_client_cuts_is_recorded_unless_the_client_records_it(
-    relay_stores: tuple[Coordination, SQLiteScenarioStorage],
-    monkeypatch: pytest.MonkeyPatch,
-    cut: BaseException,
-    handler: InferenceHandler,
-    client_records_cut: bool,
-    recorded: dict[str, Any] | None,
-) -> None:
+@example(reason="cut", client_records=False, position=0)
+@example(reason="cut", client_records=True, position=0)
+@example(reason="error", client_records=True, position=0)
+@example(reason="abort", client_records=True, position=0)
+@example(reason="later", client_records=True, position=0)
+@example(reason="receipt", client_records=True, position=0)
+def test_client_cut_ownership_depends_on_the_failure_seen_before_the_interrupted_write(
+    cancel, reason, client_records, position
+):
+    # For "later" the failed write flushes frames before an engine error in that same provider chunk.
+    prefix = OPENROUTER_WIRE[: FRAME_BOUNDARIES[position]]
+    capture = {"choices": [{"index": 0, "finish_reason": "abort"}]} if reason == "abort" else None
+    wire = {
+        "cut": OPENROUTER_WIRE,
+        "error": ENGINE_ERROR_FRAME,
+        "later": prefix + ENGINE_ERROR_FRAME,
+        "abort": prefix,
+        "receipt": OPENROUTER_WIRE,
+    }[reason]
+    cuts = FRAME_BOUNDARIES if reason in ("cut", "receipt") else ()
+    handler = ScriptedStreamHandler(wire, cuts, capture=capture)
+    cut_at = {"cut": position, "receipt": len(FRAME_BOUNDARIES)}.get(reason, 0)
+    writes = []
+
     class CutResponse(web.StreamResponse):
-        async def prepare(self, request: web.BaseRequest) -> None:
+        async def prepare(self, request):
             return None
 
-        async def write(self, data: bytes) -> None:
-            raise cut
+        async def write(self, data):
+            writes.append(data)
+            if len(writes) == cut_at + 1:
+                raise asyncio.CancelledError() if cancel else ConnectionResetError("reset")
 
-    monkeypatch.setattr(web, "StreamResponse", CutResponse)
-    cancelled = isinstance(cut, asyncio.CancelledError)
-    with pytest.raises(asyncio.CancelledError) if cancelled else nullcontext():
-        asyncio.run(relay(relay_stores, handler, client_records_cut=client_records_cut))
-    records = recorded_responses(relay_stores[1])
-    if recorded is None:
-        assert records == []
-    else:
-        [record] = records
-        assert {name: record[name] for name in recorded} == recorded
+    with closing(memory_coordination()) as coordination, closing(SQLiteScenarioStorage()) as storage:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(web, "StreamResponse", CutResponse)
+            with pytest.raises(asyncio.CancelledError) if cancel else nullcontext():
+                asyncio.run(relay((coordination, storage), handler, client_records_cut=client_records))
+        assert handler.closed == 1 and len(writes) == cut_at + 1
+        records = recorded_responses(storage)
+        if reason == "receipt":
+            (record,) = records
+            assert record["complete"] and record["body"] == OPENROUTER_SSE
+            receipt = _frames(writes[-1].decode())[0]["reef"]["agent_record_id"]
+            assert checked_record(storage, receipt) == record
+        elif client_records and reason in ("cut", "later"):
+            assert not records
+        elif capture:
+            (record,) = records
+            assert record["choices"] == capture["choices"]
+        else:
+            (record,) = records
+            assert record["complete"] is False
+            assert record["body"].encode() == (prefix if reason == "cut" else wire)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "failure",
     [ReefError("record refused"), ServiceUnavailableError("record store down")],
 )
-def test_stream_relay_aborts_without_second_response_when_record_stream_raises(
+def test_recording_outage_aborts_each_started_response_and_recovery_returns_one_receipt(
     relay_stores: tuple[Coordination, SQLiteScenarioStorage],
     monkeypatch: pytest.MonkeyPatch,
     failure: ReefError,
@@ -426,12 +455,14 @@ def test_stream_relay_aborts_without_second_response_when_record_stream_raises(
         calls += 1
         raise failure
 
+    original = CallRecords.record_stream
     monkeypatch.setattr(CallRecords, "record_stream", fail_record)
 
     async def run() -> None:
         coordination, storage = relay_stores
         payload = json.dumps({"stream": True, "model": "anthropic/claude", "input": []}).encode()
-        async with relay_client(coordination, storage, ScriptedStreamHandler()) as client:
+        handler = ScriptedStreamHandler()
+        async with relay_client(coordination, storage, handler) as client:
             assert client.port is not None
             reader, writer = await asyncio.open_connection("127.0.0.1", client.port)
             raw = bytearray()
@@ -463,7 +494,13 @@ def test_stream_relay_aborts_without_second_response_when_record_stream_raises(
                 assert answer.status == 200
                 with pytest.raises(aiohttp.ClientError):
                     await answer.read()
-            assert calls == 2
+            assert calls == handler.closed == 2 and not recorded_responses(storage)
+            monkeypatch.setattr(CallRecords, "record_stream", original)
+            retry = await _post_codex_stream(client)
+            receipt = _frames(await retry.text())[-1]["reef"]["agent_record_id"]
+            (record,) = recorded_responses(storage)
+            assert handler.closed == 3 and record["complete"] and record["body"] == OPENROUTER_SSE
+            assert checked_record(storage, receipt) == record
 
     asyncio.run(run())
 

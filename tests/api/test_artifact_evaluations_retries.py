@@ -24,26 +24,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_evaluations import (
-    AUTH,
-    TOKEN,
-    ArtifactHandler,
-    ArtifactRuntime,
-    ModelCallingLab,
-    NoCallLab,
-    PayloadReads,
-    TreeCallingLab,
-    created,
-    evaluating_server,
-    finished,
-    harness_tree,
-    open_items,
-    taken,
-    tree_item,
-)
-from tests.support.polling import async_wait_for_value, async_wait_until
-from tests.support.runtime_stubs import served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.artifact import Artifact
 from reef.control.api.app import assemble_evaluations, create_app
@@ -67,6 +47,26 @@ from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
+from tests.support.artifact_evaluations import (
+    AUTH,
+    TOKEN,
+    ArtifactHandler,
+    ArtifactRuntime,
+    ModelCallingLab,
+    NoCallLab,
+    PayloadReads,
+    TreeCallingLab,
+    created,
+    evaluating_server,
+    finished,
+    harness_tree,
+    open_items,
+    taken,
+    tree_item,
+)
+from tests.support.polling import async_wait_for_value, async_wait_until
+from tests.support.runtime_stubs import served_weights_live
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 def test_a_repeated_cancel_finishes_a_cancel_whose_queue_write_failed(
@@ -455,8 +455,12 @@ def test_http_retry_accepts_expected_attempts_and_rejects_invalid_values(dispatc
                 assert error["request_id"]
             assert queue.items(EVALUATIONS_QUEUE, scenario="s") == before
 
+            for invalid_id in (None, "", " ", 42, "x" * 257):
+                refused = await client.post(f"{route}/retry", headers=AUTH, json={"operation_id": invalid_id})
+                assert refused.status == 400
             expected = {selected.id: selected.attempt_count}
-            retried = await client.post(f"{route}/retry", headers=AUTH, json={"expected_attempts": expected})
+            keyed = {"expected_attempts": expected, "operation_id": "retry/once"}
+            retried = await client.post(f"{route}/retry", headers=AUTH, json=keyed)
             assert retried.status == 202, await retried.text()
             assert (await retried.json())["state"] == "running"
             unchanged_peer = queue.read(EVALUATIONS_QUEUE, peer.id)
@@ -472,6 +476,11 @@ def test_http_retry_accepts_expected_attempts_and_rejects_invalid_values(dispatc
             replayed = await client.post(f"{route}/retry", headers=AUTH, json={"expected_attempts": expected})
             assert replayed.status == 202, await replayed.text()
             assert (await replayed.json())["state"] == settled_evaluation["state"]
+            assert (await client.post(f"{route}/retry", headers=AUTH, json=keyed)).status == 202
+            changed = {**keyed, "max_concurrent_rollouts": 2}
+            assert (await client.post(f"{route}/retry", headers=AUTH, json=changed)).status == 409
+            conflict = await client.post(f"{route}/resume", headers=AUTH, json={"operation_id": "retry/once"})
+            assert conflict.status == 409
             assert queue.items(EVALUATIONS_QUEUE, scenario="s") == settled
 
     asyncio.run(run())
@@ -1669,48 +1678,73 @@ def test_a_request_that_the_scenario_cannot_run_is_refused_before_any_rollout(
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_a_rollout_settles_its_evaluation_when_its_state_changes_and_not_for_a_lease_or_progress(
-    tmp_path: Path, monkeypatch
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(st.lists(st.booleans(), min_size=0, max_size=6))
+@example([])
+@example([False, True, False])
+def test_lease_and_progress_noise_never_settles_another_rollout_or_changes_settlement_order(
+    updates: list[bool],
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime()))
-    queue, results = dispatcher.coordination.work_queue, assemble_evaluations(dispatcher).results
-    settled: list[str] = []
-    drained = threading.Condition()
-    drained_sequence = 0
-    read_changes = queue.read_changes
+    with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(root)
+        dispatcher = dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime()))
+        queue, results = dispatcher.coordination.work_queue, assemble_evaluations(dispatcher).results
+        settled: list[str] = []
+        drained = threading.Condition()
+        drained_sequence = 0
+        read_changes = queue.read_changes
 
-    def observed_changes(queue_name: str, after_sequence: int, **options) -> tuple[WorkItem, ...]:
-        nonlocal drained_sequence
-        changes = read_changes(queue_name, after_sequence, **options)
-        if queue_name == EVALUATIONS_QUEUE and not changes:
-            # An empty read after this sequence shows that the results thread settled the changes before it.
+        def observed_changes(queue_name: str, after_sequence: int, **options) -> tuple[WorkItem, ...]:
+            nonlocal drained_sequence
+            changes = read_changes(queue_name, after_sequence, **options)
+            if queue_name == EVALUATIONS_QUEUE and not changes:
+                # An empty read after this sequence shows that the results thread settled the changes before it.
+                with drained:
+                    drained_sequence = after_sequence
+                    drained.notify_all()
+            return changes
+
+        monkeypatch.setattr(results, "settle", lambda scenario, evaluation_id: settled.append(evaluation_id))
+        monkeypatch.setattr(queue, "read_changes", observed_changes)
+
+        expected: list[str] = []
+
+        def check(item: WorkItem | None, transition: str | None = None) -> None:
+            assert item is not None
+            if transition is not None:
+                expected.append(transition)
             with drained:
-                drained_sequence = after_sequence
-                drained.notify_all()
-        return changes
+                assert drained.wait_for(lambda: drained_sequence >= item.changed_sequence, timeout=30), item
+            assert settled == expected
 
-    monkeypatch.setattr(results, "settle", lambda scenario, evaluation_id: settled.append(evaluation_id))
-    monkeypatch.setattr(queue, "read_changes", observed_changes)
-
-    def settles(item: WorkItem, count: int) -> None:
-        with drained:
-            assert drained.wait_for(lambda: drained_sequence >= item.changed_sequence, timeout=30), item
-        assert settled == ["e1"] * count
-
-    item_id = "evaluation_rollout:e1:00000:00000"
-    queued = queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", EVALUATION_ROLLOUT_KIND, {"evaluation_id": "e1"}))
-    results.open()
-    try:
-        settles(queued, 1)
-        settles(queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]), 2)
-        settles(queue.extend_lease(EVALUATIONS_QUEUE, item_id, "w"), 2)
-        settles(queue.append_progress(EVALUATIONS_QUEUE, item_id, "w", {"step": 1}, number=0), 2)
-        settles(queue.start(EVALUATIONS_QUEUE, item_id, "w"), 3)
-        settles(queue.finish(EVALUATIONS_QUEUE, item_id, "w", {"score": RolloutScore(1.0).to_json()}), 4)
-    finally:
-        results.close()
-        dispatcher.close()
+        results.open()
+        try:
+            for name in ("e1", "e2"):
+                item_id = f"evaluation_rollout:{name}:00000:00000"
+                check(
+                    queue.append(
+                        NewWork(EVALUATIONS_QUEUE, item_id, "s", EVALUATION_ROLLOUT_KIND, {"evaluation_id": name})
+                    ),
+                    name,
+                )
+                check(queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]), name)
+                check(queue.extend_lease(EVALUATIONS_QUEUE, item_id, "w"))
+                check(queue.append_progress(EVALUATIONS_QUEUE, item_id, "w", {"step": 1}, number=0))
+                check(queue.start(EVALUATIONS_QUEUE, item_id, "w"), name)
+                step = 1
+                for renew in updates:
+                    if renew:
+                        check(queue.extend_lease(EVALUATIONS_QUEUE, item_id, "w"))
+                    else:
+                        check(queue.append_progress(EVALUATIONS_QUEUE, item_id, "w", {"step": step + 1}, number=step))
+                        step += 1
+            for name in ("e2", "e1"):
+                item_id = f"evaluation_rollout:{name}:00000:00000"
+                check(queue.finish(EVALUATIONS_QUEUE, item_id, "w", {"score": RolloutScore(1.0).to_json()}), name)
+        finally:
+            results.close()
+            dispatcher.close()
 
 
 def test_a_changed_rollout_of_a_deleted_scenario_is_no_failure(tmp_path: Path, caplog) -> None:
@@ -1754,13 +1788,12 @@ def test_harbor_package_evaluation(
     import shutil
     import zipfile
 
-    from tests.support import artifact_evaluations as support
-
     from reef.artifact.files import directory_checksum
     from reef.artifact.sources import ArtifactSources, FileReader
     from reef.evaluation.service.endpoints import LocalCandidateEndpoints
     from reef.evaluation.service.template_worker import TaskTemplateWorker
     from reef.harness.harbor.releases import PACKAGE, release_root, scope_of
+    from tests.support import artifact_evaluations as support
 
     # Source CI has no Modal SDK. Exercise Harbor's provider class without constructing a cloud sandbox.
     if sandbox == "modal":

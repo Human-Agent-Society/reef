@@ -15,21 +15,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_evaluations import (
-    AUTH,
-    TOKEN,
-    ArtifactRuntime,
-    ModelCallingLab,
-    created,
-    evaluating_server,
-    finished,
-    settings_of,
-    taken,
-    until,
-)
-from tests.support.polling import async_wait_for_value, async_wait_until, wait_until
-from tests.support.runtime_stubs import served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations, create_app
@@ -56,6 +41,21 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.train.harness_backend.facts import HarnessFacts
+from tests.support.artifact_evaluations import (
+    AUTH,
+    TOKEN,
+    ArtifactRuntime,
+    ModelCallingLab,
+    created,
+    evaluating_server,
+    finished,
+    settings_of,
+    taken,
+    until,
+)
+from tests.support.polling import async_wait_for_value, async_wait_until, wait_until
+from tests.support.runtime_stubs import served_weights_live
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 @pytest.mark.integration
@@ -226,6 +226,71 @@ def test_an_interrupted_automatic_start_keeps_supersession_until_an_operator_tak
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     exercise_interrupted_start(dispatcher, tmp_path, monkeypatch, resume=resume)
+
+
+@pytest.mark.integration
+@settings(deadline=None, max_examples=8)
+@given(replay=st.booleans(), resume=st.booleans(), started=st.booleans())
+def test_an_automatic_evaluation_recovered_for_an_operator_survives_supersession(replay, resume, started):
+    with (
+        TemporaryDirectory() as folder,
+        dispatcher_for(Path(folder), live=served_weights_live(ArtifactRuntime()), keeps_history=False) as dispatcher,
+    ):
+        evaluations = assemble_evaluations(dispatcher)
+
+        async def setup():
+            # Close the result reader before interrupting the rerun so we control which path recovers it.
+            app = create_app(dispatcher, tokens=TOKEN, evaluations=evaluations, close_dispatcher=False)
+            async with TestClient(TestServer(app)) as client:
+                return await created(client, Path(folder), "add")
+
+        artifact_id = asyncio.run(setup())
+        evaluations.configure(
+            "s", {"artifact_evaluation": {"harness": {"name": "terminus-2"}, "supersede_older": True}}
+        )
+        with dispatcher.lifecycle.access.locked("s") as current:
+            store = current.store.evaluations
+            revision = next(
+                row["snapshot"].revision
+                for row in current.artifact_catalog.artifact_rows()
+                if row["artifact_id"] == artifact_id
+            )
+        new = NewArtifact("s", artifact_id, "weights", revision)
+        evaluation_id = evaluations.automatic.evaluate_new(new).evaluation_id
+        queue = evaluations.queue
+        item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+        if resume:
+            evaluations.cancel("s", evaluation_id)
+        else:
+            queue.fail(EVALUATIONS_QUEUE, item.id, "w", "failed", retryable=False)
+            evaluations.results.settle("s", evaluation_id)
+
+        retry = queue.retry
+
+        def interrupt(*args, **kwargs):
+            retry(*args, **kwargs)
+            raise OSError("lost retry reply")
+
+        operation = "resume" if resume else "retry"
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(queue, "retry", interrupt)
+            with pytest.raises(OSError, match="lost retry reply"):
+                evaluations.run_again("s", evaluation_id, operation, {"operation_id": "once"})
+        if started:
+            assert queue.take(EVALUATIONS_QUEUE, "next", [EVALUATION_ROLLOUT_KIND]).id == item.id
+        retried = queue.read(EVALUATIONS_QUEUE, item.id)
+        # A new publication must leave the operator's pending plan and its current attempt alone.
+        assert evaluations.automatic.evaluate_new(new).evaluation_id != evaluation_id
+        assert store.read(evaluation_id).state == "running"
+        assert queue.read(EVALUATIONS_QUEUE, item.id) == retried
+        if replay:
+            evaluations.run_again("s", evaluation_id, operation, {"operation_id": "once"})
+        else:
+            evaluations.results.settle("s", evaluation_id)
+        assert store.read(evaluation_id).state == "running"
+        assert evaluations.automatic.evaluate_new(new).evaluation_id != evaluation_id
+        assert store.read(evaluation_id).state == "running"
+        assert queue.read(EVALUATIONS_QUEUE, item.id) == retried
 
 
 @pytest.mark.integration
@@ -499,8 +564,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
     monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 0.01)
     request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
-    with results.due_settles_lock:
-        results.activations.due_activations[("s", "weights", "a1")] = (request, 1, 0.0, 1, None)
+    results.activations.retry_later("s", request, tries=1, order=1, commit_number=None)
     results.open()
     try:
         wait_until(lambda: bool(called) and not results.activations.due_activations)
@@ -572,18 +636,27 @@ def test_a_scenario_activation_overrides_the_default_rule_and_applies_again_afte
     restarted.close()
 
 
-@pytest.mark.unit
-def test_a_stored_evaluated_rule_without_artifact_evaluation_loads_with_a_warning(
+@pytest.mark.integration
+def test_repairing_a_stored_evaluated_rule_stops_the_warning_without_replacing_the_active_artifact(
     dispatcher_stack, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluated = {"module": "evaluated", "config": {"min_mean_score": 0.5}}
-    dispatcher.lifecycle.create_scenario("s")
+    original = dispatcher.lifecycle.create_scenario("s")[0].serving_artifact_id()
     settings = dispatcher.storage.read_settings("s")
     dispatcher.storage.write_settings("s", replace(settings, activation=evaluated))
     with caplog.at_level("WARNING", logger="reef.control.scenario.registry"):
-        dispatcher.lifecycle.registry.reload("s")
+        broken = dispatcher.lifecycle.registry.reload("s")
     assert "activates no new artifact" in caplog.text
+    assert broken.serving_artifact_id() == original
+    assert dispatcher.storage.read_settings("s").activation == evaluated
+    dispatcher.storage.write_settings("s", settings)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="reef.control.scenario.registry"):
+        repaired = dispatcher.lifecycle.registry.reload("s")
+    assert "activates no new artifact" not in caplog.text
+    assert repaired.serving_artifact_id() == original
+    assert dispatcher.storage.read_settings("s").activation == settings.activation
 
 
 @pytest.mark.integration

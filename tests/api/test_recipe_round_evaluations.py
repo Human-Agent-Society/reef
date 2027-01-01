@@ -17,23 +17,6 @@ from harbor.agents.terminus_2 import Terminus2
 from harbor.llms.base import ContextLengthExceededError
 from harbor.models.agent.context import AgentContext
 from harbor.utils.import_path import import_class
-from tests.support.artifact_evaluations import (
-    AUTH,
-    TOKEN,
-    ArtifactHandler,
-    ArtifactRuntime,
-    JudgingLab,
-    LoadingRuntime,
-    ModelCallingLab,
-    created,
-    evaluating_server,
-    imported_weights,
-)
-from tests.support.harbor_tasks import packed
-from tests.support.polling import async_wait_for_value, wait_until
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
-from tests.support.serving import wait_for_serving
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
@@ -53,6 +36,23 @@ from reef.evaluation.activation import EvaluatedActivation
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.scenario.evaluations import EvaluationRecipeCall
+from tests.support.artifact_evaluations import (
+    AUTH,
+    TOKEN,
+    ArtifactHandler,
+    ArtifactRuntime,
+    JudgingLab,
+    LoadingRuntime,
+    ModelCallingLab,
+    created,
+    evaluating_server,
+    imported_weights,
+)
+from tests.support.harbor_tasks import packed
+from tests.support.polling import async_wait_for_value, wait_until
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
+from tests.support.serving import wait_for_serving
+from tests.support.trajectory_uploads import dispatcher_for
 
 ROUND = "/reef/scenarios/s/rounds/v1"
 AGENT = {"harness": {"name": "terminus-2"}}

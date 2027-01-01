@@ -12,9 +12,6 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.harbor_tasks import packed, task_for
-from tests.support.round_scripts import TOKEN, bearer
-from tests.support.trajectory_uploads import dispatcher_for, served
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.ingest import resolve_selection
@@ -26,6 +23,9 @@ from reef.protocol.training import request_sets
 from reef.storage.data.items import NewItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.sql.data.sets import ItemSets
+from tests.support.harbor_tasks import packed, task_for
+from tests.support.round_scripts import TOKEN, bearer
+from tests.support.trajectory_uploads import dispatcher_for, served
 
 pytestmark = pytest.mark.integration
 

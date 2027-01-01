@@ -14,11 +14,16 @@ gather at world size one, and across two ranks in the last test.
 
 from __future__ import annotations
 
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
+from torch import Tensor
+from torch import dtype as torch_dtype
 
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
@@ -40,7 +45,7 @@ WEIGHTS = (
 )
 
 
-def distributions(seed: int, rows: int = 4, mismatch: float = 0.5) -> tuple[torch.Tensor, torch.Tensor]:
+def distributions(seed: int, rows: int = 4, mismatch: float = 0.5) -> tuple[Tensor, Tensor]:
     generator = torch.Generator().manual_seed(seed)
     trainer_logits = torch.randn(rows, VOCAB, generator=generator, dtype=torch.float64)
     sampler_log_probs = torch.log_softmax(
@@ -50,13 +55,13 @@ def distributions(seed: int, rows: int = 4, mismatch: float = 0.5) -> tuple[torc
 
 
 def loss_with_term_gradient(
-    trainer_logits: torch.Tensor,
-    sampler_log_probs: torch.Tensor,
-    head_ids: torch.Tensor,
-    sampled: torch.Tensor,
-    advantages: torch.Tensor,
+    trainer_logits: Tensor,
+    sampler_log_probs: Tensor,
+    head_ids: Tensor,
+    sampled: Tensor,
+    advantages: Tensor,
     weight: PolicyGradientWeight,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[Tensor, Tensor]:
     """Gradient on the logits of ``-A sg[f(r_y)] log p_y`` plus the term, and the term's correction."""
     logits = trainer_logits.detach().clone().requires_grad_(True)
     trainer_at = gather_log_probs_at_ids(logits, torch.cat([head_ids, sampled[:, None]], -1), None, 1, 0)
@@ -67,20 +72,26 @@ def loss_with_term_gradient(
         trainer_at[:, :-1], torch.gather(sampler_log_probs, -1, head_ids), advantages, weight, MIN_TAIL_MASS
     )
     (base + result.term).sum().backward()
+    assert logits.grad is not None
     return logits.grad, result.correction
 
 
 def reference_gradient(
-    trainer_logits: torch.Tensor,
-    sampler_log_probs: torch.Tensor,
-    sampled: torch.Tensor,
-    advantages: torch.Tensor,
+    trainer_logits: Tensor,
+    sampler_log_probs: Tensor,
+    sampled: Tensor,
+    advantages: Tensor,
     weight: PolicyGradientWeight,
-) -> torch.Tensor:
+) -> Tensor:
     """``-A (f(r_y) s_y - sum_v q_v f(r_v) s_v)`` per row, over the whole vocabulary."""
     probabilities = torch.softmax(trainer_logits, dim=-1)
     sampler = sampler_log_probs.exp()
-    weights = importance_weight(probabilities / sampler, weight)
+    ratios = probabilities / sampler
+    weights = torch.ones_like(ratios)
+    if weight.kind == "truncated":
+        weights = ratios.clamp_max(weight.upper)
+    elif weight.kind == "masked":
+        weights = ratios * ((ratios > weight.lower) & (ratios < weight.upper))
     scores = torch.eye(VOCAB, dtype=torch.float64)[None, :, :] - probabilities[:, None, :]  # [R, v, logit]
     rows = torch.arange(trainer_logits.size(0))
     sampled_term = weights[rows, sampled][:, None] * scores[rows, sampled]
@@ -88,63 +99,7 @@ def reference_gradient(
     return -advantages[:, None] * (sampled_term - expected_term)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("weight", WEIGHTS, ids=lambda w: w.kind)
-def test_full_vocabulary_head_centers_the_weighted_score_exactly(weight: PolicyGradientWeight) -> None:
-    trainer_logits, sampler_log_probs = distributions(0)
-    rows = trainer_logits.size(0)
-    head_ids = torch.arange(VOCAB).expand(rows, VOCAB).contiguous()
-    sampled = torch.tensor([0, 3, 6, 2])
-    advantages = torch.tensor([1.0, -0.5, 2.0, 0.25], dtype=torch.float64)
-
-    gradient, _ = loss_with_term_gradient(trainer_logits, sampler_log_probs, head_ids, sampled, advantages, weight)
-
-    torch.testing.assert_close(
-        gradient, reference_gradient(trainer_logits, sampler_log_probs, sampled, advantages, weight)
-    )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("weight", WEIGHTS, ids=lambda w: w.kind)
-def test_constant_reward_has_zero_expected_update_under_the_exact_sampler(weight: PolicyGradientWeight) -> None:
-    # The drift the term removes: E_{y ~ q}[gradient] is zero for any sampler
-    # once the weighted score is centered, whatever the mismatch.
-    trainer_logits, sampler_log_probs = distributions(1, rows=1)
-    head_ids = torch.arange(VOCAB)[None, :]
-    expected = torch.zeros_like(trainer_logits)
-    for token in range(VOCAB):
-        gradient, _ = loss_with_term_gradient(
-            trainer_logits,
-            sampler_log_probs,
-            head_ids,
-            torch.tensor([token]),
-            torch.ones(1, dtype=torch.float64),
-            weight,
-        )
-        expected += sampler_log_probs[0, token].exp() * gradient
-    torch.testing.assert_close(expected, torch.zeros_like(expected), atol=1e-12, rtol=0)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("weight", WEIGHTS, ids=lambda w: w.kind)
-def test_matched_distributions_add_nothing(weight: PolicyGradientWeight) -> None:
-    trainer_logits, _ = distributions(2)
-    sampler_log_probs = torch.log_softmax(trainer_logits, dim=-1)
-    head_ids = torch.topk(sampler_log_probs, k=3, dim=-1).indices
-    sampled = head_ids[:, 0]
-    advantages = torch.ones(trainer_logits.size(0), dtype=torch.float64)
-
-    gradient, correction = loss_with_term_gradient(
-        trainer_logits, sampler_log_probs, head_ids, sampled, advantages, weight
-    )
-
-    torch.testing.assert_close(correction, torch.zeros_like(correction), atol=1e-12, rtol=0)
-    # Without a correction the gradient is the plain on-policy -A s_y.
-    scores = torch.eye(VOCAB, dtype=torch.float64)[sampled] - torch.softmax(trainer_logits, dim=-1)
-    torch.testing.assert_close(gradient, -scores)
-
-
-def proportional_tail_sampler(trainer_logits: torch.Tensor, head_ids: torch.Tensor, seed: int) -> torch.Tensor:
+def proportional_tail_sampler(trainer_logits: Tensor, head_ids: Tensor, seed: int) -> Tensor:
     """A sampler that differs from the trainer on the head and is ``rho p`` on the tail."""
     probabilities = torch.softmax(trainer_logits, dim=-1)
     generator = torch.Generator().manual_seed(seed)
@@ -156,81 +111,87 @@ def proportional_tail_sampler(trainer_logits: torch.Tensor, head_ids: torch.Tens
     return sampler.scatter(-1, head_ids, head_probabilities).log()
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("weight", WEIGHTS, ids=lambda w: w.kind)
-def test_top_k_head_is_exact_when_the_sampler_tail_is_proportional(weight: PolicyGradientWeight) -> None:
-    trainer_logits, _ = distributions(3)
-    head_ids = torch.tensor([[0, 1, 2], [4, 5, 6], [1, 3, 5], [6, 0, 2]])
-    sampler_log_probs = proportional_tail_sampler(trainer_logits, head_ids, seed=3)
-    # Sampled tokens inside and outside the head.
-    sampled = torch.tensor([0, 3, 6, 2])
-    advantages = torch.tensor([1.0, -1.0, 0.5, 2.0], dtype=torch.float64)
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(0, 2**20), st.integers(1, VOCAB - 1), st.integers(1, 12))
+@example(0, 3, 5)
+@example(1, 1, 5)
+@example(2, 3, 5)
+@example(3, 3, 5)
+def test_all_tokens_match_the_dense_weighted_score_and_cancel_in_expectation(seed, width, mismatch):
+    """Enumerate every possible sampled token, including tokens outside a partial head."""
+    trainer, sampler = distributions(seed, mismatch=mismatch / 10)
+    full = torch.arange(VOCAB).expand(len(trainer), -1)
+    matched = torch.log_softmax(trainer, -1)
+    head = matched.topk(width).indices
+    shifted = full.roll(seed, 1)[:, :width]
+    if seed == 3 and width == 3:
+        shifted = torch.tensor([[0, 1, 2], [4, 5, 6], [1, 3, 5], [6, 0, 2]])
+    proportional = proportional_tail_sampler(trainer, shifted, seed)
+    sampled = torch.arange(VOCAB).repeat(len(trainer))
+    advantages = torch.tensor([1.0, -0.5, 2.0, 0.25], dtype=torch.float64).repeat_interleave(VOCAB)
+    logits = trainer.repeat_interleave(VOCAB, 0)
+    for ids, distribution in ((full, sampler), (head, matched), (shifted, proportional)):
+        expanded = ids.repeat_interleave(VOCAB, 0)
+        q = distribution.repeat_interleave(VOCAB, 0)
+        for weight in WEIGHTS:
+            gradient, correction = loss_with_term_gradient(logits, q, expanded, sampled, advantages, weight)
+            torch.testing.assert_close(gradient, reference_gradient(logits, q, sampled, advantages, weight))
+            mean = (gradient.view(-1, VOCAB, VOCAB) * distribution.exp()[:, :, None]).sum(1)
+            torch.testing.assert_close(mean, torch.zeros_like(mean), atol=1e-12, rtol=0)
+            if distribution is matched:
+                torch.testing.assert_close(correction, torch.zeros_like(correction), atol=1e-12, rtol=0)
+                assert torch.allclose(
+                    gradient, -advantages[:, None] * (torch.eye(VOCAB)[sampled] - logits.softmax(-1))
+                )
+            # Mixing in a padded position cannot affect the trained rows or their gradients.
+            padded = trainer.clone().requires_grad_()
+            positions = torch.zeros_like(ids)
+            positions[1:] = ids[1:]
+            values = gather_log_probs_at_ids(padded, positions, None, 1, 0)
+            recorded = distribution.gather(-1, positions)
+            recorded[0] = PADDING_LOG_PROB
+            term = centering_term(values, recorded, torch.tensor([0.0, 1.0, 1.0, 1.0]), weight, MIN_TAIL_MASS)
+            term.term.sum().backward()
+            assert torch.isfinite(term.term).all() and torch.isfinite(padded.grad).all()
+            assert term.term[0] == 0 and not padded.grad[0].any()
+            torch.testing.assert_close(term.correction[1:], correction.reshape(-1, VOCAB)[1:, 0])
 
-    gradient, _ = loss_with_term_gradient(trainer_logits, sampler_log_probs, head_ids, sampled, advantages, weight)
 
-    torch.testing.assert_close(
-        gradient, reference_gradient(trainer_logits, sampler_log_probs, sampled, advantages, weight)
-    )
-
-
-@pytest.mark.unit
-def test_sao_loss_plus_its_declared_weight_centers_its_own_score() -> None:
-    # Imported here, because each spawned rank imports this module and the torch.compile decorator loads the compiler.
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.integers(0, 10000), st.integers(5, 45), st.integers(5, 45))
+@example(7, 20, 28)
+@example(11, 20, 28)
+def test_family_losses_center_their_own_gradients_for_varying_trust_regions(seed, left, right):
     from reef.train.slime_backend.objectives.sao.worker import compute_sao_loss
 
-    # SAO's surrogate masks the ratio to its trust region; the weight it
-    # declares must be that mask, so its loss plus the term is the paper's
-    # MIS + SC gradient with SAO's bounds.
-    weight = SaoAlgorithm().policy_gradient_weight(SimpleNamespace(eps_clip=0.2, eps_clip_high=0.28))
-    assert weight == PolicyGradientWeight("masked", lower=0.8, upper=1.28)
-    trainer_logits, sampler_log_probs = distributions(7, rows=6, mismatch=0.3)
-    rows = trainer_logits.size(0)
-    head_ids = torch.arange(VOCAB).expand(rows, VOCAB).contiguous()
-    sampled = torch.tensor([0, 1, 2, 3, 4, 5])
+    low, high = left / 100, right / 100
+    cap = 1 + low
+    sao = SaoAlgorithm().policy_gradient_weight(SimpleNamespace(eps_clip=low, eps_clip_high=high))
+    tis = ImportanceSamplingAlgorithm().policy_gradient_weight(SimpleNamespace(tis_clip=cap))
+    assert sao == PolicyGradientWeight("masked", lower=1 - low, upper=1 + high)
+    assert tis == PolicyGradientWeight("truncated", upper=cap)
+    sampled = torch.arange(6)
     advantages = torch.tensor([1.0, -1.0, 0.5, 2.0, -0.3, 1.5], dtype=torch.float64)
-    ratios = (torch.softmax(trainer_logits, -1) / sampler_log_probs.exp()).gather(-1, sampled[:, None])[:, 0]
-    assert bool(((ratios > 0.8) & (ratios < 1.28)).any()) and bool(((ratios <= 0.8) | (ratios >= 1.28)).any())
-
-    logits = trainer_logits.detach().clone().requires_grad_(True)
-    trainer_at = gather_log_probs_at_ids(logits, torch.cat([head_ids, sampled[:, None]], -1), None, 1, 0)
-    sampled_rollout = sampler_log_probs.gather(-1, sampled[:, None])[:, 0]
-    sao_losses, _ = compute_sao_loss(sampled_rollout - trainer_at[:, -1], trainer_at[:, -1], advantages, 0.2, 0.28)
-    result = centering_term(
-        trainer_at[:, :-1], torch.gather(sampler_log_probs, -1, head_ids), advantages, weight, MIN_TAIL_MASS
-    )
-    (sao_losses + result.term).sum().backward()
-
-    torch.testing.assert_close(
-        logits.grad, reference_gradient(trainer_logits, sampler_log_probs, sampled, advantages, weight)
-    )
-
-
-@pytest.mark.unit
-def test_importance_sampling_loss_plus_its_declared_weight_centers_its_own_score() -> None:
-    # The importance_sampling family truncates the ratio at --tis-clip; the weight it declares must be that
-    # truncation, so its loss plus the term is the paper's TIS + SC gradient with that cap.
-    weight = ImportanceSamplingAlgorithm().policy_gradient_weight(SimpleNamespace(tis_clip=1.2))
-    assert weight == PolicyGradientWeight("truncated", upper=1.2)
-    trainer_logits, sampler_log_probs = distributions(11, rows=6, mismatch=0.4)
-    rows = trainer_logits.size(0)
-    head_ids = torch.arange(VOCAB).expand(rows, VOCAB).contiguous()
-    sampled = torch.tensor([0, 1, 2, 3, 4, 5])
-    advantages = torch.tensor([1.0, -1.0, 0.5, 2.0, -0.3, 1.5], dtype=torch.float64)
-    ratios = (torch.softmax(trainer_logits, -1) / sampler_log_probs.exp()).gather(-1, sampled[:, None])[:, 0]
-    assert bool((ratios > 1.2).any()) and bool((ratios < 1.2).any())
-
-    logits = trainer_logits.detach().clone().requires_grad_(True)
-    trainer_at = gather_log_probs_at_ids(logits, torch.cat([head_ids, sampled[:, None]], -1), None, 1, 0)
-    sampled_rollout = sampler_log_probs.gather(-1, sampled[:, None])[:, 0]
-    losses, _ = truncated_importance_sampling(trainer_at[:, -1], sampled_rollout, advantages, 1.2)
-    result = centering_term(
-        trainer_at[:, :-1], torch.gather(sampler_log_probs, -1, head_ids), advantages, weight, MIN_TAIL_MASS
-    )
-    (losses + result.term).sum().backward()
-
-    torch.testing.assert_close(
-        logits.grad, reference_gradient(trainer_logits, sampler_log_probs, sampled, advantages, weight)
-    )
+    for weight, mismatch in ((sao, 0.3), (tis, 0.4)):
+        trainer, sampler = distributions(seed, rows=6, mismatch=mismatch)
+        logits = trainer.clone().requires_grad_()
+        ids = torch.arange(VOCAB).expand(6, -1)
+        values = gather_log_probs_at_ids(logits, torch.cat([ids, sampled[:, None]], -1), None, 1, 0)
+        current, recorded = values[:, -1], sampler.gather(-1, sampled[:, None])[:, 0]
+        ratio = (current.detach() - recorded).exp()
+        if weight == sao:
+            losses, _ = compute_sao_loss(recorded - current, current, advantages, low, high)
+            active = (ratio > 1 - low) & (ratio < 1 + high)
+        else:
+            losses, _ = truncated_importance_sampling(current, recorded, advantages, cap)
+            active = ratio < cap
+        if (seed, low, high) == (7 if weight == sao else 11, 0.2, 0.28):
+            assert active.any() and not active.all()
+        result = centering_term(values[:, :-1], sampler, advantages, weight, MIN_TAIL_MASS)
+        (losses + result.term).sum().backward()
+        torch.testing.assert_close(logits.grad, reference_gradient(trainer, sampler, sampled, advantages, weight))
 
 
 @pytest.mark.property
@@ -265,25 +226,6 @@ def test_nearly_empty_tails_are_clipped_and_counted() -> None:
     assert torch.isfinite(result.tail_ratio).all()
 
 
-@pytest.mark.unit
-def test_padded_positions_stay_finite() -> None:
-    # The bridge's placeholder head for an untrained position: probability zero everywhere.
-    trainer_logits, _ = distributions(6, rows=1)
-    logits = trainer_logits.clone().requires_grad_(True)
-    trainer_at = gather_log_probs_at_ids(logits, torch.zeros(1, 3, dtype=torch.long), None, 1, 0)
-    for weight in WEIGHTS:
-        result = centering_term(
-            trainer_at,
-            torch.full((1, 3), PADDING_LOG_PROB, dtype=torch.float32),
-            torch.zeros(1, dtype=torch.float64),
-            weight,
-            MIN_TAIL_MASS,
-        )
-        assert torch.isfinite(result.term).all()
-        (result.term * 0).sum().backward(retain_graph=True)
-        assert torch.isfinite(logits.grad).all()
-
-
 def sharded_worker(rank: int, world: int, rendezvous: str) -> None:
     """One tensor-parallel rank: the gradient on its vocab shard must be the dense gradient's slice."""
     import torch.distributed as dist
@@ -296,35 +238,51 @@ def sharded_worker(rank: int, world: int, rendezvous: str) -> None:
         sampler_log_probs = torch.log_softmax(
             trainer_logits + torch.randn(3, vocab, generator=generator, dtype=torch.float64), dim=-1
         )
-        head_ids = torch.topk(sampler_log_probs, k=5, dim=-1).indices
-        advantages = torch.tensor([1.0, -2.0, 0.5], dtype=torch.float64)
-        weight = PolicyGradientWeight("truncated", upper=2.0)
-        shard = slice(rank * vocab // world, (rank + 1) * vocab // world)
+        gradients = []
+        for k, weight in product((1, 5, 24), (*WEIGHTS, PolicyGradientWeight("truncated", upper=2.0))):
+            head_ids = torch.topk(sampler_log_probs, k=k, dim=-1).indices
+            advantages = torch.tensor([1.0, -2.0, 0.5], dtype=torch.float64)
+            shard = slice(rank * vocab // world, (rank + 1) * vocab // world)
 
-        def _term(logits: torch.Tensor, group: object, tp_world: int, tp_rank: int) -> torch.Tensor:
-            trainer_at = gather_log_probs_at_ids(logits, head_ids, group, tp_world, tp_rank)
-            return centering_term(
-                trainer_at, torch.gather(sampler_log_probs, -1, head_ids), advantages, weight, MIN_TAIL_MASS
+            dense = trainer_logits.clone().requires_grad_(True)
+            dense_term = centering_term(
+                torch.log_softmax(dense, -1).gather(-1, head_ids),
+                sampler_log_probs.gather(-1, head_ids),
+                advantages,
+                weight,
+                MIN_TAIL_MASS,
             ).term
-
-        dense = trainer_logits.clone().requires_grad_(True)
-        dense_term = _term(dense, None, 1, 0)
-        dense_term.sum().backward()
-        local = trainer_logits[:, shard].clone().requires_grad_(True)
-        local_term = _term(local, dist.group.WORLD, world, rank)
-        local_term.sum().backward()
-        assert torch.allclose(local_term, dense_term.detach(), atol=1e-9), (rank, local_term, dense_term)
-        assert torch.allclose(local.grad, dense.grad[:, shard], atol=1e-9), (rank, local.grad, dense.grad[:, shard])
+            dense_term.sum().backward()
+            local = trainer_logits[:, shard].clone().requires_grad_(True)
+            at_ids = gather_log_probs_at_ids(local, head_ids, dist.group.WORLD, world, rank)
+            local_term = centering_term(
+                at_ids, sampler_log_probs.gather(-1, head_ids), advantages, weight, MIN_TAIL_MASS
+            ).term
+            local_term.sum().backward()
+            assert torch.allclose(local_term, dense_term.detach(), atol=1e-9), (rank, local_term, dense_term)
+            assert torch.allclose(local.grad, dense.grad[:, shard], atol=1e-9), (
+                rank,
+                local.grad,
+                dense.grad[:, shard],
+            )
+            gradients.append(local.grad)
+        torch.save(torch.stack(gradients), f"{rendezvous}.{rank}")
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.unit
-def test_sharded_term_matches_the_dense_computation_across_vocab_shards(tmp_path) -> None:
+@pytest.mark.integration
+def test_sharded_centering_matches_dense_autograd_for_each_weight_and_support(tmp_path) -> None:
     import torch.multiprocessing as multiprocessing
 
     # The ranks meet through a file, not a reserved TCP port that another process could take first.
     multiprocessing.spawn(sharded_worker, args=(2, str(tmp_path / "rendezvous")), nprocs=2, join=True)
+
+    gradients = torch.cat(
+        [torch.load(tmp_path / f"rendezvous.{rank}", weights_only=True) for rank in range(2)], dim=-1
+    )
+    assert gradients.shape == (12, 3, 24)
+    torch.testing.assert_close(gradients.sum(-1), torch.zeros_like(gradients[:, :, 0]), atol=1e-12, rtol=0)
 
 
 def test_float32_inputs_track_the_float64_term_when_the_head_covers_nearly_everything() -> None:
@@ -342,7 +300,7 @@ def test_float32_inputs_track_the_float64_term_when_the_head_covers_nearly_every
     advantages = torch.tensor([0.2, -0.5, 0.1, -0.2])
     weight = PolicyGradientWeight("truncated", upper=2.0)
 
-    def run(dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    def run(dtype: torch_dtype) -> tuple[Tensor, Tensor]:
         inputs = trainer.to(dtype).detach().requires_grad_()
         term = centering_term(inputs, sampler.to(dtype), advantages.to(dtype), weight, 1e-6).term
         (gradient,) = torch.autograd.grad(term.sum(), inputs)
@@ -364,34 +322,41 @@ def test_float32_inputs_track_the_float64_term_when_the_head_covers_nearly_every
     assert (narrow_gradient - wide_gradient).norm() / wide_gradient.norm() < 1e-6
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("width", [1, 2, 8])
-@pytest.mark.parametrize("weight", WEIGHTS)
-def test_score_centering_preserves_small_tails_above_the_configured_floor(width, weight):
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(1, 16), st.integers(56, 80), st.integers(0, 15))
+@example(1, 60, 0)
+@example(2, 60, 0)
+@example(8, 60, 7)
+def test_small_tail_ratios_and_gradients_are_invariant_to_the_head_order(width, power, offset):
     """The floor applies to the unobserved mass, after accounting for every runner-up."""
     import math
 
-    settings = ScoreCentering(top_k=width, min_tail_mass=2.0**-90)
+    settings = ScoreCentering(top_k=width, min_tail_mass=2.0**-100)
     # exp(-x) rounds to one in float64 for these x. The input log probabilities still distinguish the tails.
     trainer = torch.full((2, width), -1000.0)
     sampler = trainer.clone()
-    trainer[:, 0] = torch.tensor([-(2.0**-60), -(2.0**-72)])
+    trainer[:, 0] = torch.tensor([-(2.0**-power), -(2.0 ** -(power + 12))])
     sampler[:, 0] = trainer[:, 0] * 2
     if width > 1:
-        trainer[:, -1] = sampler[:, -1] = torch.tensor([-62.0, -74.0]) * math.log(2)
+        trainer[:, -1] = sampler[:, -1] = torch.tensor([-power - 2.0, -power - 14.0]) * math.log(2)
     if width > 2:
         trainer, sampler = trainer.flip(1), sampler.flip(1)
+    trainer, sampler = trainer.roll(offset, 1), sampler.roll(offset, 1)
     trainer.requires_grad_()
-    result = centering_term(trainer, sampler, torch.ones(2), weight, settings.min_tail_mass)
 
     def tail(row):
         values = sorted(row, reverse=True)
         return -math.expm1(values[0]) - math.fsum(map(math.exp, values[1:]))
 
     rho = torch.tensor([tail(q) / tail(p) for q, p in zip(sampler.tolist(), trainer.tolist(), strict=True)])
-    torch.testing.assert_close(result.tail_ratio, rho)
-    assert not result.tail_clipped.any()
-    expected = sampler.exp() * importance_weight((trainer.detach() - sampler).exp(), weight)
-    expected -= (rho * importance_weight(1 / rho, weight))[:, None] * trainer.detach().exp()
-    result.term.sum().backward()
-    torch.testing.assert_close(trainer.grad, expected)
+    for weight in WEIGHTS:
+        trainer.grad = None
+        result = centering_term(trainer, sampler, torch.ones(2), weight, settings.min_tail_mass)
+
+        torch.testing.assert_close(result.tail_ratio, rho)
+        assert not result.tail_clipped.any()
+        expected = sampler.exp() * importance_weight((trainer.detach() - sampler).exp(), weight)
+        expected -= (rho * importance_weight(1 / rho, weight))[:, None] * trainer.detach().exp()
+        result.term.sum().backward()
+        torch.testing.assert_close(trainer.grad, expected)

@@ -8,8 +8,6 @@ from collections.abc import Mapping
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.grouped_pg import PgAlgorithm
-from tests.support.objectives import SLIME_ALGORITHMS
 
 from reef.core.plugins import PluginConfigError, class_reference
 from reef.protocol.training.job_data import JobData
@@ -32,6 +30,8 @@ from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
+from tests.support.grouped_pg import PgAlgorithm
+from tests.support.objectives import SLIME_ALGORITHMS
 
 
 class ExampleObjective(SftAlgorithm):
@@ -213,15 +213,28 @@ def test_a_built_in_objective_resolves_in_a_process_without_torch_ray_and_slime(
     )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.sampled_from(["sdft", "sdpo", "opd", "opsd", "openclawrl"]), st.integers(1, 12))
 @example("opsd", 2)
 @example("openclawrl", 1)
-def test_scores_are_refreshed_between_external_optimizer_steps(objective, count):
+def test_scheduled_optimizer_groups_require_fresh_scores_even_after_reloading_an_objective(objective, count):
+    from reef.train.step_scheduling import plan_rollout_steps
+
     algorithm = resolve_objective(objective)
+    identifiers = [i for i in range(2 * count) for _ in range(2)]
+    plan = plan_rollout_steps(identifiers, StepScheduling(), step_size=2)
+    assert len(plan.step_groups) == count
+    family = resolve_loss_family(loss_family_reference(algorithm))
+    assert family.single_step_rollout
+    for step in plan.step_groups:
+        algorithm.validate_rollout_steps(1)
+        family.validate_rollout_steps(1)
+        assert len(step) == 2
     if count == 1:
         algorithm.validate_rollout_steps(count)
     else:
-        with pytest.raises(ValueError, match="one optimizer step"):
-            algorithm.validate_rollout_steps(count)
+        for selected in (algorithm, family):
+            with pytest.raises(ValueError, match=f"one optimizer step per rollout, got {count}"):
+                selected.validate_rollout_steps(len(plan.step_groups))
+            selected.validate_rollout_steps(1)
     resolve_objective("sft").validate_rollout_steps(count)

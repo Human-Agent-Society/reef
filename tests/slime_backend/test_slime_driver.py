@@ -32,24 +32,6 @@ from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.support.coordination import memory_coordination
-from tests.support.grouped_pg import PgAlgorithm
-from tests.support.job_data import job_data_ref
-from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.polling import wait_until
-from tests.support.slime_component import finished, install_slime_parser_stubs
-from tests.support.slime_driver import (
-    HELD_RAY,
-    REUSABLE_DRIVER,
-    SETTINGS,
-    ScriptedComponent,
-    new_service,
-    ran,
-    sft_job,
-    stub_slime_parser,
-)
-from tests.support.slime_stack import batch_for, parameters, worker_args
-
 from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -121,6 +103,23 @@ from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.task_rollouts import TooManyRolloutsFailedError
+from tests.support.coordination import memory_coordination
+from tests.support.grouped_pg import PgAlgorithm
+from tests.support.job_data import job_data_ref
+from tests.support.objectives import SLIME_ALGORITHMS
+from tests.support.polling import wait_until
+from tests.support.slime_component import finished, install_slime_parser_stubs
+from tests.support.slime_driver import (
+    HELD_RAY,
+    REUSABLE_DRIVER,
+    SETTINGS,
+    ScriptedComponent,
+    new_service,
+    ran,
+    sft_job,
+    stub_slime_parser,
+)
+from tests.support.slime_stack import batch_for, parameters, worker_args
 
 #: A driver that records one checkpoint of rollout 0 and the job's metrics, as ``SlimeJobRunner`` does, in the save
 #: root of the last ``--save-hf`` and ``--save`` of its arguments, as Slime's parser takes them. A relative path is
@@ -2957,8 +2956,15 @@ def test_both_roles_must_save_their_optimizer_state_as_the_deployment_does(role_
         # A fresh optimizer always requires new workers. Restoring one also requires a saved optimizer.
         for load, resumable in ((None, True), (False, False), (True, not weights_only)):
             job = replace(sft_job(component), parameters={**parameters("sao"), "load_optimizer_state": load})
-            component.write_driver_files(job, component.job_directory(job.job_id), component.prepare_driver_files(job))
+            directory = component.job_directory(job.job_id)
+            files = component.prepare_driver_files(job)
+            # Change the deployment between preparation and publication. Only a new attempt should see it.
+            write_actor_overrides(role_config, {"no_save_optim": not weights_only if consistent else weights_only})
+            component.write_driver_files(job, directory, files)
             assert component.can_keep_workers(job) is (consistent and resumable), (actor, critic, load)
+            component.write_driver_files(job, directory, component.prepare_driver_files(job))
+            assert component.can_keep_workers(job) is (not consistent and resumable), (actor, critic, load)
+            role_config.write_text(yaml.safe_dump({"megatron": roles}))
 
 
 class ProvidedCriticAlgorithm(PgAlgorithm):

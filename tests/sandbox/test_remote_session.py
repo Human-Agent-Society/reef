@@ -17,12 +17,12 @@ from unittest.mock import patch
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.local_session import LocalSession
 
 from reef.execution.sandbox import remote
 from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.remote import LoopbackPort, RelayDestination, RemoteExecutor, TunnelPump
+from tests.support.local_session import LocalSession
 
 pytestmark = pytest.mark.unit
 

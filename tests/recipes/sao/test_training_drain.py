@@ -16,6 +16,7 @@ import pytest
 from aiohttp import web
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+
 from tests.support.served_app import Served
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes/sao/examples/imo_answerbench"
@@ -200,24 +201,28 @@ def test_an_engine_loading_answer_resets_even_a_nearly_exhausted_silence_budget(
 
 
 @pytest.mark.property
-@pytest.mark.parametrize("gap", [180, 181])
-def test_a_gap_longer_than_three_minutes_resets_the_silence(monkeypatch, gap: int) -> None:
-    clock = [0.0]
-    waited = progress(
-        monkeypatch,
-        {"artifacts": [artifacts("created"), *[None] * 8, artifacts("trained", "created")]},
-        timeout_s=5000,
-        clock=clock,
-    )
-    # Seven failed reads span 1080s. The eighth reaches the 1200s silence limit unless a trial interrupted polling.
-    for interval in [180] * 6 + [gap]:
-        assert waited.check() == 0
-        clock[0] += interval
-    if gap == 180:
-        with pytest.raises(RuntimeError, match="no full answer"):
+@settings(max_examples=24, deadline=None)
+@example(gap=180)
+@example(gap=181)
+@given(gap=st.integers(120, 900))
+def test_a_gap_longer_than_three_minutes_resets_the_silence(gap: int) -> None:
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        clock = [0.0]
+        waited = progress(
+            monkeypatch,
+            {"artifacts": [artifacts("created"), *[None] * 8, artifacts("trained", "created")]},
+            timeout_s=5000,
+            clock=clock,
+        )
+        # Seven failed reads span 1080s. The eighth reaches the 1200s silence limit unless a trial interrupted polling.
+        for interval in [180] * 6 + [gap]:
+            assert waited.check() == 0
+            clock[0] += interval
+        if gap <= 180:
+            with pytest.raises(RuntimeError, match="no full answer"):
+                waited.wait(1)
+        else:
             waited.wait(1)
-    else:
-        waited.wait(1)
 
 
 @pytest.mark.integration
@@ -312,7 +317,7 @@ def test_progress_counts_training_that_served_since_start(kinds: list[str], prio
     before = artifacts(*history)
     after = artifacts(*["waits"] * pending, "trained", *kinds, *history)
     active = f"a{pending}"
-    statuses = [ready("a0"), ready(active, "loading"), ready(f"a{pending+1}"), ready(active)]
+    statuses = [ready("a0"), ready(active, "loading"), ready(f"a{pending + 1}"), ready(active)]
     added = 1 + kinds.count("trained")
     with pytest.MonkeyPatch.context() as patch, redirect_stdout(StringIO()) as output:
         driver = progress(patch, {"artifacts": [before, after], "inference/status": statuses})

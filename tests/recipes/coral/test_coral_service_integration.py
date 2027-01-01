@@ -19,8 +19,6 @@ import pytest
 reef_service = pytest.importorskip("reef.control.api.app", reason="requires a reef checkout")
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.inference import wait_for_inference
 
 from recipes.beta.coral.examples.adapter.journal import CallJournal
 from recipes.beta.coral.examples.adapter.middleware import ReefGatewayMiddleware
@@ -31,6 +29,8 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import InferenceProxyRuntime
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.inference import wait_for_inference
 
 
 class _EchoBackend(InferenceHandler):
@@ -94,8 +94,8 @@ async def _post_through(mw, scope, body: bytes):
     return status, payload
 
 
-@pytest.mark.unit
-def test_full_loop_against_real_reef_service(tmp_path):
+@pytest.mark.integration
+def test_journal_reopen_and_conflicting_reports_preserve_the_first_receipt(tmp_path):
     # The runtime's engine has an HTTP address, so the scenario has a served model; the stub answers for it.
     dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
@@ -162,6 +162,23 @@ def test_full_loop_against_real_reef_service(tmp_path):
                 "/reef/report", json=conflicting, headers={"x-reef-scenario": "coral-demo"}
             )
             assert conflict.status == 409
+            await conflict.read()
+            reopened = CallJournal(tmp_path / "calls.jsonl")
+            assert list(reopened.records()) == [record]
+            replay = await reef_client.post(
+                "/reef/report", json=report.payload(), headers={"x-reef-scenario": "coral-demo"}
+            )
+            assert replay.status == 200
+            assert (await replay.json())["agent_record_id"] == echoed
+
+            from dataclasses import replace
+
+            next_report = replace(report, commit_hash="commit-b", score=0.1)
+            accepted = await reef_client.post(
+                "/reef/report", json=next_report.payload(), headers={"x-reef-scenario": "coral-demo"}
+            )
+            assert accepted.status == 200
+            assert (await accepted.json())["agent_record_id"] != echoed
         finally:
             await reef_client.close()
 

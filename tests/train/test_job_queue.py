@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -17,13 +18,6 @@ from unittest.mock import Mock
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_backend_plugin import TestArtifactBackend
-from tests.support.coordination import memory_coordination
-from tests.support.git_lfs import fake_git_lfs
-from tests.support.job_data import job_data_ref
-from tests.support.polling import wait_for_value
-from tests.support.training_deployment import LocalFacts
-from tests.support.trajectories import policy_trajectory
 
 from reef.artifact.artifact import Artifact, ArtifactError, ArtifactPublicationError
 from reef.artifact.backend import ArtifactBackend, StoredFiles
@@ -40,14 +34,29 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
 from reef.core.snapshot import RootSource, SnapshotRef
-from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.training_jobs import JobStatus, SavedCheckpoint, TrainingAttempt
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
-from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
+from reef.core.work.jobs import (
+    CheckPayload,
+    JobCheckPayload,
+    JobPayload,
+    JobRequestSummary,
+    JobResult,
+    StoredCheckpoint,
+)
 from reef.core.work.queue import FINAL_STATES, NewWork, WorkItem
-from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
+from reef.core.work.training import (
+    CHECKS_QUEUE,
+    JOBS_QUEUE,
+    RECORD_UPLOADS_KEY,
+    STORED_CONTENT_KEY,
+    ExperimentRun,
+    job_kind,
+    job_records_content,
+)
 from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR, TRAINING_REQUESTS_QUEUE, request_work
-from reef.execution.workers import ItemDeferredError
+from reef.execution.workers import ItemDeferredError, ItemFailedError
 from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
@@ -56,8 +65,10 @@ from reef.storage.data import store as data_module
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
-from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
+from reef.train.component import JobCheckPendingError, RecoverableTrainingComponent, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
@@ -70,12 +81,18 @@ from reef.train.service.job_queue import (
     cancel_scenario_jobs,
     checkpoint_content,
     job_json,
-    job_records_content,
     resolved_job,
     scenario_jobs,
     unended_jobs,
 )
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
+from tests.support.artifact_backend_plugin import TestArtifactBackend
+from tests.support.coordination import memory_coordination
+from tests.support.git_lfs import fake_git_lfs
+from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_for_value, wait_until
+from tests.support.training_deployment import LocalFacts
+from tests.support.trajectories import policy_trajectory
 
 __all__ = ["fake_git_lfs"]
 
@@ -217,6 +234,69 @@ def worked(tmp_path):
     yield queue, component, worker
     checks.stop()
     worker.stop()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("order", list(permutations((2, 4, 8))))
+@pytest.mark.parametrize("terminal", ["running", "finished", "failed"])
+@pytest.mark.parametrize("branch", [None, "branch"])
+def test_each_checkpoint_is_committed_once_across_late_arrivals_replays_and_restarts(order, terminal, branch):
+    queue = memory_coordination(lease_seconds=60).work_queue
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    claim = queue.take(JOBS_QUEUE, "worker", [job_kind("steps")])
+    view = JobQueueComponent(StepFacts(), queue)
+    state = JobLoopState("base", (RunningJob("j1", "origin", train_from=branch),))
+    entries = []
+    published = []
+    for number, step in enumerate(order):
+        saved = SavedCheckpoint(step, f"path-{step}", None, {"loss": step}, frozenset({f"p{step}"}), f"stored-{step}")
+        entries.append(StoredCheckpoint(saved).to_json())
+        queue.append_progress(JOBS_QUEUE, "j1", "worker", entries[-1], number=number, claim=claim)
+        if number == 2:
+            # An identical replay and the terminal outcome can both arrive before control next polls.
+            entries.append(entries[-1])
+            queue.append_progress(JOBS_QUEUE, "j1", "worker", entries[-1], number=3, claim=claim)
+            if terminal == "finished":
+                queue.finish(JOBS_QUEUE, "j1", "worker", JobResult().to_json(), claim=claim)
+            if terminal == "failed":
+                queue.fail(JOBS_QUEUE, "j1", "worker", "failure", retryable=False, claim=claim)
+        item = queue.read(JOBS_QUEUE, "j1")
+        assert list(item.progress) == entries
+        expected = sorted(entries[: number + 1], key=lambda row: row["step"])
+        assert job_json(item)["checkpoints"] == expected
+        assert [StoredCheckpoint(c).to_json() for c in view.status("j1").checkpoints] == expected
+        with closing(JobLoop(view, scenario="s")) as loop:
+            publication = loop.poll(state, late_parent=lambda job_id, step: "earlier").result
+        assert publication.artifact.content == saved.content
+        assert publication.metrics["training_job"]["step"] == publication.metrics["loss"] == step
+        late = step < max([*published, step]) and branch is None
+        assert publication.isolated == late
+        assert publication.train_from == ("earlier" if late else branch)
+        published.append(step)
+        state = JobLoopState.from_dict(publication.state)
+        assert state.jobs[0].checkpoint_steps == tuple(sorted(published))
+        assert state.start == ("base" if branch else f"path-{max(published)}")
+        with closing(JobLoop(view, scenario="s")) as loop:
+            if number == 2 and terminal != "running":
+                state = JobLoopState.from_dict(loop.poll(state).result.state)
+                assert not state.jobs and state.finished_jobs == 1 and state.last_job.event == terminal
+            assert loop.poll(state) is None
+
+
+@pytest.mark.integration
+def test_conflicting_checkpoint_replay_fails_that_job_without_hiding_the_original():
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        queue.append(queued_step())
+        claim = queue.take(JOBS_QUEUE, "worker", [job_kind("steps")])
+        saved = SavedCheckpoint(1, "path", None, content="stored")
+        for number, checkpoint in enumerate((saved, replace(saved, content="other"))):
+            queue.append_progress(
+                JOBS_QUEUE, "j1", "worker", StoredCheckpoint(checkpoint).to_json(), number=number, claim=claim
+            )
+        status = JobQueueComponent(StepFacts(), queue).status("j1")
+        assert status.state == "failed" and "conflicting saved checkpoints" in status.error
+        assert job_json(queue.read(JOBS_QUEUE, "j1"))["checkpoints"] == [StoredCheckpoint(saved).to_json()]
 
 
 @pytest.mark.integration
@@ -465,7 +545,7 @@ def test_remote_artifact_checks_after_reconnect_leave_the_timeout_final(tmp_path
 
 @pytest.mark.integration
 @pytest.mark.parametrize("recreate", [False, True], ids=["lease-expiry", "reused-id"])
-@pytest.mark.parametrize("paused", ["step-1", "step-2", "records"])
+@pytest.mark.parametrize("paused", ["step-1", "step-2", "records", "before-records"])
 def test_a_stale_upload_cannot_overwrite_the_winners_checkpoints_or_records(tmp_path, monkeypatch, paused, recreate):
     queue = memory_coordination(lease_seconds=30).work_queue
     backends = registered_backends(tmp_path / "artifacts")
@@ -480,16 +560,22 @@ def test_a_stale_upload_cannot_overwrite_the_winners_checkpoints_or_records(tmp_
     paused_content = None
 
     def store_content(name, directory):
-        store(name, directory)
         nonlocal paused_content
-
-        target = "step-1" if paused == "records" else paused
-        if (name == job_records_content("j1")) == (
-            paused == "records"
-        ) and directory == tmp_path / "first" / "j1" / target:
+        records = name.endswith(":claimed-records")
+        target = "step-1" if paused.endswith("records") else paused
+        pause = records == paused.endswith("records") and directory == tmp_path / "first" / "j1" / target
+        if records:
+            (directory / "worker.txt").write_text(directory.relative_to(tmp_path).parts[0])
+        # Pause on either side of the actual store. A check after a shared write cannot undo an overwrite.
+        before = paused == "before-records"
+        if not before:
+            store(name, directory)
+        if pause:
             paused_content = name
             first_stored.set()
             assert resume_first.wait(WAIT_SECONDS)
+        if before:
+            store(name, directory)
 
     monkeypatch.setattr(backend.contents, "store", store_content)
     first = TrainingJobWorker(
@@ -539,10 +625,137 @@ def test_a_stale_upload_cannot_overwrite_the_winners_checkpoints_or_records(tmp_
         expected_parent=backend.current(),
     )
     assert (backend.materialize(snapshot).local_path / "weights.txt").read_text() == "step 1"
-    assert (backend.contents.materialize(job_records_content("j1")) / "weights.txt").read_text() == "step 1"
-    if paused != "records":
-        with pytest.raises(ArtifactError):
-            backend.contents.materialize(paused_content)
+    assert (
+        backend.contents.materialize(queue.retained_job_records("s", "j1")) / "weights.txt"
+    ).read_text() == "step 1"
+    selected = queue.retained_job_records("s", "j1")
+    assert selected != paused_content
+    with pytest.raises(ArtifactError):
+        backend.contents.materialize(paused_content)
+    deadline = time.time() + 1
+    assert discard_ended_content(queue, backends, ended_before=deadline, give_up_before=0.0) == ()
+    assert queue.maintenance.delete_final(finished_before=deadline) == 1
+    assert queue.retained_job_records("s", "j1") == selected
+    assert (backend.contents.materialize(selected) / "worker.txt").read_text() == "replacement"
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(
+    previous=st.lists(
+        st.tuples(st.sampled_from(["uploading", "stored", "absent"]), st.booleans()), min_size=1, max_size=4
+    ),
+    present=st.booleans(),
+    failed=st.booleans(),
+)
+@example(previous=[("stored", True), ("uploading", False)], present=True, failed=False)
+@example(previous=[("absent", False), ("stored", True)], present=False, failed=True)
+def test_only_the_terminal_claim_selects_records_after_retries_and_takeovers(previous, present, failed):
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        queue.max_attempts[JOBS_QUEUE] = len(previous) + 1
+        original = queue.append(queued_step())
+        uploads = {}
+        lost = []
+        for state, expires in [*previous, ("stored" if present else "absent", False)]:
+            claim = queue.take(JOBS_QUEUE, "worker", [original.kind])
+            key = str(claim.attempt_count)
+            for phase in ["uploading", "stored"] if state == "stored" else [state]:
+                uploads[key] = phase
+                queue.write_metadata(JOBS_QUEUE, "j1", RECORD_UPLOADS_KEY, dict(uploads), lease=claim)
+            if len(lost) == len(previous):
+                break
+            lost.append(claim)
+            if expires:
+                assert queue.maintenance.requeue_expired(now=queue.current_time() + 600)
+            else:
+                assert not queue.fail(JOBS_QUEUE, "j1", "worker", "retry", retryable=True, claim=claim).final
+            assert queue.retained_job_records("s", "j1") == job_records_content("j1")
+        for old in reversed(lost):
+            with pytest.raises(WorkLeaseLostError):
+                queue.finish(JOBS_QUEUE, "j1", "worker", {}, claim=old)
+        if failed:
+            assert queue.fail(JOBS_QUEUE, "j1", "worker", "failed", retryable=True, claim=claim).final
+        else:
+            queue.finish(JOBS_QUEUE, "j1", "worker", {}, claim=claim)
+        assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
+        expected = job_records_content("j1", created_sequence=original.created_sequence, attempt=len(previous) + 1)
+        assert queue.retained_job_records("s", "j1") == (expected if present else None)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("error", [ItemFailedError("records skipped"), OSError("provider unavailable")])
+def test_a_job_failing_before_record_collection_never_serves_an_older_jobs_files(tmp_path, error):
+    with isolated_worker() as (queue, component, worker, patch):
+        (tmp_path / "reason.txt").write_text("previous job")
+        worker.backends("s").contents.store(job_records_content("j1"), tmp_path)
+        queue.max_attempts[JOBS_QUEUE] = 1
+        queue.append(queued_step())
+        with patch.context() as outage:
+
+            def fail_before_collection(job):
+                # An outage can prevent a read while the queue still accepts failure writes.
+                outage.setattr(queue, "read", Mock(side_effect=OSError("no answer to read")))
+                raise error
+
+            outage.setattr(component, "submit", fail_before_collection)
+            outage.setattr(component, "job_records", Mock(side_effect=AssertionError("run may still be active")))
+            assert worker.run_once()
+        item = queue.read(JOBS_QUEUE, "j1")
+        assert item.state == "failed" and str(error) in item.error
+        assert queue.retained_job_records("s", "j1") is None
+        assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
+        assert queue.retained_job_records("s", "j1") is None
+
+
+@pytest.mark.integration
+def test_a_sweep_retries_interrupted_record_uploads_without_discarding_the_winner(tmp_path, monkeypatch):
+    queue = memory_coordination(lease_seconds=30).work_queue
+    backends = registered_backends(tmp_path / "artifacts")
+    contents = backends("s").contents
+    original = queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    first = queue.take(JOBS_QUEUE, "worker", [original.kind])
+    stale = job_records_content("j1", created_sequence=original.created_sequence, attempt=1)
+    queue.write_metadata(JOBS_QUEUE, "j1", RECORD_UPLOADS_KEY, {"1": "uploading"}, lease=first)
+    files = tmp_path / "stale"
+    files.mkdir()
+    contents.store(stale, files)
+    # The first worker dies between the store and its acknowledgement.
+    assert queue.maintenance.requeue_expired(now=time.time() + 60)
+    worker = TrainingJobWorker(
+        StepComponent(tmp_path / "jobs"),
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
+        backends,
+        checks=ACCEPT_ALL,
+        worker_id="worker",
+    )
+    try:
+        assert worker.run_once()
+    finally:
+        worker.stop()
+    selected = queue.retained_job_records("s", "j1")
+    assert selected and selected != stale
+    # Never discard the winner even when checkpoint metadata also names it.
+    checkpoints = queue.read(JOBS_QUEUE, "j1").metadata[STORED_CONTENT_KEY]
+    queue.write_metadata(JOBS_QUEUE, "j1", STORED_CONTENT_KEY, [*checkpoints, selected])
+    discarded = []
+    discard = contents.discard
+
+    def fail_once(name):
+        discarded.append(name)
+        if name == stale and discarded.count(name) == 1:
+            raise OSError("storage unavailable")
+        discard(name)
+
+    monkeypatch.setattr(contents, "discard", fail_once)
+    deadline = time.time() + 1
+    assert discard_ended_content(queue, backends, ended_before=deadline, give_up_before=0) == ("j1",)
+    assert discard_ended_content(queue, backends, ended_before=deadline, give_up_before=0) == ()
+    assert discarded.count(stale) == 2 and selected not in discarded
+    with pytest.raises(ArtifactError):
+        contents.materialize(stale)
+    assert (contents.materialize(selected) / "weights.txt").read_text() == "step 1"
 
 
 @pytest.mark.integration
@@ -598,7 +811,7 @@ def test_resume_a_legacy_checkpoint_publish_then_sweep_only_uncommitted_files(tm
     with pytest.raises(ArtifactError):
         backend.contents.materialize(second_entry["content"])
     assert (backend.materialize(snapshot).local_path / "weights.txt").read_text() == "legacy step 1"
-    assert backend.contents.materialize(job_records_content("j1")).is_dir()
+    assert backend.contents.materialize(queue.retained_job_records("s", "j1")).is_dir()
     worker.stop()
 
 
@@ -613,6 +826,353 @@ class RefuseSecondStep(ComponentChecks):
         self.seen.append((scenario, component))
         if (directory / "weights.txt").read_text() == "step 2":
             raise ValueError("the weights of step 2 are refused")
+
+
+class ExternalSteps(StepComponent, RecoverableTrainingComponent):
+    """An external backend whose run and stop markers survive process replacement."""
+
+    provider_lock = threading.Lock()
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root / "jobs")
+        self.marker = root / "running"
+        self.latest = root / "latest"
+        self.submitting = threading.Event()
+        self.release = threading.Event()
+        self.calls: list[TrainingAttempt] = []
+        self.reply = True
+
+    def fence(self, attempt: TrainingAttempt) -> Path:
+        return self.marker.with_name(f"stopped-{attempt.job_id}-{attempt.created_sequence}-{attempt.attempt_count}")
+
+    def submit_attempt(self, job: TrainingJob, attempt: TrainingAttempt) -> None:
+        self.submitting.set()
+        assert self.release.wait(WAIT_SECONDS)
+        with self.provider_lock:
+            identity = (attempt.created_sequence, attempt.attempt_count)
+            if self.fence(attempt).exists():
+                return
+            if self.latest.exists() and identity < tuple(map(int, self.latest.read_text().split())):
+                return
+            self.latest.write_text(f"{attempt.created_sequence} {attempt.attempt_count}")
+            self.marker.write_text(repr(attempt))
+
+    def status(self, job_id: str) -> JobStatus:
+        return JobStatus(job_id, "running", ())
+
+    def stop_attempt(self, attempt: TrainingAttempt) -> bool:
+        self.calls.append(attempt)
+        if not self.reply:
+            return False
+        with self.provider_lock:
+            self.fence(attempt).touch()
+            for marker in self.marker.parent.glob("running*"):
+                if marker.read_text() == repr(attempt):
+                    marker.unlink()
+        return True
+
+    def cancel(self, job_id: str) -> None:
+        raise AssertionError("a stop must name the attempt")
+
+
+def external_worker(root, component, queue, backends):
+    return TrainingJobWorker(
+        component,
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(root / "tasks")),
+        backends,
+        checks=ACCEPT_ALL,
+        worker_id="training",
+        poll_seconds=0.01,
+    )
+
+
+@pytest.mark.unit
+def test_external_stop_precedes_delayed_submission(tmp_path):
+    backends = registered_backends(tmp_path / "artifacts")
+    queue = memory_coordination(lease_seconds=30).work_queue
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    component = ExternalSteps(tmp_path)
+    worker = external_worker(tmp_path, component, queue, backends)
+    worker.start()
+    try:
+        assert component.submitting.wait(WAIT_SECONDS)
+        assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
+        wait_until(lambda: bool(component.calls) and component.fence(component.calls[0]).exists())
+        wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+    finally:
+        component.release.set()
+        worker.stop()
+    assert len(component.calls) == 1
+    assert not component.marker.exists()
+
+
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.booleans(), st.integers(1, 4), st.booleans())
+def test_a_new_external_attempt_survives_late_stops_of_its_predecessor(stop_first, repeats, recreate):
+    with (
+        TemporaryDirectory() as directory,
+        closing(ExternalSteps(Path(directory))) as original,
+        closing(ExternalSteps(Path(directory))) as replacement,
+    ):
+        submitted = job("j1")
+        first = TrainingAttempt("j1", 1, 1)
+        successor = TrainingAttempt("j1", 2, 1) if recreate else TrainingAttempt("j1", 1, 2)
+        original.release.set()
+        original.submit_attempt(submitted, first)
+        if stop_first:
+            assert original.stop_attempt(first)
+        replacement.release.set()
+        replacement.submit_attempt(submitted, successor)
+        original.submit_attempt(submitted, first)
+        assert replacement.marker.read_text() == repr(successor)
+        for _ in range(repeats):
+            assert original.stop_attempt(first)
+            original.submit_attempt(submitted, first)
+            assert replacement.marker.read_text() == repr(successor)
+        assert replacement.stop_attempt(successor)
+        assert not replacement.marker.exists()
+
+
+@pytest.mark.property
+@settings(max_examples=4, deadline=None)
+@given(adopt=st.booleans(), expired=st.booleans())
+def test_a_successful_same_scope_handoff_stops_only_the_predecessor(adopt, expired):
+    with (
+        TemporaryDirectory() as directory,
+        closing(memory_coordination()) as coordination,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        root = Path(directory)
+        queue = coordination.work_queue
+        backends = registered_backends(root / "artifacts")
+        queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+        original = ExternalSteps(root)
+        first = external_worker(root, original, queue, backends)
+        original.release.set()
+
+        def handoff(job_id):
+            if expired:
+                held = queue.read(JOBS_QUEUE, job_id)
+                queue.maintenance.requeue_expired(now=held.lease_expires_at + 1)
+            else:
+                first.begin_stop()
+            return JobStatus(job_id, "running", ())
+
+        patch.setattr(original, "status", handoff)
+        try:
+            assert first.run_once()
+        finally:
+            first.stop()
+        waiting = queue.read(JOBS_QUEUE, "j1")
+        assert waiting.state == "queued"
+        predecessor = TrainingAttempt("j1", waiting.created_sequence, waiting.attempt_count)
+        assert original.marker.read_text() == repr(predecessor)
+        replacement = ExternalSteps(root)
+        second = external_worker(root, replacement, queue, backends)
+        try:
+            assert first.run_scope == second.run_scope
+            # Adoption transfers ownership of the same run. A fresh run gets a separate marker.
+            if not adopt:
+                replacement.marker = root / "running-fresh"
+            replacement.release.set()
+
+            def finished(job_id):
+                assert not replacement.calls and not queue.training_stops.pending(predecessor)
+                return JobStatus(job_id, "finished", ())
+
+            patch.setattr(replacement, "status", finished)
+            assert second.run_once()
+            winner = queue.read(JOBS_QUEUE, "j1")
+            assert winner.state == "finished"
+            successor = TrainingAttempt("j1", winner.created_sequence, winner.attempt_count)
+            assert queue.training_stops.pending(predecessor) or replacement.calls
+            wait_until(lambda: second.health_snapshot()["training_stops_pending"] == 0)
+            assert replacement.calls == [predecessor]
+            assert original.marker.exists() == adopt
+            assert replacement.marker.read_text() == repr(successor)
+        finally:
+            second.stop()
+
+
+def refused_external_job(tmp_path, queue, monkeypatch):
+    backends = registered_backends(tmp_path / "artifacts")
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    component = ExternalSteps(tmp_path)
+    component.release.set()
+    worker = external_worker(tmp_path, component, queue, backends)
+    worker.checks = RefuseSecondStep()
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "weights.txt").write_text("step 2")
+    saved = SavedCheckpoint(2, str(checkpoint), str(checkpoint), {})
+
+    def status(job_id):
+        return JobStatus(job_id, "running", (saved,)) if job_id == "j1" else JobStatus(job_id, "finished", ())
+
+    monkeypatch.setattr(component, "status", status)
+    return worker, component
+
+
+@pytest.mark.property
+@settings(max_examples=3, deadline=None)
+@given(st.sampled_from(["blocked", "offline", "unconfirmed"]))
+def test_a_refusal_deadline_releases_the_only_slot_and_preserves_stop_delivery(outage):
+    with (
+        TemporaryDirectory() as directory,
+        closing(memory_coordination(lease_seconds=30)) as coordination,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        queue = coordination.work_queue
+        worker, component = refused_external_job(Path(directory), queue, patch)
+        patch.setattr("reef.train.service.worker.REFUSAL_STOP_SECONDS", 0.2)
+        entered, release = threading.Event(), threading.Event()
+        stop = component.stop_attempt
+        reads = []
+
+        def interrupted(attempt):
+            entered.set()
+            if not release.is_set():
+                if outage == "offline":
+                    raise ConnectionError("offline")
+                if outage == "unconfirmed":
+                    return False
+                assert release.wait(WAIT_SECONDS)
+            return stop(attempt)
+
+        patch.setattr(component, "stop_attempt", interrupted)
+        patch.setattr(component, "job_records", reads.append)
+        try:
+            assert worker.run_once()
+            refused = queue.read(JOBS_QUEUE, "j1")
+            assert refused.state == "failed" and "refused checkpoint 2" in refused.error
+            assert "records skipped" in refused.error and not reads
+            assert entered.wait(WAIT_SECONDS)
+            assert worker.health_snapshot()["training_stops_pending"] == 1
+            queue.append(NewWork(JOBS_QUEUE, "j2", "s", job_kind("steps"), JobPayload.of(job("j2")).to_json()))
+            assert worker.run_once()
+            assert queue.read(JOBS_QUEUE, "j2").state == "finished"
+            assert queue.maintenance.delete_final(finished_before=queue.current_time() + 10) == 2
+            release.set()
+            wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+            assert component.calls == [TrainingAttempt("j1", refused.created_sequence, refused.attempt_count)]
+            assert reads == ["j2"]
+        finally:
+            release.set()
+            worker.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("interruption", ["unconfirmed", "lost_reply", "cancel"])
+def test_refusal_reads_external_records_only_after_the_attempt_confirms_termination(
+    tmp_path, monkeypatch, interruption
+):
+    queue = memory_coordination(lease_seconds=30).work_queue
+    worker, component = refused_external_job(tmp_path, queue, monkeypatch)
+    backends = worker.backends
+    records = tmp_path / "records"
+    records.mkdir()
+    (records / "reason.txt").write_text("refused")
+    reads = []
+    uploads = []
+    store = worker.store_content
+    locked = noted_row_locks(monkeypatch, queue)
+    stop = component.stop_attempt
+
+    def confirm_on_retry(attempt):
+        assert not locked
+        if not component.calls:
+            if interruption == "cancel":
+                assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
+            elif interruption == "lost_reply":
+                assert stop(attempt)
+                raise ConnectionError("lost reply")
+        component.reply = interruption != "unconfirmed" or bool(component.calls)
+        return stop(attempt)
+
+    def after_stop(job_id):
+        reads.append((job_id, component.marker.exists()))
+        return None if component.marker.exists() else records
+
+    def save(item, name, directory):
+        uploads.append(name)
+        store(item, name, directory)
+
+    monkeypatch.setattr(component, "stop_attempt", confirm_on_retry)
+    monkeypatch.setattr(component, "job_records", after_stop)
+    monkeypatch.setattr(worker, "store_content", save)
+    try:
+        assert worker.run_once()
+        item = queue.read(JOBS_QUEUE, "j1")
+        if interruption == "cancel":
+            assert item.cancelled and not reads and not uploads
+            wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+            return
+        assert item.state == "failed" and "refused checkpoint 2" in item.error
+        assert reads == [("j1", False)]
+        assert component.calls == [TrainingAttempt("j1", item.created_sequence, item.attempt_count)] * 2
+        [name] = uploads
+        assert (backends("s").contents.materialize(name) / "reason.txt").read_text() == "refused"
+    finally:
+        worker.stop()
+
+
+@pytest.mark.unit
+def test_external_stop_reopens_after_offline_cancel_and_lost_reply(tmp_path, monkeypatch):
+    backends = registered_backends(tmp_path / "artifacts")
+    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
+        queue = SQLWorkQueue(database, lease_seconds=30)
+        queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+        component = ExternalSteps(tmp_path)
+        component.release.set()
+        worker = external_worker(tmp_path, component, queue, backends)
+        worker.start()
+        try:
+            wait_until(component.marker.exists)
+        finally:
+            worker.stop()
+        assert component.marker.exists()
+        assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
+        assert queue.maintenance.delete_final(finished_before=queue.current_time() + 10) == 1
+
+    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
+        queue = SQLWorkQueue(database, lease_seconds=30)
+        replacement = ExternalSteps(tmp_path)
+        worker = external_worker(tmp_path, replacement, queue, backends)
+        replacement.reply = False
+        now = queue.current_time()
+        monkeypatch.setattr(database, "current_time", lambda: now)
+        try:
+            worker.stop_worker.run_round()
+            assert worker.health_snapshot()["training_stops_pending"] == 1
+            assert replacement.marker.read_text() == repr(replacement.calls[0])
+            replacement.reply = True
+            now += 5
+
+            def unavailable(*args):
+                raise ConnectionError("lost reply")
+
+            monkeypatch.setattr(queue.training_stops, "acknowledge", unavailable)
+            with pytest.raises(ConnectionError, match="lost reply"):
+                worker.stop_worker.run_round()
+            assert not replacement.marker.exists()
+            assert worker.health_snapshot()["training_stops_repeated"] == 1
+        finally:
+            worker.stop()
+
+    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
+        queue = SQLWorkQueue(database, lease_seconds=30)
+        monkeypatch.setattr(database, "current_time", lambda: now + 10)
+        final = ExternalSteps(tmp_path)
+        worker = external_worker(tmp_path, final, queue, backends)
+        worker.start()
+        try:
+            wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+            assert final.calls == [replacement.calls[0]]
+            assert replacement.calls == final.calls * 2
+        finally:
+            worker.stop()
 
 
 class HeldSteps(StepComponent):
@@ -736,7 +1296,7 @@ def test_the_run_directory_decides_which_resources_survive_takeover(tmp_path, mo
             item = queue.read(JOBS_QUEUE, "j1")
             assert item.state == "finished" and [cp["step"] for cp in item.progress] == [1, 2]
             assert (
-                backends("s").contents.materialize(job_records_content("j1")) / "weights.txt"
+                backends("s").contents.materialize(queue.retained_job_records("s", "j1")) / "weights.txt"
             ).read_text() == "step 1"
     finally:
         first.release.set()
@@ -933,7 +1493,7 @@ def test_reentrant_cleanup_delays_release_but_cannot_consume_the_next_jobs_resou
         worker.check_lost_runs()
         assert released == ["j1"] * 3
         assert [row["state"] for row in scenario_jobs(queue, "s")] == ["failed", "finished"]
-        assert worker.backends("s").contents.materialize(job_records_content("j2")).is_dir()
+        assert worker.backends("s").contents.materialize(queue.retained_job_records("s", "j2")).is_dir()
 
 
 @pytest.mark.property
@@ -1034,7 +1594,7 @@ def test_cancel_before_claim_and_during_record_storage_then_close_once():
 
         def store_and_cancel(name, directory):
             store(name, directory)
-            if name == job_records_content("j1"):
+            if name == upload:
                 queue.cancel(JOBS_QUEUE, "j1", "cancelled")
 
         monkeypatch.setattr(backend.contents, "store", store_and_cancel)
@@ -1045,11 +1605,12 @@ def test_cancel_before_claim_and_during_record_storage_then_close_once():
         assert view.status("waiting").state == "failed" and view.status("waiting").error == "cancelled"
 
         assert not worker.run_once()
-        queue.append(queued_step())
+        original = queue.append(queued_step())
+        upload = job_records_content("j1", created_sequence=original.created_sequence, attempt=1)
         assert worker.run_once()
         assert queue.read(JOBS_QUEUE, "j1").error == "cancelled"
         with pytest.raises(ArtifactError):
-            backend.contents.materialize(job_records_content("j1"))
+            backend.contents.materialize(upload)
     assert component.closed_count == 1
 
 
@@ -1091,7 +1652,7 @@ def test_checkpoint_refusal_keeps_the_admitted_prefix_and_records_through_releas
             backends("s").contents.materialize(
                 checkpoint_content("j1", 2, attempt=item.attempt_count, created_sequence=item.created_sequence)
             )
-        records = backends("s").contents.materialize(job_records_content("j1"))
+        records = backends("s").contents.materialize(queue.retained_job_records("s", "j1"))
         assert (records / "weights.txt").read_text() == "step 1"
 
         # Cleanup is idempotent once it succeeds, even as idle polls keep running.
@@ -1133,7 +1694,7 @@ def test_archive_blocks_the_next_check_while_old_records_remain_readable(tmp_pat
     assert {"phase": "proposing"} in seen
     # The ended job reports no progress, and its record files are stored content.
     assert view.job_progress("j1") is None
-    records = backends("s").contents.materialize(job_records_content("j1"))
+    records = backends("s").contents.materialize(queue.retained_job_records("s", "j1"))
     assert (records / "weights.txt").read_text() == "step 1"
 
     # A deleted scenario: control only asks, however long the training service was away.
@@ -1157,7 +1718,9 @@ def test_archive_blocks_the_next_check_while_old_records_remain_readable(tmp_pat
     other.run_taken(successor)
     view.submit(job("next"))
     assert queue.read(JOBS_QUEUE, "next").state == "queued"
-    assert (backends("s").contents.materialize(job_records_content("j1")) / "weights.txt").read_text() == "step 1"
+    assert (
+        backends("s").contents.materialize(queue.retained_job_records("s", "j1")) / "weights.txt"
+    ).read_text() == "step 1"
     worker.stop()
 
 
@@ -1247,7 +1810,9 @@ def test_content_cleanup_honors_explicit_holds_and_keeps_each_jobs_records(worke
             backend.contents.materialize(name)
 
     for job_id in ("j1", "j2"):
-        assert (backend.contents.materialize(job_records_content(job_id)) / "weights.txt").read_text() == "step 1"
+        assert (
+            backend.contents.materialize(queue.retained_job_records("s", job_id)) / "weights.txt"
+        ).read_text() == "step 1"
 
 
 @pytest.mark.integration

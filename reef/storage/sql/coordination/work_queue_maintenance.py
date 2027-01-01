@@ -10,9 +10,16 @@ from sqlalchemy import Select, and_, bindparam, delete, exists, not_, select, up
 
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES, HELD_STATES, WorkItem
+from reef.core.work.training import JOBS_QUEUE
 from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance
 from reef.storage.sql.coordination.database import WORK_SEQUENCE
-from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkQueueBase, item_from_row, queue_operation
+from reef.storage.sql.coordination.work_queue_rows import (
+    SQLWorkPart,
+    SQLWorkQueueBase,
+    item_from_row,
+    queue_operation,
+    settle_training_stops,
+)
 from reef.storage.sql.tables import batches
 
 
@@ -112,6 +119,11 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
                         for item in changed
                     ],
                 )
+                exhausted = [item.id for item in changed if item.queue == JOBS_QUEUE and item.final]
+                for batch in batches(exhausted):
+                    settle_training_stops(
+                        connection, self.database.tables.training_stop, JOBS_QUEUE, batch, now=moment
+                    )
             return tuple(changed)
 
     @queue_operation

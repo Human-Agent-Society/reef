@@ -11,7 +11,6 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
-
 ADAPTER_CONFIG = "adapter_config.json"
 #: Training metadata Reef writes beside the PEFT files. Loaders ignore files
 #: they do not know, so an artifact carrying it still loads with plain

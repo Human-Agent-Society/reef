@@ -7,17 +7,19 @@
 from __future__ import annotations
 
 import json
+from abc import abstractmethod
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import wraps
 from typing import Concatenate, cast
 
 import sqlalchemy
-from sqlalchemy import ColumnElement, Select, Table, case, exists, func, literal, select, update
+from sqlalchemy import ColumnElement, Select, Table, case, delete, exists, func, literal, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.work.queue import WORK_STATES, WorkItem
+from reef.core.work.training import JOBS_QUEUE
 from reef.protocol.base import ReefError, canonical_json, require_integer
 from reef.storage.coordination.work_queue import (
     PrefixChanges,
@@ -74,9 +76,9 @@ def item_from_row(row: RowMapping) -> WorkItem:
     )
 
 
-def queue_operation[
-    S: SQLWorkPart, **P, R
-](operation: Callable[Concatenate[S, P], R],) -> Callable[Concatenate[S, P], R]:
+def queue_operation[S: SQLWorkPart, **P, R](
+    operation: Callable[Concatenate[S, P], R],
+) -> Callable[Concatenate[S, P], R]:
     """Abort the enclosing request even if its callback catches a pre-SQL validation failure."""
 
     @wraps(operation)
@@ -89,6 +91,36 @@ def queue_operation[
             raise
 
     return guarded
+
+
+def settle_training_stops(
+    connection: Connection,
+    table: Table,
+    queue: str,
+    job_ids: Collection[str],
+    *,
+    now: float,
+    finished: WorkItem | None = None,
+) -> None:
+    """Request stops for all dormant dispatches except the attempt known to have finished.
+
+    The locked job rows exclude a concurrent dispatch. A successor may have started fresh in
+    the same scope, so its success tells us nothing about earlier attempts. Leave any pending
+    delivery and its backoff intact, including across reuse of a job ID.
+    """
+    if queue != JOBS_QUEUE:
+        return
+    columns = table.c
+    if finished is not None:
+        connection.execute(
+            delete(table).where(
+                columns.job_id == finished.id,
+                columns.created_sequence == finished.created_sequence,
+                columns.attempt == finished.attempt_count,
+                columns.due_at.is_(None),
+            )
+        )
+    connection.execute(update(table).where(columns.job_id.in_(job_ids), columns.due_at.is_(None)).values(due_at=now))
 
 
 class SQLWorkPart:
@@ -129,6 +161,19 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
         found = connection.execute(query).mappings().first()
         return None if found is None else item_from_row(found)
 
+    @abstractmethod
+    def held(
+        self,
+        connection: Connection,
+        queue: str,
+        item_id: str,
+        worker_id: str,
+        now: float,
+        attempt: int | None = None,
+        claim: WorkItem | None = None,
+    ) -> WorkItem:
+        """Lock and return a work item only while the worker holds its lease and any supplied claim."""
+
     def write_item(
         self, connection: Connection, counter: SequenceCounter, item: WorkItem, moment: float, **changes: object
     ) -> WorkItem:
@@ -142,6 +187,15 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
             else:
                 values[name] = value
         connection.execute(update(self.table).where(*self.key(item.queue, item.id)).values(**values))
+        if changes.get("state") in ("failed", "finished"):
+            settle_training_stops(
+                connection,
+                self.database.tables.training_stop,
+                item.queue,
+                [item.id],
+                now=moment,
+                finished=item if changes["state"] == "finished" else None,
+            )
         saved = self.row(connection, item.queue, item.id)
         if saved is None:
             raise ReefError(f"work item {item.queue}/{item.id} disappeared")

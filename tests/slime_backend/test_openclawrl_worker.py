@@ -11,14 +11,18 @@ from __future__ import annotations
 import importlib
 import sys
 from argparse import Namespace
+from collections.abc import Iterator
+from itertools import product
 from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 
-torch = pytest.importorskip("torch")
-pytest.importorskip("slime.utils.ppo_utils")
+pytest.importorskip("torch")
 
-from tests.support.distill_cpu import install_cpu_batch_adapters
+import torch
+
+pytest.importorskip("slime.utils.ppo_utils")
 
 from reef.train.slime_backend.objectives.openclawrl.algorithm import (
     HINT_SELECTIONS,
@@ -26,6 +30,7 @@ from reef.train.slime_backend.objectives.openclawrl.algorithm import (
     OpenclawrlAlgorithm,
     OpenclawrlSettings,
 )
+from tests.support.distill_cpu import install_cpu_batch_adapters
 
 pytestmark = pytest.mark.usefixtures("without_torch_compile")
 
@@ -37,7 +42,7 @@ TOP_K = 4
 
 
 @pytest.fixture
-def worker(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+def worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
     """The worker module, imported with CPU functions in place of Megatron's and Slime's batch functions."""
     install_cpu_batch_adapters(monkeypatch)
     loss_module = sys.modules["slime.backends.megatron_utils.loss"]
@@ -227,6 +232,7 @@ def assert_expected_loss(
     expected_logits = student_logits(seed).requires_grad_(True)
     expected, expected_metrics = expected_loss(settings, args, batch, expected_logits)
     expected.backward()
+    assert expected_logits.grad is not None
     logits = student_logits(seed).requires_grad_(True)
     reduce = get_sum_of_sample_mean(
         batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], None, False
@@ -235,6 +241,7 @@ def assert_expected_loss(
     torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-5)
     if loss.requires_grad:
         loss.backward()
+        assert logits.grad is not None
         torch.testing.assert_close(logits.grad, expected_logits.grad, rtol=1e-4, atol=1e-6)
         assert not logits.grad[torch.cat(batch["loss_masks"]) == 0].any()
     else:
@@ -250,7 +257,9 @@ def assert_expected_loss(
     assert (metrics["w_rl"].item(), metrics["w_opd"].item()) == pytest.approx((settings.w_rl, settings.w_opd))
     for name in metrics.keys() & expected_metrics.keys():
         value = torch.zeros(()) if name in off else expected_metrics[name].detach()
-        torch.testing.assert_close(metrics[name], value, rtol=1e-4, atol=1e-5, msg=lambda text, name=name: name + text)
+        torch.testing.assert_close(
+            metrics[name], value, rtol=1e-4, atol=1e-5, msg=f"{name} expected {value}, got {metrics[name]}"
+        )
     assert metrics["opd_pg_clipfrac"].item() == 0.0
     return metrics
 
@@ -296,31 +305,36 @@ def test_the_loss_distils_the_chosen_candidate_on_the_shared_ids(
     )
     assert metrics["distill_subset_mode_id"].item() == ("student", "overlap", "teacher").index(subset_mode)
 
+    # A change of column order preserves token identities and candidate scores.
+    permuted = {key: [row.flip(-1) for row in rows] if "topk" in key else rows for key, rows in batch.items()}
+    reordered = assert_expected_loss(worker, settings, args, permuted, seed=7)
+    torch.testing.assert_close(reordered, metrics, rtol=1e-5, atol=1e-6)
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("w_rl", "w_opd", "entropy_coef", "kl_loss_coef", "rollout_log_probs"),
-    [
-        (1.0, 1.0, 0.01, 0.2, True),
-        (1.0, 0.0, 0.0, 0.0, False),
-        (0.0, 1.0, 0.01, 0.0, False),
-        (0.0, 0.0, 0.0, 0.2, True),
-        (0.0, 0.0, 0.0, 0.0, False),
-    ],
-)
-def test_the_loss_adds_only_the_terms_that_the_options_turn_on(
-    worker: ModuleType, w_rl: float, w_opd: float, entropy_coef: float, kl_loss_coef: float, rollout_log_probs: bool
-) -> None:
-    settings = OpenclawrlSettings(w_rl=w_rl, w_opd=w_opd, topk=TOP_K)
-    args, batch = loss_inputs(
-        settings, seed=11, entropy_coef=entropy_coef, kl_loss_coef=kl_loss_coef, rollout_log_probs=rollout_log_probs
-    )
 
-    metrics = assert_expected_loss(worker, settings, args, batch, seed=11)
+@pytest.mark.property
+def test_openclaw_loss_and_gradients_match_full_vocab_for_every_active_term_combination(worker, monkeypatch):
+    from reef.train.slime_backend.objectives.openclawrl import distillation
 
-    assert bool(metrics.keys() & DISTILLATION_METRICS) == (w_opd != 0.0)
-    assert ("kl_loss" in metrics) == (kl_loss_coef != 0.0)
-    assert ("train_rollout_logprob_abs_diff" in metrics) == rollout_log_probs
+    # Exercise the same minibatch with every subset of reward, distillation, entropy, and KL.
+    for rl, opd, entropy, kl, rollout in product((0.0, 1.0), (0.0, 1.0), (0.0, 0.01), (0.0, 0.2), (False, True)):
+        settings = OpenclawrlSettings(w_rl=rl, w_opd=opd, topk=TOP_K)
+        args, batch = loss_inputs(settings, seed=11, entropy_coef=entropy, kl_loss_coef=kl, rollout_log_probs=rollout)
+        with monkeypatch.context() as patch:
+            if not entropy:
+                # The normalizer must be shared even with both loss branches active.
+                lse = Mock(wraps=worker.vocab_parallel_global_lse)
+                patch.setattr(worker, "vocab_parallel_global_lse", lse)
+                patch.setattr(distillation, "vocab_parallel_global_lse", lse)
+                patch.setattr(
+                    worker, "get_log_probs_and_entropy", lambda *a, **kw: pytest.fail("redundant full logits")
+                )
+                patch.setattr(torch, "equal", lambda *a: pytest.fail("host synchronization"))
+            metrics = assert_expected_loss(worker, settings, args, batch, seed=11)
+            if not entropy:
+                lse.assert_called_once()
+        assert metrics.keys() & DISTILLATION_METRICS == (DISTILLATION_METRICS if opd else set())
+        assert ("kl_loss" in metrics) == bool(kl)
+        assert ("train_rollout_logprob_abs_diff" in metrics) == rollout
 
 
 @pytest.mark.integration
@@ -345,44 +359,6 @@ def test_the_loss_refuses_a_batch_without_the_top_k_tensors(
     # Repair only the missing field and retry the same batch through the dense objective reference.
     batch[missing_key] = removed
     assert_expected_loss(worker, settings, args, batch, seed=3)
-
-
-@pytest.mark.unit
-def test_openclawrl_loss_shares_one_global_lse_without_entropy(
-    worker: ModuleType, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from reef.train.slime_backend.objectives.openclawrl import distillation as distill_module
-
-    settings = OpenclawrlSettings(w_rl=1.0, w_opd=1.0, subset_mode="student", hint_selection="shortest", topk=TOP_K)
-    args, batch = loss_inputs(settings, seed=7)
-    loss_module = sys.modules["slime.backends.megatron_utils.loss"]
-    monkeypatch.setattr(
-        loss_module,
-        "get_log_probs_and_entropy",
-        lambda *_a, **_kw: pytest.fail("must skip get_log_probs_and_entropy when entropy_coef == 0"),
-    )
-    lse_calls = 0
-    original_lse = worker.vocab_parallel_global_lse
-
-    def counting_lse(*a, **kw):
-        nonlocal lse_calls
-        lse_calls += 1
-        return original_lse(*a, **kw)
-
-    monkeypatch.setattr(worker, "vocab_parallel_global_lse", counting_lse)
-    monkeypatch.setattr(distill_module, "vocab_parallel_global_lse", counting_lse)
-    equal_calls = 0
-    original_equal = torch.equal
-
-    def counting_equal(left, right):
-        nonlocal equal_calls
-        equal_calls += 1
-        return original_equal(left, right)
-
-    monkeypatch.setattr(torch, "equal", counting_equal)
-    worker.openclawrl_loss(args, batch, student_logits(7), torch.sum)
-    assert lse_calls == 1
-    assert equal_calls == 0
 
 
 @pytest.mark.integration
@@ -420,8 +396,10 @@ def test_select_candidate_per_token_avoids_item_syncs(monkeypatch: pytest.Monkey
         assert gather_candidates(overlap, selected).tolist() == expected
 
 
-@pytest.mark.unit
-def test_openclawrl_teacher_flattens_unique_candidates_into_one_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_teacher_candidates_score_once_and_restore_student_weights_after_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from types import SimpleNamespace
 
     from tests.support.distill_cpu import FakeActor
@@ -439,6 +417,7 @@ def test_openclawrl_teacher_flattens_unique_candidates_into_one_pass(monkeypatch
             self.indices = indices
 
     def fake_forward(callback, args, model, iterators, num_microbatches):
+        assert actor.active == "openclaw_teacher" and (actor.model["w"] == 1).all()
         data = iterators[0].data
         calls.append(len(data["tokens"]))
         collected: dict[str, list[torch.Tensor]] = {}
@@ -463,13 +442,14 @@ def test_openclawrl_teacher_flattens_unique_candidates_into_one_pass(monkeypatch
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
 
     module_name = "reef.train.slime_backend.objectives.openclawrl.teacher"
-    sys.modules.pop(module_name, None)
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
     teacher_mod = importlib.import_module(module_name)
     try:
         actor = FakeActor()
         actor.args = Namespace(seq_length=32, max_tokens_per_gpu=64, rollout_temperature=1.0)
         actor.weights_backuper.backup("openclaw_teacher")
-        rollout_data = {
+        actor.train_step(4.0)
+        rollout_data: dict[str, list] = {
             "tokens": [torch.tensor([1, 2, 3]), torch.tensor([1, 2]), torch.tensor([1, 2, 3, 4])],
             "response_lengths": [1, 1, 2],
             "loss_masks": [torch.ones(1), torch.ones(1), torch.ones(2)],
@@ -484,7 +464,19 @@ def test_openclawrl_teacher_flattens_unique_candidates_into_one_pass(monkeypatch
                 [[9, 1, 2, 3, 4], [10, 1, 2, 3, 4], [11, 1, 2, 3, 4]],
             ],
         }
+
+        def unavailable(*args):
+            assert actor.active == "openclaw_teacher"
+            raise OSError("forward failed")
+
+        with monkeypatch.context() as failure:
+            failure.setattr(teacher_mod, "forward_only", unavailable)
+            with pytest.raises(OSError, match="forward failed"):
+                teacher_mod.compute_openclaw_teacher_cands(actor, dict(rollout_data))
+        assert actor.active == "actor" and (actor.model["w"] == 5).all()
         teacher_mod.compute_openclaw_teacher_cands(actor, rollout_data)
+        assert actor.active == "actor" and (actor.model["w"] == 5).all()
+        assert "teacher_tokens_cand" not in rollout_data
         assert calls == [6]
         assert [t.shape for t in rollout_data["prm_teacher_topk_log_probs_cand"]] == [(2, 1, 2), (1, 1, 2), (3, 2, 2)]
         assert [t.shape for t in rollout_data["prm_teacher_native_topk_indices_cand"]] == [

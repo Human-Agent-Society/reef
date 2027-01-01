@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from itertools import product
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-from tests.support.job_data import job_data_ref
-from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
@@ -22,10 +24,13 @@ from reef.train.component import (
     TrainingArtifactLayout,
     TrainingBackendFacts,
     TrainingComponentFactory,
+    build_training_component,
     training_backend_facts,
 )
 from reef.train.local_jobs import CHECKPOINTS_FILE, saved_checkpoints, submitted_job
 from reef.train.slime_backend.preparation import PreparedJob
+from tests.support.job_data import job_data_ref
+from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
 
 
 @pytest.mark.integration
@@ -63,18 +68,36 @@ def test_a_training_job_checks_its_values_at_construction(changes, error, messag
 
 
 @pytest.mark.property
-def test_job_status_requires_an_error_exactly_for_failures_and_strictly_increasing_steps():
-    for state in ("running", "finished", "failed"):
-        error = "boom" if state == "failed" else None
-        with pytest.raises(ValueError, match="error must be set exactly when the job failed"):
-            JobStatus("job", state, error=None if error else "boom")
-        for steps in product(range(4), repeat=3):
-            checkpoints = tuple(SavedCheckpoint(step, f"/{step}", f"/{step}/weights") for step in steps)
+def test_job_status_requires_an_error_exactly_for_failures_and_strictly_increasing_steps(tmp_path):
+    for steps in product(range(4), repeat=3):
+        # A replacement worker sees the original save order after relocating both paths.
+        entries = [
+            {
+                "step": step,
+                "path": f"/old/{step}",
+                "artifact_path": f"/old/{step}/weights",
+                "metrics": {"loss": 1 / (step + 1)},
+                "directory": "/old",
+            }
+            for step in steps
+        ]
+        (tmp_path / CHECKPOINTS_FILE).write_text(json.dumps({"checkpoints": entries}))
+        restored = saved_checkpoints(tmp_path)
+        expected = tuple(
+            SavedCheckpoint(step, f"{tmp_path}/{step}", f"{tmp_path}/{step}/weights", {"loss": 1 / (step + 1)})
+            for step in steps
+        )
+        assert restored == expected
+        for state in ("running", "finished", "failed"):
+            error = "boom" if state == "failed" else None
             if steps[0] < steps[1] < steps[2]:
-                assert JobStatus("job", state, checkpoints, error=error).checkpoints == checkpoints
+                status = JobStatus("job", state, restored, error=error)
+                assert status.checkpoints == expected
+                with pytest.raises(ValueError, match="error must be set exactly when the job failed"):
+                    replace(status, error=None if error else "boom")
             else:
                 with pytest.raises(ValueError, match="increasing step order"):
-                    JobStatus("job", state, checkpoints, error=error)
+                    JobStatus("job", state, restored, error=error)
 
 
 @pytest.mark.property
@@ -210,7 +233,14 @@ def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(t
     projection = component_for(ArtifactFormat("adapter", max_rank, ("q_proj", "v_proj")))
     with pytest.raises(ValueError, match="holds a PEFT adapter in adapter/"):
         projection.facts.check_artifact(DirectoryFiles(adapter))
+    with pytest.raises(ValueError, match="holds a PEFT adapter in adapter/"):
+        projection.facts.check_artifact(DirectoryFiles(full))
     (adapter / ADAPTER_DIR / "adapter_model.safetensors").write_bytes(b"a")
+    (adapter / "config.json").write_text("{}")
+    with pytest.raises(ValueError, match="weight files at its root"):
+        full_weights.facts.check_artifact(DirectoryFiles(adapter))
+    with pytest.raises(ValueError, match="no readable JSON object"):
+        projection.facts.check_artifact(DirectoryFiles(adapter))
     any_module = component_for(ArtifactFormat("adapter", max_rank, ("all",)))
     for rank, modules in product(
         (True, 0, 1, 4, 8, 16, 17), (["q_proj"], ["v_proj", "q_proj"], ["q_proj", "o_proj"], ".*proj")
@@ -231,10 +261,23 @@ def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(t
                 projection.facts.check_artifact(files)
     with pytest.raises(ValueError, match="takes no imported snapshots"):
         StubTrainingComponent(artifact_format=None).facts.check_artifact(DirectoryFiles(full))
+    # Recover at the exact rank limit, then remove one required file from each layout.
+    (adapter / ADAPTER_DIR / "adapter_config.json").write_text(
+        json.dumps({"r": max_rank, "target_modules": ["q_proj"]})
+    )
+    projection.facts.check_artifact(DirectoryFiles(adapter))
+    (adapter / ADAPTER_DIR / "adapter_model.safetensors").unlink()
+    with pytest.raises(ValueError, match="holds a PEFT adapter in adapter/"):
+        projection.facts.check_artifact(DirectoryFiles(adapter))
+    (full / "config.json").unlink()
+    with pytest.raises(ValueError, match=r"config\.json and weight files"):
+        full_weights.facts.check_artifact(DirectoryFiles(full))
 
 
-@pytest.mark.unit
-def test_the_layout_asks_the_component_for_what_the_facts_leave_to_the_service(tmp_path):
+@pytest.mark.integration
+def test_manifest_repair_rechecks_the_remote_reference_on_every_import(tmp_path):
+    checked = []
+
     class NamingFacts(StubFacts):
         def check_artifact(self, files):
             if "manifest.json" not in files.paths():
@@ -247,6 +290,7 @@ def test_the_layout_asks_the_component_for_what_the_facts_leave_to_the_service(t
             self.facts = NamingFacts(self)
 
         def check_remote_artifact(self, names):
+            checked.append(names["path"])
             if names["path"] != "known":
                 raise ValueError(f"the service holds no {names['path']}")
 
@@ -264,35 +308,54 @@ def test_the_layout_asks_the_component_for_what_the_facts_leave_to_the_service(t
     (tmp_path / "manifest.json").write_text("lost")
     with pytest.raises(ValueError, match="the service holds no lost"):
         TrainingArtifactLayout(component).check(files)
+    (tmp_path / "manifest.json").write_text("known")
+    TrainingArtifactLayout(component).check(files)
+    assert checked == ["known", "lost", "known"]
     # A component whose facts name nothing is never asked.
     with pytest.raises(InternalError, match="checks no artifact on a service"):
         StubTrainingComponent().check_remote_artifact({})
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("artifact_format", [ArtifactFormat("full"), ArtifactFormat("adapter", 8, ("q_proj",))])
-def test_a_base_root_is_admitted_exactly_for_the_default_start_that_it_names(tmp_path, artifact_format):
+@settings(max_examples=20, deadline=None)
+@given(
+    model=st.sampled_from(["stub", "other"]),
+    overrides=st.dictionaries(
+        st.sampled_from(["lora_rank", "lora_alpha", "service"]), st.text(min_size=1, max_size=12)
+    ),
+)
+@example(model="stub", overrides={})
+@example(model="other", overrides={})
+@example(model="stub", overrides={"lora_rank": "8"})
+def test_both_import_paths_require_the_same_default_start(artifact_format, model, overrides):
     component = StubTrainingComponent(artifact_format=artifact_format)
+    inputs = {"model": model, **overrides}
     assert component.facts.default_start_inputs == {"model": "stub"}
-    (tmp_path / BASE_FILE).write_text(BaseRoot({"model": "stub"}).to_text())
-    component.facts.check_artifact(DirectoryFiles(tmp_path))
-    (tmp_path / BASE_FILE).write_text(BaseRoot({"model": "stub", "lora_rank": "8"}).to_text())
-    with pytest.raises(ValueError, match=r"another default start than this deployment's \(lora_rank: '8', not None"):
-        component.facts.check_artifact(DirectoryFiles(tmp_path))
-    (tmp_path / BASE_FILE).write_text(BaseRoot({"model": "other"}).to_text())
-    with pytest.raises(ValueError, match="model: 'other', not 'stub'"):
-        component.facts.check_artifact(DirectoryFiles(tmp_path))
-    (tmp_path / BASE_FILE).write_text("{}")
-    with pytest.raises(ValueError, match=r"the object \{format, inputs\}"):
-        component.facts.check_artifact(DirectoryFiles(tmp_path))
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        for check in (component.facts.check_artifact, TrainingArtifactLayout(component).check):
+            (root / BASE_FILE).write_text("{}")
+            with pytest.raises(ValueError, match=r"the object \{format, inputs\}"):
+                check(DirectoryFiles(root))
+            (root / BASE_FILE).write_text(BaseRoot(inputs).to_text())
+            if inputs == {"model": "stub"}:
+                check(DirectoryFiles(root))
+            else:
+                with pytest.raises(ValueError, match="another default start than this deployment's") as error:
+                    check(DirectoryFiles(root))
+                for key, value in inputs.items():
+                    configured = component.facts.default_start_inputs.get(key)
+                    if configured != value:
+                        assert f"{key}: {value!r}, not {configured!r}" in str(error.value)
 
 
 #: The factory of the stand-in backend of ``tests.support.training_deployment``.
 LOCAL_FACTORY = "tests.support.training_deployment:component_factory"
 
 
-@pytest.mark.unit
-def test_every_factory_states_its_facts_and_stating_them_builds_no_component(tmp_path, monkeypatch):
+@pytest.mark.integration
+def test_factory_facts_match_a_later_explicit_build(tmp_path, monkeypatch):
     """``TrainingComponentFactory.facts`` is required: the facts are the one source of a default start."""
 
     class NoFacts(TrainingComponentFactory):
@@ -304,9 +367,18 @@ def test_every_factory_states_its_facts_and_stating_them_builds_no_component(tmp
     with pytest.raises(TypeError, match="abstract"):
         NoFacts()
     marker = tmp_path / "built"
-    facts = training_backend_facts({"type": LOCAL_FACTORY, "marker": str(marker)}, model_path="m", environ={})
+    config = {"type": LOCAL_FACTORY, "marker": str(marker)}
+    facts = training_backend_facts(config, model_path="m", environ={})
     assert isinstance(facts, TrainingBackendFacts) and facts.default_start().inputs == facts.default_start_inputs
     assert not marker.exists()
+    runtime = build_training_component(config, model_path="m", environ={})
+    try:
+        assert json.loads(marker.read_text())["model_path"] == "m"
+        assert runtime.facts.default_start_inputs == facts.default_start_inputs
+        assert runtime.facts.artifact_format == facts.artifact_format
+    finally:
+        runtime.close()
+    assert marker.with_suffix(".closed").exists()
     with pytest.raises(RuntimeConfigError, match="dotted reference as type"):
         training_backend_facts({}, model_path="m", environ={})
     from tests.support.training_deployment import component_factory

@@ -10,28 +10,13 @@ from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import TestCase
 from unittest.mock import Mock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.artifact_evaluations import (
-    AUTH,
-    TOKEN,
-    ArtifactHandler,
-    ArtifactRuntime,
-    LoadingRuntime,
-    ModelCallingLab,
-    TreeCallingLab,
-    created,
-    evaluating_server,
-    finished,
-    imported_weights,
-)
-from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
-from tests.support.serving import wait_for_serving
-from tests.support.trajectory_uploads import dispatcher_for
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
@@ -54,6 +39,24 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.inference.startup import StartupFailedError
 from reef.protocol.base import ReefError
 from reef.train.harness_backend.facts import HarnessFacts
+from tests.support.artifact_evaluations import (
+    AUTH,
+    TOKEN,
+    ArtifactHandler,
+    ArtifactRuntime,
+    LoadingRuntime,
+    ModelCallingLab,
+    TreeCallingLab,
+    created,
+    evaluating_server,
+    finished,
+    imported_weights,
+)
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
+from tests.support.serving import wait_for_serving
+from tests.support.trajectory_uploads import dispatcher_for
 
 ROUTE = "/reef/scenarios/s/evaluations"
 
@@ -522,18 +525,21 @@ def test_admission_preserves_a_route_until_its_weights_or_accepted_config_change
                 admission.check_model_stays(current, served, before)
 
 
-@pytest.mark.unit
-def test_an_automatic_evaluation_waits_for_the_model_of_its_scenario(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    monkeypatch.setattr(automatic_evaluations, "MODEL_RETRY_SECONDS", 0.01)
+@pytest.mark.property
+@settings(deadline=None)
+@given(st.integers(1, 8))
+@example(4)
+def test_deferred_models_preserve_scenario_order_while_other_scenarios_advance(ready_at: int) -> None:
     new_artifacts = NewArtifacts()
     tried: list[str] = []
 
     class Evaluations(AutomaticEvaluations):
         def evaluate_new(self, new: NewArtifact) -> None:
             tried.append(new.artifact_id)
-            if new.artifact_id == "never" or (new.artifact_id == "early" and tried.count("early") < 4):
+            if len(tried) > 40:
+                new_artifacts.close()
+                raise AssertionError("evaluation did not drain")
+            if new.artifact_id == "never" or (new.artifact_id == "early" and tried.count("early") < ready_at):
                 raise ModelNotReadyError("the model loads")
             if new.artifact_id == "broken":
                 raise ReefError("no such task")
@@ -549,10 +555,20 @@ def test_an_automatic_evaluation_waits_for_the_model_of_its_scenario(
         ("third", "good"),
     ):
         new_artifacts.queue.put(NewArtifact(scenario, artifact_id, None, "1"))
-    Evaluations(Mock()).read_new_artifacts(new_artifacts)
-    assert tried == ["broken", "early", "early", "early", "never", "early", "late", "never", "good"]
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        TestCase().assertLogs(automatic_evaluations.logger, level="WARNING") as captured,
+    ):
+        patch.setattr(automatic_evaluations, "MODEL_RETRY_SECONDS", 0.001)
+        Evaluations(Mock()).read_new_artifacts(new_artifacts)
+    assert [name for name in tried if name not in {"never", "good"}] == ["broken", *(["early"] * ready_at), "late"]
+    assert tried.count("good") == 1
+    if ready_at > 4:
+        assert tried.index("good") < tried.index("late")
+    if ready_at == 4:
+        assert tried == ["broken", "early", "early", "early", "never", "early", "late", "never", "good"]
     # The end of control names each artifact that still waits.
-    assert [record.args for record in caplog.records if record.levelname == "WARNING"] == [("never", "other")]
+    assert [record.args for record in captured.records if record.levelname == "WARNING"] == [("never", "other")]
 
 
 @pytest.mark.integration

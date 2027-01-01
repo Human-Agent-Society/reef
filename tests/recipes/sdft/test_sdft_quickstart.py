@@ -10,11 +10,13 @@ import json
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+
+from reef.config.parsing import service_config_from_mapping
 from tests.support.config_helpers import load_deployment
 from tests.support.records import inference, report
 from tests.support.round_scripts import ServedReef, registered_trajectories, run_round
-
-from reef.config.parsing import service_config_from_mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SDFT = REPO_ROOT / "recipes" / "sdft"
@@ -56,16 +58,29 @@ def test_the_quickstart_s_config_trains_one_job_of_four_demonstrated_answers(ree
     assert {name: job.parameters[name] for name in ("objective", *asked)} == {"objective": "sdft", **asked}
 
 
-@pytest.mark.unit
-def test_the_quickstart_keeps_recipe_directories_and_gives_the_rounds_its_address(monkeypatch) -> None:
+@pytest.mark.integration
+def test_the_quickstart_round_uses_the_address_and_directory_from_the_deployed_config(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("REEF_TOKEN", "test-token")
     settings = service_config_from_mapping(load_deployment(QUICKSTART / "serve.yaml"))
     assert settings.recipe_sources is not None
     assert settings.recipe_api_url == "http://host.docker.internal:8900"
 
+    assert settings.recipe_sources["module"] == "reef.plugins.recipe_host:DirectorySources"
+    assert Path(settings.recipe_sources["config"]["path"]).name == "recipe-sources"
+    alternate = tmp_path / "serve.yaml"
+    alternate.write_text((QUICKSTART / "serve.yaml").read_text().replace("8900", "9001"))
+    settings2 = service_config_from_mapping(load_deployment(alternate))
+    assert settings2.recipe_api_url == f"http://host.docker.internal:{settings2.port}"
+    assert settings2.recipe_sources == settings.recipe_sources
+    assert settings.port == 8900
 
-@pytest.mark.unit
-def test_last_loss_follows_the_commit_cursor_and_keeps_a_loss_from_an_earlier_page(monkeypatch) -> None:
+
+@pytest.mark.property
+@settings(max_examples=30, deadline=None)
+@given(pages=st.lists(st.lists(st.one_of(st.none(), st.integers(-10, 10)), max_size=5), min_size=1, max_size=6))
+@example(pages=[[1], [0], [None]])
+@example(pages=[[], [None], []])
+def test_the_newest_reported_loss_is_independent_of_commit_page_boundaries(pages) -> None:
     import runpy
     from unittest.mock import Mock
 
@@ -74,17 +89,24 @@ def test_last_loss_follows_the_commit_cursor_and_keeps_a_loss_from_an_earlier_pa
     client = Mock()
     client.get.return_value = {"state": "ready"}
     client.inference_with_record.return_value = ({"choices": [{"message": {"content": "ok"}}]}, "id")
-    monkeypatch.setattr(reef_client, "ReefClient", lambda *args, **kwargs: client)
-    monkeypatch.setenv("REEF_TOKEN", "test-token")
-    monkeypatch.setenv("SDFT_STEPS", "0")
-    last_loss = runpy.run_path(str(QUICKSTART / "client.py"))["last_loss"]
-    client.get.side_effect = [
-        {"commits": [{"metrics": {"train/loss": 1}}], "next_after_commit_number": 50},
-        {"commits": [{"metrics": {"train/loss": 0}}], "next_after_commit_number": 100},
-        {"commits": [{"metrics": None}], "next_after_commit_number": None},
-    ]
-    assert last_loss() == 0
-    assert [call.args[0].split("?")[-1] for call in client.get.call_args_list[-2:]] == [
-        "after_commit_number=50",
-        "after_commit_number=100",
-    ]
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(reef_client, "ReefClient", lambda *args, **kwargs: client)
+        monkeypatch.setenv("REEF_TOKEN", "test-token")
+        monkeypatch.setenv("SDFT_STEPS", "0")
+        last_loss = runpy.run_path(str(QUICKSTART / "client.py"))["last_loss"]
+
+    losses = [loss for page in pages for loss in page if loss is not None]
+    endpoint = "/reef/scenarios/sdft-quickstart/commits"
+    for partition in (pages, [[item for page in pages for item in page]]):
+        client.get.reset_mock()
+        client.get.side_effect = [
+            {
+                "commits": [{"metrics": None if loss is None else {"train/loss": loss}} for loss in page],
+                "next_after_commit_number": 50 * i if i < len(partition) else None,
+            }
+            for i, page in enumerate(partition, 1)
+        ]
+        assert last_loss() == (losses[-1] if losses else None)
+        assert [call.args[0] for call in client.get.call_args_list] == [endpoint] + [
+            f"{endpoint}?after_commit_number={50 * i}" for i in range(1, len(partition))
+        ]

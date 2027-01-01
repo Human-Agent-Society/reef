@@ -9,10 +9,6 @@ from pathlib import Path
 from threading import Event
 
 import pytest
-from tests.support.component_trainers import wait_for_job_check
-from tests.support.coordination import memory_coordination
-from tests.support.request_training import queue_request
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
@@ -26,6 +22,10 @@ from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.types.results import TrainingCommit
+from tests.support.component_trainers import wait_for_job_check
+from tests.support.coordination import memory_coordination
+from tests.support.request_training import queue_request
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 
 class _LocalJobs(StubTrainingComponent):
@@ -40,6 +40,7 @@ class _LocalJobs(StubTrainingComponent):
 
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
         step = len(self.submitted)
+        assert self.checkpoint_root is not None
         path = self.checkpoint_root / str(step)
         path.mkdir(parents=True)
         (path / "model.txt").write_text(f"step {step}", encoding="utf-8")
@@ -127,8 +128,10 @@ def _model_text(artifact: Artifact) -> str:
     return local_path.joinpath("model.txt").read_text(encoding="utf-8")
 
 
-@pytest.mark.unit
-def test_snapshot_reads_remain_live_during_local_training(local_scenario, submission_hold) -> None:
+@pytest.mark.integration
+def test_readers_see_a_complete_catalog_through_submission_activation_and_publication(
+    local_scenario, submission_hold, monkeypatch
+) -> None:
     scenario, _ = local_scenario
     initial_ref = scenario.repository.require_current_artifact()
     scenario.training_commits.commit(_prepare(scenario))
@@ -173,17 +176,28 @@ def test_snapshot_reads_remain_live_during_local_training(local_scenario, submis
             writer.result(timeout=2)
         assert scenario.repository.require_current_artifact() == current_ref
         assert scenario.commit_number == 3
+    # Finish that same submission and its checkpoint. Readers now wait only during durable publication.
+    scenario.training_commits.commit(result)
+    scenario.training_commits.commit(_next_commit(scenario))
+    second = scenario.repository.require_current_artifact()
+    assert scenario.commit_number == 5
+    with monkeypatch.context() as patch:
+        check_publication(scenario, patch, initial_ref, second, None)
+    assert scenario.repository.require_current_artifact() == initial_ref
+    assert scenario.repository.require_checkpoint_artifact() == second
+    third = _prepare(scenario)
+    assert scenario.commit_number == 8
+    with monkeypatch.context() as patch:
+        check_publication(scenario, patch, initial_ref, second, third)
+    _finish(scenario)
+    assert [record.commit_number for record in scenario.store.history()] == list(range(1, 11))
+    assert scenario.repository.require_current_artifact() == scenario.repository.require_checkpoint_artifact()
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("operation", ["commit", "activate"])
-def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatch, operation) -> None:
-    scenario, _ = local_scenario
-    initial_ref = scenario.repository.require_current_artifact()
-    scenario.training_commits.commit(_prepare(scenario))
-    scenario.training_commits.commit(_prepare(scenario))
+def check_publication(scenario, monkeypatch, initial_ref, second, result):
+    committing = result is not None
     previous_ref = scenario.repository.require_current_artifact()
-    result = _prepare(scenario) if operation == "commit" else None
+    before = scenario.commit_number
     publication_started = Event()
     resume_publication = Event()
 
@@ -212,7 +226,7 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
     with ThreadPoolExecutor(max_workers=5) as executor:
         writer = (
             executor.submit(scenario.training_commits.commit, result)
-            if operation == "commit"
+            if committing
             else executor.submit(
                 scenario.artifact_changes.activate, scenario.repository.materialize(initial_ref).artifact_id
             )
@@ -221,8 +235,7 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
             assert publication_started.wait(2), "publication did not start"
             # The head stays put until the journal commits, and publication reads wait for it.
             assert scenario.repository.require_current_artifact() == previous_ref
-            # Each job commits its submission, its checkpoint and its end; the next job's submission is committed.
-            assert scenario.commit_number == (7 if operation == "commit" else 5)
+            assert scenario.commit_number == before
             readers = [executor.submit(read) for read in (read_catalog, read_selection)]
             for started in readers_started:
                 assert started.wait(2), "reader did not start"
@@ -236,17 +249,17 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
         catalog, selection = [reader.result(timeout=2) for reader in readers]
 
     current_ref = scenario.repository.require_current_artifact()
-    assert scenario.commit_number == (8 if operation == "commit" else 6)
+    assert scenario.commit_number == before + 1
     # The catalog marks exactly one active artifact; an activation adds no row.
     [active] = [row for row in catalog if row["active"]]
     assert active["snapshot"].revision == current_ref.revision
-    assert active["operation"] == ("training" if operation == "commit" else "creation")
-    assert (active.get("metrics") or {}).get("score") == (3.0 if operation == "commit" else None)
+    assert active["operation"] == ("training" if committing else "creation")
+    assert (active.get("metrics") or {}).get("score") == (3.0 if committing else None)
     assert selection == scenario.artifact_selection(current_ref)
-    assert _model_text(scenario.repository.materialize(current_ref)) == (
-        "step 3" if operation == "commit" else "initial"
-    )
-    assert next(row for row in catalog if row["snapshot"] == previous_ref)["metrics"]["score"] == 2.0
+    assert _model_text(scenario.repository.materialize(current_ref)) == ("step 3" if committing else "initial")
+    assert next(row for row in catalog if row["snapshot"] == second)["metrics"]["score"] == 2.0
+    assert catalog == scenario.artifact_catalog.artifact_rows()
+    assert len(catalog) == (4 if committing else 3)
 
 
 def test_pointer_failure_is_reported_and_repaired_before_next_commit(local_scenario, monkeypatch):
@@ -440,8 +453,10 @@ def test_committed_record_retry_reports_pointer_failure_without_repeating_step(l
     }
 
 
-@pytest.mark.unit
-def test_local_flush_oserror_is_reported_settled_and_retried(local_scenario, monkeypatch) -> None:
+@pytest.mark.integration
+def test_published_checkpoint_survives_flush_and_discard_failures_without_a_duplicate_commit(
+    local_scenario, monkeypatch, caplog
+) -> None:
     scenario, _ = local_scenario
     backend = scenario.repository.backend
     first = _prepare(scenario)
@@ -462,10 +477,21 @@ def test_local_flush_oserror_is_reported_settled_and_retried(local_scenario, mon
         if flush_pending:
             raise OSError(message)
 
-    with monkeypatch.context() as patch:
+    assert first.artifact is not None and first.artifact.content is not None
+    content = first.artifact.content
+
+    def fail_discard(*args, **kwargs):
+        raise OSError("failed to flush content discard")
+
+    with (
+        monkeypatch.context() as patch,
+        caplog.at_level(logging.WARNING, logger="reef.control.scenario.training_commits"),
+    ):
+        patch.setattr(backend.contents, "discard", fail_discard)
         patch.setattr(backend, "commit_snapshot", fail_flush)
         patch.setattr(backend, "ensure_durable", ensure_durable)
         scenario.training_commits.commit(first)
+        assert f"could not discard the stored content {content}" in caplog.text
         committed = scenario.repository.require_current_artifact()
         # The head already moved to committed, while finish_commit settles the trainer despite the flush OSError.
         assert backend.current() == committed
@@ -507,26 +533,12 @@ def test_local_flush_oserror_is_reported_settled_and_retried(local_scenario, mon
         "state": "synchronized",
         "error": None,
     }
-
-
-@pytest.mark.unit
-def test_discard_oserror_after_stored_artifact_commit_logs_warning_and_completes(
-    local_scenario, monkeypatch, caplog
-) -> None:
-    scenario, _ = local_scenario
-    backend = scenario.repository.backend
-    first = _prepare(scenario)
-    assert first.artifact is not None and first.artifact.content is not None
-    content = first.artifact.content
-
-    def fail_discard(*args, **kwargs):
-        raise OSError("failed to flush content discard")
-
-    monkeypatch.setattr(backend.contents, "discard", fail_discard)
-    with caplog.at_level(logging.WARNING, logger="reef.control.scenario.training_commits"):
-        scenario.training_commits.commit(first)
-
-    assert scenario.commit_number == 2
-    assert scenario.trainer.state == first.state
-    assert scenario.repository.require_current_artifact() == scenario.repository.checkpoint_artifact
-    assert f"could not discard the stored content {content}" in caplog.text
+    assert _model_text(scenario.repository.materialize(committed)) == "step 1"
+    scenario.training_commits.commit(_prepare(scenario))
+    _finish(scenario)
+    records = scenario.store.history()
+    assert len(records) == scenario.commit_number == 6
+    second = scenario.repository.require_current_artifact()
+    assert second.parent_revision == committed.revision
+    assert [record.snapshot for record in records if record.checkpoint] == [committed, second]
+    assert _model_text(scenario.repository.materialize(second)) == "step 2"

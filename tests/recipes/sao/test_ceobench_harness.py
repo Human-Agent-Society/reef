@@ -23,6 +23,9 @@ import openai
 import pytest
 import yaml
 from aiohttp import web
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+
 from tests.support.example_entrypoints import EXAMPLE_DIRS, load_harness
 from tests.support.served_app import Served
 
@@ -370,25 +373,39 @@ def play(monkeypatch, modules, harness, task, tools, responses):
 # The benchmark's agent loop (harness/agent.py)
 
 
-@pytest.mark.unit
-def test_agent_starts_without_a_system_prompt_and_rebuilds_it_each_week(monkeypatch) -> None:
+@pytest.mark.integration
+def test_weekly_resets_rebuild_memory_without_changing_the_benchmark_request(monkeypatch) -> None:
     modules = load_modules(monkeypatch)
+    tools = [{"name": "bash", "description": "Run bash", "parameters": {"type": "object", "properties": {}}}]
     model = Model(
         [
-            response(tool_call("c1", "bash", {"command": "ls"})),
+            response(tool_call("c1", "bash", {"command": "ls"}), prompt_tokens=40, completion_tokens=5),
             response(tool_call("c2", "bash", {"command": "./novamind-operation next-week"})),
             response(tool_call("c3", "bash", {"command": "cat MEMORY.md"})),
         ]
     )
     notes = Notes()
-    agent = modules.agent.BashAgent(
-        model, "reef", "PROMPT", [{"name": "bash", "description": "d", "parameters": {}}], notes
-    )
+    agent = modules.agent.BashAgent(model, "reef", "PROMPT", tools, notes)
 
     first = agent.act(dashboard(0, 0, 1_000_000), {"day": 0, "cash": 1_000_000})
     assert first.tool == "bash" and first.arguments == {"command": "ls"}
     # Week 0 is played without a system prompt: the benchmark's conversation starts empty.
     assert [m["role"] for m in model.requests[0]["messages"]] == ["user"]
+
+    request = model.requests[0]
+    assert set(request) == {
+        "model",
+        "messages",
+        "tools",
+        "tool_choice",
+        "max_completion_tokens",
+        "temperature",
+        "reasoning_effort",
+    }
+    assert request["model"] == "reef" and request["tool_choice"] == "auto" and request["temperature"] == 1.0
+    assert request["max_completion_tokens"] == 16384 and request["reasoning_effort"] == "none"
+    assert request["tools"] == [{"type": "function", "function": tools[0]}]
+    assert (agent.total_input_tokens, agent.total_output_tokens) == (40, 5)
 
     second = agent.act("docs  novamind-operation", {"day": 0, "cash": 1_000_000})
     assert second.arguments == {"command": "./novamind-operation next-week"}
@@ -409,40 +426,23 @@ def test_agent_starts_without_a_system_prompt_and_rebuilds_it_each_week(monkeypa
     assert messages[1]["content"].startswith("=== Week 1 Dashboard (Day 7) ===")
     assert agent.total_turns == 3 and agent.current_day == 7 and agent.turns_today == 1
 
+    assert (agent.total_input_tokens, agent.total_output_tokens) == (60, 11)
+    for sent in model.requests[1:]:
+        assert {k: v for k, v in sent.items() if k != "messages"} == {
+            k: v for k, v in request.items() if k != "messages"
+        }
 
-@pytest.mark.unit
-def test_agent_request_matches_the_benchmark_runner(monkeypatch) -> None:
+
+@pytest.mark.integration
+def test_skipped_calls_retain_provider_fields_and_missing_usage_does_not_shift_totals(monkeypatch) -> None:
     modules = load_modules(monkeypatch)
-    tools = [{"name": "bash", "description": "Run bash", "parameters": {"type": "object", "properties": {}}}]
-    model = Model([response(tool_call("c1", "bash", {"command": "ls"}), prompt_tokens=40, completion_tokens=5)])
-    agent = modules.agent.BashAgent(model, "reef", "PROMPT", tools, Notes())
-
-    agent.act("dashboard", {"day": 0})
-
-    request = model.requests[0]
-    assert set(request) == {
-        "model",
-        "messages",
-        "tools",
-        "tool_choice",
-        "max_completion_tokens",
-        "temperature",
-        "reasoning_effort",
-    }
-    assert request["model"] == "reef" and request["tool_choice"] == "auto" and request["temperature"] == 1.0
-    assert request["max_completion_tokens"] == 16384 and request["reasoning_effort"] == "none"
-    assert request["tools"] == [{"type": "function", "function": tools[0]}]
-    assert (agent.total_input_tokens, agent.total_output_tokens) == (40, 5)
-
-
-@pytest.mark.unit
-def test_agent_executes_the_first_tool_call_and_skips_the_rest(monkeypatch) -> None:
-    modules = load_modules(monkeypatch)
+    call = tool_call("c1", "read_file", {"path": "README.md"})
+    call.model_extra = {"extra_content": {"provider": {"signature": "opaque"}}}
+    first = response(call, tool_call("c2", "glob_files", {"pattern": "*"}))
+    first.usage = None
     model = Model(
         [
-            response(
-                tool_call("c1", "read_file", {"path": "README.md"}), tool_call("c2", "glob_files", {"pattern": "*"})
-            ),
+            first,
             response(tool_call("c3", "bash", {"command": "ls"})),
         ]
     )
@@ -451,6 +451,7 @@ def test_agent_executes_the_first_tool_call_and_skips_the_rest(monkeypatch) -> N
     action = agent.act("dashboard", {"day": 0})
     assert (action.tool, action.arguments) == ("read_file", {"path": "README.md"})
 
+    assert (agent.total_input_tokens, agent.total_output_tokens) == (0, 0)
     agent.act("# README", {"day": 0})
     messages = model.requests[1]["messages"]
     assert messages[1]["role"] == "assistant" and [c["id"] for c in messages[1]["tool_calls"]] == ["c1", "c2"]
@@ -462,15 +463,19 @@ def test_agent_executes_the_first_tool_call_and_skips_the_rest(monkeypatch) -> N
     }
     assert messages[3] == {"role": "tool", "content": "# README", "tool_call_id": "c1", "name": "read_file"}
 
+    assert messages[1]["tool_calls"][0]["extra_content"] == call.model_extra["extra_content"]
+    assert (agent.total_input_tokens, agent.total_output_tokens) == (10, 3)
 
-@pytest.mark.unit
-def test_agent_feeds_back_missing_tool_calls_and_invalid_json(monkeypatch) -> None:
+
+@pytest.mark.integration
+def test_missing_calls_and_invalid_json_never_dispatch_an_action_or_pollute_later_feedback(monkeypatch) -> None:
     modules = load_modules(monkeypatch)
     model = Model(
         [
             response(content="Let me think."),
             response(tool_call("c1", "bash", '{"command": "echo \\$HOME"}')),
             response(tool_call("c2", "bash", {"command": "ls"})),
+            response(tool_call("c3", "bash", {"command": "pwd"})),
         ]
     )
     agent = modules.agent.BashAgent(model, "reef", "PROMPT", [], Notes())
@@ -488,9 +493,14 @@ def test_agent_feeds_back_missing_tool_calls_and_invalid_json(monkeypatch) -> No
     # The response with the invalid call was never added to the conversation.
     assert [m["role"] for m in messages] == ["user", "assistant", "user", "user"]
 
+    assert agent.act("files", {"day": 0}).arguments == {"command": "pwd"}
+    messages = model.requests[-1]["messages"]
+    assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == ["c2"]
+    assert messages[-1]["content"] == "files"
 
-@pytest.mark.unit
-def test_agent_retries_retryable_errors_and_feeds_back_the_others(monkeypatch) -> None:
+
+@pytest.mark.integration
+def test_transient_failures_back_off_but_a_programming_error_stops_the_next_turn(monkeypatch) -> None:
     modules = load_modules(monkeypatch)
     waits = []
     monkeypatch.setattr(modules.agent.time, "sleep", waits.append)
@@ -502,6 +512,7 @@ def test_agent_retries_retryable_errors_and_feeds_back_the_others(monkeypatch) -
             openai.APITimeoutError(request=request),
             ValueError("context length exceeded"),
             response(tool_call("c1", "bash", {"command": "ls"})),
+            AttributeError("broken client"),
         ]
     )
     agent = modules.agent.BashAgent(model, "reef", "PROMPT", [], Notes())
@@ -515,6 +526,11 @@ def test_agent_retries_retryable_errors_and_feeds_back_the_others(monkeypatch) -
         "The previous API request failed with a non-retryable error:\nValueError: context length exceeded\n\n"
     )
     assert agent.total_turns == 1
+
+    with pytest.raises(AttributeError, match="broken client"):
+        agent.act("files", {"day": 0})
+    assert len(model.requests) == 5
+    assert waits == [10, 20, 15]
 
 
 @pytest.mark.property
@@ -557,8 +573,8 @@ def run_tool(modules, workspace: Path, name: str, args: dict, *, bash_timeout: i
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
-@pytest.mark.unit
-def test_tool_script_runs_bash_in_the_workspace_with_the_benchmark_output_format(monkeypatch, tmp_path) -> None:
+@pytest.mark.integration
+def test_the_workspace_survives_invalid_calls_timeouts_and_truncated_commands(monkeypatch, tmp_path) -> None:
     modules = load_modules(monkeypatch)
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -574,14 +590,6 @@ def test_tool_script_runs_bash_in_the_workspace_with_the_benchmark_output_format
     assert run_tool(modules, workspace, "bash", {"command": ""}) == {"result": "Error: No command provided"}
     long = run_tool(modules, workspace, "bash", {"command": "yes | head -c 40000"})["result"]
     assert len(long) < 31000 and "... (output truncated — exceeded 30,000 character limit) ..." in long
-
-
-@pytest.mark.unit
-def test_tool_script_times_out_bash_and_ends_the_run_only_for_next_week(monkeypatch, tmp_path) -> None:
-    modules = load_modules(monkeypatch)
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-
     slow = run_tool(modules, workspace, "bash", {"command": "echo partial; sleep 5"}, bash_timeout=1)
     assert slow == {"result": "partial\n\nError: Command timed out after 1 seconds"}
     advancing = run_tool(
@@ -593,10 +601,15 @@ def test_tool_script_times_out_bash_and_ends_the_run_only_for_next_week(monkeypa
         modules, workspace, "bash", {"command": "./novamind-operation next-week; echo step_week_timeout; exit 1"}
     )
     assert stalled["timeout"] == "next_week engine-side timeout (step_week_timeout)"
+    for malformed in (["ls"], "ls", 23, True):
+        assert run_tool(modules, workspace, "bash", malformed) == {
+            "result": "Error: Tool arguments must be a JSON object"
+        }
+    assert run_tool(modules, workspace, "bash", {"command": "cat hello.txt"}) == {"result": "hello\n"}
 
 
-@pytest.mark.unit
-def test_tool_script_file_tools_keep_the_benchmark_semantics(monkeypatch, tmp_path) -> None:
+@pytest.mark.integration
+def test_a_rejected_edit_keeps_the_last_version_readable_across_tool_processes(monkeypatch, tmp_path) -> None:
     modules = load_modules(monkeypatch)
     workspace = tmp_path / "ws"
     (workspace / "docs").mkdir(parents=True)
@@ -646,9 +659,21 @@ def test_tool_script_file_tools_keep_the_benchmark_semantics(monkeypatch, tmp_pa
     )
     assert json.loads(done.stdout) == {"memory": None}
 
+    assert run_tool(modules, workspace, "bash", {"command": "cat daily_scripts/w0.py"}) == {"result": "print(2)\n"}
+    assert (workspace / "docs" / "cli.md").read_text() == "# CLI\nnext-week\nstatus\n"
+    (workspace / "MEMORY.md").write_text("# Notes")
+    reread = subprocess.run(
+        [sys.executable, "-c", modules.tools.TOOL_SCRIPT],
+        input=json.dumps(call),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(reread.stdout) == {"memory": "# Notes"}
 
-@pytest.mark.unit
-def test_container_tools_run_the_script_as_the_agent_user(monkeypatch) -> None:
+
+@pytest.mark.integration
+def test_container_tools_read_memory_and_resume_as_the_same_user_after_a_timeout(monkeypatch) -> None:
     modules = load_modules(monkeypatch)
     calls = []
 
@@ -677,7 +702,8 @@ def test_container_tools_run_the_script_as_the_agent_user(monkeypatch) -> None:
             )
 
     loop = asyncio.new_event_loop()
-    threading.Thread(target=loop.run_forever, daemon=True).start()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
     try:
         tools = modules.tools.ContainerTools(
             Environment(), loop, workspace="/runs/run_1/agent_workspace", port=4242, user="agent", bash_timeout_s=60
@@ -689,8 +715,12 @@ def test_container_tools_run_the_script_as_the_agent_user(monkeypatch) -> None:
             "next_week timed out after 60s",
         )
         assert tools.memory() == "# notes"
+        assert tools.execute("bash", {"command": "pwd"}) == ("ran bash in /runs/run_1/agent_workspace on 4242", None)
     finally:
         loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        assert not thread.is_alive()
+        loop.close()
 
     assert calls[0][0] == "upload" and calls[0][2] == "/tmp/reef-ceobench-tools.py" and "tool executor" in calls[0][1]
     assert calls[1] == ("exec", "chmod 644 /tmp/reef-ceobench-tools.py", None, None)
@@ -700,13 +730,15 @@ def test_container_tools_run_the_script_as_the_agent_user(monkeypatch) -> None:
     )
     assert user == "agent" and timeout == 180
 
+    assert [call[2] for call in calls[2:]] == ["agent"] * 4
+
 
 # ---------------------------------------------------------------------------
 # The task container (harness/harbor_agent.py)
 
 
-@pytest.mark.unit
-def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) -> None:
+@pytest.mark.integration
+def test_the_engine_session_survives_a_status_outage_through_commit(monkeypatch) -> None:
     modules = load_modules(monkeypatch)
     calls = []
 
@@ -740,7 +772,8 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
             return SimpleNamespace(stdout='{"error": "URLError: refused"}\n', stderr="", return_code=0)
 
     loop = asyncio.new_event_loop()
-    threading.Thread(target=loop.run_forever, daemon=True).start()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
     try:
         environ = {"SAAS_BENCH_SOCIAL_POST_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "local", "HOME": "/home/x"}
         task = modules.harbor_agent.TaskContainer(Environment(), loop, environ=environ)
@@ -753,8 +786,13 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
         assert task.dashboard() == "=== Week 0 Dashboard (Day 0) ==="
         assert task.status() == {"day": 0, "cash": 0, "subscribers": 0, "timed_out": False}  # the benchmark's fallback
         task.commit_weeks(7)
+        assert task.query("SELECT 1") == [{"mrr": 42.0}]
+        task.commit_weeks(14)
     finally:
         loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        assert not thread.is_alive()
+        loop.close()
 
     command, cwd, env, timeout = calls[0]
     assert command == (
@@ -769,14 +807,16 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
     assert calls[2][0].endswith(
         "| python3 -c " + modules.harbor_agent.shlex.quote(modules.harbor_agent.ENGINE_READ_SCRIPT)
     )
-    assert calls[-1][0] == (
+    assert calls[-3][0] == (
         "/opt/ceobench/.venv/bin/python /opt/ceobench-engine.py commit --run-dir /runs/run_1"
         " --day 7 --tool-user custom-agent"
     )
 
+    assert calls[-1][0] == calls[-3][0].replace("--day 7", "--day 14")
 
-@pytest.mark.unit
-def test_engine_script_stop_reads_the_run_config_and_survives_a_missing_engine(tmp_path, monkeypatch, capsys) -> None:
+
+@pytest.mark.integration
+def test_stopping_a_missing_engine_twice_preserves_the_run_configuration(tmp_path, monkeypatch, capsys) -> None:
     run_dir = tmp_path / "run_1"
     (run_dir / "agent_workspace").mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps({"api_server_port": 1, "session_id": "s1"}))
@@ -786,6 +826,11 @@ def test_engine_script_stop_reads_the_run_config_and_survives_a_missing_engine(t
 
     answer = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert answer["final"] == {"day": 0, "cash": 0, "subscribers": 0, "timed_out": False} and answer["copied"] is False
+
+    before = (run_dir / "config.json").read_bytes()
+    runpy.run_path(str(ENGINE_PATH), run_name="__main__")
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1]) == answer
+    assert (run_dir / "config.json").read_bytes() == before
 
 
 # ---------------------------------------------------------------------------
@@ -820,15 +865,19 @@ def test_week_start_run_rate_uses_the_engine_mrr_else_the_listed_price_estimate(
 
 
 @pytest.mark.property
-def test_weekly_credit_tracks_the_value_horizon_and_the_end_of_the_rollout(monkeypatch) -> None:
-    report = load_modules(monkeypatch).report
-    # The horizon shrinks from 2 weeks to 1 to 0. A final settlement closes even the shortest window.
+@settings(max_examples=24, deadline=None)
+@given(rate=st.integers(0, 9000), horizon=st.integers(0, 6), discount=st.integers(0, 100).map(lambda x: x / 100))
+@example(rate=3000, horizon=2, discount=0.8)
+def test_weekly_credit_tracks_the_value_horizon_and_the_end_of_the_rollout(rate, horizon, discount) -> None:
+    with pytest.MonkeyPatch.context() as changes:
+        report = load_modules(changes).report
+    # Limit future revenue to the number of weeks left before settlement.
     cash = [1_000_000, 980_000, 985_000, 990_000, 995_000]
-    values = [1_001_400, 981_400, 986_400, 990_700, 995_000]
+    values = [amount + rate * 7 * min(4 - i, horizon) / 30 for i, amount in enumerate(cash)]
     for width in range(1, 6):
-        records = report.WeekRecords(total_weeks=4, horizon_weeks=2, credit_weeks=width, discount=0.8)
+        records = report.WeekRecords(total_weeks=4, horizon_weeks=horizon, credit_weeks=width, discount=discount)
         for week, opening in enumerate(cash):
-            records.open_week(start(report, week, 7 * week, opening, mrr=3_000))
+            records.open_week(start(report, week, 7 * week, opening, mrr=rate))
             assert [row[0] for row in records.finished_weeks()] == list(range(week - width + 1))
 
         closed = records.finished_weeks(final_cash=1_000_000)
@@ -836,10 +885,10 @@ def test_weekly_credit_tracks_the_value_horizon_and_the_end_of_the_rollout(monke
         for week, cash_end, value_end, credit in closed:
             assert cash_end == [*cash, 1_000_000][week + 1]
             window = [*values, 1_000_000][week : week + width + 1]
-            assert value_end == window[1]
+            assert value_end == pytest.approx(window[1])
             discounted = 0.0
             for before, after in reversed(list(pairwise(window))):
-                discounted = after - before + 0.8 * discounted
+                discounted = after - before + discount * discounted
             assert credit == pytest.approx(discounted / 1_000_000)
     assert report.valuation(100_000, 3_000, -1, 26) == 100_000
 
@@ -862,10 +911,14 @@ def test_score_scale_clips_outliers_and_divides_by_the_running_median(monkeypatc
         report.ScoreScale(clip=0)
 
 
-@pytest.mark.unit
-def test_week_records_close_weeks_over_the_credit_window(monkeypatch) -> None:
-    report = load_modules(monkeypatch).report
-    records = report.WeekRecords(total_weeks=4, credit_weeks=2, discount=0.5)
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(discount=st.integers(0, 100).map(lambda n: n / 100), final=st.integers(800000, 1200000))
+@example(discount=0.5, final=970000)
+def test_weekly_credit_follows_the_discounted_cash_path_through_final_settlement(discount, final) -> None:
+    with pytest.MonkeyPatch.context() as changes:
+        report = load_modules(changes).report
+    records = report.WeekRecords(total_weeks=4, credit_weeks=2, discount=discount)
     records.open_week(start(report, 0, 0, 1_000_000.0))
     records.add_turns(0, [turn("r-1", 10, 3, command="cat docs/cli.md"), turn("r-2", 20, 5)])
     records.open_week(start(report, 1, 7, 980_000.0, subscribers=30, prices=(10.0, 39.0, 99.0)))
@@ -880,7 +933,7 @@ def test_week_records_close_weeks_over_the_credit_window(monkeypatch) -> None:
         0,
         980_000.0,
         pytest.approx(value_1),
-        pytest.approx(((value_1 - 1e6) + 0.5 * (value_2 - value_1)) / 1e6),
+        pytest.approx(((value_1 - 1e6) + discount * (value_2 - value_1)) / 1e6),
     )
     assert records.turns == [
         {"receipt": "r-1", "tokens": 13, "week": 0, "decision": None, "finish_reason": None},
@@ -888,15 +941,20 @@ def test_week_records_close_weeks_over_the_credit_window(monkeypatch) -> None:
         {"receipt": "r-3", "tokens": 37, "week": 1, "decision": "next_week", "finish_reason": None},
     ]
     # The last weeks close with the rollout's final cash, valued as cash alone.
-    closed = {week: (cash_end, value_end) for week, cash_end, value_end, _credit in records.finished_weeks(970_000.0)}
-    assert closed[2] == (970_000.0, 970_000.0)
-    rows = records.summary(970_000.0)
+    closed = {week: (cash_end, value_end) for week, cash_end, value_end, _credit in records.finished_weeks(final)}
+    assert closed[2] == (final, final)
+    rows = records.summary(final)
     assert [(row["week"], row["turns"], row["decisions"]) for row in rows] == [(0, 2, 1), (1, 1, 1), (2, 0, 0)]
 
+    assert [week for week, *_ in records.finished_weeks(final)] == [0, 1, 2]
+    assert records.summary(final) == rows
+    assert records.finished_weeks() == [finished]
 
-@pytest.mark.unit
-def test_turn_decision_tells_company_changing_calls_from_reads(monkeypatch) -> None:
-    report = load_modules(monkeypatch).report
+
+@pytest.mark.integration
+def test_only_executed_tools_change_the_scripts_and_the_decisions_that_earn_credit(monkeypatch, tmp_path) -> None:
+    modules = load_modules(monkeypatch)
+    report = modules.report
     scripts: dict[str, str] = {}
     assert report.turn_decision(turn("r", 1, 1, command="./novamind-operation status"), scripts) is None
     assert report.turn_decision(turn("r", 1, 1, command="./novamind-operation next-week 'x'"), scripts) == "next_week"
@@ -923,6 +981,59 @@ def test_turn_decision_tells_company_changing_calls_from_reads(monkeypatch) -> N
     )
     assert report.turn_decision(turn("r", 1, 1, command="python3 analysis.py"), scripts) == "script"
     assert report.turn_decision(turn("r", 1, 1, command="python3 -c 'print(1)'"), scripts) is None
+
+    next_week = {"command": "./novamind-operation next-week 'grow' 990000 980000 970000"}
+    before = scripts.copy()
+    multi_call = {
+        "response": {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": json.dumps({"path": "docs/cli.md"})},
+                            },
+                            {
+                                "id": "c2",
+                                "type": "function",
+                                "function": {"name": "bash", "arguments": json.dumps(next_week)},
+                            },
+                            {
+                                "id": "c3",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps(
+                                        {"path": "skipped.py", "content": "nm.pricing.set_prices(A=10)"}
+                                    ),
+                                },
+                            },
+                        ],
+                    }
+                }
+            ]
+        }
+    }
+    assert report.turn_decision(multi_call, scripts) is None
+    assert scripts == before
+
+    harness = create_harness(monkeypatch, modules, tmp_path)
+    simulation = Simulation()
+    task, tools = Task(simulation), Tools(simulation)
+    responses = [
+        response(tool_call("c1", "read_file", {"path": "docs/cli.md"}), tool_call("c2", "bash", next_week)),
+        response(tool_call("c3", "bash", next_week)),
+        response(tool_call("c4", "bash", next_week)),
+    ]
+    context, model, _downloads = play(monkeypatch, modules, harness, task, tools, responses)
+    assert [name for name, _arguments in tools.calls] == ["read_file", "bash", "bash"]
+    assert context.metadata["reef"]["agent_record_decisions"] == [None, "next_week", "next_week"]
+    assert [payload["references"] for _scenario, payload in harness.client.calls] == [["r-2"], ["r-3"]]
+    assert [item["tool_call_id"] for item in model.requests[1]["messages"] if item["role"] == "tool"] == ["c2", "c1"]
 
 
 @pytest.mark.property
@@ -1017,8 +1128,8 @@ def test_training_steps_follow_only_activated_versions_served_by_the_engine(monk
 # One rollout through the Harbor agent (harness/harbor_agent.py)
 
 
-@pytest.mark.unit
-def test_trial_proxy_authorizes_model_calls_and_keeps_receipts(monkeypatch, tmp_path) -> None:
+@pytest.mark.integration
+def test_accepted_model_calls_keep_receipt_order_across_rejected_requests(monkeypatch, tmp_path) -> None:
     modules = load_modules(monkeypatch)
     harness = create_harness(monkeypatch, modules, tmp_path)
     received = []
@@ -1030,7 +1141,7 @@ def test_trial_proxy_authorizes_model_calls_and_keeps_receipts(monkeypatch, tmp_
             received.append((self.path, self.headers.get_all("Authorization"), self.headers["x-reef-scenario"], body))
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("x-reef-agent-record-id", "receipt-1")
+            self.send_header("x-reef-agent-record-id", f"receipt-{len(received)}")
             self.end_headers()
             self.wfile.write(json.dumps(completion).encode())
 
@@ -1065,6 +1176,13 @@ def test_trial_proxy_authorizes_model_calls_and_keeps_receipts(monkeypatch, tmp_
                     assert scenario == harness.scenario
                     assert body == {"model": "reef", "messages": []}
                     assert [turn["receipt"] for turn in harness.capture.snapshot()] == ["receipt-1"]
+                    with httpx.Client(base_url=url, trust_env=False) as caller:
+                        assert caller.post(path, json={}).status_code == 401
+                        assert (
+                            caller.post(path, headers=auth, json={"model": "reef", "messages": []}).status_code == 200
+                        )
+                    assert [turn["receipt"] for turn in harness.capture.snapshot()] == ["receipt-1", "receipt-2"]
+                    assert received[1:] == [received[0]]
                 finally:
                     proxy.shutdown()
         finally:
@@ -1072,8 +1190,8 @@ def test_trial_proxy_authorizes_model_calls_and_keeps_receipts(monkeypatch, tmp_
             thread.join()
 
 
-@pytest.mark.unit
-def test_harness_plays_the_rollout_and_reports_each_week_to_reef(monkeypatch, tmp_path) -> None:
+@pytest.mark.integration
+def test_weekly_reports_reconcile_with_the_committed_turn_log_and_token_totals(monkeypatch, tmp_path) -> None:
     modules = load_modules(monkeypatch)
     harness = create_harness(monkeypatch, modules, tmp_path)
     simulation = Simulation()
@@ -1141,9 +1259,18 @@ def test_harness_plays_the_rollout_and_reports_each_week_to_reef(monkeypatch, tm
         (7, "bash"),
     ]
 
+    turns = context.metadata["reef"]
+    assert sum(turns["agent_record_tokens"]) == context.n_input_tokens + context.n_output_tokens
+    assert [p["references"][0] for p in payloads] == [
+        receipt
+        for receipt, decision in zip(turns["agent_record_ids"], turns["agent_record_decisions"], strict=True)
+        if decision
+    ]
+    assert len(logged) - 1 == sum(row["turns"] for row in ceobench["weeks"])
 
-@pytest.mark.unit
-def test_reports_off_records_the_weeks_without_posting(monkeypatch, tmp_path) -> None:
+
+@pytest.mark.integration
+def test_disabling_reports_preserves_decisions_receipts_and_checkpoint_commits(monkeypatch, tmp_path) -> None:
     modules = load_modules(monkeypatch)
     harness = create_harness(monkeypatch, modules, tmp_path, env={"CEOBENCH_REPORTS": "0", "CEOBENCH_PACE_BATCH": "8"})
     assert harness.pacer is None
@@ -1153,7 +1280,8 @@ def test_reports_off_records_the_weeks_without_posting(monkeypatch, tmp_path) ->
         response(tool_call("c2", "bash", {"command": "./novamind-operation next-week 'b'"})),
     ]
 
-    context, _model, _downloads = play(monkeypatch, modules, harness, Task(simulation), Tools(simulation), responses)
+    task = Task(simulation)
+    context, _model, _downloads = play(monkeypatch, modules, harness, task, Tools(simulation), responses)
 
     assert harness.client.calls == []
     assert context.metadata["ceobench"]["reports"] is False
@@ -1162,24 +1290,33 @@ def test_reports_off_records_the_weeks_without_posting(monkeypatch, tmp_path) ->
         (1, True, 980_000.0),
     ]
 
+    assert task.commits == [7, 14]
+    assert context.metadata["reef"]["agent_record_ids"] == ["r-1", "r-2"]
+    assert context.metadata["reef"]["agent_record_decisions"] == ["next_week"] * 2
 
-@pytest.mark.unit
-def test_turns_longer_than_the_training_window_are_not_reported(monkeypatch, tmp_path) -> None:
+
+@pytest.mark.integration
+@pytest.mark.parametrize("first,second", [(60, 20), (46, 47), (47, 48), (48, 48), (20, 60)])
+def test_weekly_reports_select_only_turns_inside_the_training_window(monkeypatch, tmp_path, first, second) -> None:
     modules = load_modules(monkeypatch)
     harness = create_harness(monkeypatch, modules, tmp_path, env={"CEOBENCH_TRAIN_MAX_TOKENS": "50"})
     simulation = Simulation()
     responses = [
-        response(tool_call("c1", "bash", {"command": "./novamind-operation next-week 'a'"}), prompt_tokens=60),
-        response(tool_call("c2", "bash", {"command": "./novamind-operation next-week 'b'"}), prompt_tokens=20),
+        response(tool_call("c1", "bash", {"command": "./novamind-operation next-week 'a'"}), prompt_tokens=first),
+        response(tool_call("c2", "bash", {"command": "./novamind-operation next-week 'b'"}), prompt_tokens=second),
     ]
 
-    play(monkeypatch, modules, harness, Task(simulation), Tools(simulation), responses)
+    context, _, _ = play(monkeypatch, modules, harness, Task(simulation), Tools(simulation), responses)
 
-    assert [payload["references"] for _s, payload in harness.client.calls] == [["r-2"]]
+    totals = [first + 3, second + 3]
+    assert context.metadata["reef"]["agent_record_tokens"] == totals
+    assert [payload["references"] for _s, payload in harness.client.calls] == [
+        [f"r-{i}"] for i, tokens in enumerate(totals, 1) if tokens <= 50
+    ]
 
 
-@pytest.mark.unit
-def test_harness_ends_the_rollout_when_the_engine_times_out(monkeypatch, tmp_path) -> None:
+@pytest.mark.integration
+def test_an_engine_timeout_stops_the_remaining_turns_without_committing_a_future_week(monkeypatch, tmp_path) -> None:
     modules = load_modules(monkeypatch)
     harness = create_harness(monkeypatch, modules, tmp_path)
     simulation = Simulation()
@@ -1187,13 +1324,18 @@ def test_harness_ends_the_rollout_when_the_engine_times_out(monkeypatch, tmp_pat
     tools.execute = lambda name, arguments: SimpleNamespace(result="", timeout="next_week timed out after 3600s")
     responses = [response(tool_call("c1", "bash", {"command": "./novamind-operation next-week 'a'"}))]
 
-    context, _model, _downloads = play(monkeypatch, modules, harness, Task(simulation), tools, responses)
+    task = Task(simulation)
+    context, model, _downloads = play(monkeypatch, modules, harness, task, tools, responses)
 
     assert context.metadata["ceobench"]["outcome"] == "timeout"
 
+    assert len(model.requests) == 1
+    assert context.metadata["ceobench"]["sim_day"] == 0
+    assert 7 not in task.commits and 14 not in task.commits
 
-@pytest.mark.unit
-def test_gate_reads_the_engine_books_for_a_new_week_and_holds_for_training(monkeypatch, tmp_path) -> None:
+
+@pytest.mark.integration
+def test_a_lost_balance_sheet_keeps_last_week_and_truncated_turns_do_not_advance_pacing(monkeypatch, tmp_path) -> None:
     modules = load_modules(monkeypatch)
     harness = create_harness(
         monkeypatch, modules, tmp_path, env={"CEOBENCH_PACE_BATCH": "1", "CEOBENCH_PACE_TIMEOUT_S": "1"}
@@ -1204,39 +1346,36 @@ def test_gate_reads_the_engine_books_for_a_new_week_and_holds_for_training(monke
     simulation.subscribers = 3
     task = Task(simulation)
 
+    counted = []
+    wait = harness.pacer.wait
+
+    def observe(week, posted):
+        counted.append(posted)
+        return wait(week, posted)
+
+    monkeypatch.setattr(harness.pacer, "wait", observe)
     harness.enter_week(task, 0, 0)
     start = harness.records.weeks[0].start
     assert start.mrr == 30.0 and start.run_rate == 30.0
     task.query = lambda sql: (_ for _ in ()).throw(RuntimeError("no books"))
-    harness.records.add_turns(0, [turn("r-1", 10, 3)])
-    harness.enter_week(task, 1, 7)  # week 0 is reported; the pacer then waits for its batch
-    assert harness.records.weeks[1].start.mrr is None
-    assert [payload["references"] for _s, payload in harness.client.calls] == [["r-1"]]
-    assert harness.pacer.expected_steps(1) == 1
-
-
-@pytest.mark.unit
-def test_a_turn_at_the_token_limit_is_not_reported_and_the_pacer_does_not_count_it(monkeypatch, tmp_path) -> None:
-    modules = load_modules(monkeypatch)
-    harness = create_harness(monkeypatch, modules, tmp_path)
-    counted = []
-    harness.pacer = SimpleNamespace(wait=lambda week, posted: counted.append(posted) or 0.0)
-    task = Task(Simulation())
-    harness.enter_week(task, 0, 0)
     cut = turn("r-1", 10, 3)
     cut["response"]["choices"][0]["finish_reason"] = "length"
     harness.records.add_turns(0, [cut, turn("r-2", 10, 3)])
-    harness.enter_week(task, 1, 7)
+    harness.enter_week(task, 1, 7)  # week 0 is reported; the pacer then waits for its batch
+    assert harness.records.weeks[1].start.mrr is None
     assert [payload["references"] for _s, payload in harness.client.calls] == [["r-2"]]
+    assert harness.pacer.expected_steps(1) == 1
+
     assert counted == [0, 1]
+    assert harness.records.weeks[0].start == start
 
 
 # ---------------------------------------------------------------------------
 # The task and the entry point
 
 
-@pytest.mark.unit
-def test_scorer_locates_the_single_run_and_prefers_the_checkpointed_database(tmp_path) -> None:
+@pytest.mark.integration
+def test_the_scorer_reopens_the_live_database_only_after_the_checkpoint_is_removed(tmp_path) -> None:
     score = load_score_module()
     runs = tmp_path / "runs"
     run_dir = runs / "run_abc123"
@@ -1255,9 +1394,14 @@ def test_scorer_locates_the_single_run_and_prefers_the_checkpointed_database(tmp
     with pytest.raises(FileNotFoundError):
         score.find_run_dir(tmp_path / "empty")
 
+    (runs / "run_def456").rmdir()
+    assert score.find_world_db(score.find_run_dir(runs)).read_bytes() == b"checkpointed"
+    (run_dir / "world.nmdb").unlink()
+    assert score.find_world_db(score.find_run_dir(runs)).read_bytes() == b"live"
 
-@pytest.mark.unit
-def test_entrypoint_runs_one_rollout_and_drains_training(monkeypatch, capsys) -> None:
+
+@pytest.mark.integration
+def test_the_entrypoint_retries_a_failed_trial_with_matching_identity_before_draining(monkeypatch, capsys) -> None:
     provide_harness(monkeypatch)
     calls = []
 
@@ -1267,6 +1411,8 @@ def test_entrypoint_runs_one_rollout_and_drains_training(monkeypatch, capsys) ->
 
         async def run(self, task, agent, tags=None):
             calls.append((self.path, Path(task), agent, tags))
+            if len(calls) == 1:
+                return SimpleNamespace(rewards={}, tags={"error": "environment failed"}, uri="file:///failed-trial")
             return SimpleNamespace(rewards={"reward": 0.9, "final_cash": 900000.0}, tags={}, uri="file:///trial")
 
     reef_eval = ModuleType("reef_eval")
@@ -1281,11 +1427,15 @@ def test_entrypoint_runs_one_rollout_and_drains_training(monkeypatch, capsys) ->
     }.items():
         monkeypatch.setenv(key, value)
 
+    with pytest.raises(RuntimeError, match="Harbor trial failed: environment failed"):
+        runpy.run_path(str(EXAMPLE_DIR / "run.py"))
+    assert "not reachable" not in capsys.readouterr().out
     runpy.run_path(str(EXAMPLE_DIR / "run.py"))
 
     # One rollout: the policy adapts inside the rollout it is scored on.
-    (lab, task, agent, tags), *rest = calls
-    assert not rest
+    first, second = calls
+    assert first == second
+    lab, task, agent, tags = second
     assert str(task.relative_to(EXAMPLE_DIR)) == "harbor"
     assert agent == {"name": "harness:HarborAgent", "model_name": "reef", "kwargs": {"seed": 43, "days": 14}}
     assert tags == {"seed": 43, "days": 14, "scenario": "ceobench-host-test"}
@@ -1294,8 +1444,8 @@ def test_entrypoint_runs_one_rollout_and_drains_training(monkeypatch, capsys) ->
     assert "reward" in out and "not reachable" in out
 
 
-@pytest.mark.unit
-def test_the_drain_reads_again_after_an_error_that_passes(monkeypatch) -> None:
+@pytest.mark.integration
+def test_training_requires_a_quiet_window_after_recovery_and_stops_on_service_loss(monkeypatch) -> None:
     provide_harness(monkeypatch)
 
     class Lab:
@@ -1349,30 +1499,27 @@ def test_the_drain_reads_again_after_an_error_that_passes(monkeypatch) -> None:
     driver["wait_for_training"]()
     assert clock[0] == driver["TRAIN_DRAIN_TIMEOUT_S"]
 
+    for gap in (10, 20, 100):
+        clock[0] = 0.0
+        quiet = driver["TRAIN_QUIET_S"]
 
-@pytest.mark.unit
-def test_entrypoint_fails_when_harbor_reports_an_error(monkeypatch) -> None:
-    provide_harness(monkeypatch)
+        def counts(_steps, gap=gap, quiet=quiet):
+            if clock[0] < quiet:
+                return 4
+            return None if clock[0] < quiet + gap else 5
 
-    class Lab:
-        def __init__(self, _path):
-            pass
-
-        async def run(self, _task, _agent, tags=None):
-            return SimpleNamespace(rewards={}, tags={"error": "environment failed"}, uri="file:///failed-trial")
-
-    reef_eval = ModuleType("reef_eval")
-    reef_eval.Lab = Lab
-    monkeypatch.setitem(sys.modules, "reef_eval", reef_eval)
-    monkeypatch.setenv("REEF_SERVICE_URL", "http://127.0.0.1:1/")
-    monkeypatch.setenv("REEF_TOKEN", "test-token")
-
-    with pytest.raises(RuntimeError, match="Harbor trial failed: environment failed"):
-        runpy.run_path(str(EXAMPLE_DIR / "run.py"))
+        monkeypatch.setitem(driver["wait_for_training"].__globals__, "training_step_count", counts)
+        assert driver["wait_for_training"]() == 5
+        assert clock[0] == quiet * 2 + gap
+    clock[0] = 0.0
+    monkeypatch.setitem(
+        driver["wait_for_training"].__globals__, "training_step_count", lambda _steps: driver["SERVICE_GONE"]
+    )
+    assert driver["wait_for_training"]() == 0 and clock[0] == 0
 
 
-@pytest.mark.unit
-def test_task_pins_the_upstream_commit_and_ships_no_credentials() -> None:
+@pytest.mark.property
+def test_the_pinned_task_keeps_its_job_options_and_every_run_directory_inside_the_mount() -> None:
     dockerfile = (EXAMPLE_DIR / "harbor" / "environment" / "Dockerfile").read_text(encoding="utf-8")
     assert "ARG CEOBENCH_COMMIT=d2b7b32e5301a571b77f5f68bd1032adbcd5b464" in dockerfile
     assert "COPY engine.py /opt/ceobench-engine.py" in dockerfile
@@ -1389,99 +1536,21 @@ def test_task_pins_the_upstream_commit_and_ships_no_credentials() -> None:
     config = json.loads((EXAMPLE_DIR / "config.json").read_text(encoding="utf-8"))
     assert not config["job_parameters"]["options"].keys() & deployment["training"]["options"].keys()
 
-
-@pytest.mark.unit
-def test_the_stack_gives_the_rounds_docker_the_run_directory_at_its_host_path() -> None:
     stack = yaml.safe_load((EXAMPLE_DIR / "docker-compose.yaml").read_text(encoding="utf-8"))["services"]["reef"]
     assert {"${RUN_DIR}:${RUN_DIR}", "/var/run/docker.sock:/var/run/docker.sock"} <= set(stack["volumes"])
-    deployment = yaml.safe_load((EXAMPLE_DIR / "serve.yaml").read_text(encoding="utf-8"))
+
     # Reef writes the files of each round below the artifact work directory.
     assert deployment["storage"]["artifact-work-dir"].startswith("${RUN_DIR}/")
     assert deployment["reef"]["recipe-api-url"] == "${REEF_SERVICE_URL:?}"
     assert {"RUN_DIR", "REEF_SERVICE_URL", "REEF_TOKEN"} <= stack["environment"].keys()
-
-
-@pytest.mark.unit
-def test_agent_preserves_provider_tool_fields_and_optional_sdk_usage(monkeypatch) -> None:
-    modules = load_modules(monkeypatch)
-    call = tool_call("c1", "bash", {"command": "ls"})
-    call.model_extra = {"extra_content": {"provider": {"signature": "opaque"}}}
-    completion = response(call)
-    completion.usage = None
-    agent = modules.agent.BashAgent(Model([completion]), "reef", "PROMPT", [], Notes())
-
-    action = agent.act("dashboard", {"day": 0})
-
-    assert action.tool == "bash"
-    assert agent.total_input_tokens == 0
-    assert agent.total_output_tokens == 0
-    assert agent.conversation[-1].as_payload()["tool_calls"][0]["extra_content"] == call.model_extra["extra_content"]
-
-
-@pytest.mark.unit
-def test_agent_propagates_programming_errors_instead_of_retrying(monkeypatch) -> None:
-    modules = load_modules(monkeypatch)
-    agent = modules.agent.BashAgent(Model([AttributeError("broken client")]), "reef", "PROMPT", [], Notes())
-
-    with pytest.raises(AttributeError, match="broken client"):
-        agent.act("dashboard", {"day": 0})
-
-
-@pytest.mark.unit
-def test_turn_decision_ignores_skipped_tool_calls(monkeypatch, tmp_path) -> None:
-    modules = load_modules(monkeypatch)
-    report = modules.report
-    next_week = {"command": "./novamind-operation next-week 'grow' 990000 980000 970000"}
-    scripts: dict[str, str] = {}
-    multi_call = {
-        "response": {
-            "choices": [
-                {
-                    "message": {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": "c1",
-                                "type": "function",
-                                "function": {"name": "read_file", "arguments": json.dumps({"path": "docs/cli.md"})},
-                            },
-                            {
-                                "id": "c2",
-                                "type": "function",
-                                "function": {"name": "bash", "arguments": json.dumps(next_week)},
-                            },
-                            {
-                                "id": "c3",
-                                "type": "function",
-                                "function": {
-                                    "name": "write_file",
-                                    "arguments": json.dumps(
-                                        {"path": "skipped.py", "content": "nm.pricing.set_prices(A=10)"}
-                                    ),
-                                },
-                            },
-                        ],
-                    }
-                }
-            ]
-        }
-    }
-    assert report.turn_decision(multi_call, scripts) is None
-    assert scripts == {}
-
-    harness = create_harness(monkeypatch, modules, tmp_path)
-    simulation = Simulation()
-    task, tools = Task(simulation), Tools(simulation)
-    responses = [
-        response(tool_call("c1", "read_file", {"path": "docs/cli.md"}), tool_call("c2", "bash", next_week)),
-        response(tool_call("c3", "bash", next_week)),
-        response(tool_call("c4", "bash", next_week)),
-    ]
-    context, _model, _downloads = play(monkeypatch, modules, harness, task, tools, responses)
-    assert [name for name, _arguments in tools.calls] == ["read_file", "bash", "bash"]
-    assert context.metadata["reef"]["agent_record_decisions"] == [None, "next_week", "next_week"]
-    assert [payload["references"] for _scenario, payload in harness.client.calls] == [["r-2"], ["r-3"]]
+    for directory in ("/tmp/one", "/tmp/two runs"):
+        locations = [deployment["reef"]["run-dir"], deployment["reef"]["recipe-sources"]["config"]["path"]]
+        locations.extend(
+            deployment["storage"][key] for key in ("artifact-work-dir", "artifact-repository", "agent-record-dir")
+        )
+        rendered = [Path(path.replace("${RUN_DIR}", directory)) for path in locations]
+        assert all(path.is_relative_to(directory) for path in rendered)
+        assert len(set(rendered)) == len(locations)
 
 
 @pytest.mark.property
@@ -1523,9 +1592,3 @@ def test_turn_decision_returns_none_when_any_call_has_invalid_json_arguments(mon
     assert report.turn_decision(captured(("bash", with_raw_key)), scripts) == "next_week"
     # Empty argument strings pass the agent's `if call.function.arguments:` check.
     assert report.turn_decision(captured(("bash", json.dumps(next_week)), ("read_file", "")), scripts) == "next_week"
-
-
-@pytest.mark.unit
-def test_tool_script_rejects_non_object_arguments(monkeypatch, tmp_path) -> None:
-    modules = load_modules(monkeypatch)
-    assert run_tool(modules, tmp_path, "bash", ["ls"]) == {"result": "Error: Tool arguments must be a JSON object"}
