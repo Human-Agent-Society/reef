@@ -40,9 +40,7 @@ def wait_until(
         raise AssertionError(f"{message} within {timeout_seconds} s")
 
 
-def wait_for_value[
-    T
-](
+def wait_for_value[T](
     read: Callable[[], T | None],
     *,
     timeout_seconds: float = WAIT_SECONDS,
@@ -103,9 +101,7 @@ async def async_wait_until(
         raise AssertionError(f"{message} within {timeout_seconds} s")
 
 
-async def async_wait_for_value[
-    T
-](
+async def async_wait_for_value[T](
     read: Callable[[], Awaitable[T | None]],
     *,
     timeout_seconds: float = WAIT_SECONDS,

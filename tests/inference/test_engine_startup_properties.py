@@ -9,9 +9,6 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.chat_backend import ChatBackend
-from tests.support.coordination import memory_coordination
-from tests.support.serving import serve_payload
 
 from reef.control.workers.served_models import retry_delay_seconds
 from reef.core.serving import ServedArtifact
@@ -28,6 +25,9 @@ from reef.inference.engines.sglang.engine import ReefSGLangEngine
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.remote.runtime import serving_engine_config
 from reef.inference.types import RuntimeLoadId
+from tests.support.chat_backend import ChatBackend
+from tests.support.coordination import memory_coordination
+from tests.support.serving import serve_payload
 
 pytestmark = pytest.mark.unit
 

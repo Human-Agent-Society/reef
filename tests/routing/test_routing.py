@@ -13,7 +13,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.routing.routing_fakes import preview_reply
 
 from reef.core.http.errors import translate_model_error
 from reef.inference.http import HttpInferenceHandler
@@ -27,6 +26,7 @@ from reef.routing.manifest import (
     check_policy_change,
 )
 from reef.routing.preview import checked_selection
+from tests.routing.routing_fakes import preview_reply
 
 ROUTER_HASH = "3" * 64
 

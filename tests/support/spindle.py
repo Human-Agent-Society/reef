@@ -4,15 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tests.support.chat_templates import CharTemplate
-from tests.support.hugging_face_hub import COMMIT
-
 from reef.artifact.sources import HuggingFaceRevision
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.spindle_backend.export import CheckpointExporter
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
+from tests.support.chat_templates import CharTemplate
+from tests.support.hugging_face_hub import COMMIT
 
 MODEL = "org/model"
 

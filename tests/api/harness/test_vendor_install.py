@@ -15,15 +15,6 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import (
-    PI_FAKE,
-    build_harness_backend,
-    changed_rules,
-    harness_jobs,
-    make_pi_binary,
-    rebuilt_live,
-)
-from tests.support.harness_service import backend_step
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxUnavailableError
@@ -43,6 +34,15 @@ from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
 from reef.train.types.results import TrainingCommit
+from tests.support.harness_jobs import (
+    PI_FAKE,
+    build_harness_backend,
+    changed_rules,
+    harness_jobs,
+    make_pi_binary,
+    rebuilt_live,
+)
+from tests.support.harness_service import backend_step
 
 PI_PIN = "@earendil-works/pi-coding-agent@0.84.2"
 

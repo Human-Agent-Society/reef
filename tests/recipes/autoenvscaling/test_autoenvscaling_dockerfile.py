@@ -15,10 +15,10 @@ from typing import Any
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.recipes.autoenvscaling.rounds import RECIPE
-from tests.support.harbor_tasks import DOCUMENT
 
 from recipes.beta.autoenvscaling.recipe.src import admission
+from tests.recipes.autoenvscaling.rounds import RECIPE
+from tests.support.harbor_tasks import DOCUMENT
 
 SPADE = RECIPE.parents[1] / "spade" / "recipe" / "src"
 TMUX = "FROM python:3.12-slim\nRUN apt-get install -y tmux\n"

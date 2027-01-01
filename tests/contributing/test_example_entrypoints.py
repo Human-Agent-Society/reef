@@ -18,6 +18,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from packaging.requirements import Requirement
+
 from tests.support.example_entrypoints import EXAMPLE_DIRS, ROOT, load_harness
 
 REEF_EVAL_EXAMPLE_DIRS = (

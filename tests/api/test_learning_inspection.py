@@ -6,7 +6,6 @@ import asyncio
 from dataclasses import replace
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -19,6 +18,7 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
 
 
 def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path):
@@ -115,7 +115,7 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
                 assert (await client.get(f"/reef/scenarios/one/commits?{query}", headers=headers)).status == 400
             assert "payload" not in page["records"][0]
             response = await client.get(
-                f'/reef/scenarios/one/records?after_sequence={page["next_after_sequence"]}', headers=headers
+                f"/reef/scenarios/one/records?after_sequence={page['next_after_sequence']}", headers=headers
             )
             tail = await response.json()
             assert [r["agent_record_id"] for r in tail["records"]] == ["waiting"]
@@ -174,7 +174,7 @@ def test_record_list_filters_by_request_type(tmp_path):
             assert [r["agent_record_id"] for r in first["records"]] == ["ask-1", "ask-2"]
             tail = await (
                 await client.get(
-                    f'/reef/scenarios/one/records?request_type=report&after_sequence={first["next_after_sequence"]}',
+                    f"/reef/scenarios/one/records?request_type=report&after_sequence={first['next_after_sequence']}",
                     headers=headers,
                 )
             ).json()

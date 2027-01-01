@@ -10,6 +10,25 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from reef.evaluation.harness.runner import TaskEvaluationWorker
+from reef.execution.sandbox.process import LocalExecutor
+from reef.harness.adapters import get_adapter
+from reef.harness.runners.native import run_loop, serve
+from reef.harness.runners.native.graph import LOOP_LOG_CHARS, TRANSITIONS_PER_STEP
+from reef.harness.runners.native.host import NativeHost
+from reef.harness.runners.native.loader import LoadError, load_loop
+from reef.harness.runs.model_binding import ModelBinding, ModelBindings
+from reef.harness.runs.run import TaskResult
+from reef.harness.runs.trajectory import stage_path
+from reef.harness.tree.checks import NATIVE_GRAPH_MAX_STEPS, validate_native_loop
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.harness.tree.validate import validate_tree
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.training.job_data import JobData
+from reef.train.harness_backend.backend import HarnessBackend
+from reef.train.harness_backend.state import HarnessState
+from reef.train.types.results import TrainingCommit
 from tests.support.harness_jobs import MODEL, harness_backend
 from tests.support.harness_render import NATIVE_SEED_FILES, NATIVE_SEED_TOOLS, native_loop, native_tool, write_rendered
 from tests.support.harness_service import backend_step
@@ -33,25 +52,6 @@ from tests.support.native_serve import (
 from tests.support.polling import wait_until
 from tests.support.strategies import resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
-
-from reef.evaluation.harness.runner import TaskEvaluationWorker
-from reef.execution.sandbox.process import LocalExecutor
-from reef.harness.adapters import get_adapter
-from reef.harness.runners.native import run_loop, serve
-from reef.harness.runners.native.graph import LOOP_LOG_CHARS, TRANSITIONS_PER_STEP
-from reef.harness.runners.native.host import NativeHost
-from reef.harness.runners.native.loader import LoadError, load_loop
-from reef.harness.runs.model_binding import ModelBinding, ModelBindings
-from reef.harness.runs.run import TaskResult
-from reef.harness.runs.trajectory import stage_path
-from reef.harness.tree.checks import NATIVE_GRAPH_MAX_STEPS, validate_native_loop
-from reef.harness.tree.tree import HarnessTree, TreePatch
-from reef.harness.tree.validate import validate_tree
-from reef.protocol.evaluation.scores import RolloutScore
-from reef.protocol.training.job_data import JobData
-from reef.train.harness_backend.backend import HarnessBackend
-from reef.train.harness_backend.state import HarnessState
-from reef.train.types.results import TrainingCommit
 
 NATIVE = get_adapter("native")
 # The seed graph as code: ask the model, run its tool calls while it asks for them, return on text.

@@ -6,8 +6,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+
 from tests.support import script_process
 from tests.support.script_process import run_script
 
@@ -38,30 +42,49 @@ def last_line(text: str) -> str:
     return text.strip().rsplit("\n", 1)[-1]
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("program", PROGRAMS.values(), ids=PROGRAMS)
-def test_a_program_ends_as_in_a_new_interpreter(program: str, tmp_path: Path) -> None:
+@pytest.mark.property
+@settings(max_examples=2, deadline=None)
+@given(st.permutations(tuple(PROGRAMS)), st.lists(st.text("ab AZ_-ç\t", max_size=8), max_size=4))
+@example(tuple(PROGRAMS), ["one", "two"])
+def test_mixed_script_exits_preserve_arguments_output_and_the_next_interpreter(order, extra):
     env = {"PATH": os.environ["PATH"], "PYTHONPATH": os.environ.get("PYTHONPATH", ""), "GIVEN": "a"}
-    script = tmp_path / "script.py"
-    script.write_text(program)
-    for arguments in (["-c", program, "one"], [str(script), "one", "two"]):
-        ours, theirs = run_script(arguments, env=env, timeout=30), in_interpreter(arguments, env)
-        assert (ours.returncode, ours.stdout) == (theirs.returncode, theirs.stdout)
-        assert last_line(ours.stderr) == last_line(theirs.stderr)
+    with TemporaryDirectory() as root:
+        for index, name in enumerate(order):
+            program = PROGRAMS[name]
+            script = Path(root) / f"script {index}.py"
+            script.write_text(program)
+            for arguments in (["-c", program, *extra[:1]], [str(script), *extra]):
+                ours = run_script(arguments, env=env, timeout=30)
+                theirs = in_interpreter(arguments, env)
+                assert (ours.returncode, ours.stdout, last_line(ours.stderr)) == (
+                    theirs.returncode,
+                    theirs.stdout,
+                    last_line(theirs.stderr),
+                ), (name, arguments)
+        # The same servers must still be able to execute a clean command after any exit.
+        probe = run_script(
+            ["-c", "import os; print(os.environ.get('GIVEN'))"], env={**env, "GIVEN": "next"}, timeout=30
+        )
+        assert (probe.returncode, probe.stdout, probe.stderr) == (0, "next\n", "")
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("script", SCRIPTS)
-def test_a_recipe_script_imports_what_it_needs(script: str) -> None:
-    # Outside a round, each script ends with an error that names what Reef sets.
+@pytest.mark.integration
+def test_every_installed_recipe_reaches_the_round_check_in_both_interpreters() -> None:
+    required = ("REEF_RECIPE_API_URL", "REEF_RECIPE_TOKEN", "REEF_ROUND_FILE")
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    ours, theirs = (run([str(REPO_ROOT / script)], env) for run in (in_child, in_interpreter))
-    assert ours.returncode == theirs.returncode != 0
-    assert last_line(ours.stderr) == last_line(theirs.stderr)
-
-
-def in_child(arguments: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    return run_script(arguments, env=env, timeout=30)
+    for key in required:
+        env.pop(key, None)
+    assert SCRIPTS
+    for script in SCRIPTS:
+        args = [str(REPO_ROOT / script)]
+        expected = in_interpreter(args, env)
+        actual = run_script(args, env=env, timeout=30)
+        assert actual.returncode == expected.returncode != 0, script
+        assert actual.stdout == expected.stdout, script
+        error = last_line(actual.stderr)
+        assert error == last_line(expected.stderr), script
+        # Equal import failures would also give equal exits. Require the recipe's own diagnostic.
+        assert error.startswith("RuntimeError:") and all(key in error for key in required), (script, error)
 
 
 @pytest.mark.acceptance
@@ -77,39 +100,70 @@ def test_consecutive_scripts_have_isolated_modules_and_different_hash_seeds() ->
         previous = seed
 
 
-@pytest.mark.unit
-def test_a_script_that_does_not_end_is_killed() -> None:
-    program = "import time\nprint('began', flush=True)\nwhile True:\n    time.sleep(1)"
+@pytest.mark.integration
+def test_timeout_keeps_both_streams_and_later_runs_survive_server_replacement() -> None:
+    env = dict(os.environ)
+    program = "import sys,time\nprint('began',flush=True)\nprint('waiting',file=sys.stderr,flush=True)\nwhile True: time.sleep(1)"
     with pytest.raises(subprocess.TimeoutExpired) as late:
-        run_script(["-c", program], env=dict(os.environ), timeout=1)
-    assert late.value.stdout == "began\n"
-    assert run_script(["-c", "print(1)"], env=dict(os.environ), timeout=30).stdout == "1\n"
+        run_script(["-c", program], env=env, timeout=1)
+    assert (late.value.stdout, late.value.stderr) == ("began\n", "waiting\n")
+    for phase in ("after timeout", "after restart"):
+        if phase == "after restart":
+            for server in script_process.servers:
+                server.close()
+        for i in range(2):
+            args = ["-c", "import sys; print(*sys.argv[1:])", phase, str(i)]
+            answer = run_script(args, env=env, timeout=30)
+            assert (answer.returncode, answer.stdout, answer.stderr) == (0, f"{phase} {i}\n", "")
+        assert all(server.process.poll() is None for server in script_process.servers)
 
 
-@pytest.mark.unit
-def test_a_server_that_ended_is_replaced() -> None:
-    def scripts() -> list[str]:
-        return [run_script(["-c", "print(1)"], env=dict(os.environ), timeout=30).stdout for _ in range(2)]
+@pytest.mark.integration
+def test_import_path_precedence_and_customizations_do_not_leak_between_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = dict(os.environ)
+    run_script(["-c", ""], env=original, timeout=30)
+    roots = [tmp_path / "one", tmp_path / "two"]
+    for root, value in zip(roots, (7, 9), strict=True):
+        root.mkdir()
+        (root / "sitecustomize.py").write_text(f"import json\njson.dumps = lambda value: 'patched {value}'\n")
+        (root / "only_of_this_test.py").write_text(f"value = {value}\n")
+    args = ["-c", "import json,sys,only_of_this_test as m; print(json.dumps(1),sys.path[1],m.value)"]
+    for paths, expected in ((roots, 7), (roots[::-1], 9)):
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([*map(str, paths), original.get("PYTHONPATH", "")]))
+        env = dict(os.environ)
+        ours = run_script(args, env=env, timeout=30)
+        assert ours.returncode == 0, ours.stderr
+        assert ours.stdout == in_interpreter(args, env).stdout == f"patched {expected} {paths[0]} {expected}\n"
+    for _ in range(2):
+        clean = run_script(
+            ["-c", "import json,importlib.util; print(json.dumps(1), importlib.util.find_spec('only_of_this_test'))"],
+            env=original,
+            timeout=30,
+        )
+        assert (clean.returncode, clean.stdout, clean.stderr) == (0, "1 None\n", "")
 
-    assert scripts() == ["1\n", "1\n"]
-    for server in script_process.servers:
-        server.close()
-    assert scripts() == ["1\n", "1\n"]
 
-
-@pytest.mark.unit
-def test_the_sitecustomize_of_a_path_that_a_test_adds_runs_first(tmp_path: Path) -> None:
-    (tmp_path / "sitecustomize.py").write_text("import json\njson.dumps = lambda value: 'patched'\n")
-    env = {**os.environ, "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
-    program = "import json, sys; print(json.dumps(1), sys.path[1])"
-    ours = run_script(["-c", program], env=env, timeout=30)
-    assert ours.stdout == in_interpreter(["-c", program], env).stdout == f"patched {tmp_path}\n"
-
-
-@pytest.mark.unit
-def test_a_path_that_a_test_sets_for_its_own_process_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    run_script(["-c", ""], env=dict(os.environ), timeout=30)
-    (tmp_path / "only_of_this_test.py").write_text("value = 7\n")
-    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
-    program = "import only_of_this_test; print(only_of_this_test.value)"
-    assert run_script(["-c", program], env=dict(os.environ), timeout=30).stdout == "7\n"
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(
+    st.text("ab01_-", min_size=1, max_size=8),
+    st.text("cd23_-", min_size=1, max_size=8),
+)
+@example("real_dir", "link_dir")
+def test_symlinked_script_resolves_sys_path_like_python(target_name: str, link_name: str) -> None:
+    """Symlinked script paths put the resolved script directory on sys.path[0], matching Python."""
+    env = {"PATH": os.environ["PATH"], "PYTHONPATH": os.environ.get("PYTHONPATH", "")}
+    program = "import sys; print(sys.argv[0], sys.path[0])"
+    with TemporaryDirectory() as root:
+        target_dir = Path(root) / target_name
+        target_dir.mkdir()
+        script = target_dir / "entry.py"
+        script.write_text(program)
+        link_dir = Path(root) / link_name
+        link_dir.symlink_to(target_dir, target_is_directory=True)
+        linked_script = link_dir / "entry.py"
+        ours = run_script([str(linked_script)], env=env, timeout=30)
+        theirs = in_interpreter([str(linked_script)], env)
+        assert (ours.returncode, ours.stdout, ours.stderr) == (theirs.returncode, theirs.stdout, theirs.stderr)

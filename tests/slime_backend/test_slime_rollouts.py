@@ -12,6 +12,7 @@ import fcntl
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import sys
@@ -19,9 +20,11 @@ import threading
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from contextlib import closing
 from enum import Enum
 from itertools import pairwise, product
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
@@ -29,20 +32,21 @@ import pytest
 from harbor.agents.terminus_2 import Terminus2
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.utils.import_path import import_class
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from litellm.litellm_core_utils import logging_worker
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
-from tests.support.cancellation import cancel_twice
 
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
 from reef.execution.sandbox.process import SandboxCapacityError
 from reef.harness.harbor.event_loops import LoopFreeLocks, ThreadLoggingWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.harbor.terminus import ContextEndedTerminus2
-from reef.protocol.samples.generator import TaskRollout
 from reef.storage.durable_files import write_json
 from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
+from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
     TASK_ROLLOUTS_FILE,
     PartialRolloutRecord,
@@ -67,9 +71,9 @@ from reef.train.slime_backend.rollouts import (
     check_task_job_options,
     generate_task_rollout,
     rollout_context_tokens,
-    training_rollout_failure_cause,
 )
 from reef.train.task_rollouts import NO_VERIFIER_REWARD_ERROR, HarborSettings, TooManyRolloutsFailedError
+from tests.support.cancellation import cancel_twice
 
 DISTRIBUTION = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
 
@@ -107,7 +111,7 @@ class Chat(EngineChat):
         return self.reply
 
 
-GENERATED = {
+GENERATED: dict[str, Any] = {
     "text": "done",
     "meta_info": {
         "output_token_logprobs": [[-0.1, 7, None], [-0.2, 8, None]],
@@ -249,6 +253,14 @@ def sessions():
 class FakeSample:
     """The fields of Slime's ``Sample`` that a generate function reads and writes."""
 
+    tokens: list[int]
+    response: str
+    response_length: int
+    loss_mask: list[int]
+    rollout_log_probs: list[float]
+    weight_versions: list[str]
+    reward: float
+
     class Status(Enum):
         PENDING = "pending"
         COMPLETED = "completed"
@@ -260,90 +272,55 @@ class FakeSample:
         self.group_index = group_index
         self.metadata = metadata or {}
         self.status = FakeSample.Status.PENDING
-        self.rollout_topk_token_ids = None
-        self.rollout_topk_log_probs = None
+        self.rollout_topk_token_ids: list[list[int]] | None = None
+        self.rollout_topk_log_probs: list[list[float]] | None = None
         self.remove_sample = False
 
 
-@pytest.mark.unit
-def test_one_call_becomes_one_sample_with_the_verifiers_reward(tmp_path, sessions) -> None:
-    source = source_of(tmp_path)
-    fields = run_one(sessions(source, AgentLab(reward=0.5)), source)
-    sample = FakeSample()
-    apply_fields(sample, fields)
-    assert sample.tokens == [1, 2, 3, 7, 8]
-    assert (sample.response_length, sample.loss_mask, sample.rollout_log_probs) == (2, [1, 1], [-0.1, -0.2])
-    assert (sample.reward, sample.status, sample.remove_sample) == (0.5, FakeSample.Status.COMPLETED, False)
-    assert (sample.weight_versions, sample.response, sample.group_index) == (["3"], "done", 2)
-    assert read_task_rollout_results(Path(source.job_directory)) == (
-        TaskRolloutResult("token", "add", 0, 0.5, True, ""),
-    )
-
-
-@pytest.mark.unit
-def test_several_calls_become_one_sample_whose_later_prompt_tokens_are_masked(tmp_path, sessions) -> None:
-    source = source_of(tmp_path)
-    fields = run_one(sessions(source, AgentLab(turns=2)), source)
-    # The first prompt is the prompt. The second call's new prompt token, 9, is a response token with mask 0.
-    assert fields.tokens == (1, 2, 3, 7, 8, 9, 7, 8)
-    assert fields.response_length == 5
-    assert fields.loss_mask == (1, 1, 0, 1, 1)
-    assert fields.rollout_log_probs == (-0.1, -0.2, 0.0, -0.1, -0.2)
-    assert fields.weight_versions == ("3", "3")
-
-
-@pytest.mark.unit
-def test_a_last_call_at_its_token_limit_truncates_the_sample(tmp_path, sessions) -> None:
-    source = source_of(tmp_path)
-    assert run_one(sessions(source, AgentLab(), answer=(200, LIMITED)), source).status == "truncated"
-
-
-@pytest.mark.unit
-def test_score_centering_gets_a_head_per_response_token_with_a_uniform_head_where_masked(tmp_path, sessions) -> None:
-    heads = [[[-0.1, 7, None], [-2.5, 9, None]], [[-0.2, 8, None], [-1.9, 7, None]]]
-    answer = {"text": "done", "meta_info": {**GENERATED["meta_info"], "output_top_logprobs": heads}}
-    source = source_of(tmp_path)
-    fields = run_one(sessions(source, AgentLab(turns=2), answer=(200, answer), top_k=2), source)
-    assert fields.topk_token_ids == ((7, 9), (8, 7), (0, 1), (7, 9), (8, 7))
-    assert fields.topk_log_probs[2] == pytest.approx((-0.6931471, -0.6931471))
-    assert fields.topk_log_probs[0] == (-0.1, -2.5)
-    # A removed sample has a head too: Slime validates the heads of every sample.
-    removed = removed_fields("failed", 2)
-    assert removed.topk_token_ids == ((0, 1),) and len(removed.topk_log_probs) == 1
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("lab", "answer", "reward", "error"),
-    [
-        (AgentLab(reward=None), (200, GENERATED), None, "no finite primary reward"),
-        (AgentLab(error="the sandbox did not start"), (200, GENERATED), None, "the sandbox did not start"),
-        # The verifier scored the rollout, but the agent made no call: the sample cannot train, and the reward reports.
-        (AgentLab(reward=1.0, turns=0), (200, GENERATED), 1.0, "no model call"),
-        (
-            AgentLab(reward=0.0),
-            (200, {**GENERATED, "meta_info": {**GENERATED["meta_info"], "finish_reason": {"type": "abort"}}}),
-            None,
-            "abort",
-        ),
-        # An agent that gives up when the engines fail.
-        (AgentLab(), (500, "no engine"), None, "HTTPError 500"),
-    ],
-)
-def test_a_failed_rollout_is_a_removed_sample_outside_its_prompt_group(
-    tmp_path, sessions, lab, answer, reward, error
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(1, 5), st.booleans(), st.booleans(), st.sampled_from([-1.0, 0.0, 0.5, 1.0]))
+@example(1, False, False, 0.5)
+@example(1, True, False, 1.0)
+@example(2, False, False, 1.0)
+@example(2, False, True, 1.0)
+def test_each_turn_trains_only_engine_tokens_and_carries_matching_heads_through_the_session(
+    turns, limited, center, reward
 ) -> None:
-    source = source_of(tmp_path)
-    fields = run_one(sessions(source, lab, answer=answer), source)
-    sample = FakeSample(index=5, group_index=2)
-    apply_fields(sample, fields)
-    assert sample.remove_sample and sample.status == FakeSample.Status.ABORTED
-    assert (sample.tokens, sample.response_length, sample.loss_mask, sample.reward) == ([0, 0], 1, [0], 0.0)
-    # Slime keys a group's mean and deviation by group_index: this index of its own leaves the group's statistics.
-    assert sample.group_index == -6
-    assert error in sample.metadata["abort_reason"]
-    (result,) = read_task_rollout_results(Path(source.job_directory))
-    assert (result.reward, result.assembled) == (reward, False)
+    class HistoryChat(Chat):
+        def render(self, messages, template_kwargs):
+            return [1, 2, 3] + [7, 8, 9] * (len(messages) // 2)
+
+    answer = LIMITED if limited else GENERATED
+    top_k = 2 if center else 0
+    if center:
+        answer = {**answer, "meta_info": {**answer["meta_info"], "output_top_logprobs": HEADS}}
+    chat = HistoryChat((200, answer), topk_logprobs=top_k)
+    with TemporaryDirectory() as directory:
+        source = source_of(Path(directory))
+        lab = AgentLab(turns=turns, reward=reward)
+        with closing(HarborRolloutSession(source, chat=chat, model="/models/m", top_k=top_k, lab=lab)) as session:
+            sample = FakeSample()
+            apply_fields(sample, run_one(session, source, 2))
+        assert read_task_rollout_results(Path(source.job_directory)) == (
+            TaskRolloutResult("token", "add", 2, reward, True, ""),
+        )
+    assert len(chat.bodies) == turns
+    assert sample.tokens == [1, 2, 3] + [7, 8, 9] * (turns - 1) + [7, 8]
+    assert sample.response_length == 3 * turns - 1
+    assert sample.loss_mask == ([1, 1, 0] * turns)[:-1]
+    assert sample.rollout_log_probs == ([-0.1, -0.2, 0.0] * turns)[:-1]
+    assert sample.status == (FakeSample.Status.TRUNCATED if limited else FakeSample.Status.COMPLETED)
+    assert not sample.remove_sample and (sample.reward, sample.response, sample.group_index) == (reward, "done", 2)
+    assert sample.weight_versions == ["3"] * turns
+    if center:
+        assert sample.rollout_topk_token_ids == ([[7, 9], [8, 7], [0, 1]] * turns)[:-1]
+        expected = [[-0.1, -2.5], [-0.2, -1.9], [-math.log(2)] * 2]
+        assert sample.rollout_topk_log_probs is not None
+        for i, row in enumerate(sample.rollout_topk_log_probs):
+            assert row == pytest.approx(expected[i % 3])
+    else:
+        assert sample.rollout_topk_token_ids is sample.rollout_topk_log_probs is None
 
 
 @pytest.mark.parametrize(("settings", "rewards"), [({}, []), ({"verifier_timeout_reward": 0.0}, [0.0])])
@@ -371,13 +348,6 @@ class RaisingLab(AgentLab):
         raise RuntimeError("the Modal client failed")
 
 
-@pytest.mark.unit
-def test_a_rollout_that_raises_stops_only_itself(tmp_path, sessions) -> None:
-    source = source_of(tmp_path)
-    fields = run_one(sessions(source, RaisingLab()), source)
-    assert fields.remove_sample and "the Modal client failed" in fields.error
-
-
 class ForkLab(AgentLab):
     """The second call's prompt rewrites the first prompt, so the calls are no one linear rollout."""
 
@@ -392,42 +362,90 @@ class ForkChat(Chat):
         return [1, 2, 3] if len(messages) == 1 else [40, 41, 42]
 
 
-@pytest.mark.unit
-def test_calls_that_do_not_assemble_are_a_removed_sample(tmp_path) -> None:
+@pytest.mark.integration
+def test_a_mixed_group_isolates_every_failure_and_preserves_only_verifier_scores(tmp_path) -> None:
+    class CapacityLab(AgentLab):
+        async def run(self, *args, **kwargs):
+            raise SandboxCapacityError("no capacity")
+
+    class CatchingHttpLab(AgentLab):
+        async def run(self, *args, **kwargs):
+            try:
+                return await super().run(*args, **kwargs)
+            except urllib.error.HTTPError as error:
+                return RolloutRow(rewards={}, error=f"HTTP {error.code}")
+
+    class ScriptedLab(AgentLab):
+        current: AgentLab
+
+        async def run(self, *args, **kwargs):
+            return await self.current.run(*args, **kwargs)
+
     source = source_of(tmp_path, scaffold_tolerance=0)
-    session = HarborRolloutSession(source, chat=ForkChat((200, GENERATED)), model="/models/m", top_k=0, lab=ForkLab())
-    try:
-        fields = run_one(session, source)
-    finally:
-        session.close()
-    assert fields.remove_sample and "do not assemble" in fields.error
-    (result,) = read_task_rollout_results(Path(source.job_directory))
-    assert (result.reward, result.assembled) == (1.0, False)
+    abort = {**GENERATED, "meta_info": {**GENERATED["meta_info"], "finish_reason": {"type": "abort"}}}
+    lab = ScriptedLab()
+    chat = ForkChat((200, GENERATED))
+    failures = [
+        (AgentLab(reward=None), (200, GENERATED), None, "no finite primary reward", "verifier_failed"),
+        (
+            AgentLab(error="the sandbox did not start"),
+            (200, GENERATED),
+            None,
+            "the sandbox did not start",
+            OTHER_FAILURE_CAUSE,
+        ),
+        (AgentLab(turns=0), (200, GENERATED), 1.0, "no model call", None),
+        (ForkLab(), (200, GENERATED), 1.0, "do not assemble", None),
+        (RaisingLab(), (200, GENERATED), None, "the Modal client failed", OTHER_FAILURE_CAUSE),
+        (CapacityLab(), (200, GENERATED), None, "no capacity", "sandbox_capacity"),
+        (AgentLab(reward=0.0), (200, abort), None, "abort", "provider_unavailable"),
+        (AgentLab(), (500, "no engine"), None, "HTTPError 500", OTHER_FAILURE_CAUSE),
+    ]
+    for status, provider_cause in [
+        (402, "provider_credit"),
+        (401, "provider_access"),
+        (403, "provider_access"),
+        (429, "provider_throttled"),
+        (500, "provider_unavailable"),
+    ]:
+        failures.append((CatchingHttpLab(), (status, "error"), None, f"HTTP {status}", provider_cause))
 
-
-@pytest.mark.unit
-def test_importing_job_validation_does_not_load_the_harbor_loop_workers() -> None:
-    # Other tests already use the workers. Check the startup path in a fresh interpreter.
-    script = """
-import sys
-import reef.train.slime_backend.jobs
-
-assert "reef.harness.harbor.event_loops" not in sys.modules
-assert "litellm" not in sys.modules
-"""
-    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
-
-
-@pytest.mark.unit
-def test_a_session_lets_a_lab_of_its_own_run_trials_on_several_loops(tmp_path, monkeypatch) -> None:
-    # A lab of the deployment can run Harbor's trials without reef-eval's lab, which installs the same objects.
-    monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", LoggingWorker())
-    source = source_of(tmp_path)
-    session = HarborRolloutSession(source, chat=ForkChat((200, GENERATED)), model="/models/m", top_k=0, lab=ForkLab())
-    session.close()
-    assert isinstance(DockerEnvironment._image_build_locks, LoopFreeLocks)
-    assert isinstance(logging_worker.GLOBAL_LOGGING_WORKER, ThreadLoggingWorker)
+    with closing(HarborRolloutSession(source, chat=chat, model="/models/m", top_k=0, lab=lab)) as session:
+        for index, (behavior, answer, reward, error, cause) in enumerate(failures, start=5):
+            lab.current, chat.reply = behavior, answer
+            sample = FakeSample(index=index, group_index=2, metadata={"task": "add"})
+            apply_fields(sample, run_one(session, source, 2))
+            assert sample.remove_sample and sample.status == FakeSample.Status.ABORTED
+            assert (sample.tokens, sample.response_length, sample.loss_mask, sample.reward) == ([0, 0], 1, [0], 0.0)
+            # Slime normalizes scores per group, so every removed sample must be alone.
+            assert sample.group_index == -1 - index and sample.metadata["task"] == "add"
+            assert error in sample.metadata["abort_reason"]
+            row = read_task_rollout_results(tmp_path / "job")[-1]
+            assert row == TaskRolloutResult("token", "add", 2, reward, False, sample.metadata["abort_reason"], cause)
+        lab.current, chat.reply = AgentLab(reward=0.0), (200, GENERATED)
+        good = run_one(session, source, 2)
+        assert good.reward == 0.0 and not good.remove_sample
+    rows = read_task_rollout_results(tmp_path / "job")
+    assert len(rows) == len(failures) + 1
+    assert rows[-1] == TaskRolloutResult("token", "add", 2, 0.0, True, "")
+    assert task_job_metrics(["add"], rows) == {
+        "rollout_rewards": {"add": [1.0, 1.0, 0.0]},
+        "rollout_samples": 1,
+        "removed_rollouts": 13,
+        "failed_rollouts": 11,
+        "scored_share": 3 / 14,
+        "failed_by_cause": {
+            OTHER_FAILURE_CAUSE: 3,
+            "provider_access": 2,
+            "provider_credit": 1,
+            "provider_throttled": 1,
+            "provider_unavailable": 2,
+            "sandbox_capacity": 1,
+            "verifier_failed": 1,
+        },
+    }
+    raw = [json.loads(line) for line in (tmp_path / "job" / TASK_ROLLOUTS_FILE).read_text().splitlines()]
+    assert all(("cause" in line) == (line["reward"] is None) for line in raw)
 
 
 class TerminusLab(AgentLab):
@@ -448,6 +466,7 @@ class TerminusLab(AgentLab):
             except urllib.error.HTTPError as error:
                 if error.code != 400 or "context_length_exceeded" not in error.read().decode():
                     raise
+                assert self.reward is not None
                 return RolloutRow(rewards={"reward": self.reward})
             note = "shorter" if choice["finish_reason"] == "length" else "next"
             messages += [choice["message"], {"role": "user", "content": note}]
@@ -465,43 +484,39 @@ def run_with_character_chat(tmp_path: Path, chat: CharacterChat, reward: float) 
         session.close()
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("reply", "context", "reply_limits", "trained"),
-    [
-        # Prompts of 6, 14 and 22 tokens leave 24, 16 and 8 for "ok"; the fourth, of 30 tokens, fills the context.
-        ("ok", 30, [24, 16, 8], 6),
-        # The second reply is cut to the 6 tokens left, and the agent sends it back with a request to answer shorter.
-        # That prompt is longer than the context, so the resend ends the rollout instead of making another call.
-        ("abcdefgh", 26, [20, 6], 14),
-    ],
-)
-def test_a_full_context_ends_the_rollout_with_its_scored_calls_as_a_truncated_sample(
-    tmp_path, reply, context, reply_limits, trained
-) -> None:
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.text(alphabet="abcdefghΩ", min_size=1, max_size=14), st.integers(4, 52))
+@example("ok", 30)
+@example("abcdefgh", 26)
+@example("ok", 6)
+def test_context_exhaustion_preserves_exactly_the_answered_prefix_and_the_verifier_score(reply, context) -> None:
     chat = CharacterChat(reply, max_context_tokens=context)
-    fields = run_with_character_chat(tmp_path, chat, 0.75)
-    # Each call's reply fits the context with its prompt, and the prompt that fills it reaches no engine.
-    assert [body["sampling_params"]["max_new_tokens"] for body in chat.bodies] == reply_limits
-    assert all(len(body["input_ids"]) + body["sampling_params"]["max_new_tokens"] == context for body in chat.bodies)
-    # The sample is the linear history of the answered calls: the engines' tokens train, the agent's notes do not.
-    assert not fields.remove_sample and (fields.reward, fields.status) == (0.75, "truncated")
-    assert fields.tokens[:6] == (ROLES["user"], *map(ord, "task"), ROLES["assistant"])
-    assert len(fields.tokens) <= context and sum(fields.loss_mask) == trained
-    assert set(zip(fields.loss_mask, fields.rollout_log_probs, strict=True)) == {(1, -0.1), (0, 0.0)}
-    (result,) = read_task_rollout_results(tmp_path / "job")
-    assert result == TaskRolloutResult("token", "add", 0, 0.75, True, "")
-
-
-@pytest.mark.unit
-def test_a_first_prompt_that_fills_the_context_trains_no_token(tmp_path) -> None:
-    chat = CharacterChat("ok", max_context_tokens=6)
-    fields = run_with_character_chat(tmp_path, chat, 1.0)
-    assert chat.bodies == []
-    assert fields.remove_sample and not any(fields.loss_mask) and "context_length_exceeded" in fields.error
-    # The verifier's score is reported, but no call was answered, so nothing trains.
-    (result,) = read_task_rollout_results(tmp_path / "job")
-    assert (result.reward, result.assembled) == (1.0, False)
+    with TemporaryDirectory() as directory:
+        score = 1.0 if context <= 6 else 0.75
+        fields = run_with_character_chat(Path(directory), chat, score)
+        (record,) = read_task_rollout_results(Path(directory) / "job")
+    assert (record.reward, record.assembled) == (score, context > 6)
+    if context <= 6:
+        assert chat.bodies == []
+        assert fields.remove_sample and not any(fields.loss_mask) and "context_length_exceeded" in fields.error
+        return
+    assert record == TaskRolloutResult("token", "add", 0, score, True, "")
+    assert not fields.remove_sample and (fields.reward, fields.status) == (score, "truncated")
+    prompt = [ROLES["user"], *map(ord, "task"), ROLES["assistant"]]
+    note = [ROLES["user"], *map(ord, "next"), ROLES["assistant"]]
+    reply_ids = list(map(ord, reply))
+    # Each complete exchange adds the answer and a note. A cut reply always fills the remaining space.
+    turns = 1 + (context - len(prompt) - 1) // (len(reply_ids) + len(note))
+    assert len(chat.bodies) == turns
+    for turn, body in enumerate(chat.bodies):
+        history = prompt + (reply_ids + note) * turn
+        assert body["input_ids"] == history
+        assert body["sampling_params"]["max_new_tokens"] == context - len(history)
+    assert list(fields.tokens) == (prompt + (reply_ids + note) * (turns - 1) + reply_ids)[:context]
+    mask = [1] * len(reply_ids)
+    assert list(fields.loss_mask) == ((mask + [0] * len(note)) * (turns - 1) + mask)[: context - len(prompt)]
+    assert fields.rollout_log_probs == tuple(-0.1 * trained for trained in fields.loss_mask)
 
 
 class AgentRecordingLab(AgentLab):
@@ -516,27 +531,33 @@ class AgentRecordingLab(AgentLab):
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
 
-@pytest.mark.unit
-def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_a_named_agent_runs_as_named(
-    tmp_path, sessions
-) -> None:
-    default, named = AgentRecordingLab(), AgentRecordingLab()
-    default_source = source_of(tmp_path / "default")
-    run_one(sessions(default_source, default), default_source)
-    agent = {"name": "pi", "model_name": "openai/{model}", "kwargs": {"api_base": "{base_url}/v1"}}
-    named_source = source_of(tmp_path / "named", agent=agent)
-    run_one(sessions(named_source, named), named_source)
-    assert len(default.agents) == len(named.agents) == 1
-    default_agent = default.agents[0]
-    named_agent = named.agents[0]
-    # Without summarization, a full context raises Harbor's context error, which the agent's run turns into its end.
-    assert "name" not in default_agent and default_agent["kwargs"]["enable_summarize"] is False
-    assert default_agent["model_name"] == "openai//models/m"
-    # The class is the harness's own.
-    agent_class = import_class(default_agent["import_path"])
-    assert agent_class is ContextEndedTerminus2 and issubclass(agent_class, Terminus2)
-    # A named agent keeps its own configuration, and with it its own handling of a full context.
-    assert named_agent["name"] == "pi" and named_agent["kwargs"].keys() == {"api_base"}
+@pytest.mark.integration
+def test_default_and_named_agents_keep_each_others_options_out_of_concurrent_rollouts(tmp_path, sessions) -> None:
+    named: dict[str, Any] = {"name": "pi", "model_name": "openai/{model}", "kwargs": {"api_base": "{base_url}/v1"}}
+    sources = [source_of(tmp_path / name, agent=agent) for name, agent in [("default", None), ("named", named)]]
+    labs = [AgentRecordingLab(), AgentRecordingLab()]
+    pair = [sessions(source, lab) for source, lab in zip(sources, labs, strict=True)]
+
+    async def run_both():
+        return await asyncio.gather(
+            *(
+                session.run("add", Path(source.tasks[0][1]), index)
+                for index in range(2)
+                for session, source in zip(pair, sources, strict=True)
+            )
+        )
+
+    assert all(not fields.remove_sample and fields.reward == 1.0 for fields in asyncio.run(run_both()))
+    for lab in labs:
+        assert len(lab.agents) == 2
+        assert all(agent["model_name"] == "openai//models/m" for agent in lab.agents)
+    for agent in labs[0].agents:
+        assert "name" not in agent and agent["kwargs"]["enable_summarize"] is False
+        cls = import_class(agent["import_path"])
+        assert cls is ContextEndedTerminus2 and issubclass(cls, Terminus2)
+    for agent in labs[1].agents:
+        assert agent["name"] == "pi" and agent["kwargs"].keys() == {"api_base"}
+    assert named["kwargs"]["api_base"] == "{base_url}/v1"
 
 
 class BlockingLab(AgentLab):
@@ -548,12 +569,14 @@ class BlockingLab(AgentLab):
         self.two_running = threading.Event()
         self.three_running = threading.Event()
         self.release = threading.Event()
+        self.loops: list[asyncio.AbstractEventLoop] = []
         self.running = 0
         self.most = 0
         self.all_released = True
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         with self.lock:
+            self.loops.append(asyncio.get_running_loop())
             self.running += 1
             self.most = max(self.most, self.running)
             if self.running == 2:
@@ -567,26 +590,36 @@ class BlockingLab(AgentLab):
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
 
-@pytest.mark.unit
-def test_a_blocking_agent_leaves_slimes_loop_free_and_concurrency_bounds_the_rollouts(tmp_path, sessions) -> None:
-    source = source_of(tmp_path, concurrency=2)
+@pytest.mark.integration
+def test_blocked_trials_share_a_remote_build_and_write_once_per_group_on_independent_loops(
+    tmp_path, sessions, monkeypatch
+) -> None:
+    monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", LoggingWorker())
+    source = source_of(tmp_path, concurrency=2, sandbox="modal")
     lab = BlockingLab()
     session = sessions(source, lab)
+    assert isinstance(DockerEnvironment._image_build_locks, LoopFreeLocks)
+    assert isinstance(logging_worker.GLOBAL_LOGGING_WORKER, ThreadLoggingWorker)
     ((name, path),) = source.tasks
 
     async def scenario() -> None:
         rollouts = [asyncio.create_task(session.run(name, Path(path), index)) for index in range(5)]
         # The loop goes on while two agents block, and it alone releases them.
-        assert await asyncio.to_thread(lab.two_running.wait, 5)
-        # Without a bound, a third rollout starts while the first two block.
-        assert not await asyncio.to_thread(lab.three_running.wait, 0.2)
-        lab.release.set()
-        await asyncio.gather(*rollouts)
+        try:
+            assert await asyncio.to_thread(lab.two_running.wait, 5)
+            assert not await asyncio.to_thread(lab.three_running.wait, 0.2)
+        finally:
+            lab.release.set()
+        samples = await asyncio.gather(*rollouts)
+        assert all(not sample.remove_sample and sample.reward == 1.0 for sample in samples)
 
     asyncio.run(scenario())
-    # A wait that ended by itself would hide a loop that the agents blocked.
-    assert lab.all_released
-    assert lab.most == 2 and lab.runs == 5
+    assert lab.all_released and lab.most == 2 and lab.runs == 5 and lab.builds == ["add"]
+    assert len(set(lab.loops)) == 5 and all(loop.is_closed() for loop in lab.loops)
+    rows = read_task_rollout_results(tmp_path / "job")
+    assert sorted(row.group_index for row in rows if row.assembled) == list(range(5))
+    assert len(rows) == 5
 
 
 class HangingLab(AgentLab):
@@ -611,7 +644,7 @@ class HangingLab(AgentLab):
 @pytest.mark.integration
 def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp_path, sessions) -> None:
     source = source_of(tmp_path)
-    assert generate_task_rollout.abort_mode == "request"
+    assert vars(generate_task_rollout)["abort_mode"] == "request"
     assert GENERATE_FUNCTION_PATH.rpartition(".") == (slime_rollouts.__name__, ".", "generate_task_rollout")
     lab = HangingLab()
     session = sessions(source, lab)
@@ -634,59 +667,49 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
     assert read_task_rollout_results(Path(source.job_directory)) == ()
 
 
-@pytest.mark.unit
-def test_a_remote_environment_builds_once_for_the_tasks_rollouts(tmp_path, sessions) -> None:
-    source = source_of(tmp_path, sandbox="modal", concurrency=2)
-    lab = AgentLab()
-    session = sessions(source, lab)
-    ((name, path),) = source.tasks
+@pytest.mark.integration
+def test_only_new_groups_retry_shared_failed_or_cancelled_builds_and_success_is_reused(tmp_path, sessions) -> None:
+    class RetryingLab(AgentLab):
+        async def build_environment(self, task_path, *, overrides):
+            self.builds.append(task_path.name)
+            if len(self.builds) <= 2:
+                return "no template"
+            if len(self.builds) == 3:
+                raise SandboxCapacityError("no build capacity")
+            if len(self.builds) == 4:
+                raise asyncio.CancelledError
+            return ""
 
-    async def scenario() -> None:
-        await asyncio.gather(*(session.run(name, Path(path), index) for index in range(3)))
-
-    asyncio.run(scenario())
-    assert lab.builds == ["add"] and lab.runs == 3
-
-
-@pytest.mark.unit
-def test_a_failed_build_removes_the_tasks_samples_after_a_second_try(tmp_path, sessions) -> None:
     source = source_of(tmp_path, sandbox="e2b")
-    lab = AgentLab(build_error="no template")
+    lab = RetryingLab()
     session = sessions(source, lab)
     ((name, path),) = source.tasks
 
-    async def scenario() -> None:
-        async def group(index: int) -> list[SampleFields]:
+    async def scenario():
+        async def group(index):
             return await asyncio.gather(*(session.run(name, Path(path), index) for _ in range(2)))
 
-        failed = await group(0)
-        assert all(fields.remove_sample and "did not start: no template" in fields.error for fields in failed)
-        assert lab.builds == ["add", "add"] and lab.runs == 0
-        lab.build_error = ""
-        assert all(fields.remove_sample for fields in await group(0))
-        assert not any(fields.remove_sample for fields in await group(1))
-        assert not any(fields.remove_sample for fields in await group(2))
+        for index, error in [
+            (0, "did not start: no template"),
+            (0, "no template"),
+            (1, "no build capacity"),
+            (0, "no build capacity"),
+        ]:
+            assert all(sample.remove_sample and error in sample.error for sample in await group(index))
+        assert len(lab.builds) == 3 and lab.runs == 0
+        for index in (2, 2, 1):
+            with pytest.raises(asyncio.CancelledError):
+                await session.run(name, Path(path), index)
+        assert len(lab.builds) == 4
+        for index in (3, 4):
+            assert all(not sample.remove_sample for sample in await group(index))
 
     asyncio.run(scenario())
-    assert lab.builds == ["add", "add", "add"] and lab.runs == 4
-
-
-@pytest.mark.unit
-def test_a_later_group_rebuilds_after_a_cancelled_build(tmp_path, sessions) -> None:
-    source = source_of(tmp_path, sandbox="e2b")
-    lab = AgentLab()
-    session = sessions(source, lab)
-    ((name, path),) = source.tasks
-
-    async def scenario() -> SampleFields:
-        cancelled = asyncio.get_running_loop().create_future()
-        cancelled.cancel()
-        session.builds[Path(path)] = (0, cancelled)
-        return await session.run(name, Path(path), 1)
-
-    fields = asyncio.run(scenario())
-    assert not fields.remove_sample
-    assert lab.builds == ["add"] and lab.runs == 1
+    assert lab.builds == ["add"] * 5 and lab.runs == 4
+    rows = read_task_rollout_results(tmp_path / "job")
+    assert [row.cause for row in rows] == ["sandbox_start_failed"] * 4 + ["sandbox_capacity"] * 4 + [None] * 4
+    assert [row.group_index for row in rows] == [0] * 4 + [1, 1, 0, 0, 3, 3, 4, 4]
+    assert all(row.reward is None for row in rows[:8])
 
 
 class EnvironmentLab(AgentLab):
@@ -701,13 +724,13 @@ class EnvironmentLab(AgentLab):
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("listed", [True, False])
-def test_rollouts_of_a_task_with_prepared_images_start_with_no_build_first(
-    tmp_path, sessions, monkeypatch, listed
+@pytest.mark.integration
+def test_only_the_exact_prepared_path_can_start_among_concurrent_tasks_with_the_same_name(
+    tmp_path, sessions, monkeypatch
 ) -> None:
     source = source_of(tmp_path, sandbox="e2b", concurrency=2)
     ((name, path),) = source.tasks
+    _, other = source_of(tmp_path / "other").tasks[0]
     image = {
         "directory": "environment",
         "source_image": None,
@@ -716,27 +739,27 @@ def test_rollouts_of_a_task_with_prepared_images_start_with_no_build_first(
         "start": None,
         "ready": None,
     }
-    images_file = tmp_path / "task-images.json"
-    images_file.write_text(json.dumps({path if listed else str(tmp_path / "other" / "add"): [image]}))
-    monkeypatch.setenv("REEF_TASK_IMAGES", str(images_file))
+    images = tmp_path / "task-images.json"
+    images.write_text(json.dumps({path: [image]}))
+    monkeypatch.setenv("REEF_TASK_IMAGES", str(images))
     lab = EnvironmentLab()
     session = sessions(source, lab)
 
-    async def scenario() -> list[SampleFields]:
-        return list(await asyncio.gather(*(session.run(name, Path(path), index) for index in range(3))))
+    async def scenario():
+        return await asyncio.gather(
+            *(session.run(name, Path(task), index) for index, task in enumerate([path, other] * 3))
+        )
 
-    results = asyncio.run(scenario())
-    # The image is ready to start: the rollouts of the task, also three at once, make no extra start before theirs.
-    assert lab.builds == []
-    if listed:
-        assert lab.runs == 3 and not any(fields.remove_sample for fields in results)
-        assert [environment["kwargs"]["prepared_images"] for environment in lab.environments] == [[image]] * 3
-    else:
-        # A task that the deployment's file does not list runs no rollout.
-        assert lab.runs == 0 and all("list no task at" in fields.error for fields in results)
+    samples = asyncio.run(scenario())
+    assert lab.builds == [] and lab.runs == 3
+    assert [env["kwargs"]["prepared_images"] for env in lab.environments] == [[image]] * 3
+    assert all(not sample.remove_sample for sample in samples[::2])
+    assert all(sample.remove_sample and "list no task at" in sample.error for sample in samples[1::2])
+    rows = read_task_rollout_results(tmp_path / "job")
+    assert sorted((row.group_index, row.assembled) for row in rows) == [(i, i % 2 == 0) for i in range(6)]
 
 
-class Args(SimpleNamespace):
+class Args(SlimeArguments):
     """Build the Slime options that task admission reads.
 
     The defaults describe a valid task job. ``global_batch_size`` counts trials per optimizer step.
@@ -923,34 +946,48 @@ def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(t
     assert [result.group_index for result in read_task_rollout_results(tmp_path)] == [0, 1]
 
 
-@pytest.mark.unit
-def test_read_task_rollout_results_accepts_lines_without_cause(tmp_path: Path) -> None:
-    legacy_line = {
-        "token": "t",
-        "task": "add",
-        "group_index": 0,
-        "reward": None,
-        "assembled": False,
-        "error": "legacy failure",
-    }
-    modern_line = {**legacy_line, "error": "no credit", "cause": "provider_credit"}
-    # A later Reef can name a cause that this one does not know: it reads as the other failures.
-    later_line = {**legacy_line, "error": "a later cause", "cause": "a_cause_of_a_later_reef"}
-    (tmp_path / TASK_ROLLOUTS_FILE).write_text(
-        "".join(json.dumps(line) + "\n" for line in (legacy_line, modern_line, later_line)),
-        encoding="utf-8",
-    )
-    assert read_task_rollout_results(tmp_path) == (
-        TaskRolloutResult("t", "add", 0, None, False, "legacy failure", None),
-        TaskRolloutResult("t", "add", 0, None, False, "no credit", "provider_credit"),
-        TaskRolloutResult("t", "add", 0, None, False, "a later cause", OTHER_FAILURE_CAUSE),
-    )
-    for malformed in ("", 123, ["x"], {"k": "v"}):
-        (tmp_path / TASK_ROLLOUTS_FILE).write_text(
-            json.dumps({**later_line, "cause": malformed}) + "\n", encoding="utf-8"
-        )
-        with pytest.raises(ValueError, match="cause must be one of"):
-            read_task_rollout_results(tmp_path)
+@pytest.mark.property
+@settings(max_examples=24, deadline=None)
+@given(
+    st.lists(st.sampled_from([None, "provider_credit", "future_cause"]), min_size=1, max_size=12), st.text(max_size=10)
+)
+@example([None, "provider_credit", "future_cause"], "legacy failure")
+def test_mixed_version_journals_agree_on_failure_causes_at_each_resume_boundary(causes, error) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        expected = []
+        offset = 0
+        for index, cause in enumerate(causes):
+            message = f"{index} {error}"
+            row = {
+                "token": "t",
+                "task": "add",
+                "group_index": index,
+                "reward": None,
+                "assembled": False,
+                "error": message,
+            }
+            if cause is not None:
+                row["cause"] = cause
+            append_rollout_row(root, row)
+            current = OTHER_FAILURE_CAUSE if cause == "future_cause" else cause
+            expected.append(TaskRolloutResult("t", "add", index, None, False, message, current))
+            records, offset = read_task_rollout_results_since(root, offset)
+            assert records == (expected[-1],)
+        assert read_task_rollout_results(root) == tuple(expected)
+        counts = task_job_metrics(["add"], expected)["failed_by_cause"]
+        assert counts.get("provider_credit", 0) == causes.count("provider_credit")
+        assert counts.get(OTHER_FAILURE_CAUSE, 0) == len(causes) - causes.count("provider_credit")
+        path = root / TASK_ROLLOUTS_FILE
+        assert offset == path.stat().st_size
+        valid = path.read_bytes()
+        for malformed in ("", 123, ["x"], {"k": "v"}):
+            path.write_bytes(valid)
+            append_rollout_row(root, {**row, "cause": malformed})
+            with pytest.raises(ValueError, match="cause must be one of"):
+                read_task_rollout_results_since(root, offset)
+            with pytest.raises(ValueError, match="cause must be one of"):
+                read_task_rollout_results(root)
 
 
 @pytest.mark.integration
@@ -973,130 +1010,54 @@ def test_a_result_that_contradicts_itself_is_refused(tmp_path, result_fields: tu
     append_rollout_row(tmp_path, row)
     if row.get("cause") == "unknown_cause":
         # A later worker can write an unknown cause, but its result counts as a failure on this driver.
-        assert read_task_rollout_results(tmp_path) == (TaskRolloutResult(*result_fields[:-1], OTHER_FAILURE_CAUSE),)
+        assert read_task_rollout_results(tmp_path) == (TaskRolloutResult(**{**row, "cause": OTHER_FAILURE_CAUSE}),)
     else:
         with pytest.raises(ValueError, match=message):
             read_task_rollout_results(tmp_path)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("status", "expected_cause"),
-    [
-        (402, "provider_credit"),
-        (401, "provider_access"),
-        (403, "provider_access"),
-        (429, "provider_throttled"),
-        (500, "provider_unavailable"),
-    ],
-)
-def test_session_records_failure_cause_for_provider_http_errors(
-    tmp_path: Path, sessions, status: int, expected_cause: str
+@pytest.mark.integration
+def test_trial_corruption_falls_back_to_the_rollout_error_until_the_report_is_repaired(
+    tmp_path, sessions, monkeypatch
 ) -> None:
-    class CatchingHttpLab(AgentLab):
-        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
-            try:
-                post(agent, [{"role": "user", "content": "first"}])
-            except urllib.error.HTTPError as error:
-                return RolloutRow(rewards={}, error=f"HTTP {error.code}")
-            return RolloutRow(rewards={"reward": 1.0})
-
-    source = source_of(tmp_path)
-    run_one(sessions(source, CatchingHttpLab(), answer=(status, "error")), source)
-    (recorded,) = read_task_rollout_results(Path(source.job_directory))
-    assert recorded.reward is None and recorded.cause == expected_cause
-
-
-@pytest.mark.unit
-def test_session_records_failure_cause_for_verifier_and_sandbox_failures(tmp_path: Path, sessions) -> None:
-    source = source_of(tmp_path)
-    run_one(sessions(source, AgentLab(reward=None)), source)
-    (no_reward,) = read_task_rollout_results(Path(source.job_directory))
-    assert no_reward.reward is None and no_reward.cause == "verifier_failed"
-
-    scored_unreadable_source = source_of(tmp_path / "scored")
-    run_one(sessions(scored_unreadable_source, AgentLab(reward=1.0, turns=0)), scored_unreadable_source)
-    (scored_unreadable,) = read_task_rollout_results(Path(scored_unreadable_source.job_directory))
-    assert scored_unreadable.reward == 1.0 and not scored_unreadable.assembled and scored_unreadable.cause is None
-
-    class CapacityLab(AgentLab):
-        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
-            raise SandboxCapacityError("no capacity")
-
-    capacity_source = source_of(tmp_path / "capacity")
-    run_one(sessions(capacity_source, CapacityLab()), capacity_source)
-    (capacity_result,) = read_task_rollout_results(Path(capacity_source.job_directory))
-    assert capacity_result.reward is None and capacity_result.cause == "sandbox_capacity"
-
-    sandbox_trial = tmp_path / "sandbox-trial"
-    sandbox_trial.mkdir()
-    (sandbox_trial / "result.json").write_text(
-        json.dumps({"exception_info": {"exception_type": "SandboxBuildFailedError"}})
-    )
-
-    class BuildErrorLab(AgentLab):
-        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
-            return RolloutRow(rewards={}, error="build failed", trial_uri=sandbox_trial.as_uri())
-
-    build_source = source_of(tmp_path / "build")
-    run_one(sessions(build_source, BuildErrorLab()), build_source)
-    (build_result,) = read_task_rollout_results(Path(build_source.job_directory))
-    assert build_result.reward is None and build_result.cause == "sandbox_start_failed"
-
-    class RaisingCapacityBuildLab(AgentLab):
-        async def build_environment(self, task_path, *, overrides) -> str:
-            raise SandboxCapacityError("no build capacity")
-
-    build_capacity_source = source_of(tmp_path / "build-capacity", sandbox="modal")
-    build_capacity_session = sessions(build_capacity_source, RaisingCapacityBuildLab())
-    run_one(build_capacity_session, build_capacity_source)
-    (build_capacity_result,) = read_task_rollout_results(Path(build_capacity_source.job_directory))
-    assert build_capacity_result.reward is None and build_capacity_result.cause == "sandbox_capacity"
-
-    raw_line = json.loads((Path(build_capacity_source.job_directory) / TASK_ROLLOUTS_FILE).read_text().splitlines()[0])
-    assert raw_line["cause"] == "sandbox_capacity"
-    scored_line = json.loads(
-        (Path(scored_unreadable_source.job_directory) / TASK_ROLLOUTS_FILE).read_text().splitlines()[0]
-    )
-    assert "cause" not in scored_line
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("failure", ["malformed_json", "missing_key", "invalid_exception_shape", "os_error"])
-def test_training_rollout_failure_cause_ignores_unreadable_or_malformed_result_json(
-    tmp_path: Path, monkeypatch, failure: str
-) -> None:
-    trial = tmp_path / "trial"
+    trial = tmp_path / "trial Ω"
     trial.mkdir()
-    if failure == "malformed_json":
-        (trial / "result.json").write_text("{not json", encoding="utf-8")
-    elif failure == "missing_key":
-        (trial / "result.json").write_text("{}", encoding="utf-8")
-    elif failure == "invalid_exception_shape":
-        (trial / "result.json").write_text('{"exception_info": []}', encoding="utf-8")
-    else:
+    path = trial / "result.json"
 
-        def raise_os_error(trial_uri: str | None) -> str | None:
-            raise PermissionError(f"{trial_uri} unreadable")
+    class TrialLab(AgentLab):
+        async def run(self, *args, **kwargs):
+            return RolloutRow(rewards={}, error=self.error, trial_uri=trial.as_uri())
 
-        monkeypatch.setattr(slime_rollouts, "trial_exception_type", raise_os_error)
+    source = source_of(tmp_path)
+    lab = TrialLab()
+    session = sessions(source, lab)
 
-    def rollout(error: str) -> TaskRollout:
-        return TaskRollout(
-            task_path=tmp_path / "task",
-            name="add",
-            rollout_id="r0",
-            reward=None,
-            rewards={},
-            error=error,
-            receipts=(),
-            failed_calls=0,
-            report_agent_record_ids=(),
-            trial_uri=trial.as_uri(),
+    def check_fallback():
+        for error, cause in ((NO_VERIFIER_REWARD_ERROR, "verifier_failed"), ("trial crashed", OTHER_FAILURE_CAUSE)):
+            lab.error = error
+            fields = run_one(session, source)
+            assert fields.remove_sample and fields.error == error
+            assert read_task_rollout_results(tmp_path / "job")[-1] == TaskRolloutResult(
+                "token", "add", 0, None, False, error, cause
+            )
+
+    for malformed in ("{not json", "{}", '{"exception_info": []}'):
+        path.write_text(malformed)
+        check_fallback()
+    path.write_text(json.dumps({"exception_info": {"exception_type": "SandboxBuildFailedError"}}))
+
+    def unreadable(uri):
+        raise PermissionError(uri)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(slime_rollouts, "trial_exception_type", unreadable)
+        check_fallback()
+    for error in ("build failed", NO_VERIFIER_REWARD_ERROR):
+        lab.error = error
+        assert run_one(session, source).remove_sample
+        assert read_task_rollout_results(tmp_path / "job")[-1] == TaskRolloutResult(
+            "token", "add", 0, None, False, error, "sandbox_start_failed"
         )
-
-    assert training_rollout_failure_cause(rollout(NO_VERIFIER_REWARD_ERROR)) == "verifier_failed"
-    assert training_rollout_failure_cause(rollout("trial crashed")) == OTHER_FAILURE_CAUSE
 
 
 @pytest.mark.integration
@@ -1132,39 +1093,47 @@ def test_sample_fields_that_slime_could_not_train_are_refused(overrides: dict[st
     assert sample.response_length == len(sample.loss_mask) == len(sample.rollout_log_probs) == 2
 
 
-@pytest.mark.unit
-def test_the_job_record_reads_back(tmp_path) -> None:
-    source = source_of(
-        tmp_path,
-        sandbox="modal",
-        concurrency=3,
-        agent={"name": "pi"},
-        verifier_timeout_reward=None,
-        max_failed_fraction=0.5,
+@pytest.mark.integration
+def test_cold_job_validation_migrates_legacy_records_without_starting_harbor_workers(tmp_path) -> None:
+    sources = [
+        source_of(tmp_path, sandbox="modal", concurrency=3, agent={"name": "pi"}, max_failed_fraction=0.5),
+        source_of(tmp_path / "unset", sandbox="modal", concurrency=3),
+    ]
+    records = [source.to_record() for source in sources]
+    assert records[0]["harbor"]["max_failed_fraction"] == 0.5
+    assert "max_failed_fraction" not in records[1]["harbor"]
+    assert all("step_deadline_seconds" not in row["harbor"] for row in records)
+    # The migration and second read run in a fresh interpreter, like a new driver.
+    script = """
+import json
+import sys
+import reef.train.slime_backend.jobs
+from reef.train.slime_backend.rollout_state import TaskJobSource
+
+assert "reef.harness.harbor.event_loops" not in sys.modules and "litellm" not in sys.modules
+records=json.load(sys.stdin)
+for record,deadline in zip(records,[30.0,None],strict=True):
+    record["harbor"]["step_deadline_seconds"]=deadline
+upgraded=[TaskJobSource.from_record(record).to_record() for record in records]
+assert "reef.harness.harbor.event_loops" not in sys.modules and "litellm" not in sys.modules
+print(json.dumps(upgraded))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        input=json.dumps(records),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
     )
-    recorded = source.to_record()
-    assert recorded["harbor"]["max_failed_fraction"] == 0.5
-    assert TaskJobSource.from_record(json.loads(json.dumps(recorded))) == source
-    unset_source = source_of(tmp_path / "unset", sandbox="modal", concurrency=3)
-    unset_record = unset_source.to_record()
-    assert "max_failed_fraction" not in unset_record["harbor"]
-    assert TaskJobSource.from_record(unset_record).harbor.max_failed_fraction is None
-    with pytest.raises(ValueError, match="distinct names"):
-        TaskJobSource("j", "t", (("a", "/a"), ("a", "/b")), HarborSettings(), "/job", 1.0, 0)
-    with pytest.raises(ValueError, match="absolute"):
-        TaskJobSource("j", "t", (("a", "a"),), HarborSettings(), "/job", 1.0, 0)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("deadline", [None, 30.0])
-def test_a_job_record_with_the_step_deadline_of_an_earlier_reef_reads_back(tmp_path, caplog, deadline) -> None:
-    source = source_of(tmp_path, sandbox="modal")
-    record = source.to_record()
-    assert "step_deadline_seconds" not in record["harbor"]
-    record["harbor"]["step_deadline_seconds"] = deadline
-    # Slime never applied the deadline, so the running job goes on without it; a deadline that was set gives a warning.
-    assert TaskJobSource.from_record(json.loads(json.dumps(record))) == source
-    assert ("does not apply harbor.step_deadline_seconds" in caplog.text) == (deadline is not None)
+    assert result.stderr.count("does not apply harbor.step_deadline_seconds") == 1
+    assert "30.0" in result.stderr
+    upgraded = json.loads(result.stdout)
+    assert upgraded == records
+    assert [TaskJobSource.from_record(row) for row in upgraded] == sources
+    for tasks, error in [([["a", "/a"], ["a", "/b"]], "distinct names"), ([["a", "a"]], "absolute")]:
+        with pytest.raises(ValueError, match=error):
+            TaskJobSource.from_record({**upgraded[0], "tasks": tasks})
 
 
 @pytest.mark.property
@@ -1249,42 +1218,49 @@ def test_partial_rollout_record_and_cursor_state_round_trip_and_validation() -> 
     assert round_tripped.finish("e0-c0", status="aborted") is None
 
 
-@pytest.mark.unit
-def test_rollout_cursor_state_resumes_partials_before_advancing_and_rolls_epochs() -> None:
-    prompts = TaskPrompts(list("abc"), seed=11)
+@pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(
+    st.integers(1, 9),
+    st.integers(0, 100),
+    st.booleans(),
+    st.lists(st.tuples(st.integers(1, 7), st.integers(0, 127)), min_size=2, max_size=9),
+)
+@example(3, 11, True, [(2, 2), (2, 0), (2, 0)])
+@example(2, 7, False, [(4, 13), (2, 1), (5, 0)])
+def test_resumed_batches_match_a_flat_prompt_stream_with_unfinished_work_first(size, seed, shuffle, steps) -> None:
     state = RolloutCursorState()
+    pending: dict[str, tuple[int, int]] = {}
+    cursor = 0
+    for width, unfinished in steps:
+        state = RolloutCursorState.from_record(json.loads(json.dumps(state.to_record())))
+        assert {key: entry.completed_turns for key, entry in state.pending.items()} == {
+            key: turns for key, (_, turns) in pending.items()
+        }
+        batch, resumed = state.next_batch(TaskPrompts(range(size), seed), width, shuffle=shuffle)
+        assert resumed == bool(pending)
+        expected = [(key, value) for key, (value, _) in pending.items()][:width]
+        while len(expected) < width:
+            epoch, index = divmod(cursor, size)
+            order = list(range(size))
+            if shuffle:
+                random.Random(seed + epoch).shuffle(order)
+            expected.append((f"e{epoch}-c{index}", order[index]))
+            cursor += 1
+        assert batch == expected
+        assert (state.epoch, state.dataset_cursor) == ((cursor - 1) // size, (cursor - 1) % size + 1)
+        for i, (key, value) in enumerate(batch):
+            if unfinished & (1 << i):
+                turns = pending.get(key, (value, 0))[1] + 4
+                pending[key] = (value, turns)
+                state.advance_turns(key, turns)
+            else:
+                pending.pop(key, None)
+                assert state.finish(key, status="completed" if i % 2 == 0 else "aborted") is not None
 
-    batch1, resumed1 = state.next_batch(prompts, batch_size=2)
-    assert resumed1 is False
-    assert [prompt_id for prompt_id, _ in batch1] == ["e0-c0", "e0-c1"]
-    assert (state.epoch, state.dataset_cursor) == (0, 2)
 
-    # Complete the first prompt, leave the second incomplete, then serialize and resume.
-    state.finish("e0-c0", status="completed")
-    state.advance_turns("e0-c1", 4)
-    resumed_state = RolloutCursorState.from_record(json.loads(json.dumps(state.to_record())))
-
-    # Next batch re-emits e0-c1 first, then pulls e0-c2 without drifting or dropping prompts.
-    prompts_copy = TaskPrompts(list("abc"), seed=11)
-    batch2, resumed2 = resumed_state.next_batch(prompts_copy, batch_size=2)
-    assert resumed2 is True
-    assert batch2[0] == batch1[1]
-    assert batch2[1][0] == "e0-c2"
-    assert (resumed_state.epoch, resumed_state.dataset_cursor) == (0, 3)
-
-    # Finish remaining epoch-0 items and verify deterministic epoch-1 rollover.
-    resumed_state.finish("e0-c1", status="completed")
-    resumed_state.finish("e0-c2", status="aborted")
-    batch3, resumed3 = resumed_state.next_batch(prompts_copy, batch_size=2)
-    assert resumed3 is False
-    assert [prompt_id for prompt_id, _ in batch3] == ["e1-c0", "e1-c1"]
-    expected = TaskPrompts(list("abc"), seed=11)
-    expected.shuffle(1)
-    assert [prompt for _, prompt in batch3] == expected.samples[:2]
-
-
-@pytest.mark.unit
-def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_older_driver(
+@pytest.mark.integration
+def test_a_driver_handoff_replaces_the_session_and_rejects_late_rollouts_without_writing_them(
     tmp_path, monkeypatch
 ) -> None:
     source = source_of(tmp_path, concurrency=2)
@@ -1330,7 +1306,7 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
 
     monkeypatch.setattr(slime_rollouts, "HarborRolloutSession", Session)
     monkeypatch.setattr(slime_rollouts, "SESSIONS", {})
-    args = SimpleNamespace(
+    args = SlimeArguments(
         save_hf=str(tmp_path / "save" / "hf" / "{rollout_id}"),
         hf_checkpoint="/models/m",
         sglang_router_ip="10.0.0.1",
@@ -1346,47 +1322,66 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
         score_centering_top_k=2,
     )
 
-    async def generate():
+    async def generate(token):
         trials = [
             generate_task_rollout(
                 args,
-                FakeSample(index=index, metadata={"task": name, "path": path, "token": "token"}),
+                FakeSample(index=index, metadata={"task": name, "path": path, "token": token}),
                 {"sampling_seed": index, "stop": [name], "stop_token_ids": [index], "max_new_tokens": 4},
             )
             for index, (name, path) in enumerate(source.tasks)
         ]
         return await asyncio.gather(*trials)
 
-    samples = asyncio.run(generate())
-    assert all(sample.reward == 0.25 and sample.status == FakeSample.Status.COMPLETED for sample in samples)
-    assert made[0].router_url == "http://10.0.0.1:3000"
-    assert all(routing_keys) and len(set(routing_keys)) == len(source.tasks)
-    assert sorted(requests, key=lambda request: request["sampling_params"]["sampling_seed"]) == [
-        {
-            "input_ids": [1, 2, index],
-            "return_logprob": True,
-            "sampling_params": {
-                "temperature": 0.9,
-                "top_p": 1.0,
-                "top_k": -1,
-                "sampling_seed": index,
-                "stop": [name],
-                "stop_token_ids": [index],
-                # The engines' context of 6 tokens, with no job limit, leaves 3 after the 3-token prompt: fewer than
-                # the trial's 4.
-                "max_new_tokens": 3,
-            },
-        }
-        for index, (name, _) in enumerate(source.tasks)
-    ]
-    name, path = source.tasks[0]
+    try:
+        samples = asyncio.run(generate(source.token))
+        assert all(sample.reward == 0.25 and sample.status == FakeSample.Status.COMPLETED for sample in samples)
+        assert made[0].router_url == "http://10.0.0.1:3000"
+        assert all(routing_keys) and len(set(routing_keys)) == len(source.tasks)
+        assert sorted(requests, key=lambda request: request["sampling_params"]["sampling_seed"]) == [
+            {
+                "input_ids": [1, 2, index],
+                "return_logprob": True,
+                "sampling_params": {
+                    "temperature": 0.9,
+                    "top_p": 1.0,
+                    "top_k": -1,
+                    "sampling_seed": index,
+                    "stop": [name],
+                    "stop_token_ids": [index],
+                    # The engines' context of 6 tokens, with no job limit, leaves 3 after the 3-token prompt: fewer than
+                    # the trial's 4.
+                    "max_new_tokens": 3,
+                },
+            }
+            for index, (name, _) in enumerate(source.tasks)
+        ]
+        name, path = source.tasks[0]
 
-    stale = FakeSample(metadata={"task": name, "path": path, "token": "older-driver"})
-    asyncio.run(generate_task_rollout(args, stale, {}))
-    assert stale.remove_sample and "newer driver" in stale.metadata["abort_reason"]
-    assert len(made) == 1
-    for session in slime_rollouts.SESSIONS.values():
-        session.close()
+        assert len(made) == 1
+        previous = slime_rollouts.SESSIONS[source.token]
+        replacement = dataclasses.replace(source, token="new-driver")
+        write_json(tmp_path / "save" / DATASET_FILE, replacement.to_record())
+        second = asyncio.run(generate(replacement.token))
+        assert all(sample.reward == 0.25 and sample.status == FakeSample.Status.COMPLETED for sample in second)
+        assert list(slime_rollouts.SESSIONS) == [replacement.token]
+        assert previous.endpoint.server is None or previous.endpoint.server.fileno() == -1
+        args.use_score_centering = True
+        stale = FakeSample(metadata={"task": name, "path": path, "token": source.token})
+        asyncio.run(generate_task_rollout(args, stale, {}))
+        assert stale.remove_sample and "newer driver" in stale.metadata["abort_reason"]
+        assert stale.rollout_topk_token_ids == [[0, 1]]
+        assert stale.rollout_topk_log_probs is not None
+        assert len(stale.rollout_topk_log_probs) == 1 and stale.rollout_topk_log_probs[0] == pytest.approx(
+            [-math.log(2)] * 2
+        )
+        assert len(made) == 2 and len(requests) == len(set(routing_keys)) == 4
+        rows = read_task_rollout_results(tmp_path / "job")
+        assert [row.token for row in rows] == [source.token] * 2 + [replacement.token] * 2
+        assert all(row.assembled and row.reward == 0.25 for row in rows)
+    finally:
+        for session in slime_rollouts.SESSIONS.values():
+            session.close()
 
 
 @pytest.mark.integration
@@ -1462,37 +1457,6 @@ def test_the_engine_chat_renders_the_ids_of_one_full_encode_and_encodes_only_new
     assert len(chat.render(messages[:1], truncated)) == 3
 
 
-@pytest.mark.unit
-def test_the_engine_chat_answers_with_the_capture_of_the_engines_tokens() -> None:
-    chat = Chat((200, LIMITED))
-    status, body = chat.answer("/v1/chat/completions", CHAT)
-    assert status == 200
-    # The agent asked for temperature 0.7, but the trainer reads Slime's rollout distribution.
-    assert chat.bodies == [
-        {
-            "input_ids": [1, 2, 3],
-            "sampling_params": {"max_new_tokens": 2, "sampling_seed": 3, **DISTRIBUTION},
-            "return_logprob": True,
-        }
-    ]
-    assert body["choices"][0] == {
-        "index": 0,
-        "message": {"role": "assistant", "content": "done"},
-        "finish_reason": "length",
-    }
-    training = body["training"]
-    assert (training["tokens"], training["loss_mask"], training["rollout_log_probs"]) == (
-        [1, 2, 3, 7, 8],
-        [1, 1],
-        [-0.1, -0.2],
-    )
-    assert (training["prompt_length"], training["runtime_load_id"], training["weight_version"]) == (
-        3,
-        "slime:job",
-        "3",
-    )
-
-
 class EndTokenChat(Chat):
     """An engine and a template with the end-of-turn token 9, whose text is ``<end>``.
 
@@ -1563,7 +1527,7 @@ def test_the_rollout_context_bounds_the_rendered_prompt_and_its_reply():
 @pytest.mark.parametrize("job_context", [None, 9, 65536])
 @pytest.mark.parametrize("engine_context", [None, 10, 32768])
 def test_rollout_generation_respects_every_configured_token_budget(job_context, engine_context) -> None:
-    args = SimpleNamespace(rollout_max_context_len=job_context, sglang_context_length=engine_context)
+    args = SlimeArguments(rollout_max_context_len=job_context, sglang_context_length=engine_context)
     context = rollout_context_tokens(args)
     # A three-token prompt consumes part of each context budget, but none of the response budgets.
     room = [limit - 3 for limit in (job_context, engine_context) if limit is not None]
@@ -1581,74 +1545,123 @@ def test_rollout_generation_respects_every_configured_token_budget(job_context, 
         assert sent["sampling_params"]["max_new_tokens"] == min(limits + room), (agent, job, trial)
 
 
-@pytest.mark.unit
-def test_a_refused_prompt_leaves_a_shorter_one_free_and_the_trial_records_the_last_call_only() -> None:
-    # An agent that shortens its history after the refusal sends a prompt that fits, and its rollout goes on.
-    chat = CharacterChat("ok", max_context_tokens=10)
-    trial = TrialEngineChat(chat, {})
-    assert not trial.context_refused
-    status, _ = trial.answer("/v1/chat/completions", {"messages": [{"role": "user", "content": "abcdefgh"}]})
-    assert (status, chat.bodies, trial.context_refused) == (400, [], True)
-    status, body = trial.answer("/v1/chat/completions", {"messages": [{"role": "user", "content": "abcdefg"}]})
-    assert (status, len(chat.bodies), trial.context_refused) == (200, 1, False)
-    assert body["training"]["tokens"] == [ROLES["user"], *map(ord, "abcdefg"), ROLES["assistant"], ord("o")]
-    # Another refusal is no context overflow.
-    status, _ = trial.answer("/v1/chat/completions", {"messages": [{"role": "tool", "content": "x"}]})
-    assert (status, trial.context_refused) == (400, False)
-
-
 #: SGLang's refusal of a prompt longer than its own context, as the engines of a pilot job answered it.
 ENGINE_INPUT_TOO_LONG = "The input (32803 tokens) is longer than the model's context length (32768 tokens)."
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("answer", "is_context"),
-    [
-        # SGLang's two refusals of a prompt for its own context, which can be smaller than the job's.
-        ((400, json.dumps({"error": {"message": ENGINE_INPUT_TOO_LONG}})), True),
-        ((400, "Requested token count exceeds the model's maximum context length of 32768 tokens."), True),
-        # Other refusals and failures keep their status and their own message.
-        ((400, "sampling_params.top_k must be -1 or positive"), False),
-        ((503, ENGINE_INPUT_TOO_LONG), False),
-    ],
+@pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(
+    st.lists(
+        st.sampled_from(["full", "short", "invalid", "engine", "maximum", "sampling", "unavailable"]),
+        min_size=1,
+        max_size=20,
+    )
 )
-def test_an_engines_own_context_refusal_is_a_context_overflow_and_other_errors_keep_their_status(
-    answer, is_context
-) -> None:
-    chat = Chat(answer, max_context_tokens=65536)
-    trial = TrialEngineChat(chat, {})
-    status, body = trial.answer("/v1/chat/completions", CHAT)
-    message = body["error"]["message"]
-    assert len(chat.bodies) == 1 and status == answer[0] and trial.context_refused == is_context
-    assert (body["error"].get("code") == "context_length_exceeded") == is_context
-    assert message.startswith("context_length_exceeded") == is_context
-    assert message.endswith(answer[1])
+@example(["full", "short", "invalid", "engine", "maximum", "sampling", "unavailable"])
+def test_interleaved_trials_remember_only_their_own_last_context_refusal(events) -> None:
+    answers = {
+        "engine": (400, json.dumps({"error": {"message": ENGINE_INPUT_TOO_LONG}})),
+        "maximum": (400, "Requested token count exceeds the model's maximum context length of 32768 tokens."),
+        "sampling": (400, "sampling_params.top_k must be -1 or positive"),
+        "unavailable": (503, ENGINE_INPUT_TOO_LONG),
+    }
+
+    class RefusingChat(CharacterChat):
+        refusal: tuple[int, str] | None = None
+
+        def generate(self, body, *, routing_key=None):
+            if self.refusal is None:
+                return super().generate(body, routing_key=routing_key)
+            self.bodies.append(body)
+            return self.refusal
+
+    chat = RefusingChat("ok", max_context_tokens=10)
+    trials = [TrialEngineChat(chat, {}) for _ in range(2)]
+    expected = [False, False]
+    assert all(not trial.context_refused for trial in trials)
+    for i, event in enumerate(events):
+        owner = (i // 3) % 2
+        trial = trials[owner]
+        before = len(chat.bodies)
+        chat.refusal = answers.get(event)
+        role = "tool" if event == "invalid" else "user"
+        content = "abcdefgh" if event == "full" else "abcdefg"
+        status, body = trial.answer("/v1/chat/completions", {"messages": [{"role": role, "content": content}]})
+        assert len(chat.bodies) - before == int(event not in ("full", "invalid"))
+        expected[owner] = event in ("full", "engine", "maximum")
+        assert [current.context_refused for current in trials] == expected
+        if event == "short":
+            assert status == 200 and body["training"]["tokens"] == [
+                ROLES["user"],
+                *map(ord, content),
+                ROLES["assistant"],
+                ord("o"),
+            ]
+        else:
+            assert status == (answers[event][0] if event in answers else 400)
+            message = body["error"]["message"]
+            assert (body["error"].get("code") == "context_length_exceeded") == expected[owner]
+            assert message.startswith("context_length_exceeded") == expected[owner]
+            if event in answers:
+                assert message.endswith(answers[event][1])
 
 
 HEADS = [[[-0.1, 7, None], [-2.5, 9, None]], [[-0.2, 8, None], [-1.9, 7, None]]]
 
 
-@pytest.mark.unit
-def test_the_engine_chat_records_the_engines_heads() -> None:
-    answer = {"text": "done", "meta_info": {**GENERATED["meta_info"], "output_top_logprobs": HEADS}}
-    chat = Chat((200, answer), topk_logprobs=2)
-    status, body = chat.answer("/v1/chat/completions", CHAT)
-    assert status == 200
-    assert chat.bodies[0]["top_logprobs_num"] == 2
-    assert (body["training"]["topk_indices"], body["training"]["topk_log_probs"]) == (
-        [[7, 9], [8, 7]],
-        [[-0.1, -2.5], [-0.2, -1.9]],
-    )
-    for heads in (None, HEADS[:1], [HEADS[0], HEADS[1][:1]], [HEADS[0], [[float("inf"), 8, None], HEADS[1][1]]]):
-        meta = {**GENERATED["meta_info"], "output_top_logprobs": heads}
-        status, _ = Chat((200, {"text": "done", "meta_info": meta}), topk_logprobs=2).answer(
-            "/v1/chat/completions", CHAT
-        )
-        assert status == 502
-    # Without score centering the engines record no head.
-    status, body = Chat((200, GENERATED)).answer("/v1/chat/completions", CHAT)
-    assert status == 200 and "topk_indices" not in body["training"]
+@pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(st.integers(1, 8), st.integers(1, 5), st.integers(0, 65535), st.booleans())
+@example(2, 2, 7, True)
+@example(2, 2, 7, False)
+def test_native_token_capture_rejects_corrupt_heads_and_recovers_on_the_next_call(
+    length, width, first, limited
+) -> None:
+    ids = list(range(first, first + length))
+    pairs = [[-(i + 1) / 10, token, None] for i, token in enumerate(ids)]
+    heads = [
+        [pair, *[[-2.5 - j, token + j + 1, None] for j in range(width - 1)]]
+        for pair, token in zip(pairs, ids, strict=True)
+    ]
+    finish = "length" if limited else "stop"
+    meta = {"output_token_logprobs": pairs, "weight_version": "3", "finish_reason": {"type": finish}}
+    chat = Chat((200, {}), topk_logprobs=width)
+    trial = TrialEngineChat(chat, {})
+    payload = {**CHAT, "max_tokens": length}
+    damaged = [*heads[:-1], [[float("inf"), ids[-1], None], *heads[-1][1:]]]
+    for bad in (None, heads[:-1], [*heads[:-1], heads[-1][:-1]], damaged):
+        chat.reply = (200, {"text": "done", "meta_info": {**meta, "output_top_logprobs": bad}})
+        status, body = trial.answer("/v1/chat/completions", payload)
+        assert status == 502 and "training" not in body
+    chat.reply = (200, {"text": "done", "meta_info": {**meta, "output_top_logprobs": heads}})
+    plain = Chat((200, {"text": "done", "meta_info": meta}))
+    for client, request in [(trial, {"top_logprobs_num": width}), (plain, {})]:
+        status, body = client.answer("/v1/chat/completions", payload)
+        assert status == 200
+        assert (chat if client is trial else plain).bodies[-1] == {
+            "input_ids": [1, 2, 3],
+            "sampling_params": {"max_new_tokens": length, "sampling_seed": 3, **DISTRIBUTION},
+            "return_logprob": True,
+            **request,
+        }
+        assert body["choices"] == [
+            {"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": finish}
+        ]
+        capture = body["training"]
+        assert capture["tokens"] == [1, 2, 3, *ids]
+        assert capture["loss_mask"] == [1] * length and capture["rollout_log_probs"] == [pair[0] for pair in pairs]
+        assert (
+            capture["prompt_length"],
+            capture["response_length"],
+            capture["runtime_load_id"],
+            capture["weight_version"],
+        ) == (3, length, "slime:job", "3")
+        if request:
+            assert capture["topk_indices"] == [[entry[1] for entry in row] for row in heads]
+            assert capture["topk_log_probs"] == [[entry[0] for entry in row] for row in heads]
+        else:
+            assert "topk_indices" not in capture and "topk_log_probs" not in capture
 
 
 @pytest.mark.integration

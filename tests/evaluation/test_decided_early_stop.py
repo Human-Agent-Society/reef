@@ -13,7 +13,6 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
-from tests.support.coordination import memory_coordination
 
 from reef.control.api.app import assemble_evaluations
 from reef.control.data_access import DataAccess
@@ -49,6 +48,7 @@ from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import EvaluationStart, EvaluationStateConflictError
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
+from tests.support.coordination import memory_coordination
 
 
 @pytest.mark.property

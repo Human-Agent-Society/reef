@@ -678,9 +678,9 @@ def test_storage_subpackages_import_in_one_direction() -> None:
         for path in sorted((REPO_ROOT / "reef" / "storage" / owner).rglob("*.py")):
             imported = module_imports(path)
             for target in _imports_of(imported, "reef.storage"):
-                assert any(
-                    target == prefix or target.startswith(prefix + ".") for prefix in prefixes
-                ), f"{path.relative_to(REPO_ROOT)} imports {target}"
+                assert any(target == prefix or target.startswith(prefix + ".") for prefix in prefixes), (
+                    f"{path.relative_to(REPO_ROOT)} imports {target}"
+                )
 
 
 def test_protocol_depends_only_on_itself_and_the_standard_library() -> None:
@@ -776,9 +776,9 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         for path in sorted((REPO_ROOT / "reef" / owner).rglob("*.py")):
             for target in module_imports(path):
                 if target == "reef" or target.startswith("reef."):
-                    assert any(
-                        target == prefix or target.startswith(prefix + ".") for prefix in prefixes
-                    ), f"{path.relative_to(REPO_ROOT)} imports {target}"
+                    assert any(target == prefix or target.startswith(prefix + ".") for prefix in prefixes), (
+                        f"{path.relative_to(REPO_ROOT)} imports {target}"
+                    )
 
 
 def test_package_scan_includes_relative_local_and_facade_imports() -> None:
@@ -946,9 +946,9 @@ def test_samples_depend_only_on_contracts_below_training() -> None:
     for path in sorted((REPO_ROOT / "reef" / "samples").glob("*.py")):
         for target in module_imports(path):
             if target == "reef" or target.startswith("reef."):
-                assert any(
-                    target == prefix or target.startswith(prefix + ".") for prefix in allowed
-                ), f"{path.relative_to(REPO_ROOT)} imports {target}"
+                assert any(target == prefix or target.startswith(prefix + ".") for prefix in allowed), (
+                    f"{path.relative_to(REPO_ROOT)} imports {target}"
+                )
 
 
 def test_only_configuration_writes_a_default_start() -> None:

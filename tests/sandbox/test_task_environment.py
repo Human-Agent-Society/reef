@@ -19,10 +19,6 @@ import httpx
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.e2b_api import API_KEY as E2B_API_KEY
-from tests.support.e2b_api import CreateRun, FakeE2BApi
-from tests.support.e2b_api import serving as serving_e2b
-from tests.support.e2b_trials import E2B_TASK_TOML, VERIFIER_IMAGE, harbor_e2b_environments, prepared_image
 
 from reef.core.work.images import PreparedImage
 from reef.execution.sandbox.process import (
@@ -38,6 +34,10 @@ from reef.execution.sandbox.task_environment import (
     checked_task_environment,
     environment_config,
 )
+from tests.support.e2b_api import API_KEY as E2B_API_KEY
+from tests.support.e2b_api import CreateRun, FakeE2BApi
+from tests.support.e2b_api import serving as serving_e2b
+from tests.support.e2b_trials import E2B_TASK_TOML, VERIFIER_IMAGE, harbor_e2b_environments, prepared_image
 
 
 @pytest.mark.integration
@@ -152,6 +152,7 @@ def test_harbor_and_reef_create_the_same_task_with_one_fixed_lease_across_retrie
     from harbor.environments.e2b import E2BEnvironment
     from harbor.environments.factory import EnvironmentFactory
     from harbor.models.trial.config import EnvironmentConfig
+
     from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment, sandbox_create_key, template_spec_hash
 
     agent = {"override_timeout_sec": override} if override else None
@@ -285,6 +286,7 @@ def test_e2b_create_failures_keep_the_sdk_cause_and_allow_a_clean_retry(tmp_path
     e2b = pytest.importorskip("e2b")
     from e2b.api import handle_api_exception
     from e2b.api.client.types import Response
+
     from reef.execution.sandbox.e2b.trial import sandbox_create_key
 
     def refusal(status):
@@ -431,7 +433,7 @@ def test_one_local_e2b_service_keeps_sandbox_ownership_across_retries_and_unknow
             assert api.sandboxes == previous
         else:
             await environment._create_sandbox()
-            sandbox = f"sandbox-{len(previous)+1}"
+            sandbox = f"sandbox-{len(previous) + 1}"
             assert environment._sandbox is not None
             assert environment._sandbox.sandbox_id == sandbox
             assert api.sandboxes == {
@@ -614,7 +616,9 @@ def test_modal_classifies_only_creation_errors_and_preserves_later_failures_of_t
 def test_boot_wait_runs_after_upload_and_stops_at_the_first_terminal_answer(first_process, active_at, state):
     pytest.importorskip("e2b")
     from unittest.mock import AsyncMock
+
     from harbor.environments.base import ExecResult
+
     from reef.execution.sandbox.e2b import trial
 
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
@@ -732,6 +736,7 @@ class TemplateCache:
     def __init__(self, patch):
         e2b = pytest.importorskip("e2b")
         from harbor.environments.base import ExecResult
+
         from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment
 
         self.templates = {}
@@ -1093,6 +1098,7 @@ def test_template_aliases_partition_resources_but_ignore_numeric_representation(
 def test_a_shared_directory_reuses_a_task_template_only_for_identical_verifier_resources(tmp_path, monkeypatch):
     cache = TemplateCache(monkeypatch)
     from harbor.models.task.task import Task
+
     from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment, build_task_templates, task_environments
 
     harbor_e2b_environments(tmp_path)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from tests.support.records import memory_records
 
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.scenario.factory_recovery import decided_trainer_stores
@@ -15,6 +14,7 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
 from reef.core.trainer_stores import TrainerStores
 from reef.storage.scenario.commits import CommitRecord
+from tests.support.records import memory_records
 
 
 def commit(

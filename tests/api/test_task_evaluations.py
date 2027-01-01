@@ -10,6 +10,13 @@ from urllib.parse import urlencode
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+
+from reef.control.api.app import create_app
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, rollout_of
+from reef.core.work.inference import SERVING_QUEUE
+from reef.evaluation.activation import EvaluatedActivation
+from reef.harness.harbor.rollouts import RolloutRow, TaskLab
+from reef.protocol.evaluation.scores import RolloutScore
 from tests.support.artifact_evaluations import (
     AUTH,
     TOKEN,
@@ -22,13 +29,6 @@ from tests.support.artifact_evaluations import (
 )
 from tests.support.runtime_stubs import served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
-
-from reef.control.api.app import create_app
-from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, rollout_of
-from reef.core.work.inference import SERVING_QUEUE
-from reef.evaluation.activation import EvaluatedActivation
-from reef.harness.harbor.rollouts import RolloutRow, TaskLab
-from reef.protocol.evaluation.scores import RolloutScore
 
 ROUTE = "/reef/scenarios/s/evaluations"
 

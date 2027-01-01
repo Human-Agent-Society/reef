@@ -18,17 +18,16 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, created, finished, taken
-from tests.support.harbor_tasks import task_for
-from tests.support.polling import WAIT_SECONDS
-from tests.support.runtime_stubs import served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for, install_policy
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
 from reef.control.evaluation_reads_calls import CALLS_SETTLE_SECONDS
+from reef.control.evaluations.admission import inputs_digest
+from reef.control.evaluations.automatic import NewArtifact
 from reef.control.evaluations.retries import RetrySelectionConflictError
 from reef.control.workers import work_retention
+from reef.core.artifact_selection import ArtifactSelection
+from reef.core.errors import RequestStatusError
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.evaluation import (
@@ -45,10 +44,18 @@ from reef.core.work.evaluation import (
 from reef.core.work.queue import WorkItem
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
+from reef.execution.workers import ItemFailedError
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.data.local_tasks import files_digest
+from reef.storage.scenario.automatic import PENDING_EVALUATIONS
+from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStateConflictError
+from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, created, finished, taken
+from tests.support.harbor_tasks import task_for
+from tests.support.polling import WAIT_SECONDS
+from tests.support.runtime_stubs import served_weights_live
+from tests.support.trajectory_uploads import dispatcher_for, install_policy
 
 
 # Fixes: ac65a7687, bbc001ffe
@@ -1259,3 +1266,150 @@ def test_the_original_evaluation_cap_is_still_enforced_after_retry(limit):
             asyncio.run(run())
         finally:
             dispatcher.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("changed", [None, "add", "sort"])
+@pytest.mark.parametrize("durable", [True, False])
+def test_automatic_policies_check_all_inputs_before_sampling_and_keep_the_first_start(
+    dispatcher_stack, tmp_path, changed, durable
+):
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    service = assemble_evaluations(dispatcher)
+    queue = dispatcher.coordination.work_queue
+
+    async def run():
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=service))) as client:
+            artifact = await created(client, tmp_path, "add", "sort")
+            data = dispatcher.data.store
+            files = {name: data.read("s", name).digest for name in ("add", "sort")}
+            policy = {
+                "harness": {"name": "terminus-2"},
+                "expected_inputs_digest": inputs_digest(files, None),
+                "num_samples": 1,
+            }
+            route = "/reef/scenarios/s/update"
+            posted = await client.post(route, headers=AUTH, json={"artifact_evaluation": policy})
+            assert posted.status == 200, await posted.text()
+            assert (await posted.json())["artifact_evaluation"]["expected_inputs_digest"] == policy[
+                "expected_inputs_digest"
+            ]
+            for invalid, status in [(None, 400), ("0" * 64, 409), ("A" * 64, 400), (True, 400)]:
+                response = await client.post(
+                    route, headers=AUTH, json={"artifact_evaluation": {**policy, "expected_inputs_digest": invalid}}
+                )
+                assert response.status == status, await response.text()
+            with dispatcher.lifecycle.access.locked("s") as scenario:
+                snapshot = next(
+                    row["snapshot"]
+                    for row in scenario.artifact_catalog.artifact_rows()
+                    if row["artifact_id"] == artifact
+                )
+                new = NewArtifact("s", artifact, None, snapshot.revision)
+                if durable:
+                    commit = CommitRecord(
+                        scenario="s",
+                        commit_number=scenario.commit_number + 1,
+                        snapshot=snapshot,
+                        selection=ArtifactSelection({"weights": artifact}),
+                        checkpoint=True,
+                        algorithm_state={},
+                        high_water_sequence=0,
+                        high_water_offset=0,
+                    )
+                    scenario.store.append_commit(expected_commit_number=scenario.commit_number, commit=commit)
+                    scenario.commits.advance_to(commit)
+                    [new] = NewArtifact.published(commit)
+                    journal = scenario.store.states.open(PENDING_EVALUATIONS)
+                    document = journal.state_document(new.key)
+                    assert document is not None
+                    service.configure("s", {"artifact_evaluation": None})
+                store = scenario.store.evaluations
+            reader = assemble_evaluations(dispatcher)
+            if changed is not None:
+                replacement = write_harbor_task(task_for(changed, "record-2", 9000), tmp_path / "changed")
+                assert data.replace_task("s", changed, replacement).digest != files[changed]
+                if durable:
+                    reader.automatic.deliver(new)
+                    assert journal.state_document(new.key) is None
+                else:
+                    with pytest.raises(RequestStatusError, match="expected_inputs_digest"):
+                        reader.automatic.deliver(new)
+                assert not store.active() and not queue.items(EVALUATIONS_QUEUE, scenario="s")
+                return
+            reader.automatic.deliver(new)
+            [summary] = store.active()
+            accepted = store.read(summary.evaluation_id)
+            [name] = accepted.request.task_names
+            assert accepted.request.task_digests == (files[name],)
+            if durable:
+                journal.write_state_document(key=new.key, document=document)
+                assert data.delete("s", name)
+                reader.automatic.deliver(new)
+                assert journal.state_document(new.key) is None
+                assert [row.evaluation_id for row in store.active()] == [accepted.evaluation_id]
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("operation", ["resume", "retry"])
+def test_strict_control_rejects_legacy_work_before_it_changes_the_queue(dispatcher_stack, tmp_path, operation):
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    service = assemble_evaluations(dispatcher)
+    queue = dispatcher.coordination.work_queue
+
+    async def run():
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=service))) as client:
+            artifact = await created(client, tmp_path, "add")
+            settings = {"harness": {"name": "terminus-2"}}
+            service.configure("s", {"artifact_evaluation": settings})
+            request = {**settings, "artifact_id": artifact}
+            legacy = service.start("s", request)
+            item = await taken(queue)
+            if operation == "retry":
+                queue.fail(EVALUATIONS_QUEUE, item.id, "w", "failed", retryable=False)
+            else:
+                service.cancel("s", legacy.evaluation_id)
+            strict = assemble_evaluations(dispatcher, require_pinned_inputs=True)
+            old = queue.read(EVALUATIONS_QUEUE, item.id)
+            with pytest.raises(EvaluationStateConflictError, match="new evaluation"):
+                strict.run_again("s", legacy.evaluation_id, operation)
+            assert queue.read(EVALUATIONS_QUEUE, item.id) == old
+            with pytest.raises(RequestStatusError, match="expected_inputs_digest"):
+                strict.configure("s", {"artifact_evaluation": settings})
+            with dispatcher.lifecycle.access.locked("s") as current:
+                revision = next(
+                    row["snapshot"].revision
+                    for row in current.artifact_catalog.artifact_rows()
+                    if row["artifact_id"] == artifact
+                )
+            with pytest.raises(RequestStatusError, match="expected_inputs_digest"):
+                strict.automatic.evaluate_new(NewArtifact("s", artifact, None, revision))
+            assert strict.configure("s", {"artifact_evaluation": None}) == {"artifact_evaluation": None}
+            fresh = strict.start("s", request)
+            assert fresh.request.task_digests == (dispatcher.data.store.read("s", "add").digest,)
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@given(st.booleans(), st.one_of(st.none(), st.binary(min_size=32, max_size=32).map(bytes.hex)))
+def test_strict_workers_never_read_a_legacy_task_by_name(stored, digest):
+    seen = []
+
+    def lookup(scenario, name, version, *, stored=False):
+        seen.append((scenario, name, version, stored))
+        return Path("task")
+
+    candidates = SimpleNamespace(candidate_task_for_digest=lookup)
+    worker = LocalCandidateEndpoints(candidates, require_pinned_inputs=True)
+    rollout = SimpleNamespace(scenario="s", task_name="task", task_digest=digest)
+    read = worker.stored_task_version if stored else worker.task_version
+    if digest is None:
+        with pytest.raises(ItemFailedError, match="new evaluation"):
+            read(rollout)
+        assert not seen
+    else:
+        assert read(rollout) == (Path("task"), digest)
+        assert seen == [("s", "task", digest, stored)]

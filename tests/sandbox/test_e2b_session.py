@@ -19,10 +19,10 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.polling import wait_until
 
 from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
 from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
+from tests.support.polling import wait_until
 
 e2b = pytest.importorskip("e2b")
 commands = pytest.importorskip("reef.execution.sandbox.e2b.commands")

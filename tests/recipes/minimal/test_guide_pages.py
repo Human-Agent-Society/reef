@@ -4,6 +4,7 @@ block for ``test_minimal_recipe.py`` to check: each Python block is a run of lin
 from pathlib import Path
 
 import pytest
+
 from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

@@ -6,6 +6,10 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+
+from reef.control.recipe.rounds.models import MAX_REASON_CHARACTERS
+from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.scenario.scenario import Scenario
 from tests.support.polling import wait_until
 from tests.support.records import inference, report
 from tests.support.round_scripts import (
@@ -22,10 +26,6 @@ from tests.support.round_scripts import (
 from tests.support.running_rounds import RunningRounds
 from tests.support.serving import wait_for_serving
 from tests.support.stale_samples import StaleSampleTests, trained_calls
-
-from reef.control.recipe.rounds.models import MAX_REASON_CHARACTERS
-from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.scenario.scenario import Scenario
 
 DEMONSTRATION = {"teacher_context": "Answer: 4"}
 #: The metadata of reports without a demonstration.

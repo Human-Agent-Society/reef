@@ -9,12 +9,12 @@ from __future__ import annotations
 from argparse import Namespace
 
 import pytest
-from tests.support.trajectories import recorded_trajectory
 
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
+from tests.support.trajectories import recorded_trajectory
 
 #: The built-in name of the SDPO algorithm on Slime: each job's objective, and the workers' loss family.
 SDPO = "sdpo"
