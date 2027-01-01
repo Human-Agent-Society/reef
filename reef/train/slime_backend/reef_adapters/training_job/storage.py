@@ -394,7 +394,9 @@ def same_checkpoint_state(left: object, right: object) -> bool:
 
 
 def same_save(left: Mapping[str, object], right: Mapping[str, object]) -> bool:
-    """Compare common fields. The catalog omits a null schedule when neither role saved a count."""
+    """Only older catalogs without scheduler metadata can omit a null schedule."""
+    if any("scheduler_samples" in item and "schedule_state" not in item for item in (left, right)):
+        return False
     fields = ("job_id", "rollout_id", "has_optimizer_state", "schedule_state", "reward", "publication")
     return all(same_checkpoint_state(left.get(key), right.get(key)) for key in fields)
 
@@ -842,7 +844,7 @@ class CheckpointStorage:
                 has_optimizer_state=receipt["has_optimizer_state"],
                 publication=publication,
             )
-        elif not same_save(record, receipt):
+        elif not same_save(record, receipt) or ("assets" in record and self.intent_assets(record) != assets):
             raise CheckpointStorageError("published checkpoint disagrees with the save receipt")
         self.receipt_path.unlink()
         self.intent_path.unlink(missing_ok=True)
@@ -896,15 +898,19 @@ class CheckpointStorage:
                 "job_id": job_id,
                 "rollout_id": rollout_id,
                 "bytes": pair_bytes,
-                **({"publication": publication} if publication is not None else {}),
+                # A publication retry has no worker configuration. Persist the original paths even
+                # when a saved critic has no scheduler count to identify it.
+                **(
+                    {"publication": publication, "assets": [str(path.relative_to(self.root)) for path in assets]}
+                    if publication is not None
+                    else {}
+                ),
                 "reward": _finite_or_none(reward),
                 # The next job's workers load the optimizer state only from a checkpoint that holds it.
                 "has_optimizer_state": self._saves_optimizer if has_optimizer_state is None else has_optimizer_state,
-                **(
-                    {"scheduler_samples": samples, "schedule_state": schedule_state}
-                    if samples or schedule_state is not None
-                    else {}
-                ),
+                # An empty mapping records that neither role saved a count. Omission means a legacy record.
+                "scheduler_samples": samples,
+                "schedule_state": schedule_state,
             },
         )
 
@@ -936,7 +942,10 @@ class CheckpointStorage:
         counts = record.get("scheduler_samples", {})
         if not isinstance(counts, dict):
             raise CheckpointStorageError("invalid checkpoint scheduler samples")
-        for name in {self.megatron_root.name, *counts}:
+        # Older publications carry only the counted roles and the roots known to this driver.
+        assets = self.intent_assets(record) if "assets" in record else self.asset_paths(rollout_id)
+        roots = {path.parent.name for path in assets[1:]}
+        for name in roots.union(counts):
             root = self.root / name
             if root.parent != self.root or root.name != name or name == ".." or root.is_symlink():
                 raise CheckpointStorageError("invalid checkpoint scheduler root")
