@@ -134,6 +134,13 @@ class StudentSession:
 
     def _finish(self, reaction: str) -> None:
         """Publish one reaction as the student's next message (lock held)."""
+        # Record the request actually sent to the agent, whichever source wrote it. A later persona
+        # outage must use the phase of this conversation when choosing its scripted response.
+        for clause in re.split(r"[.!?;,\n]", reaction.casefold().replace("\u2019", "'")):
+            request = re.search(r"\b(?:append|add|save|write|put)\b.*\b(?:file|homework/)", clause)
+            if request and not re.search(r"\b(?:not|never|don't|won't|shouldn't)\b", clause[: request.start()]):
+                self.phase = "write"
+                break
         self._current = reaction
         if reaction.strip() == DONE_MESSAGE or self.turn >= self.max_turns:
             self.done = True
@@ -169,7 +176,6 @@ class StudentSession:
         if self.phase == "review":
             if student_violations(reply):
                 return NEGATIVE_REACTION
-            self.phase = "write"
             return POSITIVE_REACTION
         # write phase: the agent just confirmed (or attempted) the file write.
         return DONE_MESSAGE

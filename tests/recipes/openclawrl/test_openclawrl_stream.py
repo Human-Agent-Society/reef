@@ -623,3 +623,23 @@ def test_a_reaction_that_raises_still_unblocks_the_session(student_server):
     # Degraded, not wedged: the turn is recorded and the session can go on.
     assert _settled(session)["ready"] is True
     assert session.final()["turns"] == 1
+
+
+@pytest.mark.parametrize("fallback", [None, "it's 15 - 6 = 9"])
+@pytest.mark.parametrize("line", ["Great, now append it to the homework file", "Save it to homework/3.txt."])
+def test_student_remembers_the_request_to_save_across_a_persona_failure(student_server, line, fallback):
+    session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
+    replies = iter([line, fallback])
+    session._react_llm = lambda: next(replies)
+    session.reply(CLEAN_REPLY)
+    assert _settled(session)["message"] == line
+    session.reply("Done, I saved it.")
+    assert _settled(session)["message"] == student_server.DONE_MESSAGE
+
+
+def test_a_student_asking_for_another_rewrite_stays_in_review(student_server):
+    session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
+    session._react_llm = lambda: "Don't save it to the file yet. Please rewrite it."
+    session.reply(CLEAN_REPLY)
+    assert _settled(session)["message"].startswith("Don't save")
+    assert session.phase == "review"

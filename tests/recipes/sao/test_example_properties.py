@@ -54,3 +54,39 @@ def test_chat_rollout_count_includes_only_replies_that_can_train(reasons):
     expected = [i for i, reason in enumerate(reasons) if reason in (None, "stop", "tool_calls")]
     for trains in (reply_trains, ended_normally):
         assert [i for i, reply in enumerate(replies) if trains(reply)] == expected
+
+
+@pytest.mark.parametrize("status,body", [(400, {"error": "too long"}), (200, {"choices": []}), (200, None)])
+def test_an_invalid_eval_answer_leaves_other_samples_scorable(monkeypatch, status, body):
+    import asyncio
+    import io
+    import json
+    import runpy
+    import sys
+    from unittest.mock import AsyncMock, MagicMock
+
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    one = runpy.run_path(str(Path(__file__).parents[3] / "recipes/sao/examples/imo_answerbench/evaluate.py"))["one"]
+    session = MagicMock()
+    good = {"choices": [{"message": {"content": "\\boxed{1}"}}], "usage": None}
+    replies = []
+    for code, payload in [(status, body), (200, good)]:
+        response = MagicMock(
+            status=code, json=AsyncMock(return_value=payload), text=AsyncMock(return_value=str(payload))
+        )
+        response.__aenter__.return_value = response
+        replies.append(response)
+    session.post.side_effect = replies
+    args = SimpleNamespace(model="m", max_tokens=4, timeout_s=1, url="http://example.invalid", label="base")
+    out = io.StringIO()
+
+    async def run():
+        semaphore, lock = asyncio.Semaphore(2), asyncio.Lock()
+        problem = {"problem": "?", "problem_idx": 1, "gold": "1"}
+        await asyncio.gather(*(one(session, semaphore, args, problem, i, out, lock) for i in range(2)))
+
+    asyncio.run(run())
+    rows = {row["run"]: row for row in map(json.loads, out.getvalue().splitlines())}
+    assert "error" in rows[0] and rows[1]["score"] == 1
+    if status >= 400:
+        assert str(status) in rows[0]["error"] and "too long" in rows[0]["error"]
