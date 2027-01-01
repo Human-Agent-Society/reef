@@ -6857,8 +6857,13 @@ def test_postgres_finds_listed_items_and_their_uses_by_the_code_point_index(post
     """The unique indexes on ``item_id`` have the collation of the database, which compares long IDs slowly."""
     url, schema = postgres_config
     with closing(LocalTaskFileStore()) as files, closing(PostgresDataStore(url, files, schema=schema)) as store:
-        ids = [f"processing/run/evaluation/rollout:{number:04}" for number in range(3)]
-        store.create("acme", [trajectory(item_id, scenarios={"coding": "train"}) for item_id in ids])
+        stored = [f"processing/run/evaluation/rollout:{number:04}" for number in range(300)]
+        store.create("acme", [trajectory(item_id, scenarios={"coding": "train"}) for item_id in stored])
+        # In a small table without statistics, each index of the owner costs the same, and PostgreSQL can choose any.
+        with store.engine.begin() as connection:
+            for table in ("data_item", "data_item_use"):
+                connection.exec_driver_sql(f'ANALYZE "{schema}".{table}')
+        ids = stored[:3]
         plans = []
 
         @sqlalchemy.event.listens_for(store.engine, "before_cursor_execute")
