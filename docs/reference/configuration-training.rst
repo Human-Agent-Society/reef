@@ -260,8 +260,10 @@ terminal failure or with no space to start workers, use the same ``SaveRoot.of_o
 
 - Call ``root.retry_publication(job_id, rollout_id, step, publish_checkpoint=publish)`` to retry just the transfer.
   After an interrupted save, first confirm the previous workers have stopped. Reef finishes the matching
-  save record from its journal if the native checkpoint and export are complete. It restores missing start
-  files and metrics without reserving more space or changing the job's checkpoint list or result.
+  save record from its journal if the native checkpoint and export are complete. If the job entry is missing,
+  Reef can restore missing start files and metrics. It checks the rollout, objective, algorithm state and
+  schedule against the journal even when the job entry exists. A mismatch stops the transfer and keeps
+  the export pinned. The retry preserves the job's checkpoint list and result.
 - Only if the export is no longer needed, call ``root.abandon_publication(job_id, rollout_id, step)``. This
   records abandonment before allowing eviction. Neither operation can interrupt a publisher already running.
 

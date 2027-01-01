@@ -667,12 +667,7 @@ class SlimeJobRunner(SlimeJobs):
                             f"pending save intent for rollout {rollout_id} of job {job_id} was discarded before export"
                         )
                     self.group.export_hf(rollout_id)
-                self.storage.finish_pending_save(
-                    job_id,
-                    rollout_id,
-                    reward=reward,
-                    schedule_state=schedule_state,
-                )
+                self.storage.finish_pending_save(job_id, rollout_id)
                 return pending.get("publication")
         record = self.storage.completed_record(job_id, rollout_id)
         if record is not None:

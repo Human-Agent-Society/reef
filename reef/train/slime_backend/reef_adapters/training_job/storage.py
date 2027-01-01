@@ -614,24 +614,21 @@ class CheckpointStorage:
         """Return whether the Hugging Face export for ``rollout_id`` carries its completion marker."""
         return hf_export_complete(self.pair_paths(rollout_id)[0], rollout_id)
 
-    def finish_pending_save(
-        self,
-        job_id: str,
-        rollout_id: int,
-        *,
-        reward: float | None,
-        schedule_state: Mapping[str, Any] | None,
-    ) -> None:
+    def matching_save_intent(self, job_id: str, rollout_id: int) -> dict[str, Any] | None:
+        intent = self.read_pending_intent()
+        if intent is not None and (intent["job_id"], intent["rollout_id"]) != (job_id, rollout_id):
+            raise CheckpointStorageError(
+                f"pending save intent belongs to rollout {intent['rollout_id']} of job {intent['job_id']}, "
+                f"not rollout {rollout_id} of job {job_id}"
+            )
+        return intent
+
+    def finish_pending_save(self, job_id: str, rollout_id: int) -> None:
         """Publish a Case-3 rollout after its Hugging Face export finishes, preserving the intent's metadata."""
         with self._locked():
-            intent = self.read_pending_intent()
+            intent = self.matching_save_intent(job_id, rollout_id)
             if intent is None:
                 raise CheckpointStorageError(f"no pending save intent exists for rollout {rollout_id}")
-            if (intent["job_id"], intent["rollout_id"]) != (job_id, rollout_id):
-                raise CheckpointStorageError(
-                    f"pending save intent belongs to rollout {intent['rollout_id']} of job {intent['job_id']}, "
-                    f"not rollout {rollout_id} of job {job_id}"
-                )
             assets = self.intent_assets(intent)
             hf_path, actor_path, *critic_paths = assets
             self.check_assets((actor_path,))
@@ -644,17 +641,14 @@ class CheckpointStorage:
             committed_critics = self.clean_uncommitted_critics(job_id, rollout_id, critic_paths)
             committed_assets = (hf_path, actor_path, *committed_critics)
             self.remove_hf_staging(hf_path, rollout_id, job_id)
-            receipt = {
-                "job_id": job_id,
-                "rollout_id": rollout_id,
-                "has_optimizer_state": intent["has_optimizer_state"],
-                "assets": self.saved_assets(rollout_id, committed_assets),
-                "reward": intent["reward"],
-                "schedule_state": intent["schedule_state"],
-                **({"publication": intent["publication"]} if "publication" in intent else {}),
-            }
-            write_json(self.receipt_path, receipt)
-            self.finish_saved(receipt)
+            self.write_save_receipt(
+                job_id,
+                rollout_id,
+                committed_assets,
+                intent,
+                reward=intent["reward"],
+                schedule_state=intent["schedule_state"],
+            )
 
     def record_saved(
         self, job_id: str, rollout_id: int, *, reward: float | None, schedule_state: Mapping[str, Any] | None
@@ -662,23 +656,30 @@ class CheckpointStorage:
         """Record the workers' successful synchronous saves while admission holds the storage lock."""
         required = self.required_assets(rollout_id)
         self.check_assets(required)
-        intent = self.read_pending_intent()
-        if intent is not None:
-            if (intent["job_id"], intent["rollout_id"]) != (job_id, rollout_id):
-                raise CheckpointStorageError(
-                    f"pending save intent belongs to rollout {intent['rollout_id']} of job {intent['job_id']}, "
-                    f"not rollout {rollout_id} of job {job_id}"
-                )
-            if not self.is_hf_export_complete(rollout_id):
-                raise CheckpointStorageError(
-                    f"checkpoint HF export is incomplete for rollout {rollout_id}: {required[0]}"
-                )
+        intent = self.matching_save_intent(job_id, rollout_id)
+        if intent is not None and not self.is_hf_export_complete(rollout_id):
+            raise CheckpointStorageError(f"checkpoint HF export is incomplete for rollout {rollout_id}: {required[0]}")
+        self.write_save_receipt(
+            job_id, rollout_id, required, intent, reward=_finite_or_none(reward), schedule_state=schedule_state
+        )
+
+    def write_save_receipt(
+        self,
+        job_id: str,
+        rollout_id: int,
+        assets: Sequence[Path],
+        intent: Mapping[str, Any] | None,
+        *,
+        reward: float | None,
+        schedule_state: Mapping[str, Any] | None,
+    ) -> None:
+        """Persist the synchronized assets and their metadata before publishing the catalog record."""
         receipt = {
             "job_id": job_id,
             "rollout_id": rollout_id,
             "has_optimizer_state": self._saves_optimizer if intent is None else intent["has_optimizer_state"],
-            "assets": self.saved_assets(rollout_id, required),
-            "reward": _finite_or_none(reward),
+            "assets": self.saved_assets(rollout_id, assets),
+            "reward": reward,
             "schedule_state": schedule_state,
             **({"publication": intent["publication"]} if intent and "publication" in intent else {}),
         }
@@ -801,12 +802,10 @@ class CheckpointStorage:
             self.finish_saved(receipt)
         elif intent is not None:
             # This path checks the actor tracker and export marker before finishing the interrupted save.
-            self.finish_pending_save(
-                job_id, rollout_id, reward=intent["reward"], schedule_state=intent["schedule_state"]
-            )
+            self.finish_pending_save(job_id, rollout_id)
 
     def finish_publication(
-        self, job_id: str, rollout_id: int, step: int, *, publish: Callable[[], None] | None
+        self, job_id: str, rollout_id: int, step: int, *, publish: Callable[[Mapping[str, Any]], None] | None
     ) -> None:
         """Resolve one pending pin. Only an explicit abandonment passes no publisher.
 
@@ -839,7 +838,7 @@ class CheckpointStorage:
                         f"checkpoint publication in progress for rollout {rollout_id}"
                     ) from exc
             if publish is not None:
-                publish()
+                publish(record)
             with self.hold_lock():
                 if self.completed_record(job_id, rollout_id) != record:
                     raise CheckpointStorageError("checkpoint changed during publication")
