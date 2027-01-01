@@ -52,7 +52,7 @@ def opened_data(work: Path, *, lease_seconds: float = 1.0) -> DataAccess:
 
 
 def wait_for_transfer(data: DataAccess, transfer_id: str, *, timeout_seconds: float = 30.0) -> dict[str, Any]:
-    worker = DataWorker(data.queue, [DataExport(data, ArchiveWriters())], worker_id="healthy-worker")
+    worker = DataWorker(data.queue, [DataExport(data, ArchiveWriters())], worker_id="healthy-worker", slots=1)
     deadline = time.monotonic() + timeout_seconds
     while (status := transfer_status(data, "acme", "exports", transfer_id))["state"] not in ("finished", "failed"):
         assert time.monotonic() < deadline, status
@@ -119,7 +119,7 @@ def test_file_export_retries_after_mid_write_enospc_without_leaving_partial_targ
         return real_fdopen(fd, mode, *args, **kwargs)
 
     monkeypatch.setattr(os, "fdopen", fail_once)
-    failing_worker = DataWorker(data.queue, [DataExport(data, ArchiveWriters())], worker_id="failing-worker")
+    failing_worker = DataWorker(data.queue, [DataExport(data, ArchiveWriters())], worker_id="failing-worker", slots=1)
     assert failing_worker.run_once()
     assert failures == [1]
     assert not target.exists()
@@ -175,7 +175,7 @@ def test_file_export_retries_idempotently_after_worker_killed_post_write_across_
 
         queue = coordination_on(SQLiteCoordinationDatabase(work / "queue"), lease_seconds=1.0).work_queue
         data = DataAccess(SQLiteDataStore(work / "data", LocalTaskFileStore(work / "tasks")), queue, None)
-        KilledBeforeReport(queue, [DataExport(data, ArchiveWriters())], worker_id="killed-worker").run_once()
+        KilledBeforeReport(queue, [DataExport(data, ArchiveWriters())], worker_id="killed-worker", slots=1).run_once()
         """
     )
     env = {
