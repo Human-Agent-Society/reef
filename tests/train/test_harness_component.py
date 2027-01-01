@@ -59,14 +59,16 @@ from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.durable_files import read_json, write_json
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import TrainingArtifactLayout
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.backend import JobProgress
-from reef.train.harness_backend.component import OUTCOME_FILE, HarnessTrainingComponent
+from reef.train.harness_backend.component import OUTCOME_FILE, TREE_DIR, HarnessTrainingComponent
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.settings import HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
+from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE
 from reef.train.service.job_queue import cancel_scenario_job
 from reef.train.service.worker import TrainingJobWorker
 
@@ -186,6 +188,73 @@ def test_a_resumed_job_commits_its_settled_step_and_runs_no_second_step(tmp_path
         assert calls == [1]
     finally:
         restarted.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_directory", [True, False])
+def test_adopted_resumed_harness_outcome_rebases_checkpoint_path(tmp_path: Path, with_directory: bool) -> None:
+    calls: list[int] = []
+
+    def method(workspace, services):
+        calls.append(workspace.step)
+        return MARKER
+
+    component = component_of(tmp_path, method)
+    # Use a different jobs-root basename and mount depth than the original host's recorded path.
+    component.jobs_root = tmp_path / "hosts" / "b" / "custom-jobs-root"
+    job_dir = component.job_directory("one")
+    tree_dir = job_dir / TREE_DIR
+    PI_SEED.apply(MARKER).write(tree_dir)
+
+    host_a_dir = "/host-a/shared/jobs/one"
+    checkpoint: dict[str, str] = {"path": f"{host_a_dir}/{TREE_DIR}"}
+    if with_directory:
+        checkpoint["directory"] = host_a_dir
+    submitted = job(component, "one", start=seed_start(component, tmp_path))
+    write_json(
+        job_dir / JOB_FILE,
+        {
+            "scenario": submitted.scenario,
+            "start": submitted.start,
+            "data": {**submitted.data.to_dict(), "path": str(submitted.data.path), "task_paths": []},
+            "parameters": dict(submitted.parameters),
+            "component": submitted.component,
+        },
+    )
+    write_json(
+        job_dir / OUTCOME_FILE,
+        {
+            "steps": 1,
+            "harness": component.state_after(None)[1].to_json(),
+            "metrics": {"score": 1.0},
+            "checkpoint": checkpoint,
+            "error": None,
+        },
+    )
+
+    component.start_jobs(resume_existing=False)
+    try:
+        component.submit(submitted)
+        status = ended(component, "one")
+        assert status.state == "finished", status.error
+        assert calls == []
+        assert len(status.checkpoints) == 1
+        assert status.checkpoints[0].path == str(tree_dir)
+        assert status.checkpoints[0].artifact_path == str(tree_dir)
+        assert Path(status.checkpoints[0].artifact_path).is_dir()
+        recorded = read_json(job_dir / CHECKPOINTS_FILE)
+        assert recorded is not None
+        assert recorded["checkpoints"] == [
+            {
+                "step": 0,
+                "path": str(tree_dir),
+                "artifact_path": str(tree_dir),
+                "metrics": {"score": 1.0},
+                "directory": str(job_dir),
+            }
+        ]
+    finally:
+        component.close()
 
 
 @pytest.mark.unit

@@ -90,7 +90,7 @@ from reef.train.slime_backend.rollout_state import (
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
 from reef.train.slime_backend.settings import SlimeSettings
-from reef.train.slime_backend.single_job import CheckpointPublisher, publish_saved_checkpoint
+from reef.train.slime_backend.single_job import JOBS_DIRECTORY, CheckpointPublisher, publish_saved_checkpoint
 from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError, task_name
 
 logger = logging.getLogger(__name__)
@@ -970,7 +970,10 @@ class SlimeJobRunner(SlimeJobs):
         if hf.is_symlink() or not hf.is_dir():
             raise RuntimeError(f"checkpoint is missing or unsafe: {hf}")
         self.next_rollout_id = max(self.next_rollout_id, rollout.rollout_id + 1)
-        start_dir, artifact_dir = write_rollout_start(self.starts_root, hf, rollout, schedule_state, lora=self.lora)
+        component_root = directory.parent.parent if directory.parent.name == JOBS_DIRECTORY else self.root
+        start_dir, artifact_dir = write_rollout_start(
+            self.starts_root, hf, rollout, schedule_state, lora=self.lora, component_root=component_root
+        )
         self.loaded_rollout_id = rollout.rollout_id
         self.save_checkpoint(directory, SavedCheckpoint(rollout.step, str(start_dir), str(artifact_dir), metrics))
 

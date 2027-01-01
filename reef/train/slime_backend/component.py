@@ -74,7 +74,7 @@ from reef.execution.workers import ItemDeferredError
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import fsync_dir, read_json, write_json, write_text
 from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
-from reef.train.local_jobs import JOB_FILE, RESULT_FILE
+from reef.train.local_jobs import JOB_FILE, RESULT_FILE, JobPublicationError, adopted_job_record
 from reef.train.slime_backend.arguments import (
     NO_ROLLOUT_ENGINES,
     STARTUP_JOB_ARGUMENTS,
@@ -375,6 +375,9 @@ class SlimeTrainingComponent(SlimeJobs):
         #: Whether ``close`` has no session left to dispose. ``idle_driver_lock`` protects this field and
         #: ``closing_session``.
         self.is_session_released = False
+        #: Pending ``JOB_FILE`` updates for queued jobs (fresh or adopted), written only once ``driver_lock`` is held
+        #: so an existing driver cannot read another worker's paths. ``idle_driver_lock`` protects it.
+        self.adopted_job_files: dict[str, dict[str, Any]] = {}
         # Imported here: the LoRA module loads Megatron's LoRA stack.
         from reef.train.slime_backend.reef_adapters.megatron.lora import megatron_lora_enabled
 
@@ -962,6 +965,8 @@ class SlimeTrainingComponent(SlimeJobs):
         ``directory`` (``wait_while_trained_elsewhere``). A refusal that such a driver recorded replaces the error."""
         try:
             yield
+        except JobPublicationError:
+            raise
         except Exception as exc:
             self.wait_while_trained_elsewhere(job, directory)
             refusal = recorded_refusal(directory)
@@ -997,6 +1002,7 @@ class SlimeTrainingComponent(SlimeJobs):
                 if idle is None or idle.requests.closed or not self.continues_job(idle.job, job):
                     return None
                 # The driver writes the same record, but only once it read the job.
+                self.flush_adopted_job_file(job.job_id, directory)
                 record = self.root / UNRELEASED_DRIVER_FILE
                 write_json(record, {"job": job.job_id})
                 try:
@@ -1201,6 +1207,36 @@ class SlimeTrainingComponent(SlimeJobs):
             finally:
                 self.drop_driver_lock()
 
+    @contextmanager
+    def run_lock(self, directory: Path) -> Iterator[bool]:
+        """Skip ``RUN_LOCK_FILE``: Slime coordinates cross-process job ownership through ``DRIVER_LOCK_FILE`` and
+        ``scenario_lock_file`` so a driver that outlives its service keeps exclusivity and another service waits on
+        those locks (``wait_for_driver_lock``, ``wait_while_trained_elsewhere``)."""
+        yield not self.stopping(directory)
+
+    def publish_adopted_job(self, directory: Path, submitted: Mapping[str, Any]) -> None:
+        """Defer this process's ``JOB_FILE`` update until this component holds ``driver_lock``."""
+        with self.idle_driver_lock:
+            self.adopted_job_files[directory.name] = dict(submitted)
+
+    def flush_adopted_job_file(self, job_id: str, directory: Path) -> None:
+        """Atomically publish a deferred ``JOB_FILE`` update while ``driver_lock`` is held if it differs.
+
+        Preserves ``submitted_at_ns`` so rewriting local paths does not reorder the job in ``start_jobs``.
+        Raises ``JobPublicationError`` on ``OSError`` so the job retries without ending as failed.
+        """
+        with self.idle_driver_lock:
+            pending = self.adopted_job_files.get(job_id)
+        if pending is None:
+            return
+        job_path = directory / JOB_FILE
+        try:
+            target = adopted_job_record(read_json(job_path), pending, job_path)
+            if target is not None:
+                write_json(job_path, target)
+        except OSError as exc:
+            raise JobPublicationError(f"could not publish {job_path}: {exc}") from exc
+
     def run_job(self, job_id: str) -> None:
         """Run the job. Then release its driver if cancellation won after ``driver_metrics`` checked the job for the
         last time, if the job's result could not be written, or if another component waits for a driver. The last check
@@ -1216,6 +1252,7 @@ class SlimeTrainingComponent(SlimeJobs):
             is_recorded = True
         finally:
             with self.idle_driver_lock:
+                self.adopted_job_files.pop(job_id, None)
                 self.reusable_job, self.is_job_active = None, False
                 self.drop_failure_lock()
                 idle = self.idle_driver
@@ -1412,6 +1449,7 @@ class SlimeTrainingComponent(SlimeJobs):
         # The idle driver can take long to end, and a job that stopped meanwhile starts no new one.
         if self.stopping(directory):
             return None
+        self.flush_adopted_job_file(job.job_id, directory)
         return standby.start(can_take_jobs)
 
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
