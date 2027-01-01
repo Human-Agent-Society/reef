@@ -16,9 +16,6 @@ from typing import Any
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError, ArtifactPublicationError, ArtifactValidator
 from reef.artifact.backend import DefaultStart, StoredFiles
@@ -40,6 +37,9 @@ from reef.observability.base import NullExperimentTracker
 from reef.protocol.base import ReefError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types.results import TrainingCommit
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
+from tests.support.serving import wait_for_serving
 
 WEIGHTS = "weights"
 HARNESS = "harness"

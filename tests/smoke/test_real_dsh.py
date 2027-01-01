@@ -15,7 +15,6 @@ import sys
 import threading
 
 import pytest
-from tests.support.openai_stub import MODEL, StubOpenAI
 
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.dsh.render import mcp_server_name
@@ -23,6 +22,7 @@ from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import run_task
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
+from tests.support.openai_stub import MODEL, StubOpenAI
 
 REAL_DSH = os.environ.get("REEF_REAL_DSH_BINARY", "")
 

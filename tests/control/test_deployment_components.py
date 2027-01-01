@@ -15,11 +15,6 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
-from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent
-from tests.support.serving import wait_for_serving
-from tests.support.trajectory_uploads import atif
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.backend import DefaultStart
@@ -33,7 +28,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, check_root_start, harness_served_model
 from reef.core.snapshot import RootSource
-from reef.core.training_jobs import SavedCheckpoint
 from reef.deploy.server.startup_objects import with_harness_components
 from reef.evaluation.activation import NeverActivate
 from reef.execution.workers import ServiceSet
@@ -41,28 +35,15 @@ from reef.harness.adapters import get_adapter
 from reef.harness.sync import HarnessFiles
 from reef.inference.contracts import InferenceHandler
 from reef.storage.data.items import NewItem
-from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.types.results import TrainingCommit
-
-
-class FileJobs(StubTrainingComponent):
-    """A training component named ``label`` whose ``n``-th job saves one text file, ``<label>.txt`` =
-    ``<label> step <n>``. Its facts declare ``spec``."""
-
-    def __init__(self, label: str, artifact_dir: Path, *, spec: ComponentSpec | None = None) -> None:
-        super().__init__(artifact_dir, name=label, shares_scenarios=True, artifact_format=None, spec=spec)
-        self.label = label
-
-    def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
-        step = len(self.submitted)
-        path = self.checkpoint_root / self.label / str(step)
-        path.mkdir(parents=True)
-        (path / f"{self.label}.txt").write_text(f"{self.label} step {step}", encoding="utf-8")
-        return (SavedCheckpoint(0, str(path), str(path)),)
-
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent
+from tests.support.serving import wait_for_serving
+from tests.support.trajectory_uploads import atif
 
 LOCAL_TRAINING = "tests.support.training_deployment:LocalDeployment"
 #: The settings file of the weights component.
@@ -96,12 +77,6 @@ def composite_live(seed: Mapping[str, str] | None = None, **live: Any) -> LiveOb
         **live,
     }
     return LiveObjects(**fields)
-
-
-def file_jobs_live(tmp_path: Path) -> LiveObjects:
-    """The live objects of ``composite_live`` whose harness training component is a ``FileJobs`` named
-    ``harness``, which saves under ``tmp_path / "steps"``."""
-    return composite_live(harness=FileJobs("harness", tmp_path / "steps", spec=TREE_SPEC))
 
 
 def serve(
@@ -379,7 +354,7 @@ def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_s
         dispatcher.close()
 
 
-class WeightJobs(FileJobs):
+class WeightJobs(StubTrainingComponent):
     """Weight jobs whose scenarios start from the settings file (``CONFIG_START``)."""
 
     def stub_default_start(self) -> DefaultStart:
@@ -390,7 +365,7 @@ class WeightJobs(FileJobs):
 def test_a_request_trains_the_weights_and_carries_the_harness_tree(tmp_path: Path) -> None:
     """A deployment that trains weights and declares a harness, whose scenario runs no recipe: a request's job makes
     a weights artifact, and the snapshot that publishes it carries the tree."""
-    weights = WeightJobs("weights", tmp_path / "steps")
+    weights = WeightJobs(tmp_path / "steps", name="weights", shares_scenarios=True, artifact_format=None)
     live = composite_live({"AGENTS.md": "seed"}, training=weights)
     with closing(serve(tmp_path, live=live)) as dispatcher:
         scenario = dispatcher.lifecycle.registry.get_or_create("agent")

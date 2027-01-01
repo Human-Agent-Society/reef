@@ -430,12 +430,15 @@ def assemble_evaluations(
     sources: ArtifactSources | None = None,
     requires_prepared_templates: bool = False,
     pin_task_files: bool = False,
+    require_pinned_inputs: bool = False,
 ) -> ArtifactEvaluations:
     """Build the evaluation writers against the reader and queue of this deployment. Start no worker."""
     if not isinstance(requires_prepared_templates, bool):
         raise TypeError("requires_prepared_templates is a bool")
     if not isinstance(pin_task_files, bool):
         raise TypeError("pin_task_files is a bool")
+    if not isinstance(require_pinned_inputs, bool):
+        raise TypeError("require_pinned_inputs is a bool")
     results = EvaluationResults(
         dispatcher.lifecycle.access, dispatcher.evaluation_reads, dispatcher.serving, dispatcher.work_retention_seconds
     )
@@ -449,6 +452,7 @@ def assemble_evaluations(
         serving_status=dispatcher.coordination.serving_requests,
         requires_prepared_templates=requires_prepared_templates,
         pin_task_files=pin_task_files,
+        require_pinned_inputs=require_pinned_inputs,
     )
     return ArtifactEvaluations(admission, dispatcher.settings, new_artifacts)
 

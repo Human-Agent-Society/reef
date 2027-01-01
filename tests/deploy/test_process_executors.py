@@ -16,7 +16,6 @@ import pytest
 import yaml
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.polling import wait_until, written_pid
 
 from reef.core.errors import DeployConfigError
 from reef.deploy.execution import process_executor_config, validate_processes
@@ -27,6 +26,7 @@ from reef.execution.executor.base import ExecutorLaunch
 from reef.execution.executor.config import executor_settings, role_executor_settings
 from reef.execution.executor.uniproc import UniProcExecutor
 from reef.execution.listener import bind_listener
+from tests.support.polling import wait_until, written_pid
 
 
 class RecordingExecutor(UniProcExecutor):

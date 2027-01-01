@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+
 from verification.retired.snapshot import functions, source
 
 BACKEND = "reef/train/cordis_backend/backend.py"

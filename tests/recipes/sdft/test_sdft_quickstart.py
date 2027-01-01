@@ -10,11 +10,11 @@ import json
 from pathlib import Path
 
 import pytest
+
+from reef.config.parsing import service_config_from_mapping
 from tests.support.config_helpers import load_deployment
 from tests.support.records import inference, report
 from tests.support.round_scripts import ServedReef, registered_trajectories, run_round
-
-from reef.config.parsing import service_config_from_mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SDFT = REPO_ROOT / "recipes" / "sdft"

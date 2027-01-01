@@ -6,7 +6,6 @@ import threading
 import time
 
 import pytest
-from tests.support.serving import serve_payload, take_inference_owner
 
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import SERVING_QUEUE
@@ -16,6 +15,7 @@ from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.served_models import SQLServedModels
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from tests.support.serving import serve_payload, take_inference_owner
 
 pytestmark = pytest.mark.unit
 

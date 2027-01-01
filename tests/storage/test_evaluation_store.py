@@ -11,7 +11,6 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.schema import DropTable
-from tests.support.coordination import memory_coordination
 
 from reef.control.assembly import assemble_dispatcher
 from reef.control.evaluation_progress import evaluation_stop_reason
@@ -36,6 +35,7 @@ from reef.storage.scenario.evaluations import (
 )
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
 
 REQUEST = ArtifactEvaluationRequest("r1", "weights", harness={"name": "terminus-2"}, rollouts_per_task=2)
 RESULT = PolicyEvaluation(

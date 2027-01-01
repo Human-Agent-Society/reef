@@ -10,14 +10,14 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from reef_client import ReefClient, ReefClientError
-from tests.support.chat_backend import MESSAGE, ChatBackend
-from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.chat_backend import MESSAGE, ChatBackend
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
 
 
 @pytest.mark.integration

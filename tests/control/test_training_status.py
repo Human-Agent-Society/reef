@@ -15,7 +15,6 @@ from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
-from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.status import TrainingStatus
@@ -24,6 +23,7 @@ from reef.control.training_errors import TrainingErrors, local_error_source
 from reef.control.workers import training as training_workers
 from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
 from reef.protocol.training.job_data import JobOutcome
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent, live_objects
 
 
 def scenario_double(

@@ -15,16 +15,16 @@ from unittest.mock import patch
 
 import pytest
 from reef_client import ReefClient
+
+from recipes.opd.examples.math.prepare import OPENTHOUGHTS3_DUPLICATE_IDS, select_prompts
+from recipes.opd.examples.math.run import Campaign, boxed_answer, served_history
+from reef.config.parsing import service_config_from_mapping
 from tests.support.config_helpers import load_deployment
 from tests.support.openai_stub import StubOpenAI
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, TOKEN, ServedReef, accept_reports
 from tests.support.running_rounds import RunningRounds
 from tests.support.serving import wait_for_serving
-
-from recipes.opd.examples.math.prepare import OPENTHOUGHTS3_DUPLICATE_IDS, select_prompts
-from recipes.opd.examples.math.run import Campaign, boxed_answer, served_history
-from reef.config.parsing import service_config_from_mapping
 
 EXAMPLE_CONFIG = Path(__file__).resolve().parents[3] / "recipes" / "opd" / "examples" / "math" / "serve.yaml"
 ROUTING_TUTORIAL = Path(__file__).resolve().parents[3] / "tutorials" / "semantic-router" / "opd"

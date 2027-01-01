@@ -18,8 +18,6 @@ from typing import Any, cast
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harbor_tasks import task_for
-from tests.support.polling import async_wait_for_value
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.sources import DirectorySource
@@ -42,6 +40,8 @@ from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.startup import serving_evaluation
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import NewItem
+from tests.support.harbor_tasks import task_for
+from tests.support.polling import async_wait_for_value
 
 TOKEN = "artifact-evaluation-test-token"
 

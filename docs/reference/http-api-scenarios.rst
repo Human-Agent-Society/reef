@@ -352,8 +352,14 @@ them, and what the scenario serves.
        fields of `POST .../evaluations <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but
        ``artifact_id`` and ``benchmark``; ``harness`` names a Harbor agent, not an artifact item. It also takes
        ``supersede_older`` (boolean, false): a new checkpoint then cancels the older automatic evaluations of the same
-       component that still wait or run. Reef checks the fields against the active artifact; eval tasks may come later.
-       null turns it off.
+       component that still wait or run. Reef checks the fields against the active artifact. Set the policy to
+       null to turn it off.
+
+       With ``expected_inputs_digest``, all eligible tasks must match at this update and again before each new
+       evaluation samples tasks. A training commit keeps the policy it saw. A mismatch skips that publication
+       and logs the reason. A duplicate delivery of accepted work keeps its original inputs.
+       Without the digest, tasks may arrive later. Deployments with ``evaluation.require-pinned-inputs`` require
+       a digest for every policy. Save existing policies again with verified inputs before enabling this setting.
 
    ``activation`` : object or null
        Which new artifacts become active. See `Activation rules <#activation-rules>`__. null restores the default,
@@ -416,6 +422,8 @@ When a key fails, the keys before it stay changed.
        An unknown scenario, or an unknown artifact in ``served``.
    409
        ``served`` while a training commit waits. Try again after the commit.
+       ``evaluation_inputs_required`` means that the policy needs a digest. For ``evaluation_inputs_changed``,
+       review the inputs and save the policy with the new digest.
 
 Activation rules
 ~~~~~~~~~~~~~~~~

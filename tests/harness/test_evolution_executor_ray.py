@@ -7,14 +7,14 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-import tests
-from tests.support.harness_jobs import PI_SEED, harness_backend
 
+import tests
 from reef.evaluation.harness.evaluator import HarnessCandidate
 from reef.evaluation.harness.scoring import TaskScorer
 from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.config import executor_settings
 from reef.execution.executor.requirements import ExecutionRequirements
+from tests.support.harness_jobs import PI_SEED, harness_backend
 
 pytestmark = pytest.mark.skipif(os.environ.get("REEF_TEST_RAY") != "1", reason="opt-in real Ray integration")
 

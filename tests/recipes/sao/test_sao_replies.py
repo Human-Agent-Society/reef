@@ -13,12 +13,12 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from tests.support.example_entrypoints import load_harness
-from tests.support.records import inference
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, response_finish_reason
 from reef.core.trajectory.rendering import trained_turns
+from tests.support.example_entrypoints import load_harness
+from tests.support.records import inference
 
 SAO = Path(__file__).resolve().parents[3] / "recipes" / "sao"
 

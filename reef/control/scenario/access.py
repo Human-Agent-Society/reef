@@ -293,6 +293,11 @@ class ScenarioAccess:
             if current.name in self.loads:
                 return self.loads[current.name]
             load: Future[None] = Future()
+            # A worker may have swapped out current and cleared its future during the history read.
+            # Waiting readers must fetch the replacement, without starting another worker.
+            if self.registry.get_optional(current.name) is not current:
+                load.set_result(None)
+                return load
             thread = Thread(target=self.load, args=(current, load), name=f"reef-follow-{current.name}", daemon=True)
             # The worker takes this same lock before completing. Register only a successful start.
             thread.start()
