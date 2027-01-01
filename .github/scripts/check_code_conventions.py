@@ -230,13 +230,19 @@ def suppression_imports(node: ast.Import | ast.ImportFrom) -> Iterator[tuple[str
 
 
 @dataclass
+class GlobalBinding:
+    name: str
+    alias: str | None
+    definite: bool
+
+
+@dataclass
 class GlobalWrites:
-    """Only definite overwrites kill aliases. Any possible write can replace a callee."""
+    """Replay bindings and helper calls in the order they execute."""
 
     possible: set[str]
     overwritten: set[str]
-    aliases: set[str]
-    calls: list[tuple[str | None, bool]]
+    steps: list[GlobalBinding | tuple[str | None, bool]]
 
 
 def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrites:
@@ -245,16 +251,13 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
     local = scope.local_names(function.args)
     possible: set[str] = set()
     overwritten: set[str] = set()
-    aliases: set[str] = set()
-    calls: list[tuple[str | None, bool]] = []
+    steps: list[GlobalBinding | tuple[str | None, bool]] = []
     replaced: set[str] = set()
 
     def write(name: str, binding: str | None) -> None:
         overwritten.add(name)
         replaced.add(name)
-        aliases.difference_update((name, f"{name}.suppress"))
-        if binding:
-            aliases.add(binding)
+        steps.append(GlobalBinding(name, binding, True))
 
     def visit(body: list[ast.stmt], declared: set[str], hidden: set[str], conditional: bool) -> None:
         for statement in body:
@@ -268,7 +271,7 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             direct = value.elts if isinstance(value, (ast.List, ast.Tuple, ast.Set)) else [value]
             for call, callee in info.calls:
                 resolved = None if callee in hidden or callee in replaced else callee
-                calls.append((resolved, not conditional and resolved is not None and call in direct))
+                steps.append((resolved, not conditional and resolved is not None and call in direct))
             # Class locals shadow the module only after their binding executes.
             if not conditional and isinstance(
                 statement, (ast.Assign, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef)
@@ -312,13 +315,13 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             # A control split may skip a write. Keep possible imports on either path.
             overwritten.clear()
             conditional = True
-            aliases.update(binding for name, binding in info.imports if name in declared)
+            steps.extend(GlobalBinding(name, binding, False) for name, binding in info.imports if name in declared)
             for cls in info.classes:
                 child = lexical_bindings(cls.body)
                 visit(cls.body, child.declared, local - child.declared, True)
 
     visit(function.body, scope.declared, local, False)
-    return GlobalWrites(possible, overwritten, aliases, calls)
+    return GlobalWrites(possible, overwritten, steps)
 
 
 @dataclass
@@ -449,9 +452,19 @@ def broad_suppressions(
                     continue
                 active[key] = state
             summary = effects[key]
-            if index < len(summary.calls):
-                callee, unconditional = summary.calls[index]
+            if index < len(summary.steps):
+                step = summary.steps[index]
                 stack.append((key, certain, index + 1))
+                if isinstance(step, GlobalBinding):
+                    if certain and step.definite:
+                        bind(outer, step.name, module=True)
+                        # A later implicit call can restore a binding present at entry.
+                        if step.name not in summary.overwritten:
+                            outer.update(active[key].intersection((step.name, f"{step.name}.suppress")))
+                    if step.alias:
+                        record_alias(outer, step.alias, 0)
+                    continue
+                callee, unconditional = step
                 known = set(functions.get(callee, ())) & outer if callee else set()
                 resolved = len(known) == 1 and f"{callee}@other" not in outer
                 if not resolved:
@@ -462,12 +475,7 @@ def broad_suppressions(
                     if child not in active
                 )
                 continue
-            if certain:
-                for name in summary.overwritten:
-                    bind(outer, name, module=True)
             outer.update(f"{name}@other" for name in summary.possible)
-            for binding in summary.aliases:
-                record_alias(outer, binding, 0)
             completed[key, certain, active.pop(key)] = outer.copy()
         publish_outer(names, outer)
 
@@ -965,8 +973,11 @@ def broad_suppressions(
                 effects[key] = GlobalWrites(
                     effect.possible - function_locals,
                     effect.overwritten - function_locals,
-                    {alias for alias in effect.aliases if alias.partition(".")[0] not in function_locals},
-                    effect.calls,
+                    [
+                        step
+                        for step in effect.steps
+                        if not isinstance(step, GlobalBinding) or step.name not in function_locals
+                    ],
                 )
                 names.add(key)
                 if f"{name}@other" in state:

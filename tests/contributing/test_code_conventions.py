@@ -1431,3 +1431,27 @@ ignore = print
     assert len([f for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"]) == int(
         shadow != "none"
     )
+
+
+@pytest.mark.unit
+@given(module=st.booleans(), reverse=st.booleans(), conditional=st.booleans())
+def test_imports_and_nested_helper_writes_share_execution_order(policy, module, reverse, conditional):
+    alias = "import contextlib as ignore" if module else "from contextlib import suppress as ignore"
+    disable = "if flag: disable()" if conditional else "disable()"
+    first, second = (disable, alias) if reverse else (alias, disable)
+    source = f"""ignore = print
+def disable():
+    global ignore
+    ignore = print
+def configure():
+    global ignore
+    {first}
+    {second}
+def run():
+    ignore{".suppress" if module else ""}(Exception)
+configure()
+run()
+ignore = print
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert any(f.rule == "broad-except" for f in findings) == (reverse or conditional)
