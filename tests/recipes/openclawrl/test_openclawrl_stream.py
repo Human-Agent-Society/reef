@@ -797,3 +797,19 @@ def test_only_a_later_instruction_changes_the_pending_action(student_server, lea
     assert session.phase == "write"
     session._finish(followup)
     assert session.phase == ("write" if followup in {"Thanks.", "Did you save it to the file?"} else "review")
+
+
+@given(
+    negative=st.sampled_from(["Don't", "Do not", "Never"]),
+    action=st.sampled_from(["overwrite it", "write over it", "save over it", "write it yet", "save it yet"]),
+)
+def test_overwrite_prohibitions_do_not_withdraw_a_pending_append(student_server, negative, action):
+    session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
+    replies = iter([None, f"{negative} {action}.", None])
+    session._react_llm = lambda: next(replies)
+    session._finish(session._react(CLEAN_REPLY))
+    assert session.phase == "write"
+    session._finish(session._react("I will append the answer."))
+    response = session._react("I saved it to the file.")
+    expected = student_server.DONE_MESSAGE if "over" in action else student_server.NEGATIVE_REACTION
+    assert response == expected

@@ -78,7 +78,8 @@ NEGATION = re.compile(r"\b(?:not|never|don'?t|won'?t|shouldn'?t|can'?t|cannot|mu
 REWRITE_REQUEST = re.compile(
     r"(?:^|,)\s*(?:please\s+|(?:can|could|would) you (?:please )?)?(?:rewrite|redo|revise|rework|try again)\b"
 )
-CANCEL_SAVE = re.compile(r"\b(?:do not|don'?t|never|no need to)\s+(?:save|append|write)\b")
+# A ban on replacing existing contents still permits the requested append.
+CANCEL_SAVE = re.compile(r"\b(?:do not|don'?t|never|no need to)\s+(?:save|append|write)\b(?!\s+over\b)")
 
 
 def requested_phase(reaction: str) -> Literal["review", "write"] | None:
