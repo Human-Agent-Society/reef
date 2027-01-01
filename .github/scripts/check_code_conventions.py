@@ -191,6 +191,15 @@ def broad_argument(argument: ast.expr) -> bool:
     return isinstance(argument, ast.Name) and argument.id in {"Exception", "BaseException"}
 
 
+def yields_in_body(node: ast.AST) -> bool:
+    """A nested function's yield belongs to its own generator."""
+    if isinstance(node, (ast.Yield, ast.YieldFrom)):
+        return True
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        return False
+    return any(yields_in_body(child) for child in ast.iter_child_nodes(node))
+
+
 def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
     """Track possible contextlib aliases in execution order, deferring only function and generator bodies."""
     delayed: dict[ast.AST, set[str]] = {}
@@ -247,7 +256,15 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     interrupted.update(names)
                 yield from scan(node.orelse, names, local_imports)
                 exceptional = interrupted.copy()
-                if node.handlers:
+                if isinstance(node, ast.TryStar):
+                    # A subgroup can match after any subset of the previous handlers ran.
+                    handled: set[str] = set()
+                    for handler in node.handlers:
+                        entry = interrupted | handled
+                        yield from scan([handler], entry, local_imports)
+                        handled.update(entry)
+                    names.update(handled)
+                elif node.handlers:
                     yield from alternatives(([handler] for handler in node.handlers), interrupted, local_imports)
                     names.update(interrupted)
                 if node.finalbody:
@@ -280,7 +297,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                         yield from scan([node.returns], names, local_imports)
                     bind(names, node.name)
                 delayed[node] = set()
-                if not isinstance(node, ast.Lambda) and not class_parents:
+                # Calling a coroutine or generator only creates a deferred object.
+                if isinstance(node, ast.FunctionDef) and not class_parents and not any(map(yields_in_body, node.body)):
                     key = f"{node.name}@{node.lineno}:{node.col_offset}"
                     functions.setdefault(node.name, {})[key] = delayed[node]
                     names.add(key)

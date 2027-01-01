@@ -352,3 +352,46 @@ ignore = print
     assert len(policy.inspect_source(source, "reef/example.py")) == int(
         reaches_original and argument != "ignore := print"
     )
+
+
+@pytest.mark.unit
+@given(
+    star=st.booleans(), alias=st.sampled_from(["ignore", "handle"]), error=st.sampled_from(["Exception", "ValueError"])
+)
+def test_only_exception_group_handlers_can_see_an_earlier_handler_import(policy, star, alias, error):
+    handler = "except*" if star else "except"
+    source = f"""{alias} = print
+try:
+    raise ExceptionGroup("both", [ValueError(), TypeError()])
+{handler} ValueError:
+    from contextlib import suppress as {alias}
+{handler} TypeError:
+    {alias}({error})
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
+        [7] if star and error == "Exception" else []
+    )
+
+
+@pytest.mark.unit
+@given(
+    declaration=st.sampled_from(["async def", "def"]),
+    statement=st.sampled_from(["yield 1", "yield from ()", "def inner(): yield 1", "pass"]),
+    rebind=st.booleans(),
+)
+def test_creating_a_coroutine_or_generator_does_not_enter_its_body(policy, declaration, statement, rebind):
+    if declaration == "async def" and statement == "yield from ()":
+        statement = "yield 1"
+    source = f"""from contextlib import suppress as ignore
+{declaration} run():
+    ignore(Exception)
+    {statement}
+result = run()
+{"ignore = print" if rebind else "pass"}
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    deferred = declaration == "async def" or statement.startswith("yield")
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
+        [] if rebind and deferred else [3]
+    )
