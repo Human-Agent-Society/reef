@@ -231,19 +231,29 @@ def test_control_checks_and_data_shows_the_schema_when_they_run_apart(record_dis
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("recipe", ["sao", "sdpo", "tttd", "minimal", "beta/coral"])
-def test_the_recipes_that_train_on_a_score_require_it(tmp_path: Path, recipe: str) -> None:
-    directory = REPO_ROOT / "recipes" / recipe / "recipe"
-    schema = read_report_schema(directory, read_recipe_manifest(directory))
-    assert schema is not None
-
+@pytest.mark.integration
+def test_successive_training_schemas_refuse_missing_scores_then_accept_a_repair_and_recognize_retries(tmp_path: Path):
     async def run(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "a"})).status == 201
-        await start(client, source(schema))
-        status, answer = await report(client, {"metadata": {"step": 0}})
-        assert (status, answer["error"]["message"]) == (400, "score is required")
-        assert (await report(client, {"score": 0, "metadata": {"step": 0}}))[0] == 200
+        for step, recipe in enumerate(("sao", "sdpo", "tttd", "minimal", "beta/coral")):
+            directory = REPO_ROOT / "recipes" / recipe / "recipe"
+            schema = read_report_schema(directory, read_recipe_manifest(directory))
+            assert schema is not None
+            run_id = await start(client, source(schema))
+            contract = await report_schema(client)
+            body = {"agent_record_id": f"report-{step}", "metadata": {"step": 0}}
+            with pytest.raises(ReportCheckError, match="score is required"):
+                check_schema_value(body, contract, "")
+            status, answer = await report(client, body)
+            assert (status, answer["error"]["message"]) == (400, "score is required")
+            valid = {**body, "score": 0}
+            check_schema_value(valid, contract, "")
+            for _ in range(2):
+                status, answer = await report(client, valid)
+                assert status == 200 and answer["agent_record_id"] == body["agent_record_id"]
+            assert (await report(client, {**body, "score": 1}))[0] == 409
+            assert (await client.post(f"{RUNS}/{run_id}/stop", headers=AUTH)).status == 200
+            assert await report_schema(client) is None
 
     serve(deployment(tmp_path), run)
 

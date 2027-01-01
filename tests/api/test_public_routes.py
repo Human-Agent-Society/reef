@@ -8,6 +8,8 @@ from collections.abc import Iterable
 
 import pytest
 from aiohttp import web
+from hypothesis import example, given
+from hypothesis import strategies as st
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
@@ -55,8 +57,8 @@ def registered_operations(routes: Iterable[web.AbstractRoute]) -> set[str]:
     return operations
 
 
-@pytest.mark.unit
-def test_every_route_of_every_service_is_a_public_route_and_every_public_route_is_served(dispatcher_stack) -> None:
+@pytest.mark.integration
+def test_each_service_registers_the_documented_operations_and_model_and_download_routes(dispatcher_stack) -> None:
     def dispatcher(*services: str):
         # Without services, the dispatcher runs every service in one process.
         selection = {"components": frozenset(services)} if services else {}
@@ -87,50 +89,9 @@ def test_every_route_of_every_service_is_a_public_route_and_every_public_route_i
     # External routing adds /readyz to the inference app (reef.inference.api.routed.add_replica_routing).
     assert set(ROUTES) - served == {"inference.get_readiness"}
 
-
-@pytest.mark.unit
-def test_the_model_routes_are_the_routes_of_a_clients_model_calls_and_the_token_count() -> None:
     assert (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens") == INFERENCE_PATHS
     assert all(ROUTES[name].scenario_header for name, route in ROUTES.items() if route.path in INFERENCE_PATHS)
-
-
-def opened(pattern: re.Pattern[str]) -> set[str]:
-    """The operations whose paths ``pattern`` matches, with each parameter set to ``1``."""
-    return {
-        name
-        for name, route in ROUTES.items()
-        if any(pattern.match(re.sub(r"\{\w+\}", "1", path)) for path in route.paths())
-    }
-
-
-@pytest.mark.unit
-def test_the_routes_that_a_scoped_credential_opens_come_from_the_table() -> None:
-    assert opened(PAGE_ROUTES) == {"system.get_artifact_page", "system.get_request_page"}
-    assert opened(EVALUATION_ROUTES) == {
-        "inference.post_evaluation",
-        "inference.post_component_evaluation",
-        "inference.post_artifact_evaluation",
-        "inference.post_artifact_evaluation_attempt",
-    }
-    assert opened(ROUND_MODEL_ROUTES) == {"inference.post_evaluation", "inference.post_named_model"}
-    assert opened(ROUND_ROUTES) == {name for name in ROUTES if name.startswith("recipe_rounds.")}
-    # The patterns read raw paths: an escaped "/" stays in its segment, and a step is one to nine digits.
-    assert EVALUATION_ROUTES.match("/reef/scenarios/team%2Fagent/evaluation/v1/messages")
-    assert not EVALUATION_ROUTES.match("/reef/scenarios/team/agent/evaluation/v1/messages")
-    assert PAGE_ROUTES.match("/reef/harness/artifacts/12/page")
-    assert not PAGE_ROUTES.match("/reef/harness/artifacts/1234567890/page")
-
-
-@pytest.mark.unit
-def test_a_route_that_a_download_signature_opens_is_added_as_a_signed_download(dispatcher_stack) -> None:
-    data = dispatcher_stack.enter_context(
-        assemble_dispatcher(
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-            components=frozenset({"data"}),
-        ).start()
-    )
-    signed = create_data_app(data)[SIGNED_DOWNLOADS]
+    signed = apps[2][SIGNED_DOWNLOADS]
     expected = {
         PARAMETER.sub(r"{\1}", route.path) for route in ROUTES.values() if "signed_download" in route.credentials
     }
@@ -142,28 +103,68 @@ def test_a_route_that_a_download_signature_opens_is_added_as_a_signed_download(d
             "/reef/scenarios/{scenario}/artifacts/{artifact_id}/files",
         }
     )
+    assert len(BY_TEMPLATE) == len(ROUTES)
+    inference = registered_operations(apps[3].router.routes())
+    assert {ROUTES[op].path for op in inference} >= set(INFERENCE_PATHS)
+    downloads = {
+        route.resource.canonical
+        for route in apps[2].router.routes()
+        if route.method == "GET" and route.resource is not None
+    }
+    assert signed <= downloads
 
 
-@pytest.mark.unit
-def test_the_target_comes_from_the_path_or_the_scenario_header() -> None:
+def opened(pattern: re.Pattern[str], value: str) -> set[str]:
+    """Resolve a concrete example of each route template."""
+    return {
+        name
+        for name, route in ROUTES.items()
+        if any(pattern.match(re.sub(r"\{\w+\}", value, path)) for path in route.paths())
+    }
+
+
+@pytest.mark.property
+@given(st.integers(1, 999999999).map(str))
+@example("1")
+def test_concrete_numeric_parameters_preserve_every_scoped_route_group(value) -> None:
+    assert opened(PAGE_ROUTES, value) == {"system.get_artifact_page", "system.get_request_page"}
+    assert opened(EVALUATION_ROUTES, value) == {
+        "inference.post_evaluation",
+        "inference.post_component_evaluation",
+        "inference.post_artifact_evaluation",
+        "inference.post_artifact_evaluation_attempt",
+    }
+    assert opened(ROUND_MODEL_ROUTES, value) == {"inference.post_evaluation", "inference.post_named_model"}
+    assert opened(ROUND_ROUTES, value) == {name for name in ROUTES if name.startswith("recipe_rounds.")}
+    # The patterns read raw paths: an escaped "/" stays in its segment, and a step is one to nine digits.
+    assert EVALUATION_ROUTES.match("/reef/scenarios/team%2Fagent/evaluation/v1/messages")
+    assert not EVALUATION_ROUTES.match("/reef/scenarios/team/agent/evaluation/v1/messages")
+    assert PAGE_ROUTES.match("/reef/harness/artifacts/12/page")
+    assert not PAGE_ROUTES.match("/reef/harness/artifacts/1234567890/page")
+
+
+@pytest.mark.property
+@given(st.text("abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=12), st.text("xyzab", min_size=1, max_size=8))
+@example("math", "team")
+def test_path_header_and_query_targets_remain_independent_across_public_operations(scenario, owner) -> None:
     hold = ROUTES["data.put_hold"]
-    path = {"owner": "team", "scenario": "math", "sets": "benchmarks", "name": "b"}
-    assert hold.target(path, {"x-reef-scenario": "other"}, {}) == RouteTarget("math", "team")
+    path = {"owner": owner, "scenario": scenario, "sets": "benchmarks", "name": "b"}
+    assert hold.target(path, {"x-reef-scenario": "other"}, {}) == RouteTarget(scenario, owner)
     # The {owner} of a round's state names no namespace.
     state = ROUTES["recipe_rounds.get_state"]
-    assert state.target({"scenario": "math", "owner": "src", "key": "k"}, {}, {}) == RouteTarget("math", None)
+    assert state.target({"scenario": scenario, "owner": "src", "key": "k"}, {}, {}) == RouteTarget(scenario, None)
     train = ROUTES["records.post_train"]
-    assert train.target({}, {"X-Reef-Scenario": " math "}, {}) == RouteTarget("math", None)
+    assert train.target({}, {"X-Reef-Scenario": f" {scenario} "}, {}) == RouteTarget(scenario, None)
     two_headers = {"x-reef-scenario": "a", "X-Reef-Scenario": "b"}
     assert (
         train.target({}, two_headers, {}) == RouteTarget(scenario_header(two_headers), None) == RouteTarget("b", None)
     )
-    assert train.target({}, {}, {"scenario": "math"}) == RouteTarget(None, None)
+    assert train.target({}, {}, {"scenario": scenario}) == RouteTarget(None, None)
     # A page reads the query's scenario when the header is absent, as the page itself does.
     from reef.control.api.routes.system import page_headers
 
     page = ROUTES["system.get_request_page"]
-    assert page.target({"record_id": "r"}, {}, {"scenario": "math"}) == RouteTarget("math", None)
+    assert page.target({"record_id": "r"}, {}, {"scenario": scenario}) == RouteTarget(scenario, None)
     assert page.target({"record_id": "r"}, {"x-reef-scenario": "a"}, {"scenario": "b"}) == RouteTarget("a", None)
     mixed_headers = [("x-reef-scenario", "a"), ("X-Reef-Scenario", "b"), ("x-reef-scenario", "c")]
     from multidict import MultiDict
@@ -174,9 +175,9 @@ def test_the_target_comes_from_the_path_or_the_scenario_header() -> None:
         == RouteTarget(scenario_header(page_headers(multi, {"scenario": "q"})), None)
         == RouteTarget("c", None)
     )
-    assert ROUTES["system.get_status"].target({}, {"x-reef-scenario": "math"}, {}) == RouteTarget(None, None)
+    assert ROUTES["system.get_status"].target({}, {"x-reef-scenario": scenario}, {}) == RouteTarget(None, None)
     with pytest.raises(KeyError):
-        hold.target({"owner": "team"}, {}, {})
+        hold.target({"owner": owner}, {}, {})
 
 
 @pytest.mark.property
@@ -225,6 +226,7 @@ def test_a_route_target_names_a_scenario_and_an_owner_or_none() -> None:
 @pytest.mark.integration
 def test_add_public_route_registers_head_only_when_enabled() -> None:
     import asyncio
+
     from aiohttp.test_utils import TestClient, TestServer
 
     app = web.Application()
@@ -258,8 +260,8 @@ def test_add_public_route_registers_head_only_when_enabled() -> None:
     asyncio.run(request())
 
 
-@pytest.mark.unit
-def test_app_builders_forward_custom_authorizer(dispatcher_stack) -> None:
+@pytest.mark.integration
+def test_control_and_data_authorizers_receive_only_the_target_of_the_current_request(dispatcher_stack) -> None:
     import asyncio
 
     from aiohttp.test_utils import TestClient, TestServer
@@ -299,12 +301,14 @@ def test_app_builders_forward_custom_authorizer(dispatcher_stack) -> None:
             assert (await response.json())["error"]["code"] == "forbidden"
         async with TestClient(TestServer(create_data_app(data, authorizer=authorizer))) as client:
             assert (await client.get("/healthz")).status == 200
-            response = await client.get("/reef/namespaces/team/data")
-            assert response.status == 403
-            assert (await response.json())["error"]["code"] == "forbidden"
+            for owner in ("team", "second", "team"):
+                response = await client.get(f"/reef/namespaces/{owner}/data")
+                assert response.status == 403
+                assert (await response.json())["error"]["code"] == "forbidden"
+                assert (await client.get("/healthz")).status == 200
 
     asyncio.run(run())
     assert calls == [
         (ROUTES["scenarios.get_scenarios"], RouteTarget(None, None)),
-        (ROUTES["data.get_query"], RouteTarget(None, "team")),
+        *((ROUTES["data.get_query"], RouteTarget(None, owner)) for owner in ("team", "second", "team")),
     ]

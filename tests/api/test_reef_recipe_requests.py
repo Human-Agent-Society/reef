@@ -27,8 +27,8 @@ class StubInferenceHandler(InferenceHandler):
         return {"ok": True}
 
 
-@pytest.mark.unit
-def test_inference_answers_a_created_scenario_and_never_creates_one(tmp_path) -> None:
+@pytest.mark.integration
+def test_interleaved_inference_requests_only_use_the_explicitly_created_scenario(tmp_path) -> None:
     async def run() -> None:
         dispatcher = assemble_dispatcher(
             InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
@@ -50,6 +50,23 @@ def test_inference_answers_a_created_scenario_and_never_creates_one(tmp_path) ->
             response = await client.post("/v1/chat/completions", headers=headers, json=payload)
             assert response.status == 200, await response.text()
             assert await response.json() == {"ok": True}
+            registry = dispatcher.lifecycle.registry
+            first = registry.get("scenario")
+            for names in (("missing", "scenario"), ("scenario", "missing")):
+                replies = await asyncio.gather(
+                    *(
+                        client.post("/v1/chat/completions", headers={"x-reef-scenario": name}, json=payload)
+                        for name in names
+                    )
+                )
+                for name, reply in zip(names, replies, strict=True):
+                    if name == "scenario":
+                        assert reply.status == 200 and await reply.json() == {"ok": True}
+                    else:
+                        assert reply.status == 404
+                        await reply.read()
+                assert registry.get_optional("missing") is None
+                assert registry.get("scenario") is first
         finally:
             await client.close()
             dispatcher.close()
@@ -105,25 +122,34 @@ def test_request_recovers_durable_scenario_without_resubmission(
     assert restarted_dispatcher.lifecycle.registry.get("durable").repository.require_current_artifact() == root
 
 
-@pytest.mark.unit
-def test_different_scenarios_do_not_share_a_creation_lock(dispatcher_stack, monkeypatch) -> None:
+@pytest.mark.integration
+def test_simultaneous_first_readers_share_one_creation_per_name_while_other_names_progress(
+    dispatcher_stack, monkeypatch
+) -> None:
     dispatcher = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
     )
     load_or_create = dispatcher.lifecycle.registry.factory.load_or_create
     entered = Barrier(2)
+    calls = []
 
     def load_or_create_together(scenario, start):
+        calls.append(scenario)
         entered.wait(timeout=30)
         return load_or_create(scenario, start)
 
     monkeypatch.setattr(dispatcher.lifecycle.registry.factory, "load_or_create", load_or_create_together)
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = (
-            executor.submit(dispatcher.lifecycle.registry.get_or_create, "first"),
-            executor.submit(dispatcher.lifecycle.registry.get_or_create, "second"),
-        )
-        scenarios = [future.result() for future in futures]
+    names = ("first", "second") * 3
+    ready = Barrier(len(names))
+    registry = dispatcher.lifecycle.registry
 
-    assert {scenario.name for scenario in scenarios} == {"first", "second"}
+    def read(name: str):
+        ready.wait(timeout=30)
+        return registry.get_or_create(name)
+
+    with ThreadPoolExecutor(max_workers=len(names)) as executor:
+        scenarios = list(executor.map(read, names))
+    assert sorted(calls) == ["first", "second"]
+    for name, scenario in zip(names, scenarios, strict=True):
+        assert scenario.name == name and registry.get(name) is scenario
