@@ -9,6 +9,7 @@ returns results in submission order and never runs failed work again.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -40,7 +41,7 @@ from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, Proces
 from reef.execution.sandbox.process import RUN_OWNER_LEASE, ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.runs.run import TaskResult, TaskRunError, run_task
+from reef.harness.runs.run import TaskResult, TaskRunError, keep_trajectory, run_task
 from reef.harness.runs.trajectory import (
     TrajectoryError,
     failed_trial_error,
@@ -180,44 +181,62 @@ class TaskEvaluationWorker:
         The failure observation keeps the stage and the cause that the
         exception would otherwise discard. A native turn that ended on an
         error scores 0; any other nonzero exit still scores and is observed
-        beside the score. ``record_dir`` receives the trajectory files before
-        the run root is removed, unless it is ``None``; a copy that fails is
+        beside the score. ``record_dir`` receives the trajectory files only
+        after the run is confirmed not cancelled (staged in a temporary
+        directory first), so cancellation never leaves an orphan
+        ``record_dir`` on disk; a copy that fails is
         not a run failure and propagates, so the job stops instead of
         scoring a result that a disk error shaped.
         """
         scope = CURRENT_PROCESS_SCOPE.get()
         token = RUN_OWNER_LEASE.set(self.owner_lease)
-        try:
-            result = run_task(
-                self.descriptor,
-                files,
-                task,
-                binary=self.binary,
-                timeout=self.timeout,
-                executor=self.executor,
-                keep_dir=record_dir,
-            )
-        except TaskRunError as error:
+        with (
+            tempfile.TemporaryDirectory(prefix="reef-run-record-")
+            if record_dir is not None
+            else contextlib.nullcontext()
+        ) as staged_parent:
+            staged_dir = None if staged_parent is None else Path(staged_parent) / "run"
+            try:
+                result = run_task(
+                    self.descriptor,
+                    files,
+                    task,
+                    binary=self.binary,
+                    timeout=self.timeout,
+                    executor=self.executor,
+                    keep_dir=staged_dir,
+                )
+            except TaskRunError as error:
+                if scope is not None and scope.closed:
+                    raise RuntimeError("evaluation worker was cancelled") from error
+                scored = ScoredRun(
+                    RolloutScore.failed(), FailureObservation(task=task, stage="launch", cause=str(error))
+                )
+                if record_dir is not None and staged_dir is not None:
+                    keep_trajectory(staged_dir, record_dir)
+                write_run_record(record_dir, task, None, scored)
+                return scored
+            except TrajectoryError as error:
+                if scope is not None and scope.closed:
+                    raise RuntimeError("evaluation worker was cancelled") from error
+                scored = ScoredRun(
+                    RolloutScore.failed(), FailureObservation(task=task, stage="trajectory", cause=str(error))
+                )
+                if record_dir is not None and staged_dir is not None:
+                    keep_trajectory(staged_dir, record_dir)
+                write_run_record(record_dir, task, None, scored)
+                return scored
+            finally:
+                RUN_OWNER_LEASE.reset(token)
             if scope is not None and scope.closed:
-                raise RuntimeError("evaluation worker was cancelled") from error
-            scored = ScoredRun(RolloutScore.failed(), FailureObservation(task=task, stage="launch", cause=str(error)))
-            write_run_record(record_dir, task, None, scored)
-            return scored
-        except TrajectoryError as error:
+                raise RuntimeError("evaluation worker was cancelled")
+            scored = self.score_result(result, task, models)
             if scope is not None and scope.closed:
-                raise RuntimeError("evaluation worker was cancelled") from error
-            scored = ScoredRun(
-                RolloutScore.failed(), FailureObservation(task=task, stage="trajectory", cause=str(error))
-            )
-            write_run_record(record_dir, task, None, scored)
+                raise RuntimeError("evaluation worker was cancelled")
+            if record_dir is not None and staged_dir is not None:
+                keep_trajectory(staged_dir, record_dir)
+            write_run_record(record_dir, task, result, scored)
             return scored
-        finally:
-            RUN_OWNER_LEASE.reset(token)
-        if scope is not None and scope.closed:
-            raise RuntimeError("evaluation worker was cancelled")
-        scored = self.score_result(result, task, models)
-        write_run_record(record_dir, task, result, scored)
-        return scored
 
     def score_result(self, result: TaskResult, task: str, models: ModelBindings) -> ScoredRun:
         """The score and the observations of a run that completed."""
