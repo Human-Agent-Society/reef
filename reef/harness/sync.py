@@ -224,6 +224,22 @@ class TreeMerge:
             raise ValueError("a merge has a tree exactly when it has no conflict")
 
 
+def merge_rendered(
+    base: HarnessTree, head: HarnessTree, client: HarnessTree, descriptor: AdapterDescriptor
+) -> TreeMerge:
+    """Merge in the client's representation, preserving the head's source for each unchanged file.
+
+    Rendering may supply headers and final newlines. Comparing each side as installed keeps those changes
+    out of the person's edits. Only files that differ after the merge need a new source.
+    """
+    before = import_files(render_tree(base, descriptor), base, descriptor).tree
+    active = before if head == base else import_files(render_tree(head, descriptor), head, descriptor).tree
+    result = merge_trees(before, active, client, descriptor.layout)
+    if result.tree is None:
+        return result
+    return TreeMerge(head.apply(active.diff(result.tree)), ())
+
+
 def merge_trees(base: HarnessTree, head: HarnessTree, client: HarnessTree, layout: TreeLayout) -> TreeMerge:
     """``client``'s changes since ``base`` put on ``head``, file by file, by the table of this module.
 
@@ -303,5 +319,6 @@ __all__ = [
     "import_files",
     "layer_install",
     "merge_lines",
+    "merge_rendered",
     "merge_trees",
 ]

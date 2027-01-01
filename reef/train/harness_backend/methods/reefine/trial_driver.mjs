@@ -1,5 +1,6 @@
 // A real pi SDK session with a local, deterministic OpenAI-compatible model.
 // Requests are observed after pi's provider hooks; fixture tools record actual execution.
+import { messageTexts } from "./trial_messages.mjs";
 import { createServer } from "node:http";
 import { readFile, realpath, writeFile, access } from "node:fs/promises";
 import { constants } from "node:fs";
@@ -45,8 +46,9 @@ const server = createServer(async (request, response) => {
     requests.push({
       tools: (payload.tools ?? []).map(tool => tool.function.name),
       system: payload.messages.filter(message => ["system", "developer"].includes(message.role))
-        .map(message => typeof message.content === "string" ? message.content : JSON.stringify(message.content)).join("\n"),
-      messages: JSON.stringify(payload.messages.filter(message => !["system", "developer"].includes(message.role))),
+        .flatMap(messageTexts),
+      messages: payload.messages.filter(message => !["system", "developer"].includes(message.role))
+        .flatMap(messageTexts),
     });
     if (requests.length > 8) throw new Error("scripted prompt exceeded 8 model requests");
     const delta = call
@@ -92,10 +94,10 @@ function checkStep(step) {
           return JSON.stringify([...request.tools].sort()) === JSON.stringify([...expected].sort());
         }
         if (name === "forbidden_tools") return expected.every(tool => !request.tools.includes(tool));
-        if (name.endsWith("_contains")) return expected.every(text => request[textField].includes(text));
-        return expected.every(text => !request[textField].includes(text));
+        const contains = text => request[textField].some(value => value.includes(text));
+        return name.endsWith("_contains") ? expected.every(contains) : !expected.some(contains);
       });
-      if (textField) actual = actual.map(text => ({ characters: text.length }));
+      if (textField) actual = actual.map(texts => ({ characters: texts.reduce((n, text) => n + text.length, 0) }));
     }
     checks.push({ name, expected, actual, passed });
   }
