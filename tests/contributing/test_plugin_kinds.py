@@ -67,7 +67,11 @@ def test_the_catalog_command_rejects_stale_pages_and_restores_each_plugin_exactl
 
 
 @pytest.mark.property
-@given(st.sampled_from(["func", "meth", "class", "attr"]), st.from_regex("[a-z]{1,8}", fullmatch=True), st.booleans())
+@given(
+    st.sampled_from(["func", "meth", "class", "attr"]),
+    st.text("abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=8),
+    st.booleans(),
+)
 @example("meth", "open", False)
 def test_summary_converts_only_role_targets_in_the_first_paragraph(role, name, short):
     target = ("~" if short else "") + name
