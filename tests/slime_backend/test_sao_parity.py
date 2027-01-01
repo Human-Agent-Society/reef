@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import sys
 import types
+from itertools import product
 
 import pytest
 
@@ -70,7 +71,7 @@ pytestmark = pytest.mark.usefixtures("without_torch_compile")
 SAO = "sao"
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("values", "action_mask", "reward", "gamma", "lambd", "by_hand"),
     [
@@ -85,45 +86,26 @@ SAO = "sao"
 )
 def test_skip_observation_gae_matches_reference(values, action_mask, reward, gamma, lambd, by_hand) -> None:
     response_len = len(values)
-    values_t = torch.tensor(values, dtype=torch.float64)
-    action_mask_t = torch.tensor(action_mask, dtype=torch.float64)
-
-    adv_t, ret_t = get_skip_observation_advantages_and_returns(
-        total_len=response_len,
-        response_len=response_len,
-        values=values_t,
-        reward=reward,
-        action_mask=action_mask_t,
-        gamma=gamma,
-        lambd=lambd,
-    )
-
-    # Reference builds per-token rewards with the terminal reward on the last
-    # action token — mirror that placement to compare like-for-like.
-    ref_rewards = [0.0] * response_len
-    action_positions = [i for i, m in enumerate(action_mask) if m]
-    if action_positions:
-        ref_rewards[action_positions[-1]] = reward
-    ref_adv, ref_ret = sao.skip_observation_gae(values, ref_rewards, action_mask, gamma=gamma, lambd=lambd)
-
-    assert adv_t.tolist() == pytest.approx(ref_adv, abs=1e-9)
-    assert ret_t.tolist() == pytest.approx(ref_ret, abs=1e-9)
-    if by_hand is not None:
-        assert adv_t.tolist() == pytest.approx(by_hand)
+    values_t = torch.tensor(values, dtype=torch.float64, requires_grad=True)
+    for mask in product((0, 1), repeat=response_len):
+        adv_t, ret_t = get_skip_observation_advantages_and_returns(
+            total_len=response_len,
+            response_len=response_len,
+            values=values_t,
+            reward=reward,
+            action_mask=torch.tensor(mask, dtype=torch.float64),
+            gamma=gamma,
+            lambd=lambd,
+        )
+        ref_adv, ref_ret = _reference_gae(values, reward, mask, gamma, lambd)
+        assert not adv_t.requires_grad
+        assert adv_t.tolist() == pytest.approx(ref_adv, abs=1e-9), mask
+        assert ret_t.tolist() == pytest.approx(ref_ret, abs=1e-9), mask
+        if by_hand is not None and list(mask) == action_mask:
+            assert adv_t.tolist() == pytest.approx(by_hand)
 
 
-@pytest.mark.unit
-def test_skip_observation_gae_advantages_are_detached() -> None:
-    values = torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
-    action_mask = torch.tensor([1.0, 1.0, 1.0])
-
-    adv, _ = get_skip_observation_advantages_and_returns(3, 3, values, 5.0, action_mask, 1.0, 1.0)
-
-    # Advantages are a stop-gradient signal into the policy loss.
-    assert not adv.requires_grad
-
-
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("eps_low", [0.3, 0.8])
 @pytest.mark.parametrize("eps_high", [5.0, 3.0])
 def test_compute_sao_loss_calibration_matches_reference(eps_low, eps_high) -> None:
@@ -132,7 +114,7 @@ def test_compute_sao_loss_calibration_matches_reference(eps_low, eps_high) -> No
     rollout_log_probs = torch.tensor([0.0, -1.0, 0.5, -2.0, 0.1], dtype=torch.float64)
     policy_log_probs = torch.tensor([0.0, 0.4, -0.7, 1.5, 0.2], dtype=torch.float64)
     advantages = torch.tensor([1.0, -2.0, 0.5, 3.0, -1.0], dtype=torch.float64)
-    ppo_kl = rollout_log_probs - policy_log_probs
+    ppo_kl = rollout_log_probs - policy_log_probs.requires_grad_()
 
     pg_losses, clipfrac = compute_sao_loss(ppo_kl, policy_log_probs, advantages, eps_low, eps_high)
 
@@ -147,37 +129,12 @@ def test_compute_sao_loss_calibration_matches_reference(eps_low, eps_high) -> No
     assert pg_losses.tolist() == pytest.approx(ref_losses, abs=1e-9)
     assert clipfrac.tolist() == pytest.approx(ref_clip, abs=1e-9)
 
-
-@pytest.mark.unit
-def test_compute_sao_loss_is_a_hard_mask_not_a_clamp() -> None:
-    # A token far outside the trust region must contribute exactly zero, not a
-    # clamped-to-bound gradient.
-    rollout_log_probs = torch.tensor([0.0], dtype=torch.float64)
-    policy_log_probs = torch.tensor([5.0], dtype=torch.float64)  # ratio = exp(5) ~ 148
-    advantages = torch.tensor([10.0], dtype=torch.float64)
-    ppo_kl = rollout_log_probs - policy_log_probs
-
-    pg_losses, clipfrac = compute_sao_loss(ppo_kl, policy_log_probs, advantages, 0.3, 5.0)
-
-    assert pg_losses.item() == pytest.approx(0.0)
-    assert clipfrac.item() == pytest.approx(1.0)
-
-
-@pytest.mark.unit
-def test_compute_sao_loss_calibration_carries_no_gradient() -> None:
-    # The calibration weight is detached; gradient flows only through logπθ.
-    rollout_log_probs = torch.tensor([0.0, 0.0], dtype=torch.float32)
-    policy_log_probs = torch.tensor([0.1, -0.1], dtype=torch.float32, requires_grad=True)
-    advantages = torch.tensor([1.0, 1.0], dtype=torch.float32)
-    ppo_kl = rollout_log_probs - policy_log_probs.detach()
-
-    pg_losses, _ = compute_sao_loss(ppo_kl, policy_log_probs, advantages, 0.3, 5.0)
+    # The weight is detached even when the supplied ratio still has a gradient edge. Outside
+    # the trust region both the loss and its gradient must vanish, including at very high ratios.
     pg_losses.sum().backward()
-
-    # d/dlogπθ [ -sg(f(r))*A*logπθ ] = -sg(f(r))*A. For r in-band, f(r)=r.
-    ratios = [torch.exp(policy_log_probs[i].detach() - rollout_log_probs[i]).item() for i in range(2)]
-    expected_grad = [-r * 1.0 for r in ratios]
-    assert policy_log_probs.grad.tolist() == pytest.approx(expected_grad, abs=1e-6)
+    expected_grad = -torch.tensor(weights, dtype=advantages.dtype) * advantages
+    torch.testing.assert_close(policy_log_probs.grad, expected_grad)
+    assert not policy_log_probs.grad[clipfrac.bool()].any()
 
 
 def _sao_hook_args(**overrides) -> Namespace:
@@ -212,25 +169,27 @@ def _reference_gae(values, reward, action_mask, gamma, lambd):
     return sao.skip_observation_gae(values, rewards, action_mask, gamma=gamma, lambd=lambd)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_sao_advantages_hook_fixed_lambda_matches_reference() -> None:
     args = _sao_hook_args(lambd=0.9, gamma=0.99)
-    data = _hook_rollout_data([[1.0, 2.0, 3.0], [0.5, -0.5]], [5.0, -1.0], [[1, 0, 1], [1, 1]])
-
+    samples = [([1.0, 2.0, 3.0], mask, 5.0) for mask in product((0, 1), repeat=3)]
+    samples.append(([0.5, -0.5], (1, 1), -1.0))
+    values, masks, rewards = zip(*samples, strict=True)
+    data = _hook_rollout_data(values, rewards, masks)
     sao_advantages(args, data)
 
-    for i, (values, mask, reward) in enumerate([([1.0, 2.0, 3.0], [1, 0, 1], 5.0), ([0.5, -0.5], [1, 1], -1.0)]):
+    for i, (values, mask, reward) in enumerate(samples):
         ref_adv, ref_ret = _reference_gae(values, reward, mask, 0.99, 0.9)
         assert data["advantages"][i].tolist() == pytest.approx(ref_adv, abs=1e-9)
         assert data["returns"][i].tolist() == pytest.approx(ref_ret, abs=1e-9)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_sao_advantages_hook_length_adaptive_lambda_matches_reference() -> None:
-    # Two samples of different lengths: each gets its own lambda from
+    # Each sample gets its own lambda from
     # 1 - 1/(alpha*l), matching the reference selection per sample.
     args = _sao_hook_args(sao_length_adaptive_lambda=True, sao_lambda_alpha=1.5)
-    samples = [([1.0, 2.0, 3.0, 4.0], 2.0), ([0.5, 1.5], -3.0)]
+    samples = [([float(i + 1) for i in range(length)], (-1.0) ** length * 2) for length in range(1, 9)]
     data = _hook_rollout_data([values for values, _ in samples], [reward for _, reward in samples])
 
     sao_advantages(args, data)
@@ -242,37 +201,40 @@ def test_sao_advantages_hook_length_adaptive_lambda_matches_reference() -> None:
         assert data["returns"][i].tolist() == pytest.approx(ref_ret, abs=1e-9)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sao_advantages_hook_clamps_nonpositive_length_to_lambda_zero() -> None:
     # response_lengths[i] <= 0 must select lambda 0.0, not divide by zero.
     args = _sao_hook_args(sao_length_adaptive_lambda=True, sao_lambda_alpha=1.5)
-    data = _hook_rollout_data([[1.0, 2.0]], [4.0])
-    data["response_lengths"] = [0]
+    data = _hook_rollout_data([[1.0, 2.0], [0.5]], [4.0, 1.5])
+    data["response_lengths"] = [0, 1]
 
     sao_advantages(args, data)
 
     # The recurrence runs over range(0): no token is reached, everything zero.
     assert data["advantages"][0].tolist() == [0.0, 0.0]
     assert data["returns"][0].tolist() == [0.0, 0.0]
+    assert data["advantages"][1].tolist() == [1.0]
+    assert data["returns"][1].tolist() == [1.5]
 
 
-@pytest.mark.unit
-def test_sao_advantages_hook_defaults_to_all_action_tokens_without_masks() -> None:
-    # A rollout without an explicit action mask is a pure model trajectory:
-    # the hook must behave exactly as if every response token were an action.
-    args = _sao_hook_args()
-    values, reward = [1.0, 2.0, 3.0], 5.0
-    without_mask = _hook_rollout_data([values], [reward])
-    with_mask = _hook_rollout_data([values], [reward], [[1, 1, 1]])
+@pytest.mark.property
+def test_sao_advantages_hook_defaults_to_all_action_tokens_without_masks():
+    samples = [([float(i - 2) for i in range(length)], (-1.0) ** length) for length in range(1, 8)]
+    values, rewards = zip(*samples, strict=True)
+    masks = [[1] * len(row) for row in values]
+    for adaptive in (True, False):
+        args = _sao_hook_args(sao_length_adaptive_lambda=adaptive, lambd=0.8)
+        for selected in (None, masks):
+            actual = _hook_rollout_data(values, rewards, selected)
+            sao_advantages(args, actual)
+            for i, (row, reward) in enumerate(samples):
+                decay = 1 - 1 / (1.5 * len(row)) if adaptive else 0.8
+                advantages, returns = _reference_gae(row, reward, masks[i], 1.0, decay)
+                assert actual["advantages"][i].tolist() == pytest.approx(advantages, abs=1e-9)
+                assert actual["returns"][i].tolist() == pytest.approx(returns, abs=1e-9)
 
-    sao_advantages(args, without_mask)
-    sao_advantages(args, with_mask)
 
-    assert without_mask["advantages"][0].tolist() == pytest.approx(with_mask["advantages"][0].tolist(), abs=1e-12)
-    assert without_mask["returns"][0].tolist() == pytest.approx(with_mask["returns"][0].tolist(), abs=1e-12)
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sao_advantages_hook_requires_critic_values() -> None:
     args = _sao_hook_args()
     data = _hook_rollout_data([[1.0]], [1.0])
@@ -280,6 +242,14 @@ def test_sao_advantages_hook_requires_critic_values() -> None:
 
     with pytest.raises(ValueError, match="requires critic values"):
         sao_advantages(args, data)
+    assert "advantages" not in data and "returns" not in data
+    # Retry on the same rollout with the critic output and use the recovered advantage in the actor loss.
+    data["values"] = [torch.tensor([0.25])]
+    sao_advantages(args, data)
+    policy = torch.tensor([-1.0], requires_grad=True)
+    losses, _ = compute_sao_loss(torch.zeros_like(policy), policy, data["advantages"][0], 0.3, 5.0)
+    losses.sum().backward()
+    assert policy.grad.tolist() == pytest.approx([-0.75])
 
 
 @pytest.mark.unit

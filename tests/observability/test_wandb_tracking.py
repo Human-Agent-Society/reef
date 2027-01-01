@@ -320,20 +320,27 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     assert client.runs[0].finished is True
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_run_identity_is_stable_across_restart_and_separate_per_scenario() -> None:
-    clients = [_StubClient(), _StubClient()]
-    for client in clients:
-        _tracker(client).record(_event())
-
-    assert clients[0].init_calls[0]["id"] == clients[1].init_calls[0]["id"]
-    assert clients[0].init_calls[0]["resume"] == clients[1].init_calls[0]["resume"] == "allow"
-
-    tracker = _tracker(clients[0])
-    tracker.record(_event(scenario="coding"))
-    assert clients[0].init_calls[0]["id"] != clients[0].init_calls[1]["id"]
-    assert clients[0].init_calls[0]["group"] == "pg/math"
-    assert clients[0].init_calls[1]["group"] == "pg/coding"
+    scenarios = ("math", "coding", "math2")
+    previous = {}
+    for order in (scenarios, scenarios[::-1]):
+        client = _StubClient()
+        tracker = _tracker(client)
+        try:
+            for index, scenario in enumerate(order):
+                tracker.record(_event(scenario=scenario, commit_number=7 + index))
+                tracker.record(_event(scenario=scenario, commit_number=10 + index, run_step=1))
+        finally:
+            tracker.close()
+        assert len(client.init_calls) == len(order)
+        assert all(call["resume"] == "allow" for call in client.init_calls)
+        identities = {call["group"]: call["id"] for call in client.init_calls}
+        assert set(identities) == {f"pg/{name}" for name in scenarios}
+        assert len(set(identities.values())) == len(order)
+        if previous:
+            assert identities == previous
+        previous = identities
 
 
 @pytest.mark.unit
@@ -441,7 +448,7 @@ def test_disabled_and_failed_tracking_never_fail_training() -> None:
     assert logging_client.runs[0].logged == []
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_config_surface_is_generic_and_rejects_credentials() -> None:
     assert WandbSettings.from_mapping(None).active is False
     assert WandbSettings.from_mapping({}).active is False
@@ -476,6 +483,11 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
     with pytest.raises(ValueError, match=r"observability\.wandb does not take group, name;"):
         WandbSettings.from_mapping({"group": "legacy", "name": "legacy"})
     assert WandbSettings.from_mapping({"enabled": True, "mode": " "}).mode == "online"
+    for group in ("group_prefix", "group-prefix"):
+        for name in ("name_prefix", "name-prefix"):
+            for upload in ("upload_checkpoints", "upload-checkpoints"):
+                settings = WandbSettings.from_mapping({group: "g", name: "n", upload: True})
+                assert (settings.group_prefix, settings.name_prefix, settings.upload_checkpoints) == ("g", "n", True)
     hyphens = WandbSettings.from_mapping({"group-prefix": "g", "name-prefix": "n", "upload-checkpoints": True})
     assert (hyphens.group_prefix, hyphens.name_prefix, hyphens.upload_checkpoints) == ("g", "n", True)
     with pytest.raises(ValueError, match=r"observability\.wandb names name-prefix twice, in both spellings"):
@@ -1105,38 +1117,36 @@ def test_failed_component_init_defines_component_metrics_after_recovery(
     tracker.close()
 
 
-@pytest.mark.unit
-def test_release_failed_run_id_uses_current_process_service_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.property
+def test_a_failed_run_releases_only_the_live_process_connection_across_sdk_layouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import os
     import sys
-    import types
+    from itertools import product
+    from types import SimpleNamespace
 
     from reef.observability import wandb as wandb_module
 
-    finished: list[str] = []
+    module = "wandb.sdk.wandb_setup"
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    wandb_module.release_failed_run_id("not-loaded")
+    assert module not in sys.modules
 
-    class FakeConnection:
-        def inform_finish(self, run_id: str) -> None:
-            finished.append(run_id)
-
-    fake_setup = types.ModuleType("wandb.sdk.wandb_setup")
-    monkeypatch.setattr(
-        fake_setup, "_singleton", types.SimpleNamespace(_pid=os.getpid(), _connection=FakeConnection()), raising=False
-    )
-    monkeypatch.setitem(sys.modules, "wandb.sdk.wandb_setup", fake_setup)
-
-    wandb_module.release_failed_run_id("run-123")
-    assert finished == ["run-123"]
-
-    # Stale singleton from a parent process after fork must be ignored.
-    monkeypatch.setattr(
-        fake_setup,
-        "_singleton",
-        types.SimpleNamespace(_pid=os.getpid() + 1, _connection=FakeConnection()),
-        raising=False,
-    )
-    wandb_module.release_failed_run_id("run-456")
-    assert finished == ["run-123"]
+    primary, fallback = [], []
+    current = SimpleNamespace(_pid=os.getpid(), _connection=SimpleNamespace(inform_finish=primary.append))
+    stale = SimpleNamespace(_pid=os.getpid() + 1, _connection=current._connection)
+    legacy = SimpleNamespace(_connection=SimpleNamespace(inform_finish=fallback.append))
+    for singleton, alternate in product((None, stale, current), (None, legacy)):
+        primary.clear()
+        fallback.clear()
+        setup = SimpleNamespace(_singleton=singleton, _WandbSetup=SimpleNamespace(_instance=alternate))
+        monkeypatch.setitem(sys.modules, module, setup)
+        runs = ["run-123", "run-456"]
+        for run in runs:
+            wandb_module.release_failed_run_id(run)
+        assert primary == (runs if singleton is current else [])
+        assert fallback == (runs if singleton is not current and alternate is legacy else [])
 
 
 @pytest.mark.unit

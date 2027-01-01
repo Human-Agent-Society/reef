@@ -122,7 +122,7 @@ def test_service_config_reads_the_artifact_backend_from_the_storage_section() ->
     assert service_config_from_mapping({"reef": {}}).artifact_backend == "git_lfs"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -136,7 +136,7 @@ def test_service_config_reads_the_artifact_backend_from_the_storage_section() ->
 )
 def test_service_config_refuses_an_unusable_artifact_backend(overrides, message) -> None:
     with pytest.raises(ValueError, match=message):
-        ServiceSettings(**overrides)
+        service_config_from_mapping({"reef": overrides})
 
 
 @pytest.mark.unit

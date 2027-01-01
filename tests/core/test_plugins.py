@@ -49,34 +49,29 @@ def plain_function(task, result):
     return 1.0
 
 
-@pytest.mark.unit
-def test_a_setting_is_a_class_reference_or_a_mapping_with_the_config_of_from_config() -> None:
-    reference = f"{MODULE}:FixedScore"
-    for setting, value in ((reference, 0.0), ({"module": reference, "config": {"value": 0.5}}, 0.5)):
-        scorer = TaskScorer.from_setting(setting, setting="evaluation.scorer")
-        assert isinstance(scorer, FixedScore) and scorer.value == value
+@pytest.mark.integration
+def test_reference_configuration_and_built_plugins_agree_when_scoring():
+    target = f"{MODULE}:FixedScore"
+    for value in (-1.5, 0.0, 0.5, 3.0):
+        spec = {"module": target, "config": {"value": value}}
+        scorer = TaskScorer.from_setting(spec, setting="evaluation.scorer")
+        assert isinstance(scorer, FixedScore)
+        assert scorer.score(None, None) == value
+        assert TaskScorer.from_setting(scorer, setting="evaluation.scorer") is scorer
+    assert TaskScorer.from_setting(target, setting="evaluation.scorer").score(None, None) == 0.0
 
-
-@pytest.mark.unit
-def test_a_reference_is_checked_without_building_the_plugin() -> None:
+    # Resolving an entry point must not call the plugin's constructor.
     reference = TaskScorer.reference(f"{MODULE}:NeedsArgument", setting="evaluation.scorer")
     assert reference == PluginReference(NeedsArgument)
-
-
-@pytest.mark.unit
-def test_python_callers_may_pass_a_built_instance() -> None:
-    scorer = VerifierRewardScorer()
-    assert TaskScorer.from_setting(scorer, setting="evaluation.scorer") is scorer
-
-
-@pytest.mark.unit
-def test_the_default_from_config_refuses_config() -> None:
+    assert reference.plugin_class(1).score(None, None) == 1
+    verifier = VerifierRewardScorer.from_config({})
+    assert isinstance(verifier, ConfiguredPlugin)
+    assert TaskScorer.from_setting(verifier, setting="evaluation.scorer") is verifier
     with pytest.raises(PluginConfigError, match="VerifierRewardScorer takes no config, got threshold"):
         VerifierRewardScorer.from_config({"threshold": 1})
-    assert isinstance(VerifierRewardScorer.from_config({}), ConfiguredPlugin)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("setting", "match"),
     [
@@ -92,16 +87,20 @@ def test_the_default_from_config_refuses_config() -> None:
 )
 def test_an_unusable_setting_is_refused(setting, match) -> None:
     with pytest.raises(PluginConfigError, match=match):
+        TaskScorer.reference(setting, setting="evaluation.scorer")
+    with pytest.raises(PluginConfigError, match=match):
         TaskScorer.from_setting(setting, setting="evaluation.scorer")
 
 
-@pytest.mark.unit
-def test_a_name_resolves_as_a_built_in_then_an_entry_point_then_a_reference(monkeypatch) -> None:
-    def installed(*, group, name):
-        assert group == "reef.test_scorers"
-        return (SimpleNamespace(value=f"{MODULE}:NeedsArgument"),) if name in ("installed", "fixed") else ()
-
-    monkeypatch.setattr(plugins, "entry_points", installed)
+@pytest.mark.integration
+def test_a_name_resolves_as_a_built_in_then_an_entry_point_then_a_reference(monkeypatch, tmp_path) -> None:
+    metadata = tmp_path / "scorers-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: scorers\nVersion: 1.0\n")
+    (metadata / "entry_points.txt").write_text(
+        f"[reef.test_scorers]\nfixed = {MODULE}:NeedsArgument\ninstalled = {MODULE}:NeedsArgument\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
 
     def resolved(name: str) -> type[TaskScorer]:
         return resolve_plugin_class(
@@ -116,9 +115,10 @@ def test_a_name_resolves_as_a_built_in_then_an_entry_point_then_a_reference(monk
     assert resolved("fixed") is FixedScore and resolved("lazy") is FixedScore
     assert resolved("installed") is NeedsArgument
     assert resolved(f"{MODULE}:NeedsArgument") is NeedsArgument
+    assert resolved("installed")(2.5).score(None, None) == 2.5
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "name, match",
     [
@@ -131,25 +131,28 @@ def test_a_name_resolves_as_a_built_in_then_an_entry_point_then_a_reference(monk
 def test_a_name_that_selects_no_class_is_refused(monkeypatch, name, match) -> None:
     point = SimpleNamespace(value=f"{MODULE}:FixedScore")
     monkeypatch.setattr(plugins, "entry_points", lambda *, group, name: (point, point) if name == "twice" else ())
-    with pytest.raises(PluginConfigError, match=match):
-        resolve_plugin_class(
-            name,
-            builtins={"fixed": FixedScore},
-            entry_point_group="reef.test_scorers",
-            base=TaskScorer,
-            setting="scorer",
-        )
+    for builtins in ({"fixed": FixedScore}, {"fixed": f"{MODULE}:FixedScore"}):
+        with pytest.raises(PluginConfigError, match=match):
+            resolve_plugin_class(
+                name,
+                builtins=builtins,
+                entry_point_group="reef.test_scorers",
+                base=TaskScorer,
+                setting="scorer",
+            )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_older_plugin_reference_warns_once_and_resolves_current_class(caplog: pytest.LogCaptureFixture) -> None:
     older_scorer = "reef.evaluation.harness:VerifierRewardScorer"
     current_scorer = "reef.evaluation.harness.scoring:VerifierRewardScorer"
     warn_older_plugin_class.cache_clear()
     try:
         with caplog.at_level(logging.WARNING, logger="reef.core.plugins"):
-            assert import_plugin_class(older_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer
-            assert import_plugin_class(older_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer
+            for target in (older_scorer, current_scorer, older_scorer):
+                assert import_plugin_class(target, TaskScorer, setting="scorer") is VerifierRewardScorer
+                instance = TaskScorer.from_setting({"module": target}, setting="scorer")
+                assert isinstance(instance, VerifierRewardScorer)
             assert len(caplog.records) == 1
             first = caplog.records[0]
             assert first.levelno == logging.WARNING

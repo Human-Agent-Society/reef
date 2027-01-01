@@ -126,6 +126,7 @@ def job_parameters_of(config_path: Path) -> dict | None:
     directory, or one that trains no weights.
     """
     from reef.core.recipe_rounds.manifest import read_recipe_manifest
+    from reef.core.values import deep_merge
 
     directory = recipe_directory_of(config_path)
     if directory is None:
@@ -133,7 +134,7 @@ def job_parameters_of(config_path: Path) -> dict | None:
     manifest = read_recipe_manifest(directory)
     if manifest.target != "weights":
         return None
-    config = {**manifest.config, **run_config_of(config_path)}
+    config = deep_merge(manifest.config, run_config_of(config_path))
     (objective,) = manifest.permissions.objectives
     return {**config["job_parameters"], "objective": config.get("objective", objective)}
 
@@ -484,7 +485,7 @@ def _apply_validation_derivations(args) -> None:
         args.offload_train = not resident
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_cookbook_training_configs_are_discovered() -> None:
     paths = {_config_id(path) for path in TRAINING_CONFIGS}
     assert paths >= {
@@ -498,30 +499,11 @@ def test_cookbook_training_configs_are_discovered() -> None:
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
     }
     assert paths >= EXPANDABLE_SEGMENTS_EXAMPLES
-
-
-@pytest.mark.unit
-def test_a_training_config_is_a_user_facing_example_deployment() -> None:
-    # The two discoveries read a file in different ways: one reads the YAML, and one searches its text.
+    # The two discoveries read YAML and raw text independently.
     assert set(TRAINING_CONFIGS) < set(EXAMPLE_DEPLOYMENTS)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("config_path", EXAMPLE_DEPLOYMENTS, ids=_config_id)
-def test_the_config_of_an_example_has_only_the_keys_of_its_recipe(config_path: Path) -> None:
-    from reef.core.recipe_rounds.manifest import read_recipe_manifest
-
-    directory = recipe_directory_of(config_path)
-    # Reef refuses a run with another key.
-    assert run_config_of(config_path).keys() <= (read_recipe_manifest(directory).config.keys() if directory else set())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
-def test_a_job_of_a_slime_example_is_one_optimizer_step(config_path: Path) -> None:
-    from reef.core.recipe_rounds.manifest import read_recipe_manifest
-
-    config = {**read_recipe_manifest(recipe_directory_of(config_path)).config, **run_config_of(config_path)}
+def assert_one_optimizer_step(config: dict) -> None:
     options = config["job_parameters"]["options"]
     batch, repeats = int(options["rollout-batch-size"]), int(options.get("n-samples-per-prompt", 1))
     if "groups_per_step" in config:
@@ -533,23 +515,21 @@ def test_a_job_of_a_slime_example_is_one_optimizer_step(config_path: Path) -> No
     assert batch * repeats == int(options["global-batch-size"]) == samples
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("config_path", EXAMPLE_DEPLOYMENTS, ids=_config_id)
-def test_the_variables_of_an_example_deployment_are_in_the_test_environment(config_path: Path) -> None:
+def test_user_facing_example_deployment_resolves(config_path: Path, tmp_path: Path) -> None:
+    from reef.config.parsing import service_config_from_mapping
+    from reef.control.recipe.directory import read_recipe_directory
+    from reef.control.recipe.sources import DirectorySources, source_digest
+    from reef.deploy.execution import validate_processes
+    from reef.deploy.recipe_cli import pack_recipe_directory
+    from reef.deploy.server.serving import inference_handler_factory_for
+
     # A variable without a default reads as an empty string, or stops the load, when nobody sets it.
     # The dump has the values of the file and none of its comments. A reference with a dot names a key of the file.
     values = yaml.safe_dump(yaml.safe_load(config_path.read_text()), width=float("inf"), allow_unicode=True)
     required = set(re.findall(r"\$\{(\w+)(?::\?)?\}", values))
     assert required <= set(_CONFIG_ENV), f"add to _CONFIG_ENV: {sorted(required - set(_CONFIG_ENV))}"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("config_path", EXAMPLE_DEPLOYMENTS, ids=_config_id)
-def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
-    from reef.config.parsing import service_config_from_mapping
-    from reef.deploy.execution import validate_processes
-    from reef.deploy.server.serving import inference_handler_factory_for
-
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
         config = load_deployment(config_path)
 
@@ -579,7 +559,29 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
 
     # The deployment file holds no recipe; a deployment that trains weights runs a recipe directory that trains them.
     assert "recipe" not in config["reef"]
-    assert (job_parameters_of(config_path) is not None) == (settings.training_backend is not None)
+    directory = recipe_directory_of(config_path)
+    overrides = run_config_of(config_path)
+    if directory is None:
+        assert not overrides and settings.training_backend is None
+        return
+
+    # Exercise the same packaging, manifest checks and nested overrides as a real run.
+    data = pack_recipe_directory(directory)
+    sources = DirectorySources(tmp_path)
+    digest = source_digest(data)
+    sources.put(digest, data)
+    components = {}
+    if settings.training_backend is not None:
+        components["weights"] = None
+    if settings.harness_settings is not None:
+        components["harness"] = None
+    manifest = read_recipe_directory(digest, overrides, sources, components).manifest
+    assert (manifest.target == "weights") == (settings.training_backend is not None)
+    if manifest.target == "weights":
+        assert len(manifest.permissions.objectives) == 1
+        assert isinstance(manifest.config["job_parameters"], dict)
+    if config_path in TRAINING_CONFIGS:
+        assert_one_optimizer_step(manifest.config)
 
 
 @pytest.mark.unit
@@ -671,7 +673,7 @@ def test_an_example_whose_offloaded_critic_keeps_the_cpu_copy_keeps_expandable_s
 _REQUIRED_BASELINE = ["--rollout-batch-size=1"]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     # The flag has no default of its own: unset means "the family's default",
     # and for SAO that is the paper's K=2 (SaoSchedule), so an unset flag
@@ -679,8 +681,11 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     parser = _build_slime_parser()
-    args, _ = parser.parse_known_args(_REQUIRED_BASELINE)
-
-    assert args.critic_steps_per_actor is None
-    bound = resolve_loss_family("sao").bind(critic_steps_per_actor=args.critic_steps_per_actor)
-    assert bound.schedule.critic_steps_per_actor == 2
+    family = resolve_loss_family("sao")
+    for override in (None, 1, 2, 3, 5):
+        flags = [] if override is None else [f"--critic-steps-per-actor={override}"]
+        args, _ = parser.parse_known_args([*_REQUIRED_BASELINE, *flags])
+        assert args.critic_steps_per_actor == override
+        bound = family.bind(critic_steps_per_actor=args.critic_steps_per_actor)
+        assert bound.schedule.critic_steps_per_actor == (2 if override is None else override)
+    assert family.bind(critic_steps_per_actor=None).schedule.critic_steps_per_actor == 2

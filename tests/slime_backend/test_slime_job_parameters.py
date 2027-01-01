@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
 import jsonschema
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.train.learning_rate import LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
@@ -25,24 +28,26 @@ HARBOR = {
 }
 
 
-def test_the_parameters_of_a_task_job_parse_into_their_typed_value() -> None:
-    parameters = SlimeJobParameters.from_parameters(
-        {
-            "objective": "sft",
-            "learning_rate_schedule": SCHEDULE,
-            "scheduling": {"shuffle": True},
-            "save_interval": 2,
-            "harbor": HARBOR,
-        }
+@pytest.mark.property
+@given(st.integers(1, 64), st.integers(1, 20), st.booleans(), st.integers(1, 100))
+@example(2, 2, True, 3)
+def test_job_kinds_accept_their_own_typed_parameters(interval, epochs, shuffle, concurrency):
+    common = {"learning_rate_schedule": SCHEDULE, "scheduling": {"shuffle": shuffle}, "save_interval": interval}
+    harbor = {**HARBOR, "concurrency": concurrency}
+    task = {**common, "objective": "sft", "harbor": harbor}
+    dataset = {**common, "objective": "slime_dataset", "dataset": {"path": "/d.jsonl", "epochs": epochs}}
+    schedule = LearningRateSchedule("warmup", 1e-5, warmup_steps=2)
+    plan = StepScheduling(shuffle=shuffle)
+    assert SlimeJobParameters.from_parameters(task) == SlimeJobParameters(
+        "sft", schedule, plan, interval, None, HarborSettings(**harbor)
     )
-    assert parameters == SlimeJobParameters(
-        "sft",
-        LearningRateSchedule("warmup", 1e-5, warmup_steps=2),
-        StepScheduling(shuffle=True),
-        2,
-        None,
-        HarborSettings(**HARBOR),
+    assert SlimeJobParameters.from_parameters(dataset) == SlimeJobParameters(
+        "slime_dataset", schedule, plan, interval, DatasetSettings(Path("/d.jsonl"), epochs), None
     )
+    task_schema = jsonschema.Draft202012Validator(slime_parameters_schema("task"))
+    trajectory_schema = jsonschema.Draft202012Validator(slime_parameters_schema("trajectory"))
+    assert task_schema.is_valid(task) and not task_schema.is_valid({**task, "dataset": dataset["dataset"]})
+    assert trajectory_schema.is_valid(dataset) and not trajectory_schema.is_valid(task)
 
 
 def test_a_job_queued_before_the_sandbox_rename_names_its_sandbox_environment() -> None:
@@ -55,15 +60,28 @@ def test_a_job_queued_before_the_sandbox_rename_names_its_sandbox_environment() 
     assert "sandbox" in harbor_schema and "environment" not in harbor_schema
 
 
-def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
-    parameters = SlimeJobParameters.from_parameters(
-        {"objective": "slime_dataset", "dataset": {"path": "/d.jsonl", "epochs": 2}}
-    )
-    assert parameters.dataset == DatasetSettings(Path("/d.jsonl"), 2)
-    assert parameters.harbor is None
-    assert SlimeJobParameters.from_parameters(
-        {"objective": "sft", "harbor": {**HARBOR, "max_failed_fraction": 0.5}}
-    ).harbor == HarborSettings(**HARBOR, max_failed_fraction=0.5)
+@pytest.mark.property
+@given(st.one_of(st.none(), st.booleans(), st.floats(), st.text(max_size=12)))
+@example(0.5)
+@example(None)
+@example(0)
+@example(1)
+@example(True)
+@example("half")
+@example(float("nan"))
+@example(float("inf"))
+def test_task_failure_budget_matches_the_open_unit_interval(fraction):
+    budget = {**HARBOR, "max_failed_fraction": fraction}
+    job = {"objective": "sft", "harbor": budget}
+    valid = fraction is None or (type(fraction) in (float, int) and 0 < fraction < 1)
+    # Non-finite values cannot appear in a JSON document but can arrive via the Python API.
+    if not isinstance(fraction, float) or math.isfinite(fraction):
+        assert jsonschema.Draft202012Validator(slime_parameters_schema("task")).is_valid(job) is valid
+    if valid:
+        assert SlimeJobParameters.from_parameters(job).harbor == HarborSettings(**budget)
+    else:
+        with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
+            SlimeJobParameters.from_parameters(job)
 
 
 @pytest.mark.parametrize(
@@ -78,11 +96,6 @@ def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
         ({"dataset": {"path": "relative.jsonl"}}, "dataset.path must be an absolute path"),
         ({"dataset": {"path": "/d.jsonl", "shuffle": True}}, "dataset parameter is an object"),
         ({"harbor": {"verifier_timeout_reward": float("inf")}}, "verifier_timeout_reward must be a finite number"),
-        ({"harbor": {"max_failed_fraction": 0}}, "max_failed_fraction must be a number between 0 and 1"),
-        ({"harbor": {"max_failed_fraction": 1}}, "max_failed_fraction must be a number between 0 and 1"),
-        ({"harbor": {"max_failed_fraction": float("nan")}}, "max_failed_fraction must be a number between 0 and 1"),
-        ({"harbor": {"max_failed_fraction": float("inf")}}, "max_failed_fraction must be a number between 0 and 1"),
-        ({"harbor": {"max_failed_fraction": True}}, "max_failed_fraction must be a number between 0 and 1"),
         ({"harbor": None}, "needs the harbor parameter as an object"),
         ({"harbor": {"n_samples_per_prompt": 4}}, r"harbor parameter takes no \['n_samples_per_prompt'\]"),
         ({"harbor": {"rollouts_per_task": 4}}, r"harbor parameter takes no \['rollouts_per_task'\]"),
@@ -131,10 +144,6 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
     assert parsed.options == complete["options"]
     assert SlimeJobParameters.from_parameters({"objective": "sft"}).algorithm_options == {}
     assert SlimeJobParameters.from_parameters({"objective": "sft"}).options == {}
-    dataset = {"objective": "slime_dataset", "dataset": {"path": "/d.jsonl", "epochs": 2}, "scheduling": {}}
-    assert trajectory.is_valid(dataset)
-    SlimeJobParameters.from_parameters(dataset)
-
     assert not task.is_valid({"objective": "sft"}), "a task job needs harbor"
     assert not trajectory.is_valid({"objective": "sft", "harbor": HARBOR}), "a trajectory job takes no harbor"
     assert not task.is_valid({**complete, "dataset": {"path": "/d.jsonl"}}), "a task job has its samples"
@@ -147,11 +156,9 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
     assert not task.is_valid({**complete, "algorithm_options": {"": 1}}), "an option has a name"
     assert not task.is_valid({**complete, "options": {"micro-batch-size": 1}}), "the deployment sets the layout"
     assert not task.is_valid({**complete, "options": {"lr": [1]}}), "a flag's value is a scalar"
-    for fraction, valid in ((0.5, True), (None, True), (0, False), (1, False), (True, False), ("half", False)):
-        harbor = {**HARBOR, "max_failed_fraction": fraction}
-        assert task.is_valid({"objective": "sft", "harbor": harbor}) == valid, fraction
 
 
+@pytest.mark.integration
 def test_a_slime_job_refuses_the_step_deadline_of_tinkers_rollouts() -> None:
     parameters = {"objective": "slime_dataset", "harbor": {"step_deadline_seconds": 30}}
     with pytest.raises(ValueError, match=r"the harbor parameter takes no \['step_deadline_seconds'\]"):
@@ -161,3 +168,5 @@ def test_a_slime_job_refuses_the_step_deadline_of_tinkers_rollouts() -> None:
     absent = SlimeJobParameters.from_parameters({"objective": "slime_dataset", "harbor": {}})
     null = {"objective": "slime_dataset", "harbor": {"step_deadline_seconds": None}}
     assert SlimeJobParameters.from_parameters(null) == absent
+    assert SlimeJobParameters.from_parameters(parameters, is_submitted=True) == absent
+    assert parameters["harbor"]["step_deadline_seconds"] == 30

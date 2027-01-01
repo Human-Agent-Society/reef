@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import types
+from itertools import product
 
 import pytest
 from tests.support.stub_engine import bare_worker
@@ -107,7 +108,9 @@ def _worker(group, config=None):
 
 
 def healthy_engine() -> types.SimpleNamespace:
-    return types.SimpleNamespace(check_health=_RemoteMethod(None), shutdown=_RemoteMethod(None))
+    return types.SimpleNamespace(
+        check_health=_RemoteMethod(None), shutdown=_RemoteMethod(None), pause_generation=_RemoteMethod(None)
+    )
 
 
 class _ServerGroup:
@@ -128,19 +131,24 @@ class _RemoteMethod:
         return self.result
 
 
-@pytest.mark.unit
-def test_recovery_starts_only_dead_engines(killed) -> None:
-    healthy = _ServerGroup([healthy_engine(), healthy_engine()])
-    assert _worker(healthy).recover_updatable_engines() == 0
-    assert healthy.recover_calls == 0
+@pytest.mark.property
+def test_recovery_starts_only_dead_engines(killed):
+    for present in product((False, True), repeat=4):
+        initial = [healthy_engine() if alive else None for alive in present]
+        group = _ServerGroup(initial.copy())
+        worker = _worker(group)
+        assert worker.recover_updatable_engines() == present.count(False)
+        assert group.recover_calls == int(not all(present))
+        assert all(engine is not None for engine in group.all_engines)
+        assert all(
+            before is after for before, after in zip(initial, group.all_engines, strict=True) if before is not None
+        )
+        assert worker.recover_updatable_engines() == 0
+        assert group.recover_calls == int(not all(present))
+    assert killed == []
 
-    group = _ServerGroup([healthy_engine(), None])
-    assert _worker(group).recover_updatable_engines() == 1
-    assert group.recover_calls == 1
-    assert all(engine is not None for engine in group.all_engines)
 
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_reef_external_fields_are_tensorized_without_patching_slime() -> None:
     data = {
         "action_masks": [[1, 0]],
@@ -159,7 +167,15 @@ def test_reef_external_fields_are_tensorized_without_patching_slime() -> None:
         **resolve_loss_family(SLIME_ALGORITHMS["sao"]).rollout_tensor_dtypes,
         **resolve_loss_family("openclawrl").rollout_tensor_dtypes,
     }
+    # Preserve ragged metadata while detaching non-contiguous training fields.
+    views = [torch.arange(n * 2.0, requires_grad=True)[::2] for n in range(1, 6)]
+    metadata = [[1], [2, 3]]
+    data.update(returns=views, teacher_tokens=metadata)
     batches.tensorize_external_fields(data, declared)
+    assert data["teacher_tokens"] is metadata
+    for row, expected in zip(data["returns"], views, strict=True):
+        assert row.is_contiguous() and not row.requires_grad
+        torch.testing.assert_close(row, expected)
 
     assert data["action_masks"][0].dtype == torch.int32
     assert data["advantages"][0].dtype == torch.float32
@@ -167,7 +183,7 @@ def test_reef_external_fields_are_tensorized_without_patching_slime() -> None:
     assert data["prm_teacher_topk_log_probs_cand"][0].is_contiguous()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_uncertain_weight_update_synchronously_retires_engine_handles(killed) -> None:
     engines = [
         types.SimpleNamespace(shutdown=_RemoteMethod("shutdown-0")),
@@ -180,6 +196,11 @@ def test_uncertain_weight_update_synchronously_retires_engine_handles(killed) ->
     assert group.all_engines == [None, None]
     assert [engine for engine, _ in killed] == engines
     assert all(kwargs == {"no_restart": True} for _, kwargs in killed)
+    assert manager.terminate_updatable_engines() == 0
+    assert manager.recover_updatable_engines() == len(engines)
+    assert all(new is not old for new, old in zip(group.all_engines, engines, strict=True))
+    assert manager.recover_updatable_engines() == 0
+    assert len(killed) == len(engines)
 
 
 @pytest.mark.unit
@@ -235,40 +256,25 @@ def test_a_pause_before_a_publication_reaches_each_live_engine_in_the_configured
     assert calls == [f"pause:{pause_mode}"] * 2
 
 
-@pytest.mark.unit
-def test_dp_packaging_preserves_producing_artifact_ids_per_partition(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        dp_schedule,
-        "build_dp_schedule",
-        lambda *_args, **_kwargs: (
-            [[0], [1]],
-            [[[0]], [[0]]],
-            [1],
-            [2],
-        ),
-    )
-    monkeypatch.setattr(ray, "put", lambda value, **_kwargs: value)
-    monkeypatch.setattr(misc, "Box", lambda value: value)
-
-    args = types.SimpleNamespace(
-        global_batch_size=2,
-        rollout_data_transport="object-store",
-        custom_rollout_data_keys=("producing_artifact_ids",),
-        reef_rollout_tensor_dtypes={},
-    )
-    manager = batches.TrainingBatchProcessor(args, {"dp_size": 2})
-    packed = manager._split_train_data_by_dp(
-        {
-            "tokens": [[10], [20]],
-            "rollout_ids": [0, 1],
-            "external_step_sizes": [2],
-            "producing_artifact_ids": ["artifact-1", "artifact-2"],
-        }
-    )
-
-    assert [rank["producing_artifact_ids"] for rank in packed] == [["artifact-1"], ["artifact-2"]]
+@pytest.mark.property
+def test_the_artifact_id_follows_each_sample_through_partial_multi_step_partitions(monkeypatch):
+    manager = _manager_for_schedule(monkeypatch, global_batch_size=99, keys=("producing_artifact_ids",))
+    for sizes in product(range(2, 6), repeat=2):
+        ids = list(range(sum(sizes)))
+        artifacts = [f"artifact-{i}" if i % 3 else None for i in ids]
+        packed = manager._split_train_data_by_dp(
+            {
+                "tokens": [[i] for i in ids],
+                "rollout_ids": ids,
+                "external_step_sizes": list(sizes),
+                "producing_artifact_ids": artifacts,
+            }
+        )
+        for rank, fields in enumerate(packed):
+            expected = ids[: sizes[0]][rank::2] + ids[sizes[0] :][rank::2]
+            assert fields["partition"] == expected
+            assert fields["producing_artifact_ids"] == [artifacts[i] for i in expected]
+            assert [row.item() for row in fields["tokens"]] == expected
 
 
 def _round_robin_dp_schedule(_args, config, total_lengths, *, global_batch_size, rollout_indices):
@@ -279,14 +285,14 @@ def _round_robin_dp_schedule(_args, config, total_lengths, *, global_batch_size,
     return partitions, micro_batches, [1], [global_batch_size]
 
 
-def _manager_for_schedule(monkeypatch: pytest.MonkeyPatch, *, global_batch_size: int):
+def _manager_for_schedule(monkeypatch: pytest.MonkeyPatch, *, global_batch_size: int, keys: tuple[str, ...] = ()):
     monkeypatch.setattr(dp_schedule, "build_dp_schedule", _round_robin_dp_schedule)
     monkeypatch.setattr(ray, "put", lambda value, **_kwargs: value)
     monkeypatch.setattr(misc, "Box", lambda value: value)
     args = types.SimpleNamespace(
         global_batch_size=global_batch_size,
         rollout_data_transport="object-store",
-        custom_rollout_data_keys=(),
+        custom_rollout_data_keys=keys,
         reef_rollout_tensor_dtypes={},
     )
     return batches.TrainingBatchProcessor(args, {"dp_size": 2})

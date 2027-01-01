@@ -1117,13 +1117,13 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpo
     # The second address of the host answers. The call has no time left to ask it.
     port = endpoint.server_port
     found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, port)) for host in ("192.0.2.1", "127.0.0.1")]
+    # Only the test host has these two addresses. A configured HTTP proxy would resolve its own host instead.
+    monkeypatch.setenv("no_proxy", "model.test")
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: found)
     monkeypatch.setattr(socket, "socket", FirstAddressHangs)
     endpoint.replies = ["{}"]
     before = signal.getsignal(signal.SIGALRM)
     models = source_module("models")
-    # This fake host resolves to the test server. A proxy would send an absolute URL to its handler.
-    monkeypatch.setenv("no_proxy", "model.test")
     monkeypatch.setenv("REEF_MODELS_URL", f"http://model.test:{port}/models")
     model = models.Model("round-token", "proposer", 1.0)
     with pytest.raises(models.ModelUnavailableError, match="no whole reply in 1 seconds"):

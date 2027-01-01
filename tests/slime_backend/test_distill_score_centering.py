@@ -3,16 +3,30 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from dataclasses import replace
+from itertools import product
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
-from tests.support.distill_cpu import install_cpu_batch_adapters
+from tests.support.distill_cpu import install_cpu_batch_adapters, student_and_teacher_rows
+from tests.support.distill_worker_cpu import (
+    RESPONSE_LENGTHS,
+    SAMPLED_TOKENS,
+    assert_same_loss,
+    loss_and_gradient,
+    top_k_loss_inputs,
+)
 
 from reef.train.slime_backend.objectives.distill.objective import distill_loss
+from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm, OpdSettings
+from reef.train.slime_backend.objectives.opd.worker import opd_loss
 from reef.train.slime_backend.objectives.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
+from reef.train.slime_backend.objectives.sdft.worker import sdft_loss
+from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
+from reef.train.slime_backend.objectives.sdpo.worker import sdpo_loss
 
 
 @pytest.fixture
@@ -21,12 +35,21 @@ def cpu_batch_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
     install_cpu_batch_adapters(monkeypatch)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("cap", [0.0, 1.2])
-@pytest.mark.parametrize("skip", [0, 1])
+@pytest.mark.property
 @pytest.mark.parametrize("head_size", [3, 7])
-@pytest.mark.parametrize("matched", [False, True])
-@pytest.mark.parametrize("advantage_clip", [0.0, 0.5])
+@pytest.mark.parametrize(
+    # A matching sampler has zero correction with and without importance sampling. For a shifted
+    # sampler test every combination of the two clips, with both excluded and trained prefixes.
+    ("matched", "cap", "advantage_clip", "skip"),
+    [
+        (True, 0.0, 0.0, 1),
+        (True, 1.2, 0.5, 0),
+        (False, 0.0, 0.0, 0),
+        (False, 0.0, 0.5, 1),
+        (False, 1.2, 0.0, 1),
+        (False, 1.2, 0.5, 0),
+    ],
+)
 def test_opd_loss_matches_full_vocabulary_centered_gradient(
     cpu_batch_adapters, cap: float, skip: int, head_size: int, matched: bool, advantage_clip: float
 ) -> None:
@@ -111,6 +134,8 @@ def test_opd_loss_matches_full_vocabulary_centered_gradient(
         [mask * weight / mask.sum().clamp_min(1) for mask, weight in zip(effective_masks, sample_weights, strict=True)]
     )
     torch.testing.assert_close(logits.grad, expected * reduction_weights[:, None], atol=2e-6, rtol=2e-5)
+    assert not logits.grad[reduction_weights == 0].any()
+    torch.testing.assert_close(logits.grad.sum(-1), torch.zeros(7), atol=2e-6, rtol=0)
     if cap > 0:
         metric_weights = torch.cat([mask / mask.sum().clamp_min(1) for mask in effective_masks])
         torch.testing.assert_close(metrics["distill_is_weight"], (weights[rows, sampled] * metric_weights).sum())
@@ -136,7 +161,7 @@ def test_opd_loss_matches_full_vocabulary_centered_gradient(
         assert abs(metrics["score_centering_term"].item()) > 1e-5
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_per_token_distillation_reports_sample_and_sequence_weights_over_active_tokens(cpu_batch_adapters) -> None:
     args = Namespace(score_centering=False, calculate_per_token_loss=True)
     SdftAlgorithm().apply_driver_options(
@@ -158,9 +183,19 @@ def test_per_token_distillation_reports_sample_and_sequence_weights_over_active_
         "distill_teacher_topk_log_probs": [row[:, None] for row in sampler],
         "distill_teacher_sampled_log_probs": sampler,
     }
-    _, metrics = distill_loss(args, batch, torch.zeros((5, 2)), lambda values: (values * torch.cat(masks)).sum())
-    assert metrics["distill_is_weight"].item() == pytest.approx(2 + 3)
-    assert metrics["distill_sample_weight"].item() == pytest.approx(3 + 3 * 0.5)
+
+    for mask in product((0, 1), repeat=sum(lengths)):
+        masks = list(torch.tensor(mask).split(lengths))
+        batch["loss_masks"] = masks
+        logits = torch.zeros((5, 2), requires_grad=True)
+        loss, metrics = distill_loss(
+            args, batch, logits, lambda values, masks=masks: (values * torch.cat(masks)).sum()
+        )
+        selected = [sum(mask[:2]), sum(mask[2:])]
+        assert metrics["distill_is_weight"].item() == pytest.approx(2 * selected[0] + selected[1])
+        assert metrics["distill_sample_weight"].item() == pytest.approx(3 * selected[0] + 0.5 * selected[1])
+        loss.backward()
+        assert torch.isfinite(logits.grad).all() and not logits.grad[torch.tensor(mask) == 0].any()
 
 
 @pytest.mark.unit
@@ -219,3 +254,78 @@ def test_distill_loss_with_score_centering_and_is_runs_one_global_lse_and_skips_
     loss, _ = distill_loss(args, batch, logits, lambda values: values.sum())
     loss.backward()
     assert lse_calls == 1
+
+
+@pytest.mark.property
+@pytest.mark.parametrize(
+    ("algorithm", "loss", "defaults", "changes"),
+    [
+        (
+            OpdAlgorithm(),
+            opd_loss,
+            OpdSettings(teacher_checkpoint="/models/teacher", top_k=3),
+            [
+                {"teacher": "self", "teacher_checkpoint": ""},
+                {"divergence": "forward"},
+                {"top_k": 0},
+                {"top_k_distribution": "tail"},
+            ],
+        ),
+        (
+            SdpoAlgorithm(),
+            sdpo_loss,
+            SdpoSettings(top_k=3),
+            [
+                {"top_k": 0},
+                {"top_k_source": "teacher"},
+                {"top_k_distribution": "renormalized"},
+                {"teacher": "separate", "teacher_checkpoint": "/models/teacher"},
+            ],
+        ),
+        (
+            SdftAlgorithm(),
+            sdft_loss,
+            SdftSettings(),
+            [{"divergence": "reverse", "top_k": 2}, {"teacher": "separate", "teacher_checkpoint": "/models/teacher"}],
+        ),
+    ],
+    ids=["opd", "sdpo", "sdft"],
+)
+def test_fallback_losses_match_shared_distillation_through_backward(
+    cpu_batch_adapters, algorithm, loss, defaults, changes
+):
+    # Each option leaves the specialized method. Exercise the shared implementation on a
+    # masked response, a weighted response, and both exact and sampled teacher distributions.
+    student, teacher = student_and_teacher_rows(seed=7)
+    for change in [*changes, {}]:
+        settings = replace(defaults, **change)
+        args, batch = top_k_loss_inputs(
+            algorithm, replace(settings, top_k=settings.top_k or 2), sample_weights=[0.5, 1.5], rollout_log_probs=True
+        )
+        algorithm.apply_driver_options(args, settings)
+        if settings.top_k == 0:
+            batch["distill_teacher_log_probs"] = list(teacher.split(RESPONSE_LENGTHS))
+        if not change:
+            # Score centering is supported only for sampled reverse KL. The other methods
+            # must propagate the shared loss's diagnostic, including on valid teacher data.
+            args.score_centering = True
+            args.score_centering_top_k = student.shape[-1]
+            args.score_centering_min_tail_mass = 1e-6
+            sampler = (student + 0.5 * student.sin()).log_softmax(-1)
+            ids = sampler.argsort(-1, descending=True)
+            batch[TOPK_INDICES_KEY] = list(ids.split(RESPONSE_LENGTHS))
+            batch[TOPK_LOG_PROBS_KEY] = list(sampler.gather(-1, ids).split(RESPONSE_LENGTHS))
+            batch["rollout_log_probs"] = list(
+                sampler.gather(-1, SAMPLED_TOKENS[:, None])[:, 0].split(RESPONSE_LENGTHS)
+            )
+            if isinstance(defaults, (SdftSettings, SdpoSettings)):
+                with pytest.raises(RuntimeError, match="requires sampled reverse KL"):
+                    loss_and_gradient(loss, args, batch)
+                continue
+        expected = loss_and_gradient(distill_loss, args, batch)
+        actual = loss_and_gradient(loss, args, batch)
+        assert_same_loss(actual, expected)
+        _, metrics, gradient = actual
+        assert torch.isfinite(gradient).all() and gradient.any()
+        assert not gradient[1].any()
+        assert ("score_centering_term" in metrics) is (not change)

@@ -11,7 +11,7 @@ BANK = runpy.run_path(str(Path(__file__).resolve().parents[3] / "recipes/reasoni
 
 
 # Fixes: 93617f8f5
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.text(alphabet="abX9", min_size=1, max_size=100), st.sampled_from([("猫", "鳥"), ("红", "蓝")]))
 @example("x" * 70, ("one", "two"))
 def test_item_words_survive_a_shared_shortened_ascii_prefix(prefix, endings):
@@ -21,3 +21,7 @@ def test_item_words_survive_a_shared_shortened_ascii_prefix(prefix, endings):
     rendered = BANK["with_skills"]({}, items)
     assert len(rendered) == len(items)
     assert sorted(item.title for item in BANK["items_of_skills"](rendered)) == sorted(titles)
+    restored = BANK["items_of_skills"](rendered)
+    assert BANK["with_skills"](rendered, restored) == rendered
+    retained = BANK["with_skills"](rendered, restored[:1])
+    assert [item.title for item in BANK["items_of_skills"](retained)] == [restored[0].title]

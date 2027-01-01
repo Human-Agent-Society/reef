@@ -1,5 +1,7 @@
 """A trainer reads the request and the newest artifact of each of its jobs from its commit records."""
 
+from itertools import combinations
+
 import pytest
 
 from reef.control.trainers.trainer_types import CommittedJob, committed_jobs
@@ -32,19 +34,23 @@ def commit(number: int, job_id: str | None, artifact_id: str | None = None, **fi
     )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_commits_of_a_job_give_its_request_and_the_artifact_of_its_last_checkpoint() -> None:
-    records = [
-        commit(1, None),
-        commit(2, "job-1", metrics={"training_request": {"id": "request-1", "text": "round 1"}}),
-        commit(3, "job-2"),
-        commit(4, "job-1", "a1"),
-        commit(5, "job-1", "a2"),
-        commit(6, "job-1"),
-        commit(7, "job-2"),
-    ]
-    assert committed_jobs(records) == {
-        "job-1": CommittedJob("request-1", "a2"),
-        "job-2": CommittedJob(None, None),
-    }
+    # Interleave another job at every pair of positions, preserving each job's own order.
+    for background in combinations(range(2, 8), 2):
+        records = [commit(1, None)]
+        checkpoints = iter((None, "a1", "a2", None))
+        first = True
+        for number in range(2, 8):
+            if number in background:
+                records.append(commit(number, "job-2"))
+            else:
+                request = {"training_request": {"id": "request-1", "text": "round 1"}} if first else {}
+                records.append(commit(number, "job-1", next(checkpoints), metrics=request))
+                first = False
+        persisted = [CommitRecord.from_dict(record.to_dict()) for record in records]
+        assert committed_jobs(persisted) == {
+            "job-1": CommittedJob("request-1", "a2"),
+            "job-2": CommittedJob(None, None),
+        }
     assert committed_jobs([]) == {}

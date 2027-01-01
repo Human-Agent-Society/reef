@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
+import json
+from itertools import product
 from pathlib import Path
 
 import pytest
 from tests.support.task_split import write_split_manifest
 
 from reef.core.tasks.split import TaskSplit, TaskSplitError, manifest_task_paths, read_split_manifest
-
-SPLIT = TaskSplit(train=("t1", "t2", "t6"), eval=("t3", "t4", "t5"), seed=11, eval_fraction=0.5)
 
 
 def test_a_split_normalizes_and_checks_itself() -> None:
@@ -30,45 +30,48 @@ def test_a_split_normalizes_and_checks_itself() -> None:
             TaskSplit(train, eval_, seed, fraction)  # type: ignore[arg-type]
 
 
-# ----------------------------------------------------------------------------------------------- manifest
-
-
-def test_a_manifest_reads_as_its_split(tmp_path: Path) -> None:
-    write_split_manifest(tmp_path / "split.json", SPLIT)
-    assert read_split_manifest(tmp_path / "split.json") == SPLIT
-
-
 @pytest.mark.parametrize(
-    ("text", "message"),
+    ("key", "invalid", "message"),
     [
-        ("not json", "cannot read"),
-        ('{"version": 2}', "not a version 1"),
-        ('{"version": 1.0, "seed": 0, "eval_fraction": 0.5, "train": [], "eval": []}', "not a version 1"),
-        ('{"version": true, "seed": 0, "eval_fraction": 0.5, "train": [], "eval": []}', "not a version 1"),
-        ('{"version": "1", "seed": 0, "eval_fraction": 0.5, "train": [], "eval": []}', "not a version 1"),
-        (
-            '{"version": 1, "seed": 0, "eval_fraction": 0.5, "train": [], "eval": [], "holdout": ["a"]}',
-            "keys reef did not write: holdout",
-        ),
-        ('{"version": 1, "seed": 0, "eval_fraction": 0.5, "train": "a", "eval": []}', "list of task names"),
-        ('{"version": 1, "seed": 0, "eval_fraction": 0.5, "train": ["a", "a"], "eval": []}', "twice"),
-        ('{"version": 1, "seed": "0", "eval_fraction": 0.5, "train": [], "eval": []}', "seed must be"),
-        ('{"version": 1, "seed": 0, "eval_fraction": 2, "train": [], "eval": []}', "eval_fraction"),
-        ('{"version": 1, "seed": 0, "eval_fraction": 0.5, "train": ["a"], "eval": ["a"]}', "both the train split"),
+        ("version", [2, 1.0, True, "1"], "not a version 1"),
+        ("holdout", [["a"]], "keys reef did not write: holdout"),
+        ("seed", ["0", False], "seed must be"),
+        ("eval_fraction", [-0.1, 2, True, "0.5"], "eval_fraction"),
     ],
 )
-def test_a_bad_manifest_is_refused(tmp_path: Path, text: str, message: str) -> None:
-    (tmp_path / "split.json").write_text(text)
-    with pytest.raises(TaskSplitError, match=message):
-        read_split_manifest(tmp_path / "split.json")
+def test_a_manifest_rejects_invalid_fields(tmp_path: Path, key, invalid, message) -> None:
+    path = tmp_path / "split.json"
+    write_split_manifest(path, TaskSplit(("a",), ("b",), 0, 0.5))
+    valid = json.loads(path.read_text())
+    for value in invalid:
+        path.write_text(json.dumps({**valid, key: value}))
+        with pytest.raises(TaskSplitError, match=message):
+            read_split_manifest(path)
 
 
-def test_a_missing_manifest_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("side", ["train", "eval"])
+def test_manifest_checks_both_sides_of_the_split(tmp_path: Path, side: str) -> None:
+    path = tmp_path / "split.json"
+    write_split_manifest(path, TaskSplit(("a",), ("b",), 0, 0.5))
+    valid = json.loads(path.read_text())
+    other = "eval" if side == "train" else "train"
+    for names, message in (
+        ("a", "list of task names"),
+        (["c", "c"], "twice"),
+        (valid[other], "both the train split"),
+    ):
+        path.write_text(json.dumps({**valid, side: names}))
+        with pytest.raises(TaskSplitError, match=message):
+            read_split_manifest(path)
+
+
+def test_a_missing_or_unreadable_manifest_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "split.json"
     with pytest.raises(TaskSplitError, match="cannot read"):
-        read_split_manifest(tmp_path / "missing.json")
-
-
-# ----------------------------------------------------------------------------------------------- manifest to gate
+        read_split_manifest(path)
+    path.write_text("not json")
+    with pytest.raises(TaskSplitError, match="cannot read"):
+        read_split_manifest(path)
 
 
 def written_tasks(root: Path, names: tuple[str, ...]) -> None:
@@ -89,13 +92,21 @@ def written_tasks(root: Path, names: tuple[str, ...]) -> None:
         )
 
 
-def test_the_eval_side_of_a_manifest_becomes_task_directory_paths(tmp_path: Path) -> None:
+def test_each_partition_round_trips_to_the_right_task_directories(tmp_path: Path) -> None:
     root = tmp_path / "tasks"
-    written_tasks(root, ("t1", "t2", "t3"))
-    split = TaskSplit(("t1",), ("t2", "t3"), 0, 0.5)
-    write_split_manifest(tmp_path / "split.json", split)
-    assert manifest_task_paths(tmp_path / "split.json", root, "eval") == (root / "t2", root / "t3")
-    assert manifest_task_paths(tmp_path / "split.json", root, "train") == (root / "t1",)
+    path = tmp_path / "split.json"
+    names = ("t3", "t1", "t2")
+    written_tasks(root, names)
+    for assignment in product(("train", "eval"), repeat=len(names)):
+        tasks = dict(zip(names, assignment, strict=True))
+        train = tuple(name for name in names if tasks[name] == "train")
+        held_out = tuple(name for name in names if tasks[name] == "eval")
+        split = TaskSplit(train, held_out, seed=11, eval_fraction=len(held_out) / len(names))
+        write_split_manifest(path, split)
+        assert read_split_manifest(path) == split
+        for side in ("train", "eval"):
+            expected = tuple(root / name for name in sorted(names) if tasks[name] == side)
+            assert manifest_task_paths(path, root, side) == expected, assignment
 
 
 def test_a_manifest_task_that_is_missing_or_edited_is_refused(tmp_path: Path) -> None:

@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -183,9 +184,10 @@ def test_the_failed_sessions_of_each_window_go_out_in_one_run(start: Callable[..
     }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_two_sessions_never_share_a_folder() -> None:
     names = ["team/a", "team/b", "測試", "a" * 256, "reef-id-literal", "plain", "..", "."]
+    names.extend(f"team/{team}/{session}" for team in range(8) for session in range(20))
     folders = [source_folder(name) for name in names]
     assert len(set(folders)) == len(names) and folders[5] == "plain"
     assert all("/" not in folder and folder not in (".", "..") for folder in folders)
@@ -418,14 +420,20 @@ def test_a_progress_above_the_limit_of_one_value_is_saved_whole_or_not_at_all() 
         assert ProgressStore(state).load() == (small if allowed < needed else large)
 
 
-@pytest.mark.unit
-def test_a_shorter_document_leaves_no_piece_of_a_longer_one() -> None:
+@pytest.mark.property
+def test_replacing_a_document_keeps_exactly_the_needed_pieces_after_a_restart(monkeypatch) -> None:
+    from recipes.beta.continual_envs.recipe.src import progress
+
+    monkeypatch.setattr(progress, "PIECE_CHARACTERS", 16)
     state = LimitedState()
-    # A round stopped after it wrote three pieces, before it kept their number.
-    assert ProgressStore(state).save_document("sessions-0", "x" * (PIECE_CHARACTERS * 2 + 1)) == 3
-    assert ProgressStore(state).save_document("sessions-0", "y") == 1
-    assert list(state.values) == ["sessions-0-0"]
-    assert ProgressStore(state).load_document("sessions-0", 1) == "y"
+    # Alternate shrinking and growing across piece boundaries, including JSON escapes.
+    documents = ["x" * n for n in range(65)] + ["é" * 10, '"' * 31]
+    for short, long in zip(documents, reversed(documents), strict=True):
+        for value in (long, short):
+            count = ProgressStore(state).save_document("sessions-0", value)
+            assert count == (len(json.dumps(value)) + 15) // 16
+            assert set(state.values) == {f"sessions-0-{i}" for i in range(count)}
+            assert ProgressStore(state).load_document("sessions-0", count) == value
 
 
 @pytest.mark.integration
@@ -863,18 +871,26 @@ def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
     assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
-@pytest.mark.unit
-def test_pool_give_back_restores_kept_tasks_and_drops_lost_ones() -> None:
-    value = Pool.empty()
-    pool = Pool(value, ReviewRule(0, 2, 0.2, 0.8, 0.0))
-    for name, benchmark in (("a", "b1"), ("b", "b1"), ("c", "b2")):
-        pool.add(name, benchmark)
-    taken = pool.take(2)
-    assert taken == ["a", "b"]
-    pool.give_back(taken, {"b"})
-    assert value["queue"] == ["a", "c"]
-    assert list(value["tasks"]) == ["a", "c"]
-    assert value["benchmarks"] == {"a": "b1", "c": "b2"}
+@pytest.mark.property
+def test_pool_retries_every_surviving_task_in_original_order() -> None:
+    tasks = {"a": "b1", "b": "b1", "c": "b2", "d": "b2"}
+    rule = ReviewRule(0, 2, 0.2, 0.8, 0.0)
+    for size in range(1, len(tasks) + 1):
+        batch = list(tasks)[:size]
+        for lost_count in range(size + 1):
+            for lost in combinations(batch, lost_count):
+                value = Pool.empty()
+                pool = Pool(value, rule)
+                for name, benchmark in tasks.items():
+                    pool.add(name, benchmark)
+                assert pool.take(size) == batch
+                pool.give_back(batch, lost)
+                kept = {k: v for k, v in tasks.items() if k not in lost}
+                assert value["queue"] == list(value["tasks"]) == list(kept)
+                assert value["benchmarks"] == kept
+                restored = Pool(json.loads(json.dumps(value)), rule)
+                assert restored.take(len(kept) + 1) == []
+                assert restored.take(len(kept)) == list(kept)
 
 
 @pytest.mark.integration

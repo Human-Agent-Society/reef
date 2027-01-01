@@ -11,10 +11,13 @@ import subprocess
 from collections.abc import Sequence
 from http import HTTPStatus
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.e2b_api import API_KEY as E2B_API_KEY
 from tests.support.e2b_api import CreateRun, FakeE2BApi
 from tests.support.e2b_api import serving as serving_e2b
@@ -36,10 +39,11 @@ from reef.execution.sandbox.task_environment import (
 )
 
 
-@pytest.mark.unit
-def test_only_a_harbor_task_environment_is_accepted() -> None:
+@pytest.mark.integration
+def test_only_a_harbor_task_environment_is_accepted(tmp_path: Path) -> None:
+    (tmp_path / "task.toml").write_text("")
     for name in ("docker", "e2b", "modal"):
-        assert checked_task_environment(name) == name
+        assert environment_config(checked_task_environment(name), tmp_path)["type"] == name
     for value in ("podman", "Docker", "", None, 3):
         with pytest.raises(ValueError, match=r"^the Harbor environment must be docker or e2b or modal, not "):
             checked_task_environment(value)
@@ -67,76 +71,65 @@ MODAL_CONFIG = {
 }
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("environment", "has_compose", "gpu_count", "config"),
-    [
-        ("modal", True, 0, {**MODAL_CONFIG, "kwargs": {"modal_vm_runtime": True, "sandbox_timeout_secs": 7200}}),
-        ("modal", False, 0, MODAL_CONFIG),
-        ("modal", True, 1, MODAL_CONFIG),
-        ("e2b", True, 0, E2B_CONFIG),
-    ],
-    ids=["modal-compose", "modal-dockerfile", "modal-compose-gpu", "e2b-compose"],
-)
-def test_only_a_modal_compose_task_with_no_gpu_runs_on_the_vm_runtime(
-    tmp_path: Path, environment: str, has_compose: bool, gpu_count: int, config: dict[str, object]
-) -> None:
-    (tmp_path / "environment").mkdir()
-    (tmp_path / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\n")
-    if has_compose:
-        (tmp_path / "environment" / "docker-compose.yaml").write_text("services:\n  main: {}\n")
-    (tmp_path / "task.toml").write_text(f'[environment]\ngpus = {gpu_count}\nnetwork_mode = "no-network"\n')
-    assert environment_config(environment, tmp_path) == config
+@pytest.mark.property
+def test_modal_vm_policy_follows_the_current_compose_and_gpu_requirements(tmp_path: Path) -> None:
+    directory = tmp_path / "environment"
+    directory.mkdir()
+    (directory / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    compose = directory / "docker-compose.yaml"
+    for gpus in range(4):
+        (tmp_path / "task.toml").write_text(f'[environment]\ngpus = {gpus}\nnetwork_mode = "no-network"\n')
+        assert environment_config("modal", tmp_path) == MODAL_CONFIG
+        compose.write_text("services:\n  main: {}\n")
+        expected = (
+            {**MODAL_CONFIG, "kwargs": {"modal_vm_runtime": True, "sandbox_timeout_secs": 7200}}
+            if gpus == 0
+            else MODAL_CONFIG
+        )
+        assert environment_config("modal", tmp_path) == expected
+        assert environment_config("e2b", tmp_path) == E2B_CONFIG
+        compose.unlink()
+        assert environment_config("modal", tmp_path) == MODAL_CONFIG
 
 
-#: The table of a task whose agent has 900 s.
-AGENT_900 = "[agent]\ntimeout_sec = 900\n"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("task_toml", "agent_limits", "lifetime_seconds"),
-    [
-        pytest.param("[agent]\ntimeout_sec = 28800.0\n", None, 600 + 28800 + 600 + 3600, id="task-agent-limit"),
-        pytest.param(
-            f"{AGENT_900}[verifier]\ntimeout_sec = 1200\n[environment]\nbuild_timeout_sec = 300\n",
-            None,
-            300 + 900 + 1200 + 3600,
-            id="task-all-limits",
-        ),
-        pytest.param("[agent]\ntimeout_sec = 86400\n", None, 86400, id="one-day-at-most"),
-        pytest.param("[verifier]\ntimeout_sec = 1200\n", None, None, id="task-no-agent-limit"),
-        pytest.param(AGENT_900, {"override_timeout_sec": 7200}, 600 + 7200 + 600 + 3600, id="longer"),
-        pytest.param("", {"override_timeout_sec": 7200}, 600 + 7200 + 600 + 3600, id="no-task-limit"),
-        pytest.param(AGENT_900, {"override_timeout_sec": 0}, 600 + 900 + 600 + 3600, id="zero"),
-        pytest.param(AGENT_900, {"override_timeout_sec": None}, 600 + 900 + 600 + 3600, id="none"),
-        pytest.param(AGENT_900, {"override_setup_timeout_sec": 1800}, 600 + 1800 + 900 + 600 + 3600, id="setup"),
-        pytest.param(AGENT_900, {"override_timeout_sec": float("inf")}, 86400, id="infinite"),
-        pytest.param(AGENT_900, {}, 600 + 900 + 600 + 3600, id="no-override"),
-        pytest.param("", {"override_setup_timeout_sec": 1800}, None, id="no-agent-limit"),
-        pytest.param("", {"override_timeout_sec": 0}, None, id="no-task-limit-zero"),
-        pytest.param("", {"override_timeout_sec": None}, None, id="no-task-limit-none"),
-        pytest.param(AGENT_900, {"override_timeout_sec": "7200"}, 600 + 7200 + 600 + 3600, id="numeric-string"),
-        pytest.param(
-            AGENT_900, {"override_setup_timeout_sec": "1800"}, 600 + 1800 + 900 + 600 + 3600, id="setup-numeric-string"
-        ),
-    ],
-)
-def test_a_cloud_sandbox_lives_for_the_time_limits_of_the_task_and_agent(
-    tmp_path: Path, task_toml: str, agent_limits: dict[str, object] | None, lifetime_seconds: int | None
-) -> None:
-    """Harbor's trial runs the agent for its ``override_timeout_sec``, or for the task's limit when that is None or
-    0, and sets it up for its ``override_setup_timeout_sec`` (Harbor 0.30.0, ``Trial._compute_agent_timeout_sec``
-    and ``Trial._compute_agent_setup_timeout_sec``)."""
-    (tmp_path / "task.toml").write_text(task_toml)
-    # Without an agent limit, a Modal sandbox gets two hours, and the config of an E2B sandbox names no lifetime.
-    lifetime = {} if lifetime_seconds is None else {"kwargs": {"sandbox_timeout_secs": lifetime_seconds}}
-    assert environment_config("modal", tmp_path, agent_limits) == {**MODAL_CONFIG, **lifetime}
-    assert environment_config("e2b", tmp_path, agent_limits) == {**E2B_CONFIG, **lifetime}
-    assert environment_config("docker", tmp_path, agent_limits) == {
-        "type": "docker",
-        "import_path": HARBOR_DOCKER_ENVIRONMENT,
-    }
+@pytest.mark.property
+@pytest.mark.parametrize("custom_limits", [False, True])
+@settings(max_examples=36, deadline=None)
+@given(st.sampled_from([None, 900, 28800.0]), st.one_of(st.none(), st.integers(0, 90000)), st.integers(0, 4000))
+@example(900, float("inf"), 0)
+@example(None, None, 1800)
+@example(28800.0, None, 0)
+@example(None, None, 0)
+@example(900, 0, 1800)
+@example(900, 81599, 0)
+@example(900, 81600, 0)
+@example(900, 81601, 0)
+def test_cloud_defaults_and_the_lifetime_cap_agree_for_numeric_and_text_overrides(
+    custom_limits, task, override, setup
+):
+    # Harbor's default build and verifier each take 600 seconds, and cleanup adds one hour.
+    build, verifier = (300, 1200) if custom_limits else (600, 600)
+    effective = override or task
+    lifetime = min(86400, 3600 + build + verifier + effective + setup) if effective else None
+    expected = {} if lifetime is None else {"kwargs": {"sandbox_timeout_secs": lifetime}}
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        config = f"[agent]\ntimeout_sec = {task}\n" if task else ""
+        if custom_limits:
+            config += f"[verifier]\ntimeout_sec = {verifier}\n[environment]\nbuild_timeout_sec = {build}\n"
+        (root / "task.toml").write_text(config)
+        limits = {"override_timeout_sec": override, "override_setup_timeout_sec": setup}
+        as_text = {key: str(value) if value else value for key, value in limits.items()}
+        for agent in (limits, as_text):
+            assert environment_config("modal", root, agent) == {**MODAL_CONFIG, **expected}
+            assert environment_config("e2b", root, agent) == {**E2B_CONFIG, **expected}
+            assert environment_config("docker", root, agent) == {
+                "type": "docker",
+                "import_path": HARBOR_DOCKER_ENVIRONMENT,
+            }
+        if not override and not setup:
+            for kind in ("modal", "e2b"):
+                assert environment_config(kind, root) == environment_config(kind, root, limits)
 
 
 def skip_retry_pause(environment: object, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -215,8 +208,10 @@ def test_harbors_job_accepts_each_environment_config_that_reef_makes(environment
             EnvironmentFactory.validate_options(EnvironmentConfig.model_validate(config))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_saved_e2b_trial_paths_still_load_in_harbor() -> None:
+    from harbor.environments.factory import EnvironmentFactory
+    from harbor.models.trial.config import EnvironmentConfig
     from harbor.utils.import_path import import_class
 
     from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment
@@ -225,7 +220,17 @@ def test_saved_e2b_trial_paths_still_load_in_harbor() -> None:
         "reef.execution.sandbox.e2b:E2BTrialEnvironment",
         "reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment",
     ):
-        assert import_class(path) is E2BTrialEnvironment
+        saved = EnvironmentConfig.model_validate(
+            {"type": "e2b", "import_path": path, "kwargs": {"builds_templates": False}}
+        )
+        restored = EnvironmentConfig.model_validate_json(saved.model_dump_json())
+        assert import_class(restored.import_path) is E2BTrialEnvironment
+        EnvironmentFactory.validate_options(restored)
+        EnvironmentFactory.validate_resource_policies(restored)
+        assert (
+            EnvironmentFactory.resource_capabilities(restored.type, restored.import_path)
+            == E2BTrialEnvironment.resource_capabilities()
+        )
 
 
 @pytest.mark.unit
@@ -546,35 +551,32 @@ def harbor_modal_environment(
     )
 
 
-@pytest.mark.unit
-def test_a_modal_trial_gets_reefs_class_on_harbors_modal_environment(tmp_path: Path) -> None:
+@pytest.mark.integration
+@pytest.mark.parametrize("offline", [False, True])
+def test_harbor_resolves_modal_network_policy_for_each_task_topology(tmp_path: Path, offline: bool) -> None:
     pytest.importorskip("modal")
     from harbor.environments.modal import ModalEnvironment
     from harbor.utils.import_path import import_class
 
     from reef.execution.sandbox.modal.trial import ModalTrialEnvironment
 
-    environment = harbor_modal_environment(tmp_path)
-    assert type(environment) is ModalTrialEnvironment and isinstance(environment, ModalEnvironment)
-    assert environment.type() == ModalEnvironment.type() == "modal"
-    # A trial config names the class by its module, and Harbor resolves that path.
-    assert import_class(HARBOR_MODAL_ENVIRONMENT) is ModalTrialEnvironment
-
-
-@pytest.mark.unit
-def test_a_standalone_acp_agent_can_switch_a_public_modal_sandbox_offline(tmp_path: Path) -> None:
-    pytest.importorskip("modal")
-    environment = harbor_modal_environment(tmp_path, offline_agent=True)
-    assert environment.capabilities.dynamic_network_policy
-    assert not environment.extra_docker_compose_paths
-
-
-@pytest.mark.unit
-def test_modal_services_require_network_namespace_isolation(tmp_path: Path) -> None:
-    pytest.importorskip("modal")
-    assert harbor_modal_environment(tmp_path / "cpu", services=True).capabilities.docker_compose
-    with pytest.raises(ValueError, match="VM network isolation"):
-        harbor_modal_environment(tmp_path / "gpu", services=True, gpus=1)
+    selected = import_class(HARBOR_MODAL_ENVIRONMENT)
+    assert selected is ModalTrialEnvironment
+    for services in (False, True):
+        for gpus in (0, 1):
+            root = tmp_path / f"services-{services}-gpu-{gpus}"
+            if services and gpus:
+                with pytest.raises(ValueError, match="VM network isolation"):
+                    harbor_modal_environment(root, offline_agent=offline, services=services, gpus=gpus)
+                continue
+            env = harbor_modal_environment(root, offline_agent=offline, services=services, gpus=gpus)
+            assert type(env) is selected and isinstance(env, ModalEnvironment)
+            assert env.type() == ModalEnvironment.type() == "modal"
+            assert bool(env.extra_docker_compose_paths) == services
+            if services:
+                assert env.capabilities.docker_compose
+            if offline:
+                assert env.capabilities.dynamic_network_policy
 
 
 def modal_errors() -> dict[str, Exception]:
@@ -753,7 +755,7 @@ def test_the_systemd_tmp_cleanup_wait_waits_only_for_a_systemd_that_answers(
     assert (asked.read_text().split() if asked.exists() else []) == questions
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_dockerfile_for_e2b_sets_the_modes_of_copy_chmod_with_chmod(tmp_path: Path) -> None:
     pytest.importorskip("dockerfile_parse")
     from reef.execution.sandbox.e2b.trial import dockerfile_with_copy_modes
@@ -790,6 +792,12 @@ def test_a_dockerfile_for_e2b_sets_the_modes_of_copy_chmod_with_chmod(tmp_path: 
     # A Dockerfile without --chmod is the same text.
     plain = "FROM ubuntu:24.04\n\nCOPY target/real /app/real\nUSER solver\n"
     assert dockerfile_with_copy_modes(plain, tmp_path) == plain
+    for count in range(1, 5):
+        copies = "".join(f"COPY --chmod=0500 target/real /app/file-{i}\n" for i in range(count))
+        rewritten = dockerfile_with_copy_modes(plain + copies, tmp_path)
+        assert rewritten.count("RUN chmod 0500") == count
+        assert rewritten.startswith(plain)
+        assert dockerfile_with_copy_modes(rewritten, tmp_path) == rewritten
 
 
 @pytest.mark.unit
@@ -832,58 +840,55 @@ def test_reefs_e2b_template_keeps_task_resources_and_the_modes_of_copy_chmod(
     ]
 
 
-@pytest.mark.unit
-def test_a_task_template_that_exists_is_not_built_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b import trial as reef_e2b
-
-    trial = harbor_e2b_environments(tmp_path)["reef"]
-    built: list[str] = []
-
-    async def exists(environment: reef_e2b.E2BTrialEnvironment) -> bool:
-        return True
-
-    async def create(environment: reef_e2b.E2BTrialEnvironment) -> None:
-        built.append(environment._template_name)
-
-    monkeypatch.setattr(reef_e2b.E2BTrialEnvironment, "_does_template_exist", exists)
-    monkeypatch.setattr(reef_e2b.E2BTrialEnvironment, "_create_template", create)
-    assert asyncio.run(reef_e2b.build_task_template(tmp_path / "task")) == trial._template_name
-    assert built == []
-
-
-class OtherE2BEnvironment:
-    """An environment class that a deployment names for its ``e2b`` trials."""
-
-
-@pytest.mark.unit
-def test_a_task_template_is_built_with_the_environment_class_of_the_deployment(
+@pytest.mark.integration
+def test_template_preparation_uses_the_configured_class_and_reuses_each_built_alias(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pytest.importorskip("e2b")
+    e2b = pytest.importorskip("e2b")
+    import sys
+
     from reef.execution.sandbox.e2b import trial as reef_e2b
 
-    classes: list[type] = []
+    write_separate_verifier_task(tmp_path)
+    checked = []
+    built = []
 
-    async def build(environment_class: type, task_path: Path) -> str:
-        classes.append(environment_class)
-        return "alias"
+    class OtherE2BEnvironment(reef_e2b.E2BTrialEnvironment):
+        def template_alias_suffix(self) -> str:
+            return "-custom"
 
-    monkeypatch.setattr(reef_e2b, "build_task_templates", build)
+    async def alias_exists(alias: str, **options: object) -> bool:
+        checked.append(alias)
+        return alias in built
+
+    async def build(**options: object) -> None:
+        built.append(str(options["alias"]))
+
+    monkeypatch.setattr(e2b.AsyncTemplate, "alias_exists", staticmethod(alias_exists))
+    monkeypatch.setattr(e2b.AsyncTemplate, "build", staticmethod(build))
+
+    monkeypatch.setattr(sys.modules[__name__], "OtherE2BEnvironment", OtherE2BEnvironment, raising=False)
     monkeypatch.setenv("REEF_E2B_TRIAL_ENVIRONMENT", f"{__name__}:OtherE2BEnvironment")
-    assert asyncio.run(reef_e2b.build_task_template(tmp_path / "task")) == "alias"
-    assert [environment_class.__name__ for environment_class in classes] == ["OtherE2BEnvironment"]
+    first = asyncio.run(reef_e2b.build_task_template(tmp_path / "task"))
+    assert len(set(built)) == len(built) == 2 and built[0] == first
+    assert all(alias.endswith("-custom") for alias in built)
+    assert asyncio.run(reef_e2b.build_task_template(tmp_path / "task")) == first
+    assert checked == built * 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_only_an_e2b_trial_can_be_told_to_build_no_template(tmp_path: Path) -> None:
     task_path = tmp_path / "task"
     task_path.mkdir()
     (task_path / "task.toml").write_text(E2B_TASK_TOML)
     assert "builds_templates" not in environment_config("e2b", task_path).get("kwargs", {})
     assert environment_config("e2b", task_path, builds_templates=False)["kwargs"]["builds_templates"] is False
-    with pytest.raises(ValueError, match="only an e2b trial can refuse to build its templates"):
-        environment_config("docker", task_path, builds_templates=False)
+    for provider in ("docker", "modal"):
+        before = environment_config(provider, task_path)
+        with pytest.raises(ValueError, match="only an e2b trial can refuse to build its templates"):
+            environment_config(provider, task_path, builds_templates=False)
+        assert environment_config(provider, task_path, builds_templates=True) == before
+    assert (task_path / "task.toml").read_text() == E2B_TASK_TOML
 
 
 class SandboxCreatedError(Exception):
@@ -1153,47 +1158,35 @@ def test_an_e2b_trial_rebuilds_and_starts_with_updated_memory_cpus_and_image(
     assert built[started[1]] == updated
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("copy_chmod", [False, True], ids=["plain", "copy-modes"])
-@pytest.mark.parametrize("change", [{"memory_mb": 8192}, {"cpus": 4}], ids=["memory", "cpus"])
-def test_dockerfile_only_e2b_alias_tracks_resources_and_preserves_copy_modes(
-    tmp_path: Path, copy_chmod: bool, change: dict[str, int]
+def test_template_aliases_partition_resources_but_ignore_numeric_representation(
+    tmp_path: Path, copy_chmod: bool
 ) -> None:
     pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b.trial import COPY_MODES_TEMPLATE_SUFFIX
+    from reef.execution.sandbox.e2b.trial import COPY_MODES_TEMPLATE_SUFFIX, template_spec_hash
 
     dockerfile = "FROM python:3.12-slim\nWORKDIR /app\n"
     if copy_chmod:
         dockerfile += "COPY --chmod=0500 tool /opt/tool\n"
     harbor_e2b_environments(tmp_path, dockerfile=dockerfile)
-    task_path = tmp_path / "task"
-
-    first_env = create_e2b_trial_environment(task_path, tmp_path / "trial-0")
-    write_e2b_task_toml(
-        task_path,
-        cpus=change.get("cpus", 2),
-        memory_mb=change.get("memory_mb", 4096),
-    )
-    second_env = create_e2b_trial_environment(task_path, tmp_path / "trial-1")
-
-    assert first_env._template_name != second_env._template_name
-    for alias in (first_env._template_name, second_env._template_name):
-        assert re.fullmatch(r"[A-Za-z0-9_-]+", alias)
-        assert alias.endswith(COPY_MODES_TEMPLATE_SUFFIX) is copy_chmod
-
-
-@pytest.mark.unit
-def test_equivalent_cpu_specs_and_empty_image_share_one_e2b_template_alias(tmp_path: Path) -> None:
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b.trial import template_spec_hash
-
-    assert template_spec_hash("env-id", None, 2, 4096) == template_spec_hash("env-id", "", 2.0, 4096)
-    harbor_e2b_environments(tmp_path)
-    task_path = tmp_path / "task"
-    int_env = create_e2b_trial_environment(task_path, tmp_path / "trial-int")
-    write_e2b_task_toml(task_path, cpus=2.0, memory_mb=4096)
-    float_env = create_e2b_trial_environment(task_path, tmp_path / "trial-float")
-    assert int_env._template_name == float_env._template_name
+    task = tmp_path / "task"
+    aliases = set()
+    for cores in (1, 2, 4):
+        for memory in (1024, 4096, 8192):
+            assert template_spec_hash("env-id", None, cores, memory) == template_spec_hash(
+                "env-id", "", float(cores), memory
+            )
+            pair = []
+            for cpus in (cores, float(cores)):
+                write_e2b_task_toml(task, cpus=cpus, memory_mb=memory)
+                environment = create_e2b_trial_environment(task, tmp_path / f"trial-{cpus}-{memory}")
+                pair.append(environment._template_name)
+            alias, equivalent = pair
+            assert alias == equivalent and alias not in aliases
+            assert re.fullmatch(r"[A-Za-z0-9_-]+", alias)
+            assert alias.endswith(COPY_MODES_TEMPLATE_SUFFIX) is copy_chmod
+            aliases.add(alias)
 
 
 @pytest.mark.unit

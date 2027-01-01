@@ -10,9 +10,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from functools import partial
+from itertools import count, product
 
 import pytest
 import sqlalchemy
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.polling import wait_until
 from tests.support.serving import serve_payload, take_inference_owner
 
@@ -149,50 +152,8 @@ def test_a_sqlite_read_transaction_keeps_one_snapshot_while_another_process_comm
         assert SQLWorkQueue(reading).read("jobs", "j2") is not None
 
 
-@pytest.mark.unit
-def test_prefix_state_counts_include_only_the_requested_items_and_top_level_boolean_marker(open_coordination):
-    queue = open_coordination().queue
-    for item_id, scenario, kind in (
-        ("e:1", "s", "rollout"),
-        ("e:2", "s", "rollout"),
-        ("e:3", "s", "rollout"),
-        ("e:4", "other", "rollout"),
-        ("e:5", "s", "template"),
-        ("other:1", "s", "rollout"),
-    ):
-        queue.append(NewWork("q", item_id, scenario, kind, {}))
-    queue.take("q", "worker", ["rollout"])
-    queue.finish("q", "e:1", "worker", {})
-    queue.write_metadata("q", "e:1", "waits", True)
-    queue.write_metadata("q", "e:2", "nested", {"waits": True})
-    queue.write_metadata("q", "e:3", "waits", 1)
-
-    assert queue.prefix_state_counts("q", scenario="s", kind="rollout", id_prefix="e:", marker="waits") == {
-        "finished": (1, "e:1", True),
-        "queued": (2, "e:3", False),
-    }
-
-
-def test_prefix_state_counts_rejects_invalid_arguments():
-    valid = {"queue": "q", "scenario": "s", "kind": "rollout", "id_prefix": "e:", "marker": "waits"}
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database)
-        for field, value in (
-            ("queue", ""),
-            ("scenario", None),
-            ("kind", None),
-            ("id_prefix", ""),
-            ("id_prefix", None),
-            ("marker", 1),
-        ):
-            with pytest.raises(ValueError, match=field):
-                queue.prefix_state_counts(**{**valid, field: value})
-            with pytest.raises(ValueError, match=field):
-                WorkQueue.prefix_state_counts(queue, **{**valid, field: value})
-
-
-@pytest.mark.unit
-def test_prefix_changes_count_the_requested_items_and_give_those_that_changed_since(open_coordination):
+@pytest.mark.integration
+def test_prefix_changes_update_the_same_items_as_state_counts(open_coordination):
     queue = open_coordination().queue
     for item_id, scenario, kind in (
         ("e:1", "s", "rollout"),
@@ -203,54 +164,93 @@ def test_prefix_changes_count_the_requested_items_and_give_those_that_changed_si
         ("other:1", "s", "rollout"),
     ):
         queue.append(NewWork("q", item_id, scenario, kind, {"input": item_id}))
+    queue.write_metadata("q", "e:2", "nested", {"waits": True})
     asked = {"scenario": "s", "kind": "rollout", "id_prefix": "e:"}
-    for read in (queue.prefix_changes, lambda *args, **kwargs: WorkQueue.prefix_changes(queue, *args, **kwargs)):
-        first = read("q", 0, **asked)
+    for reader in (SQLWorkQueue, WorkQueue):
+        first = reader.prefix_changes(queue, "q", 0, **asked)
         assert (first.count, [item.id for item in first.items]) == (3, ["e:1", "e:2", "e:3"])
         assert all(item.payload == {} for item in first.items)
         assert first.sequence == max(item.changed_sequence for item in first.items)
-    seen = max(item.changed_sequence for item in queue.items("q"))
+        assert reader.prefix_state_counts(queue, "q", **asked, marker="waits") == {"queued": (3, "e:3", False)}
+
+    # Changes outside the selected scenario, kind or prefix do not advance this cursor.
+    for key in ("e:4", "e:5", "other:1"):
+        queue.write_metadata("q", key, "waits", True)
+    seen = first.sequence
     assert queue.prefix_changes("q", seen, **asked) == PrefixChanges(3, (), seen)
-    # A change of another scenario, kind or prefix is no change of these items.
-    queue.write_metadata("q", "e:4", "note", 1)
-    queue.write_metadata("q", "other:1", "note", 1)
-    queue.write_metadata("q", "e:3", "note", 1)
-    queue.write_metadata("q", "e:1", "note", 1)
-    for read in (queue.prefix_changes, lambda *args, **kwargs: WorkQueue.prefix_changes(queue, *args, **kwargs)):
-        later = read("q", seen, **asked)
+    # Update in reverse order. Only the top-level boolean marker counts.
+    queue.write_metadata("q", "e:3", "waits", 1)
+    queue.take("q", "worker", ["rollout"])
+    finished = queue.finish("q", "e:1", "worker", {})
+    queue.write_metadata("q", "e:1", "waits", True)
+    for reader in (SQLWorkQueue, WorkQueue):
+        later = reader.prefix_changes(queue, "q", seen, **asked)
         assert (later.count, [item.id for item in later.items]) == (3, ["e:1", "e:3"])
-        assert all(item.metadata == {"note": 1} and item.changed_sequence > seen for item in later.items)
+        assert later.items[0].metadata == {**finished.metadata, "waits": True}
+        assert later.items[1].metadata == {"waits": 1}
+        assert all(item.payload == {} and item.changed_sequence > seen for item in later.items)
         assert later.sequence == max(item.changed_sequence for item in later.items)
+        cached = {item.id: item for item in (*first.items, *later.items)}
+        assert tuple(cached.values()) == queue.items("q", **asked, payload=False)
+        assert reader.prefix_state_counts(queue, "q", **asked, marker="waits") == {
+            "finished": (1, "e:1", True),
+            "queued": (2, "e:3", False),
+        }
 
 
-def test_prefix_changes_rejects_invalid_arguments():
-    valid = {"queue": "q", "after_sequence": 0, "scenario": "s", "kind": "rollout", "id_prefix": "e:"}
+@settings(max_examples=16, deadline=None)
+@given(
+    st.text(" \t\n\u2002", min_size=1, max_size=5),
+    st.one_of(st.none(), st.integers(), st.binary(max_size=8)),
+    st.one_of(st.booleans(), st.integers(max_value=-1), st.floats(), st.none()),
+)
+@example(" ", None, -1)
+@example("\t", 1, True)
+def test_prefix_queries_validate_each_field_but_allow_literal_spaces_in_a_prefix(space, invalid, cursor):
+    prefix = "run" + space
+    item_id = prefix + "1"
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = SQLWorkQueue(database)
-        for field, value in (
-            ("queue", ""),
-            ("after_sequence", -1),
-            ("after_sequence", True),
-            ("scenario", None),
-            ("kind", None),
-            ("id_prefix", ""),
-        ):
-            with pytest.raises(ValueError, match=field):
-                queue.prefix_changes(**{**valid, field: value})
-            with pytest.raises(ValueError, match=field):
-                WorkQueue.prefix_changes(queue, **{**valid, field: value})
+        queue.append(NewWork("q", item_id, "s", "job"))
+        queue.append(NewWork("q", "run2", "s", "job"))
+        with pytest.raises(ValueError, match="id"):
+            queue.append(NewWork("q", space + "bad-id" + space, "s", "job"))
+
+        fields = {"queue": "q", "scenario": "s", "kind": "job", "id_prefix": prefix}
+        for reader in (SQLWorkQueue, WorkQueue):
+            assert reader.prefix_state_counts(queue, **fields, marker="waits") == {"queued": (1, item_id, False)}
+            changed = reader.prefix_changes(queue, **fields, after_sequence=0)
+            assert [item.id for item in changed.items] == [item_id]
+            for field, value in product(fields, ("", invalid, space + "bad", "bad" + space)):
+                if field == "id_prefix" and isinstance(value, str) and value:
+                    continue
+                bad = {**fields, field: value}
+                with pytest.raises(ValueError, match=field):
+                    reader.prefix_state_counts(queue, **bad, marker="waits")
+                with pytest.raises(ValueError, match=field):
+                    reader.prefix_changes(queue, **bad, after_sequence=0)
+            with pytest.raises(ValueError, match="marker"):
+                reader.prefix_state_counts(queue, **fields, marker=invalid)
+            with pytest.raises(ValueError, match="after_sequence"):
+                reader.prefix_changes(queue, **fields, after_sequence=cursor)
 
 
-def test_bulk_reads_preserve_id_order_and_duplicates_and_skip_missing_items(open_coordination):
+@pytest.mark.integration
+def test_bulk_reads_preserve_order_and_duplicates_and_skip_missing_items(open_coordination):
     queue = open_coordination().queue
-    first = queue.append(job("a"))
-    second = queue.append(job("b"))
-    queue.append(NewWork("other", "missing", "s", "task", {}))
-    item_ids = ["b", "missing", "a", "b"]
+    first = queue.append(NewWork("jobs", "a", "s", "rollout", {"tree": {"files": {"a.md": "x" * 1000}}}))
+    second = queue.append(NewWork("jobs", "b", "s", "rollout", {"task_index": 4}))
+    queue.append(NewWork("other", "missing", "s", "rollout", {}))
 
-    assert queue.read_items("jobs", item_ids) == (second, first, second)
-    assert WorkQueue.read_items(queue, "jobs", item_ids) == (second, first, second)
-    assert queue.read_items("jobs", []) == ()
+    for payload in (True, False):
+        stored = {item.id: item if payload else dataclasses.replace(item, payload={}) for item in (first, second)}
+        assert queue.items("jobs", payload=payload) == tuple(stored.values())
+        assert queue.items("jobs", id_prefix="b", payload=payload) == (stored["b"],)
+        for ids in ([], ["missing"], ["b", "missing", "a", "b"], ["a", "a", "b"]):
+            expected = tuple(stored[key] for key in ids if key in stored)
+            assert queue.read_items("jobs", ids, payload=payload) == expected
+            assert WorkQueue.read_items(queue, "jobs", ids, payload=payload) == expected
+    assert queue.read_items("jobs", ["b", "a"]) == (second, first)
 
 
 def test_the_items_of_an_id_prefix_are_the_items_whose_id_starts_with_it(open_coordination):
@@ -306,22 +306,6 @@ def test_item_pages_resume_by_creation_sequence_with_filters_and_without_payload
         queue.items("jobs", after_sequence=-1)
     with pytest.raises(ValueError, match="limit"):
         queue.items("jobs", limit=0)
-
-
-@pytest.mark.unit
-def test_a_read_without_payload_gives_items_with_an_empty_payload(open_coordination):
-    queue = open_coordination().queue
-    first = queue.append(NewWork("jobs", "rollout:e1:0", "s", "rollout", {"tree": {"files": {"a.md": "x" * 1000}}}))
-    second = queue.append(NewWork("jobs", "rollout:e1:1", "s", "rollout", {"task_index": 4}))
-    # Only the payload differs from the stored items.
-    empty = (dataclasses.replace(first, payload={}), dataclasses.replace(second, payload={}))
-
-    assert queue.items("jobs", id_prefix="rollout:e1:", payload=False) == empty
-    assert queue.items("jobs", id_prefix="rollout:e1:") == (first, second)
-    ids = ["rollout:e1:1", "missing", "rollout:e1:0"]
-    assert queue.read_items("jobs", ids, payload=False) == empty[::-1]
-    assert WorkQueue.read_items(queue, "jobs", ids, payload=False) == empty[::-1]
-    assert queue.read_items("jobs", ids) == (second, first)
 
 
 def job(
@@ -534,13 +518,23 @@ def test_a_worker_takes_the_oldest_item_it_accepts_and_finishes_it_under_its_lea
     assert done.worker_id is None and done.progress == ({"step": 1},)
 
 
-@pytest.mark.unit
-def test_adding_is_idempotent_by_id_and_rejects_a_different_payload(open_coordination):
+@pytest.mark.integration
+def test_idempotent_replays_preserve_the_current_claim_and_terminal_result(open_coordination):
     queue = open_coordination().queue
-    first = queue.append(job("a"))
-    assert queue.append(job("a")) == first
-    with pytest.raises(WorkConflictError):
-        queue.append(NewWork("jobs", "a", "s", "training_job:tinker", {"input": "other"}))
+    work = job("a")
+
+    def check_replay(current):
+        assert queue.append(work) == current
+        with pytest.raises(WorkConflictError):
+            queue.append(dataclasses.replace(work, payload={"input": "other"}))
+        assert queue.read("jobs", "a") == current
+
+    check_replay(queue.append(work))
+    claim = queue.take("jobs", "w", [work.kind])
+    check_replay(claim)
+    finished = queue.finish("jobs", work.id, "w", {"value": 1}, claim=claim)
+    check_replay(finished)
+    assert queue.take("jobs", "w", [work.kind]) is None
 
 
 @pytest.mark.unit
@@ -786,32 +780,20 @@ def test_a_new_attempt_with_the_same_worker_id_fences_checkpoint_writes(open_coo
     assert saved.progress == ({"content": "new"},)
 
 
-@pytest.mark.unit
-def test_a_retryable_failure_requeues_until_the_attempts_run_out(open_coordination):
-    queue = open_coordination(max_attempts={"jobs": 2}).queue
-    queue.append(job("a"), now=0)
-    queue.take("jobs", "w", ["training_job:tinker"], now=0)
-    retried = queue.fail("jobs", "a", "w", "transient", retryable=True, now=1)
-    assert retried.state == "queued" and retried.error == "transient"
-    queue.take("jobs", "w", ["training_job:tinker"], now=2)
-    assert queue.fail("jobs", "a", "w", "transient", retryable=True, now=3).state == "failed"
-
-
-@pytest.mark.unit
-def test_sqlite_repeated_requests_use_the_partial_index_of_active_serial_keys():
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database, max_attempts={"data": 3})
-        plans = []
-
-        @sqlalchemy.event.listens_for(database.engine, "before_cursor_execute")
-        def explain(connection, cursor, statement, parameters, context, executemany):
-            if statement.startswith("SELECT") and "work_item.serial_key =" in statement:
-                plan = cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
-                plans.append(" ".join(row[-1] for row in plan))
-
-        item = queue.request("data", "s", "record_copy", "record_copy:s", {}, now=0)
-        assert queue.request("data", "s", "record_copy", "record_copy:s", {}, now=1).id == item.id
-        assert plans and all("work_item_active_by_serial" in plan for plan in plans)
+@pytest.mark.integration
+def test_retryable_failures_requeue_exactly_until_each_attempt_limit(open_coordination):
+    for limit in (1, 2, 4):
+        queue = open_coordination(max_attempts={"jobs": limit}).queue
+        work = job(f"job-{limit}")
+        queue.append(work, now=0)
+        for attempt in range(1, limit + 1):
+            worker = f"w-{attempt}"
+            claim = queue.take("jobs", worker, [work.kind], now=2 * attempt)
+            assert claim.id == work.id and claim.attempt_count == attempt
+            result = queue.fail("jobs", work.id, worker, "transient", retryable=True, now=2 * attempt + 1)
+            assert result.state == ("failed" if attempt == limit else "queued")
+            assert result.error == "transient"
+        assert queue.take("jobs", "late", [work.kind], now=1000) is None
 
 
 @pytest.mark.unit
@@ -835,18 +817,37 @@ def test_a_request_reuses_the_queued_item_of_its_key_and_ended_items_go_after_th
     assert third.id not in (first.id, second.id)
 
 
-@pytest.mark.unit
-def test_a_request_makes_the_queued_item_of_its_key_available_no_later_than_it_asks(open_coordination):
+@pytest.mark.integration
+def test_repeated_requests_only_write_to_advance_the_deadline(open_coordination, monkeypatch):
     queue = open_coordination().queue
-    later = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=60, now=0)
+    request = partial(queue.request, "data", "s", "record_copy", "record_copy:s", {})
     queue.append(NewWork("data", "pass-2", "s", "record_copy", {}, available_at=60), now=0)
-    assert later.available_at == 60
+    plans = []
+    if isinstance(queue.database, SQLiteCoordinationDatabase):
+
+        @sqlalchemy.event.listens_for(queue.database.engine, "before_cursor_execute")
+        def explain(connection, cursor, statement, parameters, context, executemany):
+            if statement.startswith("SELECT") and "work_item.serial_key =" in statement:
+                plan = cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+                plans.append(" ".join(row[-1] for row in plan))
+
+    first = request(available_at=60, now=0)
+    assert first.available_at == 60
     assert queue.take("data", "w", ["record_copy"], now=1) is None
-    # A request for a later time leaves it; a request for now moves it to now.
-    assert queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=90, now=1) == later
-    moved = queue.request("data", "s", "record_copy", "record_copy:s", {}, now=2)
-    assert (moved.id, moved.available_at) == (later.id, 2)
-    assert queue.take("data", "w", ["record_copy"], now=2).id == later.id
+
+    def forbid_write(*args, **kwargs):
+        raise AssertionError("a queued item already covers the requested time")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue.database, "write", forbid_write)
+        assert request(available_at=90, now=1) == request(available_at=60, now=1) == first
+    earlier = request(available_at=5, now=2)
+    assert (earlier.id, earlier.available_at) == (first.id, 5)
+    moved = request(now=3)
+    assert (moved.id, moved.available_at) == (first.id, 3)
+    if isinstance(queue.database, SQLiteCoordinationDatabase):
+        assert plans and all("work_item_active_by_serial" in plan for plan in plans)
+    assert queue.take("data", "w", ["record_copy"], now=3).id == first.id
     assert queue.take("data", "w", ["record_copy"], now=59) is None
     assert queue.take("data", "w", ["record_copy"], now=60).id == "pass-2"
 
@@ -879,51 +880,74 @@ def warnings_of(caplog) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("error", "attempts", "state"),
-    [
-        (ItemFailedError("bad input"), 2, "failed"),
-        (ValueError("bad input"), 2, "failed"),
-        (PluginConfigError("bad plugin config"), 2, "failed"),
-        (RuntimeConfigError("bad runtime config"), 2, "queued"),
-        (RuntimeError("engine down"), 2, "queued"),
-        (RuntimeError("engine down"), 1, "failed"),
-        (WorkerStoppedError(), 1, "queued"),
-    ],
+# Include malformed UTF-8 decoded with surrogateescape, as well as ordinary Unicode and embedded NUL.
+FAILURE_MESSAGES = st.text(
+    st.one_of(st.characters(), st.sampled_from("\x00 \r\n\t"), st.integers(0xD800, 0xDFFF).map(chr)), max_size=64
 )
-def test_a_worker_logs_one_warning_for_each_item_that_fails_for_good(caplog, error, attempts, state):
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database, max_attempts={"jobs": attempts})
-        queue.append(job("a"))
-        with caplog.at_level(logging.WARNING, logger="reef.execution.workers"):
-            assert FailingWorker(queue, error).run_once()
-        item = queue.read("jobs", "a")
-        assert item.state == state
-        assert warnings_of(caplog) == (
-            [f"work item jobs/a of scenario s failed: {item.error}"] if state == "failed" else []
-        )
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("error", "stored"),
-    [
-        (
-            RuntimeError("modal run failed:\n  the export failed\n"),
-            "RuntimeError: modal run failed:\n  the export failed",
-        ),
-        (RuntimeError(), "RuntimeError:"),
-        (ItemFailedError(" "), "the work item failed"),
-    ],
-)
-def test_a_worker_stores_an_error_message_with_surrounding_spaces(error, stored):
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database, max_attempts={"jobs": 1})
-        queue.append(job("a"))
-        assert FailingWorker(queue, error).run_once()
-        item = queue.read("jobs", "a")
-        assert (item.state, item.error) == ("failed", stored)
+def stored_message(message: str, default: str = "no message") -> str:
+    """An independent character-by-character oracle for the error column."""
+
+    def escaped(char: str) -> str:
+        if char == "\x00":
+            return r"\x00"
+        if "\ud800" <= char <= "\udfff":
+            return f"\\u{ord(char):04x}"
+        return char
+
+    return "".join(escaped(char) for char in message.strip()) or default
+
+
+@pytest.mark.integration
+def test_a_worker_warns_once_with_the_persisted_failure_after_its_last_attempt(caplog, monkeypatch):
+    # Keep the raw exception trace in this process. The xdist report channel can only carry UTF-8.
+    monkeypatch.setattr(workers.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(workers.logger, "propagate", False)
+
+    @settings(max_examples=12, deadline=None)
+    @given(
+        st.sampled_from([ItemFailedError, ValueError, PluginConfigError, RuntimeConfigError, RuntimeError]),
+        FAILURE_MESSAGES,
+        st.integers(1, 4),
+    )
+    @example(ItemFailedError, " ", 2)
+    @example(ItemFailedError, "bad\x00record\udfff", 1)
+    @example(ValueError, "bad input", 2)
+    @example(PluginConfigError, "bad plugin config", 2)
+    @example(RuntimeConfigError, "bad runtime config", 2)
+    @example(RuntimeError, "modal run failed:\n  the export failed\n", 2)
+    @example(RuntimeError, "", 1)
+    @example(RuntimeError, "retry\udb6d", 2)
+    def check(error_type, message, limit):
+        caplog.clear()
+        terminal_attempt = limit if error_type in (RuntimeError, RuntimeConfigError) else 1
+        text = message if error_type is ItemFailedError else f"{error_type.__name__}: {message}"
+        expected = stored_message(text, default="the work item failed")
+        with closing(SQLiteCoordinationDatabase(None)) as database:
+            queue = SQLWorkQueue(database, max_attempts={"jobs": limit})
+            queue.append(job("a"))
+            # A stop hands the item to another worker without spending even the last attempt.
+            assert FailingWorker(queue, WorkerStoppedError(), "stopping").run_once()
+            assert queue.read("jobs", "a").state == "queued"
+            assert warnings_of(caplog) == []
+            for attempt in range(1, terminal_attempt + 1):
+                worker = FailingWorker(queue, error_type(message))
+                assert worker.run_once()
+                item = queue.read("jobs", "a")
+                assert item.error == expected and item.worker_id is None
+                assert item.attempt_count - item.stopped_attempt_count == attempt
+                if attempt < terminal_attempt:
+                    assert item.state == "queued" and warnings_of(caplog) == []
+            assert item.state == "failed"
+            assert not worker.run_once()
+            assert warnings_of(caplog) == [f"work item jobs/a of scenario s failed: {expected}"]
+            errors = [record.exc_info[1] for record in caplog.records if record.levelno == logging.ERROR]
+            assert len(errors) == (0 if error_type is ItemFailedError else terminal_attempt)
+            assert all(type(error) is error_type and str(error) == message for error in errors)
+
+    with caplog.at_level(logging.WARNING, logger=workers.__name__):
+        check()
 
 
 @pytest.mark.unit
@@ -962,22 +986,28 @@ class WaitingWorker(QueueWorker):
                 self.running.discard(item.id)
 
 
-@pytest.mark.unit
-def test_a_worker_runs_at_most_its_slots_of_items_at_once(tmp_path):
+@pytest.mark.integration
+@pytest.mark.parametrize("slots", [1, 2, 3, 5])
+def test_only_valid_slot_counts_start_workers_and_bound_the_number_of_in_flight_jobs(tmp_path, slots):
     with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
         queue = SQLWorkQueue(database, lease_seconds=10)
-        for item_id in "abcde":
+        ids = "abcde"
+        for item_id in ids:
             queue.append(job(item_id, serial_key=None))
-        worker = WaitingWorker(queue, slots=3)
+        for invalid in (0, True, 1.5, -slots):
+            with pytest.raises(ValueError, match="slots"):
+                WaitingWorker(queue, slots=invalid)
+        assert all(queue.read("jobs", key).state == "queued" for key in ids)
+        worker = WaitingWorker(queue, slots=slots)
         worker.start()
         try:
-            wait_until(lambda: len(worker.running) == 3)
-            assert [queue.read("jobs", item_id).state for item_id in "de"] == ["queued", "queued"]
+            wait_until(lambda: len(worker.running) == slots)
+            assert all(queue.read("jobs", key).state == "queued" for key in ids[slots:])
             worker.release.set()
-            wait_until(lambda: all(queue.read("jobs", item_id).state == "finished" for item_id in "abcde"))
+            wait_until(lambda: all(queue.read("jobs", key).state == "finished" for key in ids))
         finally:
             worker.stop()
-        assert worker.most_running == 3
+        assert worker.most_running == slots
 
 
 @pytest.mark.unit
@@ -996,41 +1026,34 @@ def test_a_stopped_worker_returns_every_item_in_progress_to_the_queue(tmp_path):
         assert [queue.read("jobs", item_id).state for item_id in "ab"] == ["queued", "queued"]
 
 
-@pytest.mark.unit
-def test_a_worker_gives_an_item_without_capacity_back_and_waits_longer_each_time(monkeypatch):
-    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={"jobs": 3})
-    # The test sets the clock that the queue reads too.
-    queue.append(job("a"), now=0)
-    worker = FailingWorker(queue, ItemDeferredError("waiting for sandbox capacity"))
-    clock = {"wall": 1000.0}
-    monkeypatch.setattr(workers.time, "time", lambda: clock["wall"])
-    # The wait doubles up to ``max_deferral_seconds``, and the item never fails for want of capacity.
-    for delay_seconds in (30, 60, 120, 240, 480, 600, 600):
-        assert worker.run_once()
-        item = queue.read("jobs", "a")
-        assert (item.state, item.error) == ("queued", "waiting for sandbox capacity")
-        assert item.available_at == clock["wall"] + delay_seconds
-        # No worker takes the item while it waits.
-        assert not worker.run_once()
-        clock["wall"] += delay_seconds
-    # The give-backs did not use the item's attempts.
-    assert (item.attempt_count, item.stopped_attempt_count, item.deferred_attempt_count) == (7, 7, 7)
-    assert queue.has_attempts_left(item)
-
-
-@pytest.mark.unit
-def test_a_capacity_refusal_whose_message_ends_with_a_newline_still_gives_the_item_back():
-    # AgentENV's 503 answer ends with a newline, and the refusal's message carries it: the give-back must not raise,
-    # or the item stays held until its lease expires and uses an attempt.
+@pytest.mark.integration
+def test_capacity_backoff_survives_worker_replacement_without_spending_an_attempt(monkeypatch):
+    # AgentENV's 503 ends with a newline. The cleaned reason must survive every handoff.
+    refusal = 'waiting for sandbox capacity: AgentENV refused a sandbox (HTTP 503): {"code":503}\n'
+    now = 1000.0
+    monkeypatch.setattr(workers.time, "time", lambda: now)
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = SQLWorkQueue(database, max_attempts={"jobs": 1})
         queue.append(job("a"))
-        refusal = 'waiting for sandbox capacity: AgentENV refused a sandbox (HTTP 503): {"code":503}\n'
-        assert FailingWorker(queue, ItemDeferredError(refusal)).run_once()
-        item = queue.read("jobs", "a")
-        assert (item.state, item.error) == ("queued", refusal.strip())
-        assert (item.worker_id, item.deferred_attempt_count) == (None, 1)
-        assert queue.has_attempts_left(item)
+        stops = 0
+        for count_refused, delay in enumerate((30, 60, 120, 240, 480, 600, 600), 1):
+            if count_refused == 2:
+                # An unrelated stop is a give-back, but must not advance the capacity backoff.
+                queue.take("jobs", "stopping", ["training_job:tinker"])
+                queue.give_back("jobs", "a", "stopping")
+                stops += 1
+            worker = FailingWorker(queue, ItemDeferredError(refusal), worker_id=f"w{count_refused}")
+            assert worker.run_once()
+            item = queue.read("jobs", "a")
+            assert (item.state, item.worker_id, item.error) == ("queued", None, refusal.strip())
+            assert item.available_at == now + delay
+            assert item.attempt_count == item.stopped_attempt_count == count_refused + stops
+            assert item.deferred_attempt_count == count_refused and queue.has_attempts_left(item)
+            assert not worker.run_once()
+            now += delay
+        # Even on a one-attempt queue, the item can still finish when a sandbox becomes available.
+        assert CapacityWorker(queue, frozenset()).run_once()
+        assert queue.read("jobs", "a").state == "finished"
 
 
 @pytest.mark.unit
@@ -1078,32 +1101,6 @@ def test_a_worker_runs_other_items_while_an_item_without_capacity_waits():
         assert not worker.run_once()
         queue.append(job("newer", serial_key=None))
         assert queue.take("jobs", "w", ["training_job:tinker"], now=waiting.available_at).id == "large"
-
-
-@pytest.mark.unit
-def test_the_wait_for_capacity_of_an_item_grows_across_workers_and_restarts(monkeypatch):
-    clock = {"wall": 1000.0}
-    monkeypatch.setattr(workers.time, "time", lambda: clock["wall"])
-    refused = ItemDeferredError("waiting for sandbox capacity")
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database)
-        queue.append(job("a"))
-        assert FailingWorker(queue, refused, worker_id="w1").run_once()
-        clock["wall"] += 30
-        # A worker that stops between the two refusals gives the item back, which counts as no refusal.
-        queue.take("jobs", "stopping", ["training_job:tinker"])
-        queue.give_back("jobs", "a", "stopping")
-        assert FailingWorker(queue, refused, worker_id="w2").run_once()
-        item = queue.read("jobs", "a")
-        assert item.available_at == clock["wall"] + 60
-        assert (item.attempt_count, item.stopped_attempt_count, item.deferred_attempt_count) == (3, 3, 2)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("slots", [0, True, 1.5])
-def test_a_worker_needs_a_positive_integer_of_slots(slots):
-    with closing(SQLiteCoordinationDatabase(None)) as database, pytest.raises(ValueError, match="slots"):
-        WaitingWorker(SQLWorkQueue(database, lease_seconds=10), slots=slots)
 
 
 @pytest.mark.unit
@@ -1189,8 +1186,29 @@ def test_a_reader_sets_metadata_on_any_item_and_an_equal_value_changes_nothing(o
     assert queue.maintenance.delete_final(finished_before=3) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_work_item_has_a_worker_exactly_while_it_is_held():
+    for state in ("queued", "assigned", "running", "finished", "failed"):
+        final = state in ("finished", "failed")
+        for worker, lease, result, end in product((None, "w"), (None, 2.0), (None, {}), (None, 1.0)):
+            fields = {
+                "worker_id": worker,
+                "lease_expires_at": lease,
+                "result": result,
+                "ended_at": end,
+                "error": "failed" if state == "failed" else None,
+            }
+            held = state in ("assigned", "running")
+            valid = (
+                (worker is not None) == held == (lease is not None)
+                and (result is not None) == (state == "finished")
+                and (end is not None) == final
+            )
+            if valid:
+                assert WorkItem("jobs", "a", "s", "k", {}, state=state, **fields).final == final
+            else:
+                with pytest.raises(ValueError):
+                    WorkItem("jobs", "a", "s", "k", {}, state=state, **fields)
     with pytest.raises(ValueError, match="worker and a lease"):
         WorkItem("jobs", "a", "s", "k", {}, state="running")
     with pytest.raises(ValueError, match="result exactly"):
@@ -1289,15 +1307,15 @@ def test_two_workers_never_hold_one_item(open_coordination):
     assert sorted(taken) == sorted(f"rollout-{index}" for index in range(20))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_served_artifact_is_reachable_and_names_one_model():
     with pytest.raises(ValueError, match="HTTP"):
         ServedArtifact("a", "ftp://engine", "a")
     with pytest.raises(ValueError, match="credentials"):
         ServedArtifact("a", "http://user:secret@engine", "a")
-    assert ServedArtifact.from_json(ServedArtifact("a", "http://e", "m").to_json()) == ServedArtifact(
-        "a", "http://e", "m"
-    )
+    for scheme, host, model in product(("http", "https"), ("e", "e:9990"), ("m", "owner/model")):
+        served = ServedArtifact("a", f"{scheme}://{host}", model)
+        assert ServedArtifact.from_json(served.to_json()) == served
 
 
 @pytest.mark.unit
@@ -2522,23 +2540,6 @@ def test_delete_final_keeps_an_item_that_is_queued_again_after_the_look(open_coo
 
 
 @pytest.mark.unit
-def test_request_skips_write_transaction_when_matching_queued_item_covers_time(open_coordination, monkeypatch):
-    queue = open_coordination().queue
-    first = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=10.0, now=0.0)
-
-    def forbid_write(*args, **kwargs):
-        raise AssertionError("request() must not enter database.write when a queued item already covers wanted")
-
-    monkeypatch.setattr(queue.database, "write", forbid_write)
-    reused = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=12.0, now=1.0)
-    assert reused == first
-
-    monkeypatch.undo()
-    earlier = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=5.0, now=2.0)
-    assert earlier.id == first.id and earlier.available_at == 5.0
-
-
-@pytest.mark.unit
 def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(queue, monkeypatch) -> None:
     from reef.storage.coordination.work_leases import LeasePool
 
@@ -2672,7 +2673,7 @@ def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(queue) -> None:
     second.stop()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_requeue_schedules_follow_the_identity_of_an_unhashable_maintenance() -> None:
     import gc
 
@@ -2694,8 +2695,11 @@ def test_requeue_schedules_follow_the_identity_of_an_unhashable_maintenance() ->
 
     first = EqualMaintenance()
     second = EqualMaintenance()
-    assert requeue_schedule_for(first) is requeue_schedule_for(first)
-    assert requeue_schedule_for(first) is not requeue_schedule_for(second)
+    first_schedule = requeue_schedule_for(first)
+    second_schedule = requeue_schedule_for(second)
+    assert first_schedule is not second_schedule
+    assert requeue_schedule_for(first) is first_schedule
+    assert requeue_schedule_for(second) is second_schedule
     key = id(first)
     del first
     gc.collect()
@@ -2914,7 +2918,9 @@ def test_lease_pool_recovers_from_executor_and_submit_failures(queue, monkeypatc
 def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_drain(queue, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 
-    monkeypatch.setattr(queue, "lease_seconds", 1.5)
+    # The timed drain is measured by close(), not lease expiry. Leave headroom
+    # for a delayed renewal on a loaded runner so item A cannot be reclaimed as B.
+    monkeypatch.setattr(queue, "lease_seconds", 9.0)
     queue.append_many([NewWork("jobs", "item-a", "s", "job", {}), NewWork("jobs", "item-b", "s", "job", {})])
 
     a_heartbeat_started = threading.Event()
@@ -2962,13 +2968,26 @@ def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_d
     assert worker.drain(grace_seconds=60) is True
 
 
-@pytest.mark.parametrize(
-    "values",
-    [(-1, 0, 0, None), (0, 0, 0, 1.0), (1, 0, 0, None), (1, 0, 0, -1.0), (1, 0, 0, math.inf), (True, 0, 0, 1.0)],
+@given(
+    st.integers(1, 10_000),
+    st.integers(0, 10_000),
+    st.integers(0, 10_000),
+    st.floats(min_value=0, allow_infinity=False),
+    st.one_of(st.integers(max_value=-1), st.booleans(), st.floats()),
 )
-def test_a_backlog_refuses_values_that_no_queue_has(values) -> None:
-    with pytest.raises(ValueError):
-        WorkBacklog(*values)
+@example(1, 0, 0, 0.0, -1)
+@example(1, 0, 0, 1.0, True)
+def test_backlogs_require_nonnegative_integer_counts_and_an_age_exactly_when_ready(ready, waiting, held, age, bad):
+    active = WorkBacklog(ready, waiting, held, age)
+    idle = WorkBacklog(0, waiting, held, None)
+    for field in ("ready", "waiting", "held"):
+        with pytest.raises(ValueError, match=field):
+            dataclasses.replace(active, **{field: bad})
+    with pytest.raises(ValueError, match="oldest_ready_age_seconds"):
+        dataclasses.replace(idle, oldest_ready_age_seconds=age)
+    for invalid_age in (None, -age - 1, math.inf, -math.inf, math.nan):
+        with pytest.raises(ValueError, match="oldest_ready_age_seconds"):
+            dataclasses.replace(active, oldest_ready_age_seconds=invalid_age)
 
 
 @pytest.mark.parametrize("seed", range(4))
@@ -3083,47 +3102,63 @@ def test_a_backlog_reads_only_the_open_items_of_its_queue() -> None:
         assert "SCAN" not in steps
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("raw_error", "expected"),
-    [
-        ("", "no message"),
-        ("   \n\t", "no message"),
-        ("Stderr: None. ", "Stderr: None."),
-        ("bad\x00record", "bad\\x00record"),
-        ("caf\udce9", "caf\\udce9"),
-    ],
-)
-def test_failure_text_sanitizes_all_work_queue_error_methods(open_coordination, raw_error, expected):
-    from typing import cast
-
-    from reef.protocol.base import failure_text
-
+@pytest.mark.integration
+def test_every_error_write_round_trips_through_the_queue(open_coordination):
     queue = open_coordination().queue
-    queue.append_many([job(f"item-{idx}", serial_key=None) for idx in range(4)], now=0)
+    cases = count()
 
-    claimed_fail = queue.take("jobs", "w1", ["training_job:tinker"], now=1)
-    assert claimed_fail is not None
-    failed = queue.fail("jobs", claimed_fail.id, "w1", raw_error, retryable=False, claim=claimed_fail, now=2)
-    assert failed.state == "failed" and failed.error == expected
+    @settings(max_examples=12, deadline=None)
+    @given(FAILURE_MESSAGES)
+    @example("")
+    @example("   \n\t")
+    @example("Stderr: None. ")
+    @example("bad\x00record")
+    @example("caf\udce9")
+    @example(" \ud800🚀\x00\udfff\n  next line\t")
+    def check(raw):
+        # Each draw gets its own queue, including replays during shrinking.
+        name = f"jobs-{next(cases)}"
+        expected = stored_message(raw)
+        queue.append_many([NewWork(name, key, "s", "job") for key in ("retry", "single", "a", "b")], now=0)
+        first = queue.take(name, "w1", ["job"], now=1)
+        returned = queue.give_back(name, first.id, "w1", error=raw, claim=first, now=2)
+        assert (returned.id, returned.state, returned.error) == ("retry", "queued", expected)
+        assert queue.read(name, "retry") == returned
 
-    relabelled = queue.relabel_failed("jobs", failed.id, raw_error, {"note": "updated"})
-    assert relabelled is not None and relabelled.error == expected
+        claim = queue.take(name, "w2", ["job"], now=3)
+        assert claim.error is None
+        failed = queue.fail(name, claim.id, "w2", raw, retryable=False, claim=claim, now=4)
+        assert (failed.id, failed.state, failed.error) == ("retry", "failed", expected)
+        assert queue.read(name, "retry") == failed
+        # A no-op relabel must not pass merely because the failure already had the expected text.
+        assert queue.relabel_failed(name, "retry", "previous error", {}).error == "previous error"
+        relabelled = queue.relabel_failed(name, "retry", raw, {"note": "updated"})
+        assert relabelled.error == expected and relabelled.metadata["note"] == "updated"
+        assert queue.read(name, "retry") == relabelled
 
-    claimed_give_back = queue.take("jobs", "w2", ["training_job:tinker"], now=3)
-    assert claimed_give_back is not None
-    returned = queue.give_back("jobs", claimed_give_back.id, "w2", error=raw_error, claim=claimed_give_back, now=4)
-    assert returned.state == "queued" and returned.error == expected
+        single = queue.cancel(name, "single", raw)
+        assert single.cancelled and single.error == expected
+        assert queue.cancel_items(name, ["a", "b", "a", "single", "retry"], raw) == 2
+        rows = queue.items(name)
+        assert [item.id for item in rows if item.cancelled] == ["single", "a", "b"]
+        assert all((item.state, item.error) == ("failed", expected) for item in rows)
+        assert rows[:2] == (relabelled, single)
 
-    cancelled = queue.cancel("jobs", "item-2", raw_error)
-    assert cancelled is not None and cancelled.state == "failed" and cancelled.error == expected
+    check()
 
-    assert queue.cancel_items("jobs", ["item-3"], raw_error) == 1
-    batch_item = queue.read("jobs", "item-3")
-    assert batch_item is not None and batch_item.state == "failed" and batch_item.error == expected
 
-    # Invalid caller input (non-string error or blank identifiers) is still rejected.
-    with pytest.raises(ValueError, match="string"):
-        failure_text(cast(str, 123))
-    with pytest.raises(ValueError):
-        queue.append(NewWork("jobs", " bad-id ", "s", "job"))
+@settings(max_examples=12, deadline=None)
+@given(st.one_of(st.integers(), st.none(), st.binary(max_size=8), st.booleans()))
+@example(123)
+def test_invalid_error_types_do_not_release_a_claim_or_partially_cancel_a_batch(invalid):
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        queue.append_many([job("held"), job("next")], now=0)
+        claim = queue.take("jobs", "w", ["training_job:tinker"], now=1)
+        before = queue.items("jobs")
+        with pytest.raises(ValueError, match="string"):
+            queue.fail("jobs", "held", "w", invalid, claim=claim, retryable=False, now=2)
+        with pytest.raises(ValueError, match="string"):
+            queue.cancel_items("jobs", ["held", "next"], invalid)
+        assert queue.items("jobs") == before
+        assert queue.finish("jobs", "held", "w", {}, claim=claim, now=3).state == "finished"

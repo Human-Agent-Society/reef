@@ -71,6 +71,12 @@ Activate ``.venv`` and start with the smallest test that exercises the change. G
 step of `Setup`_. The `test layout check
 <https://github.com/Human-Agent-Society/reef/blob/main/.github/scripts/check_test_layout.py>`__ says which directory owns a behavior. Keep test files in ``tmp_path`` and allocate ports dynamically.
 
+Use ``pytest -m property`` to run checks that exercise an invariant over generated inputs or an exhaustive set of
+cases. For example, the packing checks in ``tests/train/test_step_scheduling.py`` verify that each rollout appears
+exactly once, even when the token budget changes. Include the failing input in the assertion so it can be replayed.
+Use ``-m integration`` for tests that combine components and ``-m acceptance`` for checks of user-visible behavior.
+These markers select subsets of the suite. The full run also includes unmarked tests.
+
 Before requesting review for Python changes, run:
 
 .. code:: bash

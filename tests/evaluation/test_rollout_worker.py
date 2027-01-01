@@ -963,7 +963,7 @@ def test_a_tree_rollout_whose_task_needs_what_the_agent_lacks_fails_for_good_bef
         assert not worker.run_once()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("path", "reply", "expected"),
     [
@@ -1004,6 +1004,11 @@ def test_a_tree_rollout_whose_task_needs_what_the_agent_lacks_fails_for_good_bef
 )
 def test_a_reply_summary_reads_each_model_api_dialect(path, reply, expected):
     assert reply_summary(path, reply) == expected
+    captured = evaluation_call(turn(path, 200, reply), rollout(), 1, 0).summary.to_json()
+    assert (
+        tuple(captured[key] for key in ("prompt_tokens", "completion_tokens", "finish_reason", "tool_calls"))
+        == expected
+    )
 
 
 @pytest.mark.unit

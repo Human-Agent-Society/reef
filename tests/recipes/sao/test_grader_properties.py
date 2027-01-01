@@ -17,9 +17,11 @@ LATEX_TO_FLOAT = {path: namespace["_latex_to_float"] for path, namespace in LOAD
 
 
 # Fixes: 6fe1d5800, c58d4a3d2
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.integers(2, 10), st.integers(-4, 5), st.integers(1, 20))
 @example(2, 3, 1)
+@example(2, -2, 1)
+@example(3, 1, 4)
 def test_imo_graders_agree_on_nested_latex_arithmetic(base, exponent, divisor):
     """A braced power in a fraction should grade like ordinary integer exponentiation and division."""
     predicted = rf"\frac{{{base}^{{{exponent}}}}}{{{divisor}}}"
@@ -27,9 +29,14 @@ def test_imo_graders_agree_on_nested_latex_arithmetic(base, exponent, divisor):
     for grader, answers_equal in CHECKS.items():
         assert answers_equal(str(expected), predicted), grader
         assert not answers_equal(str(expected + 1), predicted), grader
+        assert answers_equal(str(base**exponent), f"{base}^{exponent}"), grader
+        assert answers_equal(str(base**exponent), f"{base}^{{{exponent}}}"), grader
+        if exponent > 0:
+            assert answers_equal(str(1 / base**exponent), rf"\frac{{1}}{{{base}^{exponent}}}"), grader
+        assert not answers_equal(str(base**exponent + 1), f"{base}^{exponent}"), grader
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     exponent=st.integers(309, 500),
     sign=st.sampled_from(["", "-"]),
@@ -40,6 +47,7 @@ def test_imo_graders_agree_on_nested_latex_arithmetic(base, exponent, divisor):
 @example(309, "", "double")
 @example(309, "", "cancel")
 @example(309, "", "sqrt")
+@example(309, "", "ratio")
 def test_imo_graders_reject_non_finite_float_expressions(exponent, sign, operation):
     """Overflowing arithmetic produces None rather than inf, -inf, or nan in every IMO grader copy."""
     term = f"{sign}1e{exponent}"
@@ -48,7 +56,7 @@ def test_imo_graders_reject_non_finite_float_expressions(exponent, sign, operati
     elif operation == "double":
         expression = f"{sign}1e308*2"
     elif operation == "cancel":
-        expression = f"{term}-({term})"
+        expression = f"{term}-{term}" if not sign else f"{term}-({term})"
     elif operation == "sqrt":
         expression = rf"\sqrt{{1e{exponent}}}"
     else:
@@ -56,3 +64,4 @@ def test_imo_graders_reject_non_finite_float_expressions(exponent, sign, operati
     for grader in GRADERS:
         assert LATEX_TO_FLOAT[grader](expression) is None, (grader, expression)
         assert not CHECKS[grader]("0", expression), (grader, expression)
+        assert not CHECKS[grader]("1e308", expression), (grader, expression)

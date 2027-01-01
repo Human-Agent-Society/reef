@@ -61,9 +61,9 @@ def test_the_package_names_each_kind() -> None:
         assert f"- ``{path.stem}``:" in package, f"reef/plugins/__init__.py does not name the kind {path.stem}"
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 @pytest.mark.parametrize("path", [*KINDS, ASSEMBLY], ids=lambda path: path.parent.name + "." + path.stem)
-def test_a_kind_is_a_docstring_imports_and_a_list_of_its_names(path: Path) -> None:
+def test_each_catalog_exports_the_original_objects_and_documented_bases(path: Path) -> None:
     tree = ast.parse(path.read_text(encoding="utf-8"))
     module = importlib.import_module(module_name(path))
     assert ast.get_docstring(tree), "a kind says in its docstring what Reef calls and when"
@@ -79,21 +79,17 @@ def test_a_kind_is_a_docstring_imports_and_a_list_of_its_names(path: Path) -> No
     # Each name comes from the module that defines it, so the kind is a list and not a second definition.
     for name, source in imported.items():
         value = getattr(module, name)
+        assert value is getattr(importlib.import_module(source), name), (name, source)
         if inspect.isclass(value) or inspect.isfunction(value):
             # A package that loads its modules on first use gives the names of its modules, such as the E2B package.
             defined_there = value.__module__ == source or value.__module__.startswith(f"{source}.")
             assert defined_there, f"{name} is defined in {value.__module__}, not in {source}"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("path", KINDS, ids=lambda path: path.stem)
-def test_a_kind_names_base_classes_that_a_plugin_implements(path: Path) -> None:
-    module = importlib.import_module(module_name(path))
-    bases = reference.base_names(module)
-    for name in bases:
-        value = getattr(module, name)
-        assert inspect.isabstract(value), f"{name} has no abstract method, so a plugin implements nothing of it"
-        assert inspect.getdoc(value), f"{name} has no docstring"
+    if path != ASSEMBLY:
+        bases = reference.base_names(module)
+        for name in bases:
+            value = getattr(module, name)
+            assert inspect.isabstract(value), f"{name} has no abstract method, so a plugin implements nothing of it"
+            assert inspect.getdoc(value), f"{name} has no docstring"
 
 
 def imports_public_catalog(source: str, package: str) -> bool:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -91,13 +92,16 @@ def test_a_job_that_reads_its_request_needs_no_sample_and_gets_the_request_in_it
     assert job_data.job_parameters(request) == {"seed": 3, "request": request_parameter(request)}
 
 
-@pytest.mark.unit
-def test_the_check_of_a_request_reads_its_samples_in_pages_and_the_queue_reads_none(
+@pytest.mark.integration
+def test_a_large_request_lists_then_queues_then_writes_each_sample_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     job_data = request_job_data()
     names = [f"upload-{index}" for index in range(MAX_QUERY_LIMIT + 1)]
-    upload(job_data.samples.store, *names)
+    store = job_data.samples.store
+    metadata = upload_metadata(store)
+    trajectories = [{**TRAJECTORY.trajectory, "session_id": name} for name in names]
+    store.data.create(store.owner, [NewItem(row["session_id"], row, metadata) for row in trajectories])
     data = job_data.samples.data
     read_many, reads = data.read_many, []
 
@@ -109,11 +113,12 @@ def test_the_check_of_a_request_reads_its_samples_in_pages_and_the_queue_reads_n
     read, held = SampleStore.read, []
 
     def counted_read(store: SampleStore, sample_ids: Any) -> Any:
-        held.append(len(sample_ids))
+        held.append(tuple(sample_ids))
         return read(store, sample_ids)
 
     monkeypatch.setattr(SampleStore, "read", counted_read)
-    request = training_request(*names)
+    # The request crosses a page boundary in the opposite order to the stored trajectories.
+    request = training_request(*reversed(names))
     pages = [(MAX_QUERY_LIMIT, False), (1, False)]
     job_data.check_request(request)
     assert reads == pages, "the check reads the listing of the samples, one page at a time, without content"
@@ -122,32 +127,14 @@ def test_the_check_of_a_request_reads_its_samples_in_pages_and_the_queue_reads_n
     assert reads == pages, "the queue reads no sample"
     assert held == [], "a check reads no sample content"
 
-
-@pytest.mark.unit
-def test_a_request_is_written_in_batches_and_the_trainer_holds_no_row(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Control builds a request's job data, and a request can name gigabytes of trajectories. So the trainer writes
-    the rows in batches and holds none of them after."""
-    job_data = request_job_data()
-    names = [f"upload-{index}" for index in range(MAX_QUERY_LIMIT + 1)]
-    upload(job_data.samples.store, *names)
-    read, held = SampleStore.read, []
-
-    def counted_read(store: SampleStore, sample_ids: Any) -> Any:
-        held.append(len(sample_ids))
-        return read(store, sample_ids)
-
-    monkeypatch.setattr(SampleStore, "read", counted_read)
-    request = training_request(*names)
-    directory = job_data.write(request).directory
-    assert max(held) <= REQUEST_BATCH_SAMPLES, "every read holds one small batch of samples at a time"
-    assert sum(held) == len(names), "each sample is read once, when its row is written"
+    written = job_data.write(request)
+    # The writers run concurrently, but they must publish each sample exactly once in storage order.
+    assert sorted(held) == sorted(batched(names, REQUEST_BATCH_SAMPLES))
+    assert written.sample_ids == tuple(names)
+    directory = written.directory
     assert (directory.sample_count, directory.kind) == (len(names), "trajectory")
     rows = directory.read().samples
-    assert [row.trajectory for row in rows] == [TRAJECTORY.trajectory] * len(names)
-    # The batches give the key that the same rows give in one piece, so two jobs of equal rows still share one
-    # directory and one job ID.
+    assert [row.trajectory for row in rows] == trajectories
     assert directory.key == job_data_key(JobData(job_data.data_id(request), rows))
 
 

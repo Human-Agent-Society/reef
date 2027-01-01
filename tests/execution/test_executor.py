@@ -6,7 +6,7 @@ import sys
 import threading
 from concurrent.futures import CancelledError, Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -16,27 +16,38 @@ from reef.execution.executor.base import Executor, ExecutorFuture, ExecutorLaunc
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import ConcurrentExecutorFuture, UniProcExecutor
 
-pytestmark = pytest.mark.unit
 
-
+@pytest.mark.property
 def test_concurrent_future_normalizes_only_wait_timeouts():
-    pending = Future()
-    wrapped = ConcurrentExecutorFuture([pending], single=True)
-    with pytest.raises(TimeoutError, match="executor RPC timed out"):
-        wrapped.result(timeout=0)
-    assert not pending.cancelled()
-    error = FutureTimeoutError("worker deadline")
-    pending.set_exception(error)
-    with pytest.raises(FutureTimeoutError) as caught:
-        wrapped.result(timeout=0)
-    assert caught.value is error
+    for count in range(1, 5):
+        for waiting in range(count):
+            futures = [Future() for _ in range(count)]
+            for rank, future in enumerate(futures):
+                if rank != waiting:
+                    future.set_result(rank)
+            wrapped = ConcurrentExecutorFuture(futures, single=count == 1)
+            with pytest.raises(TimeoutError, match="executor RPC timed out"):
+                wrapped.result(timeout=0)
+            assert not futures[waiting].done()
+            error = FutureTimeoutError("worker deadline")
+            futures[waiting].set_exception(error)
+            with pytest.raises(FutureTimeoutError) as caught:
+                wrapped.result(timeout=0)
+            assert caught.value is error
 
 
+@pytest.mark.property
 def test_concurrent_future_preserves_cancellation():
-    pending = Future()
-    pending.cancel()
-    with pytest.raises(CancelledError):
-        ConcurrentExecutorFuture([pending]).result(timeout=0)
+    for cancelled in range(4):
+        pending = [Future() for _ in range(4)]
+        for i, future in enumerate(pending):
+            if i == cancelled:
+                future.cancel()
+            else:
+                future.set_result(i)
+        with pytest.raises(CancelledError):
+            ConcurrentExecutorFuture(pending).result(timeout=0)
+        assert [f.cancelled() for f in pending] == [i == cancelled for i in range(4)]
 
 
 class Worker:
@@ -196,13 +207,18 @@ def fake_ray(monkeypatch):
     return ray
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("backend", [CustomExecutor, f"{__name__}:CustomExecutor"])
 def test_factory_accepts_a_custom_executor_class_and_its_reference(backend):
-    executor = Executor.create(ExecutorLaunch(backend=backend))
-    assert isinstance(executor, CustomExecutor)
-    executor.shutdown()
+    executor = Executor.create(ExecutorLaunch(backend=backend, workers=(WorkerSpec(Worker, kwargs={"offset": 7}),)))
+    try:
+        assert isinstance(executor, CustomExecutor)
+        assert executor.collective_rpc("compute", args=(3,), kwargs={"scale": 2}) == [(0, 20)]
+    finally:
+        executor.shutdown()
 
 
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("backend", "error"),
     [
@@ -215,45 +231,44 @@ def test_factory_accepts_a_custom_executor_class_and_its_reference(backend):
     ],
 )
 def test_factory_rejects_invalid_backends(backend, error):
-    with pytest.raises(error):
-        Executor.create(ExecutorLaunch(backend=backend))
+    for workers in ((), (WorkerSpec("missing.module:Worker"),)):
+        with pytest.raises(error):
+            Executor.create(ExecutorLaunch(backend=backend, workers=workers))
 
 
+@pytest.mark.property
 @pytest.mark.parametrize(
     "fields",
     [{"worker_cls": None}, {"args": "bad"}, {"kwargs": None}, {"options": 1}],
 )
 def test_worker_spec_rejects_malformed_config(fields):
-    with pytest.raises(TypeError):
-        WorkerSpec(**{"worker_cls": Worker, **fields})
+    for cls in (Worker, f"{__name__}:Worker"):
+        original = WorkerSpec(cls, (2,), {"offset": 1})
+        with pytest.raises(TypeError):
+            replace(original, **fields)
+        assert original == WorkerSpec(cls, [2], {"offset": 1})
 
 
+@pytest.mark.property
 @pytest.mark.parametrize(
-    "fields", [{"options": None}, {"workers": "bad"}, {"workers": [{}]}, {"cancellation": "not-callable"}]
+    "fields",
+    [
+        {"options": None},
+        {"workers": "bad"},
+        {"workers": [{}]},
+        {"node_id": 1},
+        {"node_id": ""},
+        {"launch_timeout_s": 0},
+        {"cancellation": "not-callable"},
+    ],
 )
 def test_executor_launch_rejects_malformed_fields(fields):
-    with pytest.raises(ValueError):
-        ExecutorLaunch(**fields)
+    for backend in ("uni", "mp", "ray", CustomExecutor):
+        with pytest.raises(ValueError, match=next(iter(fields))):
+            ExecutorLaunch(backend=backend, **fields)
 
 
-def test_configs_snapshot_launch_arguments():
-    args = [1]
-    kwargs = {"offset": 2}
-    options = {"num_cpus": 1}
-    spec = WorkerSpec(Worker, args=args, kwargs=kwargs, options=options)
-    workers = [spec]
-    config = ExecutorLaunch(workers=workers, options=options)
-    args.append(3)
-    kwargs["offset"] = 10
-    options["num_cpus"] = 100
-    workers.clear()
-    assert spec.args == (1,)
-    assert spec.kwargs == {"offset": 2}
-    assert spec.options == {"num_cpus": 1}
-    assert config.workers == (spec,)
-    assert config.options == {"num_cpus": 1}
-
-
+@pytest.mark.unit
 def test_local_executor_runs_in_process_without_importing_ray():
     code = """
 import builtins
@@ -275,11 +290,23 @@ executor.shutdown()
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
 
 
+@pytest.mark.property
 def test_uni_rejects_multiple_attached_workers():
-    with pytest.raises(ValueError, match="at most one worker"):
-        UniProcExecutor.from_workers([Worker(), Worker()])
+    for owned in (False, True):
+        workers = [Worker(rank) for rank in range(4)]
+        for count in range(2, len(workers) + 1):
+            with pytest.raises(ValueError, match="at most one worker"):
+                UniProcExecutor.from_workers(workers[:count], owned=owned)
+        assert all(worker.stopped == worker.calls == 0 for worker in workers)
+        attached = UniProcExecutor.from_workers(workers[:1], owned=owned)
+        try:
+            assert attached.collective_rpc("compute", args=(7,)) == [(0, 7)]
+        finally:
+            attached.shutdown()
+        assert workers[0].stopped == int(owned)
 
 
+@pytest.mark.integration
 def test_uni_propagates_context_into_rpc_thread():
     from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 
@@ -289,14 +316,27 @@ def test_uni_propagates_context_into_rpc_thread():
 
     scope = ProcessScope()
     executor = UniProcExecutor.from_workers([ContextWorker()])
-    token = CURRENT_PROCESS_SCOPE.set(scope)
+    initial = CURRENT_PROCESS_SCOPE.get()
     try:
-        assert executor.rpc(0, "current_scope") is scope
+        assert executor.rpc(0, "current_scope") is initial
+        outer_token = CURRENT_PROCESS_SCOPE.set(scope)
+        try:
+            assert executor.rpc(0, "current_scope") is scope
+            nested = ProcessScope()
+            token = CURRENT_PROCESS_SCOPE.set(nested)
+            try:
+                assert executor.rpc(0, "current_scope") is nested
+            finally:
+                CURRENT_PROCESS_SCOPE.reset(token)
+            assert executor.rpc(0, "current_scope") is scope
+        finally:
+            CURRENT_PROCESS_SCOPE.reset(outer_token)
+        assert executor.rpc(0, "current_scope") is initial
     finally:
-        CURRENT_PROCESS_SCOPE.reset(token)
         executor.shutdown()
 
 
+@pytest.mark.unit
 def test_local_timeout_does_not_retry_or_cancel_worker():
     event = threading.Event()
     worker = WaitingWorker(event)
@@ -319,8 +359,8 @@ def test_local_timeout_does_not_retry_or_cancel_worker():
         executor.shutdown()
 
 
+@pytest.mark.property
 def test_resolve_preserves_values_shapes_and_shares_timeout_deadline(monkeypatch):
-    timestamps = iter([5.0, 5.25, 5.75])
     monkeypatch.setattr("reef.execution.executor.base.monotonic", lambda: next(timestamps))
     timeouts = []
 
@@ -331,45 +371,90 @@ def test_resolve_preserves_values_shapes_and_shares_timeout_deadline(monkeypatch
 
     opaque = FakeRef("unresolved")
     payload = {"opaque": CapturedFuture()}
-    assert resolve([CapturedFuture(), (CapturedFuture(), opaque), payload], timeout=1) == [
-        "resolved",
-        ("resolved", opaque),
-        payload,
-    ]
-    assert timeouts == [0.75, 0.25]
+    for first in range(6):
+        for second in range(first, 6):
+            timestamps = iter([5.0, 5.0 + first / 4, 5.0 + second / 4])
+            timeouts.clear()
+            assert resolve([CapturedFuture(), (CapturedFuture(), opaque), payload], timeout=1) == [
+                "resolved",
+                ("resolved", opaque),
+                payload,
+            ]
+            assert timeouts == [max(0, 4 - first) / 4, max(0, 4 - second) / 4]
     assert resolve(opaque) is opaque
 
 
-@pytest.mark.parametrize("owned", [False, True])
-def test_local_attachment_ownership_and_shutdown_are_explicit(owned):
+@pytest.mark.integration
+def test_releasing_a_local_attachment_leaves_its_owner_usable_until_shutdown():
     worker = Worker()
-    executor = UniProcExecutor.from_workers([worker], owned=owned)
-    executor.shutdown()
-    executor.shutdown()
-    assert worker.stopped == int(owned)
-    with pytest.raises(RuntimeError, match="shut down"):
-        executor.check_health()
-    with pytest.raises(RuntimeError, match="shut down"):
-        executor.rpc(0, "compute", args=(0,))
+    owner = UniProcExecutor.from_workers([worker], owned=True)
+    borrowed = UniProcExecutor.from_workers([worker], owned=False)
+    try:
+        assert borrowed.rpc(0, "compute", args=(1,)) == (0, 1)
+        borrowed.shutdown()
+        borrowed.shutdown()
+        assert worker.stopped == 0
+        owner.check_health()
+        assert owner.collective_rpc("compute", args=(2,)) == [(0, 2)]
+    finally:
+        borrowed.shutdown()
+        owner.shutdown()
+        owner.shutdown()
+    assert worker.calls == 2 and worker.stopped == 1
+    for executor in (borrowed, owner):
+        with pytest.raises(RuntimeError, match="shut down"):
+            executor.check_health()
+        with pytest.raises(RuntimeError, match="shut down"):
+            executor.rpc(0, "compute", args=(0,))
 
 
-def test_uni_rejects_multiple_specs_before_launch():
-    with pytest.raises(ValueError, match="at most one worker"):
-        Executor.create(ExecutorLaunch(backend="uni", workers=(WorkerSpec(Worker), WorkerSpec(Worker))))
+@pytest.mark.property
+def test_local_preflight_never_constructs_a_worker_for_invalid_placement():
+    started = []
+
+    class ObservedWorker(Worker):
+        def __init__(self):
+            started.append(self)
+            super().__init__()
+
+    worker = WorkerSpec(ObservedWorker)
+    launch = ExecutorLaunch(backend="uni", workers=(worker,))
+    for count in range(2, 6):
+        with pytest.raises(ValueError, match="at most one worker"):
+            Executor.create(replace(launch, workers=(worker,) * count))
+    for resource in ("num_cpus", "num_gpus"):
+        options = {resource: 1}
+        for invalid in (
+            replace(launch, options=options),
+            replace(launch, workers=(replace(worker, options=options),)),
+        ):
+            with pytest.raises(ValueError, match="resource or backend options"):
+                Executor.create(invalid)
+    with pytest.raises(ValueError, match="cluster node"):
+        Executor.create(replace(launch, node_id="node-1"))
+    assert started == []
+    executor = Executor.create(launch)
+    try:
+        assert executor.rpc(0, "compute", args=(1,)) == (0, 1)
+    finally:
+        executor.shutdown()
+    assert [w.stopped for w in started] == [1]
 
 
-def test_local_rejects_gpu_resource_options():
-    with pytest.raises(ValueError, match="resource or backend options"):
-        Executor.create(ExecutorLaunch(backend="uni", workers=(WorkerSpec(Worker, options={"num_gpus": 1}),)))
+@pytest.mark.integration
+def test_ray_launch_uses_the_original_arguments_and_resources_for_each_rank(fake_ray):
+    args, kwargs = [1], {"offset": 2}
+    defaults, overrides = {"num_cpus": 2, "num_gpus": 1}, {"num_gpus": 2}
+    workers = [WorkerSpec(Worker, (0,)), WorkerSpec(f"{__name__}:Worker", args, kwargs, overrides)]
+    launch = ExecutorLaunch(workers=workers, options=defaults)
+    # The caller reuses the containers before the workers are launched.
+    args.clear()
+    kwargs.clear()
+    overrides.clear()
+    workers.clear()
+    defaults.clear()
 
-
-def test_ray_launch_passes_resource_options_and_collective_fans_out(fake_ray):
-    executor = Executor.create(
-        ExecutorLaunch(
-            workers=(WorkerSpec(Worker, (0,)), WorkerSpec(f"{__name__}:Worker", (1,), options={"num_gpus": 2})),
-            options={"num_cpus": 2, "num_gpus": 1},
-        )
-    )
+    executor = Executor.create(launch)
     assert fake_ray.options == [
         {"num_cpus": 2, "num_gpus": 1, "max_restarts": 0, "max_task_retries": 0},
         {"num_cpus": 2, "num_gpus": 2, "max_restarts": 0, "max_task_retries": 0},
@@ -377,13 +462,14 @@ def test_ray_launch_passes_resource_options_and_collective_fans_out(fake_ray):
     fake_ray.events.clear()
     future = executor.collective_rpc("compute", args=(4,), non_block=True)
     assert fake_ray.events == [("submit", 0, "compute"), ("submit", 1, "compute")]
-    assert resolve(future, timeout=5) == [(0, 4), (1, 4)]
+    assert resolve(future, timeout=5) == [(0, 4), (1, 6)]
     assert fake_ray.events[-1][0] == "wait"
-    assert executor.rpc(1, "compute", args=(3,), kwargs={"scale": 2}) == (1, 6)
+    assert executor.rpc(1, "compute", args=(3,), kwargs={"scale": 2}) == (1, 10)
     executor.shutdown()
     assert fake_ray.killed == list(executor.workers)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("owned", [False, True])
 def test_ray_attachment_preserves_ownership_and_is_pickleable(fake_ray, owned):
     actors = [FakeActor(fake_ray, Worker(0)), FakeActor(fake_ray, Worker(1))]
@@ -398,6 +484,7 @@ def test_ray_attachment_preserves_ownership_and_is_pickleable(fake_ray, owned):
         executor.collective_rpc("compute", args=(0,))
 
 
+@pytest.mark.unit
 def test_ray_concurrency_groups_and_group_collective_rpc(fake_ray):
     class GroupWorker:
         def __init__(self, rank=0):
@@ -429,43 +516,71 @@ def test_ray_concurrency_groups_and_group_collective_rpc(fake_ray):
         executor.shutdown()
 
 
+@pytest.mark.property
 def test_ray_launch_rolls_back_partial_allocation(fake_ray):
     class BrokenWorker:
         def __init__(self):
             raise ValueError("launch failed")
 
-    with pytest.raises(ValueError, match="launch failed"):
-        Executor.create(ExecutorLaunch(backend="ray", workers=(WorkerSpec(Worker), WorkerSpec(BrokenWorker))))
-    assert len(fake_ray.created) == 1
-    assert fake_ray.killed == fake_ray.created
+    for failed in range(5):
+        before = len(fake_ray.created)
+        specs = tuple(WorkerSpec(BrokenWorker if rank == failed else Worker) for rank in range(5))
+        with pytest.raises(ValueError, match="launch failed"):
+            Executor.create(ExecutorLaunch(backend="ray", workers=specs))
+        assert len(fake_ray.created) - before == failed
+        assert fake_ray.killed == fake_ray.created
 
 
+@pytest.mark.property
 def test_ray_launch_rolls_back_async_constructor_failure(fake_ray, monkeypatch):
     original_remote = FakeActorBuilder.remote
 
     def fail_ready(self, *args, **kwargs):
         actor = original_remote(self, *args, **kwargs)
-        actor.init_error = ValueError("async constructor failed")
+        if actor.worker.rank == failed:
+            actor.init_error = ValueError("async constructor failed")
         return actor
 
     monkeypatch.setattr(FakeActorBuilder, "remote", fail_ready)
-    with pytest.raises(ValueError, match="async constructor failed"):
-        Executor.create(ExecutorLaunch(backend="ray", workers=(WorkerSpec(Worker), WorkerSpec(Worker))))
-    assert len(fake_ray.created) == 2
-    assert fake_ray.killed == fake_ray.created
+    specs = tuple(WorkerSpec(Worker, (rank,)) for rank in range(5))
+    for failed in range(len(specs)):
+        before = len(fake_ray.created)
+        with pytest.raises(ValueError, match="async constructor failed"):
+            Executor.create(ExecutorLaunch(backend="ray", workers=specs))
+        assert len(fake_ray.created) - before == len(specs)
+        assert fake_ray.created[before + failed].init_error is not None
+        assert fake_ray.killed == fake_ray.created
 
 
-def test_ray_worker_errors_are_exposed_without_retry(fake_ray):
-    actor = FakeActor(fake_ray, Worker(7))
-    executor = RayExecutor.from_workers([actor])
-    with pytest.raises(ValueError, match="rank 7 failed"):
-        executor.rpc(0, "fail")
-    assert actor.worker.calls == 1
-    with pytest.raises(AttributeError):
-        executor.rpc(0, "missing")
-    executor.shutdown()
+@pytest.mark.property
+def test_ray_worker_error_allows_reuse_but_observed_death_fences_every_rank(fake_ray):
+    from reef.execution.executor.failure import ExecutorFailedError
+
+    for failed in range(4):
+        actors = [FakeActor(fake_ray, Worker(rank)) for rank in range(4)]
+        executor = RayExecutor.from_workers(actors)
+        try:
+            with pytest.raises(ValueError, match=f"rank {failed} failed"):
+                executor.rpc(failed, "fail")
+            assert actors[failed].worker.calls == 1
+            with pytest.raises(AttributeError):
+                executor.rpc(failed, "missing")
+            assert executor.failure is None
+            assert executor.collective_rpc("compute", args=(2,)) == [(i, 2) for i in range(4)]
+            actors[failed].init_error = FakeActorDeathError()
+            with pytest.raises(ExecutorFailedError):
+                executor.rpc(failed, "__ray_ready__")
+            assert executor.failure.rank == failed
+            before = len(fake_ray.events)
+            for rank in range(4):
+                with pytest.raises(ExecutorFailedError):
+                    executor.rpc(rank, "compute", args=(1,))
+            assert len(fake_ray.events) == before
+        finally:
+            executor.shutdown()
 
 
+@pytest.mark.property
 def test_ray_failure_polling_preserves_total_timeout_budget(fake_ray, monkeypatch):
     now = [0.0]
     waits = []
@@ -480,79 +595,79 @@ def test_ray_failure_polling_preserves_total_timeout_budget(fake_ray, monkeypatc
     actor = FakeActor(fake_ray, Worker(0))
     executor = RayExecutor.from_workers([actor])
     try:
-        with pytest.raises(TimeoutError, match="may still be running"):
-            executor.rpc(0, "compute", args=(2,), timeout=0.25)
-        assert waits == [0.1, 0.1, pytest.approx(0.05)]
-        assert sum(event[0] == "submit" for event in fake_ray.events) == 1
-        assert executor.failure is None
+        for ticks in range(1, 22):
+            waits.clear()
+            now[0] = 0.0
+            budget = ticks / 20
+            with pytest.raises(TimeoutError, match="may still be running"):
+                executor.rpc(0, "compute", args=(2,), timeout=budget)
+            assert sum(waits) == pytest.approx(budget)
+            assert all(0 < delay <= 0.1 for delay in waits)
+            assert waits[:-1] == pytest.approx([0.1] * (len(waits) - 1))
+            assert actor.worker.calls == ticks
+            assert executor.failure is None
     finally:
         executor.shutdown()
 
 
-def test_ray_health_check_reports_a_transport_timeout(fake_ray):
-    executor = RayExecutor.from_workers([FakeActor(fake_ray, Worker(0), init_error=FakeTimeoutError())])
+@pytest.mark.integration
+def test_ray_does_not_confuse_business_timeout_with_get_timeout(fake_ray):
+    actor = FakeActor(fake_ray, Worker(0), init_error=FakeTimeoutError())
+    executor = RayExecutor.from_workers([actor])
     try:
         with pytest.raises(TimeoutError, match="executor RPC timed out"):
             executor.check_health(timeout=0)
-    finally:
-        executor.shutdown()
-
-
-def test_ray_does_not_confuse_business_timeout_with_get_timeout(fake_ray):
-    actor = FakeActor(fake_ray, Worker(0), init_error=TimeoutError("worker method timed out"))
-    executor = RayExecutor.from_workers([actor])
-    try:
-        with pytest.raises(TimeoutError, match="worker method timed out"):
+        business_error = TimeoutError("worker method timed out")
+        actor.init_error = business_error
+        with pytest.raises(TimeoutError, match="worker method timed out") as exc:
             executor.check_health(timeout=1)
+        assert exc.value is business_error
+        actor.init_error = None
+        executor.check_health(timeout=1)
         assert executor.failure is None
-        assert sum(event[0] == "wait" for event in fake_ray.events) == 1
+        assert sum(event[0] == "wait" for event in fake_ray.events) == 3
     finally:
         executor.shutdown()
 
 
-def test_ray_rpc_observed_death_records_failure_without_waiting_for_monitor(fake_ray):
-    from reef.execution.executor.failure import ExecutorFailedError
+@pytest.mark.property
+def test_ray_allows_mutating_rpcs_only_with_effective_zero_retries(fake_ray):
+    for default in range(-1, 3):
+        for override in (None, -1, 0, 1):
+            spec = WorkerSpec(Worker, options={} if override is None else {"max_task_retries": override})
+            launch = ExecutorLaunch(workers=(spec,), options={"max_task_retries": default})
+            before = len(fake_ray.created)
+            if (default if override is None else override) != 0:
+                with pytest.raises(ValueError, match="max_task_retries=0"):
+                    Executor.create(launch)
+                assert len(fake_ray.created) == before
+            else:
+                executor = Executor.create(launch)
+                try:
+                    assert executor.rpc(0, "compute", args=(3,)) == (0, 3)
+                    assert fake_ray.options[-1]["max_task_retries"] == 0
+                finally:
+                    executor.shutdown()
+    assert fake_ray.created == fake_ray.killed
 
-    actor = FakeActor(fake_ray, Worker(0), init_error=FakeActorDeathError())
-    executor = RayExecutor.from_workers([actor])
+
+@pytest.mark.property
+@pytest.mark.parametrize(("backend", "size"), [("uni", 1), ("ray", 1), ("ray", 4)])
+def test_rpc_dispatches_only_to_valid_integer_ranks(fake_ray, backend, size):
+    workers = tuple(WorkerSpec(Worker, (rank,)) for rank in range(size))
+    executor = Executor.create(ExecutorLaunch(backend=backend, workers=workers))
     try:
-        with pytest.raises(ExecutorFailedError):
-            executor.rpc(0, "__ray_ready__")
-        assert executor.failure.rank == 0
-        with pytest.raises(ExecutorFailedError):
-            executor.rpc(0, "compute", args=(1,))
+        for rank in (-size, -1, size, size + 1, False, True, "0", 0.0):
+            with pytest.raises(IndexError, match="outside the executor group"):
+                executor.rpc(rank, "compute", args=(0,))
+        for rank in range(size):
+            assert executor.rpc(rank, "compute", args=(42,)) == (rank, 42)
+        assert executor.failure is None
     finally:
         executor.shutdown()
 
 
-def test_ray_rejects_automatic_mutation_retries(fake_ray):
-    with pytest.raises(ValueError, match="max_task_retries=0"):
-        Executor.create(ExecutorLaunch(workers=(WorkerSpec(Worker),), options={"max_task_retries": 2}))
-    assert fake_ray.created == []
-
-
-@pytest.mark.parametrize("executor_cls", [UniProcExecutor, RayExecutor])
-@pytest.mark.parametrize("rank", [-1, 1, True, "0"])
-def test_rpc_rejects_invalid_rank(executor_cls, rank):
-    executor = executor_cls.from_workers([Worker()])
-    try:
-        with pytest.raises(IndexError, match="outside the executor group"):
-            executor.rpc(rank, "compute", args=(0,))
-    finally:
-        executor.shutdown()
-
-
-@pytest.mark.parametrize("node_id", [1, ""])
-def test_executor_launch_rejects_malformed_node_id(node_id):
-    with pytest.raises(ValueError, match="node_id"):
-        ExecutorLaunch(node_id=node_id)
-
-
-def test_local_rejects_node_placement():
-    with pytest.raises(ValueError, match="cluster node"):
-        Executor.create(ExecutorLaunch(backend="uni", workers=(WorkerSpec(Worker),), node_id="node-1"))
-
-
+@pytest.mark.unit
 def test_ray_places_every_worker_on_the_requested_node(fake_ray, monkeypatch):
     import sys
     from types import ModuleType
@@ -600,6 +715,7 @@ def flag_cancellation(cancelled: bool = False):
     return FlagCancellation(cancelled)
 
 
+@pytest.mark.unit
 def test_executor_launch_excludes_cancellation_and_pickles_executor(fake_ray):
     first = ExecutorLaunch(backend="ray", cancellation=flag_cancellation(False))
     second = ExecutorLaunch(backend="ray", cancellation=flag_cancellation(True))
@@ -616,18 +732,26 @@ def test_executor_launch_excludes_cancellation_and_pickles_executor(fake_ray):
         executor.shutdown()
 
 
-def test_ray_launch_cancellation_before_runtime_and_between_actors(fake_ray, monkeypatch):
-    leases = []
+@pytest.fixture
+def leases(monkeypatch):
+    acquired = []
 
     class Lease:
+        closes = 0
+
         def __init__(self):
-            self.closed = False
-            leases.append(self)
+            acquired.append(self)
 
         def close(self):
-            self.closed = True
+            self.closes += 1
 
     monkeypatch.setattr("reef.execution.executor.ray.acquire_ray_runtime", Lease)
+    return acquired
+
+
+@pytest.mark.property
+def test_ray_launch_cancellation_before_runtime_and_between_actors(fake_ray, monkeypatch, leases):
+
     with pytest.raises(InterruptedError, match="executor launch cancelled"):
         Executor.create(
             ExecutorLaunch(backend="ray", workers=(WorkerSpec(Worker),), cancellation=flag_cancellation(True))
@@ -640,35 +764,24 @@ def test_ray_launch_cancellation_before_runtime_and_between_actors(fake_ray, mon
 
     def remote_then_cancel(self, *args, **kwargs):
         actor = original_remote(self, *args, **kwargs)
-        flag.cancelled = True
+        flag.cancelled = len(fake_ray.created) == stop
         return actor
 
     monkeypatch.setattr(FakeActorBuilder, "remote", remote_then_cancel)
-    with pytest.raises(InterruptedError, match="executor launch cancelled"):
-        Executor.create(
-            ExecutorLaunch(
-                backend="ray",
-                workers=(WorkerSpec(Worker, (0,)), WorkerSpec(Worker, (1,))),
-                cancellation=flag,
-            )
-        )
-    assert len(fake_ray.created) == 1
-    assert fake_ray.killed == fake_ray.created
-    assert len(leases) == 1 and leases[0].closed
+    workers = tuple(WorkerSpec(Worker, (rank,)) for rank in range(5))
+    for stop in range(1, len(workers)):
+        flag.cancelled = False
+        fake_ray.created.clear()
+        fake_ray.killed.clear()
+        with pytest.raises(InterruptedError, match="executor launch cancelled"):
+            Executor.create(ExecutorLaunch(backend="ray", workers=workers, cancellation=flag))
+        assert [actor.worker.rank for actor in fake_ray.created] == list(range(stop))
+        assert fake_ray.killed == fake_ray.created
+        assert [lease.closes for lease in leases] == [1] * stop
 
 
-def test_ray_launch_cancellation_during_health_wait_cleans_up_actors_and_lease(fake_ray, monkeypatch):
+def test_ray_launch_cancellation_during_health_wait_cleans_up_actors_and_lease(fake_ray, monkeypatch, leases):
     from reef.execution.executor.ray import FAILURE_POLL_S
-
-    leases = []
-
-    class Lease:
-        def __init__(self):
-            self.closed = False
-            leases.append(self)
-
-        def close(self):
-            self.closed = True
 
     flag = flag_cancellation(False)
     waits = []
@@ -678,7 +791,6 @@ def test_ray_launch_cancellation_during_health_wait_cleans_up_actors_and_lease(f
         flag.cancelled = True
         raise FakeTimeoutError
 
-    monkeypatch.setattr("reef.execution.executor.ray.acquire_ray_runtime", Lease)
     monkeypatch.setattr(fake_ray, "get", pending_get)
     monkeypatch.setattr(fake_ray, "wait", lambda refs, *, num_returns=1, timeout=None: ([], list(refs)))
     with pytest.raises(InterruptedError, match="executor launch cancelled"):
@@ -693,9 +805,10 @@ def test_ray_launch_cancellation_during_health_wait_cleans_up_actors_and_lease(f
     assert waits == [pytest.approx(FAILURE_POLL_S)]
     assert len(fake_ray.created) == 2
     assert fake_ray.killed == fake_ray.created
-    assert len(leases) == 1 and leases[0].closed
+    assert len(leases) == 1 and leases[0].closes == 1
 
 
+@pytest.mark.unit
 def test_ray_future_cancellation_caps_wait_without_failure_state_and_wins_over_timeout(fake_ray, monkeypatch):
     from reef.execution.executor.ray import FAILURE_POLL_S, RayExecutorFuture
 
@@ -736,18 +849,8 @@ def test_ray_future_cancellation_caps_wait_without_failure_state_and_wins_over_t
     assert waits == [pytest.approx(0.05)]
 
 
-def test_ray_launch_preserves_completed_constructor_error_when_cancelled(fake_ray, monkeypatch):
+def test_ray_launch_preserves_completed_constructor_error_when_cancelled(fake_ray, monkeypatch, leases):
     from reef.execution.executor.ray import RayExecutorFuture
-
-    leases = []
-
-    class Lease:
-        def __init__(self):
-            self.closed = False
-            leases.append(self)
-
-        def close(self):
-            self.closed = True
 
     flag = flag_cancellation(False)
     original_remote = FakeActorBuilder.remote
@@ -759,7 +862,6 @@ def test_ray_launch_preserves_completed_constructor_error_when_cancelled(fake_ra
             flag.cancelled = True
         return actor
 
-    monkeypatch.setattr("reef.execution.executor.ray.acquire_ray_runtime", Lease)
     monkeypatch.setattr(FakeActorBuilder, "remote", fail_then_cancel)
     with pytest.raises(ValueError, match="async constructor failed"):
         Executor.create(
@@ -772,7 +874,7 @@ def test_ray_launch_preserves_completed_constructor_error_when_cancelled(fake_ra
         )
     assert len(fake_ray.created) == 1
     assert fake_ray.killed == fake_ray.created
-    assert len(leases) == 1 and leases[0].closed
+    assert len(leases) == 1 and leases[0].closes == 1
 
     # Direct RayExecutorFuture check: one failed ready ref beats cancellation while another is pending.
     failed = FakeRef(error=ValueError("ready constructor failure"))

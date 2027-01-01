@@ -184,7 +184,7 @@ def test_preparation_repeats_every_row_for_each_scheduled_epoch() -> None:
     assert prepared.metrics["epochs"] == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_recorded_rollout_trains_once_it_is_rendered_and_its_action_mask_is_its_loss_mask() -> None:
     """A trajectory of recorded calls carries no tensors and no action mask. The training component renders it; every
     trained token of the ``sao`` row is then an action."""
@@ -203,6 +203,9 @@ def test_a_recorded_rollout_trains_once_it_is_rendered_and_its_action_mask_is_it
     (row,) = prepared.payload["samples"]
     loss_mask, action_mask = row[2], row[5]
     assert action_mask == loss_mask and any(action_mask)
+    data = to_slime_rollout_data(prepared.payload, resolve_loss_family(objective))
+    assert data["action_masks"] == data["loss_masks"] == [loss_mask]
+    assert data["response_lengths"] == [len(loss_mask)] and data["tokens"] == [row[1]]
 
 
 @pytest.mark.unit

@@ -14,6 +14,7 @@ from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -33,7 +34,6 @@ from reef.artifact.sources import (
     ArtifactSourceReader,
     ArtifactSources,
     DownloadedSnapshot,
-    FileReader,
     HuggingFaceReader,
     HuggingFaceRevision,
     HuggingFaceRevisionFiles,
@@ -97,54 +97,69 @@ def tree(directory: Path) -> list[str]:
 
 
 @pytest.mark.unit
-def test_the_checksum_covers_the_files_and_their_paths_only(tmp_path: Path) -> None:
-    files = {"config.json": b"{}", "adapter/weights.bin": b"w"}
-    first = directory_checksum(write_tree(tmp_path / "a", files))
-    assert first.startswith("sha256:")
-    assert directory_checksum(write_tree(tmp_path / "b", files)) == first
-    assert directory_checksum(write_tree(tmp_path / "c", {**files, "config.json": b"{ }"})) != first
-    assert directory_checksum(write_tree(tmp_path / "d", {"config.json": b"{}", "weights.bin": b"w"})) != first
-    # Paths sort by their components, as pathlib sorts them, so an existing artifact keeps its content ID.
-    root = write_tree(tmp_path / "e", {"a-b": b"1", "a/b": b"2"})
-    listed = [
-        (path.relative_to(root).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest())
-        for path in sorted(root.rglob("*"))
-        if path.is_file()
-    ]
-    assert directory_checksum(root) == f"sha256:{hashlib.sha256(json.dumps(listed).encode()).hexdigest()}"
+@settings(max_examples=16, deadline=None)
+@given(st.lists(st.text("xyz123", min_size=1, max_size=6), min_size=1, max_size=4), st.binary(max_size=4096))
+@example(["adapter"], b"w")
+def test_the_checksum_covers_the_files_and_their_paths_only(parents, weights) -> None:
+    with TemporaryDirectory() as root:
+        path = "/".join([*parents, "weights.bin"])
+        # a/b precedes a-b under component ordering but follows it under string ordering.
+        files = {path: weights, "config.json": b"{}", "a-b": b"1", "a/b": b"2"}
+        source = write_tree(Path(root) / "source", files)
+        listed = [(key, hashlib.sha256(files[key]).hexdigest()) for key in sorted(files, key=Path)]
+        expected = f"sha256:{hashlib.sha256(json.dumps(listed).encode()).hexdigest()}"
+        assert directory_checksum(source) == expected
+        duplicate = write_tree(Path(root) / "copy", dict(reversed(files.items())))
+        assert directory_checksum(duplicate) == expected
+        (duplicate / "config.json").write_bytes(b"{ }")
+        assert directory_checksum(duplicate) != expected
+        (duplicate / "config.json").write_bytes(b"{}")
+        (duplicate / path).rename(duplicate / "weights.bin")
+        assert directory_checksum(duplicate) != expected
 
 
-@pytest.mark.unit
-def test_a_file_uri_opens_an_absolute_directory_without_a_version(tmp_path: Path) -> None:
-    source = write_tree(tmp_path / "source", {"config.json": b"{}", "sub/weights.bin": b"w"})
-    files = ArtifactSources.from_setting(()).open(source.as_uri())
-    assert (files.version, files.reference, files.paths()) == ("", None, ("config.json", "sub/weights.bin"))
-    assert directory_checksum(copied(files, tmp_path / "target")) == files.checksum()
-    for uri in ("file://relative/path", (tmp_path / "missing").as_uri()):
-        with pytest.raises(ValueError, match="absolute directory"):
-            FileReader().open(uri)
-
-
-@pytest.mark.unit
-def test_a_file_uri_copies_so_a_later_edit_of_the_source_changes_nothing(tmp_path: Path) -> None:
-    source = write_tree(tmp_path / "my source", {"harness.txt": b"harness v1\n"})
-    assert "%20" in source.as_uri()
-    target = copied(FileReader().open(source.as_uri()), tmp_path / "target")
-    with (source / "harness.txt").open("r+b") as file:
-        file.write(b"changed v2\n")
-    assert (target / "harness.txt").read_bytes() == b"harness v1\n"
-
-
-@pytest.mark.unit
-def test_a_file_uri_copy_keeps_the_mode_but_drops_setuid_and_setgid(tmp_path: Path) -> None:
-    source = write_tree(tmp_path / "source", {"run.sh": b"#!/bin/sh\n"})
+@pytest.mark.integration
+def test_a_file_uri_import_survives_source_edits_and_keeps_ordinary_permissions(tmp_path: Path) -> None:
+    originals = {"config.json": b"{}", "sub/weights.bin": b"w", "run.sh": b"#!/bin/sh\n"}
+    source = write_tree(tmp_path / "my source", originals)
     (source / "run.sh").chmod(0o755 | stat.S_ISUID | stat.S_ISGID)
-    target = copied(FileReader().open(source.as_uri()), tmp_path / "target")
+    assert "%20" in source.as_uri()
+    files = ArtifactSources.from_setting(()).open(source.as_uri())
+    assert (files.version, files.reference, files.paths()) == ("", None, tuple(sorted(originals)))
+    checksum = files.checksum()
+    target = copied(files, tmp_path / "target")
+    for name, content in originals.items():
+        (source / name).write_bytes(b"changed")
+        assert (target / name).read_bytes() == content
+    assert directory_checksum(target) == checksum
     assert stat.S_IMODE((target / "run.sh").stat().st_mode) == 0o755
 
 
-@pytest.mark.unit
-def test_a_uri_goes_to_the_reader_of_its_scheme() -> None:
+@pytest.mark.integration
+@settings(max_examples=16, deadline=None)
+@given(st.text("abc123 %?#β", min_size=1, max_size=20))
+@example("weights")
+@example("missing")
+@example("model %20?#β")
+def test_a_file_uri_requires_an_absolute_directory(name) -> None:
+    with TemporaryDirectory() as root:
+        sources = ArtifactSources.from_setting(())
+        path = Path(root) / name
+        uri = path.as_uri()
+        with pytest.raises(ValueError, match="absolute directory"):
+            sources.open("file://relative/path")
+        with pytest.raises(ValueError, match="absolute directory"):
+            sources.open(uri)
+        path.write_bytes(b"weights")
+        with pytest.raises(ValueError, match="absolute directory"):
+            sources.open(uri)
+        path.unlink()
+        write_tree(path, {"weights": name.encode()})
+        assert sources.open(uri).read_bytes("weights") == name.encode()
+
+
+@pytest.mark.integration
+def test_a_uri_goes_to_the_reader_of_its_scheme(tmp_path: Path) -> None:
     sources = ArtifactSources.from_setting([f"{__name__}:MemoryReader"])
     # A configured reader replaces the built-in reader of a scheme it reads.
     assert sorted(type(reader).__name__ for reader in sources.readers) == [
@@ -152,8 +167,14 @@ def test_a_uri_goes_to_the_reader_of_its_scheme() -> None:
         "HuggingFaceReader",
         "MemoryReader",
     ]
-    files = sources.open("s3://bucket/model")
-    assert (files.version, files.read_bytes("uri.txt")) == ("v1", b"s3://bucket/model")
+    for name in ("model", "model 2", "weights-β"):
+        folder = write_tree(tmp_path / name, {"uri.txt": name.encode()})
+        for uri, expected, version in (
+            (folder.as_uri(), name.encode(), ""),
+            (f"s3://bucket/{name}", f"s3://bucket/{name}".encode(), "v1"),
+        ):
+            files = sources.open(uri)
+            assert (files.version, files.read_bytes("uri.txt")) == (version, expected)
     for uri in ("/no/scheme", "ftp://host/model"):
         with pytest.raises(ValueError, match="no URI of a known scheme"):
             sources.open(uri)
@@ -399,40 +420,32 @@ def test_boto3_copies_small_and_large_objects(tmp_path: Path, s3_server: S3Serve
 
 
 @pytest.mark.unit
-def test_s3_prefix_files_sha256_streams_in_chunks_without_unbounded_read(s3) -> None:
+def test_s3_prefix_files_sha256_streams_in_chunks_without_unbounded_read(s3, monkeypatch) -> None:
+    """Release a partially read body on failure and hash the whole object afresh on retry."""
     client, _ = s3
     payload = b"0123456789abcdef" * 100
     client.objects = {"models/a/weights.safetensors": payload}
-    read_sizes: list[int | None] = []
-    closed = False
+    bodies = []
 
-    class ChunkedBody:
-        def __init__(self, data: bytes) -> None:
-            self.data = data
-            self.offset = 0
+    class ChunkedBody(io.BytesIO):
+        def read(self, size=-1):
+            assert size == 1 << 20
+            if len(bodies) == 1 and self.tell() > 0:
+                client.refuse("GetObject")
+            return super().read(min(size, 128))
 
-        def read(self, size: int | None = None) -> bytes:
-            assert size is not None and size > 0, "sha256 must stream with bounded reads"
-            read_sizes.append(size)
-            chunk = self.data[self.offset : self.offset + min(size, 128)]
-            self.offset += len(chunk)
-            return chunk
+    def streaming_get_object(**request):
+        assert request == {"Bucket": "bucket", "Key": "models/a/weights.safetensors"}
+        bodies.append(ChunkedBody(payload))
+        return {"Body": bodies[-1]}
 
-        def close(self) -> None:
-            nonlocal closed
-            closed = True
-
-    real_get_object = client.get_object
-
-    def streaming_get_object(**request: str) -> dict[str, Any]:
-        real_get_object(**request)
-        return {"Body": ChunkedBody(payload)}
-
-    client.get_object = streaming_get_object  # type: ignore[method-assign]
+    monkeypatch.setattr(client, "get_object", streaming_get_object)
     files = S3Reader.from_config({}).open("s3://bucket/models/a")
+    with pytest.raises(ArtifactSourceError, match="access denied"):
+        files.sha256("weights.safetensors")
+    assert len(bodies) == 1 and bodies[0].closed
     assert files.sha256("weights.safetensors") == hashlib.sha256(payload).hexdigest()
-    assert closed is True
-    assert len(read_sizes) > 1 and all(size == 1 << 20 for size in read_sizes)
+    assert len(bodies) == 2 and bodies[1].closed
 
 
 @pytest.mark.unit
@@ -479,63 +492,95 @@ def test_an_s3_uri_refuses_two_keys_for_the_same_file(tmp_path: Path, s3) -> Non
     assert client.downloads == []
 
 
+@st.composite
+def equivalent_paths(draw):
+    """Two distinct spellings of a filename or directory at an arbitrary depth."""
+    part = st.text("abcxyz123", min_size=1, max_size=8)
+    parents = draw(st.lists(part, max_size=4))
+    stem = draw(part)
+    # Include folds spanning multiple code points and accents that also change case.
+    left, right = draw(st.sampled_from([("A", "a"), ("ß", "ss"), ("é", "e\u0301"), ("É", "e\u0301")]))
+    base = "/".join([*parents, stem])
+    return base + left, base + right
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("first", "second"),
-    [
-        ("Weights", "weights"),
-        ("sub/W.bin", "SUB/w.bin"),
-        ("café.json", "café.json"),
-        ("CAFÉ.json", "café.json"),
-    ],
-    ids=["case", "folder-case", "nfc-nfd", "case-and-normalization"],
-)
-def test_an_s3_uri_refuses_keys_that_one_filesystem_stores_as_one_file(s3, first: str, second: str) -> None:
-    # A case-insensitive or normalizing filesystem, such as macOS's, would copy both objects to one file.
+def test_an_s3_uri_refuses_keys_that_one_filesystem_stores_as_one_file(s3) -> None:
     client, _ = s3
-    client.objects = {"models/a/config.json": b"{}", f"models/a/{first}": b"one", f"models/a/{second}": b"two"}
-    with pytest.raises(ValueError, match="multiple objects for file") as refused:
-        S3Reader.from_config({}).open("s3://bucket/models/a")
-    assert f"models/a/{first}" in str(refused.value) and f"models/a/{second}" in str(refused.value)
-    assert client.downloads == []
+    reader = S3Reader.from_config({})
+
+    @settings(max_examples=24, deadline=None)
+    @given(equivalent_paths())
+    @example(("Weights", "weights"))
+    @example(("sub/W.bin", "SUB/w.bin"))
+    @example(("café.json", "cafe\u0301.json"))
+    @example(("CAFÉ.json", "cafe\u0301.json"))
+    def check(pair):
+        first, second = pair
+        left, right = f"models/a/{first}", f"models/a/{second}"
+        # Each raw key is usable alone. The ambiguous listing must fail before a download.
+        for key, path in ((left, first), (right, second)):
+            client.objects = {key: b"weights"}
+            assert reader.open("s3://bucket/models/a").paths() == (path,)
+        client.objects = {"models/a/config.json": b"{}", left: b"one", right: b"two"}
+        with pytest.raises(ValueError, match="multiple objects for file") as refused:
+            reader.open("s3://bucket/models/a")
+        assert left in str(refused.value) and right in str(refused.value)
+        assert client.downloads == []
+
+    check()
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("first", "second", "names"),
-    [
-        ("A/x", "a/y", "models/a/A and models/a/a"),
-        ("Sub", "sub/w.bin", "models/a/Sub and models/a/sub"),
-        ("caf\u00e9/x", "cafe\u0301/y", "models/a/cafe\u0301 and models/a/caf\u00e9"),
-    ],
-    ids=["folders", "file-and-folder", "nfc-nfd-folders"],
-)
-def test_an_s3_uri_refuses_folder_names_that_one_filesystem_stores_as_one(
-    s3, first: str, second: str, names: str
-) -> None:
-    # On a case-insensitive filesystem, A/x and a/y would both land in A/, and Sub would block the folder sub/.
+def test_an_s3_uri_refuses_folder_names_that_one_filesystem_stores_as_one(s3) -> None:
     client, _ = s3
-    client.objects = {f"models/a/{first}": b"one", f"models/a/{second}": b"two"}
-    with pytest.raises(ValueError, match="differ only by letter case or Unicode normalization") as refused:
-        S3Reader.from_config({}).open("s3://bucket/models/a")
-    assert names in str(refused.value)
-    assert client.downloads == []
+    reader = S3Reader.from_config({})
+
+    @settings(max_examples=24, deadline=None)
+    @given(equivalent_paths(), st.booleans())
+    @example(("A", "a"), False)
+    @example(("Sub", "sub"), True)
+    @example(("café", "cafe\u0301"), False)
+    def check(pair, file_first):
+        client.downloads.clear()
+        first, second = pair
+        left = f"models/a/{first}" + ("" if file_first else "/x")
+        suffix = "/w.bin" if file_first else "/y"
+        right = f"models/a/{second}{suffix}"
+        client.objects = {left: b"one", right: b"two"}
+        with pytest.raises(ValueError, match="differ only by letter case or Unicode normalization") as refused:
+            reader.open("s3://bucket/models/a")
+        assert " and ".join(f"models/a/{name}" for name in sorted(pair)) in str(refused.value)
+        assert client.downloads == []
+        # Changing just the conflicting component restores two distinct, readable files.
+        fixed = f"models/a/{second}-other{suffix}"
+        client.objects = {left: b"one", fixed: b"two"}
+        files = reader.open("s3://bucket/models/a")
+        assert {f"models/a/{key}": files.read_bytes(key) for key in files.paths()} == client.objects
+
+    check()
 
 
-@pytest.mark.unit
-def test_a_hugging_face_revision_is_a_repo_and_a_full_commit() -> None:
-    revision = HuggingFaceRevision("org/model", COMMIT)
-    assert revision.uri == f"hf://org/model@{COMMIT}"
-    assert HuggingFaceRevision.from_dict(revision.to_dict()) == revision
-    for repo, commit in (
-        ("model", COMMIT),
-        ("org/model/x", COMMIT),
-        ("org/model", "main"),
-        ("org/model", COMMIT.upper()),
-    ):
+@pytest.mark.property
+@settings(max_examples=24, deadline=None)
+@given(st.text("abcde123", min_size=1, max_size=12), st.binary(min_size=20, max_size=20).map(bytes.hex))
+@example("org", COMMIT)
+@example("model-owner", "0" * 40)
+@example("model-owner", "f" * 40)
+def test_a_hugging_face_revision_is_a_repo_and_a_full_commit(owner, commit) -> None:
+    repo = f"{owner}/model"
+    reference = HuggingFaceRevision(repo, commit)
+    assert reference.uri == f"hf://{repo}@{commit}"
+    assert HuggingFaceRevision.parse(reference.uri) == HuggingFaceRevision.from_dict(reference.to_dict()) == reference
+    for invalid in ("model", f"{repo}/x", "/model", f"{owner}/"):
         with pytest.raises(ValueError):
-            HuggingFaceRevision(repo, commit)
-    for value in ({"uri": "s3://org/model", "version": COMMIT}, {"uri": "hf://org/model"}, []):
+            HuggingFaceRevision(invalid, commit)
+    for bad in ("main", COMMIT.upper(), commit[:-1], commit + "0", "G" + commit[1:]):
+        with pytest.raises(ValueError):
+            HuggingFaceRevision(repo, bad)
+        with pytest.raises(ValueError):
+            HuggingFaceRevision.parse(f"hf://{repo}@{bad}")
+    for value in ({"uri": f"s3://{repo}", "version": commit}, {"uri": f"hf://{repo}"}, []):
         with pytest.raises(ValueError, match=REFERENCE_FILE):
             HuggingFaceRevision.from_dict(value)
 

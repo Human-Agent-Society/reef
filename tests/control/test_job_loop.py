@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import math
 import tracemalloc
-from contextlib import closing, suppress
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.component_trainers import advance_job
 from tests.support.harbor_tasks import task_for
 from tests.support.job_data import submit_data
@@ -34,6 +36,7 @@ from reef.storage.data.items import NewItem
 from reef.storage.data.job_data import job_data_key
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.scenario.samples import consumed_sample_id
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import ScenarioRoot, TrainingComponent
 
@@ -97,9 +100,12 @@ def loop_with(component, *, scenario="math"):
     return JobLoop(component, scenario=scenario)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_last_job_is_set_exactly_when_a_job_has_ended():
-    assert JobLoopState("/s", (), 1, FINISHED).last_job == FINISHED
+    for finished_jobs in range(5):
+        last = FINISHED if finished_jobs else None
+        state = JobLoopState("/s", (), finished_jobs, last)
+        assert JobLoopState.from_dict(state.to_dict()).last_job == last
     for finished_jobs, last_job in ((1, None), (0, FINISHED)):
         with pytest.raises(ValueError, match="exactly when no job has ended"):
             JobLoopState("fake:base", finished_jobs=finished_jobs, last_job=last_job)
@@ -107,15 +113,17 @@ def test_last_job_is_set_exactly_when_a_job_has_ended():
         JobLoopState("/s", finished_jobs=1, last_job=FINISHED.to_dict())  # type: ignore[arg-type]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_job_outcome_has_an_error_exactly_when_the_job_failed():
-    failed = JobOutcome("j", "fake", "failed", error="boom")
-    assert JobOutcome.from_dict(failed.to_dict()) == failed
+    for event in ("finished", "failed"):
+        for error in (None, "boom", "stopped"):
+            if (event == "failed") != (error is not None):
+                with pytest.raises(ValueError, match="exactly when the job failed"):
+                    JobOutcome("j", "fake", event, error=error)
+            else:
+                result = JobOutcome("j", "fake", event, error=error)
+                assert JobOutcome.from_dict(result.to_dict()) == result
     assert FINISHED.to_dict() == {"job_id": "j0", "backend": "fake", "event": "finished", "metrics": {}}
-    with pytest.raises(ValueError, match="exactly when the job failed"):
-        JobOutcome("j", "fake", "failed")
-    with pytest.raises(ValueError, match="exactly when the job failed"):
-        JobOutcome("j", "fake", "finished", error="boom")
     with pytest.raises(ValueError, match="finished or failed"):
         JobOutcome("j", "fake", "running")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
@@ -127,29 +135,44 @@ def test_a_job_outcome_has_an_error_exactly_when_the_job_failed():
 @pytest.mark.unit
 def test_a_ready_batch_is_one_submitted_job_whose_commit_consumes_it(component):
     loop = loop_with(component)
-    submitted = submit_data(loop, JobLoopState("fake:base"), batch(), PARAMETERS)
+    data = replace(batch(), request=TrainingRequest("fit", "", "", id="b", samples=("s-b",)))
+    submitted = submit_data(loop, JobLoopState("fake:base"), data, PARAMETERS)
+    assert submitted.consumed_ids == {"b", consumed_sample_id("s-b")}
     result = submitted.result
     [job] = component.jobs
+    # The trainer retains the request. The component receives only the rows and the request ID.
+    assert job.request_id == "b" and job.data.read() == replace(data, request=None)
     assert (job.backend, job.start, job.parameters) == ("fake", "fake:base", {"objective": "sft"})
     assert result.artifact is None and result.training_job_id == job.job_id
     assert result.metrics["training_job"] == {"job_id": job.job_id, "backend": "fake", "event": "submitted"}
     assert JobLoopState.from_dict(result.state).jobs == (RunningJob(job.job_id, "fake:base"),)
     # Another scenario's request is another job.
-    other_scenario = submit_data(loop_with(component, scenario="code"), JobLoopState("fake:base"), batch(), PARAMETERS)
+    other_scenario = submit_data(loop_with(component, scenario="code"), JobLoopState("fake:base"), data, PARAMETERS)
     assert other_scenario.result.training_job_id != job.job_id
     assert len(component.jobs) == 2
 
 
 @pytest.mark.unit
-def test_a_request_names_one_job_whatever_changes_between_two_submissions(component):
-    loop = loop_with(component)
-    submitted = submit_data(loop, JobLoopState("fake:base"), batch("r1"), PARAMETERS).result.training_job_id
-    later = JobLoopState("fake:other", finished_jobs=1, last_job=FINISHED)
-    changed = replace(batch("two"), request=batch("r1").request)
-    assert submit_data(loop, later, changed, {"learning_rate": 0.5}).result.training_job_id == submitted
-    assert loop.job_id(batch("r1").request) == submitted != loop.job_id(batch("r2").request)
-    beside = JobLoop(component, scenario=loop.scenario, scenario_component="harness")
-    assert beside.job_id(batch("r1").request) != submitted
+@settings(max_examples=12, deadline=None)
+@given(
+    request_id=st.text("a/:-_é01", min_size=1, max_size=12),
+    start=st.integers(1, 2**32),
+    rate=st.floats(1e-7, 1.0),
+)
+@example(request_id="r1", start=1, rate=0.5)
+def test_a_request_names_one_job_whatever_changes_between_two_submissions(request_id, start, rate):
+    component = FakeComponent()
+    request = TrainingRequest("fit", "", "", id=request_id)
+    before = replace(batch("one"), request=request)
+    after = replace(batch("two"), request=request)
+    later = JobLoopState(f"fake:{start}", finished_jobs=1, last_job=FINISHED)
+    with closing(loop_with(component)) as loop:
+        first = submit_data(loop, JobLoopState("fake:base"), before, PARAMETERS)
+        retried = submit_data(loop, later, after, {"learning_rate": rate})
+        assert first.result.training_job_id == retried.result.training_job_id == loop.job_id(request)
+        other_request = loop.job_id(replace(request, id=request_id + ":2"))
+        beside = JobLoop(component, scenario=loop.scenario, scenario_component="harness", data_store=loop.data_store)
+        assert len({loop.job_id(request), other_request, beside.job_id(request)}) == 3
 
 
 @pytest.mark.unit
@@ -181,15 +204,26 @@ def test_the_key_of_job_data_holds_no_row():
 
 
 @pytest.mark.unit
-def test_every_job_names_its_scenario_component_and_the_job_that_the_trainer_committed_last(component):
-    loop = JobLoop(component, scenario="math", scenario_component="weights")
-    submit_data(loop, JobLoopState("fake:base"), batch(), PARAMETERS)
-    ended = JobOutcome("job-0", "fake", "finished")
-    submit_data(loop, JobLoopState("fake:base", finished_jobs=1, last_job=ended), batch("next"), PARAMETERS)
-    assert [(job.component, job.previous_job_id) for job in component.jobs] == [
-        ("weights", None),
-        ("weights", "job-0"),
-    ]
+@settings(max_examples=10, deadline=None)
+@given(failed=st.lists(st.booleans(), min_size=2, max_size=5))
+@example(failed=[False, True, False])
+def test_every_job_names_its_scenario_component_and_the_job_that_the_trainer_committed_last(failed):
+    component = FakeComponent()
+    state = JobLoopState("fake:base")
+    with closing(JobLoop(component, scenario="math", scenario_component="weights")) as loop:
+        for index, fails in enumerate(failed):
+            submitted = submit_data(loop, state, batch(str(index)), PARAMETERS)
+            running = JobLoopState.from_dict(submitted.result.state)
+            job_id = submitted.result.training_job_id
+            status = JobStatus(job_id, "failed", error="stopped") if fails else JobStatus(job_id, "finished")
+            component.statuses[job_id] = status
+            ended = loop.poll(running)
+            assert not ended.consumed_ids
+            state = JobLoopState.from_dict(ended.result.state)
+            assert state.finished_jobs == index + 1 and state.last_job.event == status.state
+    assert len(component.jobs) == len(failed)
+    assert {job.component for job in component.jobs} == {"weights"}
+    assert [job.previous_job_id for job in component.jobs] == [None, *(job.job_id for job in component.jobs[:-1])]
 
 
 @pytest.mark.unit
@@ -273,24 +307,32 @@ def test_a_candidate_keeps_its_isolation_across_restarts_and_every_checkpoint(co
 
 
 @pytest.mark.unit
-def test_a_checkpoint_moves_the_training_start_only_for_the_job_that_continues_it(tmp_path):
+@settings(max_examples=20, deadline=None)
+@given(order=st.lists(st.sampled_from(["named", "continuing"]), min_size=1, max_size=12))
+@example(order=["named", "continuing", "named", "continuing"])
+def test_a_checkpoint_moves_the_training_start_only_for_the_job_that_continues_it(order):
     component = FakeComponent(runs_concurrent_jobs=True)
-    loop = loop_with(component)
     named, continuing = RunningJob("named", "fake:a1", train_from="a1"), RunningJob("continuing", "fake:base")
     state = JobLoopState("fake:base", (named, continuing))
-    saved = SavedCheckpoint(1, str(tmp_path / "1"), None, content="named:1")
-
-    published = loop.publish(state, named, saved).result
-    # The commit names the start of the job, so its artifact does not become the training start.
-    assert published.train_from == "a1"
-    assert JobLoopState.from_dict(published.state) == JobLoopState(
-        "fake:base", (RunningJob("named", "fake:a1", 1, "a1"), continuing)
-    )
-    published = loop.publish(state, continuing, saved).result
-    assert published.train_from is None
-    assert JobLoopState.from_dict(published.state) == JobLoopState(
-        saved.path, (named, RunningJob("continuing", "fake:base", 1))
-    )
+    saved = {"named": [], "continuing": []}
+    with closing(loop_with(component)) as loop:
+        component.statuses = {key: JobStatus(key, "running") for key in saved}
+        for step, key in enumerate(order, 1):
+            checkpoint = SavedCheckpoint(step, f"/{key}/{step}", None, content=f"{key}:{step}")
+            saved[key].append(checkpoint)
+            component.statuses[key] = JobStatus(key, "running", tuple(saved[key]))
+            published = loop.poll(state).result
+            assert published.training_job_id == key and published.artifact.content == checkpoint.content
+            assert published.train_from == ("a1" if key == "named" else None)
+            state = JobLoopState.from_dict(published.state)
+            assert state == JobLoopState(
+                saved["continuing"][-1].path if saved["continuing"] else "fake:base",
+                (
+                    replace(named, checkpoints_handled=len(saved["named"])),
+                    replace(continuing, checkpoints_handled=len(saved["continuing"])),
+                ),
+            )
+            assert loop.poll(state) is None
 
 
 @pytest.mark.unit
@@ -334,11 +376,19 @@ def test_a_new_start_cancels_only_the_job_that_continues_the_start_and_cancel_ca
 
 @pytest.mark.unit
 def test_a_job_that_continues_the_start_waits_for_the_end_of_a_cancelled_one():
-    loop = loop_with(FakeComponent(runs_concurrent_jobs=True))
+    component = FakeComponent(runs_concurrent_jobs=True)
+    loop = loop_with(component)
     state = loop.started_from(JobLoopState("fake:base", (RunningJob("old", "fake:base"),)), "fake:new")
-    # The cancelled job still runs: a job with its own start goes, one that continues the start waits.
     assert loop.accepts_job(state, continues=False) and not loop.accepts_job(state, continues=True)
-    assert loop.accepts_job(JobLoopState("fake:new"), continues=True)
+    with pytest.raises(ValueError, match="one such job at a time"):
+        submit_data(loop, state, batch("next"), PARAMETERS)
+    named = submit_data(loop, state, batch("named"), PARAMETERS, start="fake:a1", train_from="a1")
+    component.statuses["old"] = JobStatus("old", "finished")
+    ended = loop.poll(JobLoopState.from_dict(named.result.state))
+    state = JobLoopState.from_dict(ended.result.state)
+    assert loop.accepts_job(state, continues=True)
+    submit_data(loop, state, batch("next"), PARAMETERS)
+    assert [job.start for job in component.jobs] == ["fake:a1", "fake:new"]
 
 
 @pytest.mark.unit
@@ -388,7 +438,7 @@ def test_each_saved_checkpoint_is_published_and_the_next_job_continues_from_it(c
     assert component.jobs[-1].start == first.path
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_committed_state_round_trips_and_checks_its_values():
     state = JobLoopState("/s", (RunningJob("j", "/other", 2, "a1"), RunningJob("k", "/s")), 3, FINISHED)
     assert state.to_dict()["jobs"] == [
@@ -396,6 +446,16 @@ def test_the_committed_state_round_trips_and_checks_its_values():
         {"job_id": "k", "start": "/s", "checkpoints_handled": 0, "train_from": None},
     ]
     assert JobLoopState.from_dict(state.to_dict()) == state
+    for count in range(1, 6):
+        jobs = tuple(RunningJob(f"j{i}", f"/{i}", i, f"a{i}") for i in range(count))
+        saved = JobLoopState("/s", jobs, 3, FINISHED)
+        encoded = saved.to_dict()
+        assert JobLoopState.from_dict(encoded) == saved
+        for position in range(count):
+            malformed = saved.to_dict()
+            malformed["jobs"][position]["checkpoints_handled"] = -1
+            with pytest.raises(ValueError, match="checkpoints_handled"):
+                JobLoopState.from_dict(malformed)
     # A state that cannot be read is refused, not taken for an untrained scenario.
     for unreadable in ({}, {"start": "/s"}, {**state.to_dict(), "evaluations": []}, {**state.to_dict(), "job": None}):
         with pytest.raises(ValueError, match="keys"):
@@ -424,11 +484,15 @@ def test_the_committed_state_round_trips_and_checks_its_values():
         RunningJob("j", "/s", train_from="")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_state_from_before_concurrent_jobs_reads_as_one_job_that_continues_the_start():
     older = {"start": "/s", "job": {"job_id": "j", "checkpoints_handled": 2}, "finished_jobs": 1}
     older["last_job"] = FINISHED.to_dict()
-    assert JobLoopState.from_dict(older) == JobLoopState("/s", (RunningJob("j", "/s", 2),), 1, FINISHED)
+    for count in range(6):
+        older["job"]["checkpoints_handled"] = count
+        restored = JobLoopState.from_dict(older)
+        assert restored == JobLoopState("/s", (RunningJob("j", "/s", count),), 1, FINISHED)
+        assert JobLoopState.from_dict(restored.to_dict()) == restored
     assert JobLoopState.from_dict({**older, "job": None}) == JobLoopState("/s", (), 1, FINISHED)
     with pytest.raises(ValueError, match="job_id and checkpoints_handled"):
         JobLoopState.from_dict({**older, "job": {"job_id": "j"}})
@@ -439,8 +503,17 @@ def test_a_checkpoint_publication_refuses_a_training_metric_that_it_would_overwr
     loop = loop_with(component)
     state = JobLoopState.from_dict(submit_data(loop, JobLoopState("fake:base"), batch(), PARAMETERS).result.state)
     reserved = SavedCheckpoint(1, str(tmp_path / "1"), None, {"training_job": 1}, content="stored:1")
+    key = state.jobs[0].job_id
+    component.statuses[key] = JobStatus(key, "finished", (reserved,))
     with pytest.raises(ValueError, match="training metrics name 'training_job'"):
-        loop.publish(state, state.jobs[0], reserved)
+        loop.poll(state)
+    # A bad checkpoint cannot be silently skipped in favor of the job end.
+    corrected = replace(reserved, metrics={"loss": 0.3})
+    component.statuses[key] = JobStatus(key, "finished", (corrected,))
+    published = loop.poll(state).result
+    assert published.metrics["loss"] == 0.3 and published.metrics["training_job"]["event"] == "checkpoint"
+    end = loop.poll(JobLoopState.from_dict(published.state))
+    assert end.result.metrics["training_job"]["event"] == "finished"
 
 
 def job_trainer(state: JobLoopState, component: TrainingComponent) -> Trainer:
@@ -482,12 +555,14 @@ def test_a_start_whose_stop_fails_changes_no_trainer_and_one_with_a_record_stops
     assert JobLoopState.from_dict(trainer.state) == running and component.cancelled == []
     # A train_from: the trainer takes the start that its record names, and a retry stops the job.
     refusals.append("the queue did not take the cancel")
-    for _ in range(2):
-        with suppress(RuntimeError), trainer.starting_from("fake:old"):
-            pass
-    assert JobLoopState.from_dict(trainer.state) == JobLoopState(
-        "fake:old", (RunningJob("job-1", "/start", cancelled=True),)
-    )
+    with pytest.raises(RuntimeError, match="did not take the cancel"), trainer.starting_from("fake:old"):
+        pass
+    recorded = JobLoopState("fake:old", (RunningJob("job-1", "/start", cancelled=True),))
+    assert JobLoopState.from_dict(trainer.state) == recorded
+    assert not component.cancelled
+    with trainer.starting_from("fake:old"):
+        pass
+    assert JobLoopState.from_dict(trainer.state) == recorded
     assert component.cancelled == ["job-1"]
 
 
@@ -516,11 +591,17 @@ def test_start_from_is_refused_while_a_commit_is_pending(component):
     pending = job_trainer(running, component)
     component.statuses["job-2"] = JobStatus("job-2", "finished")
     assert not pending.has_pending_commit
-    assert advance_job(pending.jobs) is not None
-    assert pending.has_pending_commit
+    ended = advance_job(pending.jobs)
+    assert ended is not None and pending.has_pending_commit
     with pytest.raises(CommitPendingError, match="waits for its commit"):
         pending.start_from("fake:old")
     assert component.cancelled == [] and JobLoopState.from_dict(pending.state) == running
+    pending.jobs.settle_commit(pending.jobs.prepare_commit(ended))
+    pending.start_from("fake:old")
+    assert JobLoopState.from_dict(pending.state) == JobLoopState(
+        "fake:old", (), 1, JobOutcome("job-2", "fake", "finished")
+    )
+    assert not component.cancelled
 
 
 @pytest.mark.unit

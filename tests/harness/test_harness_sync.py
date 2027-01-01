@@ -110,10 +110,22 @@ def test_the_merge_keeps_each_sides_own_changes_and_merges_text_parts_by_line() 
     assert merge_trees(base, head, head, layout).tree == head
 
 
-def test_two_notes_added_at_one_place_keep_both_the_heads_first() -> None:
-    assert merge_lines("- a\n", "- a\n- from Reef\n", "- a\n- from you\n") == "- a\n- from Reef\n- from you\n"
-    assert merge_lines("x\ny\n", "X\ny\n", "X\ny\n") == "X\ny\n"
-    assert merge_lines("x\ny\n", "X\ny\n", "x2\ny\n") is None
+def test_three_way_merge_handles_edits_and_insertions_at_every_line_boundary() -> None:
+    lines = ["start\n", "middle\n", "end\n"]
+    base = "".join(lines)
+    for index in range(len(lines) + 1):
+        before, after = "".join(lines[:index]), "".join(lines[index:])
+        head, client = before + "H\n" + after, before + "C\n" + after
+        assert merge_lines(base, head, client) == before + "H\nC\n" + after
+        assert merge_lines(base, head, head) == head
+
+    for left, line in enumerate(lines):
+        head = base.replace(line, "H\n")
+        assert merge_lines(base, head, head) == head
+        for right, other in enumerate(lines):
+            client = base.replace(other, "C\n")
+            expected = None if left == right else head.replace(other, "C\n")
+            assert merge_lines(base, head, client) == expected
 
 
 BINDINGS = {"claude": "anthropic", "codex": "responses", "opencode": "openai", "pi": "openai"}
@@ -124,7 +136,10 @@ def test_a_layer_installs_the_artifact_as_the_agents_plugin_with_the_token_off_t
     descriptor = get_adapter(adapter)
     served = ModelBinding(base_url="http://upstream.invalid", model="m1", api=BINDINGS[adapter])
     tree = HarnessTree({"skills/fix/SKILL.md": SKILL})
-    layer = layer_install(tree, descriptor, served, "http://reef.invalid/reef/scenarios/s", "/home/a/install")
+    scenario_url = f"http://reef.invalid/reef/scenarios/{quote('org/team#1?a=b%20c d', safe='')}"
+    layer = layer_install(tree, descriptor, served, scenario_url, "/home/a/install")
+    expected_url = scenario_url if adapter == "claude" else f"{scenario_url}/v1"
+    assert layer_base_url(adapter, dict(layer.files), list(layer.args)) == expected_url
     assert all(TOKEN_PLACEHOLDER not in arg for command in (layer.args, *layer.register) for arg in command)
     assert TOKEN_PLACEHOLDER in "".join(layer.files.values()) + "".join(layer.env.values())
     assert any("{name}" in template for template in layer.synced)
@@ -231,17 +246,6 @@ def layer_base_url(adapter: str, files: dict[str, str], args: list[str]) -> str:
         return str(json.loads(files["pi-agent/models.json"])["providers"]["reef"]["baseUrl"])
     provider_arg = next(arg for arg in args if arg.startswith("model_providers.reef="))
     return provider_arg.split('base_url="', 1)[1].split('"', 1)[0]
-
-
-@pytest.mark.parametrize("adapter", sorted(BINDINGS))
-def test_a_layer_preserves_a_quoted_scenario_url(adapter: str) -> None:
-    """A percent-encoded scenario name with ``/``, ``#``, ``?``, ``%20``, and spaces stays intact across adapters."""
-    descriptor = get_adapter(adapter)
-    served = ModelBinding(base_url="http://upstream.invalid", model="m1", api=BINDINGS[adapter])
-    scenario_url = f"http://reef.invalid/reef/scenarios/{quote('org/team#1?a=b%20c d', safe='')}"
-    layer = layer_install(HarnessTree({}), descriptor, served, scenario_url, "/home/a/install")
-    expected = scenario_url if adapter == "claude" else f"{scenario_url}/v1"
-    assert layer_base_url(adapter, dict(layer.files), list(layer.args)) == expected
 
 
 @pytest.mark.parametrize("adapter", sorted(BINDINGS))

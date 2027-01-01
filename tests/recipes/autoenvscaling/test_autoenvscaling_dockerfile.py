@@ -8,13 +8,12 @@ import random
 import sys
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
 from copy import deepcopy
 from types import ModuleType
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from tests.recipes.autoenvscaling.rounds import RECIPE
 from tests.support.harbor_tasks import DOCUMENT
@@ -74,21 +73,18 @@ PIECES = (
 )
 
 
-@pytest.fixture
-def spade(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
-    with load_spade(monkeypatch) as module:
-        yield module
-
-
-@contextmanager
-def load_spade(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
-    """``designer.py`` of SPADE's recipe directory."""
-    monkeypatch.syspath_prepend(str(SPADE))
-    for name in ("designer", "experience"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    yield importlib.import_module("designer")
-    for name in ("designer", "experience"):
-        sys.modules.pop(name, None)
+@pytest.fixture(scope="module")
+def spade() -> ModuleType:
+    """Import the second reader once, without leaving its recipe directory on the search path."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(SPADE))
+        for name in ("designer", "experience"):
+            patch.delitem(sys.modules, name, raising=False)
+        try:
+            return importlib.import_module("designer")
+        finally:
+            for name in ("designer", "experience"):
+                sys.modules.pop(name, None)
 
 
 def reading(module: ModuleType, dockerfile: str) -> dict[str, Any]:
@@ -144,7 +140,7 @@ def test_a_random_dockerfile_is_a_task_or_a_refusal() -> None:
     assert 0 < refusals.count("") < len(refusals)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("name", "missing"),
     [
@@ -161,11 +157,12 @@ def test_a_random_dockerfile_is_a_task_or_a_refusal() -> None:
         ("a comment in a continued line", []),
     ],
 )
-def test_a_copy_is_refused_for_the_sources_that_docker_does_not_find(name: str, missing: list[str]) -> None:
-    assert admission.missing_copy_sources(DOCKERFILES[name], CONTEXT) == missing
+def test_a_copy_is_refused_for_the_sources_that_docker_does_not_find(name: str, missing: list[str], spade) -> None:
+    for reader in (admission, spade):
+        assert reader.missing_copy_sources(DOCKERFILES[name], CONTEXT) == missing
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("name", "refusal"),
     [
@@ -179,8 +176,10 @@ def test_a_copy_is_refused_for_the_sources_that_docker_does_not_find(name: str, 
     ],
 )
 def test_a_dockerfile_is_a_task_or_is_refused_with_the_reason(name: str, refusal: str) -> None:
-    found = refusal_of({"Dockerfile": DOCKERFILES[name], "a.conf": "x", "conf/b.txt": "x"})
-    assert refusal in found and bool(refusal) == bool(found)
+    files = {"Dockerfile": DOCKERFILES[name], "a.conf": "x", "conf/b.txt": "x"}
+    for context in (files, dict(reversed(files.items())), {**files, "docs/README": "notes"}):
+        found = refusal_of(context)
+        assert refusal in found and bool(refusal) == bool(found)
 
 
 @pytest.mark.unit
@@ -202,29 +201,6 @@ def test_the_reading_of_a_long_dockerfile_takes_little_time(files: dict[str, str
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("section", "path"),
-    [
-        ("environment", "docker-compose.yaml"),
-        ("environment", "Docker-Compose.yaml"),
-        ("tests", "docker-compose.yaml"),
-        ("tests", "DOCKER-COMPOSE.YAML"),
-    ],
-)
-def test_a_compose_file_is_refused(section: str, path: str) -> None:
-    document = {**DOCUMENT, "environment": dict(DOCUMENT["environment"]), "tests": dict(DOCUMENT["tests"])}
-    document[section][path] = "services:\n  main:\n    platform: linux/amd64\n"
-    with pytest.raises(admission.AdmissionError, match=r"must not hold a docker-compose\.yaml"):
-        admission.task_files(document)
-
-
-@pytest.mark.unit
-def test_a_compose_file_below_a_directory_is_kept() -> None:
-    # Only the file Harbor gives to Docker Compose, directly under environment/ or tests/, is refused.
-    assert refusal_of({"Dockerfile": TMUX, "conf/docker-compose.yaml": "services: {}\n"}) == ""
-
-
-@pytest.mark.unit
 def test_the_readers_have_the_same_limits(spade: ModuleType) -> None:
     for name in ("MAX_WILDCARD_SOURCES", "MAX_WILDCARD_CHARS", "COPY_FLAGS", "ESCAPE_DIRECTIVE", "HEREDOC_PATTERN"):
         assert getattr(admission, name) == getattr(spade, name), name
@@ -233,17 +209,20 @@ def test_the_readers_have_the_same_limits(spade: ModuleType) -> None:
 
 
 # Fixes: 66f3e2329
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     st.sampled_from(("environment", "tests")),
     st.tuples(*(st.sampled_from((c, c.upper())) for c in "docker-compose.yaml")),
-    st.integers(1, 3),
+    st.lists(st.sampled_from(("conf", "a", "b", "environment", "nested")), min_size=1, max_size=3),
+    st.text(alphabet="abc: {}\n", max_size=50),
 )
-def test_only_the_root_compose_filename_is_reserved_in_any_case(section, letters, depth):
+@example("tests", tuple("DOCKER-COMPOSE.YAML"), ["nested", "environment"], "")
+@example("environment", tuple("docker-compose.yaml"), ["a", "b"], "services: {}\n")
+def test_only_the_root_compose_filename_is_reserved_in_any_case(section, letters, folders, content):
     name = "".join(letters)
-    nested = "conf/" * depth + name
+    nested = "/".join([*folders, name])
     doc = deepcopy(DOCUMENT)
-    doc[section][nested] = "services: {}\n"
+    doc[section][nested] = content
     assert admission.task_files(doc)[f"{section}/{nested}"] == doc[section][nested]
     doc[section][name] = doc[section].pop(nested)
     with pytest.raises(admission.AdmissionError, match=r"must not hold a docker-compose\.yaml"):
@@ -251,13 +230,16 @@ def test_only_the_root_compose_filename_is_reserved_in_any_case(section, letters
 
 
 # Fixes: fa22c513e, e058de680, a9475d78a
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     st.lists(st.text("abcxyz", min_size=1, max_size=8), min_size=1, max_size=6, unique=True),
     st.sampled_from((".", "_", "pkg/__", "_lib/.", ".config/_")),
     st.sampled_from(("COPY", "ADD", "copy --chmod=755")),
+    st.data(),
 )
-def test_both_readers_check_every_source_including_hidden_and_underscore_files(names, prefix, instruction):
+def test_both_readers_check_every_source_including_hidden_and_underscore_files(
+    spade, names, prefix, instruction, data
+):
     sources = [prefix + name + ".py" for name in names]
     dockerfile = TMUX + instruction + " " + " ".join(sources) + " /app/\n"
     doc = deepcopy(DOCUMENT)
@@ -266,12 +248,15 @@ def test_both_readers_check_every_source_including_hidden_and_underscore_files(n
     context.update(dict.fromkeys(sources, "pass\n"))
     files = admission.task_files(doc)
     assert all(files[f"environment/{name}"] == "pass\n" for name in sources)
-    with pytest.MonkeyPatch.context() as patch, load_spade(patch) as designer:
-        for reader in (admission, designer):
-            assert reader.missing_copy_sources(dockerfile, list(context)) == []
-        for missing in sources[::2]:
-            del context[missing]
-        for reader in (admission, designer):
-            assert reader.missing_copy_sources(dockerfile, list(context)) == sources[::2]
-        with pytest.raises(admission.AdmissionError, match="names no file"):
-            admission.task_files(doc)
+    for reader in (admission, spade):
+        assert reader.missing_copy_sources(dockerfile, list(context)) == []
+    omitted = data.draw(st.sets(st.sampled_from(sources), min_size=1))
+    for missing in omitted:
+        del context[missing]
+    for reader in (admission, spade):
+        assert reader.missing_copy_sources(dockerfile, list(context)) == [name for name in sources if name in omitted]
+    with pytest.raises(admission.AdmissionError, match="names no file"):
+        admission.task_files(doc)
+    context.update(dict.fromkeys(omitted, "restored"))
+    restored = admission.task_files(doc)
+    assert all(restored[f"environment/{name}"] == "restored" for name in omitted)

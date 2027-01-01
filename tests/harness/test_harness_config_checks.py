@@ -7,6 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.harness_render import descriptor_data, write_descriptor
 
 import reef.harness.adapters
@@ -31,66 +33,92 @@ def test_every_descriptor_file_is_a_bundled_adapter() -> None:
     assert {path.parent.name for path in adapters_dir.glob(f"*/{ADAPTER_FILE}")} == set(BUILTIN_ADAPTERS)
 
 
-@pytest.mark.parametrize(
-    ("source", "value", "expected"),
-    [
-        # Eq and IsIn compare with types: a boolean equals only a boolean, and a string never a number.
-        ("Eq(false)", False, True),
-        ("Eq(false)", 0, False),
-        ("Eq(false)", "false", False),
-        ("Eq(1)", 1.0, True),
-        ("Eq([])", [], True),
-        ("Eq({})", {}, True),
-        ('Eq({"a": [1, null]})', {"a": [1, None]}, True),
-        ("Eq(-1)", -1, True),
-        ('IsIn(["a", 1])', 1, True),
-        ('IsIn(["a", 1])', "1", False),
-        # Text matchers read a scalar's JSON text and match no object, list or absent key.
-        ('Strip(Lowercase(IsIn(["0", "false", ""])))', 0, True),
-        ('Strip(Lowercase(IsIn(["0", "false", ""])))', " FALSE ", True),
-        ('Strip(Lowercase(IsIn(["0", "false", ""])))', "   ", True),
-        ('Strip(Lowercase(IsIn(["0", "false", ""])))', False, True),
-        ('Lowercase(Eq("x"))', {"x": 1}, False),
-        ('Uppercase(Eq("ABC"))', "abc", True),
-        ('StartsWith("!!js ")', "!!js 1", True),
-        ('StartsWith("!!js ")', ABSENT, False),
-        ('EndsWith("_MODEL")', "SUBAGENT_MODEL", True),
-        ('HasSubstr("PROXY")', "HTTPS_PROXY", True),
-        ('MatchesRegex("a+")', "aaa", True),
-        ('MatchesRegex("a+")', "aaab", False),
-        # Only IsAbsent, Not and Each match an absent key.
-        ("IsAbsent()", ABSENT, True),
-        ("IsAbsent()", None, False),
-        ('Not(Eq("x"))', ABSENT, True),
-        ('Each(Key(Eq("a")))', ABSENT, True),
-        ('Contains(Key(Eq("a")))', ABSENT, False),
-        ("IsObject()", ABSENT, False),
-        # Each and Contains visit an object's entries or a list's items, and nothing else.
-        ('Each(Key(IsIn(["a", "b"])))', {"a": 1, "b": 2}, True),
-        ('Each(Key(IsIn(["a", "b"])))', {"a": 1, "c": 2}, False),
-        ("Each(Value(IsObject()))", {"a": {}, "b": "x"}, False),
-        ("Each(Ge(1))", [1, 2], True),
-        ("Each(Ge(1))", "12", False),
-        ('Contains(Key(IsIn(["model", "models"])))', {"metadata": 1, "models": []}, True),
-        ('Contains(Eq("a"))', ["b", "a"], True),
-        ('Key(Eq("a"))', "a", False),
-        # ParseJson reads a string; a value that is not JSON matches nothing.
-        ('ParseJson(AllOf(IsObject(), Not(Contains(Key(Eq("model"))))))', '{"metadata": {}}', True),
-        ('ParseJson(AllOf(IsObject(), Not(Contains(Key(Eq("model"))))))', '{"model": "m"}', False),
-        ("ParseJson(IsObject())", "{model: m}", False),
-        ("ParseJson(IsObject())", '﻿{"a": 1}', False),
-        ("ParseJson(IsObject())", {"a": 1}, False),
-        # Numbers, and the booleans that Python counts as integers.
-        ("AllOf(IsInt(), Ge(1))", 3, True),
-        ("AllOf(IsInt(), Ge(1))", 0, False),
-        ("AllOf(IsInt(), Ge(1))", True, False),
-        ("Ge(1)", "5", False),
-        ("AnyOf(IsAbsent(), Eq(null))", None, True),
-        ("AnyOf(IsAbsent(), Eq(null))", "", False),
-    ],
+SCALARS = (
+    st.none() | st.booleans() | st.integers(-9, 9) | st.sampled_from(["a", "x", "1", "false", " FALSE ", "   ", ""])
 )
-def test_a_matcher_matches_by_its_definition(source: str, value: object, expected: bool) -> None:
-    assert parse_matcher(source, None).matches(value) is expected
+JSON_VALUES = st.recursive(
+    SCALARS,
+    lambda children: (
+        st.lists(children, max_size=3)
+        | st.dictionaries(st.sampled_from(["a", "b", "model", "models"]), children, max_size=3)
+    ),
+    max_leaves=10,
+)
+
+
+@pytest.mark.property
+@given(JSON_VALUES, JSON_VALUES)
+@example({"a": [1, None]}, {"a": [True, None]})
+@example(False, 0)
+@example(1, "1")
+def test_literal_matchers_agree_with_typed_json_equality(value, other):
+    # Integer-only numbers make canonical JSON an independent oracle, including nested bool/int pairs.
+    literal = json.dumps(value, sort_keys=True)
+    equal = literal == json.dumps(other, sort_keys=True)
+    matcher = parse_matcher(f"Eq({literal})", None)
+    assert matcher.matches(value) and matcher.matches(other) == equal
+    options = parse_matcher(f'IsIn(["alternative", {literal}])', None)
+    assert options.matches(value) and options.matches(other) == equal
+    if type(value) is int:
+        assert matcher.matches(float(value))
+
+
+@pytest.mark.property
+@given(JSON_VALUES | st.just(ABSENT))
+@example(ABSENT)
+@example("x")
+@example(["b", "a"])
+@example({"models": [], "metadata": 1})
+@example([1, 2])
+def test_composite_matchers_obey_json_collection_and_absence_rules(value):
+    def matches(source):
+        return parse_matcher(source, None).matches(value)
+
+    obj, array = isinstance(value, dict), isinstance(value, list)
+    assert matches("AnyOf(IsAbsent(), Eq(null))") == (value is ABSENT or value is None)
+    assert matches('Not(Eq("x"))') == (value != "x")
+    assert matches("IsObject()") == obj
+    assert matches("AllOf(IsInt(), Ge(1))") == (type(value) is int and value > 0)
+    assert matches('Each(Key(IsIn(["a", "b"])))') == (
+        value is ABSENT or (obj and set(value) <= {"a", "b"}) or value == []
+    )
+    assert matches('Contains(Key(IsIn(["model", "models"])))') == (obj and bool({"model", "models"} & value.keys()))
+    assert matches("Each(Value(IsObject()))") == (
+        value is ABSENT or (obj and all(isinstance(v, dict) for v in value.values())) or value == []
+    )
+    assert matches("Each(Ge(1))") == (
+        value is ABSENT or value == {} or (array and all(type(v) is int and v >= 1 for v in value))
+    )
+    assert matches('Contains(Eq("a"))') == (array and "a" in value)
+    assert not matches('Key(Eq("a"))')
+    text = value if isinstance(value, str) else json.dumps(value) if value is not ABSENT else None
+    assert matches('Strip(Lowercase(IsIn(["0", "false", ""])))') == (
+        not obj and not array and text is not None and text.strip().lower() in ("0", "false", "")
+    )
+    assert matches('StartsWith("a")') == (isinstance(value, str) and value.startswith("a"))
+
+
+@pytest.mark.property
+@given(st.text(alphabet="abAB_!", max_size=16))
+@example("aaa")
+@example("aaab")
+def test_text_matchers_compare_the_whole_scalar_or_the_requested_part(text):
+    literal = json.dumps(text.upper())
+    assert parse_matcher(f"Uppercase(Eq({literal}))", None).matches(text)
+    assert parse_matcher('EndsWith("b")', None).matches(text) == text.endswith("b")
+    assert parse_matcher('HasSubstr("a")', None).matches(text) == ("a" in text)
+    assert parse_matcher('MatchesRegex("a+")', None).matches(text) == (set(text) == {"a"})
+
+
+@pytest.mark.property
+@given(st.dictionaries(st.sampled_from(["metadata", "model", "other"]), JSON_VALUES))
+def test_parse_json_checks_nested_object_keys_and_refuses_unreadable_bodies(body):
+    matcher = parse_matcher('ParseJson(AllOf(IsObject(), Not(Contains(Key(Eq("model"))))))', None)
+    encoded = json.dumps(body)
+    assert matcher.matches(encoded) == ("model" not in body)
+    assert not matcher.matches(body)
+    assert not matcher.matches("\ufeff" + encoded)
+    assert not matcher.matches(encoded[:-1])
 
 
 @pytest.mark.parametrize(

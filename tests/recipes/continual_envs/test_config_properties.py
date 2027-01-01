@@ -14,7 +14,7 @@ from reef_client.recipe import Reef
 from recipes.beta.continual_envs.recipe.src import pool, progress, service, sessions, task_files
 
 SCRIPT = Path(pool.__file__).with_name("run.py")
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 
 def start_round(config, finish):
@@ -49,13 +49,16 @@ def test_missing_configuration_finishes_the_run_with_all_missing_fields(missing,
     assert exited.value.code == 0
     finish.assert_called_once()
     reason = finish.call_args.args[0]
-    assert all(name in reason.split(":")[0] for name in missing)
+    expected = [name for name in ("service_url", "spec", "generator") if name in missing]
+    assert reason.partition(":")[0] == "config needs " + ", ".join(expected)
 
 
 # Fixes: 57ea11092
 @settings(max_examples=18, deadline=None)
-@given(st.from_regex(r"REEF_[A-Z]{1,12}", fullmatch=True))
+@given(st.from_regex(r"REEF_[A-Za-z0-9_]{1,20}", fullmatch=True))
 def test_internal_variables_are_refused_before_contacting_the_service(variable):
+    finish = Mock()
     with pytest.raises(SystemExit, match="never goes to the generation service") as exited:
-        start_round({"token_env": variable}, Mock())
+        start_round({"token_env": variable}, finish)
     assert variable in str(exited.value)
+    finish.assert_not_called()

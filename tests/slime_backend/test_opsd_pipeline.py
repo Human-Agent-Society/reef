@@ -81,7 +81,7 @@ def test_the_row_of_a_sample_without_a_teacher_request_holds_its_own_sequence(sc
     assert (data["teacher_tokens"] == data["tokens"]) == (not hinted)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_opsd_driver_options_travel_from_argv_onto_args() -> None:
     family = resolve_loss_family(OPSD)
     settings, remaining = family.parse_driver_options(
@@ -114,8 +114,13 @@ def test_opsd_driver_options_travel_from_argv_onto_args() -> None:
     )
     assert (args.distill_anchor_weight, args.distill_success_reward_threshold) == (0.25, 0.5)
 
-    defaults = SimpleNamespace()
+    # A subsequent job's default options must reset the anchor and all shared distillation fields.
+    defaults = args
     family.apply_driver_options(defaults, None)
+    stamped = {
+        key.removeprefix("distill_"): value for key, value in vars(defaults).items() if key.startswith("distill_")
+    }
+    assert OpsdSettings(**stamped) == OpsdSettings()
     # The defaults of the method: the forward KL on the teacher's 64 highest ids with a bucket for the rest, no
     # importance weight, a self-teacher that moves by 1% for each step, the weights of the start as the anchor, and
     # a tenth of the weight for an attempt with the full score.
@@ -139,7 +144,7 @@ def test_opsd_driver_options_travel_from_argv_onto_args() -> None:
     assert "distill_sample_weights" in family.external_batch_keys
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("name", "value", "message"),
     [
@@ -151,5 +156,12 @@ def test_opsd_driver_options_travel_from_argv_onto_args() -> None:
     ],
 )
 def test_the_settings_refuse_invalid_values(name: str, value: Any, message: str) -> None:
+    family = resolve_loss_family(OPSD)
+    settings, remaining = family.parse_driver_options(["--opsd-top-k=8", "--opsd-anchor-weight=0.25"])
+    assert not remaining
+    args = SimpleNamespace()
+    family.apply_driver_options(args, settings)
+    stamped = {key.removeprefix("distill_"): value for key, value in vars(args).items() if key.startswith("distill_")}
+    assert OpsdSettings(**stamped) == settings
     with pytest.raises(ValueError, match=message):
-        OpsdSettings(**{name: value})
+        OpsdSettings(**{**stamped, name: value})

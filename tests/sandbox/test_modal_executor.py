@@ -89,12 +89,14 @@ class Sandbox:
         self.terminated = True
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_settings_take_the_modal_options_and_refuse_the_local_sandboxs() -> None:
-    executor = ModalExecutor.from_config(
+    executor = remote_executor(
+        "modal",
         {"modal_app": "reef-x", "modal_cpu": 2, "modal_memory_mb": 4096, "forward_ports": [8900, 8900, 8901]},
         {},
     )
+    assert isinstance(executor, ModalExecutor)
     assert (executor.app_name, executor.cpu, executor.memory_mb) == ("reef-x", 2.0, 4096)
     assert executor.forward_ports == (8900, 8901)
     for section, message in [
@@ -106,12 +108,18 @@ def test_the_settings_take_the_modal_options_and_refuse_the_local_sandboxs() -> 
         ({"env_from": ["MISSING"]}, "requires environment variable 'MISSING'"),
     ]:
         with pytest.raises(SandboxUnavailableError, match=message):
-            ModalExecutor.from_config(section, {})
+            build_executor({"provider": "modal", **section}, environ={})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_factory_builds_each_provider_from_its_own_options(monkeypatch) -> None:
-    monkeypatch.setattr(ModalExecutor, "preflight", lambda self: None)
+    sandbox = Sandbox()
+    created = fake_modal(monkeypatch, [sandbox])
+    credentials = {"token_id": "example-id"}
+    monkeypatch.setitem(sys.modules, "modal.config", types.SimpleNamespace(config=credentials))
+    with pytest.raises(SandboxUnavailableError, match="credentials"):
+        build_executor({"provider": "modal", "modal_app": "reef-y"})
+    credentials["token_secret"] = "example-token"
     built = build_executor({"provider": "modal", "modal_app": "reef-y"})
     assert isinstance(built, ModalExecutor) and built.app_name == "reef-y"
     # A caller's own settings beside the provider's options are not the provider's to read.
@@ -119,23 +127,37 @@ def test_the_factory_builds_each_provider_from_its_own_options(monkeypatch) -> N
         "modal", {"timeout_s": 5, "modal_image": "img"}, {}, timeout_s=90, owner_anchor=Path("/x")
     )
     assert isinstance(chosen, ModalExecutor) and (chosen.image, chosen.timeout_s) == ("img", 90)
-    assert chosen.owner == deployment_owner(Path("/x"))
+    chosen.open().close()
+    (options,) = created
+    assert options["image"].steps == ("img",)
+    assert options["tags"]["reef_owner"] == deployment_owner(Path("/x"))
+    assert options["timeout"] == 90 + remote.SANDBOX_MARGIN_S
+    assert sandbox.terminated
     with pytest.raises(SandboxUnavailableError, match="unknown cloud sandbox 'docker'"):
         remote_executor("docker", {}, {})
     with pytest.raises(ReefError, match="use one of 'none', 'host', 'e2b', 'modal'"):
         build_executor({"provider": "docker"})
 
 
-@pytest.mark.unit
-def test_a_program_runs_from_the_named_image_or_one_built_from_its_npm_package() -> None:
-    bound, binary = ModalExecutor().for_program(Program())
+@pytest.mark.integration
+def test_a_program_runs_from_the_named_image_or_one_built_from_its_npm_package(monkeypatch) -> None:
+    built, registry = Sandbox(), Sandbox()
+    created = fake_modal(monkeypatch, [built, registry])
+    bound, binary = remote_executor("modal", {}, {}).for_program(Program())
     assert isinstance(bound, ModalExecutor) and (bound.npm_package, bound.binary, binary) == ("pi@1.0.0", "pi", "pi")
-    named, _ = ModalExecutor(image="registry/pi:1").for_program(Program(npm_package=""))
+    named, _ = remote_executor("modal", {"modal_image": "registry/pi:1"}, {}).for_program(Program(npm_package=""))
     assert isinstance(named, ModalExecutor) and (named.image, named.npm_package) == ("registry/pi:1", "")
     with pytest.raises(SandboxUnavailableError, match="requires an explicit modal_image"):
         ModalExecutor().for_program(Program(npm_package=""))
     with pytest.raises(SandboxUnavailableError, match="manages its own containers"):
         ModalExecutor().for_program(Program(self_isolating=True))
+    assert not created
+    bound.open().close()
+    named.open().close()
+    package, named_image = created
+    assert "npm install -g pi@1.0.0" in package["image"].steps
+    assert named_image["image"].steps == ("registry/pi:1",)
+    assert built.terminated and registry.terminated
 
 
 def fake_modal(monkeypatch, sandboxes: list[Any]) -> list[dict[str, Any]]:
@@ -256,19 +278,22 @@ def test_a_restart_stops_only_the_sandboxes_its_deployment_left(monkeypatch) -> 
     assert ModalExecutor().reap() == 0
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_listing_that_fails_later_still_stops_the_leftovers_it_gave(monkeypatch) -> None:
-    left = TaggedSandbox("team", threading.Barrier(1))
-
     def listing(*, app_id: str, tags: dict[str, str]) -> Iterator[TaggedSandbox]:
-        yield left
+        yield from sandboxes[:limit]
         raise OSError("the listing failed")
 
     fake_modal(monkeypatch, [])
     monkeypatch.setattr(sys.modules["modal"].Sandbox, "list", staticmethod(listing))
-    with pytest.raises(OSError, match="the listing failed"):
-        ModalExecutor(owner="team").reap()
-    assert left.terminated
+    owners = ("team", "other", "team")
+    for limit in range(len(owners) + 1):
+        sandboxes = [TaggedSandbox(owner, threading.Barrier(1)) for owner in owners]
+        with pytest.raises(OSError, match="the listing failed"):
+            ModalExecutor(owner="team").reap()
+        assert [box.terminated for box in sandboxes] == [
+            i < limit and owner == "team" for i, owner in enumerate(owners)
+        ]
 
 
 @pytest.mark.unit
@@ -298,19 +323,27 @@ def test_a_process_runs_in_the_jail_under_its_limit_with_the_deployments_environ
     assert options["env"] == {"CALLER": "1", "DEPLOYMENT": "yes"}
 
 
-@pytest.mark.unit
-def test_a_process_past_its_limit_is_a_timeout_and_a_failed_command_is_a_launch_error(tmp_path, monkeypatch) -> None:
+@pytest.mark.property
+def test_modal_timeout_requires_both_an_expired_budget_and_a_timeout_status(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
     root = tmp_path / "run"
     (root / "workspace").mkdir(parents=True)
-    clock = iter([0.0, 31.0])
-    monkeypatch.setattr(modal_sandbox.time, "monotonic", lambda: next(clock))
-    session = ModalSession(Sandbox(Process(124)))
-    monkeypatch.setattr(session, "push", lambda path: None)
-    pulled: list[Path] = []
-    monkeypatch.setattr(session, "pull", lambda path, relative="": pulled.append(path))
-    with pytest.raises(ProgramTimeoutError, match="past its 30 s limit"):
-        session.launch(["pi"], root=root, workspace=root / "workspace", env={}, timeout=30)
-    assert pulled == [root], "what the process wrote before its limit still comes back"
+    for status in (0, 2, 124, 137):
+        for elapsed in (29.99, 30, 30.01):
+            clock = iter([0.0, elapsed])
+            monkeypatch.setattr(modal_sandbox, "time", SimpleNamespace(monotonic=clock.__next__))
+            session = ModalSession(Sandbox(Process(status)))
+            monkeypatch.setattr(session, "push", lambda path: None)
+            pulled = []
+            monkeypatch.setattr(session, "pull", pulled.append)
+            options = {"root": root, "workspace": root / "workspace", "env": {}, "timeout": 30}
+            if elapsed >= 30 and status in (124, 137):
+                with pytest.raises(ProgramTimeoutError, match="past its 30 s limit"):
+                    session.launch(["pi"], **options)
+            else:
+                assert session.launch(["pi"], **options).exit_code == status
+            assert pulled == [root]
     with pytest.raises(ProgramLaunchError, match="exited with 2: no such file"):
         ModalSession(Sandbox(Process(2, stderr="no such file"))).run("false")
 

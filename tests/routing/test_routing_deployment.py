@@ -9,6 +9,7 @@ import json
 import os
 import stat
 import subprocess
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -22,10 +23,9 @@ from reef.config.parsing import normalize_service_config, service_config_from_ma
 from reef.config.settings import ServiceSettings
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
 from reef.routing.managed.renderer import ManagedRoutingRender, generate, render_external
-from reef.routing.managed.settings import RoutingDeploymentSettings, routing_deployment_settings
+from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
 
-pytestmark = pytest.mark.unit
 LABELS = {
     "io.reef.routing.deployment": "test-routing",
     "io.reef.routing.owner": "test-owner",
@@ -77,6 +77,7 @@ def render(manifest: Path, output: Path, **settings: object) -> RoutingSnapshot:
     return generate(manifest, output, ManagedRoutingRender(policy, "test-routing", "test-owner", "test-generation"))
 
 
+@pytest.mark.unit
 def test_each_scenario_becomes_a_native_recipe_behind_a_private_entrypoint(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
@@ -122,18 +123,26 @@ def test_each_scenario_becomes_a_native_recipe_behind_a_private_entrypoint(
     assert "x-reef-sr-decision" not in (output / "router.yaml").read_text()
 
 
-@pytest.mark.parametrize("field", ["target", "automatic_model"])
-def test_private_entrypoint_names_are_reserved_in_the_manifest(deployment_manifest: Path, field: str) -> None:
-    manifest = json.loads(deployment_manifest.read_text())
-    if field == "target":
-        manifest["targets"]["Reef-Entrypoint/x"] = manifest["targets"].pop("math-student")
-        manifest["scenarios"]["math-opd"] = {"default_target": "Reef-Entrypoint/x", "targets": ["Reef-Entrypoint/x"]}
-    else:
-        manifest["automatic_model"] = "reef-entrypoint/auto"
-    with pytest.raises(ValueError, match="reserved prefix"):
-        RoutingSnapshot.from_mapping(manifest)
+@pytest.mark.property
+def test_private_entrypoint_prefix_is_reserved_case_insensitively_for_every_selector(
+    deployment_manifest: Path,
+) -> None:
+    original = deployment_manifest.read_text()
+    prefix = "reef-entrypoint"
+    for i in range(len(prefix) + 1):
+        name = prefix[:i].upper() + prefix[i:] + "/x"
+        manifest = json.loads(original)
+        manifest["automatic_model"] = name
+        with pytest.raises(ValueError, match="reserved prefix"):
+            RoutingSnapshot.from_mapping(manifest)
+        manifest = json.loads(original)
+        manifest["targets"][name] = manifest["targets"].pop("math-student")
+        manifest["scenarios"]["math-opd"] = {"default_target": name, "targets": [name]}
+        with pytest.raises(ValueError, match="reserved prefix"):
+            RoutingSnapshot.from_mapping(manifest)
 
 
+@pytest.mark.unit
 def test_one_container_publishes_only_the_router_http_api_on_loopback(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
@@ -197,6 +206,7 @@ def test_one_container_publishes_only_the_router_http_api_on_loopback(
     assert services["api"]["routing_preview"] == {"request_timeout_seconds": 7, "max_concurrency": 48}
 
 
+@pytest.mark.unit
 def test_snapshot_tracks_router_settings_but_not_the_output_directory(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
@@ -220,6 +230,7 @@ def without_image(manifest: Path) -> Path:
     return manifest
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("named", [True, False])
 def test_a_generation_runs_the_named_image_or_the_one_resolved_for_a_source_without_one(
     deployment_manifest: Path, tmp_path: Path, named: bool
@@ -248,6 +259,7 @@ QWEN_EXAMPLE = Path(__file__).resolve().parents[2] / "tutorials/semantic-router/
 NAMED_IMAGE = "example/router@sha256:" + "a" * 64
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("image", [None, NAMED_IMAGE, RESOLVED_IMAGE])
 def test_the_qwen_check_expects_the_versions_that_its_generation_renders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image: str | None
@@ -288,6 +300,7 @@ def test_the_qwen_check_expects_the_versions_that_its_generation_renders(
         )
 
 
+@pytest.mark.unit
 def test_the_image_build_timeout_bounds_preparation_only_and_leaves_the_generation_unchanged(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
@@ -300,6 +313,7 @@ def test_the_image_build_timeout_bounds_preparation_only_and_leaves_the_generati
     ).read_text()
 
 
+@pytest.mark.unit
 def test_a_source_without_an_image_renders_only_with_a_resolved_one(deployment_manifest: Path, tmp_path: Path) -> None:
     source = without_image(deployment_manifest)
     with pytest.raises(ValueError, match="no image was resolved"):
@@ -311,6 +325,7 @@ def test_a_source_without_an_image_renders_only_with_a_resolved_one(deployment_m
             ManagedRoutingRender(policy, "test-routing", "owner", "generation", image)
 
 
+@pytest.mark.unit
 def test_an_external_router_needs_a_named_image_and_reef_never_builds_one(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
@@ -322,6 +337,7 @@ def test_an_external_router_needs_a_named_image_and_reef_never_builds_one(
     assert not (tmp_path / "omitted.yaml").exists()
 
 
+@pytest.mark.unit
 def test_renderer_does_not_follow_output_symlinks(deployment_manifest: Path, tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -367,6 +383,7 @@ def policy_manifest(path: Path, classifier: dict[str, object] | None, **domain_r
     return path
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("code_rule_name", ["math_request", "algebra_request"])
 def test_keyword_options_and_domain_rules_become_native_signals_in_rule_order(
     tmp_path: Path, code_rule_name: str
@@ -445,6 +462,7 @@ def test_keyword_options_and_domain_rules_become_native_signals_in_rule_order(
     assert RoutingSnapshot.load(output / "manifest.yaml").domain_classifier == snapshot.domain_classifier
 
 
+@pytest.mark.unit
 def test_classifier_mount_paths_keep_literal_dollars_for_compose(tmp_path: Path) -> None:
     classifier = write_domain_classifier(tmp_path / "${REEF_TEST_COMPONENT}-$literal")
     output = tmp_path / "generated"
@@ -457,6 +475,7 @@ def test_classifier_mount_paths_keep_literal_dollars_for_compose(tmp_path: Path)
         assert volume["source"] == f"{classifier['model_directory']}/{name}".replace("$", "$$")
 
 
+@pytest.mark.unit
 def test_a_manifest_without_a_classifier_keeps_every_learned_module_disabled(tmp_path: Path) -> None:
     output = tmp_path / "generated"
     render(policy_manifest(tmp_path / "manifest.json", None), output)
@@ -499,6 +518,7 @@ def break_classifier(directory: Path, fault: str, classifier: dict[str, object])
     return {**classifier, "files": files}
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("fault", "message"),
     [
@@ -523,6 +543,7 @@ def test_classifier_files_are_checked_on_the_host_before_any_file_is_written(
     assert not output.exists()
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("labels", "mapping_labels", "rule", "message"),
     [
@@ -551,6 +572,7 @@ def test_domain_labels_must_agree_between_the_classifier_files_and_the_rules(
     assert not output.exists()
 
 
+@pytest.mark.integration
 def test_managed_settings_parse_at_the_service_boundary() -> None:
     default = service_config_from_mapping({"reef": {}})
     # Non-routing deployments construct default settings and need no identity.
@@ -570,23 +592,39 @@ def test_managed_settings_parse_at_the_service_boundary() -> None:
     assert settings.require_identity() == "test-routing"
     assert settings.restart_backoff_seconds == (0.1, 0.2)
     assert (settings.sr_management_port, settings.preview_max_concurrency) == (19000, 64)
+    raw = config["reef"]["routing_deployment"]
+    for field in raw:
+        alias = field.replace("-", "_") if "-" in field else field.replace("_", "-")
+        alternate = {alias if key == field else key: value for key, value in raw.items()}
+        assert service_config_from_mapping({"reef": {"routing_deployment": alternate}}).routing_deployment == settings
     with pytest.raises(ValueError, match="deployment-id"):
         RoutingDeploymentSettings().require_identity()
 
 
-def test_routed_retry_deadline_follows_inference_timeout_unless_supplied() -> None:
-    config = {"reef": {"inference_timeout_s": 42}}
-    assert service_config_from_mapping(normalize_service_config(config)).inference_retry_timeout_s == 42
-    config["reef"]["inference_retry_timeout_s"] = 12
-    assert service_config_from_mapping(normalize_service_config(config)).inference_retry_timeout_s == 12
+@pytest.mark.property
+def test_retry_deadline_precedence_survives_normalization_and_yaml_round_trip() -> None:
+    for timeout, retry in product((0.5, 12, 42, 300), (None, 0.25, 12, 600)):
+        reef = {"inference_timeout_s": timeout}
+        if retry is not None:
+            reef["inference_retry_timeout_s"] = retry
+        normalized = normalize_service_config({"reef": reef})
+        reloaded = yaml.safe_load(yaml.safe_dump(normalized))
+        assert normalize_service_config(reloaded) == normalized
+        settings = service_config_from_mapping(reloaded)
+        assert settings.inference_timeout_s == timeout
+        assert settings.inference_retry_timeout_s == (timeout if retry is None else retry)
 
 
+@pytest.mark.integration
 def test_unknown_routing_settings_are_named_without_their_values() -> None:
     with pytest.raises(ValueError, match="unknown config fields: client_token") as error:
-        routing_deployment_settings({"deployment_id": "valid", "client-token": "secret-value"})
+        normalize_service_config(
+            {"reef": {"routing_deployment": {"deployment_id": "valid", "client-token": "secret-value"}}}
+        )
     assert "secret-value" not in str(error.value)
 
 
+@pytest.mark.property
 @pytest.mark.parametrize(
     "settings",
     [
@@ -615,20 +653,30 @@ def test_unknown_routing_settings_are_named_without_their_values() -> None:
 def test_invalid_routing_settings_fail_before_launch(settings: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         normalize_service_config({"reef": {"routing_deployment": settings}})
+    aliases = {key.replace("_", "-"): value for key, value in settings.items()}
+    if len(aliases) == len(settings):
+        with pytest.raises(ValueError):
+            normalize_service_config({"reef": {"routing_deployment": aliases}})
 
 
+@pytest.mark.property
 def test_directly_made_routing_values_keep_their_definitions() -> None:
     # The public parser turns the backoff list into a tuple; a frozen value never keeps a caller's list.
     with pytest.raises(ValueError, match="tuple"):
         RoutingDeploymentSettings(restart_backoff_seconds=[1.0])
     policy = RoutingDeploymentSettings(deployment_id="test-routing")
-    for deployment_id, owner_id, generation in (("other", "owner", "one"), ("test-routing", "", "one")):
-        with pytest.raises(ValueError):
-            ManagedRoutingRender(policy, deployment_id, owner_id, generation)
-    # Candidate validation renders with placeholder labels, not registry identities.
-    assert ManagedRoutingRender(policy, "test-routing", "validation", "validation").owner_id == "validation"
+    for deployment, owner, generation in product(
+        ("test-routing", "other"), ("owner", "validation", ""), ("one", "validation", "")
+    ):
+        if deployment == policy.deployment_id and owner and generation:
+            rendered = ManagedRoutingRender(policy, deployment, owner, generation)
+            assert (rendered.owner_id, rendered.generation) == (owner, generation)
+        else:
+            with pytest.raises(ValueError):
+                ManagedRoutingRender(policy, deployment, owner, generation)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("named", [True, False])
 def test_the_documented_validate_command_reads_a_public_configuration_without_docker(
     deployment_manifest: Path,
@@ -693,6 +741,7 @@ def routed_reef_yaml(script: Path) -> str:
     return "\n".join(lines[start : lines.index("YAML", start) + 1]) + "\n"
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("script", ["qwen2.5/run.sh", "opd/run.sh"])
 def test_the_routed_reef_yaml_of_each_tutorial_passes_the_validate_command(
     deployment_manifest: Path,
@@ -738,6 +787,7 @@ def test_the_routed_reef_yaml_of_each_tutorial_passes_the_validate_command(
     assert json.loads(capsys.readouterr().out)["valid"] is True
 
 
+@pytest.mark.unit
 def test_validate_checks_a_source_without_an_image_as_fully_as_a_render(tmp_path: Path) -> None:
     classifier = write_domain_classifier(tmp_path / "vela-domain")
     manifest = policy_manifest(tmp_path / "manifest.json", classifier)
@@ -762,6 +812,7 @@ def test_validate_checks_a_source_without_an_image_as_fully_as_a_render(tmp_path
 
 
 # Fixes: 9f8f91054
+@pytest.mark.unit
 @settings(max_examples=12, deadline=None)
 @given(st.sampled_from(["qwen2.5", "opd"]), st.lists(st.integers(10000, 60000), unique=True, min_size=3, max_size=3))
 def test_tutorial_configs_keep_the_requested_ports_and_accept_them_as_reef_settings(script, ports):

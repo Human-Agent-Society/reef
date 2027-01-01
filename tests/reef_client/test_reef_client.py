@@ -1,185 +1,126 @@
-"""Stdlib ``reef_client`` wire behavior: headers, receipts, error mapping."""
+"""Wire behavior of the stdlib client against Reef and a provider without receipts."""
 
 from __future__ import annotations
 
+import asyncio
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from pathlib import Path
 
 import pytest
-
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from reef_client import ReefClient, ReefClientError
+from tests.support.chat_backend import MESSAGE, ChatBackend
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
+
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
-class _Stub:
-    """One-shot HTTP stub recording the last request and serving a canned reply."""
-
-    def __init__(
-        self, status: int = 200, reply: dict[str, Any] | None = None, reply_headers: dict[str, str] | None = None
-    ):
-        self.status = status
-        self.reply = reply if reply is not None else {"ok": True}
-        self.reply_headers = reply_headers or {}
-        self.requests: list[dict[str, Any]] = []
-
-    def url(self) -> str:
-        server = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", 0))
-                server.requests.append(
-                    {
-                        "path": self.path,
-                        "headers": {name.lower(): value for name, value in self.headers.items()},
-                        "body": json.loads(self.rfile.read(length) or b"{}"),
-                    }
-                )
-                payload = json.dumps(server.reply).encode()
-                self.send_response(server.status)
-                for name, value in server.reply_headers.items():
-                    self.send_header(name, value)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def do_GET(self) -> None:
-                server.requests.append(
-                    {
-                        "path": self.path,
-                        "headers": {name.lower(): value for name, value in self.headers.items()},
-                        "body": None,
-                    }
-                )
-                payload = json.dumps(server.reply).encode()
-                self.send_response(server.status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *args: Any) -> None:
-                return
-
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        self._httpd = httpd
-        return f"http://127.0.0.1:{httpd.server_address[1]}"
-
-    def close(self) -> None:
-        self._httpd.shutdown()
-        self._httpd.server_close()
-
-
-@pytest.mark.unit
-def test_post_sends_protocol_headers_and_returns_receipt() -> None:
-    stub = _Stub(reply_headers={"x-reef-agent-record-id": "ad-1"})
-    client = ReefClient(stub.url(), token="tok", timeout_s=5)
-    body, headers = client.post(
-        "/v1/chat/completions",
-        "scen",
-        {"model": "m", "messages": []},
-        recipe="recipe",
-        extra_headers={
-            "x-example-extra": "1",
-            "X-Reef-Scenario": "scen-extra",
-            "x-reef-recipe": "recipe-extra",
-            "content-type": "text/plain",
-        },
-    )
-    stub.close()
-
-    assert body == {"ok": True}
-    assert headers["x-reef-agent-record-id"] == "ad-1"
-    sent = stub.requests[0]
-    assert sent["path"] == "/v1/chat/completions"
-    assert sent["headers"]["x-reef-scenario"] == "scen"
-    assert sent["headers"]["x-reef-recipe"] == "recipe"
-    assert sent["headers"]["authorization"] == "Bearer tok"
-    assert sent["headers"]["x-example-extra"] == "1"
-    assert sent["headers"]["content-type"] == "application/json"
-    assert sent["body"]["model"] == "m"
-
-
-@pytest.mark.unit
-def test_http_error_carries_status_body_and_content_type() -> None:
-    stub = _Stub(status=409, reply={"detail": "scenario bound to another recipe"})
-    client = ReefClient(stub.url(), timeout_s=5)
-    with pytest.raises(ReefClientError) as caught:
-        client.report("scen", {"score": 1.0})
-    stub.close()
-
-    assert caught.value.status == 409
-    assert "scenario bound" in caught.value.body
-    assert caught.value.content_type == "application/json"
-
-
-@pytest.mark.unit
-def test_report_serializes_typed_reports_through_to_dict() -> None:
-    class _Signal:
+@pytest.mark.integration
+def test_the_client_can_report_on_a_served_call_and_read_its_records(tmp_path: Path) -> None:
+    class Signal:
         """A caller's own report type: the client asks only for its ``to_dict``."""
 
         def to_dict(self, *, references=()):
             return {"score": 1.0, "references": list(references)}
 
-    stub = _Stub()
-    client = ReefClient(stub.url(), timeout_s=5)
-    client.report("scen", _Signal(), references=["receipt-1"])
-    stub.close()
+    def exercise(client: ReefClient) -> None:
+        path = "/reef/scenarios/scen/artifacts"
+        with pytest.raises(ReefClientError) as missing:
+            client.get(path)
+        assert missing.value.status == 404
+        assert json.loads(missing.value.body)["error"]["code"] == "scenario_not_found"
 
-    body = stub.requests[0]["body"]
-    assert body == {"score": 1.0, "references": ["receipt-1"]}
+        client.create_scenario("scen")
+        client.wait_for_inference("scen", timeout_s=10, poll_interval_s=0.01)
+        (created,) = client.get(path)["artifacts"]
+        assert created["operation"] == "creation"
+        body, receipt = client.inference_with_record(
+            "scen", "/v1/chat/completions", {"model": "active", "messages": [{"role": "user", "content": "hi"}]}
+        )
+        assert body["choices"][0]["message"] == MESSAGE
+        assert client.record("scen", receipt)["artifact_id"] == created["artifact_id"]
 
+        for report, score in ((Signal(), 1.0), ({"score": 0.5}, 0.5)):
+            answer = client.report("scen", report, references=[receipt])
+            assert answer["request_type"] == "report"
+            record_id = answer["agent_record_id"]
+            stored = client.record("scen", record_id)
+            assert stored["payload"] == {"references": [receipt], "score": score}
 
-@pytest.mark.unit
-def test_report_merges_references_into_plain_dict_payloads() -> None:
-    stub = _Stub()
-    client = ReefClient(stub.url(), timeout_s=5)
-    client.report("scen", {"score": 0.5}, references=["receipt-1"])
-    stub.close()
+            # A conflicting retry leaves the original report intact.
+            with pytest.raises(ReefClientError) as conflict:
+                client.report("scen", {"score": -1, "agent_record_id": record_id}, references=[receipt])
+            assert conflict.value.status == 409
+            assert conflict.value.content_type == "application/json"
+            assert json.loads(conflict.value.body)["error"]["code"] == "record_conflict"
+            assert client.record("scen", record_id) == stored
 
-    (sent,) = stub.requests
-    assert sent["path"] == "/reef/report"
-    assert sent["body"] == {"references": ["receipt-1"], "score": 0.5}
+    async def run() -> None:
+        app = create_app(dispatcher, tokens="tok", inference_handler=ChatBackend())
+        async with TestServer(app) as server:
+            await asyncio.to_thread(exercise, ReefClient(str(server.make_url("")), token="tok", timeout_s=5))
 
-
-@pytest.mark.unit
-def test_inference_leaves_the_recipe_out_and_only_the_record_call_requires_a_receipt() -> None:
-    stub = _Stub()  # no x-reef-agent-record-id header
-    client = ReefClient(stub.url(), timeout_s=5)
-    assert client.inference("scen", "/v1/messages", {"messages": []}) == {"ok": True}
-    with pytest.raises(ReefClientError) as caught:
-        client.inference_with_record("scen", "/v1/chat/completions", {"messages": []})
-    stub.close()
-
-    assert caught.value.status == 502
-    assert "agent-record-id" in str(caught.value)
-    assert [request["path"] for request in stub.requests] == ["/v1/messages", "/v1/chat/completions"]
-    assert all("x-reef-recipe" not in request["headers"] for request in stub.requests)
-
-
-@pytest.mark.unit
-def test_get_sends_token_and_returns_body() -> None:
-    stub = _Stub(reply={"artifacts": [{"operation": "training"}, {"operation": "creation"}]})
-    client = ReefClient(stub.url(), token="tok", timeout_s=5)
-    body = client.get("/reef/scenarios/scen/artifacts")
-    stub.close()
-
-    assert body == {"artifacts": [{"operation": "training"}, {"operation": "creation"}]}
-    sent = stub.requests[0]
-    assert sent["path"] == "/reef/scenarios/scen/artifacts"
-    assert sent["headers"]["authorization"] == "Bearer tok"
+    with assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=served_weights_live(StubInferenceRuntime(model_path="stub-model")),
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        local_artifact_dir=tmp_path / "artifacts",
+    ).start() as dispatcher:
+        asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_get_http_error_carries_status() -> None:
-    stub = _Stub(status=404, reply={"detail": "unknown scenario"})
-    client = ReefClient(stub.url(), timeout_s=5)
-    with pytest.raises(ReefClientError) as caught:
-        client.get("/reef/scenarios/scen/artifacts")
-    stub.close()
+@pytest.mark.integration
+def test_protocol_headers_take_priority_and_only_the_record_call_requires_a_receipt() -> None:
+    paths: list[str] = []
 
-    assert caught.value.status == 404
-    assert "unknown scenario" in caught.value.body
+    async def echo(request: web.Request) -> web.Response:
+        paths.append(request.path)
+        headers = {name.lower(): value for name, value in request.headers.items()}
+        sent = {"headers": headers, "body": await request.json()}
+        receipt = {"x-reef-agent-record-id": "ad-1"} if "x-reef-recipe" in request.headers else {}
+        return web.json_response(sent, headers=receipt)
+
+    async def run() -> None:
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", echo)
+        app.router.add_post("/v1/messages", echo)
+        async with TestServer(app) as server:
+            client = ReefClient(str(server.make_url("")), token="tok", timeout_s=5)
+            payload = {"model": "m", "messages": []}
+            with pytest.warns(DeprecationWarning, match="recipe"):
+                sent, reply = await asyncio.to_thread(
+                    client.post,
+                    "/v1/chat/completions",
+                    "scen",
+                    payload,
+                    recipe="recipe",
+                    extra_headers={
+                        "x-example-extra": "1",
+                        "X-Reef-Scenario": "scen-extra",
+                        "x-reef-recipe": "recipe-extra",
+                        "content-type": "text/plain",
+                    },
+                )
+            assert reply["x-reef-agent-record-id"] == "ad-1"
+            assert sent["body"] == payload
+            headers = sent["headers"]
+            assert headers["x-reef-scenario"] == "scen"
+            assert headers["x-reef-recipe"] == "recipe"
+            assert headers["authorization"] == "Bearer tok"
+            assert headers["x-example-extra"] == "1"
+            assert headers["content-type"] == "application/json"
+
+            plain = await asyncio.to_thread(client.inference, "scen", "/v1/messages", payload)
+            assert "x-reef-recipe" not in plain["headers"]
+            with pytest.raises(ReefClientError, match="agent-record-id") as caught:
+                await asyncio.to_thread(client.inference_with_record, "scen", "/v1/chat/completions", payload)
+            assert caught.value.status == 502
+            assert paths == ["/v1/chat/completions", "/v1/messages", "/v1/chat/completions"]
+
+    asyncio.run(run())

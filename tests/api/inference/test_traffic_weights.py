@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections import Counter
+from itertools import combinations
 from pathlib import Path
 
 import pytest
@@ -62,45 +63,42 @@ def chat(user: str = "hi", *later: str) -> dict[str, object]:
     return {"model": "active", "messages": turns}
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "value",
-    [
-        {"a": 90},
-        {"a": 60, "b": 60},
-        {"a": 101, "b": -1},
-        {"a": 50.0, "b": 50},
-        {"a": True, "b": 99},
-        {"": 100},
-        [1],
-        "a",
-    ],
-)
-def test_invalid_weights_are_refused(value: object) -> None:
-    with pytest.raises(ValueError, match=r"traffic_weights|traffic weight"):
-        TrafficWeights.from_json(value)
+@pytest.mark.property
+def test_only_whole_bucket_splits_summing_to_one_hundred_are_valid() -> None:
+    assert not TrafficWeights.from_json(None).is_split
+    assert not TrafficWeights.from_json({}).is_split
+    for weight in range(BUCKET_COUNT + 1):
+        for delta in (-1, 1, 20):
+            with pytest.raises(ValueError, match="traffic weight"):
+                TrafficWeights.from_json({"a": weight, "b": BUCKET_COUNT - weight + delta})
+    for value in ({"a": 90}, {"a": 101, "b": -1}, {"a": 50.0, "b": 50}, {"a": True, "b": 99}, {"": 100}, [1], "a"):
+        with pytest.raises(ValueError, match="traffic weight"):
+            TrafficWeights.from_json(value)
 
 
-@pytest.mark.unit
-def test_a_changed_ratio_moves_only_the_buckets_that_go_to_another_artifact() -> None:
-    before = TrafficWeights({"a": 90, "b": 10})
-    after = TrafficWeights({"a": 80, "b": 20})
-    moved = [bucket for bucket in range(BUCKET_COUNT) if before.artifact_for(bucket) != after.artifact_for(bucket)]
-    assert len(moved) == 10
-    assert all(before.artifact_for(bucket) == "a" and after.artifact_for(bucket) == "b" for bucket in moved)
-    assert TrafficWeights({"a": 0, "b": 100}).artifact_for(0) == "b"
+@pytest.mark.property
+def test_every_two_artifact_split_gives_each_artifact_its_exact_range_in_id_order() -> None:
+    # Moving the boundary by one point must change exactly one bucket. The client's key order is immaterial.
+    for weight in range(BUCKET_COUNT + 1):
+        other = BUCKET_COUNT - weight
+        for mapping in ({"a": weight, "b": other}, {"b": other, "a": weight}):
+            split = TrafficWeights.from_json(mapping)
+            assert [split.artifact_for(i) for i in range(BUCKET_COUNT)] == ["a"] * weight + ["b"] * other
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_every_turn_of_a_conversation_gets_one_bucket_whatever_the_protocol() -> None:
     first = conversation_bucket("math", chat("hi"))
     assert first == 95  # A fixed vector: a change moves the conversations of every deployment.
-    assert conversation_bucket("math", chat("hi", "more", "and more")) == first
-    # A client moves its cache marks between turns.
-    marked = {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}
-    assert conversation_bucket("math", {"messages": [marked]}) == first
-    assert conversation_bucket("math", {"input": "hi"}) == first
-    assert conversation_bucket("math", {"input": [{"role": "user", "content": "hi"}]}) == first
+    for prompt in ("hi", "other", "café", "数学"):
+        bucket = conversation_bucket("math", chat(prompt))
+        assert bucket is not None
+        marked = {"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}}
+        assert conversation_bucket("math", {"messages": [{"role": "user", "content": [marked]}]}) == bucket
+        assert conversation_bucket("math", {"input": prompt}) == bucket
+        assert conversation_bucket("math", {"input": [{"role": "user", "content": prompt}]}) == bucket
+        for turns in range(1, 10):
+            assert conversation_bucket("math", chat(prompt, *["more", "and more"] * turns)) == bucket
 
     system = conversation_bucket("math", {"system": "be brief", "messages": [{"role": "user", "content": "hi"}]})
     assert system != first
@@ -110,61 +108,43 @@ def test_every_turn_of_a_conversation_gets_one_bucket_whatever_the_protocol() ->
     assert conversation_bucket("math", {"model": "active"}) is None
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_session_key_keeps_a_conversation_on_one_bucket() -> None:
-    keyed = conversation_bucket("math", chat("first"), "session-1")
-    assert conversation_bucket("math", chat("rewritten history"), "session-1") == keyed
-    assert conversation_bucket("math", {"input": "next", "previous_response_id": "r-1"}, "session-1") == keyed
-    assert conversation_bucket("other", chat("first"), "session-1") != keyed
+    for n in range(1, 101):
+        key = f"session-{n}"
+        keyed = conversation_bucket("math", chat("first"), key)
+        assert keyed is not None
+        assert conversation_bucket("math", chat("rewritten history"), key) == keyed
+        assert conversation_bucket("math", {"input": "next", "previous_response_id": f"r-{n}"}, key) == keyed
+    assert conversation_bucket("other", chat("first"), "session-1") != conversation_bucket(
+        "math", chat("first"), "session-1"
+    )
     # Without a key, a later turn holds only its new input, so Reef cannot identify the conversation.
     assert conversation_bucket("math", {"input": "next", "previous_response_id": "r-1"}) is None
     assert conversation_bucket("math", chat("first"), "") == conversation_bucket("math", chat("first"))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload() -> None:
-    first = {
-        "system": [
-            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=aaaa1111;"},
-            {"type": "text", "text": "be brief"},
-        ],
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    second = {
-        "system": [
-            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=bbbb2222;"},
-            {"type": "text", "text": "be brief"},
-        ],
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    original = copy.deepcopy(first)
-    expected = conversation_bucket("math", {"system": "be brief", "messages": [{"role": "user", "content": "hi"}]})
-    assert conversation_bucket("math", first) == conversation_bucket("math", second) == expected
-    assert first == original
-
-    only_header = {
-        "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"}],
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    assert conversation_bucket("math", only_header) == conversation_bucket("math", chat("hi"))
-
-    with_fallback = {
-        "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"}],
-        "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}],
-    }
-    assert conversation_bucket("math", with_fallback) == conversation_bucket(
-        "math", {"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]}
-    )
-
-    mixed = {
-        "system": [
-            "ignored",
-            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"},
-            {"type": "text", "text": "be brief"},
-        ],
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    assert conversation_bucket("math", mixed) == expected
+    # Insert one or two transient blocks in every position. Removing them should recover the
+    # same conversation, including when the system text came from a fallback message.
+    header = "x-anthropic-billing-header: cc_version=1.0; cch="
+    for system in ([], [{"type": "text", "text": "be brief"}], ["ignored", {"type": "text", "text": "be brief"}]):
+        for messages in (chat("hi")["messages"], [{"role": "system", "content": "fallback"}, *chat("hi")["messages"]]):
+            plain = {"messages": messages}
+            if system:
+                plain["system"] = "be brief"
+            expected = conversation_bucket("math", plain)
+            for count in (1, 2):
+                for positions in combinations(range(len(system) + count), count):
+                    for suffix in ("aaaa1111", "bbbb2222"):
+                        blocks = list(system)
+                        for index in positions:
+                            blocks.insert(index, {"type": "text", "text": f"{header}{suffix};"})
+                        payload = {"system": blocks, "messages": messages}
+                        original = copy.deepcopy(payload)
+                        assert conversation_bucket("math", payload) == expected
+                        assert payload == original
 
     # Match dialects.py: exact case, no whitespace trimming, string system untouched.
     for kept in (
@@ -185,13 +165,14 @@ def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload()
     )
 
 
-@pytest.mark.unit
-def test_conversations_split_near_the_weights() -> None:
-    weights = TrafficWeights({"a": 90, "b": 10})
-    buckets = [conversation_bucket("math", chat(f"user {n}")) for n in range(5000)]
-    counts = Counter(weights.artifact_for(bucket) for bucket in buckets if bucket is not None)
-    assert sum(counts.values()) == 5000
-    assert 0.08 < counts["b"] / 5000 < 0.12
+@pytest.mark.property
+def test_every_traffic_split_tracks_its_share_of_conversations() -> None:
+    counts = Counter(conversation_bucket("math", chat(f"user {n}")) for n in range(5000))
+    assert set(counts) == set(range(BUCKET_COUNT))
+    for percent in range(BUCKET_COUNT + 1):
+        split = TrafficWeights({"a": 100 - percent, "b": percent})
+        actual = sum(n for bucket, n in counts.items() if split.artifact_for(bucket) == "b")
+        assert abs(actual / 5000 - percent / 100) < 0.02, percent
 
 
 @pytest.mark.unit
@@ -271,7 +252,7 @@ def test_weights_split_requests_and_each_record_names_the_artifact_that_answered
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(tmp_path) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
@@ -289,8 +270,10 @@ def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(t
             return list(handler.artifact_ids)
 
         def expected(weights: dict[str, int]) -> list[str]:
-            split = TrafficWeights(weights)
-            return [split.artifact_for(conversation_bucket("math", chat(f"user {n}"))) for n in range(40)]
+            first, second = sorted(weights)
+            return [
+                first if conversation_bucket("math", chat(f"user {n}")) < weights[first] else second for n in range(40)
+            ]
 
         try:
             mostly_newest = {newest["artifact_id"]: 90, older["artifact_id"]: 10}

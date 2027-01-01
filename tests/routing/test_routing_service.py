@@ -355,11 +355,14 @@ class DelegatingTarget(HttpInferenceHandler):
         return lazy_stream(self.inner.post_stream(path, payload, artifact=artifact))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("target_type", [HttpInferenceHandler, DelegatingTarget])
 def test_routed_calls_share_the_apps_provider_connections_until_it_stops(
-    tmp_path: Path, target_type: type[HttpInferenceHandler]
+    tmp_path: Path, target_type: type[HttpInferenceHandler], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Test pool reuse and shutdown without expiring idle connections between requests on a busy worker.
+    monkeypatch.setattr("reef.inference.connections.PROVIDER_KEEPALIVE_SECONDS", 600.0)
+
     async def run() -> None:
         transports: list[object] = []
 
@@ -727,25 +730,7 @@ def test_direct_evaluation_keeps_no_record_or_receipt(tmp_path: Path, streaming:
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_routed_service_requires_authentication_and_its_preview_settings(tmp_path: Path) -> None:
-    adapter = routing_adapter(tmp_path, "http://127.0.0.1:1")
-    preview = PreviewSettings("http://127.0.0.1:9", SELECTION_TOKEN)
-    dispatcher = routing_dispatcher(tmp_path)
-    try:
-        with pytest.raises(ValueError, match="token"):
-            create_app(dispatcher, routing=adapter, preview=preview)
-        with pytest.raises(ValueError, match="token"):
-            create_app(dispatcher, tokens=iter(["", ""]), routing=adapter, preview=preview)
-        with pytest.raises(ValueError, match="preview settings"):
-            create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter)
-        with pytest.raises(ValueError, match="routing manifest"):
-            create_app(dispatcher, tokens=SERVICE_TOKEN, preview=preview)
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("routed", [False, True])
 def test_a_one_pass_token_iterable_keeps_authentication_on(tmp_path: Path, routed: bool) -> None:
     async def run() -> None:
@@ -760,6 +745,13 @@ def test_a_one_pass_token_iterable_keeps_authentication_on(tmp_path: Path, route
             try:
                 async with running_router(adapter.snapshot) as router:
                     if routed:
+                        for missing in (None, iter(["", ""])):
+                            with pytest.raises(ValueError, match="token"):
+                                create_app(dispatcher, tokens=missing, routing=adapter, preview=router.settings)
+                        with pytest.raises(ValueError, match="preview settings"):
+                            create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter)
+                        with pytest.raises(ValueError, match="routing manifest"):
+                            create_app(dispatcher, tokens=SERVICE_TOKEN, preview=router.settings)
                         app = create_app(dispatcher, tokens=tokens, routing=adapter, preview=router.settings)
                     else:
                         publish_direct_model(dispatcher, "coding", url, "student")
@@ -888,13 +880,30 @@ def test_routing_refuses_a_deployment_that_trains(tmp_path: Path) -> None:
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_routed_attempt_requires_its_own_scenario_request_id_and_start(tmp_path: Path) -> None:
     snapshot = routing_adapter(tmp_path, "http://127.0.0.1:1").snapshot
     decision = RoutingDecision(snapshot.targets["student"], snapshot.version, "coding", "student", "explicit_pin")
     item = AgentRecord.create(scenario="coding", request_type=RequestType.INFERENCE, payload={"messages": []})
     measurement = OperationMetrics(("serve/request",)).start("serve/request")
     attempt = RoutedAttempt(item, decision, "request", (), time.monotonic(), measurement)
+    for count in range(5):
+        prior = tuple(f"previous-{i}" for i in range(count))
+        retry = replace(attempt, prior_attempt_ids=prior)
+        for execution in ("completed", "aborted"):
+            visible = execution == "completed"
+            result = retry.result(
+                {"choices": [], "training": {"private": True}},
+                execution=execution,
+                delivery="completed",
+                client_visible=visible,
+            )
+            assert result.payload["response"] == {"choices": []}
+            routing = result.payload["metadata"]["routing"]
+            assert routing["prior_attempt_ids"] == list(prior) and routing["attempt_index"] == count + 1
+            assert routing["request_id"] == "request" and routing["target_id"] == "student"
+            assert routing["execution_outcome"] == execution and routing["client_visible"] is visible
+            assert item.payload == {"messages": []}
     for fields in (
         {"item": replace(item, scenario="other")},
         {"decision": None},

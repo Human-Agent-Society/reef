@@ -7,6 +7,7 @@ import math
 import time
 from contextlib import nullcontext
 from dataclasses import asdict
+from itertools import product
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -45,26 +46,43 @@ from reef.data.assignments import checked_metadata
 from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.storage.scenario.evaluations import EVALUATION_STOP_REASONS, EvaluationStart, EvaluationStateConflictError
+from reef.storage.scenario.evaluations import EvaluationStart, EvaluationStateConflictError
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 
 
-@pytest.mark.unit
-def test_decided_outcome_math_and_edge_cases() -> None:
-    rule = EvaluatedActivation(min_mean_score=0.6, min_scored_share=0.8)
-    # 3 failures out of 10 => max scored share is 0.7 < 0.8 => fail regardless of score range.
-    assert rule.decided_outcome(10, [None, None, None]) == "fail"
-    # Even with an out-of-bounds score, unreachable min_scored_share still fails.
-    assert rule.decided_outcome(10, [5.0, None, None, None]) == "fail"
-    # Out-of-bounds score with reachable min_scored_share falls back to None.
-    assert rule.decided_outcome(10, [1.5, 0.0]) is None
-    # 5 zeros out of 10 => even if remaining 5 score 1.0, mean is 0.5 < 0.6 => fail.
-    assert rule.decided_outcome(10, [0.0, 0.0, 0.0, 0.0, 0.0]) == "fail"
-    # 4 zeros out of 10 => remaining 6 scoring 1.0 gives mean 0.6 >= 0.6 => still undecided (exact tie).
-    assert rule.decided_outcome(10, [0.0, 0.0, 0.0, 0.0]) is None
-    # 8 ones out of 10 => scored_share 0.8 >= 0.8, worst remaining 2 zeros => mean 0.8 >= 0.6 => pass.
-    assert rule.decided_outcome(10, [1.0] * 8) == "pass"
+@pytest.mark.property
+@pytest.mark.parametrize("share", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize(("bounds", "threshold"), [((0.0, 1.0), 0.6), ((-2.0, 2.0), -0.6)])
+def test_early_decisions_agree_with_every_possible_completion(bounds, threshold, share):
+    # Failed runs and the two endpoints cover the extreme outcomes for each possible number of scores.
+    # Neither threshold ties a mean in this grid, so even the rounding guard can decide a unanimous outcome.
+    rule = EvaluatedActivation(threshold, min_scored_share=share)
+    total = 4
+    outcomes = {}
+    for runs in product((None, *bounds), repeat=total):
+        scores = [value for value in runs if value is not None]
+        passed = bool(scores) and len(scores) / total >= share and sum(scores) / len(scores) >= threshold
+        for end in range(total + 1):
+            outcomes.setdefault(runs[:end], set()).add("pass" if passed else "fail")
+
+    for prefix, decisions in outcomes.items():
+        expected = next(iter(decisions)) if len(decisions) == 1 else None
+        assert rule.decided_outcome(total, prefix, score_bounds=bounds) == expected, prefix
+
+
+@pytest.mark.property
+def test_early_decisions_at_floating_point_boundaries() -> None:
+    for total in range(2, 22):
+        for scored in range(1, total):
+            observed = [1.0] * scored + [None] * (total - scored)
+            share = scored / total
+            assert EvaluatedActivation(0.5, share).decided_outcome(total, observed) == "pass"
+            stricter = EvaluatedActivation(0.5, math.nextafter(share, 1.0))
+            assert stricter.decided_outcome(total, observed) == "fail"
+
+    # With four zeroes the best possible mean is exactly the threshold.
+    assert EvaluatedActivation(0.6).decided_outcome(10, [0.0] * 4) is None
     # Floating-point boundary: 0.14 * 100 in IEEE 754 is 14.000000000000002.
     fp_rule = EvaluatedActivation(min_mean_score=0.5, min_scored_share=0.14)
     assert fp_rule.decided_outcome(100, [0.0] * 86) == "fail"
@@ -77,46 +95,63 @@ def test_decided_outcome_math_and_edge_cases() -> None:
     # Floating-point boundary: math.fsum([0.1, 0.8, 1.0]) / 3 == 0.6333333333333334.
     exact_rule = EvaluatedActivation(min_mean_score=0.6333333333333334, min_scored_share=1.0)
     assert exact_rule.decided_outcome(3, [0.1, 0.8]) is None
-    # With score_bounds=None, only min_scored_share is checked; low or >1 scores do not decide the outcome.
-    assert rule.decided_outcome(10, [None, None, None], score_bounds=None) == "fail"
-    assert rule.decided_outcome(10, [0.0, 0.0, 0.0, 0.0, 0.0], score_bounds=None) is None
-    assert rule.decided_outcome(10, [1.5, 0.0], score_bounds=None) is None
-    assert rule.decided_outcome(10, [1.0] * 8, score_bounds=None) is None
 
+
+@pytest.mark.property
+def test_without_reliable_score_bounds_only_an_unreachable_share_decides() -> None:
+    rule = EvaluatedActivation(min_mean_score=0.6, min_scored_share=0.8)
+    for bounds in (None, (0.0, 1.0)):
+        assert rule.decided_outcome(10, [5.0, None, None, None], score_bounds=bounds) == "fail"
+        assert rule.decided_outcome(10, [1.5] * 8, score_bounds=bounds) is None
+    for score in (0.0, 1.0):
+        for failures in range(10):
+            for successes in range(10 - failures):
+                prefix = [score] * successes + [None] * failures
+                expected = "fail" if failures > 2 else None
+                assert rule.decided_outcome(10, prefix, score_bounds=None) == expected
+
+
+@pytest.mark.property
+def test_early_decisions_reject_invalid_inputs() -> None:
+    rule = EvaluatedActivation(min_mean_score=0.6)
     with pytest.raises(ValueError, match="total"):
         rule.decided_outcome(0, [])
-    with pytest.raises(ValueError, match="exceeds total"):
-        rule.decided_outcome(2, [1.0, 1.0, 1.0])
-    with pytest.raises(ValueError, match="score_bounds"):
-        rule.decided_outcome(2, [], score_bounds=(1.0, 0.0))
-    with pytest.raises(ValueError, match="finite"):
-        rule.decided_outcome(2, [math.nan])
+    for total in range(1, 9):
+        with pytest.raises(ValueError, match="exceeds total"):
+            rule.decided_outcome(total, [1.0] * (total + 1))
+        with pytest.raises(ValueError, match="score_bounds"):
+            rule.decided_outcome(total, [], score_bounds=(1.0, 0.0))
+        for invalid in (math.nan, math.inf, -math.inf):
+            with pytest.raises(ValueError, match="finite"):
+                rule.decided_outcome(total, [1.0] * (total - 1) + [invalid])
 
 
-@pytest.mark.unit
-def test_stop_when_decided_request_and_settings_json_round_trip() -> None:
-    assert "decided_stop" in EVALUATION_STOP_REASONS
-    default_settings = ArtifactEvaluationSettings(model="m", task_names=("t1",))
-    assert default_settings.stop_when_decided is False
-    assert "stop_when_decided" not in default_settings.to_json()
-    assert ArtifactEvaluationSettings.from_json(default_settings.to_json()).stop_when_decided is False
+@pytest.mark.property
+@pytest.mark.parametrize("enabled", [False, True])
+def test_stop_when_decided_survives_settings_and_request_json(enabled: bool) -> None:
+    settings = ArtifactEvaluationSettings(
+        model="m", task_names=("t1",), **({"stop_when_decided": True} if enabled else {})
+    )
+    encoded = settings.to_json()
+    assert ("stop_when_decided" in encoded) is enabled
+    if enabled:
+        assert encoded["stop_when_decided"] is True
+    restored = ArtifactEvaluationSettings.from_json(encoded)
+    assert restored == settings
+    assert restored.stop_when_decided is enabled
 
-    enabled_settings = ArtifactEvaluationSettings(model="m", task_names=("t1",), stop_when_decided=True)
-    encoded = enabled_settings.to_json()
-    assert encoded["stop_when_decided"] is True
-    assert ArtifactEvaluationSettings.from_json(encoded).stop_when_decided is True
-
-    request = enabled_settings.request("art-1", "weights", task_sandbox_provider="docker")
-    assert request.stop_when_decided is True
-    assert request.to_json()["stop_when_decided"] is True
-    assert ArtifactEvaluationRequest.from_json(request.to_json()).stop_when_decided is True
-
-    default_request = default_settings.request("art-1", "weights", task_sandbox_provider="docker")
-    assert "stop_when_decided" not in default_request.to_json()
-    assert ArtifactEvaluationRequest.from_json(default_request.to_json()).stop_when_decided is False
-
-    with pytest.raises(ValueError, match="stop_when_decided"):
-        ArtifactEvaluationSettings(model="m", task_names=("t1",), stop_when_decided="yes")  # type: ignore[arg-type]
+    request = restored.request("art-1", "weights", task_sandbox_provider="docker")
+    assert request.stop_when_decided is enabled
+    payload = request.to_json()
+    assert ("stop_when_decided" in payload) is enabled
+    if enabled:
+        assert payload["stop_when_decided"] is True
+    assert ArtifactEvaluationRequest.from_json(payload) == request
+    for invalid in ("yes", 0, 1):
+        with pytest.raises(ValueError, match="stop_when_decided"):
+            ArtifactEvaluationSettings.from_json({**encoded, "stop_when_decided": invalid})
+        with pytest.raises(ValueError, match="stop_when_decided"):
+            ArtifactEvaluationRequest.from_json({**payload, "stop_when_decided": invalid})
 
 
 TASK_NAMES = ("t1", "t2", "t3", "t4")

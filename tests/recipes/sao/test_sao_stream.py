@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples" / "imo_answerbench"
@@ -83,17 +83,21 @@ def run_driver(stream: ModuleType, monkeypatch: pytest.MonkeyPatch, progress: Pr
 
     monkeypatch.setattr(stream, "ReefClient", Client)
     monkeypatch.setattr(stream, "TrainingProgress", lambda *_, **__: progress)
-    monkeypatch.setattr(stream, "serving_artifact", lambda: None)
+    monkeypatch.setattr(stream, "read_scenario", lambda _: None)
     stream.main()
     return reports
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_driver_waits_only_for_the_batches_of_rollouts_that_train(stream, monkeypatch) -> None:
-    progress = Progress(5)
-    reports = run_driver(stream, monkeypatch, progress, ["stop", "length", "stop", "length", "stop", "stop"])
-    assert len(reports) == 6
-    assert progress.waited == [2]
+    from itertools import product
+
+    assert stream.BUDGET == 6 and stream.BATCH == 2
+    for endings in product(("stop", "length"), repeat=6):
+        progress = Progress(5)
+        reports = run_driver(stream, monkeypatch, progress, list(endings))
+        assert reports == [{"score": 1.0, "references": ["receipt"]}] * len(endings)
+        assert progress.waited == [endings.count("stop") // 2]
 
 
 @pytest.mark.unit
@@ -104,21 +108,33 @@ def test_a_failed_job_ends_the_driver_before_its_budget_is_spent(stream, monkeyp
     assert len(reasons) >= 4
 
 
-@pytest.mark.unit
-def test_the_pacer_counts_the_served_steps_itself_and_releases_a_batch_when_none_comes(stream, monkeypatch) -> None:
+@pytest.mark.property
+def test_the_pacer_releases_exactly_one_batch_per_idle_period(stream, monkeypatch) -> None:
+    from itertools import product
+
     clock = [0.0]
     monkeypatch.setattr(stream, "time", SimpleNamespace(time=lambda: clock[0]))
-    progress = Progress(0)
-    pacer = stream.TrainerPacer(progress)
-    assert pacer.has_room(1)
-    assert not pacer.has_room(2)  # one batch is out: the next rollout waits for the first step
-    progress.checks = [1]
-    assert pacer.has_room(2)
-    clock[0] = 100
-    assert not pacer.has_room(4)
-    clock[0] = 101  # no second step comes for STALL_S
-    assert pacer.has_room(4) and pacer.credit == 2
-    assert not pacer.has_room(6)  # the next batch waits as long again
+    for batch, ahead in product((1, 2, 5), range(3)):
+        monkeypatch.setattr(stream, "BATCH", batch)
+        monkeypatch.setattr(stream, "AHEAD", ahead)
+        progress = Progress(0)
+        pacer = stream.TrainerPacer(progress)
+        capacity = (1 + ahead) * batch
+        for completed in range(4):
+            progress.checks = [completed]
+            if completed:
+                assert pacer.has_room(capacity)
+                capacity += batch
+            assert pacer.has_room(capacity - 1)
+            assert not pacer.has_room(capacity)
+            clock[0] += 100
+            assert not pacer.has_room(capacity)
+            clock[0] += 1
+            assert pacer.has_room(capacity)
+            capacity += batch
+            assert pacer.has_room(capacity - 1)
+            assert not pacer.has_room(capacity)
+            assert pacer.credit == batch * (completed + 1)
 
 
 class Driver:
@@ -177,71 +193,82 @@ class Driver:
         self.expected = expected
 
 
-@pytest.mark.unit
-def test_rollouts_in_flight_count_against_the_pace_until_they_settle(stream, monkeypatch) -> None:
+@pytest.mark.property
+def test_only_a_nontraining_completion_releases_its_slot_immediately(stream, monkeypatch) -> None:
+    from itertools import permutations
+
     monkeypatch.setattr(stream, "IN_FLIGHT", 4)
     monkeypatch.setattr(stream, "BUDGET", 3)
-    # The limit is one batch of two. The second rollout does not train, so a third may start when it ends.
-    driver = Driver(stream, monkeypatch, [(50, True), (20, False), (5, True)])
-    stream.main()
-    assert driver.starts == [0, 0, 20]
-    assert driver.expected == 1
+    for fast, slow in ((1, 2), (20, 50), (5, 80)):
+        for durations in permutations((fast, slow)):
+            for outcomes in permutations((True, False)):
+                plan = list(zip(durations, outcomes, strict=True))
+                released = durations[outcomes.index(False)]
+                driver = Driver(stream, monkeypatch, [*plan, (5, True)])
+                stream.main()
+                assert driver.starts == [0, 0, released]
+                assert driver.expected == 1
 
 
-@pytest.mark.unit
-def test_a_failed_rollout_gives_its_place_back_after_the_pause(stream, monkeypatch) -> None:
+@pytest.mark.property
+def test_a_failed_rollout_can_retry_only_after_the_pause_and_training_checks(stream, monkeypatch) -> None:
     monkeypatch.setattr(stream, "IN_FLIGHT", 4)
     monkeypatch.setattr(stream, "BUDGET", 2)
-    driver = Driver(stream, monkeypatch, [(5, ConnectionResetError()), (70, True), (5, True)])
-    stream.main()
-    assert driver.starts[:2] == [0, 0]
-    assert 65 <= driver.starts[2] <= 65 + stream.PROGRESS_POLL_S
+    for elapsed in (1, 5, 15, 17):
+        for fails_during_pause in (False, True):
+            plan = [(elapsed, ConnectionResetError()), (elapsed + 65, True), (5, True)]
+            driver = Driver(stream, monkeypatch, plan)
+            if fails_during_pause:
+                driver.fails_at = elapsed + 15
+                with pytest.raises(RuntimeError, match="out of memory"):
+                    stream.main()
+                assert driver.clock <= driver.fails_at + stream.PROGRESS_POLL_S
+                assert driver.starts == [0, 0]
+            else:
+                stream.main()
+                assert driver.starts[:2] == [0, 0]
+                assert elapsed + 60 <= driver.starts[2] <= elapsed + 60 + stream.PROGRESS_POLL_S
+                assert driver.expected == 1
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_training_is_checked_during_the_pause_after_a_failure(stream, monkeypatch) -> None:
-    driver = Driver(stream, monkeypatch, [(5, ConnectionResetError())])
-    driver.fails_at = 20
-    with pytest.raises(RuntimeError, match="out of memory"):
-        stream.main()
-    assert driver.clock <= 20 + stream.PROGRESS_POLL_S
-    assert driver.starts == [0]
+    for failed_at in (6, 20, 34, 49):
+        driver = Driver(stream, monkeypatch, [(5, ConnectionResetError())])
+        driver.fails_at = failed_at
+        with pytest.raises(RuntimeError, match="out of memory"):
+            stream.main()
+        assert failed_at <= driver.clock <= failed_at + stream.PROGRESS_POLL_S
+        assert driver.starts == [0]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_rollout_goes_on_when_the_read_of_the_serving_version_fails(stream, monkeypatch) -> None:
-    monkeypatch.setattr(stream, "read_scenario", lambda _: None)
-    assert stream.serving_artifact() is None
+    reports = run_driver(stream, monkeypatch, Progress(5), ["stop"] * stream.BUDGET)
+    rows = [json.loads(line) for line in stream.RECORDS_PATH.read_text().splitlines()]
+    assert len(rows) == len(reports) == stream.BUDGET
+    for row, report in zip(rows, reports, strict=True):
+        assert row["serving_artifact_id"] is None and row["trains"]
+        assert report == {"score": row["score"], "references": [row["agent_record_id"]]}
     # Nothing listens on Reef's port: the rollout failed, and the driver tries it again.
     assert issubclass(ConnectionRefusedError, stream.ROLLOUT_FAILURES)
 
 
-def test_failed_stream_import_restores_example_modules(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    original = ModuleType("harness")
-    monkeypatch.setitem(sys.modules, "harness", original)
-    monkeypatch.delitem(sys.modules, "training_state", raising=False)
-    (tmp_path / "harness.py").write_text("")
-    (tmp_path / "training_state.py").write_text("")
-    (tmp_path / "stream.py").write_text("import harness, training_state\nraise RuntimeError('bad settings')\n")
-    with monkeypatch.context() as patch:
-        patch.setattr(sys.modules[__name__], "EXAMPLE", tmp_path)
-        with pytest.raises(RuntimeError, match="bad settings"):
-            next(stream.__wrapped__(patch, tmp_path))
-    assert sys.modules["harness"] is original
-    assert "training_state" not in sys.modules
-
-
 # Fixes: d7a5e2dd7
-@pytest.mark.unit
+@pytest.mark.property
 @settings(deadline=None, max_examples=16)
+@example({"harness"}, False)
 @given(st.sets(st.sampled_from(["harness", "harness.child", "training_state"])), st.booleans())
 def test_failed_stream_setup_preserves_the_original_imports(existing: set[str], nested: bool) -> None:
     names = ("harness", "harness.child", "training_state")
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as outer:
         root = Path(directory)
-        (root / "harness").mkdir()
-        (root / "harness/__init__.py").write_text("")
-        (root / "harness/child.py").write_text("")
+        if nested:
+            (root / "harness").mkdir()
+            (root / "harness/__init__.py").write_text("")
+            (root / "harness/child.py").write_text("")
+        else:
+            (root / "harness.py").write_text("")
         (root / "training_state.py").write_text("")
         imports = "import harness.child" if nested else "import harness"
         (root / "stream.py").write_text(f"{imports}\nimport training_state\nraise RuntimeError('setup failed')\n")
@@ -251,8 +278,10 @@ def test_failed_stream_setup_preserves_the_original_imports(existing: set[str], 
                 outer.setitem(sys.modules, name, previous[name])
             else:
                 outer.delitem(sys.modules, name, raising=False)
+        previous_path = list(sys.path)
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(sys.modules[__name__], "EXAMPLE", root)
             with pytest.raises(RuntimeError, match="setup failed"):
                 next(stream.__wrapped__(patch, root))
         assert {name: sys.modules[name] for name in names if name in sys.modules} == previous
+        assert sys.path == previous_path

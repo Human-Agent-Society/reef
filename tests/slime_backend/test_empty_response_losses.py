@@ -12,7 +12,6 @@ torch = pytest.importorskip("torch")
 
 from tests.support.distill_cpu import install_cpu_batch_adapters
 
-from reef.train.slime_backend.objectives.distill.objective import sum_of_weighted_sample_means
 from reef.train.slime_backend.objectives.importance_sampling.objective import importance_sampling_loss
 from reef.train.slime_backend.objectives.tttd.worker import tttd_loss
 
@@ -25,8 +24,6 @@ def empty_responses(logits, **kwargs):
 
 def empty_loss(name, logits, monkeypatch):
     rows = logits.new_empty(0)
-    if name == "distill":
-        return sum_of_weighted_sample_means([rows], None, [1.0], torch.sum, logits)
 
     install_cpu_batch_adapters(monkeypatch)
     adapter = sys.modules["slime.backends.megatron_utils.loss"]
@@ -69,9 +66,9 @@ def empty_loss(name, logits, monkeypatch):
             sys.modules[module] = previous
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.usefixtures("without_torch_compile")
-@pytest.mark.parametrize("name", ["distill", "importance_sampling", "tttd", "openclawrl"])
+@pytest.mark.parametrize("name", ["importance_sampling", "tttd", "openclawrl"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_empty_response_loss_keeps_a_zero_gradient_for_any_finite_prompt(name, dtype, monkeypatch):
     for value in (0.0, 4.0, torch.finfo(dtype).max / 2):

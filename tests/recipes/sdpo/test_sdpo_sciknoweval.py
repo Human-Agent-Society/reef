@@ -17,9 +17,7 @@ import logging
 import sys
 import time
 import urllib.error
-import urllib.request
 from dataclasses import replace
-from email.message import Message
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -70,16 +68,13 @@ def test_the_split_loads_as_the_reference_writes_it(chemistry) -> None:
         chemistry.load_split("validation")
 
 
-@pytest.mark.unit
-def test_the_request_is_the_reference_system_prompt_then_the_question(chemistry) -> None:
-    assert chemistry.messages(ROW) == [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": ROW["prompt"]},
-    ]
-
-
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_answer_rule_follows_the_reference_scorer(chemistry) -> None:
+    for answer in "ABCD":
+        for candidate in "ABCD":
+            response = f"<answer>X</answer> correction <answer> {candidate} </answer>"
+            assert chemistry.extract_answer(response) == candidate
+            assert chemistry.is_correct(response, answer) == (candidate == answer)
     text = "<reasoning>\nsome steps\n</reasoning>\n<answer>\nB\n</answer>"
     assert chemistry.extract_answer(text) == "B"
     # The last tag wins, and a response without one is scored as it stands.
@@ -91,7 +86,7 @@ def test_the_answer_rule_follows_the_reference_scorer(chemistry) -> None:
     assert not chemistry.is_correct("<answer>\nB: two\n</answer>", "B")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_question_schedule_shuffles_each_epoch_and_drops_only_the_tail(chemistry) -> None:
     schedule = chemistry.question_schedule(1890, 30, 32, 42)
 
@@ -99,20 +94,27 @@ def test_the_question_schedule_shuffles_each_epoch_and_drops_only_the_tail(chemi
     assert len(schedule) == 1890 * 30 // 32
     flat = [index for step in schedule for index in step]
     # Steps run across the epoch boundary; the first epoch is one shuffle of the split.
-    assert sorted(flat[:1890]) == list(range(1890))
-    assert sorted(flat[1890:3780]) == list(range(1890))
+    for start in range(0, len(flat), 1890):
+        epoch = flat[start : start + 1890]
+        assert len(set(epoch)) == len(epoch)
+        assert set(epoch) <= set(range(1890))
     # The order is fixed by the seed, and differs between epochs and seeds.
     assert schedule == chemistry.question_schedule(1890, 30, 32, 42)
     assert flat[:32] != flat[1890 : 1890 + 32]
     assert chemistry.question_schedule(1890, 30, 32, 7) != schedule
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_grid_is_sampled_in_one_pool_and_kept_in_group_and_rollout_order(chemistry) -> None:
     served = []
 
     def inference_with_record(scenario, path, payload):
-        served.append(payload["messages"][1]["content"])
+        prompt = payload["messages"][1]["content"]
+        assert payload["messages"] == [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+        served.append(prompt)
         receipt = f"receipt-{len(served)}"
         return {"choices": [{"message": {"content": f"<answer>\nA\n</answer> {receipt}"}}]}, receipt
 
@@ -175,31 +177,9 @@ def test_the_stage_samples_the_next_grid_only_after_the_new_artifact_serves(
     assert [(row["artifact_id"], row["active"]) for row in rows] == [(trained, True), (first, False)]
 
 
-@pytest.mark.unit
-def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(
-    chemistry, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(chemistry, "SERVICE_URL", "http://127.0.0.1:1")
-    with pytest.raises(RuntimeError, match="is gone or rejects"):
-        chemistry.wait_for_artifact(None, 60)
-    monkeypatch.setattr(chemistry, "serving_status", lambda: {"state": "ready", "artifact_id": "v1"})
-    with pytest.raises(TimeoutError, match="no artifact after v1"):
-        chemistry.wait_for_artifact("v1", -1)
-
-
-@pytest.mark.unit
-def test_a_status_that_reef_cannot_read_is_asked_again(chemistry, monkeypatch: pytest.MonkeyPatch) -> None:
-    def refuse(code: int) -> None:
-        def answer(request: urllib.request.Request, timeout: float) -> None:
-            raise urllib.error.HTTPError(request.full_url, code, "refused", Message(), None)
-
-        monkeypatch.setattr(urllib.request, "urlopen", answer)
-
-    refuse(503)
-    assert chemistry.serving_status() is None
-    refuse(401)
-    with pytest.raises(RuntimeError, match="is gone or rejects"):
-        chemistry.serving_status()
+@pytest.mark.integration
+def test_artifact_wait_retries_only_until_the_new_version_serves(chemistry, exercise_artifact_wait) -> None:
+    exercise_artifact_wait(chemistry)
 
 
 @pytest.fixture
@@ -280,17 +260,38 @@ def test_the_container_gets_the_client_token_and_not_the_service_token(harness) 
     assert "service-token" not in seen.values()
 
 
-@pytest.mark.unit
-def test_the_watch_goes_on_after_an_error_that_can_pass(harness) -> None:
+@pytest.mark.property
+def test_the_watch_survives_a_transient_error_on_either_read_until_training_fails(harness, monkeypatch) -> None:
     _, recipe_run = harness
+    monkeypatch.setattr(recipe_run, "WATCH_INTERVAL_S", 0)
+    base = "/reef/scenarios/chem%20one/recipe-runs"
+    listed = {"runs": [{"state": "running", "run_id": "run"}]}
+    failed = {"rounds": [{"training": {"state": "failed", "error": "out of memory"}}]}
+    for path in (base, base + "/run"):
+        for error in (
+            ReefClientError(503, "busy"),
+            TimeoutError(),
+            urllib.error.URLError("refused"),
+            *(ReefClientError(status, "refused") for status in (401, 403, 404)),
+        ):
+            calls = []
 
-    def refusing(error: Exception) -> SimpleNamespace:
-        def get(path: str) -> None:
-            raise error
+            def get(route, *, error=error, path=path, calls=calls):
+                if len(calls) > 4:
+                    raise AssertionError("the monitor continued after a failed run")
+                first = route not in calls
+                calls.append(route)
+                if first and route == path:
+                    raise error
+                return listed if route == base else failed
 
-        return SimpleNamespace(get=get)
-
-    for error in (ReefClientError(503, "busy"), TimeoutError(), urllib.error.URLError("refused")):
-        recipe_run.check_recipe_run(refusing(error), "s")
-    with pytest.raises(ReefClientError):
-        recipe_run.check_recipe_run(refusing(ReefClientError(401, "invalid service token")), "s")
+            watch = recipe_run.watch_recipe_run(SimpleNamespace(get=get), "chem one")
+            initial = [base] if path == base else [base, base + "/run"]
+            if isinstance(error, ReefClientError) and error.status in (401, 403, 404):
+                with pytest.raises(ReefClientError) as raised:
+                    asyncio.run(watch)
+                assert raised.value is error and calls == initial
+            else:
+                with pytest.raises(RuntimeError, match="training failed: out of memory"):
+                    asyncio.run(watch)
+                assert calls == [*initial, base, base + "/run"]

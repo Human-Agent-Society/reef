@@ -7,20 +7,20 @@ advantages and log-prob shapes, without workers or Ray.
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import product
 
 import pytest
-from tests.support.grouped_pg import PgAlgorithm
+from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
-from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend import preparation
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.preparation import build_slime_payload, to_slime_rollout_data
 from reef.train.slime_backend.schedule import schedule_job_data
-from reef.train.step_scheduling import RolloutUnit, StepScheduling
+from reef.train.step_scheduling import StepScheduling
 
 
 def wire_row(
@@ -74,99 +74,86 @@ def rollout_data(payload: dict) -> dict:
     return to_slime_rollout_data(payload, family(payload["loss"]))
 
 
-@pytest.mark.unit
-def test_to_slime_rollout_data_converts_non_empty_payload_and_preserves_groups() -> None:
-    converted = rollout_data(
-        {
-            "samples": [wire_row("first"), wire_row("second", reward=1.0)],
-            "rollout_ids": [7, 7],
-            "loss": "pg",
-            "advantages": [0.25, -0.25],
-            "external_step_sizes": [1],
-        }
-    )
-
-    assert converted["tokens"] == [[10, 11, 12], [10, 11, 12]]
-    assert converted["loss_masks"] == [[1, 1], [1, 1]]
-    assert converted["response_lengths"] == [2, 2]
-    assert converted["rewards"] == [0.5, 1.0]
-    assert converted["rollout_ids"] == [7, 7]
-    assert converted["sample_indices"] == [0, 1]
-    assert converted["loss"] == "pg"
-    # Reef supplies one scalar advantage per sample; Slime consumes one value
-    # per response token.
-    assert converted["advantages"] == [[0.25, 0.25], [-0.25, -0.25]]
-
-
-@pytest.mark.unit
-def test_to_slime_rollout_data_aggregates_rollout_mask_sums() -> None:
-    payload = {
-        "samples": [
-            wire_row("a", loss_mask=(1, 1)),
-            wire_row("b", loss_mask=(1,), log_probs=(-0.1,)),
-            wire_row(
-                "c",
-                tokens=(10, 11, 12, 13, 14),
-                loss_mask=(1, 1, 1, 1),
-                log_probs=(-0.1, -0.2, -0.3, -0.4),
-            ),
-        ],
-        "rollout_ids": [0, 0, 1],
-        "loss": "pg",
-        "advantages": [0.25, -0.25, 0.0],
-        "external_step_sizes": [2],
-    }
-
-    converted = rollout_data(payload)
-
-    # IDs [0, 0, 1], per-sample mask totals [2, 1, 4] => aggregate and
-    # broadcast [3, 3, 4].
-    assert converted["rollout_mask_sums"] == [3, 3, 4]
-
-
-@pytest.mark.unit
-def test_to_slime_rollout_data_rejects_non_empty_log_prob_shape_mismatch() -> None:
-    with pytest.raises(ValueError, match="log_prob"):
-        rollout_data(
-            wire_payload(
-                log_probs=[[0.1], [0.3, 0.4], [0.5, 0.6]],
-                loss="sft",
-            )
-        )
-
-
-@pytest.mark.unit
-def test_a_batch_with_rows_without_log_probs_ships_none() -> None:
-    # The actor computes the old-policy log-probabilities, so a rendered row next to recorded ones is no error.
-    data = rollout_data(wire_payload(log_probs=[[], [0.3, 0.4], [0.5, 0.6]], loss="sft"))
-    assert "rollout_log_probs" not in data
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "payload, message",
-    [
-        ({"samples": [], "rollout_ids": [], "loss": "pg"}, "non-empty"),
-        ({"samples": [wire_row("a")], "rollout_ids": [], "loss": "pg"}, "rollout_ids"),
-        (
-            {"samples": [wire_row("a")], "rollout_ids": [0], "loss": "pg", "advantages": []},
-            "advantages",
+@pytest.mark.property
+def test_rollout_groups_count_only_trained_tokens_but_expand_advantages_over_each_response() -> None:
+    # Try every grouping of three rows, including non-adjacent matches and sparse rollout IDs.
+    rows = [
+        wire_row("a", loss_mask=(1, 0)),
+        wire_row("b", tokens=(20, 21), loss_mask=(1,), log_probs=(-0.1,), reward=1.0),
+        wire_row(
+            "c", tokens=(30, 31, 32, 33, 34), loss_mask=(1, 0, 1, 1), log_probs=(-0.1, 0.0, -0.3, -0.4), reward=-1.0
         ),
-        (
+    ]
+    for ids in product((0, 1, 7), repeat=3):
+        converted = rollout_data(
             {
-                "samples": [
-                    ["a", [1], [1]],
-                ],
-                "rollout_ids": [0],
+                "samples": rows,
+                "rollout_ids": list(ids),
                 "loss": "pg",
-            },
-            "sample",
-        ),
-    ],
-)
-def test_to_slime_rollout_data_validates_non_empty_and_parallel_shapes(payload, message) -> None:
-    with pytest.raises(ValueError, match=message):
-        rollout_data(payload)
+                "advantages": [0.25, -0.25, 0.5],
+                "external_step_sizes": [len(set(ids))],
+            }
+        )
+        assert converted["tokens"] == [[10, 11, 12], [20, 21], [30, 31, 32, 33, 34]]
+        assert converted["loss_masks"] == [[1, 0], [1], [1, 0, 1, 1]]
+        assert converted["response_lengths"] == [2, 1, 4]
+        assert converted["rewards"] == [0.5, 1.0, -1.0]
+        assert converted["rollout_ids"] == list(ids)
+        assert converted["sample_indices"] == [0, 1, 2]
+        assert converted["loss"] == "pg"
+        assert converted["advantages"] == [[0.25, 0.25], [-0.25], [0.5] * 4]
+        assert converted["rollout_mask_sums"] == [
+            sum(count for group, count in zip(ids, (1, 1, 3), strict=True) if group == current) for current in ids
+        ], ids
+
+
+@pytest.mark.property
+def test_rollout_log_probs_are_all_or_nothing_and_each_nonempty_row_must_align():
+    for lengths in product(range(4), repeat=3):
+        probabilities = [[-0.1 * (i + 1)] * length for i, length in enumerate(lengths)]
+        data = wire_payload(log_probs=probabilities, loss="sft")
+        if any(n not in (0, 2) for n in lengths):
+            with pytest.raises(ValueError, match="log_prob"):
+                rollout_data(data)
+        else:
+            result = rollout_data(data)
+            if all(lengths):
+                assert result["rollout_log_probs"] == probabilities
+            else:
+                assert "rollout_log_probs" not in result
+
+
+@pytest.mark.property
+def test_parallel_columns_and_wire_rows_must_cover_the_entire_batch() -> None:
+    for count in range(5):
+        rows = [wire_row(str(i)) for i in range(count)]
+        payload = {
+            "samples": rows,
+            "rollout_ids": list(range(count)),
+            "loss": "pg",
+            "external_step_sizes": [count],
+            "advantages": list(range(count)),
+        }
+        if not count:
+            with pytest.raises(ValueError, match="non-empty"):
+                rollout_data(payload)
+            continue
+        for length in range(6):
+            for field in ("rollout_ids", "advantages"):
+                candidate = {**payload, field: list(range(length))}
+                if length != count:
+                    with pytest.raises(ValueError, match=field):
+                        rollout_data(candidate)
+                else:
+                    result = rollout_data(candidate)
+                    assert result["rollout_ids"] == list(range(count))
+                    if field == "advantages":
+                        assert result["advantages"] == [[i, i] for i in range(count)]
+        for i in range(count):
+            damaged = [*rows]
+            damaged[i] = damaged[i][:3]
+            with pytest.raises(ValueError, match="sample"):
+                rollout_data({**payload, "samples": damaged})
 
 
 def slime_payload(
@@ -186,7 +173,7 @@ def slime_payload(
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_assembled_multi_turn_sample_uses_existing_slime_payload_path() -> None:
     sample = policy_trajectory(
         "harbor-report",
@@ -194,7 +181,7 @@ def test_assembled_multi_turn_sample_uses_existing_slime_payload_path() -> None:
         (1, 0, 1),
         (-0.1, 0.0, -0.2),
         0.75,
-        "wv-1",
+        artifact_id="wv-1",
         turn_count=2,
     )
     payload = slime_payload(JobData("batch", (sample,)), "sft", None, StepScheduling(), step_size=1)
@@ -206,127 +193,101 @@ def test_assembled_multi_turn_sample_uses_existing_slime_payload_path() -> None:
     assert converted["loss_masks"] == [[1, 0, 1]]
     assert converted["rollout_log_probs"] == [[-0.1, 0.0, -0.2]]
     assert converted["rewards"] == [0.75]
+    assert converted["producing_artifact_ids"] == ["wv-1"]
 
 
 def grouped_batch(groups: int, size: int, data_id: str = "batch") -> JobData:
     return JobData(
         data_id,
         tuple(
-            replace(sample, group_id=str(index))
-            for index, group in enumerate(
-                tuple(
-                    tuple(
-                        policy_trajectory(f"g{group}-s{index}", (group, index), (1,), (-0.1,), float(index))
-                        for index in range(size)
-                    )
-                    for group in range(groups)
-                )
+            replace(
+                policy_trajectory(f"g{group}-s{row}", (group, row), (1,), (-0.1,), float(row)), group_id=str(group)
             )
-            for sample in group
+            for group in range(groups)
+            for row in range(size)
         ),
     )
 
 
-@pytest.mark.unit
-def test_slime_preparation_epochs_repeat_rollouts_with_distinct_ids() -> None:
-    batch = grouped_batch(groups=2, size=2)
+@pytest.mark.property
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_epoch_schedule_preserves_source_groups_and_advantages_through_conversion(shuffle):
+    for groups, size, epochs, step_size in ((2, 2, 3, 1), (8, 2, 2, 2), (5, 3, 2, 3), (1, 4, 1, 4)):
+        scheduling = StepScheduling(epochs=epochs, shuffle=shuffle)
 
-    payload = slime_payload(batch, "pg", (1.0, 2.0, 3.0, 4.0), StepScheduling(epochs=3), step_size=1)
+        def prepare(batch_id, groups=groups, size=size, scheduling=scheduling, step_size=step_size):
+            return slime_payload(
+                grouped_batch(groups, size, batch_id),
+                "pg",
+                tuple(range(groups * size)),
+                scheduling,
+                step_size=step_size,
+            )
 
-    assert [row[0] for row in payload["samples"]] == ["g0-s0", "g0-s1", "g1-s0", "g1-s1"] * 3
-    assert payload["rollout_ids"] == [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
-    assert payload["advantages"] == [1.0, 2.0, 3.0, 4.0] * 3
-    assert payload["external_step_sizes"] == [1] * 6
-
-
-@pytest.mark.unit
-def test_slime_preparation_shuffle_is_deterministic_per_batch_and_keeps_groups_contiguous() -> None:
-    scheduling = StepScheduling(epochs=2, shuffle=True)
-    first = slime_payload(grouped_batch(8, 2, "b-1"), "pg", tuple(range(16)), scheduling, step_size=2)
-    again = slime_payload(grouped_batch(8, 2, "b-1"), "pg", tuple(range(16)), scheduling, step_size=2)
-    other = slime_payload(grouped_batch(8, 2, "b-2"), "pg", tuple(range(16)), scheduling, step_size=2)
-
-    assert first == again
-    # The order follows the rows, not the batch number a reload starts again: a retry replays the same job.
-    assert other["samples"] == first["samples"]
-    names = [row[0] for row in first["samples"]]
-    assert names != [
-        row[0]
-        for row in slime_payload(grouped_batch(8, 2, "b-1"), "pg", None, StepScheduling(epochs=2), step_size=2)[
-            "samples"
+        payload = prepare("first")
+        assert payload == prepare("first")
+        assert payload["samples"] == prepare("restarted")["samples"]
+        names = [row[0] for row in payload["samples"]]
+        expected = [f"g{g}-s{s}" for g in range(groups) for s in range(size)]
+        if not shuffle:
+            assert names == expected * epochs
+        elif groups == 8:
+            assert names != expected * epochs
+        for start in range(0, len(names), len(expected)):
+            epoch = names[start : start + len(expected)]
+            assert sorted(epoch) == sorted(expected)
+            for i in range(0, len(epoch), size):
+                assert epoch[i : i + size] == [f"{epoch[i].split('-')[0]}-s{j}" for j in range(size)]
+        assert payload["rollout_ids"] == [i // size for i in range(groups * size * epochs)]
+        assert (
+            payload["external_step_sizes"]
+            == [min(step_size, groups - i) for i in range(0, groups, step_size)] * epochs
+        )
+        data = rollout_data(payload)
+        assert data["advantages"] == [
+            [expected.index(name)] * length for name, length in zip(names, data["response_lengths"], strict=True)
         ]
-    ]
-    for epoch in range(2):
-        epoch_names = names[epoch * 16 : (epoch + 1) * 16]
-        assert sorted(epoch_names) == sorted(f"g{g}-s{s}" for g in range(8) for s in range(2))
-        # every comparison set stays contiguous and in source order
-        for start in range(0, 16, 2):
-            g0, g1 = epoch_names[start], epoch_names[start + 1]
-            assert g0[:2] == g1[:2] and g0.endswith("s0") and g1.endswith("s1")
-    # advantages travel with their rows
-    for row, advantage in zip(first["samples"], first["advantages"], strict=True):
-        g, s = int(row[0][1]), int(row[0][-1])
-        assert advantage == g * 2 + s
 
 
-@pytest.mark.unit
-def test_to_slime_rollout_data_validates_step_layout() -> None:
-    sample = ["a", [1, 2], [1], [-0.1], 0.5]
-    payload = {
-        "samples": [sample, sample, sample, sample],
-        "rollout_ids": [0, 1, 2, 3],
-        "loss": "sft",
-    }
+@pytest.mark.property
+def test_step_sizes_partition_distinct_rollouts_independently_of_group_size() -> None:
+    for groups, copies in product(range(1, 5), (1, 2)):
+        ids = [7 * group for group in range(groups) for _ in range(copies)]
+        payload = {"samples": [wire_row(str(i)) for i in range(len(ids))], "rollout_ids": ids, "loss": "sft"}
+        with pytest.raises(ValueError, match="positive integers"):
+            rollout_data(payload)
+        for width in (1, 2, 3):
+            for step_lengths in product(range(5), repeat=width):
+                steps = list(step_lengths)
+                candidate = {**payload, "external_step_sizes": steps}
+                if 0 in steps:
+                    with pytest.raises(ValueError, match="positive integers"):
+                        rollout_data(candidate)
+                elif sum(steps) != groups:
+                    with pytest.raises(
+                        ValueError, match=f"sum {sum(steps)} must equal the {groups} distinct rollout_ids"
+                    ):
+                        rollout_data(candidate)
+                else:
+                    assert rollout_data(candidate)["external_step_sizes"] == steps
 
-    assert rollout_data({**payload, "external_step_sizes": [3, 1]})["external_step_sizes"] == [3, 1]
-    with pytest.raises(ValueError, match="sum 3 must equal the 4 distinct rollout_ids"):
-        rollout_data({**payload, "external_step_sizes": [3]})
-    with pytest.raises(ValueError, match="positive integers"):
-        rollout_data({**payload, "external_step_sizes": [4, 0]})
-    # Reef always fixes the step layout; a payload without one is refused.
-    with pytest.raises(ValueError, match="positive integers"):
-        rollout_data(payload)
 
-
-@pytest.mark.unit
-def test_prepare_slime_job_reports_schedule_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
-    class ScheduleObjective(PgAlgorithm):
-        name = "test-schedule"
-        supports_multiple_epochs = True
-
-        def prepare_job(self, batch, state):
-            return TrainingSignal("train", {}, {"steps": 1}, tuple(range(8)))
-
-    monkeypatch.setattr(preparation, "resolve_objective", lambda _name: ScheduleObjective())
-
+@pytest.mark.integration
+def test_a_dropped_tail_changes_the_schedule_but_not_the_original_job_counts() -> None:
     result = preparation.prepare_slime_job(
-        grouped_batch(8, 1),
-        "any",
-        {},
-        StepScheduling(epochs=2, remainder="drop"),
-        step_size=3,
+        grouped_batch(4, 2), "sft", {}, StepScheduling(epochs=2, remainder="drop"), step_size=3
     )
+    assert result.metrics == {"steps": 1, "samples": 8, "epochs": 2, "optimizer_steps": 4, "dropped_rollouts": 2}
+    converted = rollout_data(result.payload)
+    assert converted["external_step_sizes"] == [3] * 4
+    assert converted["tokens"] == [[group, row] for group in range(3) for row in range(2)] * 2
 
-    assert result.metrics == {"steps": 1, "epochs": 2, "optimizer_steps": 4, "dropped_rollouts": 2}
-    assert result.payload is not None and len(result.payload["samples"]) == 12
 
-
-@pytest.mark.unit
-@pytest.mark.parametrize(("unit", "rollout_ids"), [("sample", [0, 1, 2, 3]), ("comparison_set", [0, 0, 1, 1])])
-def test_prepare_slime_job_groups_rows_by_the_objective_rollout_unit(
-    monkeypatch: pytest.MonkeyPatch, unit: RolloutUnit, rollout_ids: list[int]
-) -> None:
-    class GroupedObjective(PgAlgorithm):
-        name = "test-rollout-unit"
-        rollout_unit = unit
-
-        def prepare_job(self, batch, state):
-            return TrainingSignal("train", {}, {}, (1.0, -1.0, 1.0, -1.0))
-
-    monkeypatch.setattr(preparation, "resolve_objective", lambda _name: GroupedObjective())
-
-    result = preparation.prepare_slime_job(grouped_batch(2, 2), "any", {}, StepScheduling(), step_size=1)
-
-    assert result.payload is not None
-    assert result.payload["rollout_ids"] == rollout_ids
-    assert len(result.payload["external_step_sizes"]) == len(set(rollout_ids))
+@pytest.mark.integration
+@pytest.mark.parametrize(("objective", "ids"), [("sft", [0, 1, 2, 3]), (GROUPED_PG_OBJECTIVE, [0, 0, 1, 1])])
+def test_the_objective_selects_whether_a_step_trains_a_sample_or_a_comparison_set(objective, ids) -> None:
+    result = preparation.prepare_slime_job(grouped_batch(2, 2), objective, {}, StepScheduling(), step_size=1)
+    converted = rollout_data(result.payload)
+    assert converted["rollout_ids"] == ids
+    assert converted["external_step_sizes"] == [1] * len(set(ids))
+    assert converted["rollout_mask_sums"] == [ids.count(group) for group in ids]

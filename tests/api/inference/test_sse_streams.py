@@ -7,18 +7,13 @@ import re
 import pytest
 from aiohttp import web
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
+from reef_client.sse import SSEAccumulator
 from tests.support.json_reads import count_json_reads
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.inference.api import streaming
-from reef.inference.api.streaming import (
-    SSERelay,
-    aggregate_sse_text,
-    chat_completion_chunk_identity_from_payload,
-    receipt_sse_events,
-    stream_record,
-)
+from reef.inference.api.streaming import SSERelay, aggregate_sse_text, receipt_sse_events, stream_record
 from reef.inference.chat_streaming import (
     frame_ends_stream,
     is_terminal_sse_payload,
@@ -112,63 +107,67 @@ def test_stream_record_skips_the_message_for_incomplete_streams() -> None:
     assert "message" not in record
 
 
-def test_sse_frame_decoder_finds_split_openai_terminator_and_builds_receipt_chunk() -> None:
-    decoder = SSEFrameDecoder()
-    frames = list(decoder.feed(b'data: {"id":"chatcmpl-1","object":"chat.completion.chunk",'))
-    frames.extend(decoder.feed(b'"created":1,"model":"m","choices":[]}\n\ndata: [DO'))
-    frames.extend(decoder.feed(b"NE]\n\n"))
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "identity",
+    [{}, {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m"}],
+    ids=["anonymous", "named"],
+)
+def test_the_client_receives_usage_and_a_receipt_for_every_split_of_a_chat_stream(identity) -> None:
+    path = "/v1/chat/completions"
+    usage = {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}
+    choice = {"index": 0, "delta": {"content": "héllo"}, "finish_reason": "stop"}
+    frames = (
+        f'data: {json.dumps({**identity, "choices": [choice]}, ensure_ascii=False)}\n\n'
+        f'data: {json.dumps({"choices": [], "usage": usage})}\n\n'
+    ).encode()
+    done = b"data: [DONE]\n\n"
+    stream = frames + done
 
-    assert len(frames) == 2
-    terminal_data = frame_data(frames[-1])
-    assert is_terminal_sse_payload("/v1/chat/completions", terminal_data, parse_sse_payload(terminal_data))
-    identity = chat_completion_chunk_identity_from_payload(parse_sse_payload(frame_data(frames[0])))
-    metadata, terminal = receipt_sse_events("/v1/chat/completions", identity, frames[-1], "record-1")
-    payload = __import__("json").loads(metadata.removeprefix(b"data: "))
-    assert payload == {
-        "id": "chatcmpl-1",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "m",
-        "choices": [],
-        "reef": {"agent_record_id": "record-1"},
-    }
-    assert terminal == b"data: [DONE]\n\n"
+    async def run() -> None:
+        for cut in range(len(stream) + 1):
+            sink = WrittenFrames()
+            relay = SSERelay(path, sink, stream_rewrites=(), captured_stream=False)
+            await relay.feed(stream[:cut])
+            await relay.feed(stream[cut:])
+            assert await relay.finish()
+            assert b"".join(sink.written) == frames
+            assert relay.terminal == done
+            metadata, terminal = receipt_sse_events(path, relay.chat_identity, relay.terminal, "record-1")
+            assert json.loads(frame_data(metadata)) == {
+                "object": "chat.completion.chunk",
+                **identity,
+                "choices": [],
+                "reef": {"agent_record_id": "record-1"},
+            }
+            assert terminal == done
+
+            client = SSEAccumulator()
+            for chunk in (*sink.written, metadata, terminal):
+                client.feed(chunk)
+            client.finish()
+            assert client.done and client.agent_record_id == "record-1"
+            assert client.usage == usage
+            assert client.completion["choices"][0]["message"]["content"] == relay.aggregated_text == "héllo"
+
+    asyncio.run(run())
 
 
-def test_sse_frame_decoder_accepts_mixed_line_endings_across_single_byte_chunks() -> None:
-    separators = (
-        b"\r\n\r\n",
-        b"\r\n\r",
-        b"\r\n\n",
-        b"\r\r\n",
-        b"\r\r",
-        b"\n\r\n",
-        b"\n\r",
-        b"\n\n",
-    )
-
+def test_frame_boundaries_and_unfinished_bytes_survive_chunking() -> None:
+    separators = (b"\r\n\r\n", b"\r\n\r", b"\r\n\n", b"\r\r\n", b"\r\r", b"\n\r\n", b"\n\r", b"\n\n")
+    # A trailing CR may only be recognized as the end of a frame at EOF.
     for separator in separators:
-        decoder = SSEFrameDecoder()
-        frames: list[bytes] = []
-        expected = b"data: value" + separator
-        for value in expected:
-            frames.extend(decoder.feed(bytes((value,))))
-        final_frames, remainder = decoder.finalize()
-        frames.extend(final_frames)
-
-        assert frames == [expected]
-        assert remainder == b""
-
-
-def test_sse_frame_decoder_preserves_multiple_frames_and_unfinished_bytes() -> None:
-    decoder = SSEFrameDecoder()
-
-    assert decoder.feed(b"data: one\r\n\ndata: two\n\r\ndata: unfinished") == (
-        b"data: one\r\n\n",
-        b"data: two\n\r\n",
-    )
-    assert decoder.finish() == b"data: unfinished"
-    assert decoder.finish() == b""
+        frames = (b"data: one\r\n\n", b"data: two\n\r\n", b"data: value" + separator)
+        for tail in (b"", b"data: unfinished"):
+            stream = b"".join(frames) + tail
+            for size in range(1, len(stream) + 1):
+                decoder = SSEFrameDecoder()
+                chunks = (stream[start : start + size] for start in range(0, len(stream), size))
+                emitted = tuple(frame for chunk in chunks for frame in decoder.feed(chunk))
+                final, remainder = decoder.finalize()
+                assert emitted + final == frames
+                assert remainder == tail
+                assert decoder.finish() == b""
 
 
 def test_responses_receipt_is_attached_to_the_terminal_event() -> None:
@@ -211,29 +210,24 @@ def test_anthropic_receipt_is_attached_to_message_stop() -> None:
     )
 
 
-def test_sse_frame_decoder_gives_the_same_frames_for_every_chunking_of_a_stream() -> None:
-    stream = b"data: one\n\ndata: two\r\n\r\n: comment\r\rdata: " + b"x" * 5000 + b"\n\ndata: [DONE]\r\n\r\ntail"
-
-    def frames_of(chunks: list[bytes]) -> tuple[list[bytes], bytes]:
+def test_the_decoder_preserves_a_large_event_between_mixed_frames() -> None:
+    frames = (
+        b"data: one\n\n",
+        b"data: two\r\n\r\n",
+        b": comment\r\r",
+        b"data: " + b"x" * 5000 + b"\n\n",
+        b"data: [DONE]\r\n\r\n",
+    )
+    stream = b"".join(frames) + b"tail"
+    for size in (1, 2, 3, 7, 64, 4999, len(stream)):
         decoder = SSEFrameDecoder()
-        frames = [frame for chunk in chunks for frame in decoder.feed(chunk)]
-        return frames, decoder.finish()
-
-    whole = frames_of([stream])
-    assert whole[0][0] == b"data: one\n\n" and whole[0][-1] == b"data: [DONE]\r\n\r\n" and whole[1] == b"tail"
-    assert b"".join(whole[0]) + whole[1] == stream
-    for size in (1, 2, 3, 7, 64, 4999):
-        assert frames_of([stream[start : start + size] for start in range(0, len(stream), size)]) == whole
+        chunks = (stream[start : start + size] for start in range(0, len(stream), size))
+        assert tuple(frame for chunk in chunks for frame in decoder.feed(chunk)) == frames
+        assert decoder.finish() == b"tail"
+        assert decoder.finish() == b""
 
 
 def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() -> None:
-    class SinkResponse:
-        def __init__(self) -> None:
-            self.written: list[bytes] = []
-
-        async def write(self, data: bytes) -> None:
-            self.written.append(data)
-
     responses_sse = (
         'data: {"type":"response.output_item.added","item":{"type":"message"}}\n\n'
         'data: {"type":"response.output_text.delta","delta":"hel"}\n\n'
@@ -251,7 +245,7 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
         ("/v1/responses", responses_sse),
         ("/v1/chat/completions", openai_tools),
     ):
-        relay = SSERelay(path, SinkResponse(), stream_rewrites=(), captured_stream=False)  # type: ignore[arg-type]
+        relay = SSERelay(path, WrittenFrames(), stream_rewrites=(), captured_stream=False)
         asyncio.run(relay.feed(body.encode("utf-8")))
         asyncio.run(relay.finish())
         assert relay.aggregated_text == aggregate_sse_text(body)
@@ -262,7 +256,7 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
         'data: {"choices":[{"index":0,"delta":{},"finish_reason":"abort"}]}\n\n'
         "data: [DONE]\n\n"
     )
-    relay = SSERelay("/v1/chat/completions", SinkResponse(), stream_rewrites=(), captured_stream=False)  # type: ignore[arg-type]
+    relay = SSERelay("/v1/chat/completions", WrittenFrames(), stream_rewrites=(), captured_stream=False)
     asyncio.run(relay.feed(joined.encode("utf-8")))
     asyncio.run(relay.finish())
     assert relay.aggregated_text == aggregate_sse_text(joined) == "partial"
@@ -274,7 +268,7 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
         'data: {"choices":[{"index":0,"delta":{"content":"B"}}]}\n\n'
         "data: [DONE]\n\n"
     )
-    relay = SSERelay("/v1/chat/completions", SinkResponse(), stream_rewrites=(), captured_stream=False)  # type: ignore[arg-type]
+    relay = SSERelay("/v1/chat/completions", WrittenFrames(), stream_rewrites=(), captured_stream=False)
     asyncio.run(relay.feed(after_done.encode("utf-8")))
     asyncio.run(relay.finish())
     assert relay.aggregated_text == aggregate_sse_text(after_done) == "A"
@@ -481,24 +475,3 @@ def test_a_client_that_left_ends_the_stream_at_the_frames_before_a_failure_of_th
     asyncio.run(relay.feed(plain + plain + failure + plain))
     assert sink.written == [plain + plain, failure + plain]
     assert relay.error is not None
-
-
-def test_chat_completion_receipt_follows_usage_without_replacing_it() -> None:
-    usage = {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}
-    usage_frame = f'data: {json.dumps({"choices": [], "usage": usage})}\n\n'.encode()
-    terminal = b"data: [DONE]\n\n"
-
-    receipt_frame, done_frame = receipt_sse_events("/v1/chat/completions", {}, terminal, "record-usage")
-
-    assert done_frame == terminal
-    receipt = json.loads(receipt_frame.removeprefix(b"data: ").strip())
-    assert receipt["choices"] == []
-    assert receipt["reef"] == {"agent_record_id": "record-usage"}
-    assert "usage" not in receipt
-
-    latest_usage = None
-    for frame in (usage_frame, receipt_frame):
-        event = json.loads(frame.removeprefix(b"data: ").strip())
-        if event.get("usage") is not None:
-            latest_usage = event["usage"]
-    assert latest_usage == usage

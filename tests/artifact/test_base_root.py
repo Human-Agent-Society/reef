@@ -23,7 +23,7 @@ def base_root(directory: Path, inputs: dict[str, str]) -> Path:
     return directory
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("inputs", "message"),
     [
@@ -33,19 +33,20 @@ def base_root(directory: Path, inputs: dict[str, str]) -> Path:
         (["model"], "a mapping"),
     ],
 )
-def test_a_base_root_names_its_model_and_holds_only_text_inputs(inputs, message):
+def test_a_base_root_names_its_model_and_holds_only_text_inputs(tmp_path, inputs, message):
     with pytest.raises(ValueError, match=message):
         BaseRoot(inputs)
+    (tmp_path / BASE_FILE).write_text(json.dumps({"format": BASE_FORMAT, "inputs": inputs}))
+    with pytest.raises(ValueError):
+        read_base_root(tmp_path)
+    with pytest.raises(ValueError):
+        base_root_of(DirectoryFiles(tmp_path))
 
 
-@pytest.mark.unit
-def test_the_base_file_reads_back_to_an_equal_value_and_another_file_is_refused(tmp_path):
-    base = BaseRoot(LORA_INPUTS)
-    assert base.model == "/models/qwen"
-    assert base.to_dict() == {"format": BASE_FORMAT, "inputs": LORA_INPUTS}
-    directory = base_root(tmp_path / "root", LORA_INPUTS)
-    assert read_base_root(directory) == base
-    assert base_root_of(DirectoryFiles(directory)) == base
+@pytest.mark.integration
+def test_a_missing_or_invalid_base_file_is_not_a_base_root(tmp_path):
+    directory = tmp_path / "root"
+    directory.mkdir()
     # An artifact without the file is no base root, whatever else it holds.
     (tmp_path / "weights").mkdir()
     (tmp_path / "weights" / "config.json").write_text("{}")
@@ -75,19 +76,6 @@ def test_a_base_root_holds_no_other_file_but_the_repositorys_own(tmp_path):
         base_root_of(DirectoryFiles(directory))
 
 
-@pytest.mark.unit
-def test_a_base_root_matches_only_the_default_start_of_equal_inputs():
-    base = BaseRoot(LORA_INPUTS)
-    base.check_inputs(dict(LORA_INPUTS))
-    with pytest.raises(ValueError, match="lora_rank: '8', not '16'"):
-        base.check_inputs({**LORA_INPUTS, "lora_rank": "16"})
-    with pytest.raises(ValueError, match="model: '/models/qwen', not '/models/other'"):
-        base.check_inputs({**LORA_INPUTS, "model": "/models/other"})
-    # An input that only one side has differs too.
-    with pytest.raises(ValueError, match="service: None, not 'http://spindle'"):
-        base.check_inputs({**LORA_INPUTS, "service": "http://spindle"})
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize("backend_kind", ["memory", "git_lfs"])
 def test_a_repository_registers_a_base_root_and_reads_it_back(tmp_path, fake_git_lfs, backend_kind):
@@ -102,10 +90,23 @@ def test_a_repository_registers_a_base_root_and_reads_it_back(tmp_path, fake_git
     assert root.parent_revision is None and backend.current() == root
     directory = backend.materialize(root).local_path
     assert directory is not None
-    assert read_base_root(directory) == BaseRoot(LORA_INPUTS)
+    base = read_base_root(directory)
+    assert base is not None and base.model == "/models/qwen"
+    assert base.to_dict() == {"format": BASE_FORMAT, "inputs": LORA_INPUTS}
     # The files that the repository adds beside the base file leave it a base root.
-    assert base_root_of(DirectoryFiles(directory)) == BaseRoot(LORA_INPUTS)
-    assert (directory / BASE_FILE).read_text(encoding="utf-8") == BaseRoot(LORA_INPUTS).to_text()
+    assert base_root_of(DirectoryFiles(directory)) == base == BaseRoot(LORA_INPUTS)
+    assert (directory / BASE_FILE).read_text(encoding="utf-8") == base.to_text()
+
+    # A new deployment may reorder the inputs, but adding, removing or changing any one invalidates the root.
+    base.check_inputs(dict(reversed(LORA_INPUTS.items())))
+    for key, value in LORA_INPUTS.items():
+        changed = {**LORA_INPUTS, key: "different"}
+        removed = {name: text for name, text in LORA_INPUTS.items() if name != key}
+        for inputs in (changed, removed):
+            with pytest.raises(ValueError, match=f"{key}: {value!r}, not {inputs.get(key)!r}"):
+                base.check_inputs(inputs)
+    with pytest.raises(ValueError, match="service: None, not 'http://spindle'"):
+        base.check_inputs({**LORA_INPUTS, "service": "http://spindle"})
 
 
 def test_weight_formats_keep_their_imports_and_json() -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -131,8 +132,14 @@ def test_the_component_refuses_options_whose_written_facts_differ_from_the_parse
         component_factory(component_config(tmp_path, FULL), MODEL, {})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_facts_read_each_option_as_the_deployment_writes_it() -> None:
+    for rank, alpha, joined in product((1, 4, 16), (None, 8, 32), (False, True)):
+        flags = ["--hf-checkpoint=/old", "--megatron-lora-rank=3", "--hf-checkpoint", "/m"]
+        flags.extend([f"--megatron-lora-rank={rank}"] if joined else ["--megatron-lora-rank", str(rank)])
+        if alpha is not None:
+            flags.append(f"--megatron-lora-alpha={alpha}")
+        assert SlimeFacts.from_arguments(flags) == SlimeFacts("/m", rank, alpha or rank)
     assert SlimeFacts.from_arguments(["--hf-checkpoint=/m", "--lr=1e-06"]) == SlimeFacts("/m")
     # A list option is a flag with its values after it; the last flag of a name counts, and the alpha defaults.
     arguments = [
@@ -174,25 +181,29 @@ def test_options_without_a_model_start_each_scenario_from_the_model_that_it_name
     assert dict(lora.model_start("org/coder").inputs)["lora_rank"] == "8"
 
 
-@pytest.mark.unit
-def test_the_startup_parse_of_options_without_a_model_gets_a_layout_that_every_parallel_size_divides() -> None:
-    assert startup_architecture_arguments(["--hf-checkpoint=/m", "--tensor-model-parallel-size=8"]) == ()
-    flags = dict(
-        flag[2:].split("=", 1)
-        for flag in startup_architecture_arguments(
-            [
-                "--tensor-model-parallel-size=4",
-                "--pipeline-model-parallel-size=4",
-                "--decoder-last-pipeline-num-layers=3",
-                "--num-layers-per-virtual-pipeline-stage=2",
-                "--expert-model-parallel-size=8",
+@pytest.mark.property
+def test_the_startup_parse_of_options_without_a_model_gets_a_layout_that_every_parallel_size_divides():
+    for tensor, pipeline, virtual, experts in product((1, 3, 4), (3, 4, 6), (1, 2, 3), (1, 5, 8)):
+        for first, last in product((0, 2), (0, 3)):
+            options = [
+                f"--tensor-model-parallel-size={tensor}",
+                f"--pipeline-model-parallel-size={pipeline}",
+                f"--num-layers-per-virtual-pipeline-stage={virtual}",
+                f"--expert-model-parallel-size={experts}",
             ]
-        )
-    )
-    heads, layers = int(flags["num-attention-heads"]), int(flags["num-layers"])
-    assert heads % 4 == 0 and int(flags["hidden-size"]) % heads == 0
-    # Three full stages of two virtual stages each, and the last stage's three layers.
-    assert (layers - 3) % (3 * 2) == 0 and int(flags["num-experts"]) % 8 == 0
+            if first:
+                options.append(f"--decoder-first-pipeline-num-layers={first}")
+            if last:
+                options.append(f"--decoder-last-pipeline-num-layers={last}")
+            assert startup_architecture_arguments(["--hf-checkpoint=/m", *options]) == ()
+            flags = dict(flag[2:].split("=", 1) for flag in startup_architecture_arguments(options))
+            heads, layers = int(flags["num-attention-heads"]), int(flags["num-layers"])
+            assert heads > 0 and heads % tensor == int(flags["hidden-size"]) % heads == 0
+            stages = pipeline - bool(first) - bool(last)
+            assert layers > first + last and (layers - first - last) % (stages * virtual) == 0
+            assert ("num-experts" in flags) == (experts > 1)
+            if experts > 1:
+                assert int(flags["num-experts"]) % experts == 0
 
 
 def test_the_facts_need_no_training_framework() -> None:

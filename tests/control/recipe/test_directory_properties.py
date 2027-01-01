@@ -21,7 +21,7 @@ OBJECTIVES = sorted(set(SLIME) | set(TINKER) | {"other"})
 
 
 # Fixes: bd8b26b95
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(("backend", "known"), [(SlimeFacts, SLIME), (TinkerFacts, TINKER)])
 @settings(max_examples=16, deadline=None)
 @given(names=st.sets(st.sampled_from(OBJECTIVES), min_size=1, max_size=4))
@@ -51,6 +51,9 @@ def test_mount_checks_all_objectives_against_the_target_backend(backend, known, 
             with pytest.raises(RecipeConfigError, match="weights backend does not have") as error:
                 read_recipe_directory(digest, {}, sources, components)
             assert str(sorted(missing)) in str(error.value)
-        else:
-            directory = read_recipe_directory(digest, {}, sources, components)
-            assert set(directory.manifest.permissions.objectives) == names
+        # The same source must mount after supplying the missing objectives on the target alone.
+        components["weights"] = set(backend.builtin_algorithms) | missing
+        components["harness"] = frozenset()
+        directory = read_recipe_directory(digest, {}, sources, components)
+        assert set(directory.manifest.permissions.objectives) == names
+        assert sources.get(digest) == data

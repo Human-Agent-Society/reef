@@ -2,6 +2,8 @@
 
 import dataclasses
 import importlib
+import sys
+from itertools import product
 from pathlib import Path
 from types import ModuleType
 
@@ -25,9 +27,25 @@ class ExampleSettings(Settings):
     internal: int = 0
 
 
-@pytest.mark.unit
-def test_the_page_is_the_generator_output(reference: ModuleType) -> None:
-    assert reference.PAGE.read_text(encoding="utf-8") == reference.render(), f"run: {reference.COMMAND}"
+@pytest.mark.integration
+def test_check_and_write_agree_with_the_shipped_settings_page(reference, tmp_path, monkeypatch, capsys) -> None:
+    shipped = reference.PAGE.read_text(encoding="utf-8")
+    page = tmp_path / reference.PAGE.name
+    monkeypatch.setattr(reference, "ROOT", tmp_path)
+    monkeypatch.setattr(reference, "PAGE", page)
+    monkeypatch.setattr(sys, "argv", ["check_settings_reference"])
+    page.write_text("stale", encoding="utf-8")
+    assert reference.main() == 1
+    assert reference.COMMAND in capsys.readouterr().err
+    assert page.read_text(encoding="utf-8") == "stale"
+
+    monkeypatch.setattr(sys, "argv", ["check_settings_reference", "--write"])
+    assert reference.main() == 0
+    assert page.read_text(encoding="utf-8") == shipped, f"run: {reference.COMMAND}"
+    assert not [key for key in reference.OMITTED_KEYS if f"``{key}`` : " in shipped]
+    monkeypatch.setattr(sys, "argv", ["check_settings_reference"])
+    assert reference.main() == 0
+    assert set(reference.EXCLUDED) <= reference.declared_settings_classes(), "EXCLUDED names a class without settings"
 
 
 @pytest.mark.unit
@@ -37,16 +55,10 @@ def test_inference_table_lists_prefix_sharing_as_enabled_by_default() -> None:
     assert "* - ``inference.prefix-sharing`` - boolean - ``true``" in table
 
 
-@pytest.mark.unit
-def test_every_settings_class_is_listed_or_excluded(reference: ModuleType) -> None:
-    reference.check_coverage()
-    assert set(reference.EXCLUDED) <= reference.declared_settings_classes(), "EXCLUDED names a class without settings"
-
-
-@pytest.mark.unit
-def test_a_row_gives_the_key_the_type_the_default_and_the_help(reference: ModuleType) -> None:
-    table = reference.Table("example", ExampleSettings, undeclared={"delays": "Seconds before each attempt."})
-    assert reference.table_rows(table) == [
+@pytest.mark.property
+def test_every_omission_preserves_the_complete_remaining_rows_in_declaration_order(reference: ModuleType) -> None:
+    fields = ("name", "retry_seconds", "workers", "delays")
+    rows = [
         "   ``example.name`` : string : required",
         "       Name of the pool.",
         "",
@@ -60,36 +72,38 @@ def test_a_row_gives_the_key_the_type_the_default_and_the_help(reference: Module
         "       Seconds before each attempt.",
         "",
     ]
+    for mask in product((False, True), repeat=len(fields)):
+        omitted = {name: "set by service" for name, skip in zip(fields, mask, strict=True) if skip}
+        table = reference.Table(
+            "example", ExampleSettings, undeclared={"delays": "Seconds before each attempt."}, omitted=omitted
+        )
+        expected = [line for i, name in enumerate(fields) if name not in omitted for line in rows[3 * i : 3 * (i + 1)]]
+        assert reference.table_rows(table) == expected, omitted
 
 
-@pytest.mark.unit
-def test_a_table_can_omit_a_field(reference: ModuleType) -> None:
-    table = reference.Table("example", ExampleSettings, omitted={"name": "the service sets it"})
-    keys = [line.split("``")[1] for line in reference.table_rows(table) if line.startswith("   ``")]
-    assert keys == ["example.retry-seconds", "example.workers"]
-
-
-@pytest.mark.unit
-def test_a_table_that_names_a_missing_field_is_refused(reference: ModuleType) -> None:
-    table = reference.Table("example", ExampleSettings, omitted={"gone": "removed"})
-    with pytest.raises(reference.SettingsReferenceError, match="ExampleSettings has no field gone"):
+@pytest.mark.property
+def test_invalid_field_overrides_are_refused(reference: ModuleType) -> None:
+    for kind in ("omitted", "undeclared"):
+        table = reference.Table("example", ExampleSettings, **{kind: {"gone": "removed"}})
+        with pytest.raises(reference.SettingsReferenceError, match="ExampleSettings has no field gone"):
+            reference.table_rows(table)
+    table = reference.Table("example", ExampleSettings, undeclared={"delays": ""})
+    with pytest.raises(reference.SettingsReferenceError, match=r"example\.delays has no help text"):
         reference.table_rows(table)
 
 
-@pytest.mark.unit
-def test_a_setting_without_help_is_refused(reference: ModuleType) -> None:
-    with pytest.raises(reference.SettingsReferenceError, match=r"example\.workers has no help text"):
-        reference.row("example.workers", "integer", 2, "")
-
-
-@pytest.mark.unit
-def test_the_page_leaves_out_the_omitted_keys(reference: ModuleType) -> None:
-    page = reference.render()
-    assert not [key for key in reference.OMITTED_KEYS if f"``{key}`` : " in page]
-
-
-@pytest.mark.unit
-def test_an_omitted_key_of_no_setting_is_refused(reference: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_an_unknown_omission_fails_both_documentation_commands_without_overwriting_the_page(
+    reference: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    page = tmp_path / reference.PAGE.name
+    page.write_text("last good page", encoding="utf-8")
+    monkeypatch.setattr(reference, "PAGE", page)
+    monkeypatch.setattr(reference, "ROOT", tmp_path)
     monkeypatch.setitem(reference.OMITTED_KEYS, "reef.gone", "removed")
-    with pytest.raises(reference.SettingsReferenceError, match=r"OMITTED_KEYS names .*reef\.gone"):
-        reference.render()
+    for options in ([], ["--write"]):
+        monkeypatch.setattr(sys, "argv", ["check_settings_reference", *options])
+        assert reference.main() == 1
+        error = capsys.readouterr().err
+        assert "OMITTED_KEYS names" in error and "reef.gone" in error
+        assert page.read_text(encoding="utf-8") == "last good page"

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,7 +39,7 @@ COMPLETION: dict[str, Any] = {
 }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_sse_accumulator_round_trip_with_synthesized_events() -> None:
     original = {
         **COMPLETION,
@@ -57,64 +56,46 @@ def test_sse_accumulator_round_trip_with_synthesized_events() -> None:
         },
     }
     events = synthesize_sse_events(original, include_usage=True, agent_record_id="receipt-1")
-    payload = "".join(events).encode()
-    accumulator = SSEAccumulator()
-    # Feed in awkward 7-byte slices to split multi-byte UTF-8 and SSE lines.
-    for offset in range(0, len(payload), 7):
-        accumulator.feed(payload[offset : offset + 7])
-    accumulator.finish()
-
-    assert accumulator.done
-    completion = accumulator.completion
-    assert completion is not None
-    assert completion["training"] == original["training"]
-    assert completion["choices"][0]["message"] == COMPLETION["choices"][0]["message"]
-    assert completion["choices"][0]["finish_reason"] == "tool_calls"
-    assert completion["usage"] == COMPLETION["usage"]
-    assert accumulator.agent_record_id == "receipt-1"
-
-
-@pytest.mark.unit
-def test_sse_accumulator_ignores_keepalives_and_partial_events() -> None:
-    accumulator = SSEAccumulator()
-    accumulator.feed(b": ping\n\n")
-    accumulator.feed(b'data: {"id": "x", "choices": [{"index": 0, "delta": {"role": "assistant"}}]}\n\n')
-    accumulator.feed(b'data: {"choices": [{"index": 0, "delta": {"content": "hi"}}]}\n\n')
-    accumulator.feed(b"data: [DONE]\n\n")
-    assert accumulator.done
-    completion = accumulator.completion
-    assert completion is not None
-    assert completion["choices"][0]["message"]["content"] == "hi"
+    payload = b": ping\n\n" + "".join(events).encode()
+    for index in range(len(payload) + 1):
+        accumulator = SSEAccumulator()
+        accumulator.feed(payload[:index])
+        accumulator.feed(payload[index:])
+        accumulator.finish()
+        assert accumulator.done
+        completion = accumulator.completion
+        assert completion is not None
+        assert completion["training"] == original["training"]
+        assert completion["choices"][0]["message"] == COMPLETION["choices"][0]["message"]
+        assert completion["choices"][0]["finish_reason"] == "tool_calls"
+        assert completion["usage"] == COMPLETION["usage"]
+        assert accumulator.agent_record_id == "receipt-1"
 
 
-@pytest.mark.unit
-def test_sse_accumulator_accumulates_tool_call_argument_fragments() -> None:
-    events = [
-        {"choices": [{"index": 0, "delta": {"role": "assistant"}}]},
-        {
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [
-                            {"index": 0, "id": "c1", "type": "function", "function": {"name": "rev", "arguments": ""}}
-                        ]
-                    },
-                }
-            ]
-        },
-        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"s"'}}]}}]},
-        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ': "ab"}'}}]}}]},
-        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-    ]
-    accumulator = SSEAccumulator()
-    for event in events:
-        accumulator.feed(f"data: {json.dumps(event)}\n\n".encode())
-    accumulator.feed(b"data: [DONE]\n\n")
-    completion = accumulator.completion
-    assert completion is not None
-    tool_call = completion["choices"][0]["message"]["tool_calls"][0]
-    assert tool_call["function"] == {"name": "rev", "arguments": '{"s": "ab"}'}
+@pytest.mark.property
+def test_sse_arguments_survive_every_fragment_boundary_and_keepalive() -> None:
+    def event(**delta):
+        return ("data: " + json.dumps({"choices": [{"index": 0, "delta": delta}]}) + "\n\n").encode()
+
+    arguments = '{"s": "ab"}'
+    for split in range(len(arguments) + 1):
+        accumulator = SSEAccumulator()
+        accumulator.feed(event(role="assistant"))
+        accumulator.feed(event(content="hi"))
+        accumulator.feed(
+            event(
+                tool_calls=[{"index": 0, "id": "c1", "type": "function", "function": {"name": "rev", "arguments": ""}}]
+            )
+        )
+        for fragment in (arguments[:split], arguments[split:]):
+            accumulator.feed(b": ping\n\n")
+            accumulator.feed(event(tool_calls=[{"index": 0, "function": {"arguments": fragment}}]))
+        accumulator.feed(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        assert accumulator.done
+        message = accumulator.completion["choices"][0]["message"]
+        assert message["content"] == "hi"
+        [tool] = message["tool_calls"]
+        assert tool["id"] == "c1" and tool["function"] == {"name": "rev", "arguments": arguments}
 
 
 class _Upstream:
@@ -150,7 +131,6 @@ class _Upstream:
                         data = event.encode()
                         self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
                         self.wfile.flush()
-                        time.sleep(0.01)
                     self.wfile.write(b"0\r\n\r\n")
                     return
                 payload = json.dumps(server.completion).encode()
@@ -234,74 +214,34 @@ def test_serve_stamps_session_and_captures_buffered_turn() -> None:
         upstream.close()
 
 
-@pytest.mark.unit
-def test_serve_relays_sse_passthrough_and_reconstructs_capture() -> None:
-    upstream = _Upstream(sse=True)
-    proxy = _Proxy(upstream.url)
+@pytest.mark.integration
+@pytest.mark.parametrize("buffered", [False, True], ids=["passthrough", "synthesized"])
+def test_the_stream_and_the_capture_agree_for_either_upstream_mode(buffered: bool) -> None:
+    upstream = _Upstream(sse=not buffered)
+    proxy = _Proxy(upstream.url, force_non_stream=buffered)
     try:
-        status, body, headers = _post(
-            f"{proxy.url}/v1/chat/completions",
-            {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True},
-        )
+        request = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+        streaming = {**request, "stream": True, "stream_options": {"include_usage": True}}
+        status, body, headers = _post(f"{proxy.url}/v1/chat/completions", streaming)
         assert status == 200
         assert headers["Content-Type"] == "text/event-stream"
         assert "x-reef-agent-record-id" not in headers
-        # Byte-identical passthrough of the upstream event stream.
-        assert body.decode() == "".join(
-            synthesize_sse_events(COMPLETION, include_usage=True, agent_record_id="receipt-1")
-        )
+        (sent,) = upstream.requests
+        assert sent["body"] == (request if buffered else streaming)
+        if not buffered:
+            assert body.decode() == "".join(
+                synthesize_sse_events(COMPLETION, include_usage=True, agent_record_id="receipt-1")
+            )
 
-        # The client-facing stream still parses as a valid completion.
-        accumulator = SSEAccumulator()
-        accumulator.feed(body)
-        accumulator.finish()
-        assert accumulator.completion["choices"][0]["message"] == COMPLETION["choices"][0]["message"]
-        assert accumulator.agent_record_id == "receipt-1"
-
-        turns = proxy.store.snapshot()
-        assert len(turns) == 1
-        assert turns[0]["client_stream"] is True
-        assert turns[0]["receipt"] == "receipt-1"
-        assert turns[0]["response"]["choices"][0]["message"] == COMPLETION["choices"][0]["message"]
-        assert turns[0]["response"]["usage"] == COMPLETION["usage"]
-    finally:
-        proxy.close()
-        upstream.close()
-
-
-@pytest.mark.unit
-def test_serve_force_non_stream_synthesizes_sse_for_streaming_clients() -> None:
-    upstream = _Upstream()  # buffered only
-    proxy = _Proxy(upstream.url, force_non_stream=True)
-    try:
-        status, body, headers = _post(
-            f"{proxy.url}/v1/chat/completions",
-            {
-                "model": "m",
-                "messages": [{"role": "user", "content": "hi"}],
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            },
-        )
-        assert status == 200
-        assert headers["Content-Type"] == "text/event-stream"
-        assert "x-reef-agent-record-id" not in headers
-        # The upstream saw a buffered request: stream keys stripped.
-        assert "stream" not in upstream.requests[0]["body"]
-        assert "stream_options" not in upstream.requests[0]["body"]
-
-        accumulator = SSEAccumulator()
-        accumulator.feed(body)
-        accumulator.finish()
-        assert accumulator.done
-        assert accumulator.completion["choices"][0]["message"] == COMPLETION["choices"][0]["message"]
-        assert accumulator.completion["usage"] == COMPLETION["usage"]
-        assert accumulator.agent_record_id == "receipt-1"
-
-        turns = proxy.store.snapshot()
-        assert len(turns) == 1
-        assert turns[0]["client_stream"] is True
-        assert turns[0]["request"]["messages"][0]["content"] == "hi"
+        client = SSEAccumulator()
+        client.feed(body)
+        client.finish()
+        (turn,) = proxy.store.snapshot()
+        assert turn["client_stream"] is True and client.done
+        assert turn["request"]["messages"] == request["messages"]
+        assert turn["receipt"] == client.agent_record_id == "receipt-1"
+        assert turn["response"]["usage"] == client.usage == COMPLETION["usage"]
+        assert turn["response"]["choices"] == client.completion["choices"] == COMPLETION["choices"]
     finally:
         proxy.close()
         upstream.close()
@@ -354,47 +294,27 @@ def test_serve_reports_upstream_error_in_committed_stream() -> None:
         upstream.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serve_reports_502_when_upstream_is_down() -> None:
-    proxy = _Proxy("http://127.0.0.1:1")  # nothing listening
-    try:
-        status, body, _ = _post(f"{proxy.url}/v1/chat/completions", {"model": "m", "messages": []})
-        assert status == 502
-        assert "reef-client serve" in json.loads(body)["error"]["message"]
-    finally:
-        proxy.close()
-
-
-@pytest.mark.unit
-def test_serve_captures_endpoint_snapshots_and_clears() -> None:
     upstream = _Upstream()
     proxy = _Proxy(upstream.url)
+    payload = {"model": "m", "messages": []}
     try:
-        _post(f"{proxy.url}/v1/chat/completions", {"model": "m", "messages": []})
-        with urllib.request.urlopen(f"{proxy.url}/_captures", timeout=10) as response:
-            turns = json.loads(response.read())["turns"]
-        assert len(turns) == 1
-        assert turns[0]["path"] == "/v1/chat/completions"
-
-        request = urllib.request.Request(f"{proxy.url}/_captures", method="DELETE")
-        with urllib.request.urlopen(request, timeout=10) as response:
-            assert json.loads(response.read())["cleared"] == 1
-        assert proxy.store.snapshot() == []
+        try:
+            assert _post(f"{proxy.url}/v1/chat/completions", payload)[0] == 200
+        finally:
+            upstream.close()
+        captured = proxy.store.snapshot()
+        status, body, _ = _post(f"{proxy.url}/v1/chat/completions", payload)
+        assert status == 502
+        assert "reef-client serve" in json.loads(body)["error"]["message"]
+        assert proxy.store.snapshot() == captured
     finally:
         proxy.close()
-        upstream.close()
 
 
-def _get_json(url: str) -> tuple[int, dict[str, Any]]:
-    try:
-        with urllib.request.urlopen(url, timeout=10) as response:
-            return response.status, json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read())
-
-
-def _delete_json(url: str) -> tuple[int, dict[str, Any]]:
-    request = urllib.request.Request(url, method="DELETE")
+def _request_json(url: str, method: str = "GET") -> tuple[int, dict[str, Any]]:
+    request = urllib.request.Request(url, method=method)
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, json.loads(response.read())
@@ -402,7 +322,7 @@ def _delete_json(url: str) -> tuple[int, dict[str, Any]]:
         return exc.code, json.loads(exc.read())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serve_addressable_sessions_self_identify_by_path() -> None:
     upstream = _Upstream()
     proxy = _Proxy(
@@ -418,7 +338,7 @@ def test_serve_addressable_sessions_self_identify_by_path() -> None:
         assert created["url"].endswith("/s/hw-a")
         _post(f"{proxy.url}/_sessions", {"id": "hw-b"})
 
-        _, listed = _get_json(f"{proxy.url}/_sessions")
+        _, listed = _request_json(f"{proxy.url}/_sessions")
         assert listed["sessions"] == ["hw-a", "hw-b"]
 
         payload = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function"}]}
@@ -435,15 +355,31 @@ def test_serve_addressable_sessions_self_identify_by_path() -> None:
         assert [turn["session_id"] for turn in turns] == ["hw-a", "hw-b"]
         assert turns[0]["path"] == "/v1/chat/completions"
 
-        _, own = _get_json(f"{proxy.url}/_sessions/hw-a/captures")
+        _, own = _request_json(f"{proxy.url}/_sessions/hw-a/captures")
         assert [turn["session_id"] for turn in own["turns"]] == ["hw-a"]
+
+        # Close a single session, then prove that the other session keeps forwarding to the engine.
+        for session_id, expected in (("hw-a", 200), ("hw-a", 404)):
+            assert _request_json(f"{proxy.url}/_sessions/{session_id}", "DELETE")[0] == expected
+        assert _request_json(f"{proxy.url}/_sessions")[1]["sessions"] == ["hw-b"]
+        for unknown in ("ghost", "hw-a"):
+            status, body, _ = _post(f"{proxy.url}/s/{unknown}/v1/chat/completions", payload)
+            assert status == 404 and unknown in json.loads(body)["error"]["message"]
+        for invalid in ("bad/id", "a b"):
+            status, body, _ = _post(f"{proxy.url}/_sessions", {"id": invalid})
+            assert status == 400 and "match" in json.loads(body)["error"]["message"]
+        assert len(upstream.requests) == 2
+        assert _post(f"{proxy.url}/s/hw-b/v1/chat/completions", payload)[0] == 200
+        assert upstream.requests[-1]["headers"]["x-openclawrl-session-id"] == "hw-b"
+        _, own = _request_json(f"{proxy.url}/_sessions/hw-b/captures")
+        assert [turn["session_id"] for turn in own["turns"]] == ["hw-b", "hw-b"]
     finally:
         proxy.close()
         upstream.close()
 
 
-@pytest.mark.unit
-def test_serve_addressable_sessions_coexist_with_legacy_global_mode() -> None:
+@pytest.mark.integration
+def test_global_captures_list_and_clear_both_legacy_and_addressable_sessions() -> None:
     upstream = _Upstream()
     proxy = _Proxy(upstream.url, session_header="x-openclawrl-session-id")
     try:
@@ -455,31 +391,17 @@ def test_serve_addressable_sessions_coexist_with_legacy_global_mode() -> None:
         _post(f"{proxy.url}/s/hw-a/v1/chat/completions", {"model": "m", "messages": []})
         assert upstream.requests[0]["headers"]["x-openclawrl-session-id"] == "legacy"
         assert upstream.requests[1]["headers"]["x-openclawrl-session-id"] == "hw-a"
-    finally:
-        proxy.close()
-        upstream.close()
 
-
-@pytest.mark.unit
-def test_serve_session_lifecycle_and_validation() -> None:
-    upstream = _Upstream()
-    proxy = _Proxy(upstream.url)
-    try:
-        status, body, _ = _post(f"{proxy.url}/_sessions", {"id": "bad/id"})
-        assert status == 400
-        assert "match" in json.loads(body)["error"]["message"]
-
-        status, body, _ = _post(f"{proxy.url}/s/ghost/v1/chat/completions", {"model": "m", "messages": []})
-        assert status == 404
-        assert "ghost" in json.loads(body)["error"]["message"]
-
-        _post(f"{proxy.url}/_sessions", {"id": "hw-a"})
-        status, _ = _delete_json(f"{proxy.url}/_sessions/hw-a")
+        captures = f"{proxy.url}/_captures"
+        status, answer = _request_json(captures)
         assert status == 200
-        status, _ = _delete_json(f"{proxy.url}/_sessions/hw-a")
-        assert status == 404
-        status, _, _ = _post(f"{proxy.url}/s/hw-a/v1/chat/completions", {"model": "m", "messages": []})
-        assert status == 404  # closed sessions stop routing
+        assert [(turn["session_id"], turn["path"]) for turn in answer["turns"]] == [
+            ("legacy", "/v1/chat/completions"),
+            ("hw-a", "/v1/chat/completions"),
+        ]
+        assert _request_json(captures, "DELETE") == (200, {"cleared": 2})
+        assert _request_json(captures)[1]["turns"] == []
+        assert _request_json(f"{proxy.url}/_sessions/hw-a/captures")[1]["turns"] == []
     finally:
         proxy.close()
         upstream.close()

@@ -31,7 +31,6 @@ from reef.inference.http import (
 )
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact
 
-pytestmark = pytest.mark.unit
 ARTIFACT = InferenceArtifact("test-content")
 CHAT_PATH = "/v1/chat/completions"
 #: A whole epoch second, so that an HTTP date names it exactly.
@@ -69,6 +68,7 @@ async def answer_of(handler: HttpInferenceHandler, *, streamed: bool) -> bytes:
         await stream.close()
 
 
+@pytest.mark.unit
 def test_cancellation_while_waiting_for_provider_headers_closes_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
     sessions = created_sessions(monkeypatch)
 
@@ -100,6 +100,7 @@ def test_cancellation_while_waiting_for_provider_headers_closes_the_session(monk
     asyncio.run(run())
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("status", [200, 429])
 def test_a_returned_stream_owns_its_session_until_it_is_closed(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
     sessions = created_sessions(monkeypatch)
@@ -130,6 +131,7 @@ def test_a_returned_stream_owns_its_session_until_it_is_closed(monkeypatch: pyte
     asyncio.run(run())
 
 
+@pytest.mark.unit
 def test_shared_connections_open_as_many_connections_as_concurrent_streams_need() -> None:
     # More streams than aiohttp's default limit of 100 connections; the provider answers none before all arrive.
     stream_count = 150
@@ -180,6 +182,7 @@ def test_shared_connections_open_as_many_connections_as_concurrent_streams_need(
             resource.setrlimit(resource.RLIMIT_NOFILE, saved_limit)
 
 
+@pytest.mark.unit
 def test_shared_connections_serve_only_the_event_loop_that_opened_them() -> None:
     connections = ProviderConnections()
 
@@ -203,6 +206,7 @@ def test_shared_connections_serve_only_the_event_loop_that_opened_them() -> None
         loop.close()
 
 
+@pytest.mark.unit
 def test_connections_given_to_a_handler_come_before_those_of_the_running_call() -> None:
     async def run() -> None:
         arrived: list[asyncio.BaseTransport | None] = []
@@ -231,27 +235,43 @@ def test_connections_given_to_a_handler_come_before_those_of_the_running_call() 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("end", ["return", "error", "cancellation"])
-def test_the_connections_of_a_call_leave_its_context_when_it_ends(end: str) -> None:
+@pytest.mark.integration
+def test_call_scopes_are_isolated_across_interleaved_completion_failure_and_cancellation() -> None:
     async def run() -> None:
-        outer, inner = ProviderConnections(), ProviderConnections()
-        with outer.while_call_runs():
+        outer = ProviderConnections()
+        barrier = asyncio.Barrier(3)
+        entered = asyncio.Event()
+
+        async def call(end: str):
+            inner = ProviderConnections()
             try:
-                async with asyncio.timeout(0 if end == "cancellation" else None):
-                    with inner.while_call_runs(sends_once=True):
-                        assert REQUEST_PROVIDER_CONNECTIONS.get() is inner and REQUEST_SENDS_ONCE.get() is True
-                        if end == "error":
-                            raise ConnectionError("the provider failed")
-                        if end == "cancellation":
-                            await asyncio.Event().wait()
-            except (ConnectionError, TimeoutError):
-                pass
+                with inner.while_call_runs(sends_once=True):
+                    await barrier.wait()
+                    assert REQUEST_PROVIDER_CONNECTIONS.get() is inner and REQUEST_SENDS_ONCE.get() is True
+                    if end == "error":
+                        raise ConnectionError("the provider failed")
+                    if end == "cancellation":
+                        entered.set()
+                        await asyncio.Event().wait()
+                    return "finished"
+            finally:
+                assert REQUEST_PROVIDER_CONNECTIONS.get() is outer and REQUEST_SENDS_ONCE.get() is False
+
+        with outer.while_call_runs():
+            tasks = [asyncio.create_task(call(end)) for end in ("return", "error", "cancellation")]
+            await asyncio.wait_for(entered.wait(), timeout=5)
             assert REQUEST_PROVIDER_CONNECTIONS.get() is outer and REQUEST_SENDS_ONCE.get() is False
+            tasks[-1].cancel()
+            done, failed, cancelled = await asyncio.gather(*tasks, return_exceptions=True)
+            assert done == "finished"
+            assert isinstance(failed, ConnectionError)
+            assert isinstance(cancelled, asyncio.CancelledError)
         assert REQUEST_PROVIDER_CONNECTIONS.get() is None and REQUEST_SENDS_ONCE.get() is False
 
     asyncio.run(run())
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("encoding", ["gzip", "deflate"])
 def test_a_compressed_error_body_of_a_stream_reaches_the_caller_as_its_text(encoding: str) -> None:
     # A stream's session reads the provider's bytes as they are, so its error body was compressed text.
@@ -275,6 +295,7 @@ def test_a_compressed_error_body_of_a_stream_reaches_the_caller_as_its_text(enco
     assert error.status == 400 and "longer than the model's context length (65536)" in str(error)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("body", "content_type"),
     [
@@ -288,8 +309,13 @@ def test_a_compressed_error_body_of_a_stream_reaches_the_caller_as_its_text(enco
 )
 def test_a_successful_status_with_an_unusable_body_is_a_provider_failure(body: bytes, content_type: str) -> None:
     async def run() -> None:
+        attempts = []
+
         async def answer(request: web.Request) -> web.Response:
-            return web.Response(body=body, content_type=content_type, charset="utf-8")
+            attempts.append(await request.json())
+            if len(attempts) == 1:
+                return web.Response(body=body, content_type=content_type, charset="utf-8")
+            return web.json_response({"choices": []})
 
         async with provider(CHAT_PATH, answer) as server:
             handler = HttpInferenceHandler(str(server.make_url("")), timeout_s=5)
@@ -297,59 +323,36 @@ def test_a_successful_status_with_an_unusable_body_is_a_provider_failure(body: b
                 await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"})
             # 502: the provider failed on its own account, so the caller's request is not blamed.
             assert error.value.status == 502 and error.value.is_unusable_answer
+            assert await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"}) == {"choices": []}
+            assert attempts == [{"model": "student"}] * 2
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    ("status", "body"),
-    [
-        (200, {"choices": []}),
-        # An answer's own error field is no refusal: only the status is.
-        (200, {"choices": [], "error": {"code": "payment_required"}}),
-        (422, {"error": "max_tokens too large"}),
-    ],
-)
-def test_a_json_object_is_returned_and_a_provider_client_error_keeps_its_status(
-    status: int, body: dict[str, object]
-) -> None:
+@pytest.mark.integration
+def test_provider_status_controls_the_same_error_body_across_success_refusal_and_recovery() -> None:
     async def run() -> None:
+        error_body = {"choices": [], "error": {"code": "payment_required", "message": "max_tokens too large"}}
+        statuses = iter([200, 422, 200])
+
         async def answer(request: web.Request) -> web.Response:
-            return web.json_response(body, status=status)
+            status = next(statuses)
+            return web.json_response(
+                error_body if (await request.json())["model"] == "student" else {"choices": []}, status=status
+            )
 
         async with provider(CHAT_PATH, answer) as server:
             handler = HttpInferenceHandler(str(server.make_url("")), timeout_s=5)
-            if status == 200:
-                assert await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"}) == body
-                return
+            assert await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"}) == error_body
             with pytest.raises(UpstreamStatusError) as error:
                 await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"})
-            assert error.value.status == status
-            assert "max_tokens too large" in str(error.value)
+            assert error.value.status == 422 and "max_tokens too large" in str(error.value)
+            assert await handler.inference(ARTIFACT, CHAT_PATH, {"model": "teacher"}) == {"choices": []}
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("timeout_s", [0.0, -1.0, float("nan")])
-def test_an_http_handler_refuses_a_timeout_that_is_not_positive(timeout_s: float) -> None:
-    with pytest.raises(ValueError, match="timeout_s must be positive"):
-        HttpInferenceHandler("https://provider.example", timeout_s=timeout_s)
-
-
-@pytest.mark.parametrize("name", ["connect_timeout_s", "stream_idle_timeout_s"])
-@pytest.mark.parametrize("seconds", [0.0, -1.0, float("nan"), float("inf")])
-def test_an_http_handler_refuses_an_optional_limit_that_is_not_positive_and_finite(name: str, seconds: float) -> None:
-    with pytest.raises(ValueError, match=f"{name} must be None or a positive finite number"):
-        HttpInferenceHandler("https://provider.example", **{name: seconds})
-
-
-@pytest.mark.parametrize("seconds", [0.0, -1.0, float("nan"), float("inf")])
-def test_the_chunks_of_a_stream_refuse_an_idle_limit_that_is_not_positive_and_finite(seconds: float) -> None:
-    with pytest.raises(ValueError, match="idle_timeout_s must be None or a positive finite number"):
-        UpstreamChunks(aiohttp.streams.EmptyStreamReader(), seconds)
-
-
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("value", "seconds"),
     [
@@ -371,6 +374,10 @@ def test_the_chunks_of_a_stream_refuse_an_idle_limit_that_is_not_positive_and_fi
 )
 def test_a_retry_after_header_is_whole_seconds_or_an_http_date(value: str | None, seconds: float | None) -> None:
     assert retry_after_seconds(value, NOW) == seconds
+    # A relative wait ignores elapsed time. An absolute date counts down to zero.
+    for elapsed in (1, 5, 60):
+        expected = max(0, seconds - elapsed) if value and "," in value and seconds is not None else seconds
+        assert retry_after_seconds(value, NOW + elapsed) == expected
 
 
 RATE, PAYMENT, ACCESS = UpstreamLimit.RATE, UpstreamLimit.PAYMENT, UpstreamLimit.ACCESS
@@ -386,45 +393,56 @@ def limited(**metadata: object) -> bytes:
     return json.dumps({"error": {"code": 402, "message": "refused", "metadata": metadata}}).encode()
 
 
+@pytest.mark.property
+@pytest.mark.parametrize(
+    ("status", "body", "without_wait", "with_wait"),
+    [
+        (429, b'{"error":{"message":"slow down"}}', RATE, RATE),
+        (429, b"No deployments available", RATE, RATE),
+        (429, b'{"error":{"type":"insufficient_quota"}}', PAYMENT, PAYMENT),
+        (429, b'{"error":{"code":"insufficient_quota"}}', PAYMENT, PAYMENT),
+        (402, UNTYPED_402, PAYMENT, RATE),
+        (402, WRAPPED, PAYMENT, RATE),
+        (402, b"", PAYMENT, RATE),
+        (402, b"[402]", PAYMENT, RATE),
+        (402, limited(limit_source=["openrouter_in_flight_budget"]), PAYMENT, RATE),
+        (402, limited(limit_source="openrouter_in_flight_budget"), RATE, RATE),
+        (402, limited(limit_source="openrouter_credits"), PAYMENT, PAYMENT),
+        (402, limited(limit_source="openrouter_key_limit"), PAYMENT, PAYMENT),
+        (402, limited(limit_source="openrouter_credits", reason="weight_exceeds_budget"), PAYMENT, PAYMENT),
+        (402, limited(reason="weight_exceeds_budget"), PAYMENT, PAYMENT),
+        (402, limited(limit_source="another_budget"), PAYMENT, RATE),
+        (402, limited(limit_source={"name": "openrouter_credits"}), PAYMENT, RATE),
+        (403, limited(limit_source="openrouter_guardrail_budget"), PAYMENT, PAYMENT),
+        (403, limited(limit_source="openrouter_workspace_budget"), PAYMENT, PAYMENT),
+        (403, limited(limit_source="openrouter_key_limit"), PAYMENT, PAYMENT),
+        (403, limited(reasons=["violence"], flagged_input="..."), None, None),
+        (403, limited(limit_source="openrouter_credits"), ACCESS, ACCESS),
+        (403, b'{"error":{"code":403,"message":"Forbidden"}}', ACCESS, ACCESS),
+        (403, b"Forbidden", ACCESS, ACCESS),
+        (401, b'{"error":{"code":401,"message":"No auth credentials found"}}', ACCESS, ACCESS),
+        (503, b"{}", None, None),
+    ],
+)
+def test_only_a_valid_wait_can_change_the_limit_of_a_provider_refusal(
+    status: int, body: bytes, without_wait: UpstreamLimit | None, with_wait: UpstreamLimit | None
+) -> None:
+    handler = HttpInferenceHandler("http://provider.invalid")
+    for header, seconds in ((None, None), ("invalid", None), ("0", 0), (" 5 ", 5)):
+        refusal = handler.status_error(status, body.decode(), header)
+        assert refusal.status == status and refusal.retry_after_seconds == seconds
+        assert refusal.limit == (without_wait if seconds is None else with_wait)
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("streams", [False, True], ids=["buffered", "stream"])
 @pytest.mark.parametrize(
     ("status", "body", "retry_after", "limit", "wait_seconds"),
     [
-        (429, b'{"error": {"message": "slow down"}}', "2", RATE, 2.0),
-        # A gateway that found no free deployment answers in plain text: the status alone names the limit.
-        (429, b"No deployments available for selected model", None, RATE, None),
-        (429, b'{"error": {"type": "insufficient_quota", "code": "insufficient_quota"}}', None, PAYMENT, None),
-        # Any 402 that no wait marks as temporary requires payment for this request, whatever its body holds.
-        (402, UNTYPED_402, None, PAYMENT, None),
-        (402, WRAPPED, None, PAYMENT, None),
-        (402, b"", None, PAYMENT, None),
+        (429, b'{"error":{"message":"slow down"}}', "2", RATE, 2.0),
         (402, b"\xffPayment Required", None, PAYMENT, None),
-        (402, b"[402]", None, PAYMENT, None),
-        (402, limited(limit_source=["openrouter_in_flight_budget"]), None, PAYMENT, None),
-        # OpenRouter's in-flight limit passes with time, with or without a wait.
-        (402, limited(limit_source="openrouter_in_flight_budget"), None, RATE, None),
-        (402, limited(limit_source="openrouter_in_flight_budget"), "3", RATE, 3.0),
-        # A named limit that the same request cannot pass stays a payment refusal, also with a wait.
-        (402, limited(limit_source="openrouter_credits"), "5", PAYMENT, 5.0),
-        (402, limited(limit_source="openrouter_key_limit"), "5", PAYMENT, 5.0),
-        (402, limited(limit_source="openrouter_credits", reason="weight_exceeds_budget"), "5", PAYMENT, 5.0),
-        (402, limited(reason="weight_exceeds_budget"), "5", PAYMENT, 5.0),
-        # A wait with no named lasting limit marks a 402 as temporary.
-        (402, UNTYPED_402, "4", RATE, 4.0),
-        (402, limited(limit_source="another_budget"), "4", RATE, 4.0),
-        # A limit_source that is no string names no limit.
-        (402, limited(limit_source={"name": "openrouter_credits"}), "4", RATE, 4.0),
-        # OpenRouter's 403 for a spending cap is a payment refusal, also with a wait.
-        (403, limited(limit_source="openrouter_guardrail_budget"), None, PAYMENT, None),
         (403, limited(limit_source="openrouter_workspace_budget"), "5", PAYMENT, 5.0),
-        (403, limited(limit_source="openrouter_key_limit"), None, PAYMENT, None),
-        # OpenRouter's 403 for flagged input refused the content, so it names no limit.
-        (403, limited(reasons=["violence"], flagged_input="..."), None, None, None),
-        # A 401, and any other 403, refuse the key.
-        (403, limited(limit_source="openrouter_credits"), None, ACCESS, None),
-        (403, b'{"error": {"code": 403, "message": "Forbidden"}}', "5", ACCESS, 5.0),
-        (403, b"Forbidden", None, ACCESS, None),
-        (401, b'{"error": {"code": 401, "message": "No auth credentials found"}}', None, ACCESS, None),
+        (401, b"Forbidden", None, ACCESS, None),
         (503, b"{}", "7", None, 7.0),
     ],
 )
@@ -520,6 +538,7 @@ class ClosingProvider:
             writer.close()
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("connect_timeout_s", [None, 2.5])
 @pytest.mark.parametrize("streamed", [False, True])
 def test_a_call_on_a_pooled_connection_that_the_provider_closed_is_sent_once_more(
@@ -558,6 +577,7 @@ def test_a_call_on_a_pooled_connection_that_the_provider_closed_is_sent_once_mor
     asyncio.run(run())
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("given", [True, False], ids=["given-connections", "connections-of-the-call"])
 def test_a_call_that_sends_once_is_not_sent_again_after_a_lost_idle_connection(given: bool) -> None:
     """The provider read the call before it closed, so a second send could run it twice."""
@@ -582,6 +602,7 @@ def test_a_call_that_sends_once_is_not_sent_again_after_a_lost_idle_connection(g
     assert asyncio.run(run()).requests == 2
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("provider_server", "pooled", "calls", "failure", "requests"),
     [
@@ -617,6 +638,7 @@ def test_a_call_is_sent_once_after_its_headers_or_on_a_new_connection(
     assert asyncio.run(run()).requests == requests
 
 
+@pytest.mark.unit
 def test_a_pooled_call_that_followed_a_redirect_is_not_sent_again() -> None:
     """The first hop takes an idle connection; the provider it redirects to reads the call and closes."""
 
@@ -652,6 +674,7 @@ def test_a_pooled_call_that_followed_a_redirect_is_not_sent_again() -> None:
     assert asyncio.run(run()) == 1
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("streamed", [False, True])
 def test_a_handler_that_follows_no_redirect_sends_the_key_to_no_other_address(streamed: bool) -> None:
     async def run() -> None:
@@ -680,6 +703,7 @@ def test_a_handler_that_follows_no_redirect_sends_the_key_to_no_other_address(st
     asyncio.run(run())
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("limited_by", ["the consumer", "the handler"])
 def test_the_read_after_a_read_that_timed_out_goes_on_from_the_same_place(limited_by: str) -> None:
     """The stream does not end as if its body were complete."""
@@ -715,6 +739,7 @@ def test_the_read_after_a_read_that_timed_out_goes_on_from_the_same_place(limite
     asyncio.run(run())
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("arrived", ["bytes", "the end"])
 def test_a_read_takes_what_arrived_in_time_while_the_loop_stood_still(arrived: str) -> None:
     """The loop runs again after the idle limit, so it finds the limit and the provider's bytes at the same time."""
@@ -746,6 +771,7 @@ def test_a_read_takes_what_arrived_in_time_while_the_loop_stood_still(arrived: s
     asyncio.run(run())
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("streamed", [False, True])
 def test_the_idle_limit_of_a_stream_does_not_count_the_wait_for_the_headers(streamed: bool) -> None:
     """A provider sends nothing before a buffered generation ends."""
@@ -762,6 +788,7 @@ def test_the_idle_limit_of_a_stream_does_not_count_the_wait_for_the_headers(stre
     asyncio.run(run())
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("pooled", [False, True])
 @pytest.mark.parametrize("streamed", [False, True])
 def test_the_exit_of_a_call_policy_gets_the_error_that_ended_the_call(streamed: bool, pooled: bool) -> None:
@@ -808,6 +835,7 @@ def test_the_exit_of_a_call_policy_gets_the_error_that_ended_the_call(streamed: 
     asyncio.run(run())
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("end", ["read", "cut", "silent", "closed early", "read cancelled"])
 def test_a_stream_keeps_its_call_policy_scope_until_it_is_closed(end: str) -> None:
     async def run() -> None:
@@ -861,6 +889,7 @@ def test_a_stream_keeps_its_call_policy_scope_until_it_is_closed(end: str) -> No
     asyncio.run(run())
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("streamed", [False, True])
 def test_a_call_policy_that_refuses_or_waits_sends_nothing(streamed: bool) -> None:
     async def run() -> None:
@@ -905,6 +934,7 @@ class SuppressingPolicy(UpstreamCallPolicy):
         return SuppressingScope()
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("streamed", [False, True])
 def test_a_call_policy_that_suppresses_the_error_of_a_call_fails_the_call(streamed: bool) -> None:
     async def refuse(request: web.Request) -> web.Response:
@@ -936,6 +966,7 @@ class CurrentTokenHeaders(UpstreamRequestHeaders):
         return {"Authorization": f"Bearer {self.token}", "x-session": REQUEST_SESSION_KEY.get() or ""}
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("streamed", [False, True])
 def test_a_call_asks_for_its_headers_after_its_admission_and_leaves_the_scope_after_its_connection_closed(
     monkeypatch: pytest.MonkeyPatch, streamed: bool
@@ -974,3 +1005,22 @@ def test_a_call_asks_for_its_headers_after_its_admission_and_leaves_the_scope_af
         assert headers.calls == 2 and closed_at_exit == [True, True]
 
     asyncio.run(run())
+
+
+@pytest.mark.property
+def test_time_limits_agree_at_the_positive_finite_boundary() -> None:
+    url = "https://provider.example"
+    for seconds in (2.0**power for power in range(-20, 21)):
+        HttpInferenceHandler(url, timeout_s=seconds, connect_timeout_s=seconds, stream_idle_timeout_s=seconds)
+        UpstreamChunks(aiohttp.streams.EmptyStreamReader(), seconds)
+        with pytest.raises(ValueError, match="timeout_s must be positive"):
+            HttpInferenceHandler(url, timeout_s=-seconds)
+    for seconds in (0.0, float("nan"), float("-inf")):
+        with pytest.raises(ValueError, match="timeout_s must be positive"):
+            HttpInferenceHandler(url, timeout_s=seconds)
+    for bad in (-1.0, 0.0, float("nan"), float("-inf"), float("inf")):
+        for name in ("connect_timeout_s", "stream_idle_timeout_s"):
+            with pytest.raises(ValueError, match=f"{name} must be None or a positive finite number"):
+                HttpInferenceHandler(url, **{name: bad})
+        with pytest.raises(ValueError, match="idle_timeout_s must be None or a positive finite number"):
+            UpstreamChunks(aiohttp.streams.EmptyStreamReader(), bad)

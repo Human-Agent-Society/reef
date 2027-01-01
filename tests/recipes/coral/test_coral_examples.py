@@ -3,6 +3,7 @@ the recipe, and ``run_coral.py`` connects the adapter to a stand-in CORAL. The t
 
 from __future__ import annotations
 
+import os
 import runpy
 import shutil
 import sys
@@ -32,12 +33,19 @@ def test_the_deployment_keeps_recipe_directories_and_gives_the_rounds_its_addres
     assert settings.inference_profiles["default"]["options"]["router-host"] == "127.0.0.1"
 
 
-@pytest.mark.unit
-def test_the_gateway_returns_the_receipts_of_reef() -> None:
+@pytest.mark.integration
+def test_the_gateway_returns_the_receipts_of_reef(tmp_path, monkeypatch) -> None:
+    stand_in_coral(monkeypatch, tmp_path)
+    monkeypatch.setenv("REEF_TOKEN", "client-token")
+    monkeypatch.setattr(AttemptWatcher, "poll_once", lambda self: [])
+    runpy.run_path(shutil.copy(EXAMPLES / "run_coral.py", tmp_path), run_name="__main__")
     gateway = yaml.safe_load((EXAMPLES / "litellm_config.yaml").read_text(encoding="utf-8"))
     assert gateway["litellm_settings"]["return_response_headers"] is True
     (model,) = gateway["model_list"]
-    assert model["litellm_params"]["api_base"] == "os.environ/REEF_API_BASE"
+    params = model["litellm_params"]
+    assert params["api_base"] == "os.environ/REEF_API_BASE"
+    assert os.environ[params["api_base"].removeprefix("os.environ/")] == "http://127.0.0.1:8900/v1"
+    assert os.environ[params["api_key"].removeprefix("os.environ/")] == "client-token"
 
 
 def stand_in_coral(monkeypatch, tmp_path: Path) -> list:

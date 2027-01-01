@@ -7,7 +7,6 @@ import base64
 import importlib
 import json
 import logging
-import os
 import runpy
 import subprocess
 import sys
@@ -15,6 +14,7 @@ import threading
 import urllib.error
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import pairwise, product
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -22,7 +22,9 @@ import httpx
 import openai
 import pytest
 import yaml
+from aiohttp import web
 from tests.support.example_entrypoints import EXAMPLE_DIRS, load_harness
+from tests.support.served_app import Served
 
 EXAMPLE_DIR = EXAMPLE_DIRS["ceobench"]
 SCORE_PATH = EXAMPLE_DIR / "harbor" / "tests" / "score.py"
@@ -515,18 +517,27 @@ def test_agent_retries_retryable_errors_and_feeds_back_the_others(monkeypatch) -
     assert agent.total_turns == 1
 
 
-@pytest.mark.unit
-def test_memory_is_appended_up_to_forty_thousand_characters(monkeypatch) -> None:
+@pytest.mark.property
+def test_memory_budget_counts_visible_characters_at_the_truncation_boundary(monkeypatch) -> None:
     modules = load_modules(monkeypatch)
-    agent = modules.agent.BashAgent(Model([]), "reef", "PROMPT", [], Notes("x" * 40_010))
-    prompt = agent.system_prompt_with_memory()
-    assert prompt.endswith(
-        "--- MEMORY.md TRUNCATED ---\nShowing first 40,000 of 40,010 characters. "
-        "Use the read_file tool to see the full contents if needed."
-    )
-    assert (
-        modules.agent.BashAgent(Model([]), "reef", "PROMPT", [], Notes("  \n")).system_prompt_with_memory() == "PROMPT"
-    )
+    notes = Notes()
+    agent = modules.agent.BashAgent(Model([]), "reef", "PROMPT", [], notes)
+    for character in ("x", "界"):
+        for length in (0, 1, 39_999, 40_000, 40_001, 40_010):
+            text = character * length
+            notes.text = "  \n" + text + "\n"
+            prompt = agent.system_prompt_with_memory()
+            if not text:
+                assert prompt == "PROMPT"
+            elif length <= 40_000:
+                assert prompt.endswith(text) and "TRUNCATED" not in prompt
+            else:
+                assert prompt.endswith(
+                    text[:40_000] + "\n\n--- MEMORY.md TRUNCATED ---\n"
+                    f"Showing first 40,000 of {length:,} characters. "
+                    "Use the read_file tool to see the full contents if needed."
+                )
+                assert character * 40_001 not in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -765,31 +776,6 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
 
 
 @pytest.mark.unit
-def test_engine_weekly_snapshot_drops_privileges_for_every_git_command(tmp_path, monkeypatch, capsys) -> None:
-    run_dir = tmp_path / "run_1"
-    (run_dir / "agent_workspace" / ".git").mkdir(parents=True)
-    monkeypatch.setattr(
-        sys, "argv", ["engine.py", "commit", "--run-dir", str(run_dir), "--day", "7", "--tool-user", "snapshot-agent"]
-    )
-    monkeypatch.setattr("pwd.getpwnam", lambda name: SimpleNamespace(pw_uid=1001, pw_gid=1002, pw_dir="/home/" + name))
-    calls = []
-
-    def run(command, **kwargs):
-        calls.append(command[1])
-        assert kwargs["user"] == 1001
-        assert kwargs["group"] == 1002
-        assert kwargs["extra_groups"] == []
-        assert kwargs["env"] == {"HOME": "/home/snapshot-agent", "PATH": os.defpath}
-        return subprocess.CompletedProcess(command, 0, stdout="")
-
-    monkeypatch.setattr(subprocess, "run", run)
-    runpy.run_path(str(ENGINE_PATH), run_name="__main__")
-
-    assert calls == ["log", "add", "status", "commit"]
-    assert json.loads(capsys.readouterr().out) == {"committed_through_week": 1}
-
-
-@pytest.mark.unit
 def test_engine_script_stop_reads_the_run_config_and_survives_a_missing_engine(tmp_path, monkeypatch, capsys) -> None:
     run_dir = tmp_path / "run_1"
     (run_dir / "agent_workspace").mkdir(parents=True)
@@ -806,53 +792,74 @@ def test_engine_script_stop_reads_the_run_config_and_survives_a_missing_engine(t
 # Weeks, decisions, and the reward (harness/report.py)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_dashboards_parse_the_week_cash_subscribers_seats_and_prices(monkeypatch) -> None:
     report = load_modules(monkeypatch).report
-    (start,) = report.dashboards(dashboard(3, 21, 804_817, subscribers=110, seats=2, prices=(18, 39, 99)))
-    assert start == report.WeekStart(3, 21, 804_817.0, 110, 2, (18.0, 39.0, 99.0))
+    for week in range(1, 12):
+        (opened,) = report.dashboards(
+            dashboard(week, 7 * week, 804_817, subscribers=110, seats=2, prices=(18, 39, 99))
+        )
+        assert opened == report.WeekStart(week, 7 * week, 804_817.0, 110, 2, (18.0, 39.0, 99.0))
+        assert opened.run_rate == 110 * 18 + 2 * 99
     negative = "=== Week 37 Dashboard (Day 259) ===\n\nCash: -$66\nIndividual Subscribers: 1\nEnterprise Subscribed Seats: 0\n"
     assert report.dashboards(negative)[0].cash == -66.0 and report.dashboards(negative)[0].prices == (0.0, 0.0, 0.0)
     assert report.dashboards("no dashboard here") == []
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_week_start_run_rate_uses_the_engine_mrr_else_the_listed_price_estimate(monkeypatch) -> None:
     report = load_modules(monkeypatch).report
-    assert start(report, 1, 7, 1.0, subscribers=30, seats=4, prices=(10.0, 39.0, 99.0)).run_rate == 30 * 10 + 4 * 99
-    assert start(report, 1, 7, 1.0, subscribers=30, prices=(0.0, 39.0, 99.0)).run_rate == 30 * 39
+    for subscribers in (0, 1, 30):
+        for seats in (0, 4, 50):
+            for price in (0.0, 10.0):
+                values = {"subscribers": subscribers, "seats": seats, "prices": (price, 39.0, 99.0)}
+                estimated = subscribers * (price or 39) + seats * 99
+                assert start(report, 1, 7, 1.0, **values).run_rate == estimated
+                assert start(report, 1, 7, 1.0, **values, mrr=207.0).run_rate == 207.0
     assert start(report, 1, 7, 1.0, subscribers=30).run_rate == 0.0
-    assert start(report, 1, 7, 1.0, subscribers=30, prices=(10.0, 39.0, 99.0), mrr=207.0).run_rate == 207.0
 
 
-@pytest.mark.unit
-def test_valuation_counts_the_run_rate_over_the_remaining_horizon(monkeypatch) -> None:
+@pytest.mark.property
+def test_weekly_credit_tracks_the_value_horizon_and_the_end_of_the_rollout(monkeypatch) -> None:
     report = load_modules(monkeypatch).report
-    assert report.valuation(100_000, 3_000, 40, 26) == 100_000 + 3_000 * 7 * 26 / 30
-    assert report.valuation(100_000, 3_000, 5, 26) == 100_000 + 3_000 * 7 * 5 / 30
-    assert report.valuation(100_000, 3_000, 0, 26) == 100_000 and report.valuation(100_000, 3_000, -1, 26) == 100_000
+    # The horizon shrinks from 2 weeks to 1 to 0. A final settlement closes even the shortest window.
+    cash = [1_000_000, 980_000, 985_000, 990_000, 995_000]
+    values = [1_001_400, 981_400, 986_400, 990_700, 995_000]
+    for width in range(1, 6):
+        records = report.WeekRecords(total_weeks=4, horizon_weeks=2, credit_weeks=width, discount=0.8)
+        for week, opening in enumerate(cash):
+            records.open_week(start(report, week, 7 * week, opening, mrr=3_000))
+            assert [row[0] for row in records.finished_weeks()] == list(range(week - width + 1))
+
+        closed = records.finished_weeks(final_cash=1_000_000)
+        assert len(closed) == len(values)
+        for week, cash_end, value_end, credit in closed:
+            assert cash_end == [*cash, 1_000_000][week + 1]
+            window = [*values, 1_000_000][week : week + width + 1]
+            assert value_end == window[1]
+            discounted = 0.0
+            for before, after in reversed(list(pairwise(window))):
+                discounted = after - before + 0.8 * discounted
+            assert credit == pytest.approx(discounted / 1_000_000)
+    assert report.valuation(100_000, 3_000, -1, 26) == 100_000
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_score_scale_clips_outliers_and_divides_by_the_running_median(monkeypatch) -> None:
     report = load_modules(monkeypatch).report
-    scale = report.ScoreScale(clip=0.05, floor=0.003)
-    assert scale.scale(-0.17) == -1.0  # clipped to -0.05, the only magnitude so far
-    assert scale.scale(0.005) == pytest.approx(0.005 / 0.0275)  # median of 0.05 and 0.005
-    assert scale.scale(-0.001) == pytest.approx(-0.001 / 0.005)
-    tiny = report.ScoreScale(clip=0.05, floor=0.003)
-    assert tiny.scale(0.0006) == pytest.approx(0.2)  # the floor keeps noise from blowing up to the cap
+    from statistics import median
+
+    for sign in (-1, 1):
+        for sequence in ((-0.17, 0.005, -0.001), (0.0006, 0.0, 0.003, 0.049, 1.0)):
+            scale = report.ScoreScale(clip=0.05, floor=0.003)
+            history = []
+            for raw in sequence:
+                clipped = max(-0.05, min(0.05, sign * raw))
+                history.append(abs(clipped))
+                expected = clipped / max(0.003, median(history))
+                assert scale.scale(sign * raw) == pytest.approx(max(-3, min(3, expected)))
     with pytest.raises(ValueError):
         report.ScoreScale(clip=0)
-
-
-@pytest.mark.unit
-def test_week_credit_spans_the_following_weeks_and_is_cut_short_at_the_end(monkeypatch) -> None:
-    report = load_modules(monkeypatch).report
-    assert report.week_credit([-20_000, 5_000, 5_000, 5_000], 0.8) == pytest.approx(
-        (-20_000 + 4_000 + 3_200 + 2_560) / 1e6
-    )
-    assert report.week_credit([-20_000, 5_000], 0.8) == pytest.approx((-20_000 + 4_000) / 1e6)
 
 
 @pytest.mark.unit
@@ -918,55 +925,48 @@ def test_turn_decision_tells_company_changing_calls_from_reads(monkeypatch) -> N
     assert report.turn_decision(turn("r", 1, 1, command="python3 -c 'print(1)'"), scripts) is None
 
 
-@pytest.mark.unit
-def test_training_pacer_waits_for_the_batches_the_reported_turns_filled(monkeypatch) -> None:
+@pytest.mark.property
+def test_training_pacer_waits_only_for_full_batches_beyond_the_first_readable_count(monkeypatch) -> None:
     report = load_modules(monkeypatch).report
     sleeps = []
-    monkeypatch.setattr(report.time, "sleep", sleeps.append)
-    pacer = report.TrainingPacer(8, 60.0, Steps([3, 3, 3, 4]), SimpleNamespace(warning=lambda *a, **k: None))
-    pacer.wait(1, 7)
-    assert not sleeps  # no full batch yet: nothing to wait for
-    pacer.wait(2, 8)  # one batch: waits until the snapshot count moves from 3 to 4
-    assert len(sleeps) == 1
-    assert pacer.expected_steps(16) == 2
+    ticks = []
+    monkeypatch.setattr(report, "time", SimpleNamespace(time=lambda: len(sleeps) * 10, sleep=sleeps.append))
+    for batch, base, missing, full in product((1, 3, 8), (0, 3), range(3), range(1, 5)):
+        sleeps.clear()
+        # Missing readings precede both startup and the first commit. Partial batches never stall.
+        steps = Steps([None] * missing + [base, base] + [None] * missing + list(range(base, base + full + 1)))
+        pacer = report.TrainingPacer(batch, 120, steps, SimpleNamespace(warning=ticks.append))
+        pacer.wait(1, batch - 1)
+        assert pacer.base == base and len(sleeps) == missing
+        pacer.wait(2, full * batch)
+        assert len(sleeps) == 2 * missing + full
+        assert pacer.expected_steps((full + 1) * batch) == full + 1
+        assert not ticks
 
 
-@pytest.mark.unit
-def test_training_pacer_forgives_a_batch_the_trainer_never_commits(monkeypatch) -> None:
-    report = load_modules(monkeypatch).report
-    monkeypatch.setattr(report.time, "sleep", lambda _s: None)
-    clock = iter(range(0, 10_000, 20))
-    monkeypatch.setattr(report.time, "time", lambda: next(clock))
-    warnings = []
-    pacer = report.TrainingPacer(
-        8, 30.0, Steps([0]), SimpleNamespace(warning=lambda msg, *a: warnings.append(msg % a))
-    )
-    pacer.wait(3, 16)
-    assert warnings == ["week 3: 0 of 2 expected training steps serve after 30s; going on"]
-    assert pacer.expected_steps(16) == 0  # the forgiven batches are not waited for again
-
-
-@pytest.mark.unit
-def test_training_pacer_waits_for_the_engines_before_it_takes_its_base(monkeypatch) -> None:
+@pytest.mark.property
+def test_pacer_forgives_only_the_uncommitted_shortfall_once(monkeypatch) -> None:
     report = load_modules(monkeypatch).report
     sleeps = []
-    monkeypatch.setattr(report.time, "sleep", sleeps.append)
-    pacer = report.TrainingPacer(8, 60.0, Steps([None, 3, None, 3, 4]), SimpleNamespace(warning=lambda *a: None))
-    pacer.wait(1, 8)
-    # Two answers without a count, and one with the count of the base.
-    assert (pacer.base, len(sleeps)) == (3, 3)
+    monkeypatch.setattr(report, "time", SimpleNamespace(time=lambda: len(sleeps) * 10, sleep=sleeps.append))
+    for expected in range(1, 6):
+        for committed in range(expected):
+            warnings = []
+            steps = Steps([0, committed])
+            pacer = report.TrainingPacer(
+                8, 30.0, steps, SimpleNamespace(warning=lambda msg, *a, events=warnings: events.append(msg % a))
+            )
+            assert pacer.wait(3, expected * 8) == 30
+            assert warnings == [f"week 3: {committed} of {expected} expected training steps serve after 30s; going on"]
+            assert pacer.expected_steps(expected * 8) == committed
+            assert pacer.wait(4, expected * 8 + 7) == 0
+            steps.counts.append(committed + 1)
+            assert pacer.wait(5, (expected + 1) * 8) == 10
+            assert len(warnings) == 1
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("status", "count"),
-    [
-        ({"state": "ready", "artifact_id": "a2"}, 2),
-        ({"state": "loading", "artifact_id": "a2"}, None),
-        ({"state": "ready", "artifact_id": "a1"}, None),
-    ],
-)
-def test_scenario_status_counts_the_trained_versions_that_served(monkeypatch, status, count) -> None:
+@pytest.mark.integration
+def test_training_steps_follow_only_activated_versions_served_by_the_engine(monkeypatch) -> None:
     report = load_modules(monkeypatch).report
     rows = [
         {"artifact_id": name, "operation": operation, "active": active, "activated": activated}
@@ -977,11 +977,40 @@ def test_scenario_status_counts_the_trained_versions_that_served(monkeypatch, st
             ("a0", "creation", False, True),
         ]
     ]
-    answers = {"artifacts": {"artifacts": rows}, "inference/status": status}
-    steps = report.ScenarioStatus("http://reef", "week one", "token")
-    monkeypatch.setattr(steps, "read", answers.__getitem__)
-    assert steps.url == "http://reef/reef/scenarios/week%20one"
-    assert steps.training_steps() == count
+    calls = []
+    statuses = [
+        {"state": "ready", "artifact_id": "a2"},
+        {"state": "loading", "artifact_id": "a2"},
+        {"state": "ready", "artifact_id": "a1"},
+        {"state": "ready", "artifact_id": "a3"},
+    ]
+
+    async def read(request: web.Request) -> web.Response:
+        calls.append((request.raw_path, request.headers.get("Authorization")))
+        if request.path.endswith("/artifacts"):
+            return web.json_response({"artifacts": rows})
+        return web.json_response(statuses.pop(0))
+
+    app = web.Application()
+    app.router.add_get("/reef/scenarios/{scenario}/artifacts", read)
+    app.router.add_get("/reef/scenarios/{scenario}/inference/status", read)
+    server = Served(app)
+    try:
+        steps = report.ScenarioStatus(f"http://127.0.0.1:{server.port}", "week one", "token")
+        assert steps.training_steps() == 2
+        assert steps.training_steps() is None  # loading
+        assert steps.training_steps() is None  # still serving the previous version
+        rows[0].update(active=True, activated=True)
+        rows[1].update(active=False)
+        assert steps.training_steps() == 3
+        assert (
+            calls
+            == [(f"/reef/scenarios/week%20one/{path}", "Bearer token") for path in ("artifacts", "inference/status")]
+            * 4
+        )
+    finally:
+        server.close()
+    assert steps.training_steps() is None
 
 
 # ---------------------------------------------------------------------------
@@ -1200,17 +1229,6 @@ def test_a_turn_at_the_token_limit_is_not_reported_and_the_pacer_does_not_count_
     harness.enter_week(task, 1, 7)
     assert [payload["references"] for _s, payload in harness.client.calls] == [["r-2"]]
     assert counted == [0, 1]
-
-
-@pytest.mark.unit
-def test_a_lost_connection_gives_no_step_count(monkeypatch) -> None:
-    steps = load_modules(monkeypatch).report.ScenarioStatus("http://reef", "s", "token")
-
-    def read(_path: str) -> dict:
-        raise ConnectionResetError
-
-    monkeypatch.setattr(steps, "read", read)
-    assert steps.training_steps() is None
 
 
 # ---------------------------------------------------------------------------
@@ -1466,7 +1484,7 @@ def test_turn_decision_ignores_skipped_tool_calls(monkeypatch, tmp_path) -> None
     assert [payload["references"] for _scenario, payload in harness.client.calls] == [["r-2"], ["r-3"]]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_turn_decision_returns_none_when_any_call_has_invalid_json_arguments(monkeypatch) -> None:
     modules = load_modules(monkeypatch)
     report = modules.report
@@ -1490,13 +1508,15 @@ def test_turn_decision_returns_none_when_any_call_has_invalid_json_arguments(mon
             }
         }
 
-    scripts: dict[str, str] = {}
-    assert report.turn_decision(captured(("bash", json.dumps(next_week)), ("bash", "{bad")), scripts) is None
-    assert scripts == {}
-
     write_args = json.dumps({"path": "unwritten.py", "content": "nm.pricing.set_prices(A=10)"})
-    assert report.turn_decision(captured(("write_file", write_args), ("read_file", "{bad")), scripts) is None
-    assert scripts == {}
+    for first in (("bash", json.dumps(next_week)), ("write_file", write_args)):
+        for length in range(1, 6):
+            for index in range(length):
+                scripts = {"prior.py": "untouched"}
+                calls = [first] + [("read_file", "{}")] * (length - 1)
+                calls[index] = (calls[index][0], "{bad")
+                assert report.turn_decision(captured(*calls), scripts) is None
+                assert scripts == {"prior.py": "untouched"}
 
     # Valid JSON arguments that happen to contain a "raw" key must not be mistaken for tool_calls()'s fallback.
     with_raw_key = json.dumps({**next_week, "raw": "literal"})

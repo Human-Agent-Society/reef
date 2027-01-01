@@ -219,25 +219,36 @@ def test_a_limit_checker_gives_the_errors_at_the_entry_that_breaks_the_limits(mo
     assert errors == checker.errors() == task_limit_errors(entries)
 
 
-def test_a_limit_checker_counts_the_entries_after_an_error() -> None:
-    checker = TaskLimitChecker(max_files=2, max_directory_entries=2, max_file_bytes=5)
-    added = [checker.add(*entry) for entry in (("a", 9), ("b", 1), ("c", 1), ("d", 1), ("a", 9), ("a", None))]
-    # Each error is new once; its message has the count at that time.
-    assert [[error.message for error in errors] for errors in added] == [
-        ["a has 9 bytes. The limit is 5 bytes."],
-        [],
-        ["The task directory has 3 entries. The limit is 2.", "The task has 3 files. The limit is 2."],
-        [],
-        [],
-        [],
-    ]
-    assert [error.message for error in checker.errors()] == [
-        "The task directory has 4 entries. The limit is 2.",
-        "The task has 3 files. The limit is 2.",
-    ]
-    # "b" is a directory now, so the task has two files.
-    assert checker.add("b", None) == []
-    assert [error.code for error in checker.errors()] == ["too_many_entries"]
+@pytest.mark.property
+@given(
+    st.lists(
+        st.tuples(st.sampled_from(["a", "b", "c", "d", "dir/x", "dir/y", "dir/z"]), st.none() | st.integers(0, 10)),
+        min_size=1,
+        max_size=30,
+    ),
+    st.integers(1, 5),
+    st.integers(1, 5),
+    st.integers(1, 10),
+)
+@example([("a", 9), ("b", 1), ("c", 1), ("d", 1), ("a", 9), ("a", None), ("b", None)], 2, 2, 5)
+@example([("dir/x", 5), ("dir/y", 7), ("dir/y", None), ("dir/y", 6)], 1, 1, 5)
+def test_overwriting_a_task_entry_reports_only_new_limit_errors(entries, files, children, size):
+    checker = TaskLimitChecker(max_files=files, max_directory_entries=children, max_file_bytes=size)
+    latest = {}
+    previous = set()
+    for path, value in entries:
+        added = checker.add(path, value)
+        latest[path] = value
+        expected = {("file_too_large", name) for name, n in latest.items() if n is not None and n > size}
+        if sum(n is not None for n in latest.values()) > files:
+            expected.add(("too_many_files", ""))
+        if len({name.split("/")[0] for name in latest}) > children:
+            expected.add(("too_many_entries", ""))
+        if sum(name.startswith("dir/") for name in latest) > children:
+            expected.add(("too_many_entries", "dir"))
+        assert sorted((e.code, e.path) for e in added) == sorted(expected - previous)
+        assert sorted((e.code, e.path) for e in checker.errors()) == sorted(expected)
+        previous = expected
 
 
 def test_the_task_limits_take_little_memory_for_a_path_of_many_parts() -> None:
@@ -250,11 +261,15 @@ def test_the_task_limits_take_little_memory_for_a_path_of_many_parts() -> None:
         tracemalloc.stop()
 
 
-@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
-@pytest.mark.parametrize("name", ["max_files", "max_directory_entries", "max_file_bytes"])
-def test_a_limit_checker_refuses_a_limit_that_is_not_a_positive_integer(name: str, limit: Any) -> None:
-    with pytest.raises(ValueError, match="positive integer"):
-        TaskLimitChecker(**{name: limit})
+@pytest.mark.property
+@given(st.integers(max_value=0) | st.booleans() | st.floats())
+@example(True)
+@example(0)
+@example(1.5)
+def test_a_limit_checker_refuses_an_invalid_limit_in_any_position(limit):
+    for name in ("max_files", "max_directory_entries", "max_file_bytes"):
+        with pytest.raises(ValueError, match="positive integer"):
+            TaskLimitChecker(**{name: limit})
 
 
 def test_the_local_file_store_contains_a_complete_directory_by_partition_digest_and_name(tmp_path):

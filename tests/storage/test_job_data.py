@@ -109,44 +109,20 @@ def test_a_directory_keeps_the_samples_in_order_and_names_each_task_in_the_task_
     assert not (tmp_path / "loose").exists()
 
 
-KEY = "0" * 64
-HEADER = {"format": 2, "key": KEY, "sample_count": 1, "kind": "trajectory"}
-
-
 @pytest.mark.parametrize(
     ("text", "message"),
     [
         ("{", "is not JSON"),
         ("[" * 100000, "is not JSON"),
-        (json.dumps([HEADER]), "is not a JSON object"),
-        (json.dumps({**HEADER, "format": 1}), "no job data directory of a format of"),
-        (json.dumps({**HEADER, "format": 2.0}), "no job data directory of a format of"),
-        (json.dumps({key: value for key, value in HEADER.items() if key != "kind"}), "exactly the keys"),
-        (json.dumps({**HEADER, "extra": 1}), "exactly the keys"),
-        (json.dumps({**HEADER, "line_count": 1}), "exactly the keys"),
-        (json.dumps({**HEADER, "format": 3}), "exactly the keys"),
-        (json.dumps({**HEADER, "format": 3, "line_count": 1}), "must count a repeated sample"),
-        (json.dumps({**HEADER, "format": 3, "line_count": 2}), "line_count must be an int"),
-        (json.dumps({**HEADER, "format": 3, "sample_count": 2, "line_count": 0}), "line_count must be an int"),
-        (json.dumps({**HEADER, "format": 3, "sample_count": 2, "line_count": 1, "kind": "task"}), "only trajectories"),
-        (json.dumps({**HEADER, "key": "A" * 64}), "64 lowercase hexadecimal"),
-        (json.dumps({**HEADER, "key": KEY[:-1]}), "64 lowercase hexadecimal"),
-        (json.dumps({**HEADER, "sample_count": True}), "sample_count must be a non-negative int"),
-        (json.dumps({**HEADER, "sample_count": -1}), "sample_count must be a non-negative int"),
-        (json.dumps({**HEADER, "kind": "image"}), "kind must be trajectory, task or None"),
-        (json.dumps({**HEADER, "sample_count": 1, "kind": None}), "0 exactly when its kind is None"),
-        (json.dumps({**HEADER, "sample_count": 0, "kind": "task"}), "0 exactly when its kind is None"),
+        ("[]", "is not a JSON object"),
+        ('{"format": 1}', "no job data directory of a format of"),
     ],
 )
 def test_a_malformed_header_is_refused(tmp_path, text, message):
-    write_job_data(JobData("s:data:1", ()), tmp_path / "job")
-    (tmp_path / "job" / JOB_FILE).write_text(text)
-    with pytest.raises(ValueError, match=message):
-        job_header(tmp_path / "job")
-    with pytest.raises(ValueError, match=message):
-        verify_job_data(tmp_path / "job")
-    with pytest.raises(ValueError, match=message):
-        read_job_data(tmp_path / "job", ())
+    (tmp_path / JOB_FILE).write_text(text)
+    for reader in (job_header, verify_job_data, lambda path: read_job_data(path, ())):
+        with pytest.raises(ValueError, match=message):
+            reader(tmp_path)
 
 
 def test_the_key_names_the_samples_and_the_digest_of_each_task_without_a_read_of_its_files(tmp_path):

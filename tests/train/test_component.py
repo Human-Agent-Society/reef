@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from itertools import product
 
 import pytest
 from tests.support.job_data import job_data_ref
@@ -22,10 +24,11 @@ from reef.train.component import (
     TrainingComponentFactory,
     training_backend_facts,
 )
+from reef.train.local_jobs import CHECKPOINTS_FILE, saved_checkpoints, submitted_job
 from reef.train.slime_backend.preparation import PreparedJob
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("changes", "error", "message"),
     [
@@ -39,56 +42,87 @@ from reef.train.slime_backend.preparation import PreparedJob
     ],
 )
 def test_a_training_job_checks_its_values_at_construction(changes, error, message):
-    values = {
-        "job_id": "job",
-        "backend": "tinker",
-        "start": "/base",
-        "data": job_data_ref(JobData("b")),
-        "parameters": {},
-    }
-    TrainingJob(**values, scenario="s")
+    job = TrainingJob("job", "tinker", "/base", job_data_ref(JobData("b")), scenario="s")
     with pytest.raises(error, match=message):
-        TrainingJob(**{**values, **changes}, scenario="s")
+        replace(job, **changes)
+    # Restart reconstructs the data reference from its own representation.
+    data = {
+        **job.data.to_dict(),
+        "path": str(job.data.path),
+        "task_paths": [str(path) for path in job.data.task_paths],
+    }
+    submitted = {"data": data, "scenario": job.scenario, "start": job.start, "parameters": {}}
+    if "data" in changes:
+        restored = submitted_job(job.job_id, job.backend, submitted)
+        assert restored.data.to_dict() == job.data.to_dict()
+    else:
+        with pytest.raises(error, match=message):
+            submitted_job(
+                changes.get("job_id", job.job_id), changes.get("backend", job.backend), {**submitted, **changes}
+            )
 
 
-@pytest.mark.unit
+@pytest.mark.property
+def test_job_status_requires_an_error_exactly_for_failures_and_strictly_increasing_steps():
+    for state in ("running", "finished", "failed"):
+        error = "boom" if state == "failed" else None
+        with pytest.raises(ValueError, match="error must be set exactly when the job failed"):
+            JobStatus("job", state, error=None if error else "boom")
+        for steps in product(range(4), repeat=3):
+            checkpoints = tuple(SavedCheckpoint(step, f"/{step}", f"/{step}/weights") for step in steps)
+            if steps[0] < steps[1] < steps[2]:
+                assert JobStatus("job", state, checkpoints, error=error).checkpoints == checkpoints
+            else:
+                with pytest.raises(ValueError, match="increasing step order"):
+                    JobStatus("job", state, checkpoints, error=error)
+
+
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("values", "message"),
     [
         ({"state": "paused"}, "running, finished or failed"),
-        ({"state": "failed"}, "error must be set exactly when the job failed"),
-        ({"state": "running", "error": "boom"}, "error must be set exactly when the job failed"),
-        (
-            {"state": "running", "checkpoints": (SavedCheckpoint(2, "/b", "/b"), SavedCheckpoint(1, "/a", "/a"))},
-            "increasing step order",
-        ),
+        ({"state": "running", "job_id": ""}, "job_id must be a non-empty string"),
         ({"state": "failed", "error": ""}, "error must be a non-empty string"),
         ({"state": "finished", "metrics": {"loss": float("nan")}}, "Out of range float"),
     ],
 )
-def test_a_job_status_is_consistent(values, message):
-    with pytest.raises(ValueError, match=message):
-        JobStatus("job", **values)
+def test_invalid_job_status_values_are_refused(values, message):
+    for checkpoints in ((), (SavedCheckpoint(0, "/a", "/a"),)):
+        with pytest.raises(ValueError, match=message):
+            JobStatus(**{"job_id": "job", "checkpoints": checkpoints, **values})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
-    ("step", "path", "artifact_path"), [(-1, "/a", "/a"), (True, "/a", "/a"), (0, "", "/a"), (0, "/a", "")]
+    ("changes", "message"),
+    [
+        ({"step": -1}, "non-negative int"),
+        ({"step": True}, "non-negative int"),
+        ({"path": ""}, "path must be a non-empty string"),
+        ({"artifact_path": ""}, "exactly one"),
+        ({"artifact_path": None}, "exactly one"),
+        ({"content": "already-published"}, "exactly one"),
+        ({"metrics": {"loss": float("inf")}}, "Out of range float"),
+    ],
 )
-def test_a_saved_checkpoint_has_a_step_a_path_and_an_artifact_path(step, path, artifact_path):
-    with pytest.raises(ValueError):
-        SavedCheckpoint(step, path, artifact_path)
+def test_invalid_saved_checkpoints_are_refused(tmp_path, changes, message):
+    with pytest.raises(ValueError, match=message):
+        replace(SavedCheckpoint(0, "/a", "/a"), **changes)
+    # Local checkpoints store a path. Only the queue knows the published content name.
+    entry = {"step": 0, "path": "/a", "artifact_path": "/a", "metrics": {}, **changes}
+    (tmp_path / CHECKPOINTS_FILE).write_text(json.dumps({"checkpoints": [entry]}), encoding="utf-8")
+    if "content" in changes:
+        assert saved_checkpoints(tmp_path) == (SavedCheckpoint(0, "/a", "/a"),)
+    elif changes.get("artifact_path", "") is None:
+        with pytest.raises(TypeError, match="NoneType"):
+            saved_checkpoints(tmp_path)
+    else:
+        with pytest.raises(ValueError, match=message):
+            saved_checkpoints(tmp_path)
 
 
-@pytest.mark.unit
-def test_a_job_status_names_its_job_and_checkpoint_metrics_encode_as_json():
-    with pytest.raises(ValueError, match="job_id must be a non-empty string"):
-        JobStatus("", "running")
-    with pytest.raises(ValueError, match="Out of range float"):
-        SavedCheckpoint(0, "/a", "/a", {"loss": float("inf")})
-
-
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("values", "error", "message"),
     [
@@ -99,14 +133,18 @@ def test_a_job_status_names_its_job_and_checkpoint_metrics_encode_as_json():
     ],
 )
 def test_a_prepared_training_step_is_a_train_step_with_a_payload_or_a_skip(values, error, message):
-    defaults = {"action": "train", "next_algorithm_state": {}, "metrics": {}, "payload": {"rows": []}}
-    PreparedJob(**defaults)
-    PreparedJob("skip", {}, {})
+    for action, payload in product(("train", "skip"), (None, {"rows": []})):
+        if (action == "train") == (payload is not None):
+            assert PreparedJob(action, {}, {}, payload).action == action
+        else:
+            with pytest.raises(ValueError, match="only a train job"):
+                PreparedJob(action, {}, {}, payload)
+    train = PreparedJob("train", {}, {}, {"rows": []})
     with pytest.raises(error, match=message):
-        PreparedJob(**{**defaults, **values})
+        replace(train, **values)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("values", "message"),
     [
@@ -124,16 +162,14 @@ def test_a_prepared_training_step_is_a_train_step_with_a_payload_or_a_skip(value
 def test_an_artifact_format_sets_the_adapter_rank_and_modules_exactly_for_adapters(values, message):
     with pytest.raises(ValueError, match=message):
         ArtifactFormat(*values)
+    # The wire representation explicitly uses a list, even though the constructor takes a tuple.
+    if len(values) < 3 or not isinstance(values[2], list):
+        encoded = dict(zip(("layout", "adapter_rank", "adapter_target_modules"), values, strict=False))
+        with pytest.raises(ValueError, match=message):
+            ArtifactFormat.from_dict(json.loads(json.dumps(encoded)))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("value", [ArtifactFormat("full"), ArtifactFormat("adapter", 16, ("q_proj", "v_proj"))])
-def test_an_artifact_format_reads_back_what_it_writes(value):
-    assert ArtifactFormat.from_dict(value.to_dict()) == value
-    assert ArtifactFormat.from_dict({"layout": "full"}) == ArtifactFormat("full")
-
-
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("value", "message"),
     [
@@ -146,38 +182,53 @@ def test_an_artifact_format_reads_back_what_it_writes(value):
 def test_an_artifact_format_refuses_another_shape(value, message):
     with pytest.raises(ValueError, match=message):
         ArtifactFormat.from_dict(value)
+    for rank, modules in product((1, 8), (("q_proj",), ("q_proj", "v_proj"))):
+        layout = ArtifactFormat("adapter", rank, modules)
+        assert ArtifactFormat.from_dict(layout.to_dict()) == layout
 
 
-@pytest.mark.unit
-def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(tmp_path):
+@pytest.mark.integration
+@pytest.mark.parametrize("max_rank", [8, 16])
+def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(tmp_path, max_rank):
     full, adapter = tmp_path / "full", tmp_path / "adapter"
     full.mkdir()
     (adapter / ADAPTER_DIR).mkdir(parents=True)
-    full_weights = StubTrainingComponent(artifact_format=ArtifactFormat("full"))
+
+    def component_for(value):
+        restored = ArtifactFormat.from_dict(json.loads(json.dumps(value.to_dict())))
+        assert restored == value
+        return StubTrainingComponent(artifact_format=restored)
+
+    assert ArtifactFormat.from_dict({"layout": "full"}) == ArtifactFormat("full")
+    full_weights = component_for(ArtifactFormat("full"))
     with pytest.raises(ValueError, match=r"config\.json and weight files"):
         full_weights.facts.check_artifact(DirectoryFiles(full))
     (full / "config.json").write_text("{}")
     (full / "model-00001-of-00002.safetensors").write_bytes(b"w")
     full_weights.facts.check_artifact(DirectoryFiles(full))
 
-    rank_8 = StubTrainingComponent(artifact_format=ArtifactFormat("adapter", 8, ("q_proj", "v_proj")))
+    projection = component_for(ArtifactFormat("adapter", max_rank, ("q_proj", "v_proj")))
     with pytest.raises(ValueError, match="holds a PEFT adapter in adapter/"):
-        rank_8.facts.check_artifact(DirectoryFiles(adapter))
+        projection.facts.check_artifact(DirectoryFiles(adapter))
     (adapter / ADAPTER_DIR / "adapter_model.safetensors").write_bytes(b"a")
-    for config, message in (
-        ({"r": 16, "target_modules": ["q_proj"]}, "at most 8"),
-        ({"r": 4, "target_modules": ["q_proj", "o_proj"]}, "within"),
-        ({"r": 4, "target_modules": ".*proj"}, "within"),
+    any_module = component_for(ArtifactFormat("adapter", max_rank, ("all",)))
+    for rank, modules in product(
+        (True, 0, 1, 4, 8, 16, 17), (["q_proj"], ["v_proj", "q_proj"], ["q_proj", "o_proj"], ".*proj")
     ):
+        config = {"r": rank, "target_modules": modules}
         (adapter / ADAPTER_DIR / "adapter_config.json").write_text(json.dumps(config))
-        with pytest.raises(ValueError, match=message):
-            rank_8.facts.check_artifact(DirectoryFiles(adapter))
-    (adapter / ADAPTER_DIR / "adapter_config.json").write_text(json.dumps({"r": 4, "target_modules": ["q_proj"]}))
-    rank_8.facts.check_artifact(DirectoryFiles(adapter))
-    # ``("all",)`` takes any target modules.
-    StubTrainingComponent(artifact_format=ArtifactFormat("adapter", 8, ("all",))).facts.check_artifact(
-        DirectoryFiles(adapter)
-    )
+        files = DirectoryFiles(adapter)
+        if rank is True or not 1 <= rank <= max_rank:
+            for component in (projection, any_module):
+                with pytest.raises(ValueError, match=f"at most {max_rank}"):
+                    component.facts.check_artifact(files)
+            continue
+        any_module.facts.check_artifact(files)
+        if modules in (["q_proj"], ["v_proj", "q_proj"]):
+            projection.facts.check_artifact(files)
+        else:
+            with pytest.raises(ValueError, match="within"):
+                projection.facts.check_artifact(files)
     with pytest.raises(ValueError, match="takes no imported snapshots"):
         StubTrainingComponent(artifact_format=None).facts.check_artifact(DirectoryFiles(full))
 
@@ -292,11 +343,15 @@ class DataFacts(TrainingBackendFacts):
         return None
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("member", "value", "message"),
     [
-        ("shares_scenarios", "yes", "Broken.shares_scenarios must be a bool"),
+        *(
+            (field, value, f"Broken.{field} must be a bool")
+            for field in ("shares_scenarios", "concurrent_jobs", "trains_scenario_models")
+            for value in (0, 1, None, "yes")
+        ),
         ("builtin_algorithms", frozenset({"pkg:Name"}), "Broken.builtin_algorithms must be None or a frozenset"),
         ("name", "", "Broken.name must be a non-empty string"),
         ("artifact_format", "full", "Broken.artifact_format must be an ArtifactFormat"),
@@ -304,37 +359,37 @@ class DataFacts(TrainingBackendFacts):
         ("algorithm_backend", "", "Broken.algorithm_backend must be None or a non-empty string"),
     ],
 )
-def test_facts_whose_data_member_is_outside_its_domain_are_refused_where_they_enter(member, value, message):
-    DataFacts().check_data()
+def test_every_backend_fact_is_checked_on_both_entry_paths(member, value, message):
     broken = type("Broken", (DataFacts,), {member: value})
-    with pytest.raises(TypeError, match=message):
-        TrainingArtifactLayout(broken())
+    for validate in (lambda facts: facts.check_data(), TrainingArtifactLayout):
+        validate(DataFacts())
+        with pytest.raises(TypeError, match=message):
+            validate(broken())
 
 
-@pytest.mark.unit
-def test_facts_that_miss_a_data_member_are_refused_where_they_enter():
-    class Broken(TrainingBackendFacts):
-        # Every member but builtin_algorithms, which has no default.
-        name = "broken"
-        artifact_format = None
-        shares_scenarios = False
-        concurrent_jobs = False
-        start_files = None
-        default_start_inputs = DataFacts.default_start_inputs
-        default_start = DataFacts.default_start
-        parameters_schema = DataFacts.parameters_schema
-        check_root_start = DataFacts.check_root_start
-        check_import_start = DataFacts.check_import_start
-
-    with pytest.raises(TypeError, match="Broken sets no data member builtin_algorithms"):
-        TrainingArtifactLayout(Broken())
+@pytest.mark.property
+@pytest.mark.parametrize(
+    "member", ["name", "artifact_format", "shares_scenarios", "concurrent_jobs", "builtin_algorithms", "start_files"]
+)
+def test_facts_must_declare_every_required_member(monkeypatch, member):
+    with monkeypatch.context() as patch:
+        patch.delattr(DataFacts, member)
+        for validate in (lambda facts: facts.check_data(), TrainingArtifactLayout):
+            with pytest.raises(TypeError, match=f"DataFacts sets no data member {member}"):
+                validate(DataFacts())
+    TrainingArtifactLayout(DataFacts())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "metrics",
     [{1: 0.5, "loss": 0.5}, {"rollout_rewards": {1: [1.0], "add": [0.0]}}, {"loss": float("nan")}],
 )
 def test_a_failed_job_refuses_metrics_that_its_result_file_cannot_hold(metrics):
     with pytest.raises((TypeError, ValueError)):
+        json.dumps(metrics, allow_nan=False, sort_keys=True)
+    with pytest.raises((TypeError, ValueError)):
         JobFailedWithMetricsError("refused", metrics)
+    normalized = {"loss": 0.5, "rollout_rewards": {"add": [1.0]}}
+    failure = JobFailedWithMetricsError("refused", normalized)
+    assert JobStatus("job", "failed", error=str(failure), metrics=failure.metrics).metrics == normalized

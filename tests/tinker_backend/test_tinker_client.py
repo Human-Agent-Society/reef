@@ -3,6 +3,7 @@
 import asyncio
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from enum import Enum
 from types import SimpleNamespace
@@ -386,16 +387,22 @@ def test_a_loss_that_reads_no_log_probabilities_scores_no_row(client):
     assert "forward_backward" in kinds and "forward" not in kinds
 
 
-@pytest.mark.unit
-def test_a_datum_holds_a_matrix_input_as_a_tensor_of_its_shape_and_a_list_as_it_is(client):
-    row = TokenRow((10, 20, 21), (1, 1), (-0.25, -0.5), 1)
-    heads = MatrixInput(((7, 3, 1), (9, 5, 2)), "int64")
-    datum = client.datum(row, {"weights": [0.0, 1.0], "sampler_topk_token_ids": heads})
-    assert datum.model_input == (10, 20)
-    assert datum.loss_fn_inputs == {
-        "weights": [0.0, 1.0],
-        "sampler_topk_token_ids": SimpleNamespace(data=[7, 3, 1, 9, 5, 2], dtype="int64", shape=[2, 3]),
-    }
+@pytest.mark.property
+def test_the_sdk_preserves_row_major_order_and_both_dimensions_of_every_head(client):
+    for height in range(1, 5):
+        tokens = tuple(range(10, 11 + height))
+        row = TokenRow(tokens, (1,) * height, (-0.5,) * height, 1)
+        weights = [float(i) for i in range(height)]
+        for width in range(1, 6):
+            rows = tuple(tuple(100 * i + j for j in range(width)) for i in range(height))
+            datum = client.datum(row, {"weights": weights, "sampler_topk_token_ids": MatrixInput(rows, "int64")})
+            assert datum.model_input == tokens[:-1]
+            assert datum.loss_fn_inputs == {
+                "weights": weights,
+                "sampler_topk_token_ids": SimpleNamespace(
+                    data=[value for values in rows for value in values], dtype="int64", shape=[height, width]
+                ),
+            }, (height, width)
 
 
 @pytest.mark.unit
@@ -533,30 +540,33 @@ POISONED = (
 )
 
 
-@pytest.mark.unit
-def test_a_poisoned_sampling_client_is_replaced_and_the_sample_retried_once(client, sampler):
-    # Tinker poisons a client that sits idle too long, and refuses every later request on it.
-    sampler.base_client.refusal = BadRequestError(POISONED)
-    result = sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
-    assert result.tokens == (20, 21)
-    assert sampler.base_client is client._service.sampler
-    assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [("base_sampler", "Qwen/Qwen3-8B")]
+@pytest.mark.integration
+@pytest.mark.parametrize("path", [None, "tinker://run/sampler"])
+@pytest.mark.parametrize("fails_again", [False, True])
+def test_a_poisoned_sampler_is_replaced_only_once_per_request(client, sampler, path, fails_again):
+    old = sampler.base_client if path is None else Sampler(client._sdk.events)
+    if path is not None:
+        sampler.clients[path] = old
+    old.refusal = BadRequestError(POISONED)
+    replacement = client._service.sampler
+    if fails_again:
+        replacement.refusal = BadRequestError(POISONED)
 
-    poisoned = Sampler(client._sdk.events)
-    poisoned.refusal = BadRequestError(POISONED)
-    sampler.clients["tinker://run/sampler"] = poisoned
-    assert sampler.sample("tinker://run/sampler", [10, 11], {"max_tokens": 2}, topk_logprobs=0).tokens == (20, 21)
-    assert sampler.clients["tinker://run/sampler"] is client._service.sampler
+    def sample():
+        return sampler.sample(path, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
 
-
-@pytest.mark.unit
-def test_a_client_poisoned_again_is_the_callers_400_after_one_retry(client, sampler):
-    sampler.base_client.refusal = BadRequestError(POISONED)
-    client._service.sampler.refusal = BadRequestError(POISONED)
-    with pytest.raises(UpstreamStatusError, match="SamplingClient is poisoned") as refused:
-        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
-    assert refused.value.status == 400
-    assert len([event for event in client._sdk.events if event[0] == "sample"]) == 2
+    if fails_again:
+        with pytest.raises(UpstreamStatusError, match="SamplingClient is poisoned") as refused:
+            sample()
+        assert refused.value.status == 400
+    else:
+        assert sample().tokens == (20, 21)
+        assert (sampler.base_client if path is None else sampler.clients[path]) is replacement
+    assert sum(event[0] == "sample" for event in client._sdk.events) == 2
+    if path is None:
+        assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [
+            ("base_sampler", "Qwen/Qwen3-8B")
+        ]
 
 
 def test_frozen_base_logprobs_align_to_response_and_reject_missing_values(client):
@@ -744,64 +754,54 @@ def chat(sampler, **options):
     )
 
 
-@pytest.mark.unit
-def test_a_request_without_max_tokens_may_use_the_rest_of_the_context_window():
-    # An agent such as terminus-2 sends no max_tokens, and a fixed limit would cut its longer replies off.
-    sampler = TextSampler([1, 3], [12], window=4096)
-    chat(sampler)
-    assert sampler.params["max_tokens"] == 4096 - 2
-    chat(sampler, max_tokens=50)
-    assert sampler.params["max_tokens"] == 50, "a request's own limit wins"
-    unknown = TextSampler([1, 3], [12], window=None)
-    chat(unknown)
-    assert unknown.params["max_tokens"] == DEFAULT_MAX_TOKENS, "the default limit, when the window is unknown"
+@pytest.mark.property
+def test_the_context_window_bounds_every_implicit_chat_budget_before_sampling():
+    for length in range(2, 10):
+        prompt = [1] * (length - 1) + [3]
+        for window in (None, length - 1, length, length + 1, length + 50, 4096):
+            sampler = TextSampler(prompt, [12], window=window)
+            if window is not None and length >= window:
+                with pytest.raises(UpstreamStatusError, match=r"^context_length_exceeded") as refused:
+                    chat(sampler)
+                assert refused.value.status == 400 and sampler.params is None
+                continue
+            response = chat(sampler)
+            remaining = DEFAULT_MAX_TOKENS if window is None else window - length
+            assert sampler.params["max_tokens"] == remaining
+            assert response["training"]["tokens"] == [*prompt, 12]
+            for limit in (1, min(50, remaining)):
+                chat(sampler, max_tokens=limit)
+                assert sampler.params["max_tokens"] == limit
 
 
-@pytest.mark.unit
-def test_a_prompt_that_fills_the_context_window_is_a_context_length_error():
-    with pytest.raises(UpstreamStatusError, match=r"^context_length_exceeded") as refused:
-        chat(TextSampler([1, 3, 3, 3], [12], window=4))
-    assert refused.value.status == 400
+@pytest.mark.integration
+def test_the_trainer_and_sampler_each_cache_one_catalog_across_model_switches(client, sampler):
+    for count, consumer in enumerate((client, sampler), start=1):
+        for model, window in (("8B", 40960), ("30B", None), ("8B", 40960)):
+            consumer._model = f"Qwen/Qwen3-{model}"
+            for _ in range(2):
+                assert consumer.context_window() == window
+            assert [e for e in client._service.events if e[0] == "capabilities"] == [("capabilities",)] * count
 
 
-@pytest.mark.unit
-def test_the_sdk_sampler_reads_the_models_context_window_once(sampler):
-    assert sampler.context_window() == 40960
-    assert sampler.context_window() == 40960
-    assert [event for event in sampler._service.events if event[0] == "capabilities"] == [("capabilities",)]
-
-
-@pytest.mark.unit
-def test_the_sdk_client_reads_the_models_context_window_from_its_service_once(client):
-    # Each job asks for the window, and the service answers only the first time.
-    assert client.context_window() == 40960
-    assert client.context_window() == 40960
-    assert [event for event in client._service.events if event[0] == "capabilities"] == [("capabilities",)]
-    client._model = "Qwen/Qwen3-30B"
-    assert client.context_window() is None, "a model that the service states no window for has none"
-
-
-@pytest.mark.unit
-def test_thinking_rides_reasoning_content_and_the_answer_is_the_content():
-    thinking = chat(TextSampler([1, 2], [10, 11, 12], window=4096))
-    message = thinking["choices"][0]["message"]
-    assert message == {"role": "assistant", "content": '{"commands": []}', "reasoning_content": "plan"}
-    assert thinking["training"]["tokens"] == [1, 2, 10, 11, 12], "the capture keeps every sampled token"
-    assert thinking["training"]["response_message"] == message
-    direct = chat(TextSampler([1, 3], [12], window=4096))["choices"][0]["message"]
-    assert direct == {"role": "assistant", "content": '\n\n{"commands": []}'}, "thinking off: no reasoning field"
-
-
-@pytest.mark.unit
-def test_a_client_can_send_back_an_answer_with_its_reasoning_content():
-    # terminus-2 with interleaved thinking, and an OpenAI client that appends the returned message, both do this.
-    sampler = TextSampler([1, 2], [10, 11, 12], window=4096)
-    answer = chat(sampler)["choices"][0]["message"]
-    history = [{"role": "user", "content": "go"}, answer, {"role": "user", "content": "next"}]
-    again = chat(sampler, messages=history)
-    assert again["training"]["request_messages"][1] == answer
-    with pytest.raises(UpstreamStatusError, match="system/user/assistant messages"):
-        chat(sampler, messages=[{"role": "user", "content": "go", "reasoning_content": "plan"}])
+@pytest.mark.integration
+def test_returned_assistant_messages_can_be_replayed_with_and_without_reasoning():
+    for opening, reply, fields in (
+        (2, [10, 11, 12], {"content": '{"commands": []}', "reasoning_content": "plan"}),
+        (3, [12], {"content": '\n\n{"commands": []}'}),
+    ):
+        sampler = TextSampler([1, opening], reply, window=4096)
+        history = [{"role": "user", "content": "go"}]
+        for turn in range(3):
+            answer = chat(sampler, messages=history)
+            message = answer["choices"][0]["message"]
+            assert message == {"role": "assistant", **fields}
+            assert answer["training"]["tokens"] == [1, opening, *reply]
+            assert answer["training"]["response_message"] == message
+            assert answer["training"]["request_messages"] == history
+            history = [*history, message, {"role": "user", "content": f"next {turn}"}]
+        with pytest.raises(UpstreamStatusError, match="system/user/assistant messages"):
+            chat(sampler, messages=[{"role": "user", "content": "go", "reasoning_content": "plan"}])
 
 
 @pytest.mark.unit
@@ -1136,7 +1136,7 @@ def test_close_service_logs_non_404_errors_without_masking_results_or_failures(c
         assert "503 close failed" in caplog.text
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("error", "expected_status", "expected_retry_after"),
     [
@@ -1167,12 +1167,20 @@ def test_close_service_logs_non_404_errors_without_masking_results_or_failures(c
 def test_sampler_translates_tinker_sdk_errors_to_upstream_status_error(
     client, sampler, error, expected_status, expected_retry_after
 ):
-    sampler.base_client.refusal = error
-    with pytest.raises(UpstreamStatusError) as exc_info:
-        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
-    assert exc_info.value.status == expected_status
-    assert exc_info.value.retry_after_seconds == expected_retry_after
-    assert str(error) in str(exc_info.value)
+    for path in (None, "tinker://run/sampler"):
+        current = sampler.base_client if path is None else Sampler(client._sdk.events)
+        if path is not None:
+            sampler.clients[path] = current
+        current.refusal = error
+        with pytest.raises(UpstreamStatusError) as exc_info:
+            sampler.sample(path, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+        assert exc_info.value.status == expected_status
+        assert exc_info.value.retry_after_seconds == expected_retry_after
+        assert str(error) in str(exc_info.value)
+        current.refusal = None
+        recovered = sampler.sample(path, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+        assert recovered.tokens == (20, 21)
+        assert (sampler.base_client if path is None else sampler.clients[path]) is current
 
 
 @pytest.mark.unit
@@ -1399,75 +1407,54 @@ def test_sampler_serializes_concurrent_base_client_initialization(client, sample
     assert sampler.base_client is client._service.sampler
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("sampler_path", [None, "tinker://run/sampler"])
-def test_sampler_poison_eviction_keeps_concurrent_replacement(client, sampler, monkeypatch, sampler_path):
+@pytest.mark.integration
+@pytest.mark.parametrize("operation", ["base", "checkpoint", "kl"])
+def test_late_failure_of_a_poisoned_sampler_keeps_the_concurrent_replacement(client, sampler, operation):
+    # Two calls fail on the same sampler. One failure arrives only after the other has already replaced it.
     both_entered = threading.Barrier(2, timeout=5)
     replacement_ready = threading.Event()
-    role_lock = threading.Lock()
-    entered_count = 0
-    calls = 0
-    results: dict[str, SampleResult] = {}
-    errors: dict[str, BaseException] = {}
 
-    class RacingPoisonedSampler(Sampler):
-        def sample(self, *, prompt, num_samples, sampling_params, topk_sample_logprobs):
-            nonlocal entered_count
-            with role_lock:
-                entered_count += 1
-                is_first = entered_count == 1
-            both_entered.wait()
-            if not is_first:
+    class PoisonedSampler(Sampler):
+        def fail(self, *args, **kwargs):
+            if both_entered.wait() == 1:
                 assert replacement_ready.wait(timeout=5)
             raise BadRequestError(POISONED)
 
-    class ReadySampler(Sampler):
-        def sample(self, *, prompt, num_samples, sampling_params, topk_sample_logprobs):
-            replacement_ready.set()
-            return super().sample(
-                prompt=prompt,
-                num_samples=num_samples,
-                sampling_params=sampling_params,
-                topk_sample_logprobs=topk_sample_logprobs,
-            )
+        sample = compute_logprobs = fail
 
-    poisoned = RacingPoisonedSampler(client._sdk.events)
+    class ReadySampler(Sampler):
+        def sample(self, **kwargs):
+            replacement_ready.set()
+            return super().sample(**kwargs)
+
+        def compute_logprobs(self, prompt):
+            replacement_ready.set()
+            return super().compute_logprobs(prompt)
+
+    path = "tinker://run/sampler" if operation == "checkpoint" else None
+    poisoned = PoisonedSampler(client._sdk.events)
     replacement = ReadySampler(client._sdk.events)
     client._service.sampler = replacement
-
-    def create_sampling_client(self, *, model_path=None, base_model=None):
-        nonlocal calls
-        with role_lock:
-            calls += 1
-        self.events.append(("sampler", model_path) if base_model is None else ("base_sampler", base_model))
-        return self.sampler
-
-    def run(name: str) -> None:
-        try:
-            results[name] = sampler.sample(sampler_path, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
-        except BaseException as exc:
-            errors[name] = exc
-
-    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
-    if sampler_path is None:
-        sampler.base_client = poisoned
+    owner = client if operation == "kl" else sampler
+    if path:
+        sampler.clients[path] = poisoned
     else:
-        sampler.clients[sampler_path] = poisoned
-    first = threading.Thread(target=run, args=("first",))
-    second = threading.Thread(target=run, args=("second",))
-    first.start()
-    second.start()
-    first.join(timeout=5)
-    second.join(timeout=5)
-    assert not first.is_alive() and not second.is_alive()
-    assert errors == {}
-    assert results["first"].tokens == (20, 21)
-    assert results["second"].tokens == (20, 21)
-    assert calls == 1
-    if sampler_path is None:
-        assert sampler.base_client is replacement
-    else:
-        assert sampler.clients[sampler_path] is replacement
+        owner.base_client = poisoned
+
+    def invoke():
+        if operation == "kl":
+            row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+            return client._base_logprobs([row])
+        return sampler.sample(path, [10, 11], {"max_tokens": 2}, topk_logprobs=0).tokens
+
+    expected = [[-0.5, -0.7]] if operation == "kl" else (20, 21)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(invoke) for _ in range(2)]
+        assert [future.result(timeout=10) for future in pending] == [expected, expected]
+    assert (sampler.clients[path] if path else owner.base_client) is replacement
+    assert invoke() == expected
+    creations = [event for event in client._sdk.events if event[0] in {"base_sampler", "sampler"}]
+    assert creations == [("sampler", path) if path else ("base_sampler", client._model)]
 
 
 @pytest.mark.unit
@@ -1551,65 +1538,6 @@ def test_kl_client_serializes_concurrent_base_client_initialization(client, monk
         assert errors == {}
         assert results["chat_template"].tokenizer is not None
     assert results["base_logprobs"] == [[-0.5, -0.7]]
-    assert client.base_client is replacement
-
-
-@pytest.mark.unit
-def test_kl_client_poison_eviction_keeps_concurrent_replacement(client, monkeypatch):
-    both_entered = threading.Barrier(2, timeout=5)
-    replacement_ready = threading.Event()
-    role_lock = threading.Lock()
-    entered_count = 0
-    calls = 0
-    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
-    results: dict[str, list[list[float]]] = {}
-    errors: dict[str, BaseException] = {}
-
-    class RacingPoisonedSampler(Sampler):
-        def compute_logprobs(self, prompt):
-            nonlocal entered_count
-            with role_lock:
-                entered_count += 1
-                is_first = entered_count == 1
-            both_entered.wait()
-            if not is_first:
-                assert replacement_ready.wait(timeout=5)
-            raise BadRequestError(POISONED)
-
-    class ReadySampler(Sampler):
-        def compute_logprobs(self, prompt):
-            replacement_ready.set()
-            return super().compute_logprobs(prompt)
-
-    poisoned = RacingPoisonedSampler(client._sdk.events)
-    replacement = ReadySampler(client._sdk.events)
-    client._service.sampler = replacement
-
-    def create_sampling_client(self, *, model_path=None, base_model=None):
-        nonlocal calls
-        with role_lock:
-            calls += 1
-        self.events.append(("base_sampler", base_model))
-        return self.sampler
-
-    def run(name: str) -> None:
-        try:
-            results[name] = client._base_logprobs([row])
-        except BaseException as exc:
-            errors[name] = exc
-
-    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
-    client.base_client = poisoned
-    first = threading.Thread(target=run, args=("first",))
-    second = threading.Thread(target=run, args=("second",))
-    first.start()
-    second.start()
-    first.join(timeout=5)
-    second.join(timeout=5)
-    assert not first.is_alive() and not second.is_alive()
-    assert errors == {}
-    assert results == {"first": [[-0.5, -0.7]], "second": [[-0.5, -0.7]]}
-    assert calls == 1
     assert client.base_client is replacement
 
 

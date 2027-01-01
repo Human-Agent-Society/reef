@@ -57,27 +57,19 @@ def finish(trainer: Trainer) -> None:
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("prepared_state", "prepared_job_id"),
-    [({"steps": 2}, "job-1"), ({"steps": 1}, "job-2"), ({"steps": 1}, None)],
-)
-def test_prepared_snapshot_must_match_its_training_result(
-    prepared_state: dict[str, int], prepared_job_id: str | None
-) -> None:
+@pytest.mark.property
+def test_pending_result_requires_matching_snapshot_state_and_job() -> None:
     result = TrainingCommit({"steps": 1}, training_job_id="job-1")
-    prepared = PreparedCommit(prepared_state, 0, 0, training_job_id=prepared_job_id)
-    with pytest.raises(ValueError, match=r"prepared.*match.*result"):
-        PendingTrainingResult(result, prepared_commit=prepared)
-
-
-@pytest.mark.unit
-def test_prepared_training_result_requires_a_state_mapping() -> None:
+    for steps in (0, 1, 2):
+        for job_id in (None, "job-1", "job-2"):
+            prepared = PreparedCommit({"steps": steps}, 0, 0, training_job_id=job_id)
+            if steps == 1 and job_id == "job-1":
+                PendingTrainingResult(result, prepared_commit=prepared)
+            else:
+                with pytest.raises(ValueError, match=r"prepared.*match.*result"):
+                    PendingTrainingResult(result, prepared_commit=prepared)
     with pytest.raises(TypeError, match=r"state.*mapping"):
-        PendingTrainingResult(
-            TrainingCommit(None),
-            prepared_commit=PreparedCommit({}, 0, 0),
-        )
+        PendingTrainingResult(TrainingCommit(None), prepared_commit=PreparedCommit({}, 0, 0))
 
 
 class _RefusingRoots(RecordingComponent):

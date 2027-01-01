@@ -61,7 +61,7 @@ def base_name(base: ast.expr) -> str:
     return ast.unparse(base.value if isinstance(base, ast.Subscript) else base)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("source", "classes"),
     [
@@ -75,7 +75,8 @@ def base_name(base: ast.expr) -> str:
     ],
 )
 def test_the_check_finds_a_recipe_class_by_any_name(source: str, classes: list[str]) -> None:
-    assert recipe_classes(source) == classes
+    for prefix in ("", "# a recipe\n", "description = 'class Recipe:'\n"):
+        assert recipe_classes(prefix + source) == classes
 
 
 @pytest.mark.unit

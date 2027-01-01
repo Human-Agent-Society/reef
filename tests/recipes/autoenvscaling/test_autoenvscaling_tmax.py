@@ -539,7 +539,7 @@ def test_the_tmax_verifier_scores_the_fraction_passed_and_fails_closed(
     assert verifier_reward(tmp_path, test_outputs) == reward
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("files", "unhandled", "message"),
     [
@@ -551,5 +551,6 @@ def test_the_tmax_verifier_scores_the_fraction_passed_and_fails_closed(
 def test_a_container_definition_refuses_a_malformed_value(
     files: tuple[tuple[str, str], ...], unhandled: tuple[str, ...], message: str
 ) -> None:
-    with pytest.raises(ValueError, match=message):
-        tmax.ContainerDefinition("ubuntu:24.04", files, (), (), unhandled)
+    for section in ("labels", "help", "test"):
+        with pytest.raises(ValueError, match=message):
+            tmax.ContainerDefinition("ubuntu:24.04", files, (), (), (*unhandled, section))

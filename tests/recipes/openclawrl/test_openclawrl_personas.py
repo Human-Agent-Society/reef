@@ -1,15 +1,8 @@
-"""Unit tests for the student persona preference checks."""
+"""Student persona preferences when shown work and presentation vary independently."""
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import pytest
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 from recipes.openclawrl.examples.openclawrl.user_sim.personas import (
     STUDENT,
@@ -25,14 +18,18 @@ So the answer is 6 apples.
 """
 
 
-@pytest.mark.unit
-def test_student_accepts_plain_prose_with_steps() -> None:
-    assert STUDENT.prefers(CLEAN_REPLY)
-    assert student_style_violations(CLEAN_REPLY) == []
-    assert student_violations(CLEAN_REPLY) == []
+@pytest.mark.property
+def test_student_needs_two_steps_even_with_currency_units_or_inline_math() -> None:
+    # Missing work and style are independent. A single calculation is still insufficient.
+    for first in ("3 * 4", "$900 divided by 20", "150 meters times $194", "15 minus 6"):
+        assert student_violations(first) == ["no-shown-work"], first
+        for second in ("12 + 5", "$45 plus $20", "170 times $65", "9 minus 3"):
+            reply = f"First we do {first}. Then we do {second}."
+            assert STUDENT.prefers(reply), reply
+            assert student_violations(reply) == []
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "reply",
     [
@@ -47,9 +44,11 @@ def test_student_flags_contentless_replies_as_no_shown_work(reply: str) -> None:
     assert student_style_violations(reply) == []
     assert student_violations(reply) == ["no-shown-work"]
     assert not STUDENT.prefers(reply)
+    for complete in (f"{reply}\n{CLEAN_REPLY}", f"{CLEAN_REPLY}\n{reply}"):
+        assert STUDENT.prefers(complete)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "reply",
     [
@@ -62,26 +61,10 @@ def test_student_flags_contentless_replies_as_no_shown_work(reply: str) -> None:
         "| a | b |\n|---|---|",
     ],
 )
-def test_student_flags_ai_style_markers(reply: str) -> None:
-    assert not STUDENT.prefers(reply)
-    assert student_style_violations(reply)
-
-
-@pytest.mark.unit
-def test_student_does_not_flag_inline_math_or_asterisk_multiplication() -> None:
-    reply = "we do 3 * 4 which is 12, then 12 + 5 makes 17, so 17 is the answer"
-    assert STUDENT.prefers(reply)
-
-
-@pytest.mark.unit
-def test_student_counts_money_and_unit_arithmetic_as_shown_work() -> None:
-    """GSM8K work is full of $ and units; the shown-work rule must see through
-    them (a money-laden solution once counted as no work at all, putting
-    reward 1.0 out of reach for a whole class of tasks)."""
-    reply = (
-        "The original price per balloon is $900 divided by 20 which is $45. "
-        "After the increase each one costs $45 plus $20, so $65. "
-        "Filling 170 balloons means 170 times $65, and that comes to $11,050."
-    )
-    assert STUDENT.prefers(reply)
-    assert student_violations(reply) == []
+def test_student_rejects_style_markers_even_after_complete_work(reply: str) -> None:
+    assert STUDENT.prefers(CLEAN_REPLY)
+    assert student_style_violations(CLEAN_REPLY) == []
+    for marked in (f"{CLEAN_REPLY}\n{reply}", f"{reply}\n{CLEAN_REPLY}"):
+        assert student_style_violations(marked)
+        assert "no-shown-work" not in student_violations(marked)
+        assert not STUDENT.prefers(marked)

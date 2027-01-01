@@ -7,22 +7,17 @@ import json
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
 
 from reef.control.api.app import create_app
-from reef.control.assembly import assemble_dispatcher
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 HEADERS = {"x-reef-scenario": "body-validation"}
 NON_OBJECTS = ([], "text", 1, True, None)
 
 
-@pytest.mark.unit
-def test_object_routes_reject_non_object_bodies_with_400(dispatcher_stack) -> None:
+@pytest.mark.integration
+def test_object_routes_reject_non_object_bodies_with_400(idle_dispatcher) -> None:
     async def run() -> None:
-        dispatcher = dispatcher_stack.enter_context(
-            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-        )
+        dispatcher = idle_dispatcher.start()
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             json_headers = {**HEADERS, "Content-Type": "application/json"}
             for path in (
@@ -61,15 +56,13 @@ def test_object_routes_reject_non_object_bodies_with_400(dispatcher_stack) -> No
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_create_and_update_refuse_the_retired_release_id_and_model_keys(dispatcher_stack) -> None:
+@pytest.mark.integration
+def test_create_and_update_refuse_the_retired_release_id_and_model_keys(idle_dispatcher) -> None:
     """RFC #1062: a scenario starts from an artifact item, and it has no model setting of its own. RFC #1972: it
     names its model, a string, when it is created, and no update changes it."""
 
     async def run() -> None:
-        dispatcher = dispatcher_stack.enter_context(
-            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-        )
+        dispatcher = idle_dispatcher.start()
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             retired = await client.post("/reef/scenarios", json={"name": "s", "release_id": "base"})
             assert retired.status == 400 and "release_id" in (text := await retired.text()) and "artifact_id" in text
@@ -88,23 +81,31 @@ def test_create_and_update_refuse_the_retired_release_id_and_model_keys(dispatch
     asyncio.run(run())
 
 
-def test_report_route_refuses_an_invalid_report_and_stores_nothing(dispatcher_stack) -> None:
+@pytest.mark.integration
+def test_report_route_refuses_an_invalid_report_and_stores_nothing(idle_dispatcher) -> None:
     async def run() -> None:
-        dispatcher = dispatcher_stack.enter_context(
-            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-        )
+        dispatcher = idle_dispatcher.start()
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             for body, message in (
-                (b'{"score": 1.0, "references": ["missing"]}', "existing inference"),
-                (b'{"score": 1.0, "metadata": {"training": {"eligible": false}}}', "eligible"),
-                # 1e999 decodes to infinity, so the value reaches the wire contract itself.
-                (b'{"score": 1e999, "feedback": "x", "references": []}', "score must be finite"),
+                ({"score": 1.0, "references": ["missing"]}, "existing inference"),
+                ({"score": 1.0, "references": [3]}, "references"),
+                ({"score": "high"}, "score must be a number"),
+                ({"score": float("nan")}, "score must be finite"),
+                ({"score": float("-inf")}, "score must be finite"),
+                ({"score": 10**400}, "score must be finite"),
+                ({"feedback": ["not", "valid"]}, "feedback must be a string or an object"),
+                ({"feedback": 42}, "feedback must be a string or an object"),
+                ({"metadata": {"training": {"eligible": False}}}, "eligible"),
+                ({"metadata": "invalid"}, "metadata must be an object"),
             ):
-                response = await client.post(
-                    "/reef/report", data=body, headers={**HEADERS, "Content-Type": "application/json"}
-                )
-                assert response.status == 400
-                assert message in await response.text()
+                response = await client.post("/reef/report", json=body, headers=HEADERS)
+                assert response.status == 400, body
+                assert message in (await response.json())["error"]["message"]
+            # A finite JSON literal can overflow when decoded as a float.
+            overflow = await client.post(
+                "/reef/report", data=b'{"score": 1e999}', headers={**HEADERS, "Content-Type": "application/json"}
+            )
+            assert overflow.status == 400 and "score must be finite" in await overflow.text()
             scenario = dispatcher.lifecycle.registry.get_or_create(HEADERS["x-reef-scenario"])
             assert scenario.records.count(scenario.name) == 0
 

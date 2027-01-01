@@ -161,18 +161,19 @@ def test_the_spindle_facts_of_a_config_answer_as_the_component_of_the_same_confi
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_facts_check_their_values() -> None:
-    with pytest.raises(ValueError, match="lora_rank must be a positive int"):
-        TinkerFacts(MODEL, None, 0, DEFAULTS)
+    for invalid in (-1, 0, True):
+        with pytest.raises(ValueError, match="lora_rank must be a positive int"):
+            TinkerFacts(MODEL, None, invalid, DEFAULTS)
+        with pytest.raises(ValueError, match="batch_size must be a positive int"):
+            TinkerJobDefaults(invalid, 1e-4, 0.0)
     with pytest.raises(ValueError, match="model must be a non-empty string"):
         TinkerFacts("", None, 8, DEFAULTS)
     with pytest.raises(ValueError, match="is not the repo of the base"):
         SpindleFullFacts("other/model", SPINDLE, HuggingFaceRevision.parse(BASE), DEFAULTS)
     with pytest.raises(TypeError, match="defaults must be a TinkerJobDefaults"):
         TinkerFacts(MODEL, None, 8, None)
-    with pytest.raises(ValueError, match="batch_size must be a positive int"):
-        TinkerJobDefaults(0, 1e-4, 0.0)
     with pytest.raises(ValueError, match="learning_rate must be positive"):
         TinkerJobDefaults(1, 0.0, 0.0)
 

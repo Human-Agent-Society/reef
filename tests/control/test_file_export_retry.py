@@ -14,11 +14,12 @@ import tarfile
 import textwrap
 import time
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 
 from reef.control.data_access import DataAccess
+from reef.control.operations import data_transfer
 from reef.control.operations.data_transfer import (
     EXPORT_HEADER,
     ArchiveWriters,
@@ -75,6 +76,7 @@ def leftover_temp_files(directory: Path) -> list[Path]:
     return [entry for entry in directory.iterdir() if entry.name.endswith(".tmp")]
 
 
+@pytest.mark.integration
 def test_file_export_retries_after_mid_write_enospc_without_leaving_partial_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -85,47 +87,22 @@ def test_file_export_retries_after_mid_write_enospc_without_leaving_partial_targ
     target = out_dir / "export.tar.gz"
     transfer_id = str(start_transfer(data, "acme", "exports", {"uri": target.as_uri()})["id"])
 
-    real_fdopen = os.fdopen
-    failures: list[int] = []
+    def run_out_of_space(source: IO[bytes], destination: IO[bytes]) -> None:
+        destination.write(source.read(100))
+        destination.flush()
+        assert os.fstat(destination.fileno()).st_size == 100
+        raise OSError(errno.ENOSPC, "No space left on device")
 
-    class FullDiskFile:
-        """Wraps a staging file to fail the first write with ``ENOSPC`` after writing partial bytes."""
-
-        def __init__(self, wrapped: Any) -> None:
-            self.wrapped = wrapped
-
-        def __enter__(self) -> FullDiskFile:
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            self.wrapped.close()
-
-        def write(self, chunk: bytes) -> int:
-            self.wrapped.write(chunk[:100])
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-        def flush(self) -> None:
-            self.wrapped.flush()
-
-        def fileno(self) -> int:
-            return self.wrapped.fileno()
-
-    def fail_once(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        if mode == "wb" and not failures:
-            fd_stat = os.fstat(fd)
-            if any(os.path.samestat(fd_stat, entry.stat()) for entry in out_dir.iterdir()):
-                failures.append(1)
-                return FullDiskFile(real_fdopen(fd, mode, *args, **kwargs))
-        return real_fdopen(fd, mode, *args, **kwargs)
-
-    monkeypatch.setattr(os, "fdopen", fail_once)
-    failing_worker = DataWorker(data.queue, [DataExport(data, ArchiveWriters())], worker_id="failing-worker", slots=1)
-    assert failing_worker.run_once()
-    assert failures == [1]
+    # With one slot, run_once returns only after the worker reports this attempt.
+    with monkeypatch.context() as patch:
+        patch.setattr(data_transfer, "copy_and_sync", run_out_of_space)
+        worker = DataWorker(data.queue, [DataExport(data, ArchiveWriters())], worker_id="failing-worker", slots=1)
+        assert worker.run_once()
+    failed = transfer_status(data, "acme", "exports", transfer_id)
+    assert failed["state"] == "queued" and "No space left on device" in str(failed["error"]), failed
     assert not target.exists()
     assert leftover_temp_files(out_dir) == []
 
-    monkeypatch.setattr(os, "fdopen", real_fdopen)
     status = wait_for_transfer(data, transfer_id)
     assert status["state"] == "finished", status
     assert status["result"]["items"] == 1
@@ -137,6 +114,7 @@ def test_file_export_retries_after_mid_write_enospc_without_leaving_partial_targ
         assert json.loads(tar.extractfile(manifest[0]["path"]).read()) == TRAJECTORY
 
 
+@pytest.mark.integration
 def test_file_export_retries_idempotently_after_worker_killed_post_write_across_clock_tick(tmp_path: Path) -> None:
     data = opened_data(tmp_path)
     task_dir = tmp_path / "task-a"
@@ -187,14 +165,16 @@ def test_file_export_retries_idempotently_after_worker_killed_post_write_across_
     assert killed.returncode == -signal.SIGKILL
     assert target.is_file() and target.stat().st_size > 0
     original_inode = target.stat().st_ino
+    original_bytes = target.read_bytes()
     assert leftover_temp_files(out_dir) == []
 
     # Advance past both the 1 s lease and the wall-clock second so gzip writes a different mtime header on retry.
     time.sleep(1.15)
     status = wait_for_transfer(data, transfer_id)
     assert status["state"] == "finished", status
-    assert status["result"]["items"] == 2
+    assert status["result"] == {"items": 2, "bytes": len(original_bytes)}
     assert target.stat().st_ino == original_inode
+    assert target.read_bytes() == original_bytes
     assert leftover_temp_files(out_dir) == []
     with tarfile.open(target, "r:gz") as tar:
         assert tar.pax_headers.get(EXPORT_HEADER) == transfer_id
@@ -523,8 +503,6 @@ def test_export_archive_info_counts_large_crlf_and_chunk_boundary_manifests(tmp_
 def test_retained_export_fsyncs_target_before_dir_and_propagates_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hard_links_supported: bool
 ) -> None:
-    import reef.control.operations.data_transfer as data_transfer
-
     writer = FileWriter()
     out_dir = tmp_path / "out"
     out_dir.mkdir()
@@ -584,8 +562,6 @@ def test_retained_export_fsyncs_target_before_dir_and_propagates_errors(
 
 
 def test_fallback_keeps_complete_target_when_fsync_dir_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import reef.control.operations.data_transfer as data_transfer
-
     writer = FileWriter()
     out_dir = tmp_path / "out"
     out_dir.mkdir()
@@ -736,8 +712,6 @@ def test_flock_enolck_falls_back_in_open_and_cleanup(tmp_path: Path, monkeypatch
 def test_locked_staging_file_is_read_via_fd_without_reopening_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import reef.control.operations.data_transfer as data_transfer
-
     writer = FileWriter()
     out_dir = tmp_path / "out"
     out_dir.mkdir()
@@ -786,8 +760,6 @@ def test_locked_staging_file_is_read_via_fd_without_reopening_path(
 
 @pytest.mark.parametrize("foreign_case", ["export_b", "empty", "raw_bytes", "hard_linked_export_b"])
 def test_foreign_files_at_staging_path_are_preserved(tmp_path: Path, foreign_case: str) -> None:
-    import reef.control.operations.data_transfer as data_transfer
-
     writer = FileWriter()
     out_dir = tmp_path / "out"
     out_dir.mkdir()

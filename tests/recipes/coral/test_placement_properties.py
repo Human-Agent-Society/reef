@@ -13,7 +13,7 @@ from reef.deploy.orchestrator import resolve_deployment_config
 
 
 # Fixes: 9b032268f
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(st.integers(1, 4), st.integers(1, 4))
 def test_coral_leaves_gpu_placement_to_the_managed_ray_runtime(actor_pairs, engines):
@@ -35,3 +35,11 @@ def test_coral_leaves_gpu_placement_to_the_managed_ray_runtime(actor_pairs, engi
         assert service.ray_address is None
         assert service.inference_num_gpus == engines
         assert service.training_backend_options["actor-num-gpus-per-node"] == actors
+        assert service.training_backend_options["num-gpus-per-node"] == actors + engines
+        # An existing Ray runtime supplies the same placement without changing the GPU split.
+        raw["training"]["ray-address"] = "ray://127.0.0.1:10001"
+        external, _ = resolve_deployment_config(raw, None, path)
+        connected = service_config_from_mapping(external)
+        assert connected.ray_address == "ray://127.0.0.1:10001"
+        assert connected.inference_num_gpus == engines
+        assert connected.training_backend_options["actor-num-gpus-per-node"] == actors

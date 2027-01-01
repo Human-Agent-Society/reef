@@ -351,12 +351,25 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_limits_must_be_positive() -> None:
-    with pytest.raises(ValueError, match=r"reef\.max-loaded-scenarios"):
-        ScenarioLimits(max_loaded_scenarios=0)
-    with pytest.raises(ValueError, match=r"reef\.max-scenarios"):
-        ScenarioLimits(max_scenarios=0)
+@pytest.mark.property
+def test_admission_limits_apply_at_capacity_and_evict_the_oldest_first() -> None:
+    for limit in (-1, 0):
+        with pytest.raises(ValueError, match=r"reef\.max-loaded-scenarios"):
+            ScenarioLimits(max_loaded_scenarios=limit)
+        with pytest.raises(ValueError, match=r"reef\.max-scenarios"):
+            ScenarioLimits(max_scenarios=limit)
+    for limit in range(1, 6):
+        policy = ScenarioLimits(max_loaded_scenarios=limit, max_scenarios=limit)
+        for count in range(7):
+            if count < limit:
+                policy.check_creation("new", registered_count=count)
+            else:
+                with pytest.raises(ScenarioLimitReachedError):
+                    policy.check_creation("new", registered_count=count)
+            loaded = tuple(LoadedScenario(str(i), i) for i in reversed(range(count)))
+            admission = policy.admit_load("new", loaded=loaded)
+            assert admission.unload_count == max(0, count + 1 - limit)
+            assert admission.candidates == (tuple(map(str, range(count))) if count >= limit else ())
 
 
 @pytest.mark.unit

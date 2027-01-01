@@ -486,7 +486,7 @@ class PolicyStateStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.cache_lock = threading.Lock()
-        self.cached_stamp: tuple[int, int, int] | None = None
+        self.cached_stamp: tuple[int, int, int, int] | None = None
         self.cached_state: PolicyState | None = None
 
     def load(self) -> PolicyState:
@@ -497,10 +497,14 @@ class PolicyStateStore:
                 self.cached_stamp = None
                 self.cached_state = None
             return PolicyState()
-        stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        stamp = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
         with self.cache_lock:
             if self.cached_stamp == stamp and self.cached_state is not None:
                 return self.cached_state
+            # A malformed replacement must retire the old state too. On a coarse clock a
+            # later write can otherwise reuse its timestamp, length and inode.
+            self.cached_stamp = None
+            self.cached_state = None
         state = PolicyState.from_json(json.loads(self.path.read_text(encoding="utf-8")))
         with self.cache_lock:
             self.cached_stamp = stamp

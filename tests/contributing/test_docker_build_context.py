@@ -85,41 +85,28 @@ def in_context(patterns: Sequence[Pattern], path: str) -> bool:
 CONTEXT = compile_dockerignore((REPO_ROOT / ".dockerignore").read_text(encoding="utf-8"))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "path",
-    [
-        ".reef/run/runtime.yaml",
-        ".reef/agent-record/records.sqlite3",
-        "recipes/basic/examples/arithmetic/.reef/run/runtime.yaml",
-        ".env",
-        "tutorials/first-run/.env",
-        "recipes/basic/examples/arithmetic/work/checkpoint.bin",
-        "recipes/basic/examples/arithmetic/work-20260101/log.txt",
-        "recipes/beta/coral/examples/work/trace.json",
-    ],
-)
-def test_run_state_and_credentials_stay_out_of_the_context(path: str) -> None:
-    assert not in_context(CONTEXT, path)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "path",
-    [
+@pytest.mark.property
+def test_the_build_keeps_source_and_excludes_runtime_files_at_any_depth() -> None:
+    for root in ("", "tutorials/first-run/", "recipes/basic/examples/arithmetic/", "a/b/c/d/e/"):
+        for state in (".env", ".reef/run/runtime.yaml", ".reef/agent-record/records.sqlite3"):
+            assert not in_context(CONTEXT, root + state), (root, state)
+        for source in (".env.example", ".reef-example/settings.yaml", "README.md"):
+            assert in_context(CONTEXT, root + source), (root, source)
+    for root in ("examples/x", "recipes/basic", "recipes/basic/examples/arithmetic", "recipes/beta/coral/examples"):
+        for suffix in ("", "-20260101", "-local"):
+            for file in ("log.txt", "checkpoint.bin", "trace.json"):
+                assert not in_context(CONTEXT, f"{root}/work{suffix}/{file}")
+        assert in_context(CONTEXT, f"{root}/worker/src.py")
+    for path in (
         "docker/Dockerfile.reef",
         "reef/core/values.py",
         "pyproject.toml",
         "recipes/basic/README.md",
-        # The harness goldens hold empty .env files that the harness tests compare against.
         "tests/harness/data/harness_goldens/dsh/dsh/.env",
         "tests/harness/data/harness_goldens/hermes/hermes/.env",
-        # A directory named work in the package is source code, not recipe state.
         "reef/core/work/catalog.py",
-    ],
-)
-def test_the_source_stays_in_the_context(path: str) -> None:
-    assert in_context(CONTEXT, path)
+    ):
+        assert in_context(CONTEXT, path), path
 
 
 @pytest.mark.unit
@@ -127,11 +114,17 @@ def test_the_repository_copies_its_whole_context() -> None:
     assert "COPY . ." in (REPO_ROOT / "docker/Dockerfile.reef").read_text(encoding="utf-8")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_pattern_reaches_other_directories_only_with_two_stars() -> None:
-    assert not in_context(compile_dockerignore(".env"), ".env")
-    assert in_context(compile_dockerignore(".env"), "tutorials/first-run/.env")
-    assert not in_context(compile_dockerignore("**/.env"), "tutorials/first-run/.env")
+    for name in (".env", "run.log"):
+        anchored = compile_dockerignore(name)
+        recursive = compile_dockerignore(f"**/{name}")
+        for depth in range(5):
+            path = "level/" * depth + name
+            assert in_context(anchored, path) == (depth > 0)
+            if depth:
+                assert not in_context(recursive, path)
+            assert in_context(recursive, path + ".sample")
 
 
 @pytest.mark.unit

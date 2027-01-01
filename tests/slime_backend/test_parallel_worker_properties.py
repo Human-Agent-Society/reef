@@ -176,9 +176,12 @@ def test_virtual_stage_rekeying_uses_backup_tensor_identity_and_respects_local_n
             "slime.backends.megatron_utils.update_weight.common",
             SimpleNamespace(named_params_and_buffers=enumerate_global),
         )
-        result = rekey_backup_to_vp_stages(Namespace(), model, backup)
-        assert result.keys() == expected.keys()
-        assert all(result[key] is tensor for key, tensor in expected.items())
+        # A caller can include unrelated local keys in either insertion order.
+        backup["vp_stages.0.extra"] = expected["vp_stages.0.extra"] = torch.ones(1)
+        for source in (backup, dict(reversed(backup.items()))):
+            result = rekey_backup_to_vp_stages(Namespace(), model, source)
+            assert result.keys() == expected.keys()
+            assert all(result[key] is tensor for key, tensor in expected.items())
         key, live = global_weights[0]
         global_weights[0] = (key, live.detach().clone())
         with pytest.raises(RuntimeError, match="different tensors"):
@@ -225,6 +228,10 @@ def test_rank_merge_includes_last_pipeline_stage_and_prefers_the_first_reporter(
         for name, value in rank.items():
             merged.setdefault(name, value)
     assert merge_rank_metrics(ranks) == merged
+    # Intermediate pipeline stages can pre-reduce independent subgroups without changing precedence.
+    for boundary in range(1, len(ranks)):
+        groups = [merge_rank_metrics(ranks[:boundary]), merge_rank_metrics(ranks[boundary:])]
+        assert merge_rank_metrics(groups) == merged
 
 
 # Fixes: c6595dae6

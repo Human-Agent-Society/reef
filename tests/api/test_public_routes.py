@@ -179,7 +179,7 @@ def test_the_target_comes_from_the_path_or_the_scenario_header() -> None:
         hold.target({"owner": "team"}, {}, {})
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("method", "path", "fields", "message"),
     [
@@ -201,17 +201,32 @@ def test_a_public_route_refuses_access_values_that_do_not_hold_together(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         PublicRoute(method, path, **fields)
+    # The same bad combination must fail when a route also carries a path matcher.
+    patterned = path.replace("{scenario}", "{scenario:[a-z]+}") + "/{id:[0-9]+}"
+    with pytest.raises(ValueError, match=message):
+        PublicRoute(method, patterned, **fields)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("fields", [{"scenario": ""}, {"owner": ""}, {"scenario": 1}])
-def test_a_route_target_names_a_scenario_and_an_owner_or_none(fields: dict) -> None:
-    with pytest.raises(ValueError):
-        RouteTarget(**{"scenario": None, "owner": None, **fields})
+@pytest.mark.property
+def test_a_route_target_names_a_scenario_and_an_owner_or_none() -> None:
+    from itertools import product
+
+    valid = (None, "a", "team")
+    values = (*valid, "", False, 1)
+    for scenario, owner in product(values, repeat=2):
+        if scenario in valid and owner in valid:
+            target = RouteTarget(scenario, owner)
+            assert (target.scenario, target.owner) == (scenario, owner)
+        else:
+            with pytest.raises(ValueError):
+                RouteTarget(scenario, owner)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_add_public_route_registers_head_only_when_enabled() -> None:
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+
     app = web.Application()
 
     async def ok(request: web.Request) -> web.Response:
@@ -228,6 +243,19 @@ def test_add_public_route_registers_head_only_when_enabled() -> None:
     assert app[REGISTERED_ROUTES][without_head.resource] == {
         "GET": ROUTES["scenario_files.get_files"],
     }
+
+    async def request() -> None:
+        async with TestClient(TestServer(app)) as client:
+            for path, head_status in (
+                ("/reef/namespaces/team/data/abc/archive", 200),
+                ("/reef/scenarios/math/artifacts/abc/files", 405),
+            ):
+                response = await client.get(path)
+                assert response.status == 200 and await response.text() == "ok"
+                head = await client.head(path)
+                assert head.status == head_status and await head.read() == b""
+
+    asyncio.run(request())
 
 
 @pytest.mark.unit

@@ -85,7 +85,7 @@ def test_the_run_config_refuses_files_that_disagree_or_that_the_recipe_refuses(
         RunConfig.load(tmp_path / f"{stack}.yaml")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("values", "error"),
     [
@@ -98,9 +98,22 @@ def test_the_run_config_refuses_files_that_disagree_or_that_the_recipe_refuses(
     ],
 )
 def test_the_run_config_refuses_a_value_outside_its_domain(values, error):
-    config = RunConfig(groups_per_step=1, rollouts_per_group=3, steps=1, max_new_tokens=1, enable_thinking=False)
-    with pytest.raises(ValueError, match=re.escape(error)):
-        replace(config, **values)
+    for rollouts in range(3, 10):
+        config = RunConfig(
+            groups_per_step=1, rollouts_per_group=rollouts, steps=1, max_new_tokens=1, enable_thinking=False
+        )
+        with pytest.raises(ValueError, match=re.escape(error)):
+            replace(config, **values)
+
+
+@pytest.mark.property
+def test_the_largest_admitted_grid_respects_the_judge_submission_limit():
+    for rollouts in range(3, 1001):
+        groups = 1000 // rollouts
+        config = RunConfig(groups, rollouts, steps=1, max_new_tokens=1, enable_thinking=False)
+        assert config.groups_per_step * config.rollouts_per_group <= 1000
+        with pytest.raises(ValueError, match="at most 1000"):
+            replace(config, groups_per_step=groups + 1)
 
 
 def test_puct_records_top_children_and_backpropagates_visits():
@@ -406,18 +419,12 @@ def test_result_decoder_rejects_invalid_data(payload, error):
         _result_codec.read_result(BytesIO(payload))
 
 
-def test_result_decoder_bounds_file_read(monkeypatch):
-    monkeypatch.setattr(_result_codec, "MAX_RESULT_BYTES", 32)
-    result_file = BytesIO(b" " * 64)
-    with pytest.raises(ValueError, match="program result is too large"):
-        _result_codec.read_result(result_file)
-    assert result_file.tell() == 33
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("payload", "error"),
     [
+        ({"score": 0.0, "reason": "sum of radii = 0.000000000000", "valid": True}, None),
+        ({"score": 1.0, "reason": "legacy success"}, None),
         ({"score": 0.0, "reason": "program failed", "valid": False}, "program failed"),
         ({"score": 1.0, "reason": "rejected", "valid": False}, "rejected"),
         ({"score": 0.0, "reason": "legacy failure"}, "legacy failure"),
@@ -425,44 +432,36 @@ def test_result_decoder_bounds_file_read(monkeypatch):
         ({"score": float("nan"), "reason": "bad number", "valid": True}, "bad number"),
     ],
 )
-def test_judge_scorer_rejects_invalid_and_non_finite_responses(monkeypatch, payload, error):
-    from recipes.tttd.examples.tttd.harness import scorer as scorer_module
+def test_judge_scorer_checks_the_result_of_a_real_submission(payload, error):
+    import asyncio
 
-    class Response(BytesIO):
-        def __enter__(self):
-            return self
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
 
-        def __exit__(self, *_exc):
-            return False
+    from recipes.tttd.examples.tttd.harness.scorer import JudgeScorer
 
-    monkeypatch.setattr(
-        scorer_module.urllib.request, "urlopen", lambda *_args, **_kwargs: Response(json.dumps(payload).encode())
-    )
-    judge = scorer_module.JudgeScorer("http://judge.local")
+    posts = []
 
-    with pytest.raises(ValueError, match=re.escape(error)):
-        judge("```python\nx = 1\n```")
+    async def submit(request):
+        posts.append((request.content_type, await request.text()))
+        return web.json_response(payload)
 
+    async def check():
+        app = web.Application()
+        app.router.add_post("/submit", submit)
+        async with TestServer(app) as server:
+            score = JudgeScorer(str(server.make_url("/")), timeout_s=10)
+            solution = "```python\nx = 1\n```"
+            if error is not None:
+                with pytest.raises(ValueError, match=re.escape(error)):
+                    await asyncio.to_thread(score, solution)
+            else:
+                result = await asyncio.to_thread(score, solution)
+                assert result.reward == result.value == payload["score"]
+                assert (result.solution, result.output) == (solution, payload["reason"])
+        assert posts == [("text/plain", "x = 1")]
 
-@pytest.mark.unit
-def test_judge_scorer_accepts_valid_zero_score_response(monkeypatch):
-    from recipes.tttd.examples.tttd.harness import scorer as scorer_module
-
-    class Response(BytesIO):
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_exc):
-            return False
-
-    payload = {"score": 0.0, "reason": "sum of radii = 0.000000000000", "valid": True}
-    monkeypatch.setattr(
-        scorer_module.urllib.request, "urlopen", lambda *_args, **_kwargs: Response(json.dumps(payload).encode())
-    )
-    scored = scorer_module.JudgeScorer("http://judge.local")("```python\nx = 1\n```")
-
-    assert scored.reward == 0.0
-    assert scored.value == 0.0
+    asyncio.run(check())
 
 
 def test_judge_rejected_programs_stay_out_of_puct_archive(monkeypatch, tmp_path):

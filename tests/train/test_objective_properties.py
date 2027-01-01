@@ -72,13 +72,21 @@ def test_representable_training_numbers_keep_their_input_contracts(numerator, de
 @given(st.lists(st.integers(-15, 15), min_size=3, max_size=10, unique=True), st.integers(0, 1020))
 @example([0, 1, -1], 1020)
 @example([15, 0, -15], 1020)
+@example([1, 0, 0], 48)
+@example([0, -1, -1], 60)
+@example([1, 0, -1], 66)
+@example([0, 1, -1, 0, 1], 256)
+@example([1, 0, -1], 1023)
+@example([0, 1, -1, 0, 1], 1023)
 def test_reward_units_preserve_the_adaptive_entropic_solution(rewards, power):
-    """Distinct integers guarantee a reachable KL target. Scale exactly, up to near the binary64 limit."""
+    """The KL target is reachable when fewer than half the rewards tie for the maximum."""
     reference, beta = adaptive_entropic_advantages(rewards)
     scaled, adjusted = adaptive_entropic_advantages([math.ldexp(r, power) for r in rewards])
     assert scaled == pytest.approx(reference, rel=1e-10, abs=1e-12)
-    assert math.ldexp(adjusted, power) == pytest.approx(beta, rel=1e-10, abs=0)
-    mass = [math.exp(beta * (r - max(rewards))) for r in rewards]
+    # Recover the scaled solution in the original units. Subtracting the scaled extremes can overflow.
+    recovered = math.ldexp(adjusted, power)
+    assert recovered == pytest.approx(beta, rel=1e-10, abs=0)
+    mass = [math.exp(recovered * (r - max(rewards))) for r in rewards]
     probabilities = [p / math.fsum(mass) for p in mass]
     kl = math.fsum(p * math.log(len(rewards) * p) for p in probabilities if p)
     assert kl == pytest.approx(math.log(2), abs=1e-12)

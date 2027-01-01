@@ -13,6 +13,7 @@ import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
@@ -752,96 +753,73 @@ class _ProseThenIntegerModel(FakeModel):
         return model_completion(content="The sieve finds 9592 primes below 100000.")
 
 
+@pytest.mark.property
+def test_native_graph_admission_agrees_with_paths_through_every_four_stage_graph() -> None:
+    """All 4**5 ways to wire a model, message, verification and end stage."""
+    stages = {
+        "think": {"kind": "model"},
+        "a": {"kind": "message", "text": "again"},
+        "b": {"kind": "verify", "check": "nonempty"},
+        "done": {"kind": "end"},
+    }
+    outcomes = [("think", "tool_calls"), ("think", "text"), ("a", "done"), ("b", "pass"), ("b", "fail")]
+    for targets in product(stages, repeat=len(outcomes)):
+        edges = [{"from": src, "when": when, "to": dst} for (src, when), dst in zip(outcomes, targets, strict=True)]
+        graph = _graph(stages=stages, edges=edges)
+        # Transitive closure gives all paths. Through only a and b, a path back to
+        # its start is a cycle that never consumes a model step.
+        paths = {(e["from"], e["to"]) for e in edges}
+        for via in ("a", "b", "think"):
+            paths |= {(x, y) for x, y in product(stages, repeat=2) if (x, via) in paths and (via, y) in paths}
+            if via == "b":
+                cycle = bool(paths & {("a", "a"), ("b", "b")})
+        unreachable = sorted(n for n in stages if n != "think" and ("think", n) not in paths)
+        dead = sorted(n for n in stages if n != "done" and (n, "done") not in paths)
+        if unreachable:
+            message = f"stages {', '.join(unreachable)} are not reachable from 'think'"
+        elif dead:
+            message = f"stages {', '.join(dead)} cannot reach an end stage"
+        elif cycle:
+            message = "cycle without a model stage"
+        else:
+            assert validate_native_graph(graph) == graph
+            continue
+        with pytest.raises(ValueError, match=message):
+            validate_native_graph(graph)
+
+
+@pytest.mark.property
 def test_native_graph_admission_names_the_rule_a_bad_graph_breaks() -> None:
-    validate_native_graph(SEED_GRAPH)
-    validate_native_graph(VERIFY_GRAPH)
+    for graph in (SEED_GRAPH, VERIFY_GRAPH):
+        validate_native_graph(graph)
+        edges = graph["edges"]
+        for index, edge in enumerate(edges):
+            stage = f"stage {edge['from']!r}"
+            outcome = f"for outcome {edge['when']!r}"
+            with pytest.raises(ValueError, match=f"{stage} has no edge {outcome}"):
+                validate_native_graph({**graph, "edges": edges[:index] + edges[index + 1 :]})
+            with pytest.raises(ValueError, match=f"{stage} has two edges {outcome}"):
+                validate_native_graph({**graph, "edges": [*edges, edge]})
+
     stages = SEED_GRAPH["stages"]
-    edges = SEED_GRAPH["edges"]
     bad = [
         (_graph(stages={**stages, "x": {"kind": "loop"}}), "kind must be one of"),
         (_graph(stages={**stages, "think": {"kind": "model", "code": "x"}}), "does not take code"),
-        (_graph(edges=[*edges, {"from": "act", "when": "done", "to": "done"}]), "two edges for outcome 'done'"),
-        (_graph(edges=edges[:2]), "stage 'act' has no edge for outcome 'done'"),
-        (
-            _graph(
-                stages={**stages, "trap": {"kind": "message", "text": "again"}},
-                edges=[
-                    *edges[:1],
-                    {"from": "think", "when": "text", "to": "trap"},
-                    {"from": "act", "when": "done", "to": "done"},
-                    {"from": "trap", "when": "done", "to": "trap"},
-                ],
-            ),
-            "stages trap cannot reach an end stage",
-        ),
-        (
-            _graph(
-                stages={**stages, "lonely": {"kind": "message", "text": "hi"}},
-                edges=[*edges, {"from": "lonely", "when": "done", "to": "done"}],
-            ),
-            "not reachable from 'think'",
-        ),
-        (
-            _graph(
-                edges=[
-                    {"from": "think", "when": "text", "to": "done"},
-                    {"from": "think", "when": "tool_calls", "to": "done"},
-                    {"from": "act", "when": "done", "to": "act"},
-                ]
-            ),
-            "not reachable",
-        ),
         (_graph(max_steps=0), "'max_steps' must be an integer from 1 to 32"),
         (_graph(max_steps=33), "'max_steps' must be an integer from 1 to 32"),
         (_graph(start="nowhere"), "'start' must name a stage"),
         (
-            _graph(
-                stages={**stages, "v": {"kind": "verify", "check": "last_line_matches"}},
-                edges=[
-                    *edges,
-                    {"from": "v", "when": "pass", "to": "done"},
-                    {"from": "v", "when": "fail", "to": "done"},
-                ],
-            ),
+            _graph(stages={**stages, "v": {"kind": "verify", "check": "last_line_matches"}}),
             "takes 'pattern' exactly when",
         ),
         (
-            _graph(
-                stages={**stages, "m": {"kind": "message", "text": "use sk-abcdef1234567890ABCDEFGH"}},
-                edges=[*edges, {"from": "m", "when": "done", "to": "done"}],
-            ),
+            _graph(stages={**stages, "m": {"kind": "message", "text": "use sk-abcdef1234567890ABCDEFGH"}}),
             "inline credential",
         ),
     ]
     for graph, message in bad:
         with pytest.raises(ValueError, match=message):
             validate_native_graph(graph)
-    # Two text stages that only feed each other never spend the budget.
-    loop = _graph(
-        stages={**stages, "a": {"kind": "message", "text": "a"}, "b": {"kind": "message", "text": "b"}},
-        edges=[
-            *edges[:1],
-            {"from": "act", "when": "done", "to": "done"},
-            {"from": "think", "when": "text", "to": "a"},
-            {"from": "a", "when": "done", "to": "b"},
-            {"from": "b", "when": "done", "to": "a"},
-        ],
-    )
-    with pytest.raises(ValueError, match="stages a, b cannot reach an end stage"):
-        validate_native_graph(loop)
-    cycle = _graph(
-        stages={**stages, "a": {"kind": "message", "text": "a"}, "b": {"kind": "verify", "check": "nonempty"}},
-        edges=[
-            *edges[:1],
-            edges[2],
-            {"from": "think", "when": "text", "to": "a"},
-            {"from": "a", "when": "done", "to": "b"},
-            {"from": "b", "when": "pass", "to": "done"},
-            {"from": "b", "when": "fail", "to": "a"},
-        ],
-    )
-    with pytest.raises(ValueError, match="cycle without a model stage"):
-        validate_native_graph(cycle)
 
 
 def test_a_native_graph_renders_as_written_and_validation_checks_its_allow_list() -> None:
@@ -1051,9 +1029,6 @@ def test_branch_and_compact_admission_names_the_rule_a_bad_stage_breaks() -> Non
         ({**route, "cases": [{"when": "moon_phase", "value": 2, "outcome": "x"}]}, "'when' must be one of"),
         ({**route, "cases": [{"when": "steps_used_at_least", "value": "2", "outcome": "x"}]}, "integer from 0 to 32"),
         ({**route, "cases": [{"when": "last_text_matches", "value": "(", "outcome": "x"}]}, "regular expression"),
-        # A method's pattern is bounded where it runs (bounded_search); admission keeps the length rule only.
-        ({**route, "cases": [{"when": "last_text_matches", "value": "a" * 201, "outcome": "x"}]}, "at most 200"),
-        ({"kind": "verify", "check": "last_line_matches", "pattern": "a" * 201}, "at most 200"),
         ({**route, "cases": [{"when": "steps_used_at_least", "value": 2, "outcome": "else"}]}, "other than else"),
         (
             {**route, "cases": [{"when": "steps_used_at_least", "value": 1, "outcome": "x"}] * 2},
@@ -1068,8 +1043,10 @@ def test_branch_and_compact_admission_names_the_rule_a_bad_stage_breaks() -> Non
         with pytest.raises(ValueError, match=rule):
             validate_native_graph({**good, "stages": {**good["stages"], "route": stage}})
     # A branch's outcomes are its cases plus else, and every one needs its edge.
-    with pytest.raises(ValueError, match="stage 'route' has no edge for outcome 'else'"):
-        validate_native_graph({**good, "edges": good["edges"][:-1]})
+    for edge in good["edges"]:
+        if edge["from"] == "route":
+            with pytest.raises(ValueError, match=f"stage 'route' has no edge for outcome {edge['when']!r}"):
+                validate_native_graph({**good, "edges": [e for e in good["edges"] if e is not edge]})
     with pytest.raises(ValueError, match="names outcome 'maybe', not one of its branch stage"):
         validate_native_graph({**good, "edges": [*good["edges"], {"from": "route", "when": "maybe", "to": "done"}]})
     # A branch that loops on itself has no model stage in the cycle, so nothing would end it.

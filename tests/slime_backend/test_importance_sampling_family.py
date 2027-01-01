@@ -40,35 +40,46 @@ def batch(torch, **overrides):
     return values
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_loss_truncates_the_ratio_at_tis_clip_on_reefs_advantages(slime_loss) -> None:
     torch = slime_loss
     from reef.train.slime_backend.objectives.importance_sampling.objective import importance_sampling_loss
 
-    # p / q is 1 at the first token and 4 at the second, which --tis-clip 2 truncates to 2.
-    logits = torch.tensor([0.0, math.log(4.0)], requires_grad=True)
-    loss, metrics = importance_sampling_loss(SimpleNamespace(tis_clip=2.0), batch(torch), logits, torch.mean)
+    # Check both sides of the cap as well as equality. A detached ratio contributes no extra gradient.
+    for exponent in range(-3, 4):
+        ratio = 2.0**exponent
+        logits = torch.tensor([0.0, math.log(ratio)], requires_grad=True)
+        loss, metrics = importance_sampling_loss(SimpleNamespace(tis_clip=2.0), batch(torch), logits, torch.mean)
+        weight = min(ratio, 2.0)
+        assert loss.item() == pytest.approx(1.5 * weight * math.log(ratio))
+        assert metrics["importance_ratio"].item() == pytest.approx((1 + ratio) / 2)
+        assert metrics["truncated_fraction"].item() == (0.5 if ratio > 2 else 0)
+        loss.backward()
+        assert logits.grad.tolist() == pytest.approx([-1.0, 1.5 * weight])
 
-    # The mean of -A * min(r, 2) * log p: (0 + 3 * 2 * log 4) / 2.
-    assert loss.item() == pytest.approx(3 * math.log(4.0))
-    assert metrics["importance_ratio"].item() == pytest.approx(2.5)
-    assert metrics["truncated_fraction"].item() == pytest.approx(0.5)
-    loss.backward()
-    # The gradient on log p is -A * sg[min(r, 2)], reduced by the mean.
-    assert logits.grad.tolist() == pytest.approx([-1.0, 3.0])
 
-
-@pytest.mark.unit
-def test_the_loss_trains_only_rows_with_the_samplers_log_probs(slime_loss) -> None:
-    torch = slime_loss
+@pytest.mark.property
+def test_the_loss_trains_only_rows_with_the_samplers_log_probs(slime_loss):
+    from itertools import product
     from reef.train.slime_backend.objectives.importance_sampling.objective import importance_sampling_loss
 
-    logits = torch.zeros(2, requires_grad=True)
-    for missing in ("rollout_log_probs", "advantages"):
-        with pytest.raises(ValueError, match="recorded rollout log-probs and Reef's advantages"):
-            importance_sampling_loss(
-                SimpleNamespace(tis_clip=2.0), batch(torch, **{missing: None}), logits, torch.mean
-            )
+    torch = slime_loss
+    for sampler, advantage in product((False, True), repeat=2):
+        logits = torch.zeros(2, requires_grad=True)
+        data = batch(torch)
+        if not sampler:
+            data["rollout_log_probs"] = None
+        if not advantage:
+            data["advantages"] = None
+        args = SimpleNamespace(tis_clip=2.0)
+        if sampler and advantage:
+            loss, _ = importance_sampling_loss(args, data, logits, torch.mean)
+            loss.backward()
+            assert logits.grad.tolist() == [-1.0, 1.5]
+        else:
+            with pytest.raises(ValueError, match="recorded rollout log-probs and Reef's advantages"):
+                importance_sampling_loss(args, data, logits, torch.mean)
+            assert logits.grad is None
 
 
 @pytest.mark.unit

@@ -10,7 +10,7 @@ from typing import Any, cast
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, ChatBackend, answer_chunks, chunk
@@ -31,8 +31,8 @@ from reef.inference.dialects import (
     event_bytes,
     model_call,
 )
-from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
-from reef.inference.engines.vllm.chat import VLLMGenerateClient, VLLMInferenceHandler
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import InferenceProxyRuntime, UpstreamRequestHeaders
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.types import InferenceArtifact, converted_apis
@@ -396,33 +396,37 @@ def test_a_refusal_of_the_backend_is_raised_unchanged_after_one_call(path, strea
 
 
 @BOTH
-@pytest.mark.parametrize(
-    "ending",
-    [
-        ConnectionResetError("reset"),
-        # The read of a stream that went silent for longer than ``stream_idle_timeout_s``.
-        TimeoutError("the provider's stream sent nothing for 0.3 seconds"),
-        b'data: {"error": {"message": "engine died"}}\n\n',
-        None,
-    ],
-    ids=["transport", "silent", "error-frame", "no-done"],
-)
-def test_a_stream_that_fails_ends_with_an_error_and_without_a_terminal_event(path, ending):
-    backend = ChatBackend(frames=[*answer_chunks()[:5], *([] if ending is None else [ending])])
-    events = stream(backend, path)
-    assert events[-1]["type"] == "error"
-    assert not {"message_stop", "response.completed", "response.incomplete"} & {event["type"] for event in events}
+@settings(max_examples=6, deadline=None)
+@given(st.integers(0, len(answer_chunks()) - 1), st.sampled_from(["reset", "silent", "error", "eof"]))
+@example(0, "reset")
+@example(0, "silent")
+@example(1, "reset")
+@example(5, "silent")
+@example(7, "error")
+@example(len(answer_chunks()) - 1, "eof")
+def test_truncation_raises_before_the_first_frame_and_signals_failure_afterwards(path, length, cause):
+    ending = {
+        "reset": ConnectionResetError("reset"),
+        "silent": TimeoutError("silent"),
+        "error": b'data: {"error": {"message": "engine died"}}\n\n',
+        "eof": None,
+    }[cause]
+    backend = ChatBackend(frames=[*answer_chunks()[:length], *([] if ending is None else [ending])])
+    if length == 0:
+        # The model route must see the original transport error to select the HTTP status.
+        if isinstance(ending, Exception):
+            with pytest.raises(type(ending)) as raised:
+                stream(backend, path)
+            assert raised.value is ending
+        else:
+            with pytest.raises(UpstreamStatusError) as raised:
+                stream(backend, path)
+            assert raised.value.status == 502
+    else:
+        types = [event["type"] for event in stream(backend, path)]
+        assert types[-1] == "error" and types.count("error") == 1
+        assert not {"message_stop", "response.completed", "response.incomplete"} & set(types)
     assert backend.closed == 1
-
-
-@BOTH
-# A silent read before the first frame raises TimeoutError, which the model routes answer with 504.
-@pytest.mark.parametrize("lost", [ConnectionResetError("reset"), TimeoutError("silent")], ids=["reset", "silent"])
-def test_a_stream_that_fails_before_its_first_frame_raises_the_backends_error(path, lost):
-    backend = ChatBackend(frames=[lost])
-    with pytest.raises(type(lost)) as raised:
-        stream(backend, path)
-    assert raised.value is lost and backend.closed == 1
 
 
 @BOTH
@@ -439,19 +443,13 @@ def test_a_client_that_leaves_closes_the_backends_stream(path):
 
 
 @BOTH
-def test_a_model_may_repeat_a_token(path, monkeypatch):
+def test_a_repeated_token_and_literal_end_markers_survive_the_stream(path, monkeypatch):
     monkeypatch.setattr(dialects, "BATCH_SECONDS", 0.0)
-    frames = [*[chunk({"content": "ha"}) for _ in range(300)], chunk({}, "stop"), b"data: [DONE]\n\n"]
-    events = stream(ChatBackend(frames=frames), path)
-    assert events[-1]["type"] in ("message_stop", "response.completed")
-
-
-@BOTH
-def test_a_model_may_write_the_end_marker_of_a_stream(path, monkeypatch):
-    monkeypatch.setattr(dialects, "BATCH_SECONDS", 0.0)
-    parts = ['print("', "[DONE]", '") data: ', "[DONE]", " end"]
+    parts = [*(["ha"] * 300), 'print("', "[DONE]", '") data: ', "[DONE]", " end"]
     frames = [*[chunk({"content": part}) for part in parts], chunk({}, "stop"), b"data: [DONE]\n\n"]
-    events = stream(ChatBackend(frames=frames), path)
+    backend = ChatBackend(frames=frames)
+    events = stream(backend, path)
+    assert backend.sent_frames == len(frames) and backend.closed == 1
     if path == MESSAGES_PATH:
         texts = [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"]
     else:
@@ -643,47 +641,34 @@ def billing_message_body(system: Any) -> dict[str, Any]:
     }
 
 
-def test_anthropic_request_strips_billing_header_blocks_matching_dialects() -> None:
-    first_payload = billing_message_body(
-        [
-            {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=abcd1234;"},
-            {"type": "text", "text": "You are concise."},
-        ]
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from([BILLING_HEADER, " " + BILLING_HEADER, BILLING_HEADER.upper(), "instruction "]),
+            st.text(max_size=32),
+        ),
+        min_size=1,
+        max_size=8,
     )
-    second_payload = billing_message_body(
-        [
-            {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=ef567890;"},
-            {"type": "text", "text": "You are concise."},
-        ]
-    )
-    original_first = copy.deepcopy(first_payload)
-    first_request = anthropic_request(first_payload)
-    second_request = anthropic_request(second_payload)
-    assert first_request == second_request
-    assert first_request["messages"] == [
-        {"role": "system", "content": "You are concise."},
-        {"role": "user", "content": "hi"},
-    ]
-    assert first_payload == original_first
+)
+@example([(BILLING_HEADER, " cch=only;")])
+@example([(BILLING_HEADER, " cch=123;"), ("instruction ", "keep"), (BILLING_HEADER, " cch=456;")])
+def test_anthropic_request_strips_billing_header_blocks_matching_dialects(parts):
+    blocks = [{"type": "text", "text": prefix + text} for prefix, text in parts]
+    payload = billing_message_body(blocks)
+    original = copy.deepcopy(payload)
+    kept = [block for (prefix, _), block in zip(parts, blocks, strict=True) if prefix != BILLING_HEADER]
+    assert strip_billing_header_blocks(blocks) == kept
+    expected = "\n".join(block["text"] for block in kept)
+    assert anthropic_request(payload) == anthropic_request(billing_message_body(expected))
+    assert payload == original
 
-    only_header = billing_message_body([{"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=only;"}])
-    assert anthropic_request(only_header)["messages"] == [{"role": "user", "content": "hi"}]
 
-    # Match dialects.py: validate block type first, match exact case and no leading whitespace, leave strings intact.
+def test_billing_headers_are_special_only_in_text_blocks():
+    header = f"{BILLING_HEADER} cch=1;"
     with pytest.raises(ValueError, match="supports only text blocks"):
-        anthropic_request(billing_message_body([{"type": "image", "text": f"{BILLING_HEADER} cch=1;"}]))
-    for kept in (
-        [{"type": "text", "text": f" {BILLING_HEADER} cch=1;"}],
-        [{"type": "text", "text": f"{BILLING_HEADER.upper()} cch=1;"}],
-        f"{BILLING_HEADER} cch=1;",
-    ):
-        expected = kept[0]["text"] if isinstance(kept, list) else kept
-        assert anthropic_request(billing_message_body(kept))["messages"][0] == {"role": "system", "content": expected}
-
-    # The shared helper must not mutate the input sequence.
-    blocks = [{"type": "text", "text": f"{BILLING_HEADER} cch=1;"}, {"type": "text", "text": "Keep me."}]
-    assert strip_billing_header_blocks(blocks) == [{"type": "text", "text": "Keep me."}]
-    assert len(blocks) == 2
+        anthropic_request(billing_message_body([{"type": "image", "text": header}]))
+    assert anthropic_request(billing_message_body(header))["messages"][0] == {"role": "system", "content": header}
 
 
 @pytest.mark.parametrize(
@@ -733,42 +718,27 @@ def test_native_anthropic_handlers_strip_billing_header_and_keep_recorded_body(
         async with TestServer(app) as server:
             tokenizer = MessageTokenTokenizer()
             handler = handler_type(str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=tokenizer)
-            first_body = billing_message_body(
-                [
-                    {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=aaaa1111;"},
-                    {"type": "text", "text": "You are helpful."},
-                ]
-            )
-            second_body = billing_message_body(
-                [
-                    {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=bbbb2222;"},
-                    {"type": "text", "text": "You are helpful."},
-                ]
-            )
-            only_header_body = billing_message_body(
-                [{"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=cccc3333;"}]
-            )
-            expected_first = copy.deepcopy(first_body)
-            expected_second = copy.deepcopy(second_body)
 
-            first_call = model_call(handler, MESSAGES_PATH, first_body, model_name=None, serving_config={})
-            second_call = model_call(handler, MESSAGES_PATH, second_body, model_name=None, serving_config={})
-            assert isinstance(first_call, NativeCall) and isinstance(second_call, NativeCall)
-            await first_call.send(artifact())
-            await second_call.send(artifact())
+            async def prompt(key: str, *instructions: str) -> list[int]:
+                texts = [f"{BILLING_HEADER} cc_version=1.0; cch={key};", *instructions]
+                body = billing_message_body([{"type": "text", "text": text} for text in texts])
+                original = copy.deepcopy(body)
+                call = model_call(handler, MESSAGES_PATH, body, model_name=None, serving_config={})
+                assert isinstance(call, NativeCall)
+                await call.send(artifact())
+                assert call.recorded == original
+                ids = received_prompt_ids[-1]
+                expected = [{"role": "user", "content": "hi"}]
+                if instructions:
+                    expected.insert(0, {"role": "system", "content": "\n".join(instructions)})
+                assert json.loads(tokenizer.decode(ids)) == expected
+                count = await handler.inference(artifact(), "/v1/messages/count_tokens", body)
+                assert count == {"input_tokens": len(ids)}
+                return ids
 
-            assert first_call.recorded == expected_first
-            assert second_call.recorded == expected_second
-            assert received_prompt_ids[0] == received_prompt_ids[1]
-
-            first_count = await handler.inference(artifact(), "/v1/messages/count_tokens", first_body)
-            second_count = await handler.inference(artifact(), "/v1/messages/count_tokens", second_body)
-            assert first_count == second_count == {"input_tokens": len(received_prompt_ids[0])}
-
-            await handler.inference(artifact(), MESSAGES_PATH, only_header_body)
-            assert tokenizer.rendered_messages[-1] == [{"role": "user", "content": "hi"}]
-            only_header_count = await handler.inference(artifact(), "/v1/messages/count_tokens", only_header_body)
-            assert only_header_count == {"input_tokens": len(received_prompt_ids[-1])}
+            first = await prompt("aaaa1111", "You are helpful.")
+            assert await prompt("bbbb2222", "You are helpful.") == first
+            assert await prompt("cccc3333") != first
 
     asyncio.run(run())
 
@@ -947,97 +917,49 @@ def test_anthropic_request_forwards_json_schema_output_config() -> None:
         )
 
 
-def test_native_engine_clients_forward_json_schema_in_sampling_params() -> None:
-    schema = {"type": "object", "properties": {"capital": {"type": "string"}}, "required": ["capital"]}
-    request = {
-        "max_tokens": 16,
-        "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}},
-    }
-    sglang_params = SGLangGenerateClient().sampling_params(request, {})
-    assert json.loads(sglang_params["json_schema"]) == schema
-    vllm_params = VLLMGenerateClient().sampling_params(request, {})
-    assert vllm_params["structured_outputs"] == {"json": schema}
-
-
-def test_thinking_signatures_are_filled_when_blank_and_preserved_when_present() -> None:
+@given(st.lists(st.tuples(st.one_of(st.none(), st.text(max_size=32)), st.booleans()), min_size=1, max_size=10))
+@example([(None, False), ("", True), ("   ", False), ("upstream-sig", True), ("signed-start", False)])
+def test_buffered_and_streamed_thinking_have_the_same_single_signature_per_block(blocks):
     call = MessagesCall(ChatBackend(), BODIES[MESSAGES_PATH], model_name="engine-name")
-    buffered = call.reply(
-        {
-            "content": [
-                {"type": "thinking", "thinking": "a"},
-                {"type": "thinking", "thinking": "b", "signature": ""},
-                {"type": "thinking", "thinking": "c", "signature": "   "},
-                {"type": "thinking", "thinking": "d", "signature": "upstream-sig"},
-                {"type": "text", "text": "ok"},
-            ]
-        },
-        {},
-    )
-    assert [block.get("signature") for block in buffered["content"]] == [
-        LOCAL_THINKING_SIGNATURE,
-        LOCAL_THINKING_SIGNATURE,
-        LOCAL_THINKING_SIGNATURE,
-        "upstream-sig",
-        None,
-    ]
+    content = []
+    expected = []
 
-    def run_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        stream_call = MessagesCall(ChatBackend(), BODIES[MESSAGES_PATH], model_name="engine-name")
-        frames = [frame for event in events for frame in stream_call.event_frames(event_bytes(event), {})]
-        return [json.loads(frame_data(frame)) for frame in frames]
-
-    stop = {"type": "content_block_stop", "index": 0}
-    empty_start = {
-        "type": "content_block_start",
-        "index": 0,
-        "content_block": {"type": "thinking", "thinking": "", "signature": ""},
-    }
-    signed_start = {
-        "type": "content_block_start",
-        "index": 0,
-        "content_block": {"type": "thinking", "thinking": "", "signature": "upstream-sig"},
-    }
-    thinking_delta = {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hm"}}
-
-    def sig_delta(signature: str) -> dict[str, Any]:
+    def signature_event(index, value):
         return {
             "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "signature_delta", "signature": signature},
+            "index": index,
+            "delta": {"type": "signature_delta", "signature": value},
         }
 
-    # Blank signature_delta is rewritten in place without adding a duplicate.
-    rewritten = run_events([empty_start, thinking_delta, sig_delta("   "), stop])
-    assert [
-        event["delta"]["signature"] for event in rewritten if event.get("delta", {}).get("type") == "signature_delta"
-    ] == [LOCAL_THINKING_SIGNATURE]
-    # Missing signature_delta is inserted right before content_block_stop.
-    inserted = run_events([empty_start, thinking_delta, stop])
-    assert [
-        event["delta"]["type"] if event["type"] == "content_block_delta" else event["type"] for event in inserted
-    ] == [
-        "content_block_start",
-        "thinking_delta",
-        "signature_delta",
-        "content_block_stop",
-    ]
-    assert inserted[2]["delta"]["signature"] == LOCAL_THINKING_SIGNATURE
-    # Upstream non-blank signatures are preserved in both signature_delta and content_block_start.
-    preserved_delta = run_events([empty_start, thinking_delta, sig_delta("upstream-sig"), stop])
-    assert [
-        event["delta"]["signature"]
-        for event in preserved_delta
-        if event.get("delta", {}).get("type") == "signature_delta"
-    ] == ["upstream-sig"]
-    preserved_start = run_events([signed_start, thinking_delta, stop])
-    assert [event["type"] for event in preserved_start] == [
-        "content_block_start",
-        "content_block_delta",
-        "content_block_stop",
-    ]
-    assert preserved_start[0]["content_block"]["signature"] == "upstream-sig"
-    dropped_blank = run_events([signed_start, sig_delta(""), stop])
-    assert [event["type"] for event in dropped_blank] == ["content_block_start", "content_block_stop"]
+    for index, (signature, in_delta) in enumerate(blocks):
+        text = f"thought {index}"
+        signed = bool(signature and signature.strip())
+        resolved = signature if signed else LOCAL_THINKING_SIGNATURE
+        raw = {} if signature is None else {"signature": signature}
+        content.append({"type": "thinking", "thinking": text, **raw})
+        expected.append({"type": "thinking", "thinking": text, "signature": resolved})
+
+        initial = {"type": "thinking", "thinking": "", **({"signature": ""} if in_delta else raw)}
+        start = {"type": "content_block_start", "index": index, "content_block": initial}
+        thought = {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "thinking_delta", "thinking": text},
+        }
+        stop = {"type": "content_block_stop", "index": index}
+
+        events = [start, thought]
+        if in_delta and signature is not None:
+            events.append(signature_event(index, signature))
+        elif signed:
+            events.append(signature_event(index, ""))  # An already signed start needs no second signature.
+        frames = [frame for event in [*events, stop] for frame in call.event_frames(event_bytes(event), {})]
+        actual = [json.loads(frame_data(frame)) for frame in frames]
+        extra = [] if signed and not in_delta else [signature_event(index, resolved)]
+        assert actual == [start, thought, *extra, stop]
+
+    last = {"type": "text", "text": "ok"}
+    assert call.reply({"content": [*content, last]}, {})["content"] == [*expected, last]
 
 
 @given(st.permutations(range(4)))

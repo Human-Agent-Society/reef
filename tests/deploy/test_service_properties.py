@@ -3,7 +3,10 @@
 import logging
 import os
 import resource
+import socket
 import sys
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -33,12 +36,15 @@ STUB_E2B = SimpleNamespace(
 
 
 # Fixes: 3a6504af4, d335b793c
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=30, deadline=None)
-@given(capacity=st.one_of(st.none(), st.integers(1, 128)), mode=st.sampled_from([None, TRAINER, NONE]))
+@given(capacity=st.one_of(st.none(), st.integers(1, 128)), mode=st.sampled_from([None, TRAINER, NONE, ENGINES]))
 @example(capacity=2, mode=None)
 @example(capacity=2, mode=TRAINER)
 @example(capacity=1, mode=None)
+@example(capacity=1, mode=TRAINER)
+@example(capacity=3, mode=NONE)
+@example(capacity=None, mode=None)
 def test_explicit_capacity_selects_engine_serving_even_at_its_default(capacity, mode):
     """Only an absent capacity or the legacy value one leaves trainer serving untouched."""
     trainer = ServiceSettings(
@@ -49,10 +55,10 @@ def test_explicit_capacity_selects_engine_serving_even_at_its_default(capacity, 
     )
     if capacity is None or capacity == 1:
         assert serving_mode(trainer, TinkerDeployment()) == (mode or TRAINER)
-    elif mode is None:
+    elif mode in (None, ENGINES):
         assert serving_mode(trainer, TinkerDeployment()) == ENGINES
     else:
-        with pytest.raises(DeployConfigError, match=r"inference\.max-loaded-adapters"):
+        with pytest.raises(DeployConfigError, match=r"remove inference\.max-loaded-adapters"):
             serving_mode(trainer, TinkerDeployment())
     engine = ServiceSettings(
         training_backend="slime", inference_backend="sglang", inference_max_loaded_adapters=capacity
@@ -62,7 +68,7 @@ def test_explicit_capacity_selects_engine_serving_even_at_its_default(capacity, 
 
 
 # Fixes: fece7e6ac, 42859f141
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(
     model=st.one_of(st.none(), st.from_regex(r"/models/[a-zA-Z0-9_-]{1,15}", fullmatch=True)),
@@ -87,6 +93,9 @@ def test_split_service_reads_the_same_model_as_full_deployment(model, depth, ran
         settings = service_config_from_mapping(combined)
         assert split.model_path == settings.model_path == model
         assert split.training_backend_options == settings.training_backend_options
+        # Resolution must leave a deployment file reusable from its absolute path too.
+        assert orchestrator.load_service_settings(relative.resolve()) == split
+        assert yaml.safe_load(relative.read_text()) == raw
         relative.unlink()
         with pytest.raises(DeployConfigError) as caught:
             load_config(relative)
@@ -94,10 +103,11 @@ def test_split_service_reads_the_same_model_as_full_deployment(model, depth, ran
 
 
 # Fixes: 30a3758d2, f1e2cc50b
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=10, deadline=None)
 @given(port=st.one_of(st.just(0), st.integers(1024, 65535)), service=st.sampled_from(["inference", "data", "control"]))
 @example(port=0, service="data")
+@example(port=0, service="evaluation")
 def test_split_service_supports_cancellation_on_both_listener_paths(port, service):
     """Port zero publishes the listener's actual address. Explicit ports go straight to aiohttp."""
     with TemporaryDirectory() as folder, patch.dict(os.environ), pytest.MonkeyPatch.context() as changes:
@@ -118,19 +128,33 @@ def test_split_service_supports_cancellation_on_both_listener_paths(port, servic
                     assert options["handler_cancellation"] is True
                     assert listener.getsockname() == ("127.0.0.1", app.port)
                     assert app.port > 0
+                    with socket.create_connection(listener.getsockname(), timeout=5) as client:
+                        assert client.getpeername() == listener.getsockname()
 
         changes.setattr(orchestrator, "raise_open_file_limit", lambda: None)
         changes.setattr("reef.deploy.server.services.build_service_app", lambda name, settings: settings)
         changes.setattr("aiohttp.web.run_app", run)
-        assert orchestrator.run_one_service(str(path), None, service) == 0
+        if service == "evaluation":
+            changes.setattr("reef.execution.sandbox.task_environment.reap_service_trial_sandboxes", lambda owner: None)
+            overrides = {
+                "reef.host": "127.0.0.1",
+                "storage.artifact-work-dir": folder,
+                "reef.port": str(port),
+                "inference.upstream-url": "http://127.0.0.1:9",
+            }
+            assert orchestrator.run_one_service(None, overrides, service) == 0
+        else:
+            assert orchestrator.run_one_service(str(path), None, service) == 0
         assert len(calls) == 1
 
 
 # Fixes: ddc57f0f8
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=45, deadline=None)
 @given(low=st.integers(0, 131072), extra=st.integers(0, 131072), infinite=st.booleans(), refusal=st.booleans())
 @example(low=256, extra=512, infinite=False, refusal=False)
+@example(low=4096, extra=0, infinite=False, refusal=False)
+@example(low=resource.RLIM_INFINITY, extra=0, infinite=True, refusal=False)
 @example(low=256, extra=512, infinite=True, refusal=True)
 def test_open_file_limit_never_decreases_or_changes_the_hard_limit(low, extra, infinite, refusal):
     """Applying the adjustment twice has the same effect as once, even if the OS refuses it."""
@@ -145,13 +169,25 @@ def test_open_file_limit_never_decreases_or_changes_the_hard_limit(low, extra, i
             raise OSError("limit refused")
         limits = new
 
-    expected = max(low, 65535 if infinite else min(65535, high))
+    unchanged = low == resource.RLIM_INFINITY or low >= 65535
+    expected = low if unchanged else 65535 if infinite else min(65535, high)
     with (
         patch.object(resource, "getrlimit", side_effect=lambda kind: limits),
-        patch.object(resource, "setrlimit", side_effect=update),
+        patch.object(resource, "setrlimit", side_effect=update) as updates,
     ):
         for _ in range(2):
-            orchestrator.raise_open_file_limit()
+            before = limits[0]
+            with redirect_stderr(StringIO()) as log:
+                orchestrator.raise_open_file_limit()
+            if before == resource.RLIM_INFINITY or before >= 65535:
+                updates.assert_not_called()
+            else:
+                updates.assert_called_once_with(resource.RLIMIT_NOFILE, (expected, high))
+                if refusal:
+                    assert f"the limit of {before} open files stays" in log.getvalue()
+                elif expected < 65535:
+                    assert f"this process may open {expected} files" in log.getvalue()
+            updates.reset_mock()
             assert limits == (low if refusal else expected, high)
 
 

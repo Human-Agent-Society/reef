@@ -9,8 +9,11 @@ import multiprocessing
 import os
 from dataclasses import asdict, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.plugins.training_backend import (
     CheckpointFile,
@@ -108,16 +111,36 @@ def test_every_byte_and_length_matter_before_publication_and_on_each_read(attemp
         verify_checkpoint(attempt)
 
 
-@pytest.mark.parametrize("data", [b"", b"\x02", (2**64 - 1).to_bytes(8, "little") + b"{}", b"\x02" + bytes(7) + b"{"])
-def test_matching_digest_cannot_hide_a_truncated_safetensors_header(attempt: Path, data: bytes) -> None:
-    name = "model.safetensors"
-    (attempt / name).write_bytes(data)
-    manifest = checkpoint(shard(name, data))
-    with pytest.raises(ValueError, match="header"):
-        write_checkpoint_atomic(attempt, manifest)
-    (attempt / "manifest.json").write_text(json.dumps(asdict(manifest)))
-    with pytest.raises(ValueError, match="header"):
-        verify_checkpoint(attempt)
+@pytest.mark.property
+@settings(max_examples=30, deadline=None)
+@given(st.binary(max_size=64), st.integers(0, 2**64 - 1) | st.none())
+@example(b"", None)
+@example(b"\x02", None)
+@example(b"{}", 2)
+@example(b"{}", 2**64 - 1)
+@example(b"{", 2)
+@example(b"[]", 2)
+@example(b"{}", 1)
+def test_safetensors_length_is_checked_on_publication_and_read(suffix, length):
+    # This API checks the length prefix and opening brace, leaving tensor decoding to the loader.
+    with TemporaryDirectory() as root:
+        attempt = Path(root) / "7" / "run-a"
+        attempt.mkdir(parents=True)
+        name = "model.safetensors"
+        data = suffix[:7] if length is None else length.to_bytes(8, "little") + suffix
+        (attempt / name).write_bytes(data)
+        manifest = checkpoint(shard(name, data))
+        if length is not None and suffix.startswith(b"{") and 2 <= length <= len(suffix):
+            write_checkpoint_atomic(attempt, manifest)
+            assert verify_checkpoint(attempt) == manifest
+        else:
+            with pytest.raises(ValueError, match="header"):
+                write_checkpoint_atomic(attempt, manifest)
+            marker = attempt / "manifest.json"
+            assert not marker.exists()
+            marker.write_text(json.dumps(asdict(manifest)))
+            with pytest.raises(ValueError, match="header"):
+                verify_checkpoint(attempt)
 
 
 def test_a_stale_attempt_cannot_replace_a_commit_or_publish_under_another_name(attempt: Path) -> None:
@@ -217,61 +240,125 @@ def test_writer_exit_leaves_a_temporary_name_that_readers_ignore(attempt: Path, 
     check_retry_after_interruption(attempt, manifest, linked=linked)
 
 
-@pytest.mark.parametrize("entry", ["step", "attempt", "nested", "shard", "marker"])
-def test_a_link_to_identical_content_is_refused(attempt: Path, entry: str) -> None:
-    nested = attempt / "nested"
-    nested.mkdir()
-    weights = nested / "w"
-    weights.write_bytes(b"w")
-    manifest = checkpoint(shard("nested/w", b"w"))
-    marker = write_checkpoint_atomic(attempt, manifest)
-    path = {"step": attempt.parent, "attempt": attempt, "nested": nested, "shard": weights, "marker": marker}[entry]
-    original = path.rename(path.with_name("moved"))
-    path.symlink_to(original)
-    with pytest.raises((OSError, ValueError)):
-        verify_checkpoint(attempt)
-    if entry == "marker":
-        with pytest.raises(FileExistsError):
-            write_checkpoint_atomic(attempt, manifest)
-        assert marker.is_symlink()
-    else:
-        marker.unlink()
+@settings(max_examples=16, deadline=None)
+@given(st.lists(st.text("ab12", min_size=1, max_size=6), max_size=5), st.integers(0, 8))
+@example(["nested"], 0)
+@example(["nested"], 1)
+@example(["nested"], 2)
+@example(["nested"], 3)
+@example(["nested"], 4)
+def test_a_link_to_identical_content_is_refused(folders, index):
+    with TemporaryDirectory() as root:
+        attempt = Path(root) / "7" / "run-a"
+        weights = attempt.joinpath(*folders, "w")
+        weights.parent.mkdir(parents=True)
+        weights.write_bytes(b"w")
+        manifest = checkpoint(shard(weights.relative_to(attempt).as_posix(), b"w"))
+        marker = write_checkpoint_atomic(attempt, manifest)
+        assert verify_checkpoint(attempt) == manifest
+
+        # Include every ancestor up to and including the step, plus both files.
+        entries = [*reversed(weights.parents[: len(folders) + 2]), weights, marker]
+        path = entries[index % len(entries)]
+        original = path.rename(path.with_name("moved"))
+        path.symlink_to(original)
         with pytest.raises((OSError, ValueError)):
+            verify_checkpoint(attempt)
+        if path == marker:
+            with pytest.raises(FileExistsError):
+                write_checkpoint_atomic(attempt, manifest)
+            assert marker.is_symlink()
+        else:
+            marker.unlink()
+            with pytest.raises((OSError, ValueError)):
+                write_checkpoint_atomic(attempt, manifest)
+            assert not marker.exists()
+        path.unlink()
+        original.rename(path)
+        if path != marker:
             write_checkpoint_atomic(attempt, manifest)
-        assert not marker.exists()
+        assert verify_checkpoint(attempt) == manifest
 
 
-@pytest.mark.parametrize(
-    "name", ["", ".", "..", "./w", "../w", "/w", "a//w", "a/../w", "a\\w", "w\0", "manifest.json"]
+@pytest.mark.property
+@settings(max_examples=24, deadline=None)
+@given(
+    st.lists(st.text("ab_12", min_size=1, max_size=8), max_size=6),
+    st.sampled_from(["", ".", "..", "a\\w", "w\0"]),
+    st.lists(st.text("ab_12", min_size=1, max_size=8), max_size=6),
 )
-def test_file_names_are_unambiguous_and_relative(name: str) -> None:
+@example([], "", [])
+@example([], ".", ["w"])
+@example([], "..", ["w"])
+@example([], "", ["w"])
+@example(["a"], "", ["w"])
+@example(["a"], "..", ["w"])
+@example([], "manifest.json", [])
+def test_file_names_are_unambiguous_and_relative(prefix, invalid, suffix):
+    name = "/".join([*prefix, invalid, *suffix])
     with pytest.raises(ValueError, match="relative_path"):
         shard(name, b"w")
+    valid = "/".join([*prefix, "weights", *suffix])
+    with TemporaryDirectory() as root:
+        attempt = Path(root) / "7" / "run-a"
+        path = attempt / valid
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"w")
+        manifest = checkpoint(shard(valid, b"w"))
+        marker = write_checkpoint_atomic(attempt, manifest)
+        assert verify_checkpoint(attempt).files[0].relative_path == valid
+        # A reader must also reject a path injected directly into an otherwise valid marker.
+        wire = json.loads(marker.read_bytes())
+        wire["files"][0]["relative_path"] = name
+        marker.write_text(json.dumps(wire))
+        with pytest.raises(ValueError, match="relative_path"):
+            verify_checkpoint(attempt)
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"schema_version": 2},
-        {"schema_version": True},
-        {"step": -1},
-        {"step": True},
-        {"attempt_id": ".."},
-        {"job_id": ""},
-        {"files": []},
-        {"files": [asdict(shard("w", b"a"))] * 2},
-        {"files": [{"relative_path": "w", "size_bytes": True, "sha256": hashlib.sha256(b"a").hexdigest()}]},
-        {"files": [{"relative_path": "w", "size_bytes": 1, "sha256": "?"}]},
-        {"metadata": {"invalid": float("nan")}},
-        {"unknown": None},
-    ],
-)
-def test_bad_format_or_identity_cannot_be_used_to_resume(attempt: Path, change: dict) -> None:
-    (attempt / "w").write_bytes(b"a")
-    value = asdict(checkpoint(shard("w", b"a")))
-    (attempt / "manifest.json").write_text(json.dumps(value | change))
-    with pytest.raises(ValueError):
-        verify_checkpoint(attempt)
+@settings(max_examples=16, deadline=None)
+@given(st.binary(max_size=128), st.integers(0, 10_000), st.text("abc_123", min_size=1, max_size=12))
+@example(b"a", 7, "run-a")
+@example(b"", 0, "first")
+def test_bad_format_or_identity_cannot_be_used_to_resume(data, step, run):
+    """Start with bytes accepted by a backend and break one field of the published marker at a time."""
+    with TemporaryDirectory() as root:
+        attempt = Path(root) / str(step) / run
+        attempt.mkdir(parents=True)
+        (attempt / "w").write_bytes(data)
+        manifest = replace(checkpoint(shard("w", data)), attempt_id=run, step=step)
+        marker = write_checkpoint_atomic(attempt, manifest)
+        original = marker.read_bytes()
+        assert verify_checkpoint(attempt) == manifest
+        wire = json.loads(original)
+        [entry] = wire["files"]
+
+        def refused(value, reason):
+            marker.write_text(json.dumps(value))
+            with pytest.raises(ValueError, match=reason):
+                verify_checkpoint(attempt)
+
+        for required in wire:
+            refused({k: v for k, v in wire.items() if k != required}, "manifest")
+        refused(wire | {"unknown": None}, "manifest fields")
+        refused(wire | {"schema_version": 2}, "schema_version")
+        refused(wire | {"schema_version": True}, "schema_version")
+        # Malformed identities must fail validation even before the directory names are compared.
+        refused(wire | {"step": -step - 1}, "step is an integer")
+        refused(wire | {"step": True}, "step is an integer")
+        refused(wire | {"step": step + 1}, "does not match the directory")
+        refused(wire | {"attempt_id": ".."}, "attempt_id must be one directory name")
+        refused(wire | {"attempt_id": run + "-old"}, "does not match the directory")
+        refused(wire | {"job_id": ""}, "job_id")
+        refused(wire | {"metadata": {"invalid": float("nan")}}, "finite")
+        refused(wire | {"files": []}, "nonempty")
+        refused(wire | {"files": [entry, entry]}, "duplicate checkpoint file")
+        for field in entry:
+            refused(wire | {"files": [{k: v for k, v in entry.items() if k != field}]}, "manifest fields")
+        refused(wire | {"files": [entry | {"size_bytes": True}]}, "size_bytes")
+        refused(wire | {"files": [entry | {"sha256": "?"}]}, "invalid sha256")
+        # An interrupted or corrupted marker never changes the training image's shards.
+        marker.write_bytes(original)
+        assert verify_checkpoint(attempt) == manifest
 
 
 def test_a_marker_cannot_name_two_job_ids_or_exceed_the_size_limit(attempt: Path) -> None:
@@ -286,27 +373,28 @@ def test_a_marker_cannot_name_two_job_ids_or_exceed_the_size_limit(attempt: Path
         verify_checkpoint(attempt)
 
 
-@pytest.mark.parametrize("operation", ["read", "write"])
-def test_excessive_nesting_is_invalid(attempt: Path, operation: str) -> None:
+def test_excessive_nesting_is_invalid(attempt: Path) -> None:
     (attempt / "w").write_bytes(b"a")
     manifest = replace(checkpoint(shard("w", b"a")), metadata={"state": []})
     marker = attempt / "manifest.json"
     depth = 10_000
-    if operation == "read":
-        # Build the wire format directly so the local encoder cannot reject it first.
-        data = json.dumps(asdict(manifest) | {"metadata": {"state": "nested"}})
-        marker.write_text(data.replace('"nested"', "[" * depth + "null" + "]" * depth))
-        with pytest.raises(ValueError):
-            verify_checkpoint(attempt)
-    else:
-        # The frozen manifest can still contain a list that grows after construction.
-        state = manifest.metadata["state"]
-        for _ in range(depth):
-            state.append([])
-            state = state[0]
-        with pytest.raises(ValueError):
-            write_checkpoint_atomic(attempt, manifest)
-        assert not marker.exists()
+    # The frozen manifest can still contain a list that grows after construction.
+    state = manifest.metadata["state"]
+    for _ in range(depth):
+        state.append([])
+        state = state[0]
+    with pytest.raises(ValueError):
+        write_checkpoint_atomic(attempt, manifest)
+    assert not marker.exists()
+
+    manifest.metadata["state"].clear()
+    write_checkpoint_atomic(attempt, manifest)
+    assert verify_checkpoint(attempt) == manifest
+    # Build the wire format directly so the local encoder cannot reject it first.
+    data = json.dumps(asdict(manifest) | {"metadata": {"state": "nested"}})
+    marker.write_text(data.replace('"nested"', "[" * depth + "null" + "]" * depth))
+    with pytest.raises(ValueError):
+        verify_checkpoint(attempt)
 
 
 def test_nested_shard_directories_are_synced_before_the_marker(attempt: Path, monkeypatch) -> None:

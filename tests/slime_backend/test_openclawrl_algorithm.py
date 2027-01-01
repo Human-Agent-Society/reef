@@ -18,7 +18,7 @@ from reef.train.step_scheduling import StepScheduling
 #: The built-in name of the OpenClaw-RL algorithm on Slime: each job's objective, and the workers' loss family.
 OPENCLAWRL = "openclawrl"
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
@@ -137,31 +137,26 @@ def megatron_checkpoint_probe(monkeypatch):
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.checkpoint", checkpoint)
 
 
-def test_actor_init_backs_up_the_fresh_load_as_the_teacher(
+def test_actor_init_keeps_the_original_teacher_across_training_and_resume(
     tmp_path, topk_objective, megatron_checkpoint_probe
-) -> None:
+):
     torch = pytest.importorskip("torch")
-    actor = _FakeActor(str(tmp_path / "megatron"), str(tmp_path / "hf"), base=[1.0, 2.0], trained=[1.0, 2.0])
-
-    topk_objective.openclawrl_actor_init(actor)
-
-    assert actor.calls == []  # a fresh bridge load IS the base: no reload
-    assert torch.equal(actor.weights_backuper.get("openclaw_teacher")["w"], torch.tensor([1.0, 2.0]))
-
-
-def test_actor_init_reloads_the_base_teacher_on_resume(tmp_path, topk_objective, megatron_checkpoint_probe) -> None:
-    torch = pytest.importorskip("torch")
-    load = tmp_path / "megatron"
-    load.mkdir()
-    (load / "latest_checkpointed_iteration.txt").write_text("1")
-    actor = _FakeActor(str(load), str(tmp_path / "hf"), base=[1.0, 2.0], trained=[1.5, 2.5])
-
-    topk_objective.openclawrl_actor_init(actor)
-
-    # The base HF weights become the teacher; the trained weights stay the actor.
-    assert actor.calls == [("load", "openclaw_teacher", str(tmp_path / "hf")), ("switch", "actor")]
-    assert torch.equal(actor.weights_backuper.get("openclaw_teacher")["w"], torch.tensor([1.0, 2.0]))
-    assert torch.equal(actor.live["w"], torch.tensor([1.5, 2.5]))
+    checkpoint = tmp_path / "megatron"
+    checkpoint.mkdir()
+    base = [1.0, 2.0]
+    fresh = _FakeActor(str(checkpoint), str(tmp_path / "hf"), base=base, trained=base)
+    topk_objective.openclawrl_actor_init(fresh)
+    assert fresh.calls == []
+    teacher = fresh.weights_backuper.get("openclaw_teacher")["w"]
+    for step in range(1, 5):
+        fresh.live["w"].add_(0.5)
+        (checkpoint / "latest_checkpointed_iteration.txt").write_text(str(step))
+        restored = _FakeActor(str(checkpoint), str(tmp_path / "hf"), base=base, trained=fresh.live["w"].tolist())
+        topk_objective.openclawrl_actor_init(restored)
+        assert restored.calls == [("load", "openclaw_teacher", str(tmp_path / "hf")), ("switch", "actor")]
+        assert torch.equal(restored.live["w"], fresh.live["w"])
+        assert torch.equal(restored.weights_backuper.get("openclaw_teacher")["w"], teacher)
+        assert teacher.tolist() == base
 
 
 def test_actor_init_on_resume_needs_the_base_checkpoint(tmp_path, topk_objective, megatron_checkpoint_probe) -> None:
@@ -173,30 +168,42 @@ def test_actor_init_on_resume_needs_the_base_checkpoint(tmp_path, topk_objective
     with pytest.raises(RuntimeError, match="--hf-checkpoint"):
         topk_objective.openclawrl_actor_init(actor)
     assert actor.calls == []
+    assert actor.live["w"].tolist() == [2.0] and "openclaw_teacher" not in actor.weights_backuper.backup_tags
+    actor.args.hf_checkpoint = str(tmp_path / "hf")
+    topk_objective.openclawrl_actor_init(actor)
+    assert actor.live["w"].tolist() == [2.0] and actor.weights_backuper.get("openclaw_teacher")["w"].tolist() == [1.0]
 
 
 def test_topk_preserves_external_advantages_through_slime_hook(topk_objective) -> None:
-    from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family, resolve_objective_paths
+    from reef.train.slime_backend.preparation import to_slime_rollout_data
 
     # The driver stamps the family's reference, which a worker imports.
     args = SimpleNamespace(loss_family="openclawrl", loss_family_ref=OPENCLAWRL)
     resolve_objective_paths(args)
 
     assert args.custom_advantage_function_path.endswith("objectives.openclawrl.worker.openclawrl_advantages")
-    advantages = [object()]
-    rollout_data = {"advantages": advantages}
+
+    batch = JobData("advantages", (_sample(1.0, n=1), _sample(-1.0, n=4)))
+    step = prepare_slime_job(batch, OPENCLAWRL, {}, StepScheduling(), step_size=2)
+    rollout_data = to_slime_rollout_data(step.payload, resolve_loss_family(OPENCLAWRL))
+    advantages = rollout_data["advantages"]
+    assert advantages == [[1.0], [-1.0] * 4]
     topk_objective.openclawrl_advantages(args, rollout_data)
     assert rollout_data["advantages"] is advantages
     assert rollout_data["returns"] is advantages
 
 
 class TestOpenclawrlWireRow:
-    def test_the_row_carries_the_rendered_teacher_candidates(self):
+    def test_rendered_candidates_and_advantages_reach_the_worker(self):
+        from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+
+        spec = resolve_loss_family(OPENCLAWRL)
         cand = {"hint": "h", "teacher_tokens": [7, 8, 12, 13, 14]}
         batch = JobData(
             "s:openclawrl:0",
             (
-                _sample(1.0, cands=(cand,)),
+                _sample(1.0, cands=(cand, {"hint": "extra", "teacher_tokens": [9, 12, 13, 14]})),
                 _sample(-1.0),
             ),
         )
@@ -206,51 +213,23 @@ class TestOpenclawrlWireRow:
         # The family's wire row: policy 5-tuple + the teacher candidates; the actor computes the student's top-K.
         rows = step.payload["samples"]
         assert [len(row) for row in rows] == [6, 6]
-        assert rows[0][5] == [cand]
+        assert rows[0][5][0] == cand
         # The RL-only row carries the anchor: every sample ships >= 1 candidate.
         assert rows[1][5] == [{"hint": "", "teacher_tokens": [10, 11, 12, 13, 14]}]
 
-    def test_a_row_of_another_shape_is_refused(self):
-        from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-
-        spec = resolve_loss_family(OPENCLAWRL)
-        # The retired 8-column row that carried the sampler's top-K: the builder refuses it at the wire boundary.
-        payload = {
-            "samples": [["a", [1, 2, 3, 4, 5], [1, 1, 1], [-1.0, -1.5, -2.0], 1.0, [], [], []]],
-            "rollout_ids": [0],
-            "loss": "openclawrl",
-            "advantages": [1.0],
-            "external_step_sizes": [1],
-        }
-        with pytest.raises(ValueError, match=r"teacher_cands\]"):
-            spec.build_rollout_data(payload, payload["samples"])
-
-    def test_the_payload_builder_ships_candidate_sequences(self):
-        from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-
-        spec = resolve_loss_family(OPENCLAWRL)
-
-        def payload(cands):
-            return {
-                "samples": [["a", [1, 2, 3, 4, 5], [1, 1, 1], [-1.0, -1.5, -2.0], 1.0, cands]],
-                "rollout_ids": [0],
-                "loss": "openclawrl",
-                "advantages": [1.0],
-                "external_step_sizes": [1],
-            }
-
-        good = payload([{"hint": "h", "teacher_tokens": [9, 9, 3, 4, 5]}])
-        data = spec.build_rollout_data(good, good["samples"])
-        # The wire carries only the sequences; the actor computes the student's top-K and the Megatron teacher
-        # pass computes the prm_teacher_*_cand tensors trainer-side.
-        assert data["teacher_tokens_cand"] == [[[9, 9, 3, 4, 5]]]
-        assert "topk_indices" not in data
-        assert "prm_teacher_topk_log_probs_cand" not in data
-
-        empty = payload([])
-        with pytest.raises(ValueError, match="no teacher candidate"):
-            spec.build_rollout_data(empty, empty["samples"])
-
-        short = payload([{"hint": "h", "teacher_tokens": [3, 4, 5]}])
-        with pytest.raises(ValueError, match="longer than its 3-token response"):
-            spec.build_rollout_data(short, short["samples"])
+        data = spec.build_rollout_data(step.payload, rows)
+        assert data["teacher_tokens_cand"] == [[[7, 8, 12, 13, 14], [9, 12, 13, 14]], [[10, 11, 12, 13, 14]]]
+        assert data["advantages"] == [[1.0] * 3, [-1.0] * 3]
+        assert "topk_indices" not in data and "prm_teacher_topk_log_probs_cand" not in data
+        # Corrupt one field of a real, valid row. No synthetic payload can drift from this schema.
+        for bad, message in (
+            ([], "no teacher candidate"),
+            ([{"hint": "h", "teacher_tokens": [12, 13, 14]}], "longer than its 3-token response"),
+        ):
+            malformed = [[*rows[0][:5], bad], rows[1]]
+            with pytest.raises(ValueError, match=message):
+                spec.build_rollout_data({**step.payload, "samples": malformed}, malformed)
+        for width in (5, 7, 8):
+            malformed = [rows[0], (rows[1] + [[], []])[:width]]
+            with pytest.raises(ValueError, match=r"teacher_cands\]"):
+                spec.build_rollout_data({**step.payload, "samples": malformed}, malformed)

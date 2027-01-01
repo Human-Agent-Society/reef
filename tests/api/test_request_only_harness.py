@@ -35,20 +35,18 @@ class ParameterJobs(RecordingComponent):
         return super().train(job)
 
 
-@pytest.mark.unit
-def test_the_harness_facts_list_the_built_in_methods() -> None:
+@pytest.mark.property
+def test_every_advertised_method_and_a_custom_method_accept_plain_and_configured_jobs() -> None:
     assert HarnessFacts.builtin_algorithms == frozenset(BUILTIN_METHODS)
+    assert "reefine" in HarnessFacts.builtin_algorithms
+    for method in (*HarnessFacts.builtin_algorithms, METHOD):
+        plain = HarnessJobSettings.of_parameters({"objective": method})
+        assert plain == HarnessJobSettings(method=method, evaluation=EvaluationSettings(policy="none"))
+        configured = HarnessJobSettings.of_parameters({"objective": method, "algorithm_options": {"max_answers": 3}})
+        assert configured.method == {"module": method, "config": {"max_answers": 3}}
 
 
-@pytest.mark.unit
-def test_a_harness_job_takes_its_method_from_its_objective() -> None:
-    plain = HarnessJobSettings.of_parameters({"objective": METHOD})
-    assert plain == HarnessJobSettings(method=METHOD, evaluation=EvaluationSettings(policy="none"))
-    configured = HarnessJobSettings.of_parameters({"objective": "reefine", "algorithm_options": {"max_answers": 3}})
-    assert configured.method == {"module": "reefine", "config": {"max_answers": 3}}
-
-
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("parameters", "message"),
     [
@@ -61,8 +59,11 @@ def test_a_harness_job_takes_its_method_from_its_objective() -> None:
     ],
 )
 def test_harness_job_parameters_without_a_method_or_with_an_evaluation_are_refused(parameters, message) -> None:
-    with pytest.raises(ValueError, match=message):
-        HarnessJobSettings.of_parameters(parameters)
+    from itertools import permutations
+
+    for order in permutations(parameters):
+        with pytest.raises(ValueError, match=message):
+            HarnessJobSettings.of_parameters({key: parameters[key] for key in order})
 
 
 @pytest.mark.integration

@@ -84,26 +84,28 @@ def designer_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
 # --------------------------------------------------------------------------------------------- the prompts and replies
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("skill", [None, "repair"])
-@pytest.mark.parametrize("grounding", ["", "how a cron table works", "how a cron table works " * 300])
 def test_a_prompt_holds_the_target_the_limits_the_experience_and_the_grounding(
-    skill: str | None, grounding: str, designer_module: ModuleType
+    skill: str | None, designer_module: ModuleType
 ) -> None:
-    prompt = designer_module.designer_prompt(
-        DESCRIPTION, skill=skill, difficulty="hard", turn_limit=9, experience="LAST TIME: ok", grounding=grounding
-    )
-    target = DESCRIPTION if skill is None else f"repair ({DESCRIPTION})"
-    first, limits, experience, *rest = prompt.split("\n\n")
-    assert first.endswith(f"that tests: {target}.")
-    assert limits.startswith("DIFFICULTY: hard. The agent has at most 9 turns;")
-    assert experience == "LAST TIME: ok"
-    assert rest[0].startswith("GROUNDING: ") == bool(grounding)
-    # The prompt holds the first characters of a long document and says how many it cut.
-    kept, limit = grounding.strip(), designer_module.GROUNDING_CHARS
-    assert kept[:limit] in prompt and (len(kept) <= limit or kept[: limit + 1] not in prompt)
-    assert ("were cut" in prompt) == (len(kept) > limit)
-    assert prompt.endswith(designer_module.OUTPUT_TEXT)
+    limit = designer_module.GROUNDING_CHARS
+    for size in (0, 1, 22, limit - 1, limit, limit + 1, 2 * limit):
+        grounding = ("how a cron table works✓" * (size // 23 + 1))[:size]
+        prompt = designer_module.designer_prompt(
+            DESCRIPTION, skill=skill, difficulty="hard", turn_limit=9, experience="LAST TIME: ok", grounding=grounding
+        )
+        target = DESCRIPTION if skill is None else f"repair ({DESCRIPTION})"
+        first, limits, experience, *rest = prompt.split("\n\n")
+        assert first.endswith(f"that tests: {target}.")
+        assert limits.startswith("DIFFICULTY: hard. The agent has at most 9 turns;")
+        assert experience == "LAST TIME: ok"
+        assert rest[0].startswith("GROUNDING: ") == bool(grounding)
+        # The prompt holds the first characters of a long document and says how many it cut.
+        kept = grounding.strip()
+        assert kept[:limit] in prompt and (len(kept) <= limit or kept[: limit + 1] not in prompt)
+        assert ("were cut" in prompt) == (len(kept) > limit)
+        assert prompt.endswith(designer_module.OUTPUT_TEXT)
 
 
 SOUND = json.loads(reply(1).split("```json\n")[1].split("\n```")[0])
@@ -216,20 +218,26 @@ def test_a_sound_reply_becomes_a_harbor_task(
     }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(("text", "refusal"), REFUSED_REPLIES.values(), ids=REFUSED_REPLIES)
 def test_a_reply_without_a_sound_task_is_refused_with_the_reason(
     text: str, refusal: str, designer_module: ModuleType
 ) -> None:
-    with pytest.raises(designer_module.ReplyRefusedError, match=re.escape(refusal)):
-        designer_module.task_files(text)
+    for framing in ("", "\n", "  \n\n"):
+        with pytest.raises(designer_module.ReplyRefusedError, match=re.escape(refusal)):
+            designer_module.task_files(framing + text + framing)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_two_tasks_with_one_content_hash_differ_only_in_the_hint(designer_module: ModuleType) -> None:
-    texts = (reply(1), reply(1, hint=False), reply(2))
-    same, without_hint, other = (designer_module.content_hash(designer_module.task_files(text)) for text in texts)
-    assert same == without_hint != other
+    distinct = set()
+    for port in range(1, 21):
+        files = designer_module.task_files(reply(port))
+        digest = designer_module.content_hash(files)
+        assert digest == designer_module.content_hash(designer_module.task_files(reply(port, hint=False)))
+        assert digest == designer_module.content_hash(dict(reversed(files.items())))
+        assert digest not in distinct
+        distinct.add(digest)
 
 
 @pytest.mark.unit
@@ -298,14 +306,26 @@ def test_the_parse_of_a_long_reply_takes_little_time(text: str, designer_module:
     assert time.process_time() - began < 20
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("paths", [("a/b", "A/c"), ("a", "a/b"), ("x.sh", "X.sh"), ("a/b/c", "a/B")])
-def test_paths_that_one_file_system_folds_together_are_refused(
-    paths: tuple[str, str], designer_module: ModuleType
-) -> None:
-    text = reply(1, tests={**SOUND["tests"], **dict.fromkeys(paths, "x")})
-    with pytest.raises(designer_module.ReplyRefusedError, match="twice"):
-        designer_module.task_files(text)
+@pytest.mark.property
+def test_task_files_reject_path_collisions_in_either_order(designer_module: ModuleType) -> None:
+    from itertools import permutations
+
+    for depth in range(3):
+        prefix = "dir/" * depth
+        for names in (("a/b", "A/c"), ("a", "a/b"), ("x.sh", "X.sh"), ("a/B", "a/b")):
+            for first, second in permutations(names):
+                paths = [prefix + first, prefix + second]
+                text = reply(1, tests={**SOUND["tests"], **dict.fromkeys(paths, "x")})
+                with pytest.raises(designer_module.ReplyRefusedError, match="twice"):
+                    designer_module.task_files(text)
+        # A common parent with identical spelling and different children is allowed.
+        siblings = [prefix + "a/b", prefix + "a/c"]
+        files = designer_module.task_files(reply(1, tests={**SOUND["tests"], **dict.fromkeys(siblings, "x")}))
+        assert all(files["tests/" + path] == "x" for path in siblings)
+    for paths in permutations(("a/b/c", "a/B")):
+        text = reply(1, tests={**SOUND["tests"], **dict.fromkeys(paths, "x")})
+        with pytest.raises(designer_module.ReplyRefusedError, match="twice"):
+            designer_module.task_files(text)
 
 
 # ---------------------------------------------------------------------------------------------------- the round flow

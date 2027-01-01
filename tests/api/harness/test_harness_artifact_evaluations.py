@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import threading
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -25,6 +27,7 @@ from tests.support.artifact_evaluations import (
     finished,
     imported_weights,
 )
+from tests.support.coordination import memory_coordination
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
 from tests.support.serving import wait_for_serving
@@ -35,7 +38,7 @@ from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluations import automatic as automatic_evaluations
-from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
+from reef.control.evaluations.admission import ModelNotReadyError
 from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.serving import ServedArtifact
@@ -357,36 +360,51 @@ def test_a_rollout_starts_only_while_the_scenario_serves_the_model_of_its_evalua
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_a_route_with_weights_is_the_one_of_its_artifact() -> None:
+@pytest.mark.property
+def test_serving_runtime_matches_persisted_routes_and_releases_each_lease() -> None:
+    coordination = memory_coordination()
+    table = coordination.served_models
+    lease = coordination.control_lease.acquire("control").number
     runtime = CurrentWeightsRuntime()
-    served = ServedArtifact("weights-1", "http://engine.test", "base")
-    moved = ServedArtifact("weights-1", "http://other.test", "base")
-    renamed = ServedArtifact("weights-1", "http://engine.test", "other")
-    trained = ServedArtifact("weights-2", "http://engine.test", "base")
-    routes: dict[str, ServedArtifact] = {}
-    current = Mock(runtime=runtime)
-    access = Mock(locked=lambda scenario: contextlib.nullcontext(current))
-    candidates = ScenarioCandidates(access, None, Mock(read_scenario=lambda scenario: routes))
-    for loaded, rows, serves in (
-        ("weights", {"active": served}, True),
-        # The new weights serve, and the earlier ones serve beside them.
-        ("weights", {"active": trained, "weights-1": served}, True),
-        ("weights", {"active": trained}, False),
-        (None, {"active": trained}, True),
-        (None, {"active": moved}, False),
-        (None, {"active": renamed}, False),
-        (None, {}, False),
-    ):
-        routes.clear()
-        routes.update(rows)
-        current.components.loaded_component = loaded
-        if serves:
-            with candidates.serving_runtime("s", served) as held:
-                assert held is runtime
-        else:
-            with pytest.raises(ReefError, match="no longer serves the model"), candidates.serving_runtime("s", served):
-                pytest.fail("a withdrawn endpoint was admitted")
+    current = SimpleNamespace(runtime=runtime, components=SimpleNamespace(loaded_component=None))
+    access = SimpleNamespace(locked=lambda scenario: contextlib.nullcontext(current))
+    candidates = ScenarioCandidates(access, None, table)
+    served = ServedArtifact("weights-1", runtime.base_url, "base")
+    active = ScenarioModel("s")
+    beside = ScenarioModel("s", served.artifact_id)
+    # A model with an unrelated scenario must never allow admission.
+    table.write(ScenarioModel("other"), served, control_lease_number=lease)
+    for tracked, weighted in product((False, True), repeat=2):
+        runtime.handler.tracks_requests = tracked
+        current.components.loaded_component = "weights" if weighted else None
+        for new_id, moved, renamed in product((False, True), repeat=3):
+            row = ServedArtifact(
+                "weights-2" if new_id else served.artifact_id,
+                "http://other.test" if moved else served.url,
+                "other" if renamed else served.model_name,
+            )
+            table.write(active, row, control_lease_number=lease)
+            if moved or renamed or (new_id and weighted):
+                with (
+                    pytest.raises(ReefError, match="no longer serves the model"),
+                    candidates.serving_runtime("s", served),
+                ):
+                    pytest.fail("a withdrawn endpoint was admitted")
+            else:
+                with candidates.serving_runtime("s", served) as held:
+                    assert held is runtime
+                    assert table.has_requests(served) is tracked
+            assert not table.has_requests(served)
+        # Admission must see an older model served beside the active one and release it even on failure.
+        table.write(beside, served, control_lease_number=lease)
+        with pytest.raises(RuntimeError, match="rollout failed"), candidates.serving_runtime("s", served):
+            assert table.has_requests(served) is tracked
+            raise RuntimeError("rollout failed")
+        assert not table.has_requests(served)
+        for key in (active, beside):
+            table.delete(key, control_lease_number=lease)
+        with pytest.raises(ReefError, match="no longer serves the model"), candidates.serving_runtime("s", served):
+            pytest.fail("empty routes were admitted")
 
 
 @pytest.mark.integration
@@ -475,40 +493,33 @@ def test_an_evaluation_waits_until_the_active_version_serves(dispatcher_stack, t
         runtime.loads.set()
 
 
-@pytest.mark.unit
-def test_a_route_stays_while_its_version_and_its_serving_config_are_the_ones_of_the_scenario() -> None:
-    status = Mock(current_request=lambda scenario: None)
-    admission = EvaluationAdmission.__new__(EvaluationAdmission)
-    admission.serving_status = status
+@pytest.mark.property
+def test_admission_preserves_a_route_until_its_weights_or_accepted_config_change(
+    dispatcher_stack, tmp_path: Path
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=LiveObjects(runtime=ProviderRuntime())))
+    admission = assemble_evaluations(dispatcher).admission
     served = ServedArtifact("version-1", "http://engine.test", "base")
-    for loaded, active, config, stays in (
-        ("weights", "version-1", {}, True),
-        ("weights", "version-2", {}, False),
-        ("weights", "version-1", {"temperature": 0}, False),
-        # A provider's model, which another harness does not change.
-        (None, "version-2", {}, True),
-        (None, "version-1", {"temperature": 0}, False),
+    for loaded, active, refusal, before, after in product(
+        (None, "weights"),
+        ("version-1", "version-2"),
+        (None, "refused field"),
+        (None, {}, {"temperature": 0.5}),
+        ({}, {"temperature": 0}, {"temperature": 0.5}),
     ):
-        current = Mock(
+        current = SimpleNamespace(
+            name="s",
+            components=SimpleNamespace(loaded_component=loaded),
             serving_artifact_id=lambda active=active: active,
-            served_serving_config=lambda c=config: c,
-            serving_config_refusal=None,
+            served_serving_config=lambda after=after: after,
+            serving_config_refusal=refusal,
         )
-        current.name = "s"
-        current.components.loaded_component = loaded
-        if stays:
-            admission.check_model_stays(current, served, {})
+        same_model = loaded is None or active == served.artifact_id
+        if refusal or (same_model and (before or {}) == after):
+            admission.check_model_stays(current, served, before)
         else:
             with pytest.raises(ModelNotReadyError, match=f"does not serve its active artifact {active} yet"):
-                admission.check_model_stays(current, served, {})
-    refused = Mock(
-        serving_artifact_id=lambda: "version-2",
-        served_serving_config=dict,
-        serving_config_refusal="refused field",
-    )
-    refused.name = "s"
-    refused.components.loaded_component = "weights"
-    admission.check_model_stays(refused, served, {"temperature": 0.5})
+                admission.check_model_stays(current, served, before)
 
 
 @pytest.mark.unit

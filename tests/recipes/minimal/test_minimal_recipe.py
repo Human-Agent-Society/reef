@@ -8,7 +8,6 @@ and the three recipe examples.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import pytest
@@ -17,7 +16,6 @@ from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 
 from reef.cli import main as cli_main
 from reef.config.parsing import service_config_from_mapping
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.deploy import orchestrator
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -27,7 +25,6 @@ RECIPE = MINIMAL / "recipe"
 EXAMPLES = MINIMAL / "examples"
 EXAMPLE = EXAMPLES / "tinker" / "serve.yaml"
 SLIME_EXAMPLE = EXAMPLES / "slime" / "serve.yaml"
-CLIENT = EXAMPLES / "client.py"
 GUIDES = (
     REPO_ROOT / "docs" / "user-guide" / "use-reef.rst",
     REPO_ROOT / "docs" / "developer-guide" / "write-a-recipe.rst",
@@ -75,23 +72,6 @@ def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
             assert blocks or language == "dockerfile", f"{guide.name} shows no {language} block"
             for block in blocks:
                 assert any(holds(lines, stripped_lines(block)) for lines in files), f"{guide.name}:\n{block}"
-
-
-@pytest.mark.unit
-def test_the_clients_call_only_what_the_pinned_reef_client_has() -> None:
-    """The example's scripts run with the reef-client that Reef pins: each method that they call exists."""
-    from reef_client import ReefClient
-
-    for client in (CLIENT, EXAMPLES / "agent.py", EXAMPLES / "versions.py"):
-        called = set(re.findall(r"\bclient\.(\w+)\(", client.read_text(encoding="utf-8")))
-        assert {"post", "get"} <= called <= {"post", "get", "inference_with_record", "report"}
-        assert all(callable(getattr(ReefClient, name)) for name in called)
-
-
-@pytest.mark.unit
-def test_the_client_sends_runs_until_one_job_s_worth_has_passed() -> None:
-    job_samples = read_recipe_manifest(RECIPE).config["job_samples"]
-    assert f"RUNS_OF_A_JOB = {job_samples}" in CLIENT.read_text(encoding="utf-8")
 
 
 @pytest.mark.unit

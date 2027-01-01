@@ -311,13 +311,21 @@ def test_two_threads_can_close_a_session(monkeypatch, session: LocalSession) -> 
         assert go_on.wait(10)
 
     monkeypatch.setattr(session, "stop", stop)
-    closers = [threading.Thread(target=session.close) for _ in range(2)]
-    for closer in closers:
-        closer.start()
-    assert stopping.wait(10)
-    go_on.set()
-    for closer in closers:
-        closer.join(10)
+    contenders = threading.Barrier(4, timeout=10)
+
+    def close_together():
+        contenders.wait()
+        session.close()
+        return session.closed
+
+    with ThreadPoolExecutor(4) as pool:
+        closers = [pool.submit(close_together) for _ in range(4)]
+        try:
+            assert stopping.wait(10)
+            assert not any(closer.done() for closer in closers)
+        finally:
+            go_on.set()
+        assert all(closer.result(10) for closer in closers)
     session.close()
     assert stops == ["stop"] and session.closed
 
@@ -351,7 +359,12 @@ def test_a_session_closes_while_its_tunnel_starts_and_keeps_no_tunnel(monkeypatc
 
 
 def test_a_provider_without_the_parts_of_a_container_run_says_so() -> None:
+    from reef.core.plugins import PluginConfigError
+    from reef.execution.sandbox.config import round_executor_class
+
     assert not RemoteExecutor.limits_network and not ModalExecutor.limits_network
+    with pytest.raises(PluginConfigError, match="cannot limit the network"):
+        round_executor_class({"provider": ModalExecutor.provider, "modal_image": "registry/recipe:1"})
     session = ModalSession(None)
     with pytest.raises(ProgramLaunchError, match="a Modal sandbox cannot limit its network"):
         session.limit_network(["example.com"])

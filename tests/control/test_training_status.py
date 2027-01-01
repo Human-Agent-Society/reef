@@ -25,8 +25,6 @@ from reef.control.workers import training as training_workers
 from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
 from reef.protocol.training.job_data import JobOutcome
 
-pytestmark = pytest.mark.unit
-
 
 def scenario_double(
     *,
@@ -76,53 +74,57 @@ def training_status(scenario: SimpleNamespace, others: Mapping[str, SimpleNamesp
     return TrainingStatus(LiveObjects(), registry_double(scenario, others), TrainingErrors())
 
 
-def test_status_exposes_the_ready_state_and_the_record_loss_without_job_fields() -> None:
+@pytest.mark.property
+def test_status_keeps_loss_progress_and_last_commit_local_to_each_scenario() -> None:
     loss = {"record_data_incomplete": True, "evicted_record_count": 2, "evicted_body_bytes": 10}
-    status = training_status(scenario_double(job_data_ready=True, record_loss=loss)).build()["scenarios"]["s"]
-
-    assert status["job_data_ready"] is True
-    assert status["pipeline"] == {**loss, "pending_requests": 0}
-    assert "training_mode" not in status
-    # The trainer has no job loop.
-    assert "training_jobs" not in status
-    assert "finished_jobs" not in status
-
-
-def test_status_exposes_the_last_training_commit() -> None:
     committed = {
         "commit_number": 3,
         "recorded_at": 1_756_400_000.0,
         "metrics": {"skipped": "no proposal", "selection": {"reason": "candidate lost"}},
     }
-    reader = training_status(scenario_double(last_training_commit=committed))
+    for ready in (False, True):
+        for loss_name, committed_name in (("s", "other"), ("other", "s")):
+            scenarios = {
+                loss_name: scenario_double(job_data_ready=ready, record_loss=loss),
+                committed_name: scenario_double(last_training_commit=committed),
+            }
+            rows = training_status(scenarios["s"], {"other": scenarios["other"]}).build()["scenarios"]
+            assert rows[loss_name]["job_data_ready"] is ready
+            assert rows[loss_name]["pipeline"] == {**loss, "pending_requests": 0}
+            assert rows[loss_name]["last_training_commit"] is None
+            assert rows[committed_name]["last_training_commit"] == committed
+            assert rows[committed_name]["pipeline"] == {"pending_requests": 0}
+            for status in rows.values():
+                assert {"training_mode", "training_jobs", "finished_jobs"}.isdisjoint(status)
 
-    assert reader.build()["scenarios"]["s"]["last_training_commit"] == committed
 
-
+@pytest.mark.property
 def test_status_names_the_served_artifact_and_the_inference_admission() -> None:
     class Runtime:
         open = False
+        active = 0
         per_scenario_adapters = False
 
         @property
         def inference_admission_status(self):
-            return {"open": self.open, "active": 0}
+            return {"open": self.open, "active": self.active}
 
     runtime = Runtime()
     scenario = scenario_double(runtime=runtime)
     reader = training_status(scenario)
 
-    status = reader.build()["scenarios"]["s"]
-    assert status["served_artifact_id"] == "base"
-    assert status["inference_admission"] == {"open": False, "active": 0}
+    for artifact in ("base", "trained"):
+        scenario.served_artifact_id = lambda artifact=artifact: artifact
+        for opened in (True, False):
+            runtime.open = opened
+            for active in range(4):
+                runtime.active = active
+                status = reader.build()["scenarios"]["s"]
+                assert status["served_artifact_id"] == artifact
+                assert status["inference_admission"] == {"open": opened, "active": active}
 
-    scenario.served_artifact_id = lambda: "trained"
-    runtime.open = True
-    status = reader.build()["scenarios"]["s"]
-    assert status["served_artifact_id"] == "trained"
-    assert status["inference_admission"] == {"open": True, "active": 0}
 
-
+@pytest.mark.unit
 def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer() -> None:
     finished = JobOutcome("job-2", "stub", "finished")
     jobs = (
@@ -170,22 +172,22 @@ def serving_status(live: LiveObjects) -> Mapping[str, object]:
     return TrainingStatus(live, registry_double(scenario_double()), TrainingErrors()).serving_status()
 
 
-def test_status_reports_the_adapter_residency_that_the_runtime_of_the_weights_reports() -> None:
-    residency = {"resident": 1, "capacity": 2}
-    resident = live_objects(runtime=ResidencyRuntime(residency))
-
-    assert serving_status(resident) == {"adapters": residency}
-    # A deployment that also evolves a harness reports the residency of its weights the same way.
-    with_harness = replace(resident, harness=DeclaredFacts(name="harness"))
-    assert serving_status(with_harness) == {"adapters": residency}
-    # A runtime that reports no residency, and a deployment that trains no weights, add nothing.
+@pytest.mark.property
+def test_adapter_residency_tracks_only_the_training_runtime_across_capacity_changes() -> None:
+    for capacity in range(1, 6):
+        for count in range(capacity + 1):
+            residency = {"resident": count, "capacity": capacity}
+            resident = live_objects(runtime=ResidencyRuntime(residency))
+            with_harness = replace(resident, harness=DeclaredFacts(name="harness"))
+            assert serving_status(resident) == serving_status(with_harness) == {"adapters": residency}
+            assert serving_status(LiveObjects(runtime=ResidencyRuntime(residency))) == {}
     assert serving_status(live_objects()) == {}
-    assert serving_status(LiveObjects(runtime=ResidencyRuntime(residency))) == {}
     # A runtime that cannot answer leaves the rest of the status readable.
     failing = live_objects(runtime=ResidencyRuntime(failure=RuntimeError("engines are down")))
     assert serving_status(failing) == {"error": "RuntimeError: engines are down"}
 
 
+@pytest.mark.unit
 def test_status_reports_a_build_failure_beside_a_training_failure_until_it_ends() -> None:
     reader = training_status(scenario_double())
     reader.errors.record("s", "RuntimeError: backend failed", local_error_source(None))
@@ -206,26 +208,30 @@ def test_status_reports_a_build_failure_beside_a_training_failure_until_it_ends(
     assert "s" in recovered["scenarios"]
 
 
-def test_one_scenario_whose_status_fails_leaves_the_status_of_the_others() -> None:
-    """A scenario whose status read raises is named in the error; the scenarios before and after it report."""
-    first, failing, last = scenario_double(), scenario_double(), scenario_double(job_data_ready=True)
+@pytest.mark.property
+def test_each_scenario_recovers_its_own_status_after_any_other_failures() -> None:
+    from itertools import product
+
+    scenarios = {"s": scenario_double(), "u": scenario_double(), "v": scenario_double(job_data_ready=True)}
+    reader = training_status(scenarios["s"], {"u": scenarios["u"], "v": scenarios["v"]})
+    healthy = reader.build()
 
     def fail() -> bool:
         raise KeyError("held sample")
 
-    failing.trainer.job_data_ready = fail
-    reader = training_status(first, {"u": failing, "v": last})
-
-    status = reader.build()
-
-    assert set(status["scenarios"]) == {"s", "v"}
-    assert status["scenarios"]["v"]["job_data_ready"] is True
-    assert status["error"] == "u: KeyError: 'held sample'"
-    # A second failure is reported beside the first.
-    first.trainer.job_data_ready = fail
-    status = reader.build()
-    assert set(status["scenarios"]) == {"v"}
-    assert status["error"] == "s: KeyError: 'held sample'\nu: KeyError: 'held sample'"
+    for states in product((True, False), repeat=len(scenarios)):
+        failing = set()
+        for name, broken in zip(scenarios, states, strict=True):
+            scenarios[name].trainer.job_data_ready = fail if broken else lambda name=name: name == "v"
+            if broken:
+                failing.add(name)
+        status = reader.build()
+        assert status["scenarios"] == {k: v for k, v in healthy["scenarios"].items() if k not in failing}
+        if failing:
+            assert status["error"] == "\n".join(f"{k}: KeyError: 'held sample'" for k in sorted(failing))
+        else:
+            assert not status["error"]
+            assert status["scenarios"]["v"]["job_data_ready"] is True
 
 
 class RecordingEvent(Event):
@@ -249,15 +255,15 @@ def worker_wait_timeout(scenario: SimpleNamespace) -> float | None:
     return ready.timeouts[-1]
 
 
-def test_an_idle_worker_sleeps_until_the_next_record() -> None:
-    assert worker_wait_timeout(scenario_double()) is None
+@pytest.mark.property
+def test_a_worker_polls_only_while_the_trainer_needs_it() -> None:
+    scenario = scenario_double()
+    for polling in (False, True, False):
+        scenario.trainer.needs_polling = lambda polling=polling: polling
+        assert worker_wait_timeout(scenario) == (training_workers.POLL_SECONDS if polling else None)
 
 
-def test_a_worker_whose_trainer_needs_polling_looks_again_without_a_request() -> None:
-    # A running job saves checkpoints without a new request that wakes the worker.
-    assert worker_wait_timeout(scenario_double(needs_polling=True)) == training_workers.POLL_SECONDS
-
-
+@pytest.mark.unit
 def test_worker_unregisters_itself_on_unexpected_wait_error(monkeypatch: pytest.MonkeyPatch) -> None:
     first_failed = Event()
     second_ran = Event()
@@ -292,15 +298,23 @@ def test_worker_unregisters_itself_on_unexpected_wait_error(monkeypatch: pytest.
             worker.thread.join(timeout=30.0)
 
 
+@pytest.mark.property
 def test_exiting_worker_does_not_remove_replacement_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     workers = LocalTrainingWorkers(registry_double(SimpleNamespace(name="s")), TrainingErrors(), held=False)
     monkeypatch.setattr(workers, "wait", lambda scenario, component, ready: False)
-    replacement = LocalBackendWorker(Event(), Thread(target=lambda: None))
-    workers.workers[("s", "c")] = replacement
-    workers.run_worker("s", "c", Event())
-    assert workers.workers.get(("s", "c")) is replacement
+    for component in ("c", "weights", None):
+        for replaced in (True, False):
+            key = ("s", component)
+            current = LocalBackendWorker(Event(), Thread(target=lambda: None))
+            workers.workers[key] = current
+            workers.run_worker("s", component, Event() if replaced else current.ready)
+            if replaced:
+                assert workers.workers[key] is current
+            else:
+                assert key not in workers.workers
 
 
+@pytest.mark.unit
 def test_concurrent_start_during_worker_teardown_does_not_restart_when_stopping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -339,6 +353,7 @@ def test_concurrent_start_during_worker_teardown_does_not_restart_when_stopping(
             worker.thread.join(timeout=30.0)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("held", ["wait", "record"])
 def test_a_start_while_a_worker_fails_starts_its_replacement(monkeypatch: pytest.MonkeyPatch, held: str) -> None:
     """The start arrives before the failing ``wait`` raises, or while the worker records its error."""
@@ -387,6 +402,7 @@ def test_a_start_while_a_worker_fails_starts_its_replacement(monkeypatch: pytest
             worker.thread.join(timeout=30.0)
 
 
+@pytest.mark.unit
 def test_failed_replacement_launch_rolls_back_registration(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

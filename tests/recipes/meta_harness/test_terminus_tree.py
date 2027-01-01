@@ -26,10 +26,6 @@ from reef.harness.tree.tree import HarnessTree
 BINDING = ModelBinding(base_url="http://127.0.0.1:9", model="openai/gpt-4o", api_key="k")
 
 
-def _tree(**files: str) -> dict[str, str]:
-    return dict(files)
-
-
 def _render(tmp_path: Path, source: dict[str, str], binding: ModelBinding | None = None) -> dict[str, str]:
     """``source`` rendered for terminus, with ``binding``'s overlays when given, and written under ``tmp_path``."""
     descriptor = get_adapter("terminus")
@@ -42,28 +38,23 @@ def _render(tmp_path: Path, source: dict[str, str], binding: ModelBinding | None
     return files
 
 
-@pytest.mark.unit
-def test_an_empty_tree_is_stock_terminus() -> None:
-    # The equivalence the baseline rests on: no node, no override.
-    assert terminus_kwargs({}) == {}
-    assert instruction_paths("/root", {}) == []
-    assert skill_roots("/root", {}) == []
+@pytest.mark.property
+def test_only_nonblank_rules_change_stock_terminus_instruction_paths(tmp_path) -> None:
+    for content in (None, "", "  \n", "Be brief.\n", "  Read files.  "):
+        tree = {"terminus/AGENTS.md": content} if content is not None else {}
+        assert terminus_kwargs(tree) == {}
+        assert skill_roots(str(tmp_path), tree) == []
+        expected = [tmp_path / "terminus/AGENTS.md"] if content and content.strip() else []
+        assert instruction_paths(str(tmp_path), tree) == expected
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_config_that_is_not_an_object_is_a_tree_defect() -> None:
-    with pytest.raises(TerminusTreeError, match="must be an object"):
-        terminus_kwargs(_tree(**{"terminus/config.json": "[1, 2]"}))
+    for value in (None, True, "a", 7, [1, 2]):
+        with pytest.raises(TerminusTreeError, match="must be an object"):
+            terminus_kwargs({"terminus/config.json": json.dumps(value)})
     with pytest.raises(TerminusTreeError, match="not valid JSON"):
-        terminus_kwargs(_tree(**{"terminus/config.json": "{"}))
-
-
-@pytest.mark.unit
-def test_rules_become_an_extra_instruction_path() -> None:
-    tree = _tree(**{"terminus/AGENTS.md": "Be brief.\n"})
-    assert instruction_paths("/root", tree) == [Path("/root/terminus/AGENTS.md")]
-    # Whitespace is not a rules node; Harbor would append an empty file.
-    assert instruction_paths("/root", _tree(**{"terminus/AGENTS.md": "  \n"})) == []
+        terminus_kwargs({"terminus/config.json": "{"})
 
 
 @pytest.mark.unit
@@ -85,10 +76,12 @@ def test_the_agent_spec_names_harbors_own_agent_and_carries_the_tree(tmp_path: P
     assert spec["skills"] == [str(tmp_path / "terminus/skills")]
 
 
-@pytest.mark.unit
-def test_a_tree_without_a_model_name_cannot_run() -> None:
-    with pytest.raises(TerminusTreeError, match="carries no model_name"):
-        runner.agent_spec("/root", {})
+@pytest.mark.integration
+def test_a_tree_without_a_model_name_cannot_run(tmp_path) -> None:
+    _render(tmp_path, {"rules.md": "Be brief."})
+    for tree in ({}, load_tree(tmp_path)):
+        with pytest.raises(TerminusTreeError, match="carries no model_name"):
+            runner.agent_spec(str(tmp_path), tree)
 
 
 @pytest.mark.unit
@@ -104,16 +97,17 @@ def test_runner_refuses_extension_before_importing_or_executing_it(monkeypatch) 
         runner.agent_spec("/root", tree)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("task", [".", "..", "", ".hidden", "we*ird?"])
-def test_a_task_that_cannot_name_a_trial_file_is_refused(task: str) -> None:
+def test_a_task_that_cannot_name_a_trial_file_is_refused(tmp_path: Path, task: str) -> None:
     # The task arrives in the run prompt, and a collected task can come from
     # recorded traffic, so it never becomes a path component unchecked.
     with pytest.raises(TerminusTreeError):
-        runner.trial_slug(task)
+        runner.write_trial(runner.trial_record(task, {"acc": 1.0}, tmp_path), tmp_path / "sessions")
+    assert not list(tmp_path.rglob("*.json"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("task", "name"),
     [
@@ -129,59 +123,36 @@ def test_the_trial_file_always_lands_inside_the_session_directory(tmp_path: Path
     sessions = tmp_path / "sessions"
     written = runner.write_trial(runner.trial_record(task, {"acc": 1.0}, tmp_path), sessions)
     assert written.resolve() == sessions.resolve() / f"{name}.json"
+    (event,) = TrialReader()(sessions)
+    assert event["task"] == task and event["reward"] == 1.0
 
 
-def _trajectory(steps: list) -> str:
-    return json.dumps({"schema_version": "ATIF-v1.4", "steps": steps})
+MISSING_REWARD = "No reward file found at /t/verifier/reward.txt or /t/verifier/reward.json"
 
 
-@pytest.mark.unit
-def test_atif_steps_orders_continuations_numerically(tmp_path: Path) -> None:
-    # Terminus 2 opens a new continuation file after each summarization pass;
-    # name order puts cont-1 before the base file and cont-10 before cont-2.
-    for index, step in ((0, 1), (2, 3), (10, 11)):
-        name = "trajectory.json" if index == 0 else f"trajectory.cont-{index}.json"
-        (tmp_path / name).write_text(_trajectory([{"n": step}]))
-    assert runner.atif_steps(tmp_path) == [{"n": 1}, {"n": 3}, {"n": 11}]
-
-
-@pytest.mark.unit
-def test_a_torn_trajectory_costs_its_steps_not_the_trial(tmp_path: Path) -> None:
-    (tmp_path / "trajectory.json").write_text(_trajectory([{"n": 1}]))
-    (tmp_path / "trajectory.cont-1.json").write_text("{ truncated")
-    assert runner.atif_steps(tmp_path) == [{"n": 1}]
-
-
-@pytest.mark.unit
-def test_a_missing_reward_with_no_verifier_output_names_the_mount_problem(tmp_path: Path) -> None:
-    missing = "No reward file found at /t/verifier/reward.txt or /t/verifier/reward.json"
-    verifier = tmp_path / "trials" / "hello-world__a1" / "verifier"
-    verifier.mkdir(parents=True)
-    # Harbor made the directory on the host, and the container's writes never reached it.
-    assert "the Docker VM does not share that path" in runner.mount_error(missing, tmp_path)
-    # The verifier's own output reached the host: it ran and wrote no reward, which is the task's result.
-    (verifier / "test-stdout.txt").write_text("1 failed\n")
-    assert runner.mount_error(missing, tmp_path) == missing
-    assert runner.mount_error("docker compose build failed", tmp_path) == "docker compose build failed"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(("environment", "names_the_mount"), [("docker", True), ("e2b", False)])
-def test_a_trial_without_a_reward_names_the_mount_problem_only_for_local_docker(
-    tmp_path: Path, monkeypatch, environment: str, names_the_mount: bool
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("environment", "failure", "output", "names_the_mount"),
+    [
+        ("docker", MISSING_REWARD, False, True),
+        ("docker", MISSING_REWARD, True, False),
+        ("docker", "docker compose build failed", False, False),
+        ("e2b", MISSING_REWARD, False, False),
+    ],
+)
+def test_only_a_missing_reward_and_missing_output_on_local_docker_point_to_a_mount_problem(
+    tmp_path: Path, monkeypatch, environment: str, failure: str, output: bool, names_the_mount: bool
 ) -> None:
-    # reef-eval stands in: its trial made the verifier directory on the host
-    # and got no reward. Only a local Docker container bind-mounts that
-    # directory; a remote E2B sandbox's missing reward is the task's result.
-    missing = "No reward file found at /t/verifier/reward.txt or /t/verifier/reward.json"
-
     class Lab:
         def __init__(self, trials_dir: Path) -> None:
             self.trials_dir = trials_dir
 
         async def run(self, task: str, agent: dict, **options: object) -> SimpleNamespace:
-            (self.trials_dir / f"{task}__a1" / "verifier").mkdir(parents=True)
-            return SimpleNamespace(rewards=None, tags={"error": missing}, uri=None)
+            verifier = self.trials_dir / f"{task}__a1" / "verifier"
+            verifier.mkdir(parents=True)
+            if output:
+                (verifier / "test-stdout.txt").write_text("1 failed\n")
+            return SimpleNamespace(rewards=None, tags={"error": failure}, uri=None)
 
     monkeypatch.setitem(sys.modules, "reef_eval", SimpleNamespace(Lab=Lab))
     _render(tmp_path / "root", {}, BINDING)
@@ -191,12 +162,15 @@ def test_a_trial_without_a_reward_names_the_mount_problem_only_for_local_docker(
     monkeypatch.setenv(ENVIRONMENT_ENV, environment)
 
     assert runner.run("hello-world") == 1
-    error = json.loads((tmp_path / "sessions" / "hello-world.json").read_text())["error"]
-    assert error.startswith(missing)
-    assert ("the Docker VM does not share that path" in error) == names_the_mount
+    (event,) = TrialReader()(tmp_path / "sessions")
+    assert event["failed"] and event["reward"] is None
+    if names_the_mount:
+        assert event["error"].startswith(failure) and "the Docker VM does not share that path" in event["error"]
+    else:
+        assert event["error"] == failure
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("names_its_trial", [True, False])
 def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
     tmp_path: Path, monkeypatch, names_its_trial: bool
@@ -204,10 +178,10 @@ def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
     """An earlier trial of the same task stays in a reused trials directory: the record holds this run's steps alone,
     from the trial Harbor's URI names, or, with no URI, the one trial directory the run made."""
 
-    def dump(trial: Path, message: str) -> None:
-        (trial / "agent").mkdir(parents=True)
-        steps = [{"step_id": 1, "source": "agent", "message": message}]
-        (trial / "agent" / "trajectory.json").write_text(json.dumps({"steps": steps}))
+    def dump(trial: Path, message: str, name: str = "trajectory.json") -> None:
+        (trial / "agent").mkdir(parents=True, exist_ok=True)
+        steps = [{"source": "agent", "message": message}]
+        (trial / "agent" / name).write_text(json.dumps({"schema_version": "ATIF-v1.4", "steps": steps}))
 
     trials = tmp_path / "trials"
     dump(trials / "hello-world__old", "from the earlier trial")
@@ -218,9 +192,16 @@ def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
 
         async def run(self, task: str, agent: dict, **options: object) -> SimpleNamespace:
             trial = self.trials_dir / f"{task}__new"
-            dump(trial, "from this run")
+            # A torn continuation must not lose the reward or prevent later steps loading in numeric order.
+            dump(trial, "last", "trajectory.cont-10.json")
+            dump(trial, "first")
+            (trial / "agent" / "trajectory.cont-1.json").write_text("{ truncated")
+            dump(trial, "second", "trajectory.cont-2.json")
+            if names_its_trial:
+                # A second new trial makes the directory alone ambiguous, so only the URI can identify ours.
+                dump(self.trials_dir / f"{task}__other", "from another run")
             uri = trial.resolve().as_uri() if names_its_trial else None
-            return SimpleNamespace(rewards={"reward": 1.0}, tags={}, uri=uri)
+            return SimpleNamespace(rewards={"accuracy": 1.0}, tags={}, uri=uri)
 
     monkeypatch.setitem(sys.modules, "reef_eval", SimpleNamespace(Lab=Lab))
     _render(tmp_path / "root", {}, BINDING)
@@ -230,21 +211,10 @@ def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
     monkeypatch.setenv(ENVIRONMENT_ENV, "docker")
 
     assert runner.run("hello-world") == 0
-    record = json.loads((tmp_path / "sessions" / "hello-world.json").read_text())
-    assert [step["message"] for step in record["steps"]] == ["from this run"]
-
-
-@pytest.mark.unit
-def test_the_written_trial_is_what_the_reader_parses(tmp_path: Path) -> None:
-    trials, sessions = tmp_path / "trials", tmp_path / "sessions"
-    trials.mkdir()
-    (trials / "trajectory.json").write_text(_trajectory([{"n": 1}]))
-    runner.write_trial(runner.trial_record("hello-world", {"accuracy": 1.0}, trials), sessions)
-
-    events = TrialReader()(sessions)
-    assert [event["type"] for event in events] == ["verifier", "step"]
+    events = TrialReader()(tmp_path / "sessions")
+    assert [event["type"] for event in events] == ["verifier", "step", "step", "step"]
     assert events[0]["reward"] == 1.0 and events[0]["task"] == "hello-world"
-    assert events[1]["n"] == 1
+    assert [step["message"] for step in events[1:]] == ["first", "second", "last"]
 
 
 @pytest.mark.unit
@@ -262,7 +232,10 @@ def test_load_tree_reads_both_roots_and_skips_the_run_s_own_output(tmp_path: Pat
     assert skill_roots(tmp_path, loaded) == [tmp_path / "terminus-commands"]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_load_tree_refuses_a_root_that_is_not_a_directory(tmp_path: Path) -> None:
-    with pytest.raises(TerminusTreeError, match="is not a directory"):
-        load_tree(tmp_path / "missing")
+    file = tmp_path / "file"
+    file.write_text("{}")
+    for root in (tmp_path / "missing", file, file / "nested"):
+        with pytest.raises(TerminusTreeError, match="is not a directory"):
+            load_tree(root)

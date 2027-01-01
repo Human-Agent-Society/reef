@@ -2,7 +2,7 @@
 
 import pytest
 
-from reef.control.ingest import member_share, replay_selection, resolve_selection
+from reef.control.ingest import replay_selection, resolve_selection
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.request_job_data import RequestBatches, RequestDataError
 from reef.core.training_request import TrainingRequest, request_parameter
@@ -86,50 +86,44 @@ def test_repeat_is_kept_with_the_selection_and_compared_on_a_retry():
         replay_selection(request, request_sets([{"name": "short", "repeat": 4}, {"name": "long"}]), stored, None)
 
 
-def test_a_fraction_selects_that_share_and_the_same_one_for_the_same_request():
-    samples = trajectory_samples(long="abcdefghij")
+def test_fractional_repeats_add_the_same_share_to_each_whole_pass_and_survive_replay():
+    names = "abcdefghij"
+    samples = trajectory_samples(long=names, other="z")
     request = TrainingRequest("fit", "", "", id="fit")
-    sets = request_sets([{"name": "long", "repeat": 0.3}])
-    saved = resolve_selection(request, sets, samples)
-    assert len(saved.samples) == 3
-    assert list(saved.samples) == sorted(saved.samples)
-    assert saved.repeated_samples == {}
-    assert resolve_selection(request, sets, samples) == saved
-    assert len(resolve_selection(request, request_sets([{"name": "long", "repeat": 0.01}]), samples).samples) == 1
+    previous = set()
+    for tenths in range(1, 10):
+        fraction = tenths / 10
+        sets = request_sets([{"name": "long", "repeat": fraction}])
+        share = resolve_selection(request, sets, samples)
+        assert len(share.samples) == tenths
+        assert tuple(sorted(share.samples)) == share.samples
+        assert share.repeated_samples == {}
+        assert resolve_selection(request, sets, samples) == share
+        # Larger shares add groups without losing any already selected for the same request.
+        assert previous < set(share.samples)
+        previous = set(share.samples)
+
+        for passes in (1, 2, 7):
+            sources = request_sets([{"name": "other"}, {"name": "long", "repeat": passes + fraction}])
+            saved = resolve_selection(request, sources, samples)
+            assert saved.samples == ("z", *names)
+            assert "z" not in saved.repeated_samples
+            assert [saved.repeated_samples.get(name, 1) for name in names] == [
+                passes + (name in share.samples) for name in names
+            ]
+            stored = TrainingRequest.from_json(saved.to_json(), request_id="fit")
+            assert stored == saved
+            assert "extra_positions" not in request_parameter(saved)
+            assert replay_selection(request, sources, stored, None) == saved
 
 
-def test_a_fraction_above_one_trains_a_share_one_time_more():
-    samples = trajectory_samples(long="abcdefghij", other="z")
-    request = TrainingRequest("fit", "", "", id="fit")
-    for repeat, base, more in ((1.3, 1, 3), (2.5, 2, 5)):
-        sets = request_sets([{"name": "other"}, {"name": "long", "repeat": repeat}])
-        saved = resolve_selection(request, sets, samples)
-        assert saved.samples == ("z", *"abcdefghij")
-        counts = [saved.repeated_samples.get(name, 1) for name in saved.samples]
-        assert counts[0] == 1
-        assert sorted(counts[1:]) == [base] * (10 - more) + [base + 1] * more
-        stored = TrainingRequest.from_json(saved.to_json(), request_id="fit")
-        assert stored == saved
-        assert "extra_positions" not in request_parameter(saved)
-        # A retry keeps the share that the first send chose.
-        assert replay_selection(request, sets, stored, None) == saved
-
-
-def test_a_repeat_has_no_upper_limit():
+def test_repeats_can_select_a_single_sample_or_many_whole_passes():
     samples = trajectory_samples(short="ab")
     request = TrainingRequest("fit", "", "", id="fit")
-    saved = resolve_selection(request, request_sets([{"name": "short", "repeat": 5000}]), samples)
-    assert saved.repeated_samples == {"a": 5000, "b": 5000}
-
-
-def test_equal_fractions_choose_equal_shares():
-    samples = trajectory_samples(long="abcde")
-    request = TrainingRequest("fit", "", "", id="fit")
-    shares = {
-        resolve_selection(request, request_sets([{"name": "long", "repeat": repeat}]), samples).extra_positions
-        for repeat in (1.3, 2.3, 7.3)
-    }
-    assert len(shares) == 1
+    tiny = resolve_selection(request, request_sets([{"name": "short", "repeat": 0.01}]), samples)
+    assert len(tiny.samples) == 1
+    large = resolve_selection(request, request_sets([{"name": "short", "repeat": 5000}]), samples)
+    assert large.repeated_samples == {"a": 5000, "b": 5000}
 
 
 def test_a_share_below_one_keeps_its_precision():
@@ -144,15 +138,24 @@ def test_a_caller_cannot_send_the_extra_positions():
         TrainingRequest.from_command({"text": "fit", "session": "", "artifact_id": "", "extra_positions": [0]})
 
 
-def test_the_extra_share_keeps_a_comparison_group_whole():
+@pytest.mark.parametrize(("groups", "size"), [(4, 3), (6, 4)])
+def test_partial_and_extra_passes_select_the_same_whole_comparison_groups(groups, size):
     samples = memory_samples("s", memory_data_store())
-    for index in range(12):
-        metadata = {"kind": "trajectory", "trajectory_sets": ["one"], "group_id": f"g{index // 3}"}
-        samples.data.create("s", [NewItem(f"t{index:02}", TRAJECTORY, metadata)])
+    names = [f"t{index:02}" for index in range(groups * size)]
+    for index, name in enumerate(names):
+        metadata = {"kind": "trajectory", "trajectory_sets": ["one"], "group_id": f"g{index // size}"}
+        samples.data.create("s", [NewItem(name, TRAJECTORY, metadata)])
     request = TrainingRequest("fit", "", "", id="fit")
-    saved = resolve_selection(request, request_sets([{"name": "one", "repeat": 1.5}]), samples)
-    assert len(saved.extra_positions) == 6
-    assert len({position // 3 for position in saved.extra_positions}) == 2
+
+    def selection(repeat):
+        return resolve_selection(request, request_sets([{"name": "one", "repeat": repeat}]), samples)
+
+    chosen = selection(0.5).samples
+    repeated = selection(1.5)
+    assert tuple(repeated.samples[i] for i in repeated.extra_positions) == chosen
+    assert len(chosen) == len(names) // 2
+    for start in range(0, len(names), size):
+        assert len(set(names[start : start + size]).intersection(chosen)) in (0, size)
 
 
 @pytest.mark.parametrize("extra", [[0, 0], [2], [-1], [True], ["0"], [1], None, 1])
@@ -168,13 +171,6 @@ def test_extra_positions_belong_to_a_source_with_a_fractional_repeat(extra):
     }
     with pytest.raises(MessageError, match="extra"):
         TrainingRequest.from_json({**request, "sources": sources, "extra_positions": extra})
-
-
-def test_a_share_keeps_a_comparison_group_whole():
-    groups = {f"{group}{index}": group for group in "abcdef" for index in range(4)}
-    chosen = member_share(groups, 0.5, "seed")
-    assert len(chosen) == 12
-    assert len({groups[item] for item in chosen}) == 3
 
 
 def test_sets_that_share_a_trajectory_need_the_same_repeat():

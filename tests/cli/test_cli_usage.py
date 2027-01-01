@@ -15,32 +15,23 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_no_command_prints_usage_to_stderr_and_exits_2() -> None:
-    """Running ``reef`` without a command is a usage error."""
-    result = _run_cli()
+def test_help_flags_and_usage_errors_show_the_same_usage_text() -> None:
+    help_text = _run_cli("--help")
+    assert help_text.returncode == 0 and help_text.stderr == ""
+    assert help_text.stdout.startswith("usage: reef")
 
-    assert result.returncode == 2
-    assert result.stdout == ""
-    assert result.stderr.startswith("usage: reef")
+    short = _run_cli("-h")
+    assert short.returncode == 0 and short.stderr == ""
+    assert short.stdout == help_text.stdout
 
+    missing = _run_cli()
+    assert missing.returncode == 2 and missing.stdout == ""
+    assert missing.stderr == help_text.stdout
 
-def test_help_flags_print_usage_to_stdout_and_exit_0() -> None:
-    """``reef -h`` and ``reef --help`` remain successful help requests."""
-    for flag in ("-h", "--help"):
-        result = _run_cli(flag)
-
-        assert result.returncode == 0
-        assert result.stdout.startswith("usage: reef")
-        assert result.stderr == ""
-
-
-def test_unknown_command_keeps_stderr_and_exit_2() -> None:
-    """An unknown command still reports on stderr and exits 2."""
-    result = _run_cli("bogus")
-
-    assert result.returncode == 2
-    assert result.stdout == ""
-    assert result.stderr.startswith("reef: unknown command 'bogus'")
+    unknown = _run_cli("bogus")
+    assert unknown.returncode == 2 and unknown.stdout == ""
+    assert unknown.stderr.startswith("reef: unknown command 'bogus'")
+    assert unknown.stderr.endswith(help_text.stdout)
 
 
 def test_version_flags_are_unchanged() -> None:

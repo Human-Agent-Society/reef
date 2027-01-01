@@ -61,7 +61,7 @@ def ray_group(monkeypatch: pytest.MonkeyPatch):
     group.release()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_train_group_methods_fan_out(ray_group) -> None:
     group, workers, *_ = ray_group
 
@@ -74,9 +74,22 @@ def test_train_group_methods_fan_out(ray_group) -> None:
         assert worker.parallel_layout.calls == [((), {})]
         assert worker.save_model.calls == [((4,), {"force_sync": True})]
         assert worker.export_hf.calls == [((4,), {})]
+    workers[0].pop_metrics.result.update({"train/step": 3, "perf/update_weights_time": 1.5})
+    workers[1].pop_metrics.result.update(
+        {"train/step": 3, "train/loss": 1.25, "train/grad_norm": 2.0, "perf/update_weights_time": 9.0}
+    )
     metrics = group.async_pop_metrics()
     assert isinstance(metrics, ExecutorFuture)
-    assert resolve(metrics) == [{"rank": 0}, {"rank": 1}]  # every rank drains: the last pipeline stage logs a step
+    first, last = resolve(metrics)
+    assert (first["rank"], last["rank"]) == (0, 1)
+    # The last stage owns the loss. Rank zero wins shared keys, even across an empty middle rank.
+    assert merge_rank_metrics([first, {}, last]) == {
+        "rank": 0,
+        "train/step": 3,
+        "train/loss": 1.25,
+        "train/grad_norm": 2.0,
+        "perf/update_weights_time": 1.5,
+    }
 
 
 @pytest.mark.unit
@@ -94,16 +107,3 @@ def test_ray_launcher_preserves_placement_and_releases_only_owned_workers(ray_gr
     assert all(target is not placement[0] for target, _ in killed)
     with pytest.raises(RuntimeError, match="not running"):
         _ = group.executor
-
-
-@pytest.mark.unit
-def test_rank_metrics_merge_keeps_the_last_stage_step_and_rank0_on_a_shared_key() -> None:
-    first_stage = {"train/step": 3, "perf/update_weights_time": 1.5}
-    last_stage = {"train/step": 3, "train/loss": 1.25, "train/grad_norm": 2.0, "perf/update_weights_time": 9.0}
-
-    assert merge_rank_metrics([first_stage, {}, last_stage]) == {
-        "train/step": 3,
-        "train/loss": 1.25,
-        "train/grad_norm": 2.0,
-        "perf/update_weights_time": 1.5,
-    }

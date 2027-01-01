@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import sys
 import types
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -32,17 +33,19 @@ def _stub_module(monkeypatch: pytest.MonkeyPatch, name: str, **attributes):
     return module
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_node_address_honors_deployment_override(monkeypatch: pytest.MonkeyPatch) -> None:
     http_utils = importlib.import_module("slime.utils.http_utils")
     misc = importlib.import_module("slime.utils.misc")
-    monkeypatch.setattr(misc, "get_free_port", lambda *, start_port, consecutive: start_port + consecutive)
-    monkeypatch.setattr(http_utils, "get_host_info", lambda: ("worker", "[2001:db8::1]"))
-
+    # The first two ports are free, but the first three-port block starts after the occupied port.
+    monkeypatch.setattr(misc, "is_port_available", lambda port: port != 12002)
+    monkeypatch.setenv(http_utils.SLIME_HOST_IP_ENV, "[2001:db8::1]")
     assert worker_hooks.reef_node_ip_and_free_port(12000, 3) == ("2001:db8::1", 12003)
+    monkeypatch.setenv(http_utils.SLIME_HOST_IP_ENV, "192.0.2.1")
+    assert worker_hooks.reef_node_ip_and_free_port(12000, 2) == ("192.0.2.1", 12000)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[object] = []
 
@@ -74,10 +77,14 @@ def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.M
     assert "topk_indices" in seen[0][0]
     assert "action_masks" not in seen[0][0]
 
-    model = _stub_module(monkeypatch, "slime.backends.megatron_utils.model", get_batch=get_batch)
-    worker_hooks._install_external_batch_keys(family_args("sao"))
-    assert model.get_batch(None, ["tokens"]) == "batch"
-    assert "action_masks" in seen[-1][0]
+    # The same installed wrapper must see each subsequent job, with no stale or duplicate keys.
+    for family in ("sao", "sft", "openclawrl"):
+        vars(args).update(vars(family_args(family, reef_external_batch_keys=("tokens", "extra", "extra"))))
+        declared = resolve_loss_family(family).external_batch_keys
+        assert model.get_batch(None, ["tokens"], "extra", flag=True) == "batch"
+        keys, positional, options = seen[-1]
+        assert keys == ["tokens", *declared, "extra"]
+        assert positional == ("extra",) and options == {"flag": True}
 
     worker_hooks._install_step_batch_size()
     wrapped_loss = loss.loss_function
@@ -150,7 +157,7 @@ def test_metric_and_rollout_logging_hooks_keep_reef_fields_local(monkeypatch: py
     assert captured[1]["action_masks"][0].dtype == torch.float32
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_critic_metric_hook_reports_masked_explained_variance(monkeypatch: pytest.MonkeyPatch) -> None:
     loss = _stub_module(
         monkeypatch,
@@ -159,73 +166,58 @@ def test_critic_metric_hook_reports_masked_explained_variance(monkeypatch: pytes
     )
     worker_hooks._install_critic_metrics(family_args("sao"))
 
-    value, metrics = loss.value_loss_function(
-        None,
-        {
-            "returns": [torch.tensor([1.0, 3.0, 5.0])],
-            "values": [torch.tensor([1.0, 2.0, 1.0])],
-            "action_masks": [torch.tensor([1, 1, 0])],
-        },
-        None,
-        None,
-    )
+    def moments(returns, values):
+        value, metrics = loss.value_loss_function(
+            None,
+            {
+                # A masked outlier must affect neither counts nor variance.
+                "returns": [torch.tensor([*returns, 500.0])],
+                "values": [torch.tensor([*values, -500.0])],
+                "action_masks": [torch.tensor([1, 1, 0])],
+            },
+            None,
+            None,
+        )
+        assert value.item() == 2.0
+        return {key: value.item() for key, value in metrics.items()}
 
-    assert value.item() == 2.0
-    reduced = worker_hooks.finalize_critic_metrics({key: value.item() for key, value in metrics.items()})
+    reduced = worker_hooks.finalize_critic_metrics(moments([1.0, 3.0], [1.0, 2.0]))
     assert reduced["explained_variance"] == pytest.approx(0.75)
 
+    # Each microbatch has zero variance, but together Var(return)=.25 and Var(error)=.02.
+    left = moments([0.0, 0.0], [0.0, -0.2])
+    right = moments([1.0, 1.0], [1.2, 1.0])
+    prefix = "train/critic-"
+    for factor in (1.0, 0.5, 0.125):
+        totals = {prefix + key: (left[key] + right[key]) * factor for key in left}
+        result = worker_hooks.finalize_critic_metrics(totals)
+        assert result["train/critic-explained_variance"] == pytest.approx(0.92)
+        assert result["train/critic-explained_variance_valid"] == 1
+        assert not any("ev_" in key for key in result)
 
-@pytest.mark.unit
-@pytest.mark.parametrize("factor", [1.0, 0.5, 0.125])
-def test_global_ev_from_constant_return_microbatches(factor: float) -> None:
-    # Returns [0, 0] and [1, 1] each have zero local variance. Together,
-    # errors [0, .2, -.2, 0] have variance .02 and returns have variance .25.
-    moments = {
-        "count": 4,
-        "return_sum": 2,
-        "return_square_sum": 2,
-        "error_sum": 0,
-        "error_square_sum": 0.08,
-    }
-    metrics = {f"train/critic-ev_{key}": value * factor for key, value in moments.items()}
-    result = worker_hooks.finalize_critic_metrics(metrics)
-    assert result["train/critic-explained_variance"] == pytest.approx(0.92)
-    assert result["train/critic-explained_variance_valid"] == 1
-    assert not any("ev_" in key for key in result)
-
-
-@pytest.mark.unit
-def test_constant_returns_are_explicitly_undefined() -> None:
-    result = worker_hooks.finalize_critic_metrics(
-        {
-            "ev_count": 2,
-            "ev_return_sum": 2,
-            "ev_return_square_sum": 2,
-            "ev_error_sum": 1,
-            "ev_error_square_sum": 1,
-        }
-    )
-    assert result["explained_variance_valid"] == 0
-    assert "explained_variance" not in result
-
-
-@pytest.mark.unit
-def test_undefined_ev_does_not_reuse_the_previous_step_value() -> None:
+    # A later undefined result must clear the last valid value before the driver drains the worker.
     worker_hooks.drain_worker_metrics()
-    worker_hooks.record_worker_metrics({"train/critic-explained_variance": 0.8})
-    worker_hooks.record_worker_metrics({"train/critic-explained_variance_valid": 0.0})
+    worker_hooks.record_worker_metrics(result)
+    undefined = worker_hooks.finalize_critic_metrics({prefix + key: value for key, value in right.items()})
+    assert "train/critic-explained_variance" not in undefined
+    worker_hooks.record_worker_metrics(undefined)
     metrics = worker_hooks.drain_worker_metrics()
     assert "train/critic-explained_variance" not in metrics
     assert metrics["train/critic-explained_variance_valid"] == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_critic_hf_bootstrap_keeps_the_new_value_head_bias_local(monkeypatch: pytest.MonkeyPatch) -> None:
     loaded: list[torch.Tensor] = []
 
     def load_model_hf_weights(_args, _model, _path, _config, get_hf_tensor):
         loaded.append(get_hf_tensor("module.output_layer.bias", None, None))
         loaded.append(get_hf_tensor("module.decoder.final_layernorm.weight", None, None))
+        for depth, prefix in product(range(4), ("", "language_model.")):
+            path = "module." * depth + prefix
+            for suffix in ("output_layer.bias", "output_layer.weight", "decoder.output_layer.bias"):
+                value = get_hf_tensor(path + suffix, None, None)
+                assert value.tolist() == ([0.0] if suffix == "output_layer.bias" else [3.0])
 
     hf_to_megatron = _stub_module(
         monkeypatch,
@@ -291,66 +283,81 @@ def test_lora_hf_bootstrap_loads_wrapped_base_and_skips_adapters(monkeypatch: py
     assert update_common.named_params_and_buffers is original_named
 
 
-@pytest.mark.unit
-def test_policy_gradient_hook_replaces_only_worker_globals(monkeypatch: pytest.MonkeyPatch) -> None:
-    loaded: list[str] = []
-    misc = importlib.import_module("slime.utils.misc")
-    monkeypatch.setattr(
-        misc,
-        "load_function",
-        lambda path: (
-            loaded.append(path) or (lambda args, ppo_kl, log_probs, advantages: (args, ppo_kl, log_probs, advantages))
-        ),
-    )
+@pytest.mark.integration
+def test_policy_gradient_hook_replaces_only_worker_globals(
+    monkeypatch: pytest.MonkeyPatch, without_torch_compile
+) -> None:
+    from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
+
     loss = _stub_module(
         monkeypatch,
         "slime.backends.megatron_utils.loss",
         compute_cispo_loss=lambda ppo_kl, log_probs, advantages, eps_clip, eps_clip_high: ("slime", eps_clip),
     )
-    args = SimpleNamespace(custom_pg_loss_function_path="reef.loss", advantage_estimator="grpo")
+    args = family_args("sao", advantage_estimator="grpo", eps_clip=0.2, eps_clip_high=0.25)
+    resolve_objective_paths(args)
     worker_hooks._install_pg_primitive(args)
     wrapped = loss.compute_cispo_loss
     worker_hooks._install_pg_primitive(args)
     assert loss.compute_cispo_loss is wrapped
-    assert loss.compute_cispo_loss("kl", "logp", "adv", 0.1, 0.2) == (args, "kl", "logp", "adv")
-    # Routing the estimator to cispo is the driver's job (configure_reef_loss_args).
+    # The worker's own trust region wins over the native clipping parameters.
+    kl = -torch.tensor([0.5, 1.0, 1.125, 1.5]).log()
+    logs = torch.tensor([-1.0, -0.5, -0.25, -2.0], requires_grad=True)
+    advantages = torch.tensor([1.0, 2.0, -4.0, 1.0])
+    losses, clipped = loss.compute_cispo_loss(kl, logs, advantages, 0.05, 0.05)
+    torch.testing.assert_close(clipped, torch.tensor([1.0, 0.0, 0.0, 1.0]))
+    losses.sum().backward()
+    torch.testing.assert_close(logs.grad, torch.tensor([0.0, -2.0, 4.5, 0.0]))
     assert args.advantage_estimator == "grpo"
-    assert loaded == ["reef.loss"]
-    # A job of a family without a primitive reaches Slime's own CISPO loss.
     args.custom_pg_loss_function_path = None
-    assert loss.compute_cispo_loss("kl", "logp", "adv", 0.1, 0.2) == ("slime", 0.1)
+    assert loss.compute_cispo_loss(kl, logs, advantages, 0.1, 0.2) == ("slime", 0.1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatch: pytest.MonkeyPatch) -> None:
-    from reef.train.slime_backend.objectives.score_centering import term
+    from tests.support.distill_cpu import install_cpu_batch_adapters
+    from tests.support.slime_launch import sao_args
 
-    monkeypatch.setattr(
-        term,
-        "add_score_centering",
-        lambda _args, _batch, _logits, _reduce, loss, log: (loss + 1, {**log, "score_centering_term": 1}),
-    )
-    loss = _stub_module(
-        monkeypatch,
-        "slime.backends.megatron_utils.loss",
-        policy_loss_function=lambda _args, _batch, _logits, _reduce: (2, {"loss": 2}),
-    )
-    # A stock or pg-primitive family: Slime's policy loss gets the term, once.
-    policy = SimpleNamespace(score_centering=True, loss_type="policy_loss")
-    worker_hooks._install_score_centering(policy)
-    worker_hooks._install_score_centering(policy)
-    assert loss.policy_loss_function(policy, {}, None, None) == (3, {"loss": 2, "score_centering_term": 1})
+    from reef.train.slime_backend.objectives.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY, term
 
-    # A custom-loss family: its path moves aside and the score-centered loss calls it.
-    custom = family_args("sao", score_centering=True, loss_type="custom_loss", custom_loss_function_path="family.loss")
-    worker_hooks._install_score_centering(custom)
-    worker_hooks._install_score_centering(custom)
+    install_cpu_batch_adapters(monkeypatch)
+    loss = sys.modules["slime.backends.megatron_utils.loss"]
+    # A prior import can leave the package pointing to a different loss module.
+    monkeypatch.setattr(importlib.import_module("slime.backends.megatron_utils"), "loss", loss, raising=False)
+
+    def base_loss(args, batch, logits, reduce):
+        base = logits.sum()
+        return base, {"loss": base.detach(), "pg_loss": base.detach()}
+
+    monkeypatch.setattr(loss, "policy_loss_function", base_loss, raising=False)
+    policy = sao_args(loss_type="policy_loss", score_centering_top_k=3)
+    custom = sao_args(loss_type="custom_loss", custom_loss_function_path="family.loss", score_centering_top_k=3)
+    for args in (policy, custom):
+        worker_hooks._install_score_centering(args)
+        worker_hooks._install_score_centering(args)
     assert custom.custom_loss_function_path == worker_hooks.SCORE_CENTERED_CUSTOM_LOSS_PATH
     assert custom.reef_score_centering_base_loss_path == "family.loss"
     misc = importlib.import_module("slime.utils.misc")
-    monkeypatch.setattr(misc, "load_function", {"family.loss": lambda *_: (5, {"loss": 5})}.__getitem__)
-    assert term.score_centered_custom_loss(custom, {}, None, None) == (6, {"loss": 5, "score_centering_term": 1})
-
+    monkeypatch.setattr(misc, "load_function", {"family.loss": base_loss}.__getitem__)
+    batch = {
+        "unconcat_tokens": [torch.tensor([0, 1])],
+        "total_lengths": [2],
+        "response_lengths": [1],
+        "advantages": [torch.tensor([3.0])],
+        TOPK_INDICES_KEY: [torch.tensor([[0, 1, 2]])],
+        TOPK_LOG_PROBS_KEY: [torch.tensor([[0.1, 0.3, 0.6]]).log()],
+    }
+    for args, wrapped in ((policy, loss.policy_loss_function), (custom, term.score_centered_custom_loss)):
+        logits = torch.ones((1, 3), requires_grad=True)
+        expected, metrics = term.add_score_centering(
+            args, batch, logits, torch.sum, *base_loss(args, batch, logits, torch.sum)
+        )
+        actual, logged = wrapped(args, batch, logits, torch.sum)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(logged, metrics)
+        actual.backward()
+        assert logits.grad is not None and not torch.equal(logits.grad, torch.ones_like(logits))
+        torch.testing.assert_close(logits.grad, torch.autograd.grad(expected, logits)[0])
     # The distillation loss owns its teacher advantage and applies centering itself.
     distill = family_args(
         "sdft",
@@ -373,12 +380,18 @@ def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatc
         worker_hooks._install_score_centering(SimpleNamespace(score_centering=True, loss_type="sft_loss"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[object] = []
     misc = importlib.import_module("slime.utils.misc")
     monkeypatch.setattr(misc, "load_function", lambda path: lambda _args: calls.append(path))
-    monkeypatch.setattr(worker_hooks, "resolve_objective_paths", lambda _args: calls.append("resolve"))
+    original = worker_hooks.resolve_objective_paths
+
+    def resolve(args):
+        calls.append("resolve")
+        original(args)
+
+    monkeypatch.setattr(worker_hooks, "resolve_objective_paths", resolve)
     for name in (
         "_install_external_batch_keys",
         "_install_step_batch_size",
@@ -392,10 +405,7 @@ def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch
         monkeypatch.setattr(worker_hooks, name, lambda *_, name=name: calls.append(name))
     monkeypatch.setattr(worker_hooks, "_install_pg_primitive", lambda _args: calls.append("pg"))
     monkeypatch.setattr(worker_hooks, "_install_score_centering", lambda _args: calls.append("score_centering"))
-    args = SimpleNamespace(
-        reef_chained_megatron_init_path="custom.init",
-        loss_family="openclawrl",
-    )
+    args = family_args("sft", reef_chained_megatron_init_path="custom.init")
 
     worker_hooks.initialize_megatron_objective(args)
 
@@ -403,17 +413,24 @@ def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch
     # Score centering wraps the loss last, after the pg primitive is routed.
     assert calls[-2:] == ["pg", "score_centering"]
 
-    monkeypatch.setattr(
-        worker_hooks,
-        "resolve_args_loss_family",
-        lambda args: SimpleNamespace(configure_critic_args=lambda value: calls.append((args.loss_family, value))),
+    def load_critic_hook(path):
+        def override(args):
+            calls.append(path)
+            args.sao_critic_lambda = 0.75
+
+        return override
+
+    monkeypatch.setattr(misc, "load_function", load_critic_hook)
+    critic = family_args(
+        "sao", reef_chained_critic_args_hook_path="custom.critic", num_experts=8, sao_length_adaptive_lambda=True
     )
-    critic = SimpleNamespace(loss_family="sao", reef_chained_critic_args_hook_path="custom.critic")
     worker_hooks.configure_critic_objective(critic)
-    assert calls[-2:] == ["custom.critic", ("sao", critic)]
+    assert calls[-1] == "custom.critic"
+    assert critic.lambd == 0.75 and critic.sao_length_adaptive_lambda is False
+    assert critic.freeze_params_name_list == ["self_attention"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_learning_rate_schedule_sets_each_optimizer_step_and_chains_the_user_hook(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -438,44 +455,36 @@ def test_learning_rate_schedule_sets_each_optimizer_step_and_chains_the_user_hoo
         reef_learning_rate_schedule_state=schedule_state.to_dict(),
     )
 
+    logged = []
+    logging_utils = _stub_module(
+        monkeypatch, "slime.observability.logging_utils", log=lambda args, metrics, step: logged.append(metrics)
+    )
+    worker_hooks.drain_worker_metrics()
+    worker_hooks._install_metric_capture()
+
+    def check_logged_rate(step_id, expected):
+        native = {"train/lr-pg_0": 3e-6, "train/critic-lr-pg_0": 1e-6, "train/loss": 1.0, "train/step": step_id}
+        logging_utils.log(args, native, "train/step")
+        assert logged[-1] == {**native, "train/lr-pg_0": pytest.approx(expected)}
+        assert worker_hooks.drain_worker_metrics()["train/lr-pg_0"] == pytest.approx(expected)
+
     scheduler = SimpleNamespace(num_steps=100)
     worker_hooks.apply_learning_rate_schedule(args, 7, 0, "model", optimizer, scheduler)
     # Slime leaves the native sample counter alone after a rejected update.
     worker_hooks.apply_learning_rate_schedule(args, 7, 1, "model", optimizer, scheduler)
     assert [group["lr"] for group in groups] == pytest.approx([5e-5, 2.5e-5, 5e-5])
+    check_logged_rate(1, 5e-5)
     scheduler.num_steps += 16
     worker_hooks.apply_learning_rate_schedule(args, 7, 2, "model", optimizer, scheduler)
 
     # One successful update advances the recipe to step 3.
     assert [group["lr"] for group in groups] == pytest.approx([7.5e-5, 3.75e-5, 7.5e-5])
     assert chained == [("user.before_step", 7, step) for step in range(3)]
-    assert worker_hooks.APPLIED_LEARNING_RATE.value == pytest.approx(7.5e-5)
+    check_logged_rate(2, 7.5e-5)
 
     # Without a schedule Slime's scheduler keeps the rate it set.
     args.reef_learning_rate_schedule_state = None
     worker_hooks.apply_learning_rate_schedule(args, 7, 3, "model", optimizer, scheduler)
     assert [group["lr"] for group in groups] == pytest.approx([7.5e-5, 3.75e-5, 7.5e-5])
+    check_logged_rate(3, 3e-6)
     assert worker_hooks.APPLIED_LEARNING_RATE.value is None
-
-
-@pytest.mark.unit
-def test_logged_step_rates_follow_the_recipe_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
-    logged: list[dict[str, object]] = []
-    _stub_module(
-        monkeypatch, "slime.observability.logging_utils", log=lambda args, metrics, step: logged.append(metrics)
-    )
-    worker_hooks.drain_worker_metrics()
-    worker_hooks._install_metric_capture()
-    from slime.observability import logging_utils
-
-    step = {"train/lr-pg_0": 3e-6, "train/critic-lr-pg_0": 1e-6, "train/loss": 1.0, "train/step": 4}
-    worker_hooks.APPLIED_LEARNING_RATE.value = 2e-5
-    try:
-        logging_utils.log("args", step, "train/step")
-    finally:
-        worker_hooks.APPLIED_LEARNING_RATE.value = None
-    # The actor's rate is the schedule's; the critic's is its own scheduler's.
-    assert logged[-1] == {**step, "train/lr-pg_0": 2e-5}
-    assert worker_hooks.drain_worker_metrics()["train/lr-pg_0"] == 2e-5
-    logging_utils.log("args", step, "train/step")
-    assert logged[-1] == step

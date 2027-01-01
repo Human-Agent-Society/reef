@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+from itertools import permutations, product
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 PRM = Path(__file__).resolve().parents[3] / "recipes" / "openclawrl" / "recipe" / "src" / "prm.py"
 
@@ -24,6 +25,15 @@ def prm() -> ModuleType:
 
 
 def test_the_system_prompts_are_those_of_the_reference_verbatim(prm: ModuleType) -> None:
+    for build, expected in (
+        (prm.build_prm_judge_messages, prm.JUDGE_SYSTEM_PROMPT),
+        (prm.build_hint_judge_messages, prm.HINT_JUDGE_SYSTEM_PROMPT),
+    ):
+        for role in ("user", "tool"):
+            system, request = build("earlier response", "later reply", role)
+            assert system == {"role": "system", "content": expected}
+            text = request["content"]
+            assert text.index("earlier response") < text.index(f"[role: {role}]") < text.index("later reply")
     digests = [
         hashlib.sha256(prompt.encode()).hexdigest()
         for prompt in (prm.JUDGE_SYSTEM_PROMPT, prm.HINT_JUDGE_SYSTEM_PROMPT)
@@ -47,14 +57,18 @@ def test_the_system_prompts_are_those_of_the_reference_verbatim(prm: ModuleType)
 )
 def test_a_hint_judgment_is_the_last_decision_and_the_last_hint(prm: ModuleType, text: str, judgment: tuple) -> None:
     assert prm.parse_hint_judgment(text) == judgment
+    for vote in (-1, 0, 1):
+        revised = text + f" \\boxed{{{vote}}} [HINT_START] new hint [HINT_END]"
+        assert prm.parse_prm_score(revised) == vote
+        assert prm.parse_hint_judgment(revised) == (vote or None, "new hint")
 
 
-@pytest.mark.parametrize(
-    ("votes", "score"),
-    [([1, 1, -1], 1.0), ([-1, -1, None], -1.0), ([1, -1, 0], 0.0), ([None, None, None], 0.0)],
-)
-def test_the_majority_of_the_votes_is_the_score_and_a_tie_is_zero(prm: ModuleType, votes: list, score: float) -> None:
-    assert prm.majority_vote(votes) == score
+def test_votes_use_the_unique_mode_ignoring_abstentions(prm: ModuleType) -> None:
+    for size in range(6):
+        for votes in product((-1, 0, 1, None), repeat=size):
+            positive, negative, neutral = (votes.count(value) for value in (1, -1, 0))
+            winner = int(positive > max(negative, neutral)) - int(negative > max(positive, neutral))
+            assert prm.majority_vote(list(votes)) == winner, votes
 
 
 def test_the_accepted_hints_of_some_length_are_kept_shortest_first(prm: ModuleType) -> None:
@@ -65,8 +79,10 @@ def test_the_accepted_hints_of_some_length_are_kept_shortest_first(prm: ModuleTy
         {"score": 1, "hint": "medium-size hint text"},
         {"score": 1, "hint": "medium-size hint text"},  # a repeat
     ]
-    assert prm.collect_hint_candidates(votes) == ["medium-size hint text", "a much longer, information-dense hint"]
-    assert prm.collect_hint_candidates(votes, max_cand=1) == ["medium-size hint text"]
+    for order in permutations(votes):
+        accepted = ["medium-size hint text", "a much longer, information-dense hint"]
+        assert prm.collect_hint_candidates(list(order)) == accepted
+        assert prm.collect_hint_candidates(list(order), max_cand=1) == accepted[:1]
     assert prm.collect_hint_candidates([{"score": -1, "hint": "x" * 40}]) == []
 
 
@@ -77,11 +93,10 @@ def test_a_hint_goes_after_the_last_user_message(prm: ModuleType) -> None:
         {"role": "assistant", "content": "reply"},
         {"role": "user", "content": "second"},
     ]
-    enhanced = prm.append_hint_to_messages(messages, "keep all steps")
-    assert [message["content"] for message in enhanced] == [
-        "sys",
-        "first",
-        "reply",
-        "second\n\n[user's hint / instruction]\nkeep all steps",
-    ]
-    assert messages[3]["content"] == "second", "the request itself does not change"
+    for length in range(2, len(messages) + 1):
+        original = [message.copy() for message in messages[:length]]
+        enhanced = prm.append_hint_to_messages(messages[:length], "keep all steps")
+        assert messages[:length] == original
+        target = 3 if length == 4 else 1
+        original[target]["content"] += "\n\n[user's hint / instruction]\nkeep all steps"
+        assert enhanced == original

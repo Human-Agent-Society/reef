@@ -382,26 +382,30 @@ def test_serve_settings_enable_browser_access_on_real_scenario_routes(dispatcher
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    "host",
-    [
-        "localhost",
-        "LOCALHOST:8900",
-        "localhost.",
-        "sub.localhost",
-        "a.b.localhost.:8900",
-        "127.0.0.1",
-        "127.0.0.1:8900",
-        "10.0.0.5:8080",
-        "[::1]",
-        "[::1]:8900",
-        "[0:0:0:0:0:0:0:1]:8900",
-    ],
-)
-def test_host_header_allows_loopback_and_ip_literals(host):
+@pytest.mark.property
+@given(st.ip_addresses(), st.lists(st.text("abcXYZ", min_size=1, max_size=8), max_size=3), st.integers(1, 65535))
+def test_host_headers_round_trip_allowed_names_and_accept_ip_literals(address, labels, port):
     from reef.core.http.origins import host_header_allowed
 
-    assert host_header_allowed(host, frozenset())
+    local = ".".join([*labels, "LOCALHOST"])
+    foreign = f"{local}.example"
+    settings = service_config_from_mapping({"reef": {"allowed_hosts": [foreign, foreign.lower() + "."]}})
+    assert settings.allowed_hosts == (foreign.lower(),)
+    allowed = frozenset(settings.allowed_hosts)
+    for value in (str(address), address.exploded):
+        literal = value if address.version == 4 else f"[{value}]"
+        assert host_header_allowed(literal, frozenset())
+        assert host_header_allowed(f"{literal}:{port}", frozenset())
+        assert not host_header_allowed(f"{literal}:0", allowed)
+        assert not host_header_allowed(f"{literal}:{port + 65535}", allowed)
+    assert not host_header_allowed(f"{address}.example", allowed)
+    assert not host_header_allowed("evil-localhost", allowed)
+    for suffix in ("", ".", f":{port}", f".:{port}"):
+        assert host_header_allowed(local + suffix, frozenset())
+        assert not host_header_allowed(foreign + suffix, frozenset())
+        assert host_header_allowed(foreign + suffix, allowed)
+    with pytest.raises(ValueError):
+        service_config_from_mapping({"reef": {"allowed_hosts": [foreign, f"{foreign}:{port}"]}})
 
 
 @pytest.mark.parametrize(
@@ -409,22 +413,16 @@ def test_host_header_allows_loopback_and_ip_literals(host):
     [
         "",
         " ",
-        "evil.example",
-        "evil.example:8900",
-        "evil.example.",
-        "localhost.evil.example",
-        "evil-localhost",
+        "*",
+        "bad host",
+        "https://reef.example",
         ".localhost",
         "a..localhost",
         "localhost..",
-        "127.0.0.1.evil.example",
         "127.0.0.1.",
-        "::1",
         "[127.0.0.1]",
         "[::1",
         "[::1]extra",
-        "[::1]:0",
-        "[::1]:99999",
         "localhost:",
         "localhost:0",
         "localhost:99999",
@@ -454,32 +452,17 @@ def test_host_header_allows_loopback_and_ip_literals(host):
         "a\uff3bb.example",
     ],
 )
-def test_host_header_rejects_foreign_and_malformed_hosts(host):
+def test_malformed_hosts_are_invalid_even_when_explicitly_allowed(host):
     from reef.core.http.origins import host_header_allowed
 
     assert not host_header_allowed(host, frozenset())
+    with pytest.raises(ValueError):
+        service_config_from_mapping({"reef": {"allowed_hosts": ["valid.example", host]}})
 
 
-@pytest.mark.parametrize(
-    "hosts",
-    [
-        "reef.example",
-        [12],
-        [""],
-        ["*"],
-        ["*.example.com"],
-        ["https://reef.example"],
-        ["reef.example/path"],
-        ["reef.example:8900"],
-        ["bad host"],
-        ["127.0.0.1."],
-        ["[127.0.0.1]"],
-        ["a" * 64 + ".example"],
-        ["a\uff0fb.example"],
-        ["127\u30020\u30020\u30021"],
-    ],
-)
-def test_config_rejects_invalid_allowed_hosts(hosts):
+@pytest.mark.property
+@given(st.from_regex(r"[a-z]+\.example", fullmatch=True) | st.lists(st.none() | st.integers(), min_size=1))
+def test_allowed_hosts_requires_a_list_of_strings(hosts):
     with pytest.raises(ValueError):
         service_config_from_mapping({"reef": {"allowed_hosts": hosts}})
 
@@ -503,6 +486,10 @@ def test_config_defaults_and_normalizes_allowed_hosts():
             }
         }
     ).allowed_hosts == ("reef.internal", "xn--bcher-kva.example", "my_service.internal", "10.0.0.5", "::1")
+    # An unbracketed IPv6 literal belongs in config but not in HTTP Host.
+    from reef.core.http.origins import host_header_allowed
+
+    assert not host_header_allowed("::1", frozenset({"::1"}))
 
 
 def test_host_header_normalizes_idna_and_accepts_leading_zero_ports(monkeypatch):

@@ -71,23 +71,17 @@ def restart(tmp_path: Path, backend_factory) -> tuple[Dispatcher, ImportingCompo
     return value, component
 
 
-@pytest.mark.unit
-def test_the_settings_report_the_components_defaults_as_job_parameters(tmp_path) -> None:
-    value, _, _ = dispatcher(tmp_path, job_defaults={"batch_size": 4})
+@pytest.mark.integration
+@pytest.mark.parametrize("defaults", [None, {"batch_size": 4}], ids=["empty", "configured"])
+def test_scenario_settings_expose_defaults_for_both_job_kinds(tmp_path, defaults) -> None:
+    expected = {kind: dict(defaults or {}) for kind in ("trajectory", "task")}
+    value, _, _ = dispatcher(tmp_path, job_defaults=defaults)
     with value:
         value.lifecycle.registry.get_or_create("math")
-        # What a job of each kind trains with, before the parameters of its request.
-        assert value.settings.scenario_settings("math")["job_parameters"] == {
-            kind: {"batch_size": 4} for kind in ("trajectory", "task")
-        }
-
-
-@pytest.mark.unit
-def test_the_settings_report_empty_job_parameters_of_a_component_without_defaults(tmp_path) -> None:
-    value, _, _ = dispatcher(tmp_path)
-    with value:
-        value.lifecycle.registry.get_or_create("math")
-        assert value.settings.scenario_settings("math")["job_parameters"] == {"trajectory": {}, "task": {}}
+        settings = value.settings.scenario_settings("math")
+        assert settings["job_parameters"] == expected
+        settings["job_parameters"]["task"]["batch_size"] = 100
+        assert value.settings.scenario_settings("math")["job_parameters"] == expected
 
 
 @pytest.mark.unit

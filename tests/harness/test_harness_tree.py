@@ -6,9 +6,12 @@ from __future__ import annotations
 import json
 import os
 import re
+from itertools import product
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.adapters.parts import Format, Part, TreeLayout, TreeLayoutError, layout_from_evolve
@@ -42,17 +45,29 @@ def problems(files: dict[str, str], descriptor=PI) -> tuple[str, ...]:
 # -- the tree and the patch ---------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("path", ["skills/a/SKILL.md", "rules.md", "a"])
-def test_a_relative_posix_path_is_a_tree_key(path: str) -> None:
-    assert normalized_path(path) == path
-
-
-@pytest.mark.parametrize(
-    "path", ["", "/etc/passwd", "a//b", "./a", "a/../b", "a\\b", "a\x00b", "a/", 3, "a/" + "é" * 128]
-)
-def test_any_other_path_is_refused(path) -> None:
-    with pytest.raises(ValueError):
-        normalized_path(path)
+@pytest.mark.property
+@given(st.lists(st.text(alphabet="a./\\é☀\0", max_size=12), max_size=8))
+@example(["skills", "a", "SKILL.md"])
+@example(["a", "é" * 128])
+@example(["a" * 255] * 4 + ["z"])
+@example(["a" * 255] * 3 + ["b" * 254, "c"])
+def test_paths_have_the_same_acceptance_at_every_tree_boundary(parts):
+    path = "/".join(parts)
+    valid = (
+        len(path.encode()) <= 1024
+        and not {"\\", "\0"}.intersection(path)
+        and all(p not in ("", ".", "..") and len(p.encode()) <= 255 for p in path.split("/"))
+    )
+    if valid:
+        assert normalized_path(path) == path
+        assert HarnessTree({}).apply(TreePatch.from_json({path: ""})) == HarnessTree({path: ""})
+    else:
+        with pytest.raises(ValueError):
+            normalized_path(path)
+        with pytest.raises(ValueError):
+            HarnessTree({path: ""})
+        with pytest.raises(ValueError):
+            TreePatch.from_json({path: None})
 
 
 def test_a_tree_is_an_immutable_sorted_value_and_refuses_a_file_that_is_also_a_directory() -> None:
@@ -70,21 +85,27 @@ def test_a_tree_is_an_immutable_sorted_value_and_refuses_a_file_that_is_also_a_d
     assert HarnessTree({}).files == {}
 
 
-def test_apply_writes_and_removes_and_diff_is_its_smallest_inverse() -> None:
-    head = HarnessTree({"rules.md": "old", "skills/a/SKILL.md": "a"})
-    patch = TreePatch({"rules.md": "new", "skills/a/SKILL.md": None, "skills/b/SKILL.md": "b", "gone.md": None})
-    after = head.apply(patch)
-    assert dict(after.files) == {"rules.md": "new", "skills/b/SKILL.md": "b"}
-    assert dict(head.files) == {"rules.md": "old", "skills/a/SKILL.md": "a"}
-    diff = head.diff(after)
-    assert dict(diff.changes) == {"rules.md": "new", "skills/a/SKILL.md": None, "skills/b/SKILL.md": "b"}
-    assert head.apply(diff) == after
-    assert not after.diff(after).changes
+def test_a_json_patch_reaches_its_target_and_a_diff_changes_only_the_files_that_differ() -> None:
+    # Each file can be absent, empty or nonempty on either side of an edit.
+    paths = ("rules.md", "skills/a/SKILL.md", "skills/b/SKILL.md")
+    states = [dict(zip(paths, values, strict=True)) for values in product((None, "", "é\n"), repeat=len(paths))]
+    for before, after in product(states, repeat=2):
+        original = {path: text for path, text in before.items() if text is not None}
+        target = {path: text for path, text in after.items() if text is not None}
+        head = HarnessTree(original)
+        # Even a patch that repeats writes and deletes missing files must reach the same tree.
+        assert head.apply(TreePatch.from_json(after)).files == target
+        diff = head.diff(HarnessTree(target))
+        assert diff.changes == {path: after[path] for path in paths if before[path] != after[path]}
+        decoded = TreePatch.from_json(json.loads(json.dumps(diff.to_json())))
+        assert decoded == diff
+        assert head.apply(decoded).files == target
+        assert head.files == original
 
 
-def test_a_patch_round_trips_through_json_and_refuses_another_shape() -> None:
-    patch = TreePatch({"rules.md": "text", "skills/a/SKILL.md": None})
-    assert TreePatch.from_json(json.loads(json.dumps(patch.to_json()))) == patch
+def test_a_patch_refuses_malformed_json_entries() -> None:
+    with pytest.raises(ValueError, match="non-empty string"):
+        TreePatch.from_json({3: "text"})
     with pytest.raises(ValueError, match="JSON object"):
         TreePatch.from_json(["rules.md"])
     with pytest.raises(ValueError):
@@ -93,11 +114,17 @@ def test_a_patch_round_trips_through_json_and_refuses_another_shape() -> None:
         TreePatch.from_json({"rules.md": 3})
 
 
-def test_the_checksum_tells_trees_apart_by_path_and_text() -> None:
-    one = HarnessTree({"a": "bc"})
-    assert one.checksum() == HarnessTree({"a": "bc"}).checksum()
-    assert one.checksum() != HarnessTree({"ab": "c"}).checksum()
-    assert one.checksum() != HarnessTree({"a": "bd"}).checksum()
+@pytest.mark.property
+@given(st.text(alphabet="abcé", min_size=3, max_size=24))
+@example("abc")
+def test_path_and_content_boundaries_are_part_of_the_checksum(text):
+    # All splits have identical concatenated bytes. Moving a boundary must still change the checksum.
+    trees = [HarnessTree({text[:cut]: text[cut:]}) for cut in range(1, len(text))]
+    assert len({tree.checksum() for tree in trees}) == len(trees)
+    for tree in trees:
+        restored = HarnessTree({}).apply(TreePatch.from_json(dict(tree.files)))
+        assert tree.checksum() == restored.checksum()
+        assert tree.checksum() != HarnessTree({key: value + "!" for key, value in tree.files.items()}).checksum()
 
 
 def test_read_and_write_round_trip_and_read_refuses_a_link_and_binary_text(tmp_path: Path) -> None:
@@ -121,25 +148,25 @@ def test_read_and_write_round_trip_and_read_refuses_a_link_and_binary_text(tmp_p
 # -- the parts ------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("descriptor", "path", "part", "name"),
-    [
-        (PI, "rules.md", "rules", ""),
-        (PI, "config/primary.json", "config", "primary"),
-        (PI, "skills/notes/SKILL.md", "skill", "notes"),
-        (PI, "commands/summarize.md", "command", "summarize"),
-        (PI, "extensions/a.b.ts", "extension", "a.b"),
-        (NATIVE, "native/tools/shout.py", "native_tool", "shout"),
-        (NATIVE, "native/hooks/guard.py", "native_hook", "guard"),
-        (NATIVE, "native/graphs/main.json", "native_graph", "main"),
-        (NATIVE, "native/agents/helper.json", "native_agent", "helper"),
-        (NATIVE, "native/loops/main.py", "native_loop", "main"),
-    ],
-)
-def test_every_part_path_locates_to_its_part_and_back(descriptor, path: str, part: str, name: str) -> None:
-    location = descriptor.layout.locate(path)
-    assert location is not None and (location.part.name, location.name) == (part, name)
-    assert location.part.tree_path(name) == path
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.from_regex(r"[A-Za-z0-9][A-Za-z0-9._-]{0,24}", fullmatch=True))
+@example("a.b")
+def test_all_bundled_layouts_round_trip_tree_and_render_paths(name: str) -> None:
+    paths: dict[str, set[str]] = {}
+    for adapter in BUILTIN_ADAPTERS:
+        layout = get_adapter(adapter).layout
+        for part in layout.parts.values():
+            paths.setdefault(part.name, set()).add(
+                part.path.rsplit(".", 1)[0] if part.name == "extension" else part.path
+            )
+            key = name if "{name}" in part.path else ""
+            path = part.tree_path(key)
+            location = layout.locate(path)
+            assert location is not None and (location.part, location.name) == (part, key)
+            if part.renders is not None:
+                assert layout.locate_render(part.render_path(key), known={path}) == location
+    assert all(len(found) == 1 for found in paths.values())
 
 
 @pytest.mark.parametrize(
@@ -147,18 +174,6 @@ def test_every_part_path_locates_to_its_part_and_back(descriptor, path: str, par
 )
 def test_a_path_that_no_part_takes_locates_to_nothing(path: str) -> None:
     assert PI.layout.locate(path) is None
-
-
-def test_a_part_of_one_name_has_one_tree_path_on_every_bundled_adapter() -> None:
-    """A method writes a part the same way for every adapter that takes it; only an extension's suffix is the
-    language of its harness."""
-    paths: dict[str, set[str]] = {}
-    for adapter in BUILTIN_ADAPTERS:
-        for part in get_adapter(adapter).layout.parts.values():
-            paths.setdefault(part.name, set()).add(
-                part.path.rsplit(".", 1)[0] if part.name == "extension" else part.path
-            )
-    assert {name: len(found) for name, found in paths.items()} == dict.fromkeys(paths, 1)
 
 
 @pytest.mark.parametrize(

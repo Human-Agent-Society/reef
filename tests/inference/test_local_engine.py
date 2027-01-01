@@ -78,17 +78,28 @@ def test_the_engine_starts_with_the_first_scenarios_model_and_refuses_another(tm
     assert process is not None and process.poll() is not None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_engine_that_exits_fails_the_start_and_the_next_scenario_starts_it_again(tmp_path: Path) -> None:
-    runtime, _ = engine_runtime(tmp_path, "raise SystemExit(3)")
-    with pytest.raises(StartupFailedError, match="exited with code 3"):
-        runtime.endpoint_model_name("first", str(tmp_path))
-    assert runtime.serving_model is None and runtime.process is None
-    with pytest.raises(StartupFailedError, match="no directory on this host"):
-        runtime.endpoint_model_name("second", str(tmp_path / "missing"))
+    runtime, arguments = engine_runtime(tmp_path, "raise SystemExit(3)")
+    try:
+        with pytest.raises(StartupFailedError, match="exited with code 3"):
+            runtime.endpoint_model_name("first", str(tmp_path))
+        assert runtime.serving_model is runtime.process is runtime.process_token is None
+
+        (tmp_path / "engine.py").write_text(ENGINE)
+        model = tmp_path / "replacement"
+        with pytest.raises(StartupFailedError, match="no directory on this host"):
+            runtime.endpoint_model_name("second", str(model))
+        assert not arguments.exists()
+
+        model.mkdir()
+        assert runtime.endpoint_model_name("second", str(model)) == str(model)
+        assert json.loads(arguments.read_text())[1:] == [str(model), str(model)]
+        assert runtime.serving_model == str(model) and health_ok(runtime)
+    finally:
+        runtime.shutdown()
 
 
-@pytest.mark.unit
 def health_ok(runtime: LocalEngineRuntime) -> bool:
     try:
         with urllib.request.urlopen(runtime.health_url, timeout=5) as response:
@@ -159,75 +170,6 @@ def test_a_failed_redeploy_of_a_dead_local_engine_clears_process_and_raises(tmp_
 
 
 @pytest.mark.unit
-def test_restart_stops_orphaned_child_before_starting_replacement(tmp_path: Path) -> None:
-    model = tmp_path / "model-a"
-    model.mkdir()
-    child_pid_file = tmp_path / "child.pid"
-    spt_env_file = tmp_path / "spt.env"
-    observed_file = tmp_path / "observed.txt"
-    script = f"""
-import http.server, pathlib, subprocess, sys, time
-import psutil
-pid_file = pathlib.Path({str(child_pid_file)!r})
-observed_file = pathlib.Path({str(observed_file)!r})
-if pid_file.exists():
-    prev_pid = int(pid_file.read_text())
-    try:
-        prev = psutil.Process(prev_pid)
-        state = "zombie" if prev.status() == psutil.STATUS_ZOMBIE else "alive"
-    except psutil.NoSuchProcess:
-        state = "gone"
-    observed_file.write_text(state)
-child = subprocess.Popen([
-    sys.executable,
-    "-c",
-    "import os, pathlib, time; pathlib.Path({str(spt_env_file)!r}).write_text(os.getenv('SPT_NOENV') or '');"
-    " time.sleep(60)",
-])
-pid_file.write_text(str(child.pid))
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-    def log_message(self, *arguments):
-        pass
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
-"""
-    runtime, _ = engine_runtime(tmp_path, script)
-    children: list[psutil.Process] = []
-    try:
-        assert runtime.endpoint_model_name("math", str(model)) == str(model)
-        first = runtime.process
-        assert first is not None and health_ok(runtime)
-        first_child = psutil.Process(int(child_pid_file.read_text()))
-        children.append(first_child)
-        deadline = time.monotonic() + 5
-        while not spt_env_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert spt_env_file.read_text() == "1"
-
-        first.kill()
-        first.wait(timeout=10)
-        assert first_child.is_running() and first_child.status() != psutil.STATUS_ZOMBIE
-
-        assert runtime.endpoint_model_name("math", str(model)) == str(model)
-        assert observed_file.read_text() in {"gone", "zombie"}
-        second_child = psutil.Process(int(child_pid_file.read_text()))
-        children.append(second_child)
-        assert second_child.pid != first_child.pid
-
-        runtime.shutdown()
-        assert runtime.process is None and runtime.process_token is None
-        with suppress(psutil.NoSuchProcess):
-            assert second_child.status() == psutil.STATUS_ZOMBIE
-    finally:
-        runtime.shutdown()
-        for child in children:
-            with suppress(psutil.NoSuchProcess):
-                child.kill()
-
-
-@pytest.mark.unit
 def test_failed_startup_stops_orphaned_child_before_raising(tmp_path: Path) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -257,21 +199,22 @@ raise SystemExit(5)
                 child.kill()
 
 
-@pytest.mark.unit
-@pytest.mark.skipif(
-    sys.platform == "darwin",
-    reason="macOS KERN_PROCARGS2 hides environ after setproctitle even with SPT_NOENV=1",
-)
-def test_restart_stops_orphaned_child_after_setproctitle(tmp_path: Path) -> None:
-    pytest.importorskip("setproctitle")
+@pytest.mark.integration
+@pytest.mark.parametrize("rename", [False, True], ids=["plain", "setproctitle"])
+def test_restart_stops_orphaned_child_before_starting_replacement(tmp_path: Path, rename: bool) -> None:
+    if rename:
+        if sys.platform == "darwin":
+            pytest.skip("macOS KERN_PROCARGS2 hides environ after setproctitle even with SPT_NOENV=1")
+        pytest.importorskip("setproctitle")
     model = tmp_path / "model-a"
     model.mkdir()
     child_info_file = tmp_path / "child.json"
     observed_file = tmp_path / "observed.txt"
     child_script = (
         "import json, os, pathlib, sys, time\n"
-        "import setproctitle\n"
-        "setproctitle.setproctitle('VLLM::EngineCore')\n"
+        f"if {rename}:\n"
+        "    import setproctitle\n"
+        "    setproctitle.setproctitle('VLLM::EngineCore')\n"
         "info = pathlib.Path(sys.argv[1])\n"
         "tmp = info.with_suffix('.tmp')\n"
         "tmp.write_text(json.dumps({'pid': os.getpid(), 'spt_noenv': os.getenv('SPT_NOENV')}))\n"
@@ -623,48 +566,60 @@ def test_stop_process_tree_raises_timeout_error_for_surviving_targets(
     assert direct.signals == ["SIGTERM", "SIGKILL"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("returncode", [None, -9])
 def test_local_engine_retains_process_and_token_when_stop_times_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int | None
 ) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
-    runtime, _ = engine_runtime(tmp_path)
-
-    class FakeProcess(subprocess.Popen[bytes]):
-        def __init__(self, pid: int, code: int | None) -> None:
-            self.pid = pid
-            self.returncode = code
-
-        def poll(self) -> int | None:
-            return self.returncode
-
-    fake_process = FakeProcess(404, returncode)
-    runtime.process = fake_process
-    runtime.process_token = "tok-keep"
-    runtime.serving_model = str(model)
-    started: list[str] = []
-
-    def fail_stop(process: subprocess.Popen[bytes], *, token: str | None = None, timeout: float = 0.0) -> None:
-        raise TimeoutError("engine process tree did not stop")
-
-    monkeypatch.setattr("reef.inference.local_engine.stop_process_tree", fail_stop)
-    monkeypatch.setattr(runtime, "start", lambda name: started.append(name))
-
-    with pytest.raises(TimeoutError, match="did not stop"):
-        runtime.shutdown()
-    assert runtime.process is fake_process
-    assert runtime.process_token == "tok-keep"
-
-    with serving_work(threading.Event(), redeploy=True), pytest.raises(TimeoutError, match="did not stop"):
+    runtime, arguments = engine_runtime(tmp_path)
+    try:
         runtime.endpoint_model_name("math", str(model))
-    assert runtime.process is fake_process
-    assert runtime.process_token == "tok-keep"
-    assert started == []
+        first, first_token = runtime.process, runtime.process_token
+        assert first is not None and first_token
+        if returncode is not None:
+            first.kill()
+            assert first.wait(timeout=10) == returncode
+        arguments.unlink()
+
+        def fail_stop(process: subprocess.Popen[bytes], *, token: str | None = None, timeout: float = 0.0) -> None:
+            assert process is first and token == first_token
+            raise TimeoutError("engine process tree did not stop")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("reef.inference.local_engine.stop_process_tree", fail_stop)
+            with pytest.raises(TimeoutError, match="did not stop"):
+                runtime.shutdown()
+            assert runtime.process is first and runtime.process_token == first_token
+            with serving_work(threading.Event(), redeploy=True), pytest.raises(TimeoutError, match="did not stop"):
+                runtime.endpoint_model_name("math", str(model))
+            assert runtime.process is first and runtime.process_token == first_token
+            assert not arguments.exists() and first.poll() == returncode
+
+        with serving_work(threading.Event(), redeploy=True):
+            assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        assert first.poll() is not None and runtime.process is not first
+        assert runtime.process_token and runtime.process_token != first_token
+        assert arguments.is_file() and health_ok(runtime)
+    finally:
+        runtime.shutdown()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_settings_need_the_model_fields_of_the_command() -> None:
-    with pytest.raises(ValueError, match="needs the fields"):
-        LocalEngineSettings(command=("sglang", "{model_path}"), base_url="http://127.0.0.1:1")
+    fields = ("{model_path}", "{served_model_name}")
+    for mask in range(4):
+        command = ("sglang", *(field for i, field in enumerate(fields) if mask & (1 << i)))
+        url = "http://127.0.0.1:1"
+        if mask == 3:
+            settings = LocalEngineSettings(command=command, base_url=url)
+            runtime = LocalEngineRuntime(
+                command=settings.command, base_url=url, health_path="/health", ready_timeout_seconds=5
+            )
+            assert runtime.command == command
+        else:
+            with pytest.raises(ValueError, match="needs the fields"):
+                LocalEngineSettings(command=command, base_url=url)
+            with pytest.raises(ValueError, match="needs the fields"):
+                LocalEngineRuntime(command=command, base_url=url, health_path="/health", ready_timeout_seconds=5)

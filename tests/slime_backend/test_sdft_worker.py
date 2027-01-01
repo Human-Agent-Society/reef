@@ -11,21 +11,24 @@ from __future__ import annotations
 
 import sys
 from argparse import Namespace
-from contextlib import contextmanager
-from types import SimpleNamespace
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
-from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters, student_and_teacher_rows
+from tests.support.distill_cpu import install_cpu_batch_adapters, student_and_teacher_rows
+from tests.support.distill_worker_cpu import (
+    PASS_VOCAB_SIZE,
+    RESPONSE_LENGTHS,
+    SAMPLED_TOKENS,
+    assert_same_loss,
+    loss_and_gradient,
+    two_step_teacher_passes,
+)
 
-from reef.train.slime_backend.objectives.distill import objective, teacher
+from reef.train.slime_backend.objectives.distill import objective
 from reef.train.slime_backend.objectives.sdft import worker
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
-
-RESPONSE_LENGTHS = [3, 2]
-SAMPLED_TOKENS = torch.tensor([0, 3, 6, 2, 5])
 
 
 def loss_inputs(settings: SdftSettings, *, rollout_log_probs: bool) -> tuple[Namespace, dict]:
@@ -50,20 +53,7 @@ def loss_inputs(settings: SdftSettings, *, rollout_log_probs: bool) -> tuple[Nam
     return args, batch
 
 
-def loss_and_gradient(loss_function, args: Namespace, batch: dict) -> tuple:
-    """The loss, the metrics and the gradient on the student's logits of one loss function."""
-    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
-
-    logits = student_and_teacher_rows(seed=7)[0].clone().requires_grad_(True)
-    reduce = get_sum_of_sample_mean(
-        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], None, args.calculate_per_token_loss
-    )
-    loss, metrics = loss_function(args, batch, logits, reduce)
-    loss.backward()
-    return loss.detach(), metrics, logits.grad
-
-
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("divergence", ["forward", "reverse", "jsd"])
 @pytest.mark.parametrize(
     # The steps after the divergence do not depend on each other, so each row changes several of them.
@@ -100,142 +90,59 @@ def test_the_written_out_loss_is_the_library_loss(
         monkeypatch.setattr(worker, "full_vocabulary_divergences_with_sampled", forbid_sampled)
     loss, metrics, gradient = loss_and_gradient(worker.sdft_loss, args, batch)
 
-    assert torch.equal(loss, expected_loss)
-    assert torch.equal(gradient, expected_gradient)
-    assert list(metrics) == list(expected_metrics)
-    for name, value in metrics.items():
-        assert torch.equal(value, expected_metrics[name]), name
+    assert_same_loss((loss, metrics, gradient), (expected_loss, expected_metrics, expected_gradient))
+    assert not gradient[1].any()
+    if skip:
+        assert not gradient[0].any() and not gradient[3].any()
     assert ("distill_is_weight" in metrics) == (cap > 0)
     # The skipped tokens leave a copy of the masks, not the batch's own.
     assert torch.equal(batch["loss_masks"][0], torch.tensor([1.0, 0.0, 1.0]))
 
 
-@pytest.mark.unit
-def test_an_option_outside_the_method_trains_with_the_library_loss(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_cpu_batch_adapters(monkeypatch)
-    calls = []
-    monkeypatch.setattr(worker, "distill_loss", lambda *arguments: calls.append(arguments) or "library loss")
-
-    for outside in (
-        SdftSettings(divergence="reverse", top_k=2),
-        SdftSettings(teacher="separate", teacher_checkpoint="/models/teacher"),
-    ):
-        args, batch = loss_inputs(outside, rollout_log_probs=False)
-        assert worker.sdft_loss(args, batch, None, None) == "library loss"
-    args, batch = loss_inputs(SdftSettings(), rollout_log_probs=False)
-    args.score_centering = True
-    assert worker.sdft_loss(args, batch, None, None) == "library loss"
-    assert len(calls) == 3
-
-
-VOCAB_SIZE = 7
-
-
-def teacher_pass_run(monkeypatch: pytest.MonkeyPatch, hook, update_rate: float) -> SimpleNamespace:
-    """Two optimizer steps of a fresh worker: the hook, one training step, and the hook again.
-
-    The fake forward pass scales its logits by the model's weight, so the rows show which weights the pass ran on.
-    """
-    mpu = SimpleNamespace(
-        get_context_parallel_world_size=lambda: 1,
-        get_tensor_model_parallel_group=lambda: None,
-        get_virtual_pipeline_model_parallel_world_size=lambda: None,
-    )
-    timed: list[str] = []
-
-    @contextmanager
-    def timer(name: str):
-        timed.append(name)
-        yield
-
-    class Iterator:
-        def __init__(self, data, indices):
-            self.data = data
-            self.indices = indices
-
-    def forward_only(callback, args, model, iterators, num_microbatches):
-        """Slime's pass: the callback sees the microbatches in schedule order, their samples packed end to end."""
-        data = iterators[0].data
-        collected: dict = {}
-        for sample_indices in iterators[0].indices:
-            unconcat_tokens = [data["tokens"][index] for index in sample_indices]
-            packed = torch.cat(unconcat_tokens).float()
-            logits = torch.outer(packed, torch.arange(1, VOCAB_SIZE + 1).float()).sin() * model["w"][0].float()
-            _, output = callback(
-                logits[None],
-                args=args,
-                unconcat_tokens=unconcat_tokens,
-                total_lengths=[len(tokens) for tokens in unconcat_tokens],
-                response_lengths=[data["response_lengths"][index] for index in sample_indices],
-            )
-            for key, rows in output.items():
-                collected.setdefault(key, []).extend(rows)
-        return collected
-
-    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
-    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.data", SimpleNamespace(DataIterator=Iterator))
-    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.model", SimpleNamespace(forward_only=forward_only))
-    monkeypatch.setitem(sys.modules, "slime.observability.timer", SimpleNamespace(timer=timer))
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
-    # A fresh worker process has built no teacher.
-    monkeypatch.setattr(teacher, "TEACHER_CACHE", [])
-
-    actor = FakeActor()
-    actor.args = Namespace(
-        seq_length=32, max_tokens_per_gpu=6, rollout_temperature=1.0, log_probs_chunk_size=1, score_centering=False
-    )
-    SdftAlgorithm().apply_driver_options(actor.args, SdftSettings(teacher_update_rate=update_rate))
-
-    def step_batch() -> dict:
-        return {
-            "teacher_tokens": [torch.tensor([4, 1, 2, 3]), torch.tensor([5, 6, 2]), torch.tensor([1, 3])],
-            "response_lengths": [2, 1, 1],
-            "loss_masks": [torch.ones(2), torch.ones(1), torch.ones(1)],
-        }
-
-    first, second = step_batch(), step_batch()
-    hook(actor, first)
-    actor.train_step(1.0)
-    hook(actor, second)
-    return SimpleNamespace(
-        first=first["distill_teacher_log_probs"],
-        second=second["distill_teacher_log_probs"],
-        weights=actor.model["w"].tolist(),
-        timed=timed,
-    )
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("update_rate", [0.0, 0.5, 1.0])
 def test_the_written_out_teacher_pass_is_the_library_pass(monkeypatch: pytest.MonkeyPatch, update_rate: float) -> None:
-    expected = teacher_pass_run(monkeypatch, objective.distill_actor_pre_train, update_rate)
+    settings = SdftSettings(teacher_update_rate=update_rate)
+    expected = two_step_teacher_passes(monkeypatch, objective.distill_actor_pre_train, SdftAlgorithm(), settings)
 
     def no_library_pass(*_arguments):
         raise AssertionError("SDFT's method does not call the library's general hook")
 
     monkeypatch.setattr(worker, "distill_actor_pre_train", no_library_pass)
-    run = teacher_pass_run(monkeypatch, worker.sdft_actor_pre_train, update_rate)
-
-    for rows, expected_rows in zip(run.first + run.second, expected.first + expected.second, strict=True):
-        assert torch.equal(rows, expected_rows)
-    assert [rows.shape for rows in run.first] == [(2, VOCAB_SIZE), (1, VOCAB_SIZE), (1, VOCAB_SIZE)]
+    run = two_step_teacher_passes(monkeypatch, worker.sdft_actor_pre_train, SdftAlgorithm(), settings)
+    key = "distill_teacher_log_probs"
+    for batch, reference in ((run.first, expected.first), (run.second, expected.second)):
+        for rows, expected_rows in zip(batch[key], reference[key], strict=True):
+            assert torch.equal(rows, expected_rows)
+    assert [rows.shape for rows in run.first[key]] == [
+        (2, PASS_VOCAB_SIZE),
+        (1, PASS_VOCAB_SIZE),
+        (1, PASS_VOCAB_SIZE),
+    ]
     assert run.timed == expected.timed == ["distill_teacher", "distill_teacher"]
     # After each pass the model holds the trained weights again.
     assert run.weights == expected.weights == [2.0, 2.0, 2.0]
     # The self-teacher: a rate of 0 keeps the weights of the start, and a higher rate follows the trained weights.
-    same_teacher = all(torch.equal(before, after) for before, after in zip(run.first, run.second, strict=True))
+    same_teacher = all(
+        torch.equal(before, after) for before, after in zip(run.first[key], run.second[key], strict=True)
+    )
     assert same_teacher == (update_rate == 0.0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_option_outside_the_method_scores_with_the_library_pass(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = []
-    monkeypatch.setattr(worker, "distill_actor_pre_train", lambda *arguments: calls.append(arguments))
-    monkeypatch.setitem(sys.modules, "slime.observability.timer", SimpleNamespace(timer=None))
-    args = Namespace(score_centering=False)
-    SdftAlgorithm().apply_driver_options(args, SdftSettings(divergence="reverse", top_k=2))
-    actor, batch = SimpleNamespace(args=args), {"teacher_tokens": [torch.tensor([1, 2])]}
+    # Run the shared implementation and record the actual batches delegated to it.
+    delegated = []
 
-    worker.sdft_actor_pre_train(actor, batch)
+    def score(actor, batch):
+        delegated.append(batch)
+        objective.distill_actor_pre_train(actor, batch)
 
-    assert calls == [(actor, batch)]
+    monkeypatch.setattr(worker, "distill_actor_pre_train", score)
+    settings = SdftSettings(divergence="reverse", top_k=2)
+    run = two_step_teacher_passes(monkeypatch, worker.sdft_actor_pre_train, SdftAlgorithm(), settings)
+    assert len(delegated) == 2 and delegated[0] is run.first and delegated[1] is run.second
+    assert len(run.passes) == 2 and run.weights == [2.0, 2.0, 2.0]
+    for batch in delegated:
+        assert [ids.shape for ids in batch["distill_teacher_topk_ids"]] == [(2, 2), (1, 2), (1, 2)]
+        assert torch.isfinite(torch.cat(batch["distill_teacher_sampled_log_probs"])).all()

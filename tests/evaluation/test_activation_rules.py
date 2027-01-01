@@ -59,7 +59,7 @@ def test_decided_outcome_agrees_with_the_final_mean_when_the_sum_overflows() -> 
         assert rule.activates_evaluated("a1", evaluation(*observed)) == (decision == "pass")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_evaluated_activation_needs_its_share_of_scored_rollouts() -> None:
     # 1 of 100 rollouts has a score, and that score is perfect.
     scores = RolloutScores((("t", (RolloutScore.scored(1.0), *[RolloutScore.failed()] * 99)),))
@@ -69,27 +69,30 @@ def test_the_evaluated_activation_needs_its_share_of_scored_rollouts() -> None:
     half = EvaluatedActivation(0.5, min_scored_share=0.5)
     assert not half.activates_evaluated("a1", mostly_failed)
     assert not half.accepts(VersionScores(candidate=scores))
-    # A share at the limit is enough.
-    even = RolloutScores((("t", (RolloutScore.scored(1.0), RolloutScore.failed())),))
-    assert half.accepts(VersionScores(candidate=even)) and not half.accepts(VersionScores())
+    assert not half.accepts(VersionScores())
+    for total in range(1, 10):
+        for count in range(total + 1):
+            runs = (RolloutScore.scored(1.0),) * count + (RolloutScore.failed(),) * (total - count)
+            batch = RolloutScores((("t", runs),))
+            assert half.accepts(VersionScores(candidate=batch)) == (2 * count >= total)
     for share in (-0.1, 1.1, True, "half"):
         with pytest.raises(ValueError, match="min_scored_share is a number from 0 to 1"):
             EvaluatedActivation(0.5, min_scored_share=share)  # type: ignore[arg-type]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_activation_section_names_a_built_in_rule_or_a_plugin_class() -> None:
-    assert isinstance(build_activation_rule(activation_reference("never")), NeverActivate)
-    assert isinstance(build_activation_rule(activation_reference("always")), AlwaysActivate)
-    gated = build_activation_rule(activation_reference({"module": "evaluated", "config": {"min_mean_score": 0.8}}))
-    assert isinstance(gated, EvaluatedActivation) and (gated.min_mean_score, gated.min_scored_share) == (0.8, 0.0)
-    config = {"min_mean_score": 0.8, "min_scored_share": 0.9}
-    shared = build_activation_rule(activation_reference({"module": "evaluated", "config": config}))
-    assert isinstance(shared, EvaluatedActivation) and shared.min_scored_share == 0.9
-    custom = build_activation_rule(
-        activation_reference({"module": f"{PLUGIN}:ComponentRule", "config": {"component": "weights"}})
-    )
-    assert isinstance(custom, ComponentRule) and custom.activates(MadeArtifact("weights"))
+    for name, kind, activates in (("never", NeverActivate, False), ("always", AlwaysActivate, True)):
+        configured = build_activation_rule(activation_reference(name))
+        assert isinstance(configured, kind)
+        assert configured.activates(MadeArtifact("weights")) is activates
+    for selected in ("weights", "records"):
+        custom = build_activation_rule(
+            activation_reference({"module": f"{PLUGIN}:ComponentRule", "config": {"component": selected}})
+        )
+        assert isinstance(custom, ComponentRule)
+        for component in ("weights", "records"):
+            assert custom.activates(MadeArtifact(component)) == (component == selected)
 
 
 class OneArgumentRule(EvaluatedActivation):
@@ -99,20 +102,26 @@ class OneArgumentRule(EvaluatedActivation):
         super().__init__(min_mean_score)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_evaluated_rule_without_a_scored_share_keeps_its_one_argument_form() -> None:
     # A subclass with the one-argument constructor loads while its config has no min_scored_share.
     custom = build_activation_rule(
         activation_reference({"module": f"{__name__}:OneArgumentRule", "config": {"min_mean_score": 0.8}})
     )
     assert isinstance(custom, OneArgumentRule) and custom.min_mean_score == 0.8
-    # A scenario's rule with a share of 0 is stored without the key, as a rule that sets no share.
-    for config in ({"min_mean_score": 0.8}, {"min_mean_score": 0.8, "min_scored_share": 0}):
-        stored = activation_setting(scenario_activation_reference({"module": "evaluated", "config": config}))
-        assert stored == {"module": "evaluated", "config": {"min_mean_score": 0.8}}
-    shared = {"min_mean_score": 0.8, "min_scored_share": 0.5}
-    stored = activation_setting(scenario_activation_reference({"module": "evaluated", "config": shared}))
-    assert stored == {"module": "evaluated", "config": shared}
+    # Persisted zero shares are omitted so one-argument plugins can still load.
+    for mean in (0.0, 0.5, 0.8, 1.0):
+        for share in (None, 0, 0.5, 0.9, 1.0):
+            config = {"min_mean_score": mean}
+            if share is not None:
+                config["min_scored_share"] = share
+            stored = activation_setting(scenario_activation_reference({"module": "evaluated", "config": config}))
+            assert stored == {"module": "evaluated", "config": config if share else {"min_mean_score": mean}}
+            rule = build_activation_rule(activation_reference(stored))
+            assert isinstance(rule, EvaluatedActivation)
+            assert (rule.min_mean_score, rule.min_scored_share) == (mean, share or 0.0)
+            for value in (0.0, 0.5, 0.8, 1.0):
+                assert rule.activates_evaluated("a1", evaluation(value)) == (value >= mean)
 
 
 @pytest.mark.unit
@@ -128,7 +137,7 @@ def test_a_rule_that_reads_scores_decides_in_activates_evaluated() -> None:
     assert policy.accepts(VersionScores(candidate=evaluation(1.0).scores))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("config", "match"),
     [
@@ -149,4 +158,7 @@ def test_a_rule_that_reads_scores_decides_in_activates_evaluated() -> None:
 )
 def test_an_invalid_activation_section_is_refused(config, match) -> None:
     with pytest.raises(PluginConfigError, match=match):
-        build_activation_rule(activation_reference(config))
+        activation_reference(config)
+    if isinstance(config, dict) and config.get("module") in ("always", "never", "evaluated"):
+        with pytest.raises(PluginConfigError, match=match):
+            scenario_activation_reference(config)

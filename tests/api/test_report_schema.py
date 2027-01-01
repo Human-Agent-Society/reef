@@ -248,17 +248,28 @@ def test_the_recipes_that_train_on_a_score_require_it(tmp_path: Path, recipe: st
     serve(deployment(tmp_path), run)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_integer_that_has_no_float_is_a_refusal() -> None:
     schema = {"properties": {"metadata": {"properties": {"n": {"type": "integer"}}}}}
-    check_report_body({"metadata": {"n": 10**300}}, schema)
-    with pytest.raises(ReportValidationError, match="an integer holds a number that is too large"):
-        check_report_body({"metadata": {"n": 10**309}}, schema)
+    for sign in (-1, 1):
+        for exponent in range(300, 320):
+            body = {"metadata": {"n": sign * 10**exponent}}
+            if exponent <= 308:
+                check_report_body(body, schema)
+            else:
+                with pytest.raises(ReportValidationError, match="an integer holds a number that is too large"):
+                    check_report_body(body, schema)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_options_of_a_body_take_the_record_id_too() -> None:
     closed = {"properties": {"score": {"type": "number"}}, "additionalProperties": False}
-    body = request_body_schema({"anyOf": [closed, {"required": ["feedback"]}]})
-    check_schema_value({"agent_record_id": "x", "score": 1}, body, "")
-    assert "agent_record_id" not in closed["properties"]
+    feedback = {"required": ["feedback"]}
+    for options in ([closed, feedback], [feedback, closed]):
+        body = request_body_schema({"anyOf": options})
+        for score in (0, 0.5, 1):
+            record = {"agent_record_id": "x", "score": score}
+            check_schema_value(record, body, "")
+            with pytest.raises(ReportCheckError, match="unknown is not allowed"):
+                check_schema_value({**record, "unknown": "value"}, body, "")
+        assert "agent_record_id" not in closed["properties"]

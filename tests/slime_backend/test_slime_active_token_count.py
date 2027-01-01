@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import ast
 import types
+from itertools import product
 from pathlib import Path
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 LOSS = Path("slime/backends/megatron_utils/loss.py")
 METRICS = Path("slime/observability/train_metric_utils.py")
@@ -41,21 +42,19 @@ def test_rows_without_a_token_with_loss_add_nothing_to_the_divisor(patched_slime
         if isinstance(node, ast.Assign) and [ast.unparse(target) for target in node.targets] == ["num_tokens"]
     ]
     divisor = compile(ast.Expression(statement.value), str(LOSS), "eval")
-    removed, live = torch.zeros(4, dtype=torch.int), torch.tensor([0, 1, 1, 0], dtype=torch.int)
-
-    assert eval(divisor, {"torch": torch}, {"batch": {"loss_masks": [removed, live, removed]}}) == 2
-    assert eval(divisor, {"torch": torch}, {"batch": {"loss_masks": [removed, removed]}}) == 0
-
-
-def test_a_step_without_a_token_with_loss_reports_zero_metrics(patched_slime):
     module = ast.Module([function_node(patched_slime / METRICS, "reduce_train_step_metrics")], type_ignores=[])
     namespace = {"dist": types.SimpleNamespace(all_reduce=lambda values, group: None)}
     exec(compile(module, str(METRICS), "exec"), namespace)
-    # values[0] is the step's tokens with loss; the metrics follow it.
-    losses = [{"keys": ["pg_loss", "entropy"], "values": torch.zeros(3)}]
-
-    reduced = namespace["reduce_train_step_metrics"](
-        losses, calculate_per_token_loss=True, step_global_batch_size=2, cp_size=1, dp_with_cp_group=None
-    )
-
-    assert reduced == {"pg_loss": 0.0, "entropy": 0.0}
+    removed = torch.zeros(4, dtype=torch.int)
+    for mask in product((0, 1), repeat=4):
+        batch = {"loss_masks": [removed, torch.tensor(mask), removed]}
+        count = eval(divisor, {"torch": torch}, {"batch": batch})
+        assert count == sum(mask)
+        # Run the divisor from the loss through the patched reducer, including zero-loss steps.
+        losses = [
+            {"keys": ["pg_loss", "entropy"], "values": torch.tensor([count, 2 * count, 3 * count], dtype=torch.float)}
+        ]
+        reduced = namespace["reduce_train_step_metrics"](
+            losses, calculate_per_token_loss=True, step_global_batch_size=3, cp_size=1, dp_with_cp_group=None
+        )
+        assert reduced == {"pg_loss": 2.0 if any(mask) else 0.0, "entropy": 3.0 if any(mask) else 0.0}

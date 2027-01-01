@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from itertools import permutations
 
 import pytest
 
@@ -25,14 +26,19 @@ TEMPLATE_TAILS = {
 }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("model", list(TEMPLATE_TAILS))
 def test_the_end_of_the_prompt_decides_whether_the_reply_starts_in_reasoning(model: str) -> None:
     tail, state = TEMPLATE_TAILS[model]
-    assert is_reasoning_pre_opened(tail) is (state == PRE_OPENED)
+    for prefix in ("", "Some text", "☀</think>"):
+        opened = is_reasoning_pre_opened(prefix + tail)
+        assert opened is (state == PRE_OPENED)
+        assert streamed_split(["plan", " and reply"], pre_opened=opened) == (
+            ("plan and reply", "") if state == PRE_OPENED else ("", "plan and reply")
+        )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("prefill", "tail", "pre_opened"),
     [
@@ -52,7 +58,10 @@ def test_the_end_of_the_prompt_decides_whether_the_reply_starts_in_reasoning(mod
 def test_an_assistant_prefill_with_a_think_tag_decides_whether_the_reply_starts_in_reasoning(
     prefill, tail, pre_opened
 ) -> None:
-    assert is_reasoning_pre_opened(tail, prefill=prefill) is pre_opened
+    opened = is_reasoning_pre_opened(tail, prefill=prefill)
+    assert opened is pre_opened
+    reply = "next</think>answer" if pre_opened else "answer"
+    assert streamed_split(reply, pre_opened=opened) == (("next", "answer") if pre_opened else ("", "answer"))
 
 
 def streamed_split(deltas: Iterable[str], *, pre_opened: bool) -> tuple[str, str]:
@@ -63,7 +72,7 @@ def streamed_split(deltas: Iterable[str], *, pre_opened: bool) -> tuple[str, str
     return reasoning, "".join(value for kind, value in parts if kind == "text")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("pre_opened", [False, True])
 @pytest.mark.parametrize(
     ("reply", "split"),
@@ -93,11 +102,14 @@ def test_a_reply_splits_the_same_whole_and_in_any_chunks(reply: str, split: tupl
     expected = split if pre_opened or reply.lstrip().startswith("<think>") else ("", reply)
     assert split_reasoning(reply, pre_opened=pre_opened) == expected
     assert streamed_split(reply, pre_opened=pre_opened) == expected, "one character at a time"
-    for offset in range(len(reply) + 1):
-        assert streamed_split((reply[:offset], reply[offset:]), pre_opened=pre_opened) == expected, offset
+    # A delimiter can straddle both cuts, including when an empty delta occurs inside it.
+    for start in range(len(reply) + 1):
+        for end in range(start, len(reply) + 1):
+            pieces = (reply[:start], reply[start:end], reply[end:])
+            assert streamed_split(pieces, pre_opened=pre_opened) == expected, pieces
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("pre_opened", "deltas"),
     [
@@ -122,16 +134,30 @@ def test_a_piece_streams_as_soon_as_its_kind_is_known(
     splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=pre_opened)
     for delta, piece in deltas:
         assert splitter.feed(delta) == ([] if piece is None else [piece]), delta
+    chunks = [delta for delta, _ in deltas]
+    assert streamed_split(chunks, pre_opened=pre_opened) == split_reasoning("".join(chunks), pre_opened=pre_opened)
 
 
-@pytest.mark.unit
-def test_a_closing_tag_that_opened_no_reasoning_is_logged_once_with_its_request_id(caplog) -> None:
-    warning = ClosingTagWarning()
+@pytest.mark.property
+def test_the_first_unmatched_close_per_handler_is_logged_regardless_of_reply_order(caplog) -> None:
+    replies = [
+        ("plan</think>answer", True, "pre-opened"),
+        ("<think>plan</think>answer", False, "opened"),
+        ("answer", False, "plain"),
+        ("plan</think>answer", False, "rid-1"),
+        ("</think>", False, "rid-2"),
+    ]
     with caplog.at_level("WARNING", logger="reef.core.reasoning"):
-        warning.check("plan</think>answer", pre_opened=True, request_id="pre-opened")
-        warning.check("<think>plan</think>answer", pre_opened=False, request_id="opened")
-        warning.check("answer", pre_opened=False, request_id="plain")
-        assert not caplog.records
-        warning.check("plan</think>answer", pre_opened=False, request_id="rid-1")
-        warning.check("plan</think>answer", pre_opened=False, request_id="rid-2")
-    assert len(caplog.records) == 1 and "rid-1" in caplog.text
+        for order in permutations(replies):
+            caplog.clear()
+            warning = ClosingTagWarning()
+            first = None
+            for text, pre_opened, request_id in order:
+                _, answer = split_reasoning(text, pre_opened=pre_opened)
+                if first is None and request_id in ("rid-1", "rid-2"):
+                    first = request_id
+                    assert answer == text
+                warning.check(text, pre_opened=pre_opened, request_id=request_id)
+                assert len(caplog.records) == int(first is not None)
+                if first is not None:
+                    assert first in caplog.records[0].getMessage()

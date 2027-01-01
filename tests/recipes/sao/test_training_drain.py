@@ -7,12 +7,16 @@ import http.client
 import importlib.util
 import json
 import urllib.error
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from hypothesis import given
+from aiohttp import web
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from tests.support.served_app import Served
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes/sao/examples/imo_answerbench"
 #: The operation of each kind of artifact row, and whether it served.
@@ -42,11 +46,18 @@ def ready(artifact_id: str, state: str = "ready") -> dict:
     return {"state": state, "artifact_id": artifact_id}
 
 
-def progress(monkeypatch: pytest.MonkeyPatch, answers: dict[str, list], *, timeout_s: float = 20):
+def progress(
+    monkeypatch: pytest.MonkeyPatch,
+    answers: dict[str, list],
+    *,
+    timeout_s: float = 20,
+    clock: list[float] | None = None,
+):
     """A ``TrainingProgress`` on a clock that each sleep moves by one second. ``answers`` holds the answers of each
     route, given one after the other; the last one stays, and an exception is raised."""
     state = load("training_state")
-    clock = [0.0]
+    if clock is None:
+        clock = [0.0]
     given = {
         "inference/status": [ready("a0")],
         "recipe-runs": [RUNNING],
@@ -78,135 +89,199 @@ def rounds(*failed: int) -> dict:
     }
 
 
-@pytest.mark.unit
-def test_only_versions_that_served_count_once_the_engines_answer_with_the_active_one() -> None:
-    state = load("training_state")
-    rows = artifacts("waits", "trained", "trained", "created")["artifacts"]
-    assert state.served_steps(rows, ready("a1")) == 2
-    assert state.served_steps(rows, ready("a1", "loading")) is None
-    assert state.served_steps(rows, ready("a2")) is None
-
-
-@pytest.mark.unit
-def test_a_wait_counts_from_the_start_of_the_driver(monkeypatch, capsys) -> None:
-    listed = [artifacts("trained", "created"), artifacts("trained", "trained", "created")]
-    waited = progress(monkeypatch, {"artifacts": listed})
-    assert waited.base == 1
-    waited.wait(1)
-    assert "trained: 1/1 steps served" in capsys.readouterr().out
-
-
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_step_that_does_not_serve_ends_the_wait_with_an_error(monkeypatch) -> None:
-    waited = progress(monkeypatch, {"artifacts": [artifacts("created")]})
-    with pytest.raises(TimeoutError, match="0/1"):
-        waited.wait(1)
+    for expected in range(1, 5):
+        for trained in range(expected):
+            listed = [artifacts("created"), artifacts(*(["trained"] * trained), "created")]
+            waited = progress(monkeypatch, {"artifacts": listed})
+            with pytest.raises(TimeoutError, match=f"{trained}/{expected}"):
+                waited.wait(expected)
 
 
-@pytest.mark.unit
-def test_a_failed_job_ends_the_wait_but_not_one_of_an_earlier_start(monkeypatch) -> None:
-    waited = progress(
-        monkeypatch, {"artifacts": [artifacts("created")], "recipe-runs/r1": [rounds(3), rounds(3), rounds(3, 4)]}
-    )
-    with pytest.raises(RuntimeError, match="job 4 is out of memory"):
-        waited.wait(1)
+@pytest.mark.property
+def test_only_a_new_run_or_round_failure_stops_training(monkeypatch) -> None:
+    later = {"runs": [{"run_id": "r2", "state": "running", "reason": None}]}
+    for count in range(1, 5):
+        old = list(range(3, 3 + count))
+        for restarted in (False, True):
+            listed = [RUNNING, RUNNING, later if restarted else RUNNING]
+            new = 3 if restarted else old[-1] + 1
+            waited = progress(
+                monkeypatch,
+                {
+                    "artifacts": [artifacts("created")],
+                    "recipe-runs": listed,
+                    "recipe-runs/r1": [rounds(*old), rounds(*reversed(old)), rounds(*old, new)],
+                    "recipe-runs/r2": [rounds(new)],
+                },
+            )
+            assert waited.check() == 0
+            with pytest.raises(RuntimeError, match=f"job {new} is out of memory"):
+                waited.wait(1)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_old_failure_is_known_also_when_reef_is_busy_at_the_start(monkeypatch) -> None:
-    listed = [artifacts("created"), artifacts("created"), artifacts("trained", "created")]
-    waited = progress(monkeypatch, {"artifacts": listed, "recipe-runs/r1": [None, rounds(3)]})
-    waited.wait(1)
-
-
-@pytest.mark.unit
-def test_a_read_that_fails_for_a_moment_does_not_end_the_wait(monkeypatch) -> None:
-    refused = ConnectionRefusedError()
-    listed = [artifacts("created"), None, refused, refused, artifacts("trained", "created")]
-    progress(monkeypatch, {"artifacts": listed}).wait(1)
-
-
-@pytest.mark.unit
-def test_a_reef_that_is_gone_ends_the_wait(monkeypatch) -> None:
-    listed = [artifacts("created"), ConnectionRefusedError()]
-    waited = progress(monkeypatch, {"artifacts": listed}, timeout_s=1000)
-    with pytest.raises(RuntimeError, match="not reachable"):
+    for skipped in range(1, 6):
+        listed = [artifacts("created")] * (skipped + 1) + [artifacts("trained", "created")]
+        start = [None] * skipped + [rounds(3)]
+        waited = progress(monkeypatch, {"artifacts": listed, "recipe-runs/r1": start})
         waited.wait(1)
+        assert waited.trained == 1
 
 
-@pytest.mark.unit
+@pytest.mark.property
+def test_a_read_that_fails_for_a_moment_does_not_end_the_wait(monkeypatch) -> None:
+    from itertools import product
+
+    for failures in product((None, ConnectionRefusedError()), repeat=3):
+        listed = [artifacts("created"), *failures, artifacts("trained", "created")]
+        waited = progress(monkeypatch, {"artifacts": listed})
+        waited.wait(1)
+        assert waited.trained == 1
+
+
+@pytest.mark.property
+def test_a_reef_that_is_gone_ends_the_wait(monkeypatch) -> None:
+    for initial in (0.0, 3600.0):
+        clock = [initial]
+        listed = [artifacts("created"), ConnectionRefusedError()]
+        waited = progress(monkeypatch, {"artifacts": listed}, timeout_s=1000, clock=clock)
+        start = clock[0]
+        with pytest.raises(RuntimeError, match="not reachable"):
+            waited.wait(1)
+        assert clock[0] - start == 60
+
+
+@pytest.mark.property
 @pytest.mark.parametrize("route", ["artifacts", "inference/status", "recipe-runs"])
 def test_a_reef_that_gives_no_full_answer_for_long_ends_the_wait(monkeypatch, route: str) -> None:
     good = {"artifacts": artifacts("created"), "inference/status": ready("a0"), "recipe-runs": RUNNING}[route]
-    waited = progress(monkeypatch, {"artifacts": [artifacts("created")], route: [good, None]}, timeout_s=5000)
+    clock = [0.0]
+    waited = progress(
+        monkeypatch, {"artifacts": [artifacts("created")], route: [good, None]}, timeout_s=5000, clock=clock
+    )
+    start = clock[0]
+    for elapsed in range(0, 1200, 60):
+        clock[0] = start + elapsed
+        assert waited.check() == 0
+    clock[0] = start + 1199
+    assert waited.check() == 0
+    clock[0] = start + 1200
     with pytest.raises(RuntimeError, match="no full answer"):
         waited.wait(1)
 
 
-@pytest.mark.unit
-def test_a_long_load_of_a_version_and_short_silences_do_not_end_the_wait(monkeypatch) -> None:
-    loads = [ready("a0"), *[ready("a0", "starting")] * 1500, *[None] * 1000, ready("a0"), *[None] * 1000]
+@pytest.mark.property
+def test_an_engine_loading_answer_resets_even_a_nearly_exhausted_silence_budget(monkeypatch) -> None:
+    for silence in (1, 1000, 1199, 1200):
+        clock = [0.0]
+        # Full answers, even during prolonged loading, must separate the two outages.
+        loads = [
+            ready("a0"),
+            *[ready("a0", "starting")] * 1500,
+            *[None] * silence,
+            ready("a0", "loading"),
+            *[None] * silence,
+        ]
+        waited = progress(
+            monkeypatch,
+            {
+                "artifacts": [artifacts("created")] * 2 + [artifacts("trained", "created")],
+                "inference/status": [*loads, ready("a0")],
+            },
+            timeout_s=5000,
+            clock=clock,
+        )
+        waited.wait(1)
+        assert waited.trained == 1
+        assert clock[0] == len(loads)
+
+
+@pytest.mark.property
+@pytest.mark.parametrize("gap", [180, 181])
+def test_a_gap_longer_than_three_minutes_resets_the_silence(monkeypatch, gap: int) -> None:
+    clock = [0.0]
     waited = progress(
         monkeypatch,
-        {
-            "artifacts": [artifacts("created")] * 2 + [artifacts("trained", "created")],
-            "inference/status": [*loads, ready("a0")],
-        },
+        {"artifacts": [artifacts("created"), *[None] * 8, artifacts("trained", "created")]},
         timeout_s=5000,
+        clock=clock,
     )
-    waited.wait(1)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(("unread_s", "gone"), [(2000, False), (15, True)], ids=["a trial between", "checks go on"])
-def test_only_a_time_without_reads_ends_a_silence(monkeypatch, unread_s: int, gone: bool) -> None:
-    waited = progress(
-        monkeypatch, {"artifacts": [artifacts("created"), None, None, artifacts("trained", "created")]}, timeout_s=5000
-    )
-    waited.check()
-    # The silence began long ago, and the last read was unread_s ago.
-    waited.silent_since, waited.read_at = -1500.0, waited.read_at - unread_s
-    if gone:
+    # Seven failed reads span 1080s. The eighth reaches the 1200s silence limit unless a trial interrupted polling.
+    for interval in [180] * 6 + [gap]:
+        assert waited.check() == 0
+        clock[0] += interval
+    if gap == 180:
         with pytest.raises(RuntimeError, match="no full answer"):
             waited.wait(1)
     else:
         waited.wait(1)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("failure", "raised"),
-    [
-        (urllib.error.HTTPError("u", 502, "bad gateway", {}, None), None),
-        (urllib.error.HTTPError("u", 503, "busy", {}, None), None),
-        (urllib.error.URLError(TimeoutError()), None),
-        (http.client.RemoteDisconnected(), None),
-        (ConnectionResetError(), None),
-        (urllib.error.HTTPError("u", 401, "no", {}, None), RuntimeError),
-        (urllib.error.URLError(ConnectionRefusedError()), ConnectionRefusedError),
-    ],
-    ids=["502", "503", "timeout", "disconnected", "reset", "401", "refused"],
-)
-def test_only_a_refusal_ends_a_read_of_reef(monkeypatch, failure: Exception, raised: type | None) -> None:
-    def fail(*_: object, **__: object) -> None:
-        raise failure
-
+@pytest.mark.integration
+def test_read_scenario_separates_refusals_transient_errors_and_a_stopped_service(monkeypatch) -> None:
     state = load("training_state")
     monkeypatch.setenv("REEF_TOKEN", "token")
-    monkeypatch.setattr(state.urllib.request, "urlopen", fail)
-    if raised is None:
-        assert state.read_scenario("artifacts") is None
-    else:
-        with pytest.raises(raised):
-            state.read_scenario("artifacts")
+    codes = [401, 404, 429, 499, 500, 502, 503, 599, 200]
+    seen = []
+
+    async def answer(request: web.Request) -> web.Response:
+        seen.append(request.headers.get("Authorization"))
+        return web.json_response({"artifacts": []}, status=codes[len(seen) - 1])
+
+    app = web.Application()
+    app.router.add_get(f"/reef/scenarios/{state.SCENARIO}/artifacts", answer)
+    server = Served(app)
+    try:
+        state.SERVICE_URL = f"http://127.0.0.1:{server.port}"
+        for code in codes:
+            if code == 200:
+                assert state.read_scenario("artifacts") == {"artifacts": []}
+            elif code < 500:
+                with pytest.raises(RuntimeError, match=f"HTTP {code}"):
+                    state.read_scenario("artifacts")
+            else:
+                assert state.read_scenario("artifacts") is None
+        assert seen == ["Bearer token"] * len(codes)
+    finally:
+        server.close()
+    with pytest.raises(ConnectionRefusedError):
+        state.read_scenario("artifacts")
 
 
-@pytest.mark.unit
+@pytest.mark.property
+def test_an_interrupted_artifact_read_does_not_prevent_the_next_poll(monkeypatch) -> None:
+    state = load("training_state")
+    monkeypatch.setenv("REEF_TOKEN", "token")
+    from io import BytesIO
+
+    def read(*_, **__):
+        item = answers.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return BytesIO(item)
+
+    monkeypatch.setattr(state.urllib.request, "urlopen", read)
+    for count in range(1, 4):
+        answers = [
+            urllib.error.URLError(TimeoutError()),
+            http.client.RemoteDisconnected(),
+            ConnectionResetError(),
+        ] * count
+        answers.append(b'{"artifacts":[]}')
+        assert [state.read_scenario("artifacts") for _ in range(count * 3)] == [None] * (count * 3)
+        assert state.read_scenario("artifacts") == {"artifacts": []}
+
+
+@pytest.mark.property
 def test_an_ended_recipe_run_ends_the_wait(monkeypatch) -> None:
-    ended = {"runs": [{"run_id": "r1", "state": "failed", "reason": "a round failed three times"}]}
-    waited = progress(monkeypatch, {"artifacts": [artifacts("created")], "recipe-runs": [RUNNING, ended]})
-    with pytest.raises(RuntimeError, match="a round failed three times"):
-        waited.wait(1)
+    for state in ("failed", "stopped", "completed"):
+        ended = {"runs": [{"run_id": "r1", "state": state, "reason": "a round failed three times"}]}
+        waited = progress(monkeypatch, {"artifacts": [artifacts("created")], "recipe-runs": [RUNNING, ended]})
+        with pytest.raises(RuntimeError, match=f"run r1 {state}: a round failed three times"):
+            waited.wait(1)
 
 
 @pytest.mark.unit
@@ -227,13 +302,23 @@ def test_the_config_of_the_run_takes_the_batch_of_the_shell(tmp_path, monkeypatc
 
 
 # Fixes: fb4951bc9
-@pytest.mark.unit
-@given(st.lists(st.sampled_from(["trained", "waits", "created"]), max_size=20), st.integers(0, 10))
-def test_progress_counts_training_that_served_since_start(kinds: list[str], prior: int) -> None:
+@pytest.mark.property
+@settings(max_examples=35, deadline=None)
+@given(st.lists(st.sampled_from(sorted(KINDS)), max_size=20), st.integers(0, 10), st.integers(0, 8))
+@example([], 0, 0)
+@example(["trained", "created", "waits", "trained"], 2, 2)
+def test_progress_counts_training_that_served_since_start(kinds: list[str], prior: int, pending: int) -> None:
     history = ["trained"] * prior + ["created"]
     before = artifacts(*history)
-    after = artifacts("trained", *kinds, *history)
-    with pytest.MonkeyPatch.context() as patch:
-        driver = progress(patch, {"artifacts": [before, after], "inference/status": [ready("a0")]})
+    after = artifacts(*["waits"] * pending, "trained", *kinds, *history)
+    active = f"a{pending}"
+    statuses = [ready("a0"), ready(active, "loading"), ready(f"a{pending+1}"), ready(active)]
+    added = 1 + kinds.count("trained")
+    with pytest.MonkeyPatch.context() as patch, redirect_stdout(StringIO()) as output:
+        driver = progress(patch, {"artifacts": [before, after], "inference/status": statuses})
         assert driver.base == prior
-        assert driver.check() == 1 + kinds.count("trained")
+        assert driver.check() == 0  # loading
+        assert driver.check() == 0  # stale engine
+        driver.wait(added)
+        assert f"trained: {added}/{added} steps served" in output.getvalue()
+        assert driver.check() == added  # polling a current engine again cannot double count a step

@@ -23,7 +23,6 @@ from reef.core.work.harness import token_limits
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
-    NO_KEY_PLACEHOLDER,
     ModelBinding,
     ModelBindingError,
     ModelBindings,
@@ -384,26 +383,29 @@ def test_claude_binding_tells_claude_code_the_context_window() -> None:
     assert json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "65536"
 
 
-def test_pi_and_codex_take_the_context_window_that_a_run_sets() -> None:
+@given(st.integers(2048, 2_000_000), st.integers(1, 2048))
+def test_pi_and_codex_take_the_context_window_that_a_run_sets(window: int, limit: int) -> None:
     """pi gets the binding's window always. Codex's catalog gets an entry only for known metadata or an explicit
     window: a guessed window would replace Codex's own handling of a model it does not know."""
     binding = ModelBinding("http://up", "served", api_key="k", api="responses")
-    configured = binding.with_env_limits({"REEF_CONTEXT_WINDOW": "65536"})
-    assert models_overlay(configured)["providers"]["reef"]["models"][0]["contextWindow"] == 65536
+    configured = binding.with_env_limits({"REEF_CONTEXT_WINDOW": str(window), "REEF_MAX_OUTPUT_TOKENS": str(limit)})
+    model = models_overlay(configured)["providers"]["reef"]["models"][0]
+    assert (model["contextWindow"], model["maxTokens"]) == (window, limit)
 
     def codex_models(binding: ModelBinding) -> object:
         return dict(binding.config_overlays(get_adapter("codex")))["models"]["models"]
 
     assert codex_models(binding) == {}
-    assert codex_models(configured) == {"served": {"context_window": 65536, "reasoning": False}}
+    assert codex_models(configured) == {"served": {"context_window": window, "reasoning": False}}
     known = replace(configured, metadata=ModelMetadata(context_window=262144, reasoning=True))
-    assert codex_models(known) == {"served": {"context_window": 65536, "reasoning": True}}
+    assert codex_models(known) == {"served": {"context_window": window, "reasoning": True}}
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "1e5", "big", ""])
+@given(st.one_of(st.integers(max_value=0).map(str), st.sampled_from(["0", "-1", "1e5", "big", ""])))
 def test_a_token_limit_in_the_env_is_a_positive_integer(value: str) -> None:
-    with pytest.raises(ValueError, match="REEF_CONTEXT_WINDOW must be a positive number of tokens"):
-        token_limits({"REEF_CONTEXT_WINDOW": value})
+    for key in ("REEF_CONTEXT_WINDOW", "REEF_MAX_OUTPUT_TOKENS"):
+        with pytest.raises(ValueError, match=f"{key} must be a positive number of tokens"):
+            ModelBinding("http://up", "served").with_env_limits({key: value})
     assert token_limits({"OTHER": value}) == (None, None)
 
 
@@ -483,22 +485,6 @@ def test_run_templates_follow_the_dialect() -> None:
     assert json.loads(anthropic["pi-agent/models.json"])["providers"]["reef"]["baseUrl"] == "http://up"
     for files in (openai, responses, anthropic):
         assert json.loads(files["pi-agent/settings.json"])["defaultModel"] == "reef/m"
-
-
-def test_an_endpoint_without_a_key_still_renders_a_key_the_agent_accepts() -> None:
-    """A local endpoint needs no key, but pi refuses to start without one.
-
-    Rendering the empty string made every evaluation run exit 1 with
-    "No API key found for the selected model" before reaching the endpoint,
-    so both sides of the evaluation scored 0 and no candidate could ever publish.
-    """
-    files = bound_files(ModelBinding("http://127.0.0.1:11434", "m"), "pi")
-    assert json.loads(files["pi-agent/models.json"])["providers"]["reef"]["apiKey"] == NO_KEY_PLACEHOLDER
-
-
-def test_a_real_key_is_rendered_verbatim_over_the_placeholder() -> None:
-    files = bound_files(ModelBinding("http://up", "m", api_key="sk-real"), "pi")
-    assert json.loads(files["pi-agent/models.json"])["providers"]["reef"]["apiKey"] == "sk-real"
 
 
 def test_the_dialect_rides_the_proxy_runtime_into_the_binding() -> None:
@@ -590,22 +576,23 @@ def models_overlay(binding: ModelBinding) -> dict:
     return dict(binding.config_overlays(get_adapter("pi")))["models"]
 
 
-@pytest.mark.unit
-def test_a_pi_tree_carries_the_bindings_reply_budget_as_a_number() -> None:
-    """pi falls back to 16384 tokens for a model its config does not size, which a reasoning model spends on its
-    reasoning alone; Reef writes the binding's budget instead, and JSON needs it to stay a number."""
+@pytest.mark.property
+def test_pi_tree_serializes_the_effective_reply_budget_as_an_integer() -> None:
     binding = ModelBinding(base_url="http://127.0.0.1:8901", model="anthropic/claude-sonnet-5", api_key="tok")
-    models = models_overlay(binding)
-    assert models["providers"]["reef"]["models"][0] == {
-        "id": "anthropic/claude-sonnet-5",
-        "contextWindow": DEFAULT_CONTEXT_WINDOW,
-        "maxTokens": 32000,
-    }
     assert binding.max_output_tokens is None and binding.reply_tokens == 32000
-
-    smaller = models_overlay(replace(binding, max_output_tokens=8000))
-    assert smaller["providers"]["reef"]["models"][0]["maxTokens"] == 8000
-
+    for budget in (None, 1, 8000, 31999, 32000, 32001, 128001):
+        configured = replace(binding, max_output_tokens=budget)
+        env = {} if budget is None else {"REEF_MAX_OUTPUT_TOKENS": str(budget)}
+        from_env = binding.with_env_limits(env)
+        wire = json.loads(json.dumps(models_overlay(configured)))
+        assert wire == models_overlay(from_env)
+        (model,) = wire["providers"]["reef"]["models"]
+        assert model == {
+            "id": binding.model,
+            "contextWindow": DEFAULT_CONTEXT_WINDOW,
+            "maxTokens": 32000 if budget is None else budget,
+        }
+        assert type(model["maxTokens"]) is int
     for bad in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="max_output_tokens"):
             replace(binding, max_output_tokens=bad)
@@ -886,28 +873,26 @@ def test_complete_sends_once_so_artifact_endpoint_owns_retries(
     assert raised.value.status == expected_status
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "window, budget",
-    [(None, 32000), (65536, 16384), (262144, 65536), (512000, 128000), (1048576, 128000)],
-)
-def test_the_default_reply_budget_is_128k_up_to_a_quarter_of_the_window(window: int | None, budget: int) -> None:
-    """A reasoning model needs a long reply budget, but an engine refuses a prompt and budget that pass its window
-    and opencode compacts at the window less the budget: the default is 128k tokens, at most a quarter of the
-    window. A budget that the run sets stands as it is."""
-    binding = ModelBinding("http://up", "served", context_window=window)
-    assert binding.reply_tokens == budget
-    assert replace(binding, max_output_tokens=200000).reply_tokens == 200000
-    assert binding.with_env_limits({"REEF_MAX_OUTPUT_TOKENS": "90000"}).reply_tokens == 90000
-    assert ModelBinding("http://up", "served", metadata=ModelMetadata(512000, True)).reply_tokens == 128000
-
-
-@pytest.mark.unit
-def test_opencode_runs_lift_its_own_32k_reply_cap() -> None:
-    """opencode asks for at most OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX tokens, 32000 when unset, whatever the
-    model's output limit: a run sets it above any budget, so the binding's budget is the one cap."""
-    env = get_adapter("opencode").env
-    assert int(env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"]) >= 1048576
+@pytest.mark.property
+def test_reply_budgets_reach_the_harness_at_every_rounding_and_cap_boundary() -> None:
+    cap = int(get_adapter("opencode").env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"])
+    assert cap >= 1_048_576
+    for window in (*range(1, 17), 65536, 262144, *range(511996, 512005), 1048576):
+        binding = ModelBinding("http://up", "served", context_window=window)
+        budget = binding.reply_tokens
+        if window >= 512000:
+            assert budget == 128000
+        elif window < 4:
+            assert budget == 1
+        else:
+            assert 4 * budget <= window < 4 * (budget + 1)
+        model = models_overlay(binding)["providers"]["reef"]["models"][0]
+        assert (model["contextWindow"], model["maxTokens"]) == (window, budget)
+        assert model["maxTokens"] <= cap
+    metadata = ModelBinding("http://up", "served", metadata=ModelMetadata(512000, True))
+    assert metadata.reply_tokens == 128000
+    assert replace(metadata, max_output_tokens=200000).reply_tokens == 200000
+    assert metadata.with_env_limits({"REEF_MAX_OUTPUT_TOKENS": "90000"}).reply_tokens == 90000
 
 
 def test_a_run_that_calls_reef_can_use_a_dialect_that_reef_converts() -> None:

@@ -1,5 +1,5 @@
 import os
-from contextlib import closing
+from contextlib import ExitStack, closing
 
 import pytest
 from tests.support.durable_storage import DurableStorage
@@ -45,6 +45,20 @@ def storage(request, tmp_path):
         opened = SQLiteScenarioStorage(None if request.param == "memory" else tmp_path)
     with closing(opened):
         yield opened
+
+
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
+def open_storage(request, tmp_path):
+    """Reopen the same store for each reader. Only the in-memory backend shares a handle."""
+    with ExitStack() as stack:
+        if request.param == "memory":
+            memory = stack.enter_context(closing(SQLiteScenarioStorage(None)))
+            yield lambda: memory
+        elif request.param == "postgres":
+            url, schema = request.getfixturevalue("postgres_config")
+            yield lambda: stack.enter_context(closing(PostgresScenarioStorage(url, tmp_path, schema=schema)))
+        else:
+            yield lambda: stack.enter_context(closing(SQLiteScenarioStorage(tmp_path)))
 
 
 @pytest.fixture(params=["sqlite", "postgres"])

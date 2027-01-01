@@ -200,6 +200,7 @@ tests/train/test_harness_backend.py
 tests/train/test_job_messages.py
 tests/train/test_reef_trainer_contracts.py
 tests/train/test_sample_task_metadata.py
+tests/train/test_step_scheduling.py
 tests/train/test_trainer.py
 tests/train/test_request_job_data.py
 tests/train/test_training_data_samples.py

@@ -28,16 +28,19 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import replace
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.harness_render import NATIVE_SEED_FILES, native_json, native_loop
 
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, RenderError
 from reef.harness.adapters.parts import KINDS
 from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.run import headless_argv
 from reef.harness.sync import TOKEN_PLACEHOLDER, layer_install
 from reef.harness.tree.render import binding_leaves, render_tree
 from reef.harness.tree.tree import HarnessTree
@@ -266,8 +269,16 @@ def test_a_run_root_holds_the_rendered_files_below_it_and_no_session_log(adapter
 
 
 @pytest.mark.parametrize("adapter", BUILTIN_ADAPTERS)
-def test_the_run_command_hands_the_agent_its_task(adapter: str) -> None:
-    assert any("{task}" in token for token in get_adapter(adapter).argv)
+@given(st.text(max_size=250))
+@example("--continue\n{task} {root}")
+def test_the_run_command_hands_the_agent_its_task(adapter: str, task: str) -> None:
+    descriptor = get_adapter(adapter)
+    for resume, template in ((False, descriptor.argv), (True, descriptor.resume_argv)):
+        if resume and not template:
+            continue
+        root = Path("run directory")
+        argv = headless_argv(descriptor, adapter, task, root, resume=resume)
+        assert argv == [adapter, *(arg.format(root=root) for arg in template[:-1]), task]
 
 
 @pytest.mark.parametrize("adapter", [name for name in BUILTIN_ADAPTERS if get_adapter(name).install is not None])

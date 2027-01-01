@@ -6,6 +6,7 @@ import base64
 import datetime
 import os
 import tomllib
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -114,67 +115,37 @@ def test_the_published_directory_has_the_umask_mode_not_a_private_one(tmp_path: 
     assert sorted(p.name for p in tmp_path.iterdir()) == [".staging", root.name]
 
 
-def test_helpers_solution_and_nested_environment_files_are_written(tmp_path: Path) -> None:
-    spec = task(
-        tests={"test.sh": "#!/bin/sh\npython3 /tests/grade.py\n", "grade.py": "print('graded')\n"},
-        environment={"Dockerfile": "FROM python:3.12-slim\n", "data/input.csv": "id,value\n1,2\n"},
-        solution={"solve.sh": "#!/bin/sh\necho 391 > /workspace/answer.txt\n"},
-    )
-    root = write_harbor_task(spec, tmp_path)
-    assert (root / "tests" / "grade.py").read_text() == "print('graded')\n"
-    assert (root / "environment" / "data" / "input.csv").read_text() == "id,value\n1,2\n"
-    assert (root / "solution" / "solve.sh").read_text().startswith("#!/bin/sh")
-    restored = read_harbor_task(root)
-    assert restored == spec and restored.digest == spec.digest
-
-
-def test_carriage_returns_survive_the_round_trip(tmp_path: Path) -> None:
-    spec = task(
-        instruction="line one\r\nline two\r\n",
-        tests={"test.sh": "#!/bin/sh\r\necho 1 > /logs/verifier/reward.txt\r\n"},
-        environment={"Dockerfile": "FROM x\r\n", "data.csv": "a,b\rc,d\n"},
-    )
-    root = write_harbor_task(spec, tmp_path)
-    assert (root / "instruction.md").read_bytes() == b"line one\r\nline two\r\n"
-    assert read_harbor_task(root) == spec
-    assert write_harbor_task(spec, tmp_path) == root
-
-
 BINARY = b"\x89PNG\r\n\x1a\n\x00\xff"
 
 
-def test_a_binary_file_is_written_and_read_back_byte_for_byte(tmp_path: Path) -> None:
-    spec = task(environment={"Dockerfile": "FROM x\n", "assets/logo.png": BINARY}, solution={"model.bin": b"\xff"})
+@pytest.mark.parametrize("content", ["", "é\r\nline two\r", b"utf-8\n", BINARY])
+def test_task_files_survive_publication_and_a_second_write_changes_nothing(
+    tmp_path: Path, content: str | bytes
+) -> None:
+    spec = task(
+        instruction="line one\r\nline two\r\n",
+        tests={"test.sh": "#!/bin/sh\r\npython3 /tests/grade.py\r\n", "grade.py": "print('graded')\n"},
+        environment={"Dockerfile": b"FROM x\r\n", "data/input.csv": "a,b\rc,d\n", "assets/data": content},
+        solution={"solve.sh": "#!/bin/sh\necho 391 > /workspace/answer.txt\n", "model.bin": b"\xff"},
+    )
     root = write_harbor_task(spec, tmp_path)
-    assert (root / "environment" / "assets" / "logo.png").read_bytes() == BINARY
-    assert read_harbor_task(root) == spec
-    assert write_harbor_task(spec, tmp_path) == root
+    assert spec.files["environment/Dockerfile"] == "FROM x\r\n"
+    for path, value in spec.files.items():
+        assert (root / path).read_bytes() == (value.encode() if isinstance(value, str) else value)
+    assert (root / "instruction.md").read_bytes() == b"line one\r\nline two\r\n"
+    data = content.encode() if isinstance(content, str) else content
+    assert (root / "environment/assets/data").read_bytes() == data
+    expected = {BINARY_FILE_KEY: base64.b64encode(data).decode()} if data == BINARY else data.decode()
+    assert spec.document()["files"]["environment/assets/data"] == expected
+    restored = read_harbor_task(root)
+    assert restored == spec and restored.digest == spec.digest
+
+    before = {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+    assert write_harbor_task(restored, tmp_path) == root
+    assert {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()} == before
     (root / "solution" / "model.bin").write_bytes(b"\xfe")
     with pytest.raises(HarborTaskError, match="does not match its digest"):
         read_harbor_task(root)
-
-
-def test_bytes_that_are_utf8_become_text() -> None:
-    spec = task(environment={"Dockerfile": b"FROM python:3.12-slim\nWORKDIR /workspace\n"})
-    assert spec == task()
-    assert spec.files["environment/Dockerfile"] == "FROM python:3.12-slim\nWORKDIR /workspace\n"
-
-
-def test_a_binary_file_is_base64_in_the_document() -> None:
-    spec = task(environment={"Dockerfile": "FROM x\n", "logo.png": BINARY})
-    files = spec.document()["files"]
-    assert isinstance(files, dict)
-    assert files["environment/Dockerfile"] == "FROM x\n"
-    assert files["environment/logo.png"] == {BINARY_FILE_KEY: base64.b64encode(BINARY).decode()}
-
-
-def test_the_same_task_written_again_is_a_no_op(tmp_path: Path) -> None:
-    first = write_harbor_task(task(), tmp_path)
-    before = sorted((p.relative_to(first).as_posix(), p.stat().st_mtime_ns) for p in first.rglob("*") if p.is_file())
-    again = write_harbor_task(task(), tmp_path)
-    after = sorted((p.relative_to(again).as_posix(), p.stat().st_mtime_ns) for p in again.rglob("*") if p.is_file())
-    assert again == first
-    assert after == before
 
 
 def test_a_different_task_under_the_same_name_is_a_conflict(tmp_path: Path) -> None:
@@ -264,12 +235,22 @@ def test_an_edited_file_is_refused(tmp_path: Path, edit: tuple[str, str]) -> Non
         read_harbor_task(root)
 
 
-def test_an_edited_task_toml_table_is_refused(tmp_path: Path) -> None:
-    root = write_harbor_task(task(), tmp_path)
-    text = (root / "task.toml").read_text().replace("timeout_sec = 300", "timeout_sec = 3")
-    (root / "task.toml").write_text(text)
-    with pytest.raises(HarborTaskError, match="does not match its digest"):
-        read_harbor_task(root)
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("timeout_sec = 300", "timeout_sec = 3", "does not match its digest"),
+        ('author_name = "Reef"', "author_name = 2026-01-01", "strings, numbers, booleans"),
+        ('"rec-inference-1"', "1", "must hold strings"),
+        ("[metadata.reef]", '[metadata.reef]\nsigned = "yes"', "must hold exactly"),
+    ],
+)
+def test_edits_to_the_published_task_toml_are_refused(tmp_path: Path, old: str, new: str, message: str) -> None:
+    config = write_harbor_task(task(), tmp_path) / "task.toml"
+    original = config.read_text()
+    assert old in original
+    config.write_text(original.replace(old, new))
+    with pytest.raises(HarborTaskError, match=message):
+        read_harbor_task(config.parent)
 
 
 @pytest.mark.parametrize(
@@ -316,14 +297,6 @@ def test_a_directory_without_the_reef_table_is_refused(tmp_path: Path) -> None:
         read_harbor_task(root)
 
 
-def test_a_toml_date_in_metadata_is_refused_not_crashed(tmp_path: Path) -> None:
-    root = write_harbor_task(task(), tmp_path)
-    text = (root / "task.toml").read_text().replace('author_name = "Reef"', "author_name = 2026-01-01")
-    (root / "task.toml").write_text(text)
-    with pytest.raises(HarborTaskError, match="strings, numbers, booleans"):
-        read_harbor_task(root)
-
-
 @pytest.mark.parametrize(
     ("missing", "message"),
     [
@@ -354,11 +327,14 @@ def test_read_refuses_a_path_that_is_not_a_directory(tmp_path: Path) -> None:
 # ----------------------------------------------------------------------------------------------- the spec
 
 
-def test_digest_ignores_mapping_order_and_type() -> None:
-    a = task(environment={"Dockerfile": "FROM x\n", "b.txt": "b", "a.txt": "a"}, metadata={"z": 1, "y": "2"})
-    b = task(environment={"a.txt": "a", "b.txt": "b", "Dockerfile": "FROM x\n"}, metadata={"y": "2", "z": 1})
-    assert a.digest == b.digest
-    assert a.digest != task().digest
+def test_digest_ignores_mapping_order_and_the_utf8_representation() -> None:
+    files = {"Dockerfile": "FROM x\n", "b.txt": "b", "a.txt": "é"}
+    metadata = {"z": 1, "y": "2"}
+    expected = task(environment=files, metadata=metadata)
+    assert expected.digest != task().digest
+    for order in permutations(files):
+        spec = task(environment={k: files[k].encode() for k in order}, metadata=dict(reversed(metadata.items())))
+        assert spec == expected and spec.digest == expected.digest
 
 
 @pytest.mark.parametrize(
@@ -594,26 +570,10 @@ def test_a_task_directory_reads_as_itself_from_inside(tmp_path: Path, monkeypatc
     assert read_harbor_task(hop / "..") == task()
 
 
-def test_a_numeric_record_id_written_by_hand_is_refused(tmp_path: Path) -> None:
-    root = write_harbor_task(task(source_agent_record_ids=("1",)), tmp_path)
-    text = (root / "task.toml").read_text()
-    (root / "task.toml").write_text(text.replace('"1",', "1,"))
-    with pytest.raises(HarborTaskError, match="must hold strings"):
-        read_harbor_task(root)
-
-
 def test_a_dangling_symlink_at_the_target_is_a_conflict(tmp_path: Path) -> None:
     (tmp_path / "sum-391").symlink_to(tmp_path / "nowhere")
     with pytest.raises(HarborTaskConflictError, match="not a directory"):
         write_harbor_task(task(), tmp_path)
-
-
-def test_extra_keys_under_the_reef_table_are_refused(tmp_path: Path) -> None:
-    root = write_harbor_task(task(), tmp_path)
-    text = (root / "task.toml").read_text().replace("[metadata.reef]", '[metadata.reef]\nsigned = "yes"')
-    (root / "task.toml").write_text(text)
-    with pytest.raises(HarborTaskError, match="must hold exactly"):
-        read_harbor_task(root)
 
 
 def test_every_key_harbor_reads_round_trips_and_harbor_loads_it(tmp_path: Path) -> None:
@@ -701,7 +661,7 @@ def test_read_harbor_task_validates_in_place_and_caches_digest(
     assert calls == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_directory_of_another_task_does_not_stand_for_an_invalid_one(tmp_path: Path) -> None:
     """Harbor must load the task itself: a valid directory with other files proves nothing about it."""
     directory = write_harbor_task(task(), tmp_path)
@@ -714,6 +674,7 @@ def test_a_directory_of_another_task_does_not_stand_for_an_invalid_one(tmp_path:
             source_agent_record_ids=(),
             directory=directory,
         )
+    assert read_harbor_task(directory).digest == task().digest
 
 
 def test_harbor_task_isolates_caller_owned_mutable_metadata() -> None:

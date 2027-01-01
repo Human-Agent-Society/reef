@@ -267,7 +267,7 @@ def descriptor_with(tmp_path: Path, adapter: str, change) -> Path:
     return write_descriptor(tmp_path, data)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("adapter", "field", "value"),
     [
@@ -280,30 +280,59 @@ def descriptor_with(tmp_path: Path, adapter: str, change) -> Path:
 def test_descriptor_install_fields_constrain_their_charset(tmp_path, adapter: str, field: str, value: str) -> None:
     """Install fields reach a vendor command line, so the descriptor parse pins their charsets and a violation
     names the offending field."""
-    target = descriptor_with(tmp_path, adapter, lambda data: data["install"].__setitem__(field, value))
-    with pytest.raises(DescriptorError, match=f"install '{field}'"):
-        load_descriptor(target)
+    data = descriptor_data(adapter)
+    original = data["install"][field]
+    load_descriptor(write_descriptor(tmp_path, data))
+    for invalid in (value, *(original[:i] + " " + original[i:] for i in range(1, len(original)))):
+        data["install"][field] = invalid
+        with pytest.raises(DescriptorError, match=f"install '{field}'"):
+            load_descriptor(write_descriptor(tmp_path, data))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("path", ["/tmp/state", "../state", "workspace", "workspace/state", "."])
-def test_descriptor_dirs_stay_in_managed_state(tmp_path, path: str) -> None:
-    target = descriptor_with(tmp_path, "pi", lambda data: data.__setitem__("dirs", {path: None}))
-    with pytest.raises(DescriptorError, match=r"'dirs'.*run root"):
-        load_descriptor(target)
+@pytest.mark.property
+def test_descriptor_directories_follow_only_managed_components(tmp_path) -> None:
+    data = descriptor_data("pi")
+    for depth in range(4):
+        parts = ["state"] * depth
+        for allowed in ("workspaces", "cache", "workspace-copy"):
+            path = "/".join([*parts, allowed])
+            data["dirs"] = {path: "APP_HOME"}
+            descriptor = load_descriptor(write_descriptor(tmp_path, data))
+            assert descriptor.writable_paths == (path,)
+            assert descriptor.env["APP_HOME"] == f"{{root}}/{path}"
+        for invalid in (
+            ".",
+            "/tmp/state",
+            "/".join(["workspace", *parts]),
+            *("/".join([*parts[:i], "..", *parts[i:], "state"]) for i in range(depth + 1)),
+        ):
+            data["dirs"] = {"safe": None, invalid: None}
+            with pytest.raises(DescriptorError, match=r"'dirs'.*run root"):
+                load_descriptor(write_descriptor(tmp_path, data))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("layer", "message"),
     [
-        ({"args": [["--key", "{token}"]]}, "must not hold {token}"),
-        ({"register": [["login", "{token}"]]}, "must not hold {token}"),
         ({"args": ["-e"]}, "a list of argument groups"),
         ({"files": {}}, "an object of args, converted_args, env, register and unregister"),
     ],
 )
-def test_a_descriptor_layer_keeps_the_token_off_the_command_line(tmp_path, layer, message: str) -> None:
+def test_a_descriptor_layer_refuses_a_malformed_group_or_unknown_field(tmp_path, layer, message: str) -> None:
     target = descriptor_with(tmp_path, "pi", lambda data: data["run"].__setitem__("layer", layer))
     with pytest.raises(DescriptorError, match=re.escape(message)):
         load_descriptor(target)
+
+
+@pytest.mark.property
+def test_all_descriptor_commands_reject_the_token_in_any_argument(tmp_path) -> None:
+    data = descriptor_data("pi")
+    for field in ("args", "converted_args", "register", "unregister"):
+        for position in range(3):
+            for token in ("{token}", "--value={token}"):
+                group = ["login", "--key"]
+                group.insert(position, token)
+                data["run"]["layer"] = {field: [["ok"], group]}
+                with pytest.raises(DescriptorError, match=re.escape("must not hold {token}")):
+                    load_descriptor(write_descriptor(tmp_path, data))

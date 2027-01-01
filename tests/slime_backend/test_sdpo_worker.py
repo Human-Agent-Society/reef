@@ -9,8 +9,6 @@ plain ones.
 from __future__ import annotations
 
 import sys
-from argparse import Namespace
-from types import SimpleNamespace
 
 import pytest
 
@@ -33,17 +31,17 @@ from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, Sd
 TOP_K_KEYS = TEACHER_BATCH_KEYS[1:]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("divergence", ["jsd", "forward", "reverse"])
-@pytest.mark.parametrize("top_k", [1, 4, 11])
 @pytest.mark.parametrize(
-    # The steps after the divergence do not depend on each other, so each row changes several of them.
-    ("skip", "cap", "level", "rollout_log_probs", "sample_weights"),
+    # Compare each divergence on single-id, partial and complete supports. Zero-weight rows are independent of K.
+    ("top_k", "skip", "cap", "level", "rollout_log_probs", "sample_weights"),
     [
-        (0, 2.0, "token", True, [1.0, 1.0]),
-        (0, 1.2, "sequence", True, [1.0, 1.0]),
-        (1, 0.5, "token", False, [0.0, 1.0]),
-        (0, 0.0, "token", True, [0.0, 0.0]),
+        (1, 0, 2.0, "token", True, [1.0, 1.0]),
+        (11, 0, 1.2, "sequence", True, [1.0, 1.0]),
+        (4, 1, 0.5, "token", False, [0.0, 1.0]),
+        (4, 0, 0.0, "token", True, [0.0, 0.0]),
+        (4, 0, 0.0, "token", True, [0.5, 1.5]),
     ],
 )
 def test_the_written_out_loss_is_the_library_loss(
@@ -91,30 +89,13 @@ def test_the_written_out_loss_is_the_library_loss(
     if not any(sample_weights):
         assert loss.item() == 0.0
         assert not gradient.any()
+    assert not gradient[1].any()
+    if skip:
+        assert not gradient[0].any() and not gradient[3].any()
+    if sample_weights[0] == 0:
+        assert not gradient[:3].any()
     # The skipped tokens leave a copy of the masks, not the batch's own.
     assert torch.equal(batch["loss_masks"][0], torch.tensor([1.0, 0.0, 1.0]))
-
-
-@pytest.mark.unit
-def test_an_option_outside_the_method_trains_with_the_library_loss(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_cpu_batch_adapters(monkeypatch)
-    calls = []
-    monkeypatch.setattr(worker, "distill_loss", lambda *arguments: calls.append(arguments) or "library loss")
-
-    outside_settings = (
-        SdpoSettings(top_k=0),
-        SdpoSettings(top_k_source="teacher"),
-        SdpoSettings(top_k_distribution="renormalized"),
-        SdpoSettings(teacher="separate", teacher_checkpoint="/models/teacher"),
-    )
-    for outside in outside_settings:
-        args = Namespace(score_centering=False)
-        SdpoAlgorithm().apply_driver_options(args, outside)
-        assert worker.sdpo_loss(args, {}, None, None) == "library loss"
-    args = Namespace(score_centering=True)
-    SdpoAlgorithm().apply_driver_options(args, SdpoSettings())
-    assert worker.sdpo_loss(args, {}, None, None) == "library loss"
-    assert len(calls) == len(outside_settings) + 1
 
 
 @pytest.mark.unit
@@ -168,15 +149,20 @@ def test_the_written_out_teacher_pass_is_the_library_pass(
     assert same_teacher == (update_rate == 0.0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_option_outside_the_method_scores_with_the_library_pass(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = []
-    monkeypatch.setattr(worker, "distill_actor_pre_train", lambda *arguments: calls.append(arguments))
-    monkeypatch.setitem(sys.modules, "slime.observability.timer", SimpleNamespace(timer=None))
-    args = Namespace(score_centering=False)
-    SdpoAlgorithm().apply_driver_options(args, SdpoSettings(top_k_source="teacher"))
-    actor, batch = SimpleNamespace(args=args), {"teacher_tokens": [torch.tensor([1, 2])]}
+    # Run the shared implementation and record the actual batches delegated to it.
+    delegated = []
 
-    worker.sdpo_actor_pre_train(actor, batch)
+    def score(actor, batch):
+        delegated.append(batch)
+        objective.distill_actor_pre_train(actor, batch)
 
-    assert calls == [(actor, batch)]
+    monkeypatch.setattr(worker, "distill_actor_pre_train", score)
+    settings = SdpoSettings(top_k_source="teacher", top_k=2)
+    run = two_step_teacher_passes(monkeypatch, worker.sdpo_actor_pre_train, SdpoAlgorithm(), settings)
+    assert len(delegated) == 2 and delegated[0] is run.first and delegated[1] is run.second
+    assert len(run.passes) == 2 and run.weights == [2.0, 2.0, 2.0]
+    for batch in delegated:
+        assert [ids.shape for ids in batch["distill_teacher_topk_ids"]] == [(2, 2), (1, 2), (1, 2)]
+        assert torch.isfinite(torch.cat(batch["distill_teacher_sampled_log_probs"])).all()

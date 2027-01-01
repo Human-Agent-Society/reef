@@ -1,5 +1,6 @@
 """Fault injection before a durable change and at a temporary admission refusal."""
 
+import json
 from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
@@ -17,7 +18,7 @@ from reef.artifact.artifact import Artifact
 from reef.control.operations import harness_imports
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.core.errors import ScenarioCapacityFullError
-from reef.core.http.errors import error_status, retry_after_header
+from reef.core.http.errors import translate_error
 from reef.core.work.harness import HARNESS_SYNC_KIND, HARNESS_SYNC_QUEUE
 from reef.core.work.queue import DEFERRED_ATTEMPTS, WorkItem
 from reef.execution.workers import ItemDeferredError
@@ -25,7 +26,7 @@ from reef.harness.tree.tree import TreePatch
 
 
 # Fixes: 94528fca0
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.integers(0, 500), st.integers(1, 600))
 def test_import_capacity_is_retryable_in_both_entry_points(count, delay):
     worker = harness_imports.HarnessSyncWorker(Mock(), Mock(), worker_id="w")
@@ -43,8 +44,11 @@ def test_import_capacity_is_retryable_in_both_entry_points(count, delay):
     with patch.object(harness_imports, "harness_import", side_effect=error), pytest.raises(ItemDeferredError):
         worker.run_item(item, Event())
     assert worker.deferral_seconds(item) == min(2**count, 30)
-    assert error_status(error) == 503
-    assert retry_after_header(error) == {"Retry-After": str(delay)}
+    response = translate_error(error)
+    assert response.status == 503
+    assert response.headers["Retry-After"] == str(delay)
+    body = json.loads(response.text)["error"]
+    assert body["retryable"] is True and body["code"] == "scenario_capacity_full"
 
 
 # Fixes: e164d5058, 0f99f01d2

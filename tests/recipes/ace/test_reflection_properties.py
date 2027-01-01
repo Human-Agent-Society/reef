@@ -27,7 +27,7 @@ def json_object():
 
 
 # Fixes: 0db9c83ab
-@pytest.mark.unit
+@pytest.mark.property
 @given(key=st.sampled_from(["key_insight", "operations"]), draft=st.text(), final=st.integers())
 def test_ace_discards_all_objects_before_the_last_thinking_tag(json_object, key, draft, final):
     """A draft with the requested key never wins over the actual answer."""
@@ -35,3 +35,7 @@ def test_ace_discards_all_objects_before_the_last_thinking_tag(json_object, key,
     prefix = f"<think>{old}</think><think>{old}</think>"
     assert json_object(prefix, key) is None
     assert json_object(prefix + json.dumps({key: final}), key) == {key: final}
+    unrelated = json.dumps({"other": final})
+    assert json_object(prefix + unrelated, key) is None
+    first = {key: [final, {"nested": str(final)}]}
+    assert json_object(prefix + unrelated + json.dumps(first) + json.dumps({key: final}), key) == first

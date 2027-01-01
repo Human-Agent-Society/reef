@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from itertools import product
 from typing import Any
 
 import pytest
@@ -371,19 +372,17 @@ def test_a_payload_without_a_message_list_has_no_atif_call() -> None:
     assert provider_payload(call) == shapeless
 
 
-@pytest.mark.parametrize(
-    ("original", "rendered"),
-    [
-        ({"a": 1, "b": [1, {"c": None}]}, {"a": 1, "b": [1, {"c": 2}], "d": True}),
-        ([1, 2, 3], [1, 2]),
-        (True, 1),
-        ({"x": "y"}, {"x": "y"}),
-    ],
-)
-def test_a_patch_turns_the_rendered_value_into_the_original(original, rendered) -> None:
-    patch = patch_of(original, rendered)
-    assert canonical_json(patched(rendered, patch)) == canonical_json(original)
-    assert (patch is None) == (canonical_json(original) == canonical_json(rendered))
+def test_patches_restore_json_exactly_after_storage_without_editing_the_input() -> None:
+    # Include values equal in Python but distinct on the wire, and keys that also name patch operations.
+    values = [None, False, 0, True, 1, 1.0, "二", [], [1, 2], [1, 2, 3], {}, {"-": True}, {"=": None}]
+    values.extend([{"a": 1, "b": [1, {"c": value}]} for value in values])
+    values.append({"a": 1, "b": [1, {"c": 2}], "d": True})
+    for original, rendered in product(values, repeat=2):
+        expected, before = canonical_json(original), canonical_json(rendered)
+        patch = json.loads(json.dumps(patch_of(original, rendered)))
+        assert (patch is None) == (expected == before), (original, rendered)
+        assert canonical_json(patched(rendered, patch)) == expected, (rendered, patch)
+        assert canonical_json(rendered) == before
 
 
 def test_a_trajectory_of_records_keeps_each_response_metrics_on_its_agent_step() -> None:

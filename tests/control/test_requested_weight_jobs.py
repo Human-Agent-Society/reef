@@ -8,13 +8,16 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 from aiohttp import web
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.component_trainers import checked_commit, stop_workers, wait_for_job_check
 from tests.support.harbor_tasks import task_for
 from tests.support.polling import became_true
@@ -606,27 +609,60 @@ def test_a_submission_whose_answer_is_lost_is_repeated_and_records_the_same_job(
     assert [job.job_id for job in training.submitted] == lost == [history()[0].training_job_id]
 
 
-@pytest.mark.unit
-def test_a_restart_after_a_lost_answer_records_the_job_that_the_queue_took(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Control stops between the submission and its record. The restarted control submits the request again."""
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    request = queue_request(scenario, "t1")
-    lost = lose_submission_answers(dispatcher, monkeypatch)
-    with pytest.raises(RemoteQueueUnavailableError):
-        checked_commit(scenario)
-    submitted_jobs(training, 1)
-    dispatcher.close()
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(st.lists(st.booleans(), min_size=1, max_size=5), st.sampled_from(["reload", "restart", "restart_offline"]))
+@example([False], "restart")
+@example([False, False], "restart_offline")
+@example([False, True], "reload")
+@example([True, True], "reload")
+def test_recovery_commits_the_accepted_job_and_its_original_samples_once(removed: list[bool], recovery: str) -> None:
+    """The queue accepted a job before its reply was lost. Recovery must use the data the job actually took."""
+    with (
+        TemporaryDirectory() as directory,
+        closing(Deployment(Path(directory))) as deployment,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        training = StubTrainingComponent(Path(directory) / "checkpoints")
+        dispatcher = deployment.open(training)
+        scenario = loaded(dispatcher)
+        names = [f"t{i}" for i in range(1, len(removed) + 1)]
+        request = queue_request(scenario, *names)
+        lost = lose_submission_answers(dispatcher, patch)
+        with pytest.raises(RemoteQueueUnavailableError):
+            checked_commit(scenario)
 
-    scenario = loaded(deployment.open(training))
-    assert scenario.commit_number == 0
-    submit_job(scenario)
-    settle_job(scenario)
-    assert job_events(scenario) == ["submitted", "checkpoint", "finished"]
-    assert [(job.job_id, job.request_id) for job in training.submitted] == [(lost[0], request)]
+        samples = scenario.trainer.samples.store
+        for name, remove in zip(names, removed, strict=True):
+            if remove:
+                samples.data.delete(samples.owner, name)
+
+        if recovery == "reload":
+            scenario = dispatcher.lifecycle.registry.reload("math")
+        else:
+            submitted_jobs(training, 1)
+            dispatcher.close()
+            scenario = loaded(deployment.open(training))
+        assert scenario.commit_number == 0
+
+        def unavailable(*args: object, **kwargs: object) -> None:
+            raise OSError("the store does not answer")
+
+        with patch.context() as retry:
+            if recovery == "restart_offline":
+                # A restarted control can recover even when the data stores are unavailable.
+                retry.setattr(JobDirectories, "write_batches", unavailable)
+                retry.setattr(SampleStore, "listed", unavailable)
+            submit_job(scenario)
+
+        [submitted] = scenario.store.history()
+        assert submitted.consumed_ids == {request, *(consumed_sample_id(name) for name in names)}
+        [job] = submitted_jobs(training, 1)
+        assert trained_sessions(job) == names
+        assert submitted.training_job_id == job.job_id == lost[0]
+        settle_job(scenario)
+        assert job_events(scenario) == ["submitted", "checkpoint", "finished"]
+        assert [(job.job_id, job.request_id) for job in training.submitted] == [(lost[0], request)]
 
 
 @pytest.mark.unit
@@ -667,31 +703,6 @@ def test_a_job_whose_answer_was_lost_is_cancelled_when_the_start_changed(
     assert loop_state(scenario).start == new_start
     assert scenario.artifact_status()["weights"]["training_start"] == root
     assert len(queue.items(JOBS_QUEUE)) == len(training.submitted) == 2
-
-
-@pytest.mark.unit
-def test_a_job_whose_answer_was_lost_consumes_the_samples_that_it_trains(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A sample leaves the scenario before the submission is repeated, so the request's data has fewer rows. The job
-    that the queue took trains every named sample, and its commit consumes every one."""
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    request = queue_request(scenario, "t1", "t2")
-    lost = lose_submission_answers(dispatcher, monkeypatch)
-    with pytest.raises(RemoteQueueUnavailableError):
-        checked_commit(scenario)
-    samples = scenario.trainer.samples.store
-    samples.data.delete(samples.owner, "t2")
-    scenario = dispatcher.lifecycle.registry.reload("math")
-
-    submit_job(scenario)
-    submitted = scenario.store.history()[-1]
-    assert submitted.consumed_ids == {request, consumed_sample_id("t1"), consumed_sample_id("t2")}
-    assert submitted.training_job_id == lost[0]
-    [job] = submitted_jobs(training, 1)
-    assert trained_sessions(job) == ["t1", "t2"]
 
 
 @pytest.mark.unit
@@ -963,32 +974,6 @@ def test_a_submission_that_reaches_its_check_starts_the_retry_time_again(
 
 
 @pytest.mark.unit
-def test_a_restart_records_the_accepted_job_without_the_stores_of_its_data(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The job has its data, so its record needs neither the samples nor a directory."""
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    request = queue_request(scenario, "t1", "t2")
-    lost = lose_submission_answers(dispatcher, monkeypatch)
-    with pytest.raises(RemoteQueueUnavailableError):
-        checked_commit(scenario)
-    dispatcher.close()
-
-    def refuse(*args: object, **options: object) -> None:
-        raise OSError("the store does not answer")
-
-    scenario = loaded(deployment.open(training))
-    monkeypatch.setattr(JobDirectories, "write_batches", refuse)
-    monkeypatch.setattr(SampleStore, "listed", refuse)
-    submit_job(scenario)
-    [submitted] = scenario.store.history()
-    assert submitted.consumed_ids == {request, consumed_sample_id("t1"), consumed_sample_id("t2")}
-    assert submitted.training_job_id == lost[0]
-
-
-@pytest.mark.unit
 def test_a_slow_write_blocks_no_status_and_no_request(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1062,28 +1047,6 @@ def test_a_scenario_that_is_deleted_during_the_write_leaves_no_job(
     queue = dispatcher.coordination.work_queue
     assert became_true(lambda: all(item.final for item in queue.items(JOBS_QUEUE)))
     assert dispatcher.lifecycle.registry.get_optional("math") is None
-
-
-@pytest.mark.unit
-def test_a_request_whose_samples_are_all_gone_keeps_the_job_that_the_queue_took(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    request = queue_request(scenario, "t1", "t2")
-    lost = lose_submission_answers(dispatcher, monkeypatch)
-    with pytest.raises(RemoteQueueUnavailableError):
-        checked_commit(scenario)
-    delete_samples(scenario.trainer.samples.store, tmp_path)
-    scenario = dispatcher.lifecycle.registry.reload("math")
-
-    submit_job(scenario)
-    submitted = scenario.store.history()[-1]
-    assert submitted.consumed_ids == {request, consumed_sample_id("t1"), consumed_sample_id("t2")}
-    assert submitted.training_job_id == lost[0]
-    [job] = submitted_jobs(training, 1)
-    assert trained_sessions(job) == ["t1", "t2"]
 
 
 @pytest.mark.unit
@@ -1302,38 +1265,28 @@ def test_a_request_stays_queued_while_its_submission_is_repeated(
     )
 
 
-@pytest.mark.unit
-def test_held_local_cycles_train_no_request_until_the_service_answers(tmp_path: Path, deployment: Deployment) -> None:
+@pytest.mark.integration
+def test_preloaded_training_waits_for_the_app_to_listen(tmp_path: Path, deployment: Deployment) -> None:
     training = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
-    loaded(dispatcher)
-    file_request(dispatcher, "math")
+    scenario = loaded(dispatcher)
+    request = file_request(dispatcher, "math")
     dispatcher.lifecycle.preload_scenarios(("math",))
-    time.sleep(0.2)
-    assert training.submitted == [] and dispatcher.coordination.work_queue.items(CHECKS_QUEUE) == ()
-    dispatcher.open_local_cycles()
-    submitted_jobs(training, 1)
-
-
-@pytest.mark.unit
-def test_the_app_opens_held_local_cycles_once_it_listens(tmp_path: Path, deployment: Deployment) -> None:
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    loaded(dispatcher)
-    file_request(dispatcher, "math")
-    # The app serves on the listener that it names, which stays bound, so no other process can answer its probe.
-    listener = bind_listener("127.0.0.1", 0)
-    app = create_app(dispatcher, open_local_cycles_at=f"http://127.0.0.1:{listener.getsockname()[1]}")
+    assert dispatcher.lifecycle.local_workers.process_step("math") is False
+    assert not training.submitted and dispatcher.coordination.work_queue.items(CHECKS_QUEUE) == ()
+    assert scenario.commit_number == 0
 
     async def serve() -> None:
-        runner = web.AppRunner(app)
-        await runner.setup()
-        await web.SockSite(runner, listener).start()
-        try:
-            # Waited for off the loop, which has to answer the app's own probe.
-            await asyncio.to_thread(submitted_jobs, training, 1)
-        finally:
-            await runner.cleanup()
+        with bind_listener("127.0.0.1", 0) as listener:
+            app = create_app(dispatcher, open_local_cycles_at=f"http://127.0.0.1:{listener.getsockname()[1]}")
+            runner = web.AppRunner(app)
+            await runner.setup()
+            try:
+                await web.SockSite(runner, listener).start()
+                [job] = await asyncio.to_thread(submitted_jobs, training, 1)
+                assert job.request_id == request
+            finally:
+                await runner.cleanup()
 
     asyncio.run(serve())
 

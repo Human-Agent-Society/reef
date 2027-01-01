@@ -487,8 +487,13 @@ def test_a_failed_request_does_not_hold_a_trainer_without_a_start(tmp_path: Path
                 current.refresh_requests()
                 dispatcher.lifecycle.work.local_workers.wake(current)
                 await asyncio.sleep(0.02)
-        # A request that submits a job still waits for a start.
-        assert harness.consumed_among(["waiting"]) == set() and not harness.accepts_job()
+        # A commit records consumption before the next refresh retires the failed request.
+        # Check the next request after that handoff, using the trainer's synchronized view.
+        current.refresh_requests()
+        assert [request.id for request in current.training_requests.queued()] == ["waiting"]
+        assert harness.consumed_among(["gone", "waiting"]) == {"gone"}
+        assert job_state(current, "harness").start is None
+        assert harness.job_data_ready() and not harness.job_slot_free()
         assert deployment.harness.jobs == []
 
     deployment.run(check)

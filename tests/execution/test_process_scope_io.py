@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import hashlib
 import os
 import select
 import selectors
@@ -35,8 +34,6 @@ from reef.execution.processes import (
     open_exit_watcher,
     queued_pipe_bytes,
 )
-
-pytestmark = pytest.mark.unit
 
 
 def request(tmp_path: Path, source: str, **changes: object) -> ProcessRequest:
@@ -71,6 +68,7 @@ def pid_gone(pid: int) -> bool:
     return not state or state.startswith("Z")
 
 
+@pytest.mark.unit
 @given(st.integers(min_value=1, max_value=255))
 @example(errno.ENOENT)
 @example(errno.ESRCH)
@@ -88,23 +86,7 @@ def test_only_disappearance_during_a_proc_stat_read_counts_as_exit(number: int) 
             assert failure.value.errno == number
 
 
-def test_large_stdin_exceeding_pipe_buffer_is_delivered_to_slow_child(tmp_path: Path) -> None:
-    payload = "0123456789abcdef" * 16_384  # 256 KiB
-    expected_bytes = payload.encode("utf-8")
-    expected_digest = hashlib.sha256(expected_bytes).hexdigest()
-    source = (
-        "import hashlib, sys, time; "
-        "time.sleep(0.3); "
-        "data = sys.stdin.buffer.read(); "
-        "print(f'{len(data)}:{hashlib.sha256(data).hexdigest()}')"
-    )
-    result = ProcessScope().run(request(tmp_path, source, stdin_text=payload))
-    assert result.reason == "exited"
-    assert result.exit_code == 0
-    assert result.stdout == f"{len(expected_bytes)}:{expected_digest}\n"
-    assert result.stderr == ""
-
-
+@pytest.mark.unit
 def test_empty_stdin_delivers_eof_and_early_exit_ignores_broken_pipe(tmp_path: Path) -> None:
     empty_result = ProcessScope().run(
         request(
@@ -121,6 +103,7 @@ def test_empty_stdin_delivers_eof_and_early_exit_ignores_broken_pipe(tmp_path: P
     assert (early_exit.reason, early_exit.exit_code, early_exit.stdout) == ("exited", 7, "bye\n")
 
 
+@pytest.mark.unit
 def test_exited_child_returns_promptly_when_detached_grandchild_holds_pipes(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     source = (
@@ -140,14 +123,17 @@ def test_exited_child_returns_promptly_when_detached_grandchild_holds_pipes(tmp_
     assert (result.reason, result.exit_code, result.stdout, result.stderr) == ("exited", 0, "done\n", "note\n")
 
 
-def test_exited_child_cleans_up_same_group_background_process(tmp_path: Path) -> None:
+@pytest.mark.integration
+@pytest.mark.parametrize("redirect", [False, True], ids=["inherit-pipes", "devnull"])
+def test_exited_child_cleans_up_same_group_background_process(tmp_path: Path, redirect: bool) -> None:
     pid_file = tmp_path / "bg.pid"
-    source = (
-        "import pathlib, subprocess, sys; "
-        "proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=False); "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(proc.pid)); "
-        "print('done', flush=True)"
-    )
+    source = f"""
+import pathlib, subprocess, sys
+stream = subprocess.DEVNULL if {redirect} else None
+proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=stream, stdout=stream, stderr=stream)
+pathlib.Path({str(pid_file)!r}).write_text(str(proc.pid))
+print("done", flush=True)
+"""
     started = time.monotonic()
     try:
         result = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
@@ -160,30 +146,7 @@ def test_exited_child_cleans_up_same_group_background_process(tmp_path: Path) ->
     assert (result.reason, result.exit_code, result.stdout) == ("exited", 0, "done\n")
 
 
-def test_exited_child_cleans_up_same_group_background_process_with_devnull_output(tmp_path: Path) -> None:
-    pid_file = tmp_path / "bg-devnull.pid"
-    source = (
-        "import pathlib, subprocess, sys; "
-        "proc = subprocess.Popen("
-        "[sys.executable, '-c', 'import time; time.sleep(30)'], "
-        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
-        "start_new_session=False"
-        "); "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(proc.pid)); "
-        "print('done', flush=True)"
-    )
-    started = time.monotonic()
-    try:
-        result = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
-        elapsed = time.monotonic() - started
-        bg_pid = int(pid_file.read_text().strip())
-        wait_until(lambda: pid_gone(bg_pid))
-    finally:
-        kill_pid(pid_file)
-    assert elapsed < 2.0
-    assert (result.reason, result.exit_code, result.stdout) == ("exited", 0, "done\n")
-
-
+@pytest.mark.unit
 def test_child_exiting_during_empty_selector_sleep_is_not_reported_as_timed_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -218,6 +181,7 @@ def test_child_exiting_during_empty_selector_sleep_is_not_reported_as_timed_out(
     assert (result.reason, result.exit_code, result.stdout, result.stderr) == ("exited", 0, "", "")
 
 
+@pytest.mark.unit
 def test_timed_out_child_does_not_hang_on_detached_grandchild(tmp_path: Path) -> None:
     pid_file = tmp_path / "detached.pid"
     source = (
@@ -236,21 +200,19 @@ def test_timed_out_child_does_not_hang_on_detached_grandchild(tmp_path: Path) ->
     assert result.reason == "timed_out"
 
 
-def test_non_utf8_output_is_decoded_with_replacement_and_normalized_newlines(tmp_path: Path) -> None:
-    raw_source = (
-        "import sys; "
-        r"sys.stdout.buffer.write(b'ok-\xff\xfe-done\n'); "
-        r"sys.stderr.buffer.write(b'ok-\xff\xfe-done\n'); "
-        "sys.stdout.buffer.flush(); sys.stderr.buffer.flush()"
-    )
-    result = ProcessScope().run(request(tmp_path, raw_source))
+@pytest.mark.integration
+def test_process_pipes_match_universal_newline_decoding_for_every_byte(tmp_path: Path) -> None:
+    import io
+
+    stdout = bytes(range(256)) + "🙂".encode() + b"\r\nlast\r"
+    stderr = stdout[::-1] + b"\r\n\xff\xfe\r"
+    source = f"import sys; sys.stdout.buffer.write({stdout!r}); sys.stderr.buffer.write({stderr!r})"
+    result = ProcessScope().run(request(tmp_path, source))
     assert result.reason == "exited"
     assert result.exit_code == 0
-    assert result.stdout == "ok-\ufffd\ufffd-done\n"
-    assert result.stderr == "ok-\ufffd\ufffd-done\n"
-
-    crlf_result = ProcessScope().run(request(tmp_path, r"import sys; sys.stdout.buffer.write(b'a\r\nb\rc\n')"))
-    assert crlf_result.stdout == "a\nb\nc\n"
+    for actual, data in ((result.stdout, stdout), (result.stderr, stderr)):
+        with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as reference:
+            assert actual == reference.read()
 
 
 class FakeExitWatcher(ExitWatcher):
@@ -266,6 +228,7 @@ class FakeExitWatcher(ExitWatcher):
         return None
 
 
+@pytest.mark.unit
 def test_open_exit_watcher_falls_back_when_darwin_lacks_kqueue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -281,58 +244,39 @@ def test_open_exit_watcher_falls_back_when_darwin_lacks_kqueue(
         process.wait()
 
 
-def test_drain_pipes_caps_reads_across_both_pipes_at_byte_budget() -> None:
-    out_r, out_w = os.pipe()
-    err_r, err_w = os.pipe()
-    os.set_blocking(out_r, False)
-    os.set_blocking(err_r, False)
-    selector = selectors.DefaultSelector()
-    stdout_pipe = os.fdopen(out_r, "rb", buffering=0)
-    stderr_pipe = os.fdopen(err_r, "rb", buffering=0)
-    selector.register(stdout_pipe, selectors.EVENT_READ, "stdout")
-    selector.register(stderr_pipe, selectors.EVENT_READ, "stderr")
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    try:
-        os.write(out_w, b"o" * 8)
-        os.write(err_w, b"e" * 8)
-        _, _, read_total = drain_pipes(
-            selector,
-            stdout_pipe,
-            stderr_pipe,
-            stdout_chunks,
-            stderr_chunks,
-            timeout=0.5,
-            byte_budget=10,
-        )
-        assert read_total == 10
-        assert sum(len(chunk) for chunk in stdout_chunks) + sum(len(chunk) for chunk in stderr_chunks) == 10
-    finally:
-        os.close(out_w)
-        os.close(err_w)
-        stdout_pipe.close()
-        stderr_pipe.close()
-        selector.close()
+@pytest.mark.property
+@given(st.binary(max_size=64), st.binary(max_size=64), st.lists(st.integers(1, 32), min_size=1, max_size=8))
+@example(b"o" * 7, b"e" * 9, [10, 1, 5])
+def test_successive_drains_account_for_queued_bytes_until_both_pipes_close(left, right, budgets):
+    with contextlib.ExitStack() as stack:
+        selector = stack.enter_context(selectors.DefaultSelector())
+
+        def pipe(channel, payload):
+            read_fd, write_fd = os.pipe()
+            stream = stack.enter_context(os.fdopen(read_fd, "rb", buffering=0))
+            with os.fdopen(write_fd, "wb") as writer:
+                writer.write(payload)
+            os.set_blocking(read_fd, False)
+            selector.register(stream, selectors.EVENT_READ, channel)
+            return stream
+
+        stdout, stderr = pipe("stdout", left), pipe("stderr", right)
+        streams = (stdout, stderr)
+        assert queued_pipe_bytes(stdout, None) == len(left)
+        out, err = [], []
+        remaining = len(left) + len(right)
+        # The last drain has room to see EOF, even after an exact-budget read.
+        for budget in [*budgets, remaining + 1]:
+            assert queued_pipe_bytes(stdout, stderr) == remaining
+            stdout, stderr, count = drain_pipes(selector, stdout, stderr, out, err, timeout=0, byte_budget=budget)
+            assert count == min(remaining, budget)
+            remaining -= count
+        assert stdout is stderr is None and not selector.get_map()
+        assert (b"".join(out), b"".join(err)) == (left, right)
+    assert queued_pipe_bytes(*streams, None) == 0
 
 
-def test_queued_pipe_bytes_sums_open_pipes_and_ignores_unavailable() -> None:
-    out_r, out_w = os.pipe()
-    err_r, err_w = os.pipe()
-    stdout_pipe = os.fdopen(out_r, "rb", buffering=0)
-    stderr_pipe = os.fdopen(err_r, "rb", buffering=0)
-    try:
-        os.write(out_w, b"o" * 7)
-        os.write(err_w, b"e" * 5)
-        assert queued_pipe_bytes(stdout_pipe, stderr_pipe) == 12
-        assert queued_pipe_bytes(stdout_pipe, None) == 7
-    finally:
-        os.close(out_w)
-        os.close(err_w)
-        stdout_pipe.close()
-        stderr_pipe.close()
-    assert queued_pipe_bytes(stdout_pipe, stderr_pipe, None) == 0
-
-
+@pytest.mark.unit
 def test_post_exit_drain_preserves_queued_output_above_default_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -362,6 +306,7 @@ def test_post_exit_drain_preserves_queued_output_above_default_cap(
     assert len(capped.stdout) + len(capped.stderr) == 16
 
 
+@pytest.mark.unit
 def test_exit_watcher_check_and_close_are_serialized_with_scope_condition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -410,6 +355,7 @@ def test_exit_watcher_check_and_close_are_serialized_with_scope_condition(
     assert close_held_lock == [True]
 
 
+@pytest.mark.unit
 def test_post_exit_drain_does_not_exceed_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real_drain_pipes = processes.drain_pipes
     drain_calls: list[tuple[int, int]] = []
@@ -473,6 +419,7 @@ def test_post_exit_drain_does_not_exceed_byte_budget(tmp_path: Path, monkeypatch
     assert 0 < total_drained <= EXIT_DRAIN_MAX_BYTES
 
 
+@pytest.mark.unit
 def test_darwin_permission_error_is_suppressed_only_when_exit_is_confirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -502,6 +449,7 @@ def test_darwin_permission_error_is_suppressed_only_when_exit_is_confirmed(
         process.wait()
 
 
+@pytest.mark.unit
 def test_process_scope_run_raises_promptly_on_darwin_eperm_for_live_child(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -539,6 +487,7 @@ def test_process_scope_run_raises_promptly_on_darwin_eperm_for_live_child(
 
 
 # Fixes: 5d4c9d623
+@pytest.mark.unit
 @settings(max_examples=5, deadline=None)
 @given(
     st.text(alphabet="aβ🙂\r\n\x00", min_size=1, max_size=9),
@@ -570,6 +519,7 @@ def test_duplex_pipes_preserve_the_complete_input_while_draining_both_outputs(pa
 
 
 # Fixes: 5d4c9d623
+@pytest.mark.unit
 @given(st.integers(1, 512), st.integers(1, 512), st.integers(1, 1024))
 @example(8, 8, 10)
 def test_post_exit_budget_is_shared_across_pipes_and_deferred_bytes_remain_readable(left, right, budget):

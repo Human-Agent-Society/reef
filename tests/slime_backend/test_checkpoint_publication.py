@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,7 +37,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
 )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("outcome", ["success", "retry", "abandon"])
 def test_a_pending_publication_pins_its_pair_but_allows_other_admissions(tmp_path, outcome):
     stack = Stack(tmp_path)
@@ -98,13 +99,15 @@ def test_a_pending_publication_pins_its_pair_but_allows_other_admissions(tmp_pat
         with peer.admit(rollout_id=2) as plan:
             assert not plan["blocked"]
             assert not (tmp_path / "hf/0").exists()
+            assert not peer.pair_paths(0)[1].exists()
+            assert peer.pair_paths(1)[1].is_dir()
             assert (tmp_path / "hf/1/model.safetensors").read_text() == "weights-1"
     finally:
         release.set()
         stack.component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("interval", [1, 2])
 def test_a_lost_reply_replays_the_same_checkpoint_before_more_training_or_success(tmp_path, interval):
     stack = Stack(tmp_path)
@@ -150,6 +153,9 @@ def test_a_lost_reply_replays_the_same_checkpoint_before_more_training_or_succes
         assert destination == {
             ("job-0", step): f"weights-{index}".encode() for index, step in enumerate(range(interval, 3, interval))
         }
+        # Reopening the same job again must never repeat an acknowledged transfer.
+        assert resumed.component.run(job, directory)["trained_steps"] == 2
+        assert offered == [first, first, *later]
         assert resumed.group.saved == ([(1, True)] if interval == 1 else [])
     finally:
         resumed.component.close()
@@ -186,81 +192,76 @@ def interrupted_retry(tmp_path, monkeypatch, recorded, publish):
     return stack, save, job, status
 
 
+@pytest.mark.property
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "missing"])
+@settings(deadline=None, max_examples=12)
+@given(
+    changes=st.lists(
+        st.one_of(
+            st.integers(2, 10**6), st.booleans(), st.just(1.0), st.sampled_from(["schedule", "symlink", "objective"])
+        ),
+        min_size=0,
+        max_size=4,
+    )
+)
+@example(changes=[])
+@example(changes=[99])
+@example(changes=["schedule", "symlink", "objective"])
+@example(changes=[True, 1.0])
+def test_only_the_original_step_count_can_end_a_sequence_of_retries(recorded, changes):
+    check_retry_sequence(recorded, changes)
+
+
+# The source workflow verifies all twelve named outcomes in the JUnit report,
+# independently of Hypothesis generation and optional dependency skips.
 @pytest.mark.unit
 @pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "missing"])
 @pytest.mark.parametrize("change", ["unchanged", "algorithm", "type", "objective", "schedule", "symlink"])
-def test_retry_checks_the_saved_start_with_or_without_a_job_entry(tmp_path, monkeypatch, recorded, change):
-    offered = []
-
-    def publish(job_id, checkpoint):
-        offered.append((job_id, checkpoint.step, SlimeStart.read(Path(checkpoint.path))))
-
-    stack, save, job, status = interrupted_retry(tmp_path, monkeypatch, recorded, publish)
-    record = read_json(save.checkpoint_record(0))
-    assert "publication_result" not in record
-    start = save.rollout_start(0)
-    original = SlimeStart.read(start)
-    assert original == SlimeStart(0, "sft", {"steps": 1}, None)
-    if change == "symlink":
-        state = start / START_STATE
-        backup = state.rename(tmp_path / "other.json")
-        state.symlink_to(backup)
-    elif change != "unchanged":
-        changed = {
-            "algorithm": replace(original, algorithm_state={"steps": 99}),
-            "type": replace(original, algorithm_state={"steps": True}),
-            "objective": replace(original, objective="other"),
-            "schedule": replace(
-                original, schedule_state=LearningRateScheduleState(LearningRateSchedule("other", 0.1))
-            ),
-        }
-        changed[change].write(start)
-    if change != "unchanged":
-        with pytest.raises(ValueError, match=r"unsafe checkpoint start|saved start disagrees"):
-            save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
-        assert offered == []
-        assert read_json(save.checkpoint_record(0)) == record
-        assert stack.component.status(job.job_id) == status
-        original.write(start)
-
-    save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
-    assert offered == [(job.job_id, 2, original)]
-    assert read_json(save.checkpoint_record(0)) == {**record, "publication_result": "acknowledged"}
-    assert stack.component.status(job.job_id) == status
+def test_retry_checks_the_saved_start_with_or_without_a_job_entry(recorded, change):
+    value = {"algorithm": 99, "type": True}.get(change, change)
+    check_retry_sequence(recorded, [] if change == "unchanged" else [value])
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "missing"])
-@settings(deadline=None, max_examples=12)
-@given(changes=st.lists(st.one_of(st.integers(2, 10**6), st.booleans(), st.just(1.0)), min_size=1, max_size=4))
-@example(changes=[99])
-@example(changes=[True, 1.0])
-def test_only_the_original_step_count_can_end_a_sequence_of_retries(recorded, changes):
+def check_retry_sequence(recorded, changes):
     offered = []
 
     def publish(owner, checkpoint):
-        offered.append(SlimeStart.read(Path(checkpoint.path)))
+        offered.append((owner, checkpoint.step, SlimeStart.read(Path(checkpoint.path))))
 
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         stack, save, job, status = interrupted_retry(Path(directory), patch, recorded, publish)
         record = read_json(save.checkpoint_record(0))
         start = save.rollout_start(0)
         original = SlimeStart.read(start)
-        for steps in changes:
-            replace(original, algorithm_state={"steps": steps}).write(start)
-            with pytest.raises(ValueError, match="saved start disagrees"):
+        assert original == SlimeStart(0, "sft", {"steps": 1}, None)
+        assert "publication_result" not in record
+        for index, change in enumerate(changes):
+            if change == "symlink":
+                state = start / START_STATE
+                state.symlink_to(state.rename(Path(directory) / f"backup-{index}.json"))
+            elif change == "schedule":
+                replace(original, schedule_state=LearningRateScheduleState(LearningRateSchedule("other", 0.1))).write(
+                    start
+                )
+            elif change == "objective":
+                replace(original, objective="other").write(start)
+            else:
+                replace(original, algorithm_state={"steps": change}).write(start)
+            with pytest.raises(ValueError, match=r"unsafe checkpoint start|saved start disagrees"):
                 save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
             assert not offered
             assert read_json(save.checkpoint_record(0)) == record
+            assert stack.component.status(job.job_id) == status
+            original.write(start)
 
-        original.write(start)
         save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
-        assert offered == [original]
+        save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
+        assert offered == [(job.job_id, 2, original)]
         assert read_json(save.checkpoint_record(0)) == {**record, "publication_result": "acknowledged"}
         assert stack.component.status(job.job_id) == status
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("interruption", ["before receipt", "after receipt", "after catalog"])
 @pytest.mark.parametrize("recovery", ["worker", "transfer", "mixed"])
 def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(
@@ -314,7 +315,9 @@ def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(
     try:
         resumed.component.publish_checkpoint = publish
         resumed.component.run(job, directory)
-        checkpoint = resumed.component.saved(directory)[0]
+        (checkpoint,) = resumed.component.saved(directory)
+        assert SlimeStart.read(Path(checkpoint.path)) == SlimeStart(0, "sft", {"steps": 1}, None)
+        assert published_start(Path(checkpoint.artifact_path)) == checkpoint.path
         assert offered == [("job-0", checkpoint)] * (2 if recovery == "mixed" else 1)
         assert checkpoint.metrics["train/loss"] == 0.5
         assert not resumed.group.train_calls
@@ -323,9 +326,8 @@ def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(
         resumed.component.close()
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("conflicting_link", [False, True])
-def test_a_terminal_result_cannot_abandon_a_complete_export_before_the_receipt(tmp_path, conflicting_link):
+@contextmanager
+def exporting_pair(tmp_path):
     storage = checkpoint_storage(tmp_path)
     save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
     storage.jobs_root = save.job_directory("job-0").parent
@@ -338,6 +340,15 @@ def test_a_terminal_result_cannot_abandon_a_complete_export_before_the_receipt(t
             publication={"step": 3, "metrics": {}, "objective": None, "algorithm_state": {}},
         )
         FakeTrainGroup(storage.hf_template, megatron_root=storage.megatron_root).save_model(0)
+        assert storage.intent_path.exists()
+        yield storage, save
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("conflicting_link", [False, True])
+def test_a_terminal_result_cannot_abandon_a_complete_export_before_the_receipt(tmp_path, conflicting_link):
+    with exporting_pair(tmp_path) as (storage, save):
+        assert not storage.receipt_path.exists()
     write_json(save.job_directory("job-0") / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
     assert not storage.terminal_intent_clears_tracker()
     assert not save.checkpoint_record(0).exists()
@@ -361,13 +372,14 @@ def test_a_terminal_result_cannot_abandon_a_complete_export_before_the_receipt(t
 
     save.retry_publication("job-0", 0, 3, publish_checkpoint=publish)
     assert received == [("job-0", 3)]
+    assert not storage.intent_path.exists() and not storage.receipt_path.exists()
     assert published_start(export) == str(start)
     assert SlimeStart.read(start) == SlimeStart(0, None, {}, None)
     assert storage.completed_record("job-0", 0)["publication_result"] == "acknowledged"
     assert read_json(save.job_directory("job-0") / RESULT_FILE)["error"] == "cancelled"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_cancel_during_the_second_save_leaves_the_export_retryable_without_changing_status(tmp_path, monkeypatch):
     stack = Stack(tmp_path)
     save = SaveRoot.of_options(stack.args.save_hf, str(stack.storage.megatron_root))
@@ -409,31 +421,23 @@ def test_cancel_during_the_second_save_leaves_the_export_retryable_without_chang
     assert [checkpoint.step for checkpoint in offered] == [1, 2, 2]
     assert offered[-1] == offered[-2]
     assert stack.component.status("job-0") == status
+    assert read_json(save.checkpoint_record(0))["publication_result"] == "acknowledged"
+    assert SlimeStart.read(Path(offered[-1].path)).rollout_id == 1
     assert read_json(save.checkpoint_record(1))["publication_result"] == "acknowledged"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("with_receipt", [False, True])
 def test_direct_abandonment_only_reconciles_the_matching_save(tmp_path, monkeypatch, with_receipt):
-    storage = checkpoint_storage(tmp_path)
-    save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
-
     def stop(*args, **kwargs):
         raise InterruptedError("before catalog")
 
-    with storage.admit(rollout_id=0):
-        storage.begin_save(
-            "job-0",
-            0,
-            reward=None,
-            schedule_state=None,
-            publication={"step": 3, "metrics": {}, "objective": None, "algorithm_state": {}},
-        )
-        FakeTrainGroup(storage.hf_template, megatron_root=storage.megatron_root).save_model(0)
+    with exporting_pair(tmp_path) as (storage, save):
         if with_receipt:
             monkeypatch.setattr(storage, "complete", stop)
             with pytest.raises(InterruptedError, match="before catalog"):
                 storage.record_saved("job-0", 0, reward=None, schedule_state=None)
+    assert storage.receipt_path.exists() is with_receipt
     before = (read_json(storage.intent_path), read_json(storage.receipt_path))
     for args in (("another", 0, 3), ("job-0", 1, 3), ("job-0", 0, 4)):
         with pytest.raises(CheckpointStorageError, match="no matching publication"):
@@ -445,11 +449,12 @@ def test_direct_abandonment_only_reconciles_the_matching_save(tmp_path, monkeypa
     assert not storage.intent_path.exists() and not storage.receipt_path.exists()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_earlier_step_cannot_claim_the_same_start_or_export(tmp_path, monkeypatch):
     _, save, job, _ = interrupted_retry(tmp_path, monkeypatch, True, None)
     entries = save.job_directory(job.job_id) / CHECKPOINTS_FILE
     original = entries.read_bytes()
+    pending = save.checkpoint_record(0).read_bytes()
     changed = read_json(entries)
     changed["checkpoints"][0]["step"] = 1
     write_json(entries, changed)
@@ -461,13 +466,15 @@ def test_an_earlier_step_cannot_claim_the_same_start_or_export(tmp_path, monkeyp
     with pytest.raises(ValueError, match="no matching saved checkpoint"):
         save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
     assert not offered
+    assert save.checkpoint_record(0).read_bytes() == pending
     assert "publication_result" not in read_json(save.checkpoint_record(0))
     entries.write_bytes(original)
     save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
     assert offered == [2]
+    assert read_json(save.checkpoint_record(0))["publication_result"] == "acknowledged"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("change", ["state", "link", "relative", "record", "marker", "samples"])
 def test_a_change_during_transfer_keeps_the_export_pending(tmp_path, monkeypatch, change):
     stack, save, job, status = interrupted_retry(tmp_path, monkeypatch, True, None)
@@ -484,7 +491,10 @@ def test_a_change_during_transfer_keeps_the_export_pending(tmp_path, monkeypatch
     }[change]
     original = target.read_bytes() if target.exists() else None
 
+    attempts = []
+
     def publish(owner, checkpoint):
+        attempts.append((owner, checkpoint))
         if change == "state":
             replace(SlimeStart.read(start), algorithm_state={"steps": True}).write(start)
         elif change == "link":
@@ -509,12 +519,42 @@ def test_a_change_during_transfer_keeps_the_export_pending(tmp_path, monkeypatch
         target.unlink()
     else:
         target.write_bytes(original)
-    save.retry_publication(job.job_id, 0, 2, publish_checkpoint=lambda *_: None)
+    save.retry_publication(
+        job.job_id, 0, 2, publish_checkpoint=lambda owner, checkpoint: attempts.append((owner, checkpoint))
+    )
+    assert attempts == [(job.job_id, status.checkpoints[0])] * 2
     assert read_json(record)["publication_result"] == "acknowledged"
     assert stack.component.status(job.job_id) == status
 
 
-@pytest.mark.unit
+def interrupt_worker(root, monkeypatch, publish, interruption, *, cataloged=False):
+    # Direct workers can restart after interruption. A submitted job already has a terminal result.
+    stack = Stack(root)
+    save = SaveRoot.of_options(stack.args.save_hf, str(stack.storage.megatron_root))
+    job = TrainingJob("job-0", "slime", stack.start, job_data_ref(batch_for(0)), parameters("sft"), scenario="s")
+    stack.component.publish_checkpoint = publish
+    try:
+        if interruption == "before receipt cleanup":
+            complete = stack.storage.complete
+
+            def interrupt(*args, **kwargs):
+                if cataloged:
+                    complete(*args, **kwargs)
+                raise InterruptedError(interruption)
+
+            monkeypatch.setattr(stack.storage, "complete", interrupt)
+        else:
+            interrupt_save(monkeypatch, stack, interruption)
+        with pytest.raises(InterruptedError, match=interruption):
+            stack.component.run(job, save.job_directory(job.job_id))
+        assert stack.group.saved == [(0, True)]
+        assert not (save.job_directory(job.job_id) / RESULT_FILE).exists()
+    finally:
+        stack.component.close()
+    return stack, save, job
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("change", ["state", "link", "journal"])
 def test_worker_recovery_preserves_the_start_and_record_after_a_transfer_retry_fails(tmp_path, monkeypatch, change):
     offered = []
@@ -522,20 +562,12 @@ def test_worker_recovery_preserves_the_start_and_record_after_a_transfer_retry_f
     def publish(owner, checkpoint):
         offered.append(checkpoint.step)
 
-    # Interrupt the worker directly. A submitted job would already have a terminal result and stop on restart.
-    stack = Stack(tmp_path)
-    save = SaveRoot.of_options(stack.args.save_hf, str(stack.storage.megatron_root))
-    job = TrainingJob("job-0", "slime", stack.start, job_data_ref(batch_for(0)), parameters("sft"), scenario="s")
-    stack.component.publish_checkpoint = publish
-    try:
-        interrupt_save(monkeypatch, stack, "after catalog")
-        with pytest.raises(InterruptedError, match="after catalog"):
-            stack.component.run(job, save.job_directory(job.job_id))
-    finally:
-        stack.component.close()
+    stack, save, job = interrupt_worker(tmp_path, monkeypatch, publish, "after catalog")
     start = save.rollout_start(0)
     export = stack.storage.pair_paths(0)[0]
     record = save.checkpoint_record(0)
+    paths = (start / START_STATE, export / PUBLISHED_START, record)
+    valid = [path.read_bytes() for path in paths]
     if change == "state":
         replace(SlimeStart.read(start), algorithm_state={"steps": True}).write(start)
     elif change == "link":
@@ -544,7 +576,6 @@ def test_worker_recovery_preserves_the_start_and_record_after_a_transfer_retry_f
         changed = read_json(record)
         changed["publication"]["algorithm_state"]["steps"] = 1.0
         write_json(record, changed)
-    paths = (start / START_STATE, export / PUBLISHED_START, record)
     before = [path.read_bytes() for path in paths]
     with pytest.raises(ValueError):
         save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
@@ -556,37 +587,33 @@ def test_worker_recovery_preserves_the_start_and_record_after_a_transfer_retry_f
         assert [path.read_bytes() for path in paths] == before
         assert not resumed.component.saved(save.job_directory(job.job_id))
         assert not resumed.group.train_calls and not offered
+        for path, content in zip(paths, valid, strict=True):
+            path.write_bytes(content)
+        resumed.component.run(job, save.job_directory(job.job_id))
+        assert not resumed.group.train_calls and offered == [2]
+        assert read_json(record)["publication_result"] == "acknowledged"
     finally:
         resumed.component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("recovery", ["pending", "acknowledged", "recorded", "legacy", "foreign"])
 def test_recovery_on_another_mount_uses_the_same_root_and_rollout(tmp_path, monkeypatch, recovery):
     original = tmp_path / "first"
     relocated = tmp_path / "second"
-    stack = Stack(original)
-    job = TrainingJob("job-0", "slime", stack.start, job_data_ref(batch_for(0)), parameters("sft"), scenario="s")
     offered = []
 
     def publish(owner, checkpoint):
         offered.append(checkpoint.step)
 
-    stack.component.publish_checkpoint = publish
-    try:
-        interruption = "before acknowledgment" if recovery == "recorded" else "after catalog"
-        interrupt_save(monkeypatch, stack, interruption)
-        with pytest.raises(InterruptedError, match=interruption):
-            stack.component.run(job, stack.component.job_directory(job.job_id))
-    finally:
-        stack.component.close()
+    interruption = "before acknowledgment" if recovery == "recorded" else "after catalog"
+    stack, save, job = interrupt_worker(original, monkeypatch, publish, interruption)
     if recovery == "legacy":
         marker = stack.storage.pair_paths(0)[0] / HF_COMPLETE_MARKER
         payload = read_json(marker)
         payload.pop("root_id")
         write_json(marker, payload)
     if recovery == "acknowledged":
-        save = SaveRoot.of_options(stack.args.save_hf, str(stack.storage.megatron_root))
         save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
     original.rename(relocated)
     resumed = Stack(relocated, start_rollout_id=1)
@@ -604,39 +631,32 @@ def test_recovery_on_another_mount_uses_the_same_root_and_rollout(tmp_path, monk
         resumed.component.run(job, directory)
         assert offered == [2]
         assert not resumed.group.train_calls
-        assert resumed.component.saved(directory)[0].path == resumed.start
+        (checkpoint,) = resumed.component.saved(directory)
+        assert checkpoint.path == resumed.start
+        assert Path(checkpoint.artifact_path) == resumed.storage.pair_paths(0)[0]
+        assert (Path(checkpoint.artifact_path) / "model.safetensors").read_text() == "weights-0"
         assert resumed.storage.completed_record(job.job_id, 0)["publication_result"] == "acknowledged"
     finally:
         resumed.component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("cataloged", [False, True])
 @pytest.mark.parametrize("recovery", ["worker", "transfer", "foreign", "wrong_path", "legacy_link", "abandon"])
 def test_a_relocated_receipt_keeps_the_export_bound_to_its_save_root(tmp_path, monkeypatch, cataloged, recovery):
     original = tmp_path / "first"
     relocated = tmp_path / "second"
-    stack = Stack(original)
-    job = TrainingJob("job-0", "slime", stack.start, job_data_ref(batch_for(0)), parameters("sft"), scenario="s")
-    complete = stack.storage.complete
     offered = []
 
-    def interrupt(*args, **kwargs):
-        if cataloged:
-            complete(*args, **kwargs)
-        raise InterruptedError("before receipt cleanup")
-
     def publish(owner, checkpoint):
+        assert owner == "job-0" and Path(checkpoint.path).is_relative_to(relocated)
+        assert (Path(checkpoint.artifact_path) / "model.safetensors").read_text() == "weights-0"
         offered.append(checkpoint.step)
 
-    stack.component.publish_checkpoint = publish
-    try:
-        monkeypatch.setattr(stack.storage, "complete", interrupt)
-        with pytest.raises(InterruptedError, match="before receipt cleanup"):
-            stack.component.run(job, stack.component.job_directory(job.job_id))
-    finally:
-        stack.component.close()
-
+    stack, original_save, job = interrupt_worker(
+        original, monkeypatch, publish, "before receipt cleanup", cataloged=cataloged
+    )
+    assert original_save.checkpoint_record(0).exists() is cataloged
     if recovery == "legacy_link":
         export = stack.storage.pair_paths(0)[0]
         marker = export / HF_COMPLETE_MARKER

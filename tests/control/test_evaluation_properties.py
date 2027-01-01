@@ -31,7 +31,7 @@ EVALUATION = "scenario:evaluation"
 
 
 # Fixes: 1cbb473b2
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.booleans(), st.booleans(), st.booleans(), st.integers(0, 100))
 @example(True, True, False, 1)
 @example(False, True, False, 0)
@@ -63,6 +63,9 @@ def test_an_active_route_must_keep_its_weight_version_and_its_serving_settings(w
     else:
         admission.check_model_stays(current, route, {"top_k": top_k})
     admission.check_model_stays(current, ServedArtifact("current", route.url, "m"), {"top_k": top_k})
+    # A rejected replacement no longer threatens the already served route.
+    current.serving_config_refusal = "unsupported setting"
+    admission.check_model_stays(current, route, {"top_k": top_k + 1})
 
 
 def request(size, width, sandbox):
@@ -91,7 +94,7 @@ def failed(task, repeat, attempts=1):
 
 
 # Fixes: e1e648993, f4b29bb05, d796f5b55
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.integers(1, 6), st.integers(1, 6), st.sampled_from(["docker", "e2b"]), st.data())
 def test_missing_retry_is_a_conflict_only_when_a_later_rollout_proves_it_existed(size, width, sandbox, data):
     """One run spans all tasks locally, while E2B can advance independently per task."""
@@ -101,19 +104,26 @@ def test_missing_retry_is_a_conflict_only_when_a_later_rollout_proves_it_existed
     selected = failed(*divmod(target, width)).id
     was_added = any(i > target and (sandbox == "docker" or i // width == target // width) for i in held)
     req = request(size, width, sandbox)
-    for count in (0, 1):
+    for count in (0, data.draw(st.integers(1, 100))):
         with pytest.raises(ValueError) as error:
             selected_retry_rollouts(EVALUATION, req, items, items, {selected: count})
-        assert isinstance(error.value, RetrySelectionConflictError) == (was_added and count == 1)
+        assert isinstance(error.value, RetrySelectionConflictError) == (was_added and count > 0)
+    restored = failed(*divmod(target, width))
+    complete = [failed(*divmod(i, width)) for i in sorted(held | {target})]
+    assert selected_retry_rollouts(EVALUATION, req, complete, complete, {selected: 1}) == [restored]
 
 
 # Fixes: e1e648993, f4b29bb05
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.lists(st.tuples(st.integers(1, 10), st.integers(-1, 1)), min_size=1, max_size=20))
 def test_selected_attempts_replay_once_in_queue_order(attempts):
     req = request(1, len(attempts), "docker")
     items = [failed(0, i, count) for i, (count, _) in enumerate(attempts)]
     chosen = {items[i].id: count + difference for i, (count, difference) in reversed(list(enumerate(attempts)))}
+    exact = {item.id: item.attempt_count for item in reversed(items)}
+    assert selected_retry_rollouts(EVALUATION, req, items, items, exact) == items
+    with pytest.raises(ValueError):
+        selected_retry_rollouts(EVALUATION, req, items, items[1:], exact)
     if any(delta > 0 for _, delta in attempts):
         with pytest.raises(ValueError):
             selected_retry_rollouts(EVALUATION, req, items, items, chosen)
@@ -125,7 +135,7 @@ def test_selected_attempts_replay_once_in_queue_order(attempts):
 
 
 # Fixes: 99252252f
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.integers(1, 8), st.integers(1, 6), st.data())
 def test_template_free_prefix_can_precede_template_tasks(size, width, data):
     first = data.draw(st.integers(0, size))
@@ -136,17 +146,23 @@ def test_template_free_prefix_can_precede_template_tasks(size, width, data):
     if len(prefix) > 1:
         hole = data.draw(st.integers(0, len(prefix) - 2))
         assert not queue_keeps_rollouts(EVALUATION, req, prefix[:hole] + prefix[hole + 1 :], templates)
+    if prefix and templates:
+        assert not queue_keeps_rollouts(EVALUATION, req, prefix[:-1], templates)
+    if len(templates) > 2:
+        del templates[first + 1]
+        assert not queue_keeps_rollouts(EVALUATION, req, prefix, templates)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     st.lists(st.booleans(), min_size=1, max_size=8),
     st.integers(1, 5),
     st.integers(0, 10),
     st.one_of(st.none(), st.integers(1, 12)),
     st.booleans(),
+    st.booleans(),
 )
-def test_retry_admission_partitions_every_item_once(ready, repeats, busy, limit, waiting):
+def test_retry_admission_partitions_every_item_once(ready, repeats, busy, limit, waiting, required):
     rows = tuple(failed(i, j) for i in range(len(ready)) for j in range(repeats))
     templates = {
         i: WorkItem("templates", str(i), "s", "template", {}, state="finished", ended_at=1.0, result={})
@@ -158,12 +174,12 @@ def test_retry_admission_partitions_every_item_once(ready, repeats, busy, limit,
         RerunSelection(rows, (), False),
         [*rows, *active],
         templates,
-        requires_templates=True,
+        requires_templates=required,
         limit=limit,
         waits_for_server=waiting,
     )
-    available = [row for i, row in enumerate(rows) if ready[i // repeats]]
-    blocked = [row for i, row in enumerate(rows) if not ready[i // repeats]]
+    available = [row for i, row in enumerate(rows) if not required or ready[i // repeats]]
+    blocked = [row for i, row in enumerate(rows) if required and not ready[i // repeats]]
     slots = 0 if waiting else len(available) if limit is None else max(0, limit - busy)
     assert admission.runnable == tuple(available[:slots])
     assert admission.waiting == (*blocked, *available[slots:])
@@ -171,7 +187,7 @@ def test_retry_admission_partitions_every_item_once(ready, repeats, busy, limit,
 
 
 # Fixes: a648fe809
-@pytest.mark.unit
+@pytest.mark.property
 @example([("weights", 2), ("harness", 1), ("weights", 1)])
 @given(
     st.lists(
@@ -179,7 +195,7 @@ def test_retry_admission_partitions_every_item_once(ready, repeats, busy, limit,
     )
 )
 def test_out_of_order_completions_preserve_the_newest_artifact_per_component(order):
-    active = {}
+    active, promoted = {}, []
     registry = object()
     catalog = SimpleNamespace(active_commit_number=active.get)
     access = SimpleNamespace(
@@ -188,11 +204,13 @@ def test_out_of_order_completions_preserve_the_newest_artifact_per_component(ord
 
     def select(scenario, artifact, component):
         assert scenario == "s"
-        active[component] = int(artifact.removeprefix("a"))
+        number = int(artifact.removeprefix("a"))
+        promoted.append((component, number))
+        active[component] = number
 
     serving = SimpleNamespace(registry=registry, activate=select)
     activations = EvaluationActivations(access, serving, Lock())
-    expected = {}
+    expected, transitions = {}, []
     for component, number in order:
         req = ArtifactEvaluationRequest(
             f"a{number}",
@@ -202,12 +220,16 @@ def test_out_of_order_completions_preserve_the_newest_artifact_per_component(ord
         )
         activations.remember_activation_commit("s", req, number)
         activations.activate("s", req)
-        expected[component] = max(number, expected.get(component, 0))
+        if number > expected.get(component, 0):
+            expected[component] = number
+            transitions.append((component, number))
+        assert promoted == transitions
         assert active == expected
 
 
 # Fixes: 73321efe8
-@pytest.mark.unit
+@pytest.mark.property
+@example(1, 1.0, "agent", True)
 @example(2, "failed", "agent", True)
 @example(3, 0.0, "agent", False)
 @given(
@@ -232,18 +254,26 @@ def test_the_exported_score_belongs_only_to_the_final_agent_attempt(attempts, sc
         attempt_count=attempts,
         result={"score": score},
     )
-    calls = [
-        EvaluationCall(
-            EvaluationCallSummary(0, 0, i, 0, "/v1/chat/completions", 200, float(i), 0.5, None, None, "stop", 0),
-            {"model": "m", "messages": [{"role": "user", "content": "go"}]},
-            {"choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]},
-        )
-        for i in range(1, attempts + 1)
-    ]
+    calls = []
+    for i in range(1, attempts + 1):
+        # A second independent conversation shares the same rollout result.
+        for index, text in enumerate(("go", "summarize")):
+            calls.append(
+                EvaluationCall(
+                    EvaluationCallSummary(
+                        0, 0, i, index, "/v1/chat/completions", 200, float(i), 0.5, None, None, "stop", 0
+                    ),
+                    {"model": "m", "messages": [{"role": "user", "content": text}]},
+                    {"choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]},
+                )
+            )
     documents = list(iter_attempt_trajectories("s", "e1", item, calls, caller, include_records=bodies))
-    assert len(documents) == attempts
-    for i, document in enumerate(documents, 1):
+    assert len(documents) == 2 * attempts
+    for position, document in enumerate(documents):
+        i = position // 2 + 1
         extra = document["extra"]["reef"]
+        assert ("records" in extra) is bodies
+        assert extra["evaluation"]["conversation"] == position % 2
         assert extra["evaluation"]["attempt"] == i
         eligible = i == attempts and caller == "agent" and score != "failed"
         assert extra["evaluation"]["scored"] is eligible

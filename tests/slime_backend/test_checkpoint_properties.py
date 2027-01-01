@@ -2,6 +2,7 @@
 
 import statistics
 from contextlib import closing
+from itertools import accumulate, pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -78,8 +79,8 @@ def test_an_interrupted_checkpoint_uses_the_original_save_policy(index, interval
             with pytest.raises(OSError, match="driver stopped"):
                 storage.record_saved("job", index, reward=0.5, schedule_state=None)
 
-        restarted = checkpoint_storage(root, saves_optimizer=not optimizer)
-        for _ in range(2):
+        alternate = checkpoint_storage(root, saves_optimizer=not optimizer)
+        for restarted in (alternate, storage):
             assert not restarted.validate_capacity()["blocked"]
             assert not restarted.receipt_path.exists()
             record = restarted.completed_record("job", index)
@@ -91,6 +92,7 @@ def test_an_interrupted_checkpoint_uses_the_original_save_policy(index, interval
                     is_optimizer_state_loaded(restarted.megatron_root, index, True)
             assert record["scheduler_samples"] == {path.parent.name: count for path in iterations}
             assert record["reward"] == 0.5
+            assert record["bytes"] == 1 + len(iterations)
 
 
 # Fixes: 21710708f
@@ -127,6 +129,10 @@ def test_step_validation_is_independent_of_microbatch_boundaries(steps, width):
     actual = rank_step_counts(counts, batches, sizes)
     assert actual == [n for step in steps for n in (len(step), step.count(0), sum(step))]
     global_sizes = [len(step) for step in steps]
+    # Repack every step as a single reversed microbatch. Its counts must be unchanged.
+    ends = list(accumulate(global_sizes, initial=0))
+    repacked = [range(right - 1, left - 1, -1) for left, right in pairwise(ends)]
+    assert rank_step_counts(counts, repacked, [1] * len(steps)) == actual
     empty = next((i for i, row in enumerate(steps) if not any(row)), None)
     if empty is None:
         check_step_counts(actual, global_sizes)

@@ -60,10 +60,18 @@ def test_tiny_unobserved_mass_survives_rounding(power, ratio, runners_up):
 
 # Fixes: e98a2ac7d
 @settings(deadline=None, max_examples=30)
-@given(st.sampled_from([torch.float16, torch.bfloat16, torch.float32]), st.integers(2, 30), st.booleans())
-def test_prompt_only_shards_have_zero_loss_and_zero_gradient(dtype, width, negative):
+@given(
+    st.sampled_from([torch.float16, torch.bfloat16, torch.float32]),
+    st.integers(2, 30),
+    st.sampled_from(("zero", "normal", "overflow", "max", "min")),
+)
+@example(torch.float16, 2, "overflow")
+@example(torch.bfloat16, 2, "max")
+@example(torch.float32, 2, "min")
+def test_prompt_only_shards_have_zero_loss_and_zero_gradient(dtype, width, magnitude):
     """The differentiable zero for an empty response must be independent of the sum of prompt logits."""
-    value = torch.finfo(dtype).max * (-1 if negative else 1)
+    maximum = torch.finfo(dtype).max
+    value = {"zero": 0.0, "normal": 4.0, "overflow": maximum / 2, "max": maximum, "min": -maximum}[magnitude]
     logits = torch.full((1, 2, width), value, dtype=dtype, requires_grad=True)
     loss = sum_of_weighted_sample_means([logits.new_empty(0)], None, [1.0], torch.sum, logits)
     loss.backward()

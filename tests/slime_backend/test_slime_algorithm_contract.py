@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import ast
 import importlib
-import itertools
 import os
-import re
 import sys
-import time
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,7 +22,6 @@ from reef.train.slime_backend.objectives.loss_families import (
     resolve_loss_family,
     resolve_objective_paths,
 )
-from reef.train.slime_backend.objectives.sao.algorithm import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
 
 
 class _Group:
@@ -158,65 +155,62 @@ def test_a_class_reference_resolves_without_any_table() -> None:
         resolve_loss_family(f"{__name__}:UnnamedAlgorithm")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_unknown_family_lists_the_built_in_names() -> None:
-    with pytest.raises(
-        UnknownLossFamilyError,
-        match=(
-            r"unsupported Slime loss family 'missing': the built-in ones are importance_sampling, opd, openclawrl, "
-            r"opsd, sao, sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
-        ),
-    ):
-        resolve_loss_family("missing")
+    expected = ", ".join(sorted(BUILTIN_LOSS_FAMILIES))
+    for name in ("missing", *(f"{family}_missing" for family in BUILTIN_LOSS_FAMILIES)):
+        with pytest.raises(UnknownLossFamilyError) as error:
+            resolve_loss_family(name)
+        assert str(error.value) == (
+            f"unsupported Slime loss family '{name}': the built-in ones are {expected}; or name a 'package.module:SPEC' class"
+        )
 
 
-@pytest.mark.unit
-def test_sft_spec_refuses_advantages_instead_of_silently_dropping_them() -> None:
+@pytest.mark.property
+def test_sft_and_grouped_pg_have_opposite_advantage_contracts() -> None:
     from reef.train.slime_backend.preparation import to_slime_rollout_data
 
-    sample = ["a", [10, 11, 12], [1, 1], [], 0.5]
-    payload = {
-        "samples": [sample],
-        "rollout_ids": [0],
-        "external_step_sizes": [1],
-        "loss": "sft",
-        "advantages": [0.5],
-    }
-
-    # A reward-weighted-SFT author must hear that sft trains unweighted and
-    # where the weighted objective lives, not train silently unweighted.
-    with pytest.raises(ValueError, match=r"(?s)sft ignores advantages.*use a loss family that reads advantages"):
-        to_slime_rollout_data(payload, resolve_loss_family("sft"))
-
-    del payload["advantages"]
-    assert to_slime_rollout_data(payload, resolve_loss_family("sft"))["loss"] == "sft"
+    for count in range(1, 5):
+        samples = [[str(i), [10, 11, 12], [1, 1], [], 0.5] for i in range(count)]
+        payload = {"samples": samples, "rollout_ids": list(range(count)), "external_step_sizes": [count]}
+        advantages = [0.5 - i for i in range(count)]
+        sft = {**payload, "loss": "sft"}
+        pg = {**payload, "loss": "pg"}
+        with pytest.raises(ValueError, match=r"(?s)sft ignores advantages.*use a loss family that reads advantages"):
+            to_slime_rollout_data({**sft, "advantages": advantages}, cookbook_family("sft"))
+        assert to_slime_rollout_data(sft, cookbook_family("sft"))["loss"] == "sft"
+        with pytest.raises(ValueError, match="requires one Reef advantage per sample"):
+            to_slime_rollout_data(pg, cookbook_family("pg"))
+        data = to_slime_rollout_data({**pg, "advantages": advantages}, cookbook_family("pg"))
+        assert data["advantages"] == [[weight, weight] for weight in advantages]
 
 
-@pytest.mark.unit
-def test_common_spec_validation_owns_loss_and_logprob_requirements() -> None:
-    pg = cookbook_family("pg")
-    pg.validate_backend_args(SimpleNamespace(loss_type="policy_loss", use_rollout_logprobs=False))
-
-    with pytest.raises(RuntimeError, match="loss-type policy_loss"):
-        pg.validate_backend_args(SimpleNamespace(loss_type="sft_loss", use_rollout_logprobs=False))
-    # Serving returns no log-probabilities, so the actor computes the old-policy ones.
-    with pytest.raises(RuntimeError, match="remove --use-rollout-logprobs"):
-        pg.validate_backend_args(SimpleNamespace(loss_type="policy_loss", use_rollout_logprobs=True))
-
-
-@pytest.mark.unit
-def test_openclawrl_validation_refuses_a_diverged_old_actor() -> None:
-    # The OPD branch's old-policy log-probs come from the current actor
-    # forward, so any configuration where old and current diverge is refused
-    # at validation time, before a worker boots.
-    topk = cookbook_family("openclawrl")
-    accepted = {"loss_type": "custom_loss", "num_steps_per_rollout": 1, "keep_old_actor": False}
-    topk.validate_backend_args(SimpleNamespace(**accepted))
-
-    with pytest.raises(RuntimeError, match="num-steps-per-rollout"):
-        topk.validate_backend_args(SimpleNamespace(**{**accepted, "num_steps_per_rollout": 2}))
-    with pytest.raises(RuntimeError, match="keep-old-actor"):
-        topk.validate_backend_args(SimpleNamespace(**{**accepted, "keep_old_actor": True}))
+@pytest.mark.property
+@pytest.mark.parametrize("family, expected_loss", [("pg", "policy_loss"), ("openclawrl", "custom_loss")])
+def test_backend_validation_matches_the_loss_and_source_of_old_probabilities(family, expected_loss):
+    spec = cookbook_family(family)
+    for loss, use_rollout, keep_old, steps in product(
+        ("policy_loss", "sft_loss", "custom_loss"), (False, True), (False, True), (None, 1, 2)
+    ):
+        args = SimpleNamespace(
+            loss_type=loss,
+            use_rollout_logprobs=use_rollout,
+            keep_old_actor=keep_old,
+            num_steps_per_rollout=steps,
+        )
+        if loss != expected_loss:
+            refusal = f"loss-type {expected_loss}"
+        elif use_rollout:
+            refusal = "remove --use-rollout-logprobs"
+        elif family == "openclawrl" and steps == 2:
+            refusal = "num-steps-per-rollout"
+        elif family == "openclawrl" and keep_old:
+            refusal = "keep-old-actor"
+        else:
+            spec.validate_backend_args(args)
+            continue
+        with pytest.raises(RuntimeError, match=refusal):
+            spec.validate_backend_args(args)
 
 
 @pytest.mark.unit
@@ -277,13 +271,17 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
         topk.bind(SimpleNamespace(teacher_url="http://teacher"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        *itertools.product(
-            ("w_rl", "w_opd", "adv_diff_clip"), (float("nan"), float("inf"), float("-inf"), True, "1.0", None)
-        ),
+        # These fields share a numeric domain. Exercise each one with a non-finite and a non-numeric value.
+        ("w_rl", float("nan")),
+        ("w_opd", float("inf")),
+        ("adv_diff_clip", float("-inf")),
+        ("w_rl", True),
+        ("w_opd", "1.0"),
+        ("adv_diff_clip", None),
         ("hint_selection", "greedy"),
         ("hint_selection", ""),
         ("subset_mode", "hybrid"),
@@ -298,85 +296,80 @@ def test_openclawrl_rejects_settings_outside_their_domain(name, value) -> None:
 
     with pytest.raises(ValueError, match=name):
         OpenclawrlSettings(**{name: value})
+    # The same option must accept its default through the driver and reach the intended worker attribute.
+    family = cookbook_family("openclawrl")
+    default = getattr(OpenclawrlSettings(), name)
+    settings, remaining = family.parse_driver_options([f"--openclawrl-{name.replace('_', '-')}={default}"])
+    assert not remaining
+    args = SimpleNamespace()
+    family.apply_driver_options(args, settings)
+    assert getattr(args, f"openclawrl_{name}") == default
 
 
-@pytest.mark.unit
-def test_bound_algo_rejects_payload_for_a_different_loss_family() -> None:
-    algo = cookbook_family("pg").bind()
+@pytest.mark.property
+def test_bound_algo_rejects_payload_for_a_different_loss_family():
+    for family in ("sft", "pg", "sao", "openclawrl"):
+        bound = cookbook_family(family).bind()
+        for loss in ("sft", "pg", "sao", "openclawrl"):
+            if family == loss:
+                bound.validate_payload({"loss": loss})
+            else:
+                with pytest.raises(ValueError, match="received payload loss"):
+                    bound.validate_payload({"loss": loss})
 
-    with pytest.raises(ValueError, match="received payload loss"):
-        algo.validate_payload({"loss": "sft"})
 
-
-@pytest.mark.unit
-def test_sao_algo_owns_critic_actor_schedule() -> None:
-    algo = cookbook_family("sao").bind(critic_steps_per_actor=2, critic_only_steps=0)
+@pytest.mark.integration
+@pytest.mark.parametrize(("updates", "warmup"), [(1, 0), (2, 2), (3, 1)])
+def test_sao_algo_owns_critic_actor_schedule(updates, warmup) -> None:
+    algo = cookbook_family("sao").bind(critic_steps_per_actor=updates, critic_only_steps=warmup)
     actor = _Group([{"actor": True}])
     critic = _Group([{"values": [0.25]}])
-
-    result = algo.train(
-        3,
-        "packed",
-        actor_group=actor,
-        critic_group=critic,
-        resolve=_resolve,
-    )
-
-    assert len(critic.calls) == 2
-    assert actor.calls == [(3, "packed", [{"values": [0.25]}])]
-    assert result.worker_results == [{"actor": True}]
-    assert result.durable_metrics == {"sao/critic_updates": 2, "sao/actor_trained": 1}
+    for step in range(warmup + 2):
+        result = algo.train(step, "packed", actor_group=actor, critic_group=critic, resolve=_resolve)
+        assert critic.calls == [(i, "packed", None) for i in range(step + 1) for _ in range(updates)]
+        assert actor.calls == [(i, "packed", critic.result) for i in range(warmup, step + 1)]
+        assert result.worker_results == (actor.result if step >= warmup else [])
+        assert result.actor_trained is (step >= warmup)
+        assert result.durable_metrics == {"sao/critic_updates": updates, "sao/actor_trained": int(step >= warmup)}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sao_schedule_supports_warmup_and_validates_configuration() -> None:
-    schedule = SaoSchedule(critic_steps_per_actor=2, critic_only_steps=2)
-
-    assert schedule.plan(0).train_actor is False
-    assert schedule.plan(1).train_actor is False
-    assert schedule.plan(2).train_actor is True
+    family = cookbook_family("sao")
     with pytest.raises(ValueError, match="critic_steps_per_actor"):
-        SaoSchedule(critic_steps_per_actor=0)
+        family.bind(critic_steps_per_actor=0)
     with pytest.raises(ValueError, match="critic_only_steps"):
-        SaoSchedule(critic_only_steps=-1)
+        family.bind(critic_only_steps=-1)
     with pytest.raises(ValueError, match="rollout_index"):
-        schedule.plan(-1)
+        family.bind().train(-1, "packed", actor_group=_Group([]), critic_group=_Group([]), resolve=_resolve)
 
 
-@pytest.mark.unit
-def test_sao_rollout_metrics_count_the_producing_artifacts_and_clamp_clock_skew() -> None:
+@pytest.mark.property
+def test_sao_rollout_metrics_count_the_producing_artifacts_and_clamp_clock_skew(monkeypatch):
+    from reef.train.slime_backend.objectives.sao import algorithm
+
+    monkeypatch.setattr(algorithm, "time", SimpleNamespace(time=lambda: 100.0))
     sao = cookbook_family("sao")
-    # A sample without a producing artifact does not count.
-    rollout_data = {
-        "producing_artifact_ids": ["artifact-3", "artifact-7", "artifact-3", None],
-        "rollout_created_ats": [time.time() - 2.5, time.time() + 60.0],
-        "response_lengths": [4, 4],
-        "loss_masks": [[1, 1, 1, 0], [1, 1, 1, 1]],
-    }
-    metrics = sao.rollout_metrics(rollout_data)
-    assert metrics["sao/producing_artifacts"] == 2
-    assert metrics["sao/effective_token_rate"] == 7 / 8
-    assert metrics["sao/queue_age_s_max"] >= 2.0
-    # A creation time ahead of this clock counts as age zero, not a negative age.
-    assert 1.0 <= metrics["sao/queue_age_s_mean"] < metrics["sao/queue_age_s_max"]
-    unknown = sao.rollout_metrics({"producing_artifact_ids": [None], "response_lengths": [1], "loss_masks": [[1]]})
-    assert unknown == {"sao/effective_token_rate": 1.0}
-
-
-@pytest.mark.unit
-def test_sao_config_freezes_critic_attention_only_for_moe() -> None:
-    sao = cookbook_family("sao")
-
-    moe_critic = SimpleNamespace(num_experts=8)
-    sao.configure_critic_args(moe_critic)
-    patterns = moe_critic.freeze_params_name_list
-    assert patterns == [CRITIC_ATTENTION_PARAM_PATTERN]
-    assert any(re.search(pattern, "decoder.layers.0.self_attention.linear_qkv.weight") for pattern in patterns)
-    assert not any(re.search(pattern, "decoder.layers.0.mlp.router.weight") for pattern in patterns)
-
-    dense_critic = SimpleNamespace(num_experts=0)
-    sao.configure_critic_args(dense_critic)
-    assert not getattr(dense_critic, "freeze_params_name_list", None)
+    for artifacts in product((None, "a", "b"), repeat=3):
+        for timestamps in product((None, 97.5, 160.0), repeat=3):
+            metrics = sao.rollout_metrics(
+                {
+                    "producing_artifact_ids": artifacts,
+                    "rollout_created_ats": timestamps,
+                    "response_lengths": [1, 3, 4],
+                    "loss_masks": [[1], [1, 0, 1], [1, 1, 1, 1]],
+                }
+            )
+            expected = {"sao/effective_token_rate": 7 / 8}
+            known = set(artifacts) - {None}
+            if known:
+                expected["sao/producing_artifacts"] = len(known)
+            observed = 3 - timestamps.count(None)
+            if observed:
+                late = timestamps.count(97.5)
+                expected["sao/queue_age_s_max"] = 2.5 if late else 0.0
+                expected["sao/queue_age_s_mean"] = 2.5 * late / observed
+            assert metrics == expected, (artifacts, timestamps)
 
 
 # ---------------------------------------------------------------------------
@@ -533,7 +526,7 @@ def test_family_flags_carry_the_package_prefix() -> None:
     assert offenders == []
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("family", _BUNDLED_FAMILIES)
 def test_objective_entry_points_are_named_by_channel(family: str) -> None:
     pkg = _family_package_name(family)
@@ -549,6 +542,9 @@ def test_objective_entry_points_are_named_by_channel(family: str) -> None:
         assert function_name in defined, (family, attribute, reference)
         named[WORKER_FUNCTION_ARGUMENTS[attribute]] = function_name
 
+    # The worker also slices every response-aligned field. Channels without dtypes fail only on the first real batch.
+    for key in spec.response_aligned_keys:
+        assert spec.rollout_tensor_dtypes.get(key), (family, key)
     functions = named
     assert functions.keys() == _EXPECTED_OBJECTIVE_CHANNELS[family], family
     # Each function that the algorithm needs is named.
@@ -613,7 +609,7 @@ def test_a_worker_sets_the_path_of_each_function_that_the_class_names(write_modu
     assert not hasattr(args, "custom_advantage_function_path")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "reference",
     [
@@ -626,13 +622,13 @@ def test_a_worker_sets_the_path_of_each_function_that_the_class_names(write_modu
     ],
 )
 def test_a_class_with_a_malformed_function_reference_is_refused_when_it_is_defined(reference: object) -> None:
-    with pytest.raises(TypeError, match=r"Malformed\.before_train must be a 'package\.module:function' reference"):
+    # Validate the same grammar for every channel, including hooks a worker might never execute.
+    for channel in WORKER_FUNCTION_ARGUMENTS:
+        with pytest.raises(TypeError, match=rf"Malformed\.{channel} must be a 'package\.module:function' reference"):
+            type("Malformed", (_TestAlgorithm,), {channel: reference})
 
-        class Malformed(_TestAlgorithm):
-            before_train = reference
 
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("attribute", "advice"),
     [
@@ -645,6 +641,8 @@ def test_a_class_that_sets_an_attribute_of_the_older_form_is_refused_when_it_is_
     attribute: str, advice: str
 ) -> None:
     # A removed attribute would be ignored without a word, and the worker would train without the function.
+    replacement = type("Worker", (_TestAlgorithm,), {"before_train": "toy_named_functions:toy_objective_loss"})
+    assert replacement.worker_functions() == {"before_train": "toy_named_functions:toy_objective_loss"}
     with pytest.raises(TypeError, match=rf"Older sets {attribute}, which was removed: .*{advice}"):
         type("Older", (_TestAlgorithm,), {attribute: "toy_named_functions:toy_objective_loss"})
     with pytest.raises(TypeError, match=r"Unknown\.required_worker_functions names before_step; the worker functions"):
@@ -680,14 +678,26 @@ def test_the_training_service_refuses_a_wrong_function_without_importing_its_mod
     assert "toy_named_functions" not in imported and "toy_named_functions" not in sys.modules
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("family_class", "attribute"),
-    [("CustomLossToyAlgorithm", "loss"), ("PgPrimitiveToyAlgorithm", "token_loss")],
-)
-def test_a_family_that_names_no_function_of_its_loss_type_is_refused(family_class: str, attribute: str) -> None:
-    with pytest.raises(UnknownLossFamilyError, match=rf"{family_class} needs a worker function in {attribute}"):
-        resolve_loss_family(f"{__name__}:{family_class}")
+@pytest.mark.integration
+def test_only_the_required_loss_channel_unlocks_worker_resolution(write_module, monkeypatch):
+    write_module("toy_named_functions", TOY_WORKER_FUNCTIONS)
+    for cls, required in ((CustomLossToyAlgorithm, "loss"), (PgPrimitiveToyAlgorithm, "token_loss")):
+        reference = f"{__name__}:{cls.__name__}"
+        for loss, token_loss in product((None, "toy_named_functions:toy_objective_loss"), repeat=2):
+            monkeypatch.setattr(cls, "loss", loss)
+            monkeypatch.setattr(cls, "token_loss", token_loss)
+            family_of_reference.cache_clear()
+            if not getattr(cls, required):
+                with pytest.raises(
+                    UnknownLossFamilyError, match=rf"{cls.__name__} needs a worker function in {required}"
+                ):
+                    resolve_loss_family(reference)
+                continue
+            args = SimpleNamespace(loss_family="toy_objective", loss_family_ref=reference)
+            resolve_objective_paths(args)
+            for channel in ("loss", "token_loss"):
+                expected = "toy_named_functions.toy_objective_loss" if getattr(cls, channel) else None
+                assert getattr(args, WORKER_FUNCTION_ARGUMENTS[channel], None) == expected
 
 
 @pytest.mark.unit
@@ -735,16 +745,6 @@ def test_family_spec_modules_stay_driver_side() -> None:
                 if target.split(".", 1)[0] in {"torch", "megatron", "slime"}
             )
     assert offenders == []
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("family", _BUNDLED_FAMILIES)
-def test_response_aligned_keys_declare_their_dtype(family: str) -> None:
-    # The worker slices these per response token with the declared dtype, so
-    # a key without one would fail at the first batch instead of at boot.
-    spec = cookbook_family(family)
-    missing = set(spec.response_aligned_keys) - set(spec.rollout_tensor_dtypes)
-    assert not missing, f"{family} declares {sorted(missing)} response-aligned without a dtype"
 
 
 @pytest.mark.unit

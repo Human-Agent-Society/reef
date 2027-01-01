@@ -750,7 +750,7 @@ def test_the_lease_outlives_repeated_renewals_during_a_blocked_publish(renewals,
 
 
 # Fixes: cafa64999
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(st.lists(st.tuples(st.booleans(), st.booleans()), min_size=1, max_size=8))
 @example([(True, False), (False, False), (True, True), (False, True)])
@@ -791,6 +791,11 @@ def test_every_publish_and_withdraw_enters_the_registry_before_the_scenario_lock
                     publisher.withdraw("math", now=float(i))
             assert observed[-1] == ("math",) * (1 + int(under_lock))
             assert not order
+            queued = store.serving_requests.current_request("math")
+            if publish:
+                assert queued.payload["artifact_id"] == "artifact-1"
+            else:
+                assert queued is None or queued.payload == {}
         assert len(observed) == len(actions)
     finally:
         store.close()

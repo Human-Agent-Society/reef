@@ -12,7 +12,7 @@ from hypothesis import strategies as st
 from recipes.tttd.examples.guidance_ttt.harness import run_controller as guidance
 from recipes.tttd.examples.tttd.harness import run_controller as tttd
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 
 # Fixes: 68f06432a
@@ -21,15 +21,24 @@ def test_clients_follow_the_first_running_job_and_ignore_other_scenarios(finishe
     status = {
         "commit_number": finished * 3,
         "finished_jobs": finished,
+        "served_artifact_id": f"a{finished}" if finished else None,
         "training_jobs": [{"job_id": str(n)} for n in jobs],
     }
     payload = {"scenarios": {"other": {}, "target": status}}
     client = tttd.ReefTrainingStatusClient(
         "http://local", opener=lambda *args, **kwargs: BytesIO(json.dumps(payload).encode())
     )
-    for result in (client.scenario_status("target"), guidance.TrainingPosition.from_status(status)):
+    assert client.scenario_status("absent") is guidance.scenario_status(payload, "absent") is None
+    selected = guidance.scenario_status(payload, "target")
+    for result in (client.scenario_status("target"), guidance.TrainingPosition.from_status(selected)):
+        assert result.served_artifact_id == status["served_artifact_id"]
         assert result.finished_jobs == finished
         assert result.running_job_id == (str(jobs[0]) if jobs else None)
+    status["training_jobs"].append({"job_id": ""})
+    with pytest.raises(RuntimeError):
+        client.scenario_status("target")
+    with pytest.raises(RuntimeError):
+        guidance.TrainingPosition.from_status(status)
 
 
 # Fixes: 1aad06c75
@@ -37,10 +46,15 @@ def test_clients_follow_the_first_running_job_and_ignore_other_scenarios(finishe
 def test_training_deadlines_remain_distinct_from_socket_timeouts(timeout, step):
     with pytest.MonkeyPatch.context() as patch:
         for module in (tttd, guidance):
-            patch.setattr(module, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 0, timeout + 1])))
+            patch.setattr(module, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 0, timeout / 2, timeout])))
         state = SimpleNamespace(identity=SimpleNamespace(scenario="s"))
+        # One missing status and one pending job must both poll, then stop at the exact deadline.
+        submitted = Mock(side_effect=[None, tttd.ScenarioTrainingStatus(0, "job", None, False)])
+        pending = Mock(
+            side_effect=[None, {"commit_number": 0, "finished_jobs": 0, "training_jobs": [{"job_id": "job"}]}]
+        )
         controller = tttd.TTTDRunController(
-            None, SimpleNamespace(scenario_status=lambda _: None), state, train_timeout_s=timeout, sleep=lambda _: None
+            None, SimpleNamespace(scenario_status=submitted), state, train_timeout_s=timeout, sleep=lambda _: None
         )
         with pytest.raises(tttd.TTTDTrainingTimeoutError, match=f"step {step} after {timeout}s") as training:
             controller._wait_for_current_step(step)
@@ -48,7 +62,7 @@ def test_training_deadlines_remain_distinct_from_socket_timeouts(timeout, step):
             guidance.GuidanceTrainingTimeoutError, match=f"rollout {step} did not complete after {timeout}s"
         ) as rollout:
             guidance.wait_for_training_step(
-                status=lambda: None,
+                status=pending,
                 commits=lambda _: [],
                 after=guidance.TrainingPosition(0, 0, None, None),
                 expected_rollout_id=step,
@@ -57,3 +71,4 @@ def test_training_deadlines_remain_distinct_from_socket_timeouts(timeout, step):
             )
         for exc in (training, rollout):
             assert not isinstance(exc.value, TimeoutError)
+        assert submitted.call_count == pending.call_count == 2

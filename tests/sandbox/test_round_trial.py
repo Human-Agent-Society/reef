@@ -25,10 +25,11 @@ from pathlib import Path
 
 arguments = sys.argv[1:]
 script = json.loads(Path(__file__).with_suffix(".json").read_text())
-names = ("REEF_RECIPE_SRC_TOKEN", "REEF_RECIPE_TESTS_TOKEN", "E2B_API_KEY")
+names = ("REEF_RECIPE_SRC_TOKEN", "REEF_RECIPE_TESTS_TOKEN", "E2B_API_KEY", "HARBOR_TELEMETRY")
 Path(script["record_path"]).write_text(json.dumps({{"arguments": arguments, "env": {{n: os.environ.get(n) for n in names}}}}))
 if script.get("exit_code"):
-    sys.stderr.write("docker daemon is not running")
+    sys.stdout.write(script["stdout"])
+    sys.stderr.write(script["stderr"])
     sys.exit(script["exit_code"])
 trial = Path(arguments[arguments.index("-o") + 1]) / "job" / "trial"
 (trial / "verifier").mkdir(parents=True)
@@ -92,13 +93,17 @@ TOKENS = RoundTokens(src="src-token", tests="tests-token")
 DECISION = json.dumps({"activate": "art-1", "reason": "first version", "feedback": {"improved": True}})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_round_gives_harbor_the_tokens_and_secrets_and_reads_the_decision(tmp_path, monkeypatch):
     monkeypatch.delenv("REEF_RECIPE_SRC_TOKEN", raising=False)
+    monkeypatch.delenv("HARBOR_TELEMETRY", raising=False)
     task, manifest = round_task(tmp_path)
     files = {"verifier/decision.json": DECISION, "artifacts/workspace/notes/idea.md": "lower the lr\n"}
     harbor, record_path = fake_harbor(tmp_path, result=trial_result(rewards={"reward": 0.7}), files=files)
 
+    with pytest.raises(ValueError, match=r"needs the secrets \['E2B_API_KEY'\]"):
+        run_round_trial(task, manifest, TOKENS, tmp_path / "jobs", harbor=harbor, timeout_seconds=30)
+    assert not record_path.exists()
     trial = run_round(tmp_path, harbor, task, manifest)
 
     record = json.loads(record_path.read_text())
@@ -110,6 +115,7 @@ def test_a_round_gives_harbor_the_tokens_and_secrets_and_reads_the_decision(tmp_
         "REEF_RECIPE_SRC_TOKEN": "src-token",
         "REEF_RECIPE_TESTS_TOKEN": "tests-token",
         "E2B_API_KEY": "e2b-key",
+        "HARBOR_TELEMETRY": "0",
     }
     assert trial.src_error is None
     assert trial.check is not None and (trial.check.activate, trial.check.reward) == ("art-1", 0.7)
@@ -117,14 +123,17 @@ def test_a_round_gives_harbor_the_tokens_and_secrets_and_reads_the_decision(tmp_
     assert trial.carried == {PurePosixPath("/workspace/notes"): trial.trial_directory / "artifacts/workspace/notes"}
 
 
-@pytest.mark.unit
-def test_a_round_without_tests_runs_with_verification_off_and_has_no_check(tmp_path):
+@pytest.mark.integration
+def test_a_round_without_tests_runs_with_verification_off_and_has_no_check(tmp_path, monkeypatch):
+    monkeypatch.setenv("HARBOR_TELEMETRY", "1")
     task, manifest = round_task(tmp_path, tests=False)
     harbor, record_path = fake_harbor(tmp_path, result=trial_result())
 
     trial = run_round(tmp_path, harbor, task, manifest)
 
-    assert json.loads(record_path.read_text())["arguments"][-2:] == ["--yes", "--disable-verification"]
+    record = json.loads(record_path.read_text())
+    assert record["env"]["HARBOR_TELEMETRY"] == "1"
+    assert record["arguments"][-2:] == ["--yes", "--disable-verification"]
     assert trial.check is None and trial.src_error is None
 
 
@@ -145,31 +154,25 @@ def test_a_failed_src_is_the_round_error(tmp_path):
     assert trial.src_error == "src exited 2: KeyError: 'lr'"
 
 
-@pytest.mark.unit
-def test_a_round_refuses_wrong_secrets_and_reports_a_failed_harbor(tmp_path):
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "expected"),
+    [
+        ("", " \n", ""),
+        # Harbor 0.30 prints its own errors on stdout, with an empty stderr.
+        ("Unknown option 'task_directory'.\n", "", "stdout: Unknown option 'task_directory'."),
+        ("table", " docker daemon is not running\n", "docker daemon is not running | stdout: table"),
+        ("", "prefix" + "x" * 500, "x" * 500),
+        ("prefix" + "é" * 500, "prefix" + "y" * 500, "y" * 500 + " | stdout: " + "é" * 500),
+    ],
+    ids=["blank", "stdout", "both", "stderr-tail", "both-tails"],
+)
+def test_a_failed_harbor_run_reports_the_end_of_both_streams(tmp_path, stdout, stderr, expected):
     task, manifest = round_task(tmp_path)
-    harbor, _ = fake_harbor(tmp_path, result=trial_result(), exit_code=3)
-    with pytest.raises(ValueError, match=r"needs the secrets \['E2B_API_KEY'\]"):
-        run_round_trial(task, manifest, TOKENS, tmp_path / "jobs", harbor=harbor, timeout_seconds=30)
-    with pytest.raises(RoundTrialError, match="exited 3: docker daemon is not running"):
+    harbor, _ = fake_harbor(tmp_path, exit_code=3, stdout=stdout, stderr=stderr)
+    with pytest.raises(RoundTrialError) as failure:
         run_round(tmp_path, harbor, task, manifest)
-
-
-@pytest.mark.unit
-def test_a_failed_harbor_run_names_the_end_of_both_streams():
-    # Harbor 0.30 prints its own errors on stdout, with an empty stderr.
-    assert failure_output("", " \n") == ""
-    assert failure_output("Unknown option 'task_directory'.\n", "") == "stdout: Unknown option 'task_directory'."
-    assert failure_output("table", " docker daemon is not running\n") == "docker daemon is not running | stdout: table"
-    assert failure_output("", "x" * 600) == "x" * 500
-
-
-@pytest.mark.unit
-def test_harbor_run_telemetry_is_off_unless_the_operator_names_it(monkeypatch):
-    monkeypatch.delenv("HARBOR_TELEMETRY", raising=False)
-    assert harbor_environment()["HARBOR_TELEMETRY"] == "0"
-    monkeypatch.setenv("HARBOR_TELEMETRY", "1")
-    assert harbor_environment()["HARBOR_TELEMETRY"] == "1"
+    assert str(failure.value) == f"the round's Harbor run exited 3: {expected}"
 
 
 @pytest.mark.unit

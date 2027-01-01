@@ -274,14 +274,15 @@ def test_a_run_ends_at_its_deadline_and_its_open_round_closes(tmp_path: Path, mo
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_earlier_deadline_of_the_start_and_the_manifest_ends_a_run() -> None:
-    soon, late = time.time() + 60, time.time() + 600
-    assert run_deadline(None, None) is None
-    assert run_deadline(late, None) == late
-    assert run_deadline(None, datetime.fromtimestamp(late, UTC)) == pytest.approx(late, rel=0, abs=1e-3)
-    assert run_deadline(soon, datetime.fromtimestamp(late, UTC)) == soon
-    assert run_deadline(late, datetime.fromtimestamp(soon, UTC)) == pytest.approx(soon, rel=0, abs=1e-3)
+    from itertools import product
+
+    now = int(time.time())
+    deadlines = (None, now + 60, now + 600, now + 86400)
+    for start, manifest in product(deadlines, repeat=2):
+        value = run_deadline(start, datetime.fromtimestamp(manifest, UTC) if manifest else None)
+        assert value == min((d for d in (start, manifest) if d is not None), default=None)
     for value in (time.time() - 1, float("nan"), float("inf"), False, "soon"):
         with pytest.raises(ValueError, match="still to come"):
             run_deadline(value, None)
@@ -403,12 +404,28 @@ def test_the_tests_serve_only_a_candidate_that_src_proposed(tmp_path: Path) -> N
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_carried_files_outside_the_carry_paths_are_refused(tmp_path: Path) -> None:
-    other = tmp_path / "other"
-    other.write_text("x")
-    with pytest.raises(ValueError, match="outside the recipe's carry paths"):
-        unpack_carry(pack_carry({PurePosixPath("/work/other"): other}), (PurePosixPath("/work/notes"),), tmp_path)
+@pytest.mark.property
+def test_carried_files_restore_only_under_the_declared_roots(tmp_path: Path) -> None:
+    from itertools import combinations
+
+    roots = [PurePosixPath(f"/work/{name}") for name in ("notes", "notes-old", "other")]
+    carried = {}
+    for index, root in enumerate(roots):
+        path = tmp_path / str(index)
+        path.write_bytes(bytes(range(127 + index)))
+        carried[root / "nested/data"] = path
+    for size in range(len(roots) + 1):
+        for allowed in combinations(roots, size):
+            files = {path: copy for path, copy in carried.items() if path.parents[1] in allowed}
+            target = tmp_path / "-".join(["restore", *(root.name for root in allowed)])
+            if len(allowed) < len(roots):
+                with pytest.raises(ValueError, match="outside the recipe's carry paths"):
+                    unpack_carry(pack_carry(carried), allowed, target)
+                assert not target.exists()
+            restored = unpack_carry(pack_carry(files), allowed, target)
+            assert set(restored) == set(allowed)
+            for root in allowed:
+                assert (restored[root] / "nested/data").read_bytes() == files[root / "nested/data"].read_bytes()
     assert pack_carry({}) is None and unpack_carry(None, (), tmp_path) == {}
 
 

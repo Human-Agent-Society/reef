@@ -37,9 +37,11 @@ def requested_trainer():
         session.close()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_prepared_step_enforces_its_single_outcome() -> None:
     candidate = UpdateCandidate("candidate-1")
+    assert PreparedHarnessJob("candidate", {}, candidate=candidate).candidate == candidate
+    assert PreparedHarnessJob("skip", {}).candidate is None
 
     with pytest.raises(ValueError, match="only a candidate job, carries a candidate"):
         PreparedHarnessJob("candidate", {})

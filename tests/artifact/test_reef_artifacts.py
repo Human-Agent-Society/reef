@@ -68,32 +68,39 @@ def test_in_memory_repository_registers_materializes_and_publishes(tmp_path: Pat
     assert math_backend is not code_backend
 
 
-@pytest.mark.unit
-def test_repository_factory_caches_registration_misses() -> None:
+@pytest.mark.property
+def test_repository_factory_caches_registration_misses(monkeypatch) -> None:
     class RegistrationProbeFactory(TestArtifactBackend):
         def __init__(self) -> None:
             super().__init__()
-            self.probes = 0
+            self.probes: list[str] = []
 
         def build_backend(self, scenario: str) -> RepositoryBackend:
             raise AssertionError(f"unexpected backend construction for {scenario}")
 
         def has_persisted_registration(self, scenario: str) -> bool:
-            del scenario
-            self.probes += 1
-            return False
+            self.probes.append(scenario)
+            return scenario in registered
 
-    factory = RegistrationProbeFactory()
+    monkeypatch.setattr("reef.artifact.backend.monotonic", lambda: now)
+    for ttl in (0, 1, 5):
+        now = 0
+        factory = RegistrationProbeFactory()
+        factory._REGISTRATION_MISS_TTL_SECONDS = ttl
+        registered: set[str] = set()
+        for name in ("a", "b"):
+            assert not factory.has_registration(name)
+            assert not factory.has_registration(name)
+        assert factory.probes == (["a", "b"] if ttl else ["a", "a", "b", "b"])
 
-    assert not factory.has_registration("missing")
-    assert not factory.has_registration("missing")
-    assert factory.probes == 1
-
-    uncached = RegistrationProbeFactory()
-    uncached._REGISTRATION_MISS_TTL_SECONDS = 0
-    assert not uncached.has_registration("missing")
-    assert not uncached.has_registration("missing")
-    assert uncached.probes == 2
+        registered.update(("a", "b"))
+        now = ttl / 2
+        assert factory.has_registration("a") == (ttl == 0)
+        assert factory.has_registration("a", fresh=True)
+        assert factory.has_registration("a")
+        assert factory.has_registration("b") == (ttl == 0)
+        now = ttl
+        assert factory.has_registration("b")
 
 
 class HeldBuilds(TestArtifactBackend):
@@ -440,11 +447,12 @@ def test_repository_keeps_older_local_versions_addressable(tmp_path: Path) -> No
     assert repository.materialize(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(("value", "message"), [("hf://model", "org/model syntax"), ("hf://org/model@", "non-empty")])
 def test_parse_huggingface_source_refuses_another_form(value, message) -> None:
-    with pytest.raises(ValueError, match=message):
-        parse_huggingface_source(value)
+    for source in (value, value.removeprefix("hf://"), " " + value + " "):
+        with pytest.raises(ValueError, match=message):
+            parse_huggingface_source(source)
 
 
 @pytest.mark.unit

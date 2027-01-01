@@ -8,6 +8,7 @@ import json
 import threading
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -554,25 +555,42 @@ def test_a_ready_old_route_does_not_make_its_replacement_ready(tmp_path: Path) -
     asyncio.run(check())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: EngineReplicas(1, 0, (EngineReplica("a", "starting"),)),
-        lambda: EngineReplica("", "serving"),
-        lambda: EngineReplica("a", "idle"),  # type: ignore[arg-type]
-        lambda: EngineReplica("a", "serving", started_at=-1.0),
-        lambda: EngineReplicas(-1, 0),
-        lambda: EngineReplicaLoad(-1, 0, 0.0, 1.0),
-        lambda: EngineReplicaLoad(True, 0, 0.0, 1.0),
-        lambda: EngineReplicaLoad(1, 0, -1.0, 1.0),
-        lambda: EngineReplicaLoad(1, 0, float("nan"), 1.0),
-        lambda: EngineReplica("a", "starting", load=EngineReplicaLoad(1, 0, 10.0, 1.0)),
-    ],
-)
-def test_engine_replicas_refuse_names_that_do_not_match_their_counts_and_bad_values(make) -> None:
-    with pytest.raises(ValueError):
-        make()
+@pytest.mark.property
+def test_named_replicas_must_agree_with_each_state_count() -> None:
+    from itertools import product
+
+    for size in range(1, 5):
+        for states in product(("starting", "serving"), repeat=size):
+            replicas = tuple(EngineReplica(str(i), state) for i, state in enumerate(states))
+            serving, starting = states.count("serving"), states.count("starting")
+            assert EngineReplicas(serving, starting, replicas).to_json() == {
+                "serving": serving,
+                "starting": starting,
+                "replicas": [r.to_json() for r in replicas],
+            }
+            for count in range(size + 1):
+                if count != serving:
+                    with pytest.raises(ValueError, match="match"):
+                        EngineReplicas(count, size - count, replicas)
+
+
+@pytest.mark.property
+def test_replica_load_is_finite_non_negative_and_only_for_serving_replicas() -> None:
+    load = EngineReplicaLoad(1, 0, 10.0, 1.0)
+    replica = EngineReplica("a", "serving", started_at=0, load=load)
+    assert replica.to_json()["load"] == load.to_json()
+    for field in load.to_json():
+        for value in (-1, True, float("inf"), float("nan")):
+            with pytest.raises(ValueError):
+                EngineReplicaLoad(**{**load.to_json(), field: value})
+    for count in (-1, True, 0.5):
+        with pytest.raises(ValueError):
+            EngineReplicas(count, 0)
+        with pytest.raises(ValueError):
+            EngineReplicas(0, count)
+    for change in ({"id": ""}, {"state": "idle"}, {"started_at": -1.0}, {"state": "starting"}):
+        with pytest.raises(ValueError):
+            replace(replica, **change)
 
 
 class ColdHandler(HttpInferenceHandler):

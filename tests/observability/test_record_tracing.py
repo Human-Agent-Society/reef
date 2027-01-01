@@ -6,8 +6,12 @@ import json
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
 from tests.support.json_reads import count_json_reads
@@ -33,10 +37,18 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 # -- configuration -----------------------------------------------------------
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_tracing_settings_defaults_to_disabled_and_rejects_unknown_settings() -> None:
     assert TracingSettings.from_mapping(None) == TracingSettings()
     assert TracingSettings.from_mapping({}).enabled is False
+    for enabled in (False, True):
+        for key in ("service-name", "service_name"):
+            service = service_config_from_mapping(
+                {"reef": {}, "observability": {"tracing": {key: "reef", "enabled": enabled}}}
+            )
+            settings = TracingSettings.from_mapping(service.tracing_config)
+            assert settings.enabled is enabled
+            assert settings.service_name == "reef"
     with pytest.raises(ValueError, match=r"observability\.tracing does not take exporter; it takes"):
         TracingSettings.from_mapping({"enabled": True, "exporter": "jaeger"})
     with pytest.raises(ValueError, match="headers must map header names to strings"):
@@ -52,67 +64,49 @@ def test_tracing_settings_defaults_to_disabled_and_rejects_unknown_settings() ->
         TracingSettings(service_name=" ")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_tracing_settings_take_both_spellings_and_keep_the_header_names() -> None:
-    config = TracingSettings.from_mapping({"service-name": "reef-prod", "headers": {"x-team": "ml", "x_team": "a"}})
+    tracing = {
+        "enabled": True,
+        "endpoint": " http://collector:4318/v1/traces ",
+        "service-name": "reef-prod",
+        "headers": {"x-team": "ml", "x_team": "a"},
+    }
+    settings = service_config_from_mapping({"reef": {}, "observability": {"tracing": tracing}})
+    config = TracingSettings.from_mapping(settings.tracing_config)
+    assert config.enabled and config.endpoint == "http://collector:4318/v1/traces"
     assert (config.service_name, config.headers) == ("reef-prod", {"x-team": "ml", "x_team": "a"})
     with pytest.raises(ValueError, match=r"observability\.tracing names service-name twice, in both spellings"):
         TracingSettings.from_mapping({"service-name": "a", "service_name": "b"})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_tracing_credential_comes_from_config_or_environment_and_stays_out_of_repr() -> None:
-    configured = TracingSettings.from_mapping(
-        {"authorization": " Basic abc "}, environ={"REEF_TRACING_AUTHORIZATION": "Basic env"}
-    )
-    assert configured.authorization == "Basic abc"
-    assert configured.request_headers() == {"Authorization": "Basic abc"}
-    assert "abc" not in repr(configured)
-
-    from_environment = TracingSettings.from_mapping(
-        {"headers": {"x-team": "ml"}}, environ={"REEF_TRACING_AUTHORIZATION": "Basic env"}
-    )
-    assert from_environment.authorization == "Basic env"
-    assert from_environment.request_headers() == {"x-team": "ml", "Authorization": "Basic env"}
-
-    # Nothing configured: the SDK reads OTEL_EXPORTER_OTLP_HEADERS itself.
-    assert TracingSettings.from_mapping({}, environ={}).request_headers() is None
-    assert TracingSettings.from_mapping({"authorization": ""}).authorization is None
-
-
-@pytest.mark.unit
-def test_tracing_settings_parses_every_setting() -> None:
-    config = TracingSettings.from_mapping(
-        {
-            "enabled": True,
-            "endpoint": " http://collector:4318/v1/traces ",
-            "authorization": "Basic abc",
-            "headers": {"x-team": "ml"},
-            "service_name": "reef-prod",
-        }
-    )
-    assert config == TracingSettings(
-        enabled=True,
-        endpoint="http://collector:4318/v1/traces",
-        authorization="Basic abc",
-        headers={"x-team": "ml"},
-        service_name="reef-prod",
-    )
+    for literal in (None, "", " Basic configured-key "):
+        for fallback in (None, "Basic environment-key"):
+            environment = {} if fallback is None else {"REEF_TRACING_AUTHORIZATION": fallback}
+            for headers in ({}, {"x-team": "ml"}):
+                section = {"headers": headers} if headers else {}
+                if literal is not None:
+                    section["authorization"] = literal
+                service = service_config_from_mapping({"reef": {}, "observability": {"tracing": section}})
+                config = TracingSettings.from_mapping(service.tracing_config, environ=environment)
+                selected = fallback if literal is None else literal.strip() or None
+                expected = dict(headers)
+                if selected:
+                    expected["Authorization"] = selected
+                assert config.authorization == selected
+                assert config.request_headers() == (expected or None)
+                assert "configured-key" not in repr(config) and "environment-key" not in repr(config)
 
 
-@pytest.mark.unit
-def test_service_config_carries_the_tracing_section() -> None:
-    settings = service_config_from_mapping(
-        {"reef": {}, "observability": {"tracing": {"enabled": True, "endpoint": "http://c:4318"}}}
-    )
-    assert settings.tracing_config == {"enabled": True, "endpoint": "http://c:4318"}
-    assert service_config_from_mapping({"reef": {}}).tracing_config == {}
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_disabled_tracing_builds_no_observer_and_needs_no_sdk() -> None:
     assert build_record_observer(None) is None
-    assert build_record_observer({"enabled": False, "endpoint": "http://c:4318"}) is None
+    for config in ({}, {"observability": {"tracing": {"enabled": False, "endpoint": "http://c:4318"}}}):
+        settings = service_config_from_mapping({"reef": {}, **config})
+        assert settings.tracing_config == config.get("observability", {}).get("tracing", {})
+        assert build_record_observer(settings.tracing_config) is None
 
 
 # -- OpenTelemetry exporter ----------------------------------------------------
@@ -134,16 +128,54 @@ def finished_spans(observer, exporter):
     return {span.name: span for span in exporter.get_finished_spans()}
 
 
-@pytest.mark.unit
-def test_enabled_tracing_builds_the_opentelemetry_observer() -> None:
+@pytest.mark.integration
+def test_service_tracing_settings_reach_the_otlp_collector(monkeypatch) -> None:
     pytest.importorskip("opentelemetry.sdk")
-    from reef.observability.open_telemetry import OpenTelemetryRecordObserver
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
-    observer = build_record_observer({"enabled": True, "endpoint": "http://127.0.0.1:1/v1/traces"})
-    try:
-        assert isinstance(observer, OpenTelemetryRecordObserver)
-    finally:
-        observer.close()
+    # Read the protobuf as sent by the SDK, independently of any operator's compression settings.
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_COMPRESSION", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", raising=False)
+    requests = []
+
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.path, self.headers, body))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-protobuf")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Collector) as server:
+        tracing = {
+            "enabled": True,
+            "endpoint": f"  http://127.0.0.1:{server.server_port}/collector/traces  ",
+            "headers": {"x-team": "ml"},
+            "service_name": "reef-prod",
+        }
+        settings = service_config_from_mapping({"reef": {}, "observability": {"tracing": tracing}})
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            observer = build_record_observer(
+                settings.tracing_config, environ={"REEF_TRACING_AUTHORIZATION": "Basic env"}
+            )
+            assert observer is not None
+            with closing(observer):
+                observer.record_accepted(token_inference("i1", model="qwen"))
+        finally:
+            server.shutdown()
+            worker.join()
+
+    ((path, headers, body),) = requests
+    assert path == "/collector/traces"
+    assert headers["x-team"] == "ml" and headers["Authorization"] == "Basic env"
+    (batch,) = ExportTraceServiceRequest.FromString(body).resource_spans
+    assert {a.key: a.value.string_value for a in batch.resource.attributes}["service.name"] == "reef-prod"
+    (span,) = [span for scope in batch.scope_spans for span in scope.spans]
+    assert span.name == "chat qwen"
+    assert {a.key: a.value.string_value for a in span.attributes}["reef.agent_record_id"] == "i1"
 
 
 @pytest.mark.unit
@@ -198,80 +230,58 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     }
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "body",
-    [
-        pytest.param(
-            'data: {"choices":[{"delta":{"content":"hello"}}],"usage":null}\n\n'
-            'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":5}}\n\n'
-            "data: [DONE]\n\n",
-            id="chat-completions",
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(0, 10**6), st.integers(0, 10**6))
+@example(15, 5)
+@example(0, 0)
+def test_exported_usage_agrees_across_streaming_providers_and_prefers_captured_counts(prompt, output):
+    usage = {"input_tokens": prompt, "output_tokens": output}
+    chat = {"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": output}}
+    streams = {
+        "chat": 'data: {"choices":[{"delta":{"content":"hello"}}],"usage":null}\n\n'
+        f"data: {json.dumps(chat)}\n\ndata: [DONE]\n\n",
+        "complete": 'event: response.completed\r\ndata: {"type":"response.completed",\r\n'
+        'data: "response":' + json.dumps({"usage": usage}) + "}\r\n\r\n",
+        "incomplete": "data: " + json.dumps({"type": "response.incomplete", "response": {"usage": usage}}) + "\n\n",
+        "cumulative": "".join(
+            f"data: {json.dumps(event)}\n\n"
+            for event in (
+                {"type": "message_start", "message": {"usage": {"input_tokens": prompt, "output_tokens": 0}}},
+                {"type": "message_delta", "usage": {"output_tokens": output // 2}},
+                {"type": "message_delta", "usage": {"output_tokens": output}},
+                {"type": "message_stop"},
+            )
         ),
-        pytest.param(
-            "event: response.completed\r\n"
-            'data: {"type":"response.completed",\r\n'
-            'data: "response":{"usage":{"input_tokens":15,"output_tokens":5}}}\r\n\r\n',
-            id="responses-multiline-crlf",
-        ),
-        pytest.param(
-            'data: {"type":"response.incomplete","response":{"usage":{"input_tokens":15,"output_tokens":5}}}\n\n',
-            id="responses-token-limit",
-        ),
-        pytest.param(
-            'data: {"type":"message_start","message":{"usage":{"input_tokens":15,"output_tokens":0}}}\n\n'
-            'data: {"type":"message_delta","usage":{"output_tokens":3}}\n\n'
-            'data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'
-            'data: {"type":"message_stop"}\n\n',
-            id="anthropic-cumulative-usage",
-        ),
-    ],
-)
-def test_streaming_records_export_provider_token_usage(body: str) -> None:
+    }
     observer, exporter = observer_and_exporter()
-    response = stream_record(FakeStream(), body.encode(), complete=True)
-    observer.record_accepted(token_inference("stream", model="qwen", response=response))
-    attributes = finished_spans(observer, exporter)["chat qwen"].attributes
+    with closing(observer):
+        for name, body in streams.items():
+            response = stream_record(FakeStream(), body.encode(), complete=True)
+            observer.record_accepted(token_inference(name, model="qwen", response=response))
+            assert response["body"] == body and "usage" not in response
+        override = {"stream": True, "body": streams["chat"], "usage": {"input_tokens": prompt + 1, "output_tokens": 0}}
+        observer.record_accepted(token_inference("captured", model="qwen", response=override))
+    spans = {span.attributes["reef.agent_record_id"]: span.attributes for span in exporter.get_finished_spans()}
+    for name in streams:
+        assert spans[name]["gen_ai.usage.input_tokens"] == prompt
+        assert spans[name]["gen_ai.usage.output_tokens"] == output
+    assert spans["captured"]["gen_ai.usage.input_tokens"] == prompt + 1
+    assert spans["captured"]["gen_ai.usage.output_tokens"] == 0
 
-    assert attributes["gen_ai.usage.input_tokens"] == 15
-    assert attributes["gen_ai.usage.output_tokens"] == 5
-    assert response["body"] == body
-    assert "usage" not in response  # Export must not rewrite the persisted provider response.
 
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "body",
-    [
-        'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n',
-        ": keepalive\n\ndata: {broken json}\n\ndata: [DONE]\n\n",
-    ],
-)
-def test_streaming_records_without_usage_do_not_invent_token_counts(body: str) -> None:
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.text(max_size=200))
+@example("hello")
+def test_streaming_records_without_usage_do_not_invent_token_counts(content: str) -> None:
+    event = {"choices": [{"delta": {"content": content}}]}
+    body = f": keepalive\n\ndata: {{broken json}}\n\ndata: {json.dumps(event)}\n\ndata: [DONE]\n\n"
     observer, exporter = observer_and_exporter()
     observer.record_accepted(token_inference("stream", model="qwen", response={"stream": True, "body": body}))
     attributes = finished_spans(observer, exporter)["chat qwen"].attributes
     assert "gen_ai.usage.input_tokens" not in attributes
     assert "gen_ai.usage.output_tokens" not in attributes
-
-
-@pytest.mark.unit
-def test_captured_usage_takes_precedence_over_stream_body() -> None:
-    observer, exporter = observer_and_exporter()
-    observer.record_accepted(
-        token_inference(
-            "stream",
-            model="qwen",
-            response={
-                "stream": True,
-                "body": 'data: {"usage":{"prompt_tokens":99,"completion_tokens":99}}\n\n',
-                "usage": {"input_tokens": 15, "output_tokens": 0},
-            },
-        )
-    )
-    attributes = finished_spans(observer, exporter)["chat qwen"].attributes
-    assert attributes["gen_ai.usage.input_tokens"] == 15
-    assert attributes["gen_ai.usage.output_tokens"] == 0
 
 
 @pytest.mark.unit
@@ -496,7 +506,7 @@ def test_large_commit_emits_spans_off_the_callers_thread_without_drops() -> None
     assert workers == [observer.thread]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "text",
     ["x" * 984, "é" * 492, ("x" * 84,) * 10, ("",) * 62],
@@ -522,20 +532,26 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
                 raise ConnectionError("the backend closed the connection")
             return SpanExportResult.FAILURE if len(self.requests) == 2 else SpanExportResult.SUCCESS
 
-    exporter = SecondRequestFails()
     small = [ReadableSpan(name=f"small-{index}", attributes={"text": text}) for index in range(5)]
-    # A request holds two small spans and their resource.
-    max_request_bytes = 2 * span_bytes(small[0]) + resource_bytes(small[0].resource)
-    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=max_request_bytes)
     large = ReadableSpan(name="large", attributes={"text": text * 10})
 
-    result = limited.export([*small[:3], large, *small[3:]])
+    def batches(spans, capacity):
+        names = [span.name for span in spans]
+        return [names[i : i + capacity] for i in range(0, len(names), capacity)]
 
-    assert exporter.requests == [["small-0", "small-1"], ["small-2"], ["large"], ["small-3", "small-4"]]
-    assert result is SpanExportResult.FAILURE
+    for capacity in (1, 2, 3):
+        budget = capacity * span_bytes(small[0]) + resource_bytes(small[0].resource)
+        for position in range(len(small) + 1):
+            exporter = SecondRequestFails()
+            limited = SizeLimitedSpanExporter(exporter, max_request_bytes=budget)
+            result = limited.export([*small[:position], large, *small[position:]])
+
+            expected = [*batches(small[:position], capacity), ["large"], *batches(small[position:], capacity)]
+            assert exporter.requests == expected, (capacity, position)
+            assert result is SpanExportResult.FAILURE
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "name, attributes, link_attributes",
     [
@@ -561,10 +577,12 @@ def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(
 
     context = SpanContext(trace_id=2**128 - 1, span_id=2**64 - 1, is_remote=False)
     links = [Link(context, attributes) for attributes in link_attributes]
-    span = ReadableSpan(
-        name=name, context=context, attributes=attributes, links=links, start_time=2**63, end_time=2**63
-    )
-    assert span_bytes(span) >= encode_spans([span]).ByteSize()
+    for size in (0, 1, 127, 128, 16383, 16384):
+        fields = attributes if size == 0 else {**attributes, "boundary": "x" * size}
+        span = ReadableSpan(
+            name=name, context=context, attributes=fields, links=links, start_time=2**63, end_time=2**63
+        )
+        assert span_bytes(span) >= encode_spans([span]).ByteSize(), (name, size)
 
 
 @pytest.mark.unit
@@ -700,7 +718,7 @@ def test_the_traces_of_long_prompts_are_exported_in_several_requests() -> None:
     assert max(exporter.request_bytes) <= MAX_EXPORT_REQUEST_BYTES
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -> None:
     pytest.importorskip("opentelemetry.sdk")
     from reef.observability import open_telemetry
@@ -709,9 +727,11 @@ def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -
     chunks = [f'data: {{"choices":[{{"delta":{{"content":"t{index}"}}}}],"usage":null}}\n\n' for index in range(500)]
     chunks.append('data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":17}}\n\n')
     chunks.append("data: [DONE]\n\n")
-    usage = open_telemetry.stream_token_usage("".join(chunks))
-    assert usage == {"input_tokens": 42, "output_tokens": 17}
-    assert len(read) <= 2
+    for count in (0, 1, 10, 100, 500):
+        before = len(read)
+        usage = open_telemetry.stream_token_usage("".join(chunks[:count] + chunks[-2:]))
+        assert usage == {"input_tokens": 42, "output_tokens": 17}
+        assert len(read) - before <= 2, count
 
 
 @pytest.mark.unit

@@ -233,37 +233,34 @@ def test_importance_sampling_loss_plus_its_declared_weight_centers_its_own_score
     )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_declared_weights_evaluate_elementwise() -> None:
-    ratios = torch.tensor([0.4, 0.5, 1.0, 2.0, 2.5], dtype=torch.float64)
-    assert importance_weight(ratios, PolicyGradientWeight("none")).tolist() == [1.0] * 5
-    assert importance_weight(ratios, PolicyGradientWeight("truncated", upper=2.0)).tolist() == [
-        0.4,
-        0.5,
-        1.0,
-        2.0,
-        2.0,
-    ]
-    # Masked bounds are strict, as SAO's trust region is.
-    masked = PolicyGradientWeight("masked", lower=0.5, upper=2.0)
-    assert importance_weight(ratios, masked).tolist() == [0.0, 0.0, 1.0, 0.0, 0.0]
+    ratios = torch.arange(0, 3.0, 0.1, dtype=torch.float64)
+    assert importance_weight(ratios, PolicyGradientWeight("none")).tolist() == [1.0] * len(ratios)
+    for cap in (0.5, 1.0, 2.0):
+        truncated = PolicyGradientWeight("truncated", upper=cap)
+        assert importance_weight(ratios, truncated).tolist() == [min(r, cap) for r in ratios.tolist()]
+        # The trust interval excludes both endpoints.
+        masked = PolicyGradientWeight("masked", lower=cap / 2, upper=cap)
+        assert importance_weight(ratios, masked).tolist() == [r if cap / 2 < r < cap else 0.0 for r in ratios.tolist()]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_nearly_empty_tails_are_clipped_and_counted() -> None:
+    tails = torch.logspace(-8, -14, steps=7, dtype=torch.float64)
     trainer_logits = torch.tensor([[8.0, 7.0, -30.0, -30.0]], dtype=torch.float64)
-    trainer_log_probs = torch.log_softmax(trainer_logits, dim=-1)
-    sampler_log_probs = torch.log(torch.tensor([[0.6, 0.4 - 1e-12, 5e-13, 5e-13]], dtype=torch.float64))
+    trainer_log_probs = torch.log_softmax(trainer_logits, dim=-1).expand(len(tails), -1)
+    sampler_log_probs = torch.stack((torch.full_like(tails, 0.6), 0.4 - tails), dim=-1).log()
 
     result = centering_term(
         trainer_log_probs[:, :2].requires_grad_(True),
-        sampler_log_probs[:, :2],
-        torch.ones(1, dtype=torch.float64),
+        sampler_log_probs,
+        torch.ones_like(tails),
         PolicyGradientWeight("truncated", upper=2.0),
         MIN_TAIL_MASS,
     )
 
-    assert result.tail_clipped.tolist() == [1.0]
+    assert result.tail_clipped.tolist() == [1.0] * len(tails)
     assert torch.isfinite(result.term).all()
     assert torch.isfinite(result.tail_ratio).all()
 

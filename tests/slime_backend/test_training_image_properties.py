@@ -37,6 +37,9 @@ def test_single_rank_packed_indices_are_identity_for_even_and_odd_sequences(patc
         list(accumulate(lengths, initial=0)), cp_size=1, cp_rank=0, device=torch.device("cpu")
     )
     assert indices.tolist() == list(range(sum(lengths)))
+    # The packed stream is independent of the partition into sequences on one rank.
+    merged = utils.get_packed_cp_local_indices([0, sum(lengths)], cp_size=1, cp_rank=0, device=torch.device("cpu"))
+    assert torch.equal(indices, merged)
 
 
 # Fixes: 41898a9fa, 3d77a9ad8

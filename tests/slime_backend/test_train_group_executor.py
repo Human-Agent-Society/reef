@@ -144,13 +144,18 @@ def test_custom_executor_starts_the_workers_once_and_reads_their_parallel_layout
     assert len(group.args.launches) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_async_train_preserves_rank_critic_values_and_dispatches_all_before_waiting(make_group) -> None:
     group = make_group(train_barrier=Barrier(2))
     group.create()
     batch = object()
     critic_values = [{}, {"values": [0.25, 0.5]}]
 
+    # An invalid dispatch must leave every worker free for a barrier-synchronized retry.
+    for width in (0, 1, 3, 4):
+        with pytest.raises(ValueError, match="one entry per training worker"):
+            group.async_train(6, batch, external_data=[{} for _ in range(width)])
+        assert all(not worker.train_calls for worker in group.executor.workers)
     pending = group.async_train(6, batch, external_data=critic_values)
     assert len(pending) == 2
     assert all(isinstance(value, ExecutorFuture) for value in pending)
@@ -161,23 +166,12 @@ def test_async_train_preserves_rank_critic_values_and_dispatches_all_before_wait
     for rank, worker in enumerate(group.executor.workers):
         assert worker.train_calls == [(6, batch, critic_values[rank])]
         assert worker.train_calls[0][2] is critic_values[rank]
-
-
-@pytest.mark.unit
-def test_invalid_critic_rank_count_is_rejected_before_any_worker_is_called(make_group) -> None:
-    group = make_group()
-    group.create()
-
-    with pytest.raises(ValueError, match="one entry per training worker"):
-        group.async_train(6, "batch", external_data=[{}])
-
-    assert all(not worker.train_calls for worker in group.executor.workers)
     broadcast = {"values": [0.75]}
-    resolve(group.async_train(6, "batch", external_data=broadcast))
-    assert all(worker.train_calls[0][2] is broadcast for worker in group.executor.workers)
+    resolve(group.async_train(7, batch, external_data=broadcast))
+    assert all(worker.train_calls[1][2] is broadcast for worker in group.executor.workers)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_save_leaves_the_checkpoint_load_arguments_as_they_are(make_group) -> None:
     group = make_group(fail_save_rank=1)
     group.create()
@@ -200,6 +194,16 @@ def test_a_save_leaves_the_checkpoint_load_arguments_as_they_are(make_group) -> 
         group.args.no_load_rng,
     ) == before
     assert all(worker.save_calls == [(6, True)] for worker in group.executor.workers)
+    group.args.fail_save_rank = None
+    assert group.save_model(6, force_sync=True) == [0, 1]
+    assert all(worker.save_calls == [(6, True)] * 2 for worker in group.executor.workers)
+    assert (
+        group.args.load,
+        group.args.ckpt_step,
+        group.args.finetune,
+        group.args.no_load_optim,
+        group.args.no_load_rng,
+    ) == before
 
 
 @pytest.mark.unit
@@ -429,10 +433,12 @@ def test_create_train_groups_resolves_default_scheduler_override_after_role_over
                 group.release()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
+@pytest.mark.parametrize("optimizer", [False, True])
 def test_create_train_groups_does_not_leak_actor_default_override_into_critic_without_optimizer_state(
     make_group,
     tmp_path,
+    optimizer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from reef.storage.durable_files import write_json
@@ -450,7 +456,7 @@ def test_create_train_groups_does_not_leak_actor_default_override_into_critic_wi
             "rollout_id": 3,
             "bytes": 1,
             "reward": None,
-            "has_optimizer_state": False,
+            "has_optimizer_state": optimizer,
         },
     )
     args = make_group(
@@ -496,8 +502,9 @@ def test_create_train_groups_does_not_leak_actor_default_override_into_critic_wi
     try:
         assert critic_group is not None
         assert actor_group.args.override_opt_param_scheduler is True
-        assert critic_group.args.override_opt_param_scheduler is False
-        assert critic_group.args.no_load_optim is True
+        assert critic_group.args.override_opt_param_scheduler is optimizer
+        assert critic_group.args.no_load_optim is not optimizer
+        assert actor_group.args.no_load_optim is False
         assert args.override_opt_param_scheduler is False
     finally:
         for group in (critic_group, actor_group):

@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -313,10 +313,11 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
     assert EVALUATIONS_CONTRACT.work_kind(TASK_TEMPLATE_KIND) is TASK_TEMPLATE_KIND_CONTRACT
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("change", "message"),
     [
+        ({}, "scenario must be a non-empty string"),
         ({"scenario": None}, "scenario must be a non-empty string"),
         ({"task_index": -1}, "task_index must be an integer from 0"),
         ({"agent": None}, "exactly one of agent and tree"),
@@ -337,9 +338,23 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
         ({"task_digest": "abc"}, "task_digest must be a files digest"),
     ],
 )
-def test_a_payload_that_is_not_a_rollout_raises_message_error(change, message):
+def test_an_invalid_rollout_exhausts_the_worker_retry_budget_without_reaching_the_endpoint(change, message):
+    value = rollout()
+    payload = {**value.to_json(), **change}
+    if not change:
+        del payload["scenario"]
     with pytest.raises(MessageError, match=re.escape(message)):
-        EvaluationRollout.from_json({**rollout().to_json(), **change})
+        EvaluationRollout.from_json(payload)
+
+    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, payload))
+    worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
+    for attempt, state in enumerate(("queued", "failed"), start=1):
+        assert worker.run_once()
+        item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+        assert item.state == state and message in item.error, (attempt, item)
+        assert item.result is None and item.payload == payload
+    assert not worker.run_once()
 
 
 @pytest.mark.unit
@@ -356,24 +371,13 @@ def test_a_missing_key_of_a_rollout_or_a_bad_result_raises_message_error_and_not
         TaskTemplateResult.from_json({PREPARED_IMAGES_RESULT: [PREPARED_ENTRY, PREPARED_ENTRY]})
 
 
-@pytest.mark.unit
-def test_a_malformed_rollout_payload_is_retried_until_its_attempts_run_out():
-    # The workers fail no error for good by its type (``permanent_errors``), and a bad payload is no exception.
-    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
-    payload = {key: value for key, value in rollout().to_json().items() if key != "scenario"}
-    queue.append(NewWork(EVALUATIONS_QUEUE, rollout().item_id(), "s", EVALUATION_ROLLOUT_KIND, payload))
-    worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
-    assert worker.run_once() is True
-    item = queue.read(EVALUATIONS_QUEUE, rollout().item_id())
-    assert item.state == "queued" and "scenario must be a non-empty string" in item.error
-    assert worker.run_once() is True
-    assert queue.read(EVALUATIONS_QUEUE, rollout().item_id()).state == "failed"
-
-
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_id_of_a_rollout_or_template_item_names_its_evaluation_task_and_repeat():
-    assert item_position(rollout_item_id("e:1", 3, 4)) == ("e:1", 3, 4)
-    assert item_position(template_item_id("e:1", 3)) == ("e:1", 3, 0)
+    for evaluation_id in ("e:1", "e", "α:2:3"):
+        for task in (0, 3, 99999, 100000):
+            assert item_position(template_item_id(evaluation_id, task)) == (evaluation_id, task, 0)
+            for repeat in (0, 4, 100000):
+                assert item_position(rollout_item_id(evaluation_id, task, repeat)) == (evaluation_id, task, repeat)
     with pytest.raises(ValueError, match="not the ID of an item of the evaluations queue"):
         item_position("serve_artifact:e1:00003")
 
@@ -551,33 +555,44 @@ def test_the_cutoff_of_the_rollouts_does_not_wait_for_the_stop_of_the_template_w
     assert (template_item.state, template_item.stopped_attempt_count) == ("queued", 1)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("on_stop", "finish_timeout_s", "message"),
-    [
-        ("drain", None, "on_stop must be one of requeue, finish, not 'drain'"),
-        ("requeue", 60.0, "finish_timeout_s needs on_stop: finish"),
-        ("finish", 0.0, "finish_timeout_s is a number of seconds above 0"),
-        ("finish", math.inf, "finish_timeout_s is a number of seconds above 0"),
-        # Longer than a timer can wait, and an int too large for a float.
-        ("finish", math.nextafter(threading.TIMEOUT_MAX, math.inf), "at most"),
-        ("finish", 10**400, "at most"),
-    ],
-)
-def test_a_worker_refuses_an_unknown_stop_and_a_timeout_that_it_cannot_keep(on_stop, finish_timeout_s, message):
-    with pytest.raises(ValueError, match=message):
+@pytest.mark.integration
+def test_worker_shutdown_policy_and_timer_limits_agree_for_every_stop_mode():
+    invalid = (-1, 0.0, True, "1", math.nan, math.inf, math.nextafter(threading.TIMEOUT_MAX, math.inf), 10**400)
+    valid = (math.nextafter(0.0, 1.0), 1, 60.0, threading.TIMEOUT_MAX)
+    with closing(memory_coordination()) as coordination:
+
+        def build(mode, seconds):
+            return ServedWorker(
+                coordination.work_queue, UnreachableEndpoints(), worker_id="w", on_stop=mode, finish_timeout_s=seconds
+            )
+
+        for seconds in (None, *valid, *invalid):
+            with pytest.raises(ValueError, match="on_stop must be one of requeue, finish, not 'drain'"):
+                build("drain", seconds)
+        for seconds in (*valid, *invalid):
+            with pytest.raises(ValueError, match="finish_timeout_s needs on_stop: finish"):
+                build("requeue", seconds)
+        for seconds in invalid:
+            with pytest.raises(ValueError, match="finish_timeout_s is a number of seconds above 0 and at most"):
+                build("finish", seconds)
+        build("requeue", None)
+        for seconds in (None, *valid):
+            build("finish", seconds)
+
+
+@pytest.mark.property
+def test_the_longest_finish_timeout_is_a_wait_that_the_timer_can_keep():
+    for seconds in (math.nextafter(0.0, 1.0), 1, threading.TIMEOUT_MAX):
+        check_finish_timeout("finish", seconds)
+        with pytest.raises(ValueError, match="needs on_stop"):
+            check_finish_timeout("requeue", seconds)
         ServedWorker(
             memory_coordination().work_queue,
             UnreachableEndpoints(),
             worker_id="w",
-            on_stop=on_stop,
-            finish_timeout_s=finish_timeout_s,
+            on_stop="finish",
+            finish_timeout_s=seconds,
         )
-
-
-@pytest.mark.unit
-def test_the_longest_finish_timeout_is_a_wait_that_the_timer_can_keep():
-    check_finish_timeout("finish", threading.TIMEOUT_MAX)
 
 
 @pytest.mark.unit
@@ -626,15 +641,18 @@ def test_tree_harness_agent_timeout_env_caps_agent_and_sandbox_timeouts(tmp_path
     assert cast(Mapping[str, object], subsecond_agent["kwargs"])["timeout_s"] == 1.0
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("raw", ["", " ", "0", "-5", "abc", "nan", "inf", "-inf"])
-def test_tree_harness_refuses_invalid_agent_timeout_env(raw: str) -> None:
-    """``agent_timeout_seconds`` and ``TreeHarness`` reject non-positive, non-finite, or non-numeric values of
-    ``REEF_AGENT_TIMEOUT_SECONDS``."""
-    with pytest.raises(ValueError, match=AGENT_TIMEOUT_ENV):
-        agent_timeout_seconds({AGENT_TIMEOUT_ENV: raw})
-    with pytest.raises(ValueError, match=AGENT_TIMEOUT_ENV):
-        TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_ENV: raw})
+@pytest.mark.property
+def test_agent_and_harness_agree_on_invalid_timeout_settings() -> None:
+    for key, parse in (
+        (AGENT_TIMEOUT_ENV, agent_timeout_seconds),
+        (AGENT_TIMEOUT_MULTIPLIER_ENV, agent_timeout_multiplier),
+    ):
+        for raw in ("", " ", "0", "-5", "-2", "abc", "nan", "inf", "-inf", "1e999"):
+            env = {key: raw}
+            with pytest.raises(ValueError, match=key):
+                parse(env)
+            with pytest.raises(ValueError, match=key):
+                TreeHarness("opencode", "openai-chat", {}, env=env)
 
 
 @pytest.mark.unit
@@ -678,17 +696,6 @@ def test_tree_harness_agent_timeout_multiplier_scales_task_timeout(tmp_path: Pat
         "opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "2.5", AGENT_TIMEOUT_ENV: "7200"}
     )
     assert loose_cap.agent(tmp_path / "loose", task_directory=task)["override_timeout_sec"] == 3000.0
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("raw", ["", " ", "0", "-2", "abc", "nan", "inf"])
-def test_tree_harness_refuses_invalid_agent_timeout_multiplier(raw: str) -> None:
-    """``agent_timeout_multiplier`` and ``TreeHarness`` reject a ``REEF_AGENT_TIMEOUT_MULTIPLIER`` that is not a
-    positive finite number."""
-    with pytest.raises(ValueError, match=AGENT_TIMEOUT_MULTIPLIER_ENV):
-        agent_timeout_multiplier({AGENT_TIMEOUT_MULTIPLIER_ENV: raw})
-    with pytest.raises(ValueError, match=AGENT_TIMEOUT_MULTIPLIER_ENV):
-        TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: raw})
 
 
 @pytest.mark.unit

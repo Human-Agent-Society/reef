@@ -14,7 +14,7 @@ SCRIPT = Path(__file__).resolve().parents[3] / "recipes/opd/recipe/src/run.py"
 
 
 # Fixes: 0a467b0f0
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=25, deadline=None)
 @given(st.lists(st.integers(-1, 5), min_size=1, max_size=20), st.integers(0, 4), st.integers(1, 5))
 def test_stale_reports_do_not_fill_the_next_job(ages, lag, count):
@@ -42,9 +42,13 @@ def test_stale_reports_do_not_fill_the_next_job(ages, lag, count):
         reef.resume_when.assert_called_once_with(
             new_records=count - len(wanted), after_sequence=len(ages), request_type="report"
         )
+        assert state["training"] is None
         assert state["through"] == 0
     else:
         reef.train.assert_called_once()
+        assert reef.train.call_args.kwargs["objective"] == "opd"
+        assert reef.train.call_args.kwargs["key"] == state["training"] == "round-5-job"
+        assert reef.train.call_args.kwargs["sets"] == [reef.register_set.return_value]
         assert [sample["agent_record_id"] for sample in reef.register_set.call_args.args[0]] == [
             f"r{i}" for i in wanted
         ]

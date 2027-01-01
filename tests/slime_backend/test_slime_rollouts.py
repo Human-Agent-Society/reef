@@ -20,6 +20,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from enum import Enum
+from itertools import pairwise, product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -50,6 +51,7 @@ from reef.train.slime_backend.rollout_state import (
     TaskJobSource,
     TaskPrompts,
     TaskRolloutResult,
+    append_rollout_row,
     apply_fields,
     check_rollout_can_train,
     check_rollout_failure_rate,
@@ -376,35 +378,6 @@ def test_a_rollout_that_raises_stops_only_itself(tmp_path, sessions) -> None:
     assert fields.remove_sample and "the Modal client failed" in fields.error
 
 
-@pytest.mark.unit
-def test_read_task_rollout_results_since_reads_only_appended_lines(tmp_path) -> None:
-    from reef.train.slime_backend.rollout_state import TASK_ROLLOUTS_FILE
-
-    results, offset = read_task_rollout_results_since(tmp_path, 0)
-    assert results == () and offset == 0
-
-    path = tmp_path / TASK_ROLLOUTS_FILE
-    first = TaskRolloutResult("t", "task-0", 0, 1.0, True, "")
-    second = TaskRolloutResult("t", "task-1", 0, 0.0, False, "boom")
-    third = TaskRolloutResult("t", "task-2", 1, 0.5, True, "")
-    path.write_text(
-        json.dumps(first.__dict__) + "\n" + json.dumps(second.__dict__) + "\n",
-        encoding="utf-8",
-    )
-    batch_one, offset = read_task_rollout_results_since(tmp_path, offset)
-    assert batch_one == (first, second)
-
-    empty, offset_again = read_task_rollout_results_since(tmp_path, offset)
-    assert empty == () and offset_again == offset
-
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(third.__dict__) + "\n")
-    batch_two, offset_end = read_task_rollout_results_since(tmp_path, offset)
-    assert batch_two == (third,)
-    assert offset_end == path.stat().st_size
-    assert batch_one + batch_two == read_task_rollout_results(tmp_path)
-
-
 class ForkLab(AgentLab):
     """The second call's prompt rewrites the first prompt, so the calls are no one linear rollout."""
 
@@ -635,9 +608,11 @@ class HangingLab(AgentLab):
         return RolloutRow(rewards={"reward": 1.0})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp_path, sessions) -> None:
     source = source_of(tmp_path)
+    assert generate_task_rollout.abort_mode == "request"
+    assert GENERATE_FUNCTION_PATH.rpartition(".") == (slime_rollouts.__name__, ".", "generate_task_rollout")
     lab = HangingLab()
     session = sessions(source, lab)
     ((name, path),) = source.tasks
@@ -657,12 +632,6 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
     assert lab.cleaned.is_set()
     # An aborted rollout is no result: Slime drops its group.
     assert read_task_rollout_results(Path(source.job_directory)) == ()
-
-
-@pytest.mark.unit
-def test_slime_cancels_this_generate_function_on_abort() -> None:
-    assert generate_task_rollout.abort_mode == "request"
-    assert GENERATE_FUNCTION_PATH.rpartition(".") == (slime_rollouts.__name__, ".", "generate_task_rollout")
 
 
 @pytest.mark.unit
@@ -799,16 +768,19 @@ class Args(SimpleNamespace):
         super().__init__(**{**values, **overrides})
 
 
-@pytest.mark.unit
-def test_the_options_of_a_task_job_that_work_pass() -> None:
-    check_task_job_options(Args())
+@pytest.mark.property
+def test_only_a_normalized_group_baseline_needs_multiple_samples_per_task() -> None:
     check_task_job_options(Args(over_sampling_batch_size=None, data_source_path=None))
-    # Without a group baseline, one rollout per task can train.
-    check_task_job_options(Args(n_samples_per_prompt=1, advantage_estimator="ppo"))
-    check_task_job_options(Args(n_samples_per_prompt=1, rewards_normalization=False))
+    for estimator, normalize, size in product(("grpo", "ppo"), (False, True), (1, 2, 3)):
+        args = Args(n_samples_per_prompt=size, advantage_estimator=estimator, rewards_normalization=normalize)
+        if estimator == "grpo" and normalize and size == 1:
+            with pytest.raises(ValueError, match="--n-samples-per-prompt of at least 2"):
+                check_task_job_options(args)
+        else:
+            check_task_job_options(args)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -823,29 +795,35 @@ def test_the_options_of_a_task_job_that_work_pass() -> None:
         ({"dynamic_sampling_filter_path": "my.filter"}, "--dynamic-sampling-filter-path"),
         ({"rollout_top_p": 0.9}, "--rollout-top-p"),
         ({"use_rollout_routing_replay": True}, "--use-rollout-routing-replay"),
-        ({"n_samples_per_prompt": 1}, "--n-samples-per-prompt of at least 2"),
     ],
 )
 def test_an_option_that_cannot_work_is_refused(overrides: dict[str, Any], message: str) -> None:
-    with pytest.raises(ValueError, match=message):
-        check_task_job_options(Args(**overrides))
+    # One bad option blocks both a normal group and a single-sample run without group normalization.
+    for base in (Args(), Args(n_samples_per_prompt=1, rewards_normalization=False)):
+        check_task_job_options(base)
+        with pytest.raises(ValueError, match=message):
+            check_task_job_options(Args(**{**vars(base), **overrides}))
 
 
 def result(group_index: int, *, assembled: bool = True) -> TaskRolloutResult:
     return TaskRolloutResult("t", "add", group_index, 1.0, assembled, "" if assembled else "failed")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_rollout_trains_only_when_a_group_has_enough_samples() -> None:
-    check_rollout_can_train([result(0), result(0), result(1, assembled=False)], group_size=2)
-    check_rollout_can_train([result(0)], group_size=1)
-    for results in ([result(0), result(1)], [result(0, assembled=False)], []):
-        with pytest.raises(RuntimeError, match="no prompt group has 2 samples"):
-            check_rollout_can_train(results, group_size=2)
+    # Enumerate every combination of successes in two groups, including the empty rollout.
+    for left, right, required in product(range(4), range(4), (1, 2, 3)):
+        rows = [result(i) for i, n in enumerate((left, right)) for _ in range(n)]
+        for batch in (rows, [result(0, assembled=False), *reversed(rows), result(1, assembled=False)]):
+            if left >= required or right >= required:
+                check_rollout_can_train(batch, group_size=required)
+            else:
+                with pytest.raises(RuntimeError, match=f"no prompt group has {required} samples"):
+                    check_rollout_can_train(batch, group_size=required)
 
 
-@pytest.mark.unit
-def test_the_jobs_metrics_report_each_tasks_rewards_and_the_removed_rollouts() -> None:
+@pytest.mark.integration
+def test_the_failure_limit_counts_unscored_rollouts_and_preserves_non_training_metrics() -> None:
     results = [
         TaskRolloutResult("t", "add", 0, 1.0, True, ""),
         TaskRolloutResult("t", "add", 0, 0.5, False, "no assembly"),
@@ -864,35 +842,68 @@ def test_the_jobs_metrics_report_each_tasks_rewards_and_the_removed_rollouts() -
         "scored_share": 2 / 6,
     }
     assert list(metrics["failed_by_cause"]) == ["harness_error", "provider_credit", "verifier_failed"]
+    # A scored but unassembled rollout reports a reward even when the job stops before training.
+    tasks = ["add", "sort"]
+    check_rollout_failure_rate(results, max_failed_fraction=None, task_names=tasks)
+    check_rollout_failure_rate(results, max_failed_fraction=4 / 6, task_names=tasks)
+    with pytest.raises(TooManyRolloutsFailedError, match="4 of 6") as caught:
+        check_rollout_failure_rate(results, max_failed_fraction=math.nextafter(4 / 6, 0), task_names=tasks)
+    assert caught.value.metrics == {key: value for key, value in metrics.items() if key != "rollout_samples"}
+    assert not (caught.value.metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
+
+    check_rollout_failure_rate([], max_failed_fraction=0.1, task_names=tasks)
     # A job whose rollouts did not end has no share and no causes.
     empty = task_job_metrics(["add"], [])
     assert empty["scored_share"] is None and empty["failed_by_cause"] == {}
 
 
-@pytest.mark.unit
-def test_the_rollout_reader_skips_only_a_last_row_without_its_newline(tmp_path: Path) -> None:
-    """A driver that ended during a write leaves such a row. Any other row must be a rollout."""
-    row = {"token": "t", "task": "add", "group_index": 0, "reward": 1.0, "assembled": True, "error": ""}
+@pytest.mark.integration
+def test_a_partial_rollout_row_can_be_resumed_or_repaired_at_every_byte_boundary(tmp_path: Path) -> None:
+    assert read_task_rollout_results_since(tmp_path, 0) == ((), 0)
     path = tmp_path / TASK_ROLLOUTS_FILE
-    path.write_text(json.dumps(row) + '\n{"token": "t", "ta')
-    (result,) = read_task_rollout_results(tmp_path)
-    assert result.task == "add"
+    first = TaskRolloutResult("t", "task-0", 0, 1.0, True, "")
+    second = TaskRolloutResult("t", "task-1", 0, 0.0, False, "échec")
+    third = TaskRolloutResult("t", "task-2", 1, 0.5, True, "")
+
+    def row(result: TaskRolloutResult) -> bytes:
+        return (json.dumps(dataclasses.asdict(result), ensure_ascii=False) + "\n").encode()
+
+    # The driver can stop even inside a multibyte character. Only a newline commits the row.
+    prefix, tail = row(first), row(second)
+    for cut in range(len(tail)):
+        path.write_bytes(prefix + tail[:cut])
+        assert read_task_rollout_results(tmp_path) == (first,)
+        assert read_task_rollout_results_since(tmp_path, len(prefix)) == ((), len(prefix))
+        with path.open("ab") as writer:
+            writer.write(tail[cut:])
+        batch, offset = read_task_rollout_results_since(tmp_path, len(prefix))
+        assert batch == (second,) and offset == path.stat().st_size
+
+        # If the writer died, repair must discard precisely the unfinished bytes.
+        path.write_bytes(prefix + tail[:cut])
+        remove_unfinished_rollout_row(tmp_path)
+        assert path.read_bytes() == prefix
+
+    path.write_bytes(prefix + tail)
+    results, offset = read_task_rollout_results_since(tmp_path, 0)
+    assert results == (first, second) and offset == path.stat().st_size
+    os.utime(path, ns=(1, 1))
+    remove_unfinished_rollout_row(tmp_path)
+    assert path.stat().st_mtime_ns == 1
+    with path.open("ab") as writer:
+        writer.write(row(third))
+    assert read_task_rollout_results_since(tmp_path, offset) == ((third,), path.stat().st_size)
+    assert read_task_rollout_results(tmp_path) == (first, second, third)
+
+
+@pytest.mark.integration
+def test_repair_and_reading_never_hide_a_damaged_complete_row(tmp_path: Path) -> None:
+    path = tmp_path / TASK_ROLLOUTS_FILE
     for damaged in ('{"token": "t", "ta\n', "null\n"):
-        path.write_text(json.dumps(row) + "\n" + damaged)
+        path.write_text(damaged)
+        remove_unfinished_rollout_row(tmp_path)
         with pytest.raises(ValueError):
             read_task_rollout_results(tmp_path)
-
-
-@pytest.mark.unit
-def test_the_repair_does_not_write_a_file_whose_last_row_is_complete(tmp_path: Path) -> None:
-    """The session of an earlier Reef appends without the lock, so a truncation could remove its new row."""
-    path = tmp_path / TASK_ROLLOUTS_FILE
-    path.write_text('{"task": "a"}\n', encoding="utf-8")
-    os.utime(path, ns=(1, 1))
-
-    remove_unfinished_rollout_row(tmp_path)
-
-    assert path.stat().st_mtime_ns == 1
 
 
 def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(tmp_path: Path) -> None:
@@ -942,30 +953,7 @@ def test_read_task_rollout_results_accepts_lines_without_cause(tmp_path: Path) -
             read_task_rollout_results(tmp_path)
 
 
-@pytest.mark.unit
-def test_check_rollout_failure_rate_raises_with_non_training_metrics() -> None:
-    results = [
-        TaskRolloutResult("t", "add", 0, 1.0, True, ""),
-        TaskRolloutResult("t", "add", 0, None, False, "no credit", "provider_credit"),
-        TaskRolloutResult("t", "sort", 1, None, False, "verifier timeout", "verifier_failed"),
-    ]
-    check_rollout_failure_rate(results, max_failed_fraction=None, task_names=["add", "sort"])
-    check_rollout_failure_rate([], max_failed_fraction=0.1, task_names=["add", "sort"])
-    check_rollout_failure_rate(results, max_failed_fraction=2 / 3, task_names=["add", "sort"])
-    with pytest.raises(TooManyRolloutsFailedError, match="2 of 3") as caught:
-        check_rollout_failure_rate(results, max_failed_fraction=0.5, task_names=["add", "sort"])
-    metrics = caught.value.metrics
-    assert metrics == {
-        "rollout_rewards": {"add": [1.0], "sort": []},
-        "removed_rollouts": 2,
-        "failed_rollouts": 2,
-        "failed_by_cause": {"provider_credit": 1, "verifier_failed": 1},
-        "scored_share": 1 / 3,
-    }
-    assert not (metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("result_fields", "message"),
     [
@@ -976,9 +964,19 @@ def test_check_rollout_failure_rate_raises_with_non_training_metrics() -> None:
         (("t", "add", 0, None, False, "boom", "unknown_cause"), "cause must be one of"),
     ],
 )
-def test_a_result_that_contradicts_itself_is_refused(result_fields: tuple[Any, ...], message: str) -> None:
+def test_a_result_that_contradicts_itself_is_refused(tmp_path, result_fields: tuple[Any, ...], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         TaskRolloutResult(*result_fields)
+    row = dict(
+        zip(("token", "task", "group_index", "reward", "assembled", "error", "cause"), result_fields, strict=False)
+    )
+    append_rollout_row(tmp_path, row)
+    if row.get("cause") == "unknown_cause":
+        # A later worker can write an unknown cause, but its result counts as a failure on this driver.
+        assert read_task_rollout_results(tmp_path) == (TaskRolloutResult(*result_fields[:-1], OTHER_FAILURE_CAUSE),)
+    else:
+        with pytest.raises(ValueError, match=message):
+            read_task_rollout_results(tmp_path)
 
 
 @pytest.mark.unit
@@ -1101,7 +1099,7 @@ def test_training_rollout_failure_cause_ignores_unreadable_or_malformed_result_j
     assert training_rollout_failure_cause(rollout("trial crashed")) == OTHER_FAILURE_CAUSE
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -1125,8 +1123,13 @@ def test_sample_fields_that_slime_could_not_train_are_refused(overrides: dict[st
         "status": "completed",
         "remove_sample": False,
     }
+    sample = FakeSample()
     with pytest.raises(ValueError, match=message):
-        SampleFields(**{**fields, **overrides})
+        apply_fields(sample, SampleFields(**{**fields, **overrides}))
+    assert sample.status is FakeSample.Status.PENDING
+    apply_fields(sample, SampleFields(**fields))
+    assert sample.status is FakeSample.Status.COMPLETED
+    assert sample.response_length == len(sample.loss_mask) == len(sample.rollout_log_probs) == 2
 
 
 @pytest.mark.unit
@@ -1164,7 +1167,7 @@ def test_a_job_record_with_the_step_deadline_of_an_earlier_reef_reads_back(tmp_p
     assert ("does not apply harbor.step_deadline_seconds" in caplog.text) == (deadline is not None)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_task_prompts_shuffle_by_seed_and_epoch_only() -> None:
     prompts = TaskPrompts(list("abcdefgh"), seed=7)
     assert prompts.samples == list("abcdefgh") and len(prompts) == 8
@@ -1176,15 +1179,24 @@ def test_task_prompts_shuffle_by_seed_and_epoch_only() -> None:
     # A resumed job shuffles to its epoch directly and sees the same order.
     assert other.samples == third and prompts.samples != third
     assert sorted(third) == list("abcdefgh")
+    for epoch in range(8):
+        prompts.shuffle(epoch)
+        resumed = TaskPrompts(list("abcdefgh"), seed=7)
+        resumed.shuffle(epoch)
+        assert prompts.samples == resumed.samples
+        assert sorted(prompts.samples) == list("abcdefgh")
     with pytest.raises(ValueError, match="at least one prompt"):
         TaskPrompts([], seed=7)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_partial_rollout_record_and_cursor_state_round_trip_and_validation() -> None:
-    record = PartialRolloutRecord(prompt_id="e0-c1", dataset_cursor=1, epoch=0, attempt=2, completed_turns=3)
-    restored_record = PartialRolloutRecord.from_record(json.loads(json.dumps(record.to_record())))
-    assert restored_record == record
+    for epoch, cursor, turns in product(range(3), range(3), (0, 1, 3)):
+        record = PartialRolloutRecord(
+            prompt_id=f"e{epoch}-c{cursor}", dataset_cursor=cursor, epoch=epoch, attempt=2, completed_turns=turns
+        )
+        restored_record = PartialRolloutRecord.from_record(json.loads(json.dumps(record.to_record())))
+        assert restored_record == record
 
     for bad_kwargs in (
         {"prompt_id": "  ", "dataset_cursor": 0, "epoch": 0},
@@ -1377,11 +1389,16 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
         session.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("limit", ["4", 0, -1, True])
 def test_a_trial_rejects_an_invalid_response_token_limit(limit) -> None:
+    chat = Chat((200, GENERATED))
     with pytest.raises(ValueError, match="max_new_tokens must be a positive integer or None"):
-        TrialEngineChat(Chat((200, GENERATED)), {"max_new_tokens": limit})
+        TrialEngineChat(chat, {"max_new_tokens": limit})
+    assert chat.bodies == []
+    trial = TrialEngineChat(chat, {"max_new_tokens": 1})
+    assert trial.answer("/v1/chat/completions", {"messages": CHAT["messages"]})[0] == 200
+    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == 1
 
 
 def test_the_engine_chat_renders_the_ids_of_one_full_encode_and_encodes_only_new_text(tmp_path) -> None:
@@ -1494,108 +1511,74 @@ class EndTokenChat(Chat):
         return 200, {"text": text, "meta_info": {"output_token_logprobs": log_probs, "finish_reason": "stop"}}
 
 
-@pytest.mark.unit
-def test_the_next_prompt_repeats_a_reply_with_one_end_of_turn_token() -> None:
-    # Slime's own sampling options of a rollout.
+@pytest.mark.integration
+def test_the_next_prompt_repeats_a_reply_with_one_end_of_turn_token():
     chat = EndTokenChat((200, None))
-    trial = TrialEngineChat(chat, {"skip_special_tokens": False, "no_stop_trim": True})
-    messages = [{"role": "user", "content": "hi"}]
-    _, first = trial.answer("/v1/chat/completions", {"messages": messages})
-    reply = first["choices"][0]["message"]
-    assert reply == {"role": "assistant", "content": "ok"}
-    trial.answer("/v1/chat/completions", {"messages": [*messages, reply, {"role": "user", "content": "go"}]})
-    trained = first["training"]["tokens"]
-    assert trained[-3:] == [ord("o"), ord("k"), 9]
-    assert chat.bodies[1]["input_ids"] == [*trained, ord("g"), ord("o"), 9]
-
-
-@pytest.mark.unit
-def test_a_trial_keeps_the_stop_list_it_received() -> None:
-    chat = Chat((200, GENERATED))
     stops = ["end"]
-    trial = TrialEngineChat(chat, {"stop": stops})
-    stops.append("short")
-    assert trial.answer("/v1/chat/completions", CHAT)[0] == 200
-    assert chat.bodies[0]["sampling_params"]["stop"] == ["end"]
+    trial = TrialEngineChat(chat, {"skip_special_tokens": False, "no_stop_trim": True, "stop": stops})
+    messages = []
+    trained = []
+    for turn in ("hi", "go", "again", "last"):
+        stops.append(turn)
+        messages.append({"role": "user", "content": turn})
+        status, body = trial.answer("/v1/chat/completions", {"messages": messages})
+        assert status == 200
+        sent = chat.bodies[-1]
+        assert sent["sampling_params"]["stop"] == ["end"]
+        assert sent["input_ids"] == [*trained, *map(ord, turn), 9]
+        reply = body["choices"][0]["message"]
+        assert reply == {"role": "assistant", "content": "ok"}
+        messages.append(reply)
+        trained = body["training"]["tokens"]
+        assert trained == [*sent["input_ids"], ord("o"), ord("k"), 9]
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("messages", "options", "prompt_length"),
-    [
-        # 1 role token, 7 characters and the generation prompt's token: 9 tokens leave 1 of the 10.
-        ([{"role": "user", "content": "abcdefg"}], {}, 9),
-        ([{"role": "user", "content": "abcdefgh"}], {}, 10),
-        # A prefill continues the assistant's message, with no generation prompt after it.
-        ([{"role": "user", "content": "abcd"}, {"role": "assistant", "content": "efg"}], {}, 9),
-        # The template options count: an empty think block takes 2 tokens.
-        ([{"role": "user", "content": "abcdef"}], {"chat_template_kwargs": {"enable_thinking": False}}, 10),
-    ],
-)
-def test_the_rollout_context_bounds_the_rendered_prompt_and_its_reply(messages, options, prompt_length) -> None:
-    chat = CharacterChat("ok", max_context_tokens=10)
-    status, body = chat.answer("/v1/chat/completions", {"messages": messages, **options})
-    if prompt_length >= 10:
-        # The prompt fills the context: the engines never get it, and the agent reads an OpenAI context overflow.
-        assert chat.bodies == [] and status == 400
-        assert (body["error"]["type"], body["error"]["code"]) == ("invalid_request_error", "context_length_exceeded")
-        assert body["error"]["message"].startswith("context_length_exceeded: the prompt exceeds this model's maximum")
-        assert f"{prompt_length} prompt tokens fill the rollout context of 10 tokens" in body["error"]["message"]
-    else:
-        assert len(chat.bodies) == 1
-        sent = chat.bodies[0]
-        assert (len(sent["input_ids"]), sent["sampling_params"]["max_new_tokens"]) == (prompt_length, 1)
-        assert status == 200 and body["choices"][0]["finish_reason"] == "length"
-        assert body["usage"]["total_tokens"] == len(body["training"]["tokens"]) == 10
+@pytest.mark.property
+def test_the_rollout_context_bounds_the_rendered_prompt_and_its_reply():
+    for characters, prefill, thinking in product(range(1, 12), (True, False), (True, False)):
+        messages = [{"role": "user", "content": "a" * characters}]
+        if prefill:
+            messages.append({"role": "assistant", "content": "b"})
+        options = {"chat_template_kwargs": {"enable_thinking": thinking}}
+        # One token per role or character. A generation prompt adds an assistant role and
+        # optionally two empty-think tokens. An assistant prefill omits that prompt.
+        prompt_length = characters + 1 + (2 if prefill else (1 if thinking else 3))
+        chat = CharacterChat("ok", max_context_tokens=10)
+        status, body = chat.answer("/v1/chat/completions", {"messages": messages, **options})
+        if prompt_length >= 10:
+            assert chat.bodies == [] and status == 400
+            error = body["error"]
+            assert (error["type"], error["code"]) == ("invalid_request_error", "context_length_exceeded")
+            assert error["message"].startswith("context_length_exceeded: the prompt exceeds this model's maximum")
+            assert f"{prompt_length} prompt tokens fill the rollout context of 10 tokens" in error["message"]
+            continue
+        (sent,) = chat.bodies
+        room = 10 - prompt_length
+        assert (len(sent["input_ids"]), sent["sampling_params"]["max_new_tokens"]) == (prompt_length, room)
+        assert status == 200 and body["choices"][0]["finish_reason"] == ("length" if room < 2 else "stop")
+        assert body["usage"]["total_tokens"] == len(body["training"]["tokens"]) == prompt_length + min(room, 2)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("job_context", "engine_context", "expected"),
-    [
-        (None, None, None),
-        (8192, None, 8192),
-        # The engines' configured context applies when the job sets none, and the smaller of both otherwise.
-        (None, 32768, 32768),
-        (8192, 32768, 8192),
-        (65536, 32768, 32768),
-    ],
-)
-def test_the_rollout_context_is_the_smaller_of_the_job_and_engine_contexts_that_are_set(
-    job_context, engine_context, expected
-) -> None:
+@pytest.mark.property
+@pytest.mark.parametrize("job_context", [None, 9, 65536])
+@pytest.mark.parametrize("engine_context", [None, 10, 32768])
+def test_rollout_generation_respects_every_configured_token_budget(job_context, engine_context) -> None:
     args = SimpleNamespace(rollout_max_context_len=job_context, sglang_context_length=engine_context)
-    assert rollout_context_tokens(args) == expected
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("agent_limit", "job_limit", "trial_limit", "context_limit", "expected"),
-    [
-        # The 3-token prompt leaves 6 tokens of the context of 9; the smallest limit applies.
-        (None, None, None, 9, 6),
-        (3, None, None, 9, 3),
-        (None, 2, None, 9, 2),
-        # The job cap bounds a call whose agent asks for more.
-        (2, 1, None, None, 1),
-        (None, None, 4, 9, 4),
-        (8, 7, 9, 9, 6),
-        (5, 4, 3, 9, 3),
-        # Without a context limit, a trial limit above the default of 1024 is the reply limit of a call
-        # without an agent limit.
-        (None, None, 2048, None, 2048),
-        (512, None, 2048, None, 512),
-        (4096, None, 2048, None, 2048),
-    ],
-)
-def test_the_smallest_of_the_agent_job_trial_and_context_limits_bounds_the_reply(
-    agent_limit, job_limit, trial_limit, context_limit, expected
-) -> None:
-    chat = Chat((200, GENERATED), max_response_tokens=job_limit, max_context_tokens=context_limit)
-    trial = TrialEngineChat(chat, {} if trial_limit is None else {"max_new_tokens": trial_limit})
-    request = {"messages": CHAT["messages"], **({} if agent_limit is None else {"max_tokens": agent_limit})}
-    assert trial.answer("/v1/chat/completions", request)[0] == 200
-    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == expected
+    context = rollout_context_tokens(args)
+    # A three-token prompt consumes part of each context budget, but none of the response budgets.
+    room = [limit - 3 for limit in (job_context, engine_context) if limit is not None]
+    assert context == (min(room) + 3 if room else None)
+    for agent, job, trial in product((None, 3, 4096), (None, 1, 8192), (None, 4, 2048)):
+        chat = Chat((200, GENERATED), max_response_tokens=job, max_context_tokens=context)
+        session = TrialEngineChat(chat, {} if trial is None else {"max_new_tokens": trial})
+        request = {"messages": CHAT["messages"], **({} if agent is None else {"max_tokens": agent})}
+        assert session.answer("/v1/chat/completions", request)[0] == 200
+        # The 1024 default applies only if neither the agent nor the trial requested a length.
+        limits = [limit for limit in (agent, job, trial) if limit is not None]
+        if agent is None and trial is None:
+            limits.append(1024)
+        (sent,) = chat.bodies
+        assert sent["sampling_params"]["max_new_tokens"] == min(limits + room), (agent, job, trial)
 
 
 @pytest.mark.unit
@@ -1668,7 +1651,7 @@ def test_the_engine_chat_records_the_engines_heads() -> None:
     assert status == 200 and "topk_indices" not in body["training"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("path", "payload", "answer", "status"),
     [
@@ -1689,7 +1672,15 @@ def test_the_engine_chat_records_the_engines_heads() -> None:
     ],
 )
 def test_the_engine_chat_answers_each_call_with_its_status(path, payload, answer, status) -> None:
-    assert Chat(answer).answer(path, payload)[0] == status
+    chat = Chat(answer)
+    trial = TrialEngineChat(chat, {})
+    actual, error = trial.answer(path, payload)
+    assert actual == status and "error" in error and "training" not in error
+    # Invalid client requests stop before generation. Malformed or refused replies reached the engine.
+    assert len(chat.bodies) == int(answer != (200, GENERATED))
+    chat.reply = (200, GENERATED)
+    repaired, reply = trial.answer("/v1/chat/completions", CHAT)
+    assert repaired == 200 and reply["training"]["tokens"][-2:] == [7, 8]
 
 
 def slime_builder() -> Any:
@@ -1722,25 +1713,26 @@ def assembled(reward: float) -> SampleFields:
     return SampleFields((1, 2, 7, 3, 8), 3, (1, 0, 1), (-0.1, 0.0, -0.2), reward, "completed", False)
 
 
-@pytest.mark.unit
-def test_slime_centers_the_rollouts_that_ran_without_the_removed_sample() -> None:
+@pytest.mark.integration
+def test_slime_group_normalization_ignores_removed_rows_at_every_position():
     builder = slime_builder()
-    samples = slime_samples([assembled(1.0), assembled(0.0), removed_fields("failed", 0)])
-    train_data = builder.convert(samples)
-    # The group's mean is 0.5 over the two rollouts that ran; the removed sample's reward 0 would make it 1/3.
-    assert train_data["rewards"][0] == pytest.approx(-train_data["rewards"][1])
-    assert train_data["rewards"][2] == 0.0
-    assert train_data["loss_masks"] == [[1, 0, 1], [1, 0, 1], [0]]
-    assert train_data["rollout_mask_sums"] == [2, 2, 0]
-    assert train_data["rollout_log_probs"][0] == [-0.1, 0.0, -0.2]
-    assert train_data["response_lengths"] == [3, 3, 1]
-
-
-@pytest.mark.unit
-def test_slime_gives_a_lone_rollout_of_a_group_no_advantage() -> None:
-    builder = slime_builder()
-    samples = slime_samples([assembled(1.0), removed_fields("a", 0), removed_fields("b", 0)])
-    assert builder.convert(samples)["rewards"] == [0.0, 0.0, 0.0]
+    for active in product((False, True), repeat=3):
+        if not any(active):
+            continue
+        fields = [assembled(float(i)) if keep else removed_fields("failed", 0) for i, keep in enumerate(active)]
+        data = builder.convert(slime_samples(fields))
+        rewards = data["rewards"]
+        assert sum(rewards) == pytest.approx(0.0, abs=1e-6)
+        selected = [value for value, keep in zip(rewards, active, strict=True) if keep]
+        assert all(x < y for x, y in pairwise(selected))
+        for index, keep in enumerate(active):
+            if not keep or len(selected) == 1:
+                assert rewards[index] == 0.0
+            assert data["loss_masks"][index] == ([1, 0, 1] if keep else [0])
+            assert data["rollout_mask_sums"][index] == (2 if keep else 0)
+            assert data["response_lengths"][index] == (3 if keep else 1)
+            if keep:
+                assert data["rollout_log_probs"][index] == [-0.1, 0.0, -0.2]
 
 
 @pytest.mark.parametrize(

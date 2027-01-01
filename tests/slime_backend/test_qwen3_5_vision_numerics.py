@@ -16,6 +16,7 @@ Remove these tests with the module and the patch when the Slime pin has the chan
 from __future__ import annotations
 
 import importlib.util
+from itertools import accumulate, product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +24,6 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = pytest.mark.unit
 
 PATCH_DIR = Path(__file__).resolve().parents[2] / "docker" / "patch"
 MODULE_SPEC = importlib.util.spec_from_file_location(
@@ -85,16 +85,52 @@ def random_pixels(model, dtype):
     return torch.randn(rows, columns, generator=torch.Generator().manual_seed(1)).to(dtype)
 
 
-def test_patch_calls_the_module(patched_slime):
-    patched = (patched_slime / "slime_plugins/models/qwen3_5_vl.py").read_text()
-    assert "from .qwen3_5_vision_numerics import match_sglang_vision_numerics" in patched
-    assert "match_sglang_vision_numerics(vision_model)" in patched
+@pytest.mark.integration
+def test_patch_calls_the_module(patched_slime, monkeypatch):
+    import ast
+    import sys
+
+    # Run the patched image's loader in isolation, without importing Megatron.
+    path = patched_slime / "slime_plugins/models/qwen3_5_vl.py"
+    source = ast.parse(path.read_text())
+    loader = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == "_load_vision_model")
+    imports = [n for n in source.body if isinstance(n, ast.ImportFrom) and n.module == "qwen3_5_vision_numerics"]
+    assert len(imports) == 1 and imports[0].level == 1
+    applied = []
+    monkeypatch.setitem(
+        sys.modules,
+        "vision_fixture.qwen3_5_vision_numerics",
+        SimpleNamespace(match_sglang_vision_numerics=applied.append),
+    )
+    cls = SimpleNamespace(_from_config=lambda config: torch.nn.Linear(config.width, 2))
+    for name in ("qwen3_5", "qwen3_5_moe"):
+        monkeypatch.setitem(
+            sys.modules,
+            f"transformers.models.{name}.modeling_{name}",
+            SimpleNamespace(Qwen3_5VisionModel=cls, Qwen3_5MoeVisionModel=cls),
+        )
+    namespace = {"torch": torch, "__package__": "vision_fixture"}
+    exec(compile(ast.Module([*imports, loader], type_ignores=[]), str(path), "exec"), namespace)
+    dense, moe = [
+        namespace["_load_vision_model"](
+            SimpleNamespace(model_type=name, vision_config=SimpleNamespace(width=3)), torch.float64, True
+        )
+        for name in ("qwen3_5", "qwen3_5_moe")
+    ]
+    assert applied == [dense]
+    for model in (dense, moe):
+        assert model.weight.dtype == torch.float64 and model.weight.shape == (2, 3)
+        assert all(
+            not parameter.tensor_model_parallel and parameter.partition_dim == -1 for parameter in model.parameters()
+        )
 
 
+@pytest.mark.integration
 def test_local_rope_apply_matches_sglang():
     # Other test modules can put a stub sglang package in sys.modules. Import the real function.
     rotary_utils = pytest.importorskip("sglang.srt.layers.rotary_embedding.utils")
     apply_rotary_pos_emb_native = rotary_utils.apply_rotary_pos_emb_native
+    assert numerics.get_rope_apply() is apply_rotary_pos_emb_native
 
     generator = torch.Generator().manual_seed(2)
     q = torch.randn(24, 4, 16, generator=generator).to(torch.bfloat16)
@@ -107,31 +143,38 @@ def test_local_rope_apply_matches_sglang():
     assert torch.equal(local_k, sglang_k)
 
 
+@pytest.mark.property
 def test_transformers_version_check():
-    assert numerics.transformers_api_supported("5.12.1")
-    assert numerics.transformers_api_supported("5.13.0")
-    assert not numerics.transformers_api_supported("5.14.1")
-    assert not numerics.transformers_api_supported("5.11.0")
-    assert not numerics.transformers_api_supported("5.15.0")
+    for major, minor, patch in product(range(4, 7), range(11, 16), (0, 1, 17)):
+        version = f"{major}.{minor}.{patch}"
+        assert numerics.transformers_api_supported(version) is (major == 5 and minor in {12, 13}), version
 
 
+@pytest.mark.integration
 def test_unsupported_transformers_leaves_model_unchanged(monkeypatch):
     # The warning names the installed transformers version.
     pytest.importorskip("transformers")
     monkeypatch.setattr(numerics, "transformers_api_supported", lambda: False)
-    model = torch.nn.Module()
-    assert not numerics.match_sglang_vision_numerics(model, rope_apply=numerics.get_local_rope_apply())
-    assert "forward" not in model.__dict__
+    model = torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.ReLU(), torch.nn.Linear(4, 2))
+    rows = torch.arange(9, dtype=torch.float32).reshape(3, 3)
+    before = model(rows)
+    for _ in range(2):
+        assert not numerics.match_sglang_vision_numerics(model, rope_apply=numerics.get_local_rope_apply())
+        assert all("forward" not in layer.__dict__ for layer in model.modules())
+        assert torch.equal(model(rows), before)
 
 
+@pytest.mark.property
 def test_block_diagonal_mask():
-    mask = numerics.block_diagonal_mask(torch.tensor([0, 2, 5]), torch.device("cpu"))
-    expected = torch.zeros(1, 5, 5, dtype=torch.bool)
-    expected[0, :2, :2] = True
-    expected[0, 2:, 2:] = True
-    assert torch.equal(mask, expected)
+    # A token can attend precisely to tokens belonging to the same packed image.
+    for lengths in product((1, 2, 3), repeat=3):
+        offsets = torch.tensor(list(accumulate(lengths, initial=0)))
+        image = torch.tensor([i for i, length in enumerate(lengths) for _ in range(length)])
+        mask = numerics.block_diagonal_mask(offsets, torch.device("cpu"))
+        assert torch.equal(mask, (image[:, None] == image[None, :]).unsqueeze(0))
 
 
+@pytest.mark.unit
 def test_bilinear_weights_follow_hf_order():
     supported_transformers()
     from transformers.vision_utils import get_vision_bilinear_indices_and_weights
@@ -143,6 +186,7 @@ def test_bilinear_weights_follow_hf_order():
     torch.testing.assert_close(weights.float(), hf_weights.float(), atol=2**-8, rtol=0)
 
 
+@pytest.mark.unit
 def test_rotary_uses_fp32_inv_freq_in_bf16_model():
     supported_transformers()
     model = tiny_vision_model(torch.bfloat16)
@@ -153,6 +197,7 @@ def test_rotary_uses_fp32_inv_freq_in_bf16_model():
     assert torch.equal(rotary(positions), (positions.unsqueeze(-1) * inv_freq).flatten(1))
 
 
+@pytest.mark.unit
 def test_tower_matches_hf_in_fp32():
     supported_transformers()
     reference = tiny_vision_model(torch.float32)
@@ -166,6 +211,7 @@ def test_tower_matches_hf_in_fp32():
     torch.testing.assert_close(actual, expected, atol=5e-3, rtol=5e-3)
 
 
+@pytest.mark.unit
 def test_tower_calls_the_hf_forward_once_per_image_with_sglang_weights(monkeypatch):
     supported_transformers()
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
@@ -196,11 +242,7 @@ def test_tower_calls_the_hf_forward_once_per_image_with_sglang_weights(monkeypat
         model(pixels[:-8], grid_thw=torch.tensor(GRIDS))
 
 
-def test_default_rope_apply_is_sglang_function():
-    rotary_utils = pytest.importorskip("sglang.srt.layers.rotary_embedding.utils")
-    assert numerics.get_rope_apply() is rotary_utils.apply_rotary_pos_emb_native
-
-
+@pytest.mark.unit
 def test_patch_embedding_matches_sglang():
     supported_transformers()
     conv = pytest.importorskip("sglang.srt.layers.conv")
@@ -220,6 +262,7 @@ def test_patch_embedding_matches_sglang():
         assert torch.equal(patch_embed(pixels), expected)
 
 
+@pytest.mark.unit
 def test_position_embedding_matches_sglang():
     supported_transformers()
     qwen3_vl = pytest.importorskip("sglang.srt.models.qwen3_vl")
@@ -247,6 +290,7 @@ def test_position_embedding_matches_sglang():
     assert torch.equal(patched, expected)
 
 
+@pytest.mark.unit
 def test_block_attention_matches_sglang():
     supported_transformers()
     vision_attention = pytest.importorskip("sglang.srt.layers.attention.vision")

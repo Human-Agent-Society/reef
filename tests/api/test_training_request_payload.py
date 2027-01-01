@@ -145,7 +145,7 @@ def test_queue_restores_the_envelope_id_and_lists_counts_without_private_sample_
     }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_consumed_request_keeps_the_reason_for_its_failure() -> None:
     item = WorkItem(
         "training_requests",
@@ -157,16 +157,14 @@ def test_a_consumed_request_keeps_the_reason_for_its_failure() -> None:
         result={"consumed": True},
         ended_at=2,
     )
-    assert work_requests.request_json(item)["state"] == "consumed"
-    failed = replace(item, metadata={"failure": "cancelled by request"})
-    summary = work_requests.request_json(failed)
-    assert (summary["state"], summary["error"]) == ("failed", "cancelled by request")
-    assert work_requests.RequestCancel(True, None).to_json("demo", "r1") == {
-        "scenario": "demo",
-        "request_id": "r1",
-        "queued": True,
-        "job": None,
-    }
+    for failure in (None, "cancelled by request", "worker error", "停止"):
+        stored = item if failure is None else replace(item, metadata={"failure": failure})
+        summary = work_requests.request_json(stored)
+        assert summary["state"] == ("consumed" if failure is None else "failed")
+        assert summary["error"] == failure
+    for job in (None, {"job_id": "job-1"}):
+        answer = work_requests.RequestCancel(job is None, job).to_json("demo", "r1")
+        assert answer == {"scenario": "demo", "request_id": "r1", "queued": job is None, "job": job}
 
 
 def test_direct_construction_and_replacement_keep_requests_readable() -> None:

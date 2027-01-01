@@ -411,7 +411,7 @@ def test_the_sampler_chat_maps_upstream_status_errors_without_closing_the_connec
     assert message in raised.value.read().decode()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("rollout", "message"),
     [
@@ -425,8 +425,12 @@ def test_the_sampler_chat_maps_upstream_status_errors_without_closing_the_connec
     ],
 )
 def test_the_rollout_parameter_is_checked(rollout, message):
-    with pytest.raises(ValueError, match=message):
-        task_rollout_settings({} if rollout is None else {"rollout": rollout}, "rollout", RolloutSettings)
+    for extra in ({}, {"learning_rate": 1e-5}, {"batch_size": 4}):
+        parameters = dict(extra)
+        if rollout is not None:
+            parameters["rollout"] = rollout
+        with pytest.raises(ValueError, match=message):
+            task_rollout_settings(parameters, "rollout", RolloutSettings)
 
 
 class Client(TinkerClient):

@@ -40,21 +40,31 @@ def test_student_selected_topk_tail_value_and_gradient(divergence, k):
     torch.testing.assert_close(grad, expected_grad, rtol=1e-8, atol=1e-8)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_tail_mass_is_not_renormalized_away():
     student = torch.tensor([[0.7, 0.2]]).log()
-    teacher = torch.tensor([[0.35, 0.1]]).log()
-    assert restricted_divergence(student, teacher, divergence="jsd").item() == pytest.approx(0, abs=1e-7)
-    assert restricted_divergence(student, teacher, divergence="jsd", distribution="tail").item() > 0.1
+    # The normalized head ignores a common scale. Accounting for the missing mass distinguishes every scale.
+    scales = torch.tensor([1.0, 0.75, 0.5, 0.25])
+    teacher = student + scales[:, None].log()
+    student = student.expand_as(teacher)
+    normalized = restricted_divergence(student, teacher, divergence="jsd")
+    tails = restricted_divergence(student, teacher, divergence="jsd", distribution="tail")
+    torch.testing.assert_close(normalized, torch.zeros_like(normalized), rtol=0, atol=1e-7)
+    assert tails[0].item() == pytest.approx(0, abs=1e-7)
+    assert tails[2] > 0.1
+    assert torch.all(tails.diff() > 0)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_token_importance_weights_are_detached_and_clipped_independently():
     student = torch.tensor([0.0, -2.0, -100.0], requires_grad=True)
     rollout = torch.tensor([-2.0, -1.0, 0.0])
-    weights = token_importance_weights(student, rollout, 2.0)
-    torch.testing.assert_close(weights, torch.tensor([2.0, 1.0 / torch.e, torch.exp(torch.tensor(-20.0))]))
-    assert not weights.requires_grad
+    raw = torch.tensor([torch.e**2, 1.0 / torch.e, torch.exp(torch.tensor(-20.0))])
+    for cap in (0.25, 2.0, 10.0):
+        weights = token_importance_weights(student, rollout, cap)
+        torch.testing.assert_close(weights, raw.clamp_max(cap), atol=0.0, rtol=1e-6)
+        assert not weights.requires_grad
+        torch.testing.assert_close(token_importance_weights(student - 2, rollout - 2, cap), weights)
 
 
 @pytest.mark.unit
@@ -135,11 +145,18 @@ def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkey
         assert log_probs.item() == pytest.approx(expected[index + 1].item())
 
 
-@pytest.mark.unit
-def test_selected_ids_follow_the_packing_schedule():
-    from reef.train.slime_backend.objectives.distill.teacher import TeacherTopKAtSelectedIds
+@pytest.mark.integration
+def test_selected_ids_follow_the_packing_schedule(monkeypatch):
+    import sys
+    from types import SimpleNamespace
 
-    callback = TeacherTopKAtSelectedIds([[0, 1], [2]], [torch.zeros(1, 1, dtype=torch.long)] * 3)
+    from reef.train.slime_backend.objectives.distill.teacher import TeacherTopKAtSelectedIds, pack_forward_schedule
+
+    mpu = SimpleNamespace(get_context_parallel_world_size=lambda: 1, get_tensor_model_parallel_group=lambda: None)
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    schedule = pack_forward_schedule([3, 3, 3], budget=6)
+    ids = [torch.tensor([[token]]) for token in (1, 3, 5)]
+    callback = TeacherTopKAtSelectedIds(schedule, ids)
     with pytest.raises(ValueError, match="packing schedule"):
         callback(
             torch.zeros(1, 3, 7),
@@ -148,3 +165,20 @@ def test_selected_ids_follow_the_packing_schedule():
             total_lengths=[3],
             response_lengths=[1],
         )
+    callback = TeacherTopKAtSelectedIds(schedule, ids)
+    logits = torch.arange(7).float()
+    for indices in schedule:
+        _, output = callback(
+            logits.expand(1, 3 * len(indices), -1),
+            args=SimpleNamespace(distill_top_k=1, rollout_temperature=1.0, log_probs_chunk_size=1),
+            unconcat_tokens=[torch.tensor([1, 2, 3])] * len(indices),
+            total_lengths=[3] * len(indices),
+            response_lengths=[1] * len(indices),
+        )
+        selected = torch.cat(output["distill_teacher_topk_ids"]).flatten()
+        assert selected.tolist() == [[1, 3, 5][i] for i in indices]
+        torch.testing.assert_close(
+            torch.cat(output["distill_teacher_topk_log_probs"]).flatten(), logits.log_softmax(-1)[selected]
+        )
+    with pytest.raises(RuntimeError, match="more microbatches"):
+        callback(logits, args=None, unconcat_tokens=[], total_lengths=[], response_lengths=[])

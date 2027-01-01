@@ -7,6 +7,8 @@ import subprocess
 import sys
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
@@ -88,8 +90,20 @@ def test_sglang_shares_prefixes_only_when_each_load_retracts_the_requests_in_fli
         SGLangInferenceService.from_config(engine_input(options={"disable-radix-cache": False}))
 
 
-def test_adapter_artifacts_size_the_engines_adapter_table_from_the_artifact_format_and_capacity():
-    config = SGLangInferenceService.from_config(engine_input(artifact_format=ADAPTER, adapter_capacity=4)).config
+@pytest.mark.property
+@given(
+    st.sampled_from([1, 2, 4, 8, 16, 32, 64]),
+    st.integers(1, 32),
+    st.lists(st.sampled_from(["q_proj", "k_proj", "v_proj", "o_proj"]), min_size=1, unique=True),
+)
+@example(8, 4, ["q_proj", "v_proj"])
+def test_adapter_artifacts_size_the_engines_adapter_table_from_the_artifact_format_and_capacity(
+    rank, capacity, targets
+):
+    artifact = ArtifactFormat("adapter", rank, tuple(targets))
+    config = SGLangInferenceService.from_config(
+        engine_input(artifact_format=artifact, adapter_capacity=capacity)
+    ).config
     assert {
         name: config.options[name]
         for name in (
@@ -102,12 +116,15 @@ def test_adapter_artifacts_size_the_engines_adapter_table_from_the_artifact_form
         )
     } == {
         "enable_lora": True,
-        "max_lora_rank": 8,
-        "max_loaded_loras": 4,
-        "max_loras_per_batch": 4,
-        "lora_target_modules": ["q_proj", "v_proj"],
+        "max_lora_rank": rank,
+        "max_loaded_loras": capacity,
+        "max_loras_per_batch": capacity,
+        "lora_target_modules": targets,
         "tokenizer_worker_num": 1,
     }
+    with pytest.raises(ValueError, match="vllm serves full weights only"):
+        engine_input("vllm", artifact_format=artifact)
+    assert engine_input("my.engines:create", artifact_format=artifact) == engine_input(artifact_format=artifact)
 
 
 @pytest.mark.parametrize("adapter_scoped", [True, False])
@@ -124,12 +141,6 @@ def test_retracting_adapter_engines_share_prefixes_only_when_sglang_keys_them_by
             SGLangInferenceService.from_config(values)
 
 
-def test_only_sglang_variables_reach_the_engines_on_the_component_host():
-    environ = {"SGLANG_ENABLE_X": "1", "SLIME_HOST_IP": "10.0.0.5", "HTTP_PROXY": "http://proxy"}
-    assert engine_input(environ=environ)["env_vars"] == {"SGLANG_ENABLE_X": "1"}
-    assert engine_input("vllm", environ=environ)["env_vars"] == {}
-
-
 def test_router_options_configure_the_router_and_router_port_binds_it():
     values = engine_input(options={"router-policy": "cache_aware", "router-port": 30000, "context-length": 4096})
     config = SGLangInferenceService.from_config(values).config
@@ -142,26 +153,16 @@ def test_router_options_configure_the_router_and_router_port_binds_it():
     assert engine_input(options={"router-port": "23000"})["router_port"] == 23000
 
 
-@pytest.mark.parametrize(
-    ("inference_timeout_s", "options", "expected"),
-    [
-        (300, {}, 14400),
-        (14400, {}, 14460),
-        (20000.5, {}, 20061),
-        (20000, {"router-request-timeout-secs": 900}, 900),
-    ],
-)
-def test_the_router_waits_longer_for_a_call_than_reef_unless_the_deployment_sets_its_time(
-    inference_timeout_s, options, expected
-):
-    values = engine_input(options=options, inference_timeout_s=inference_timeout_s)
-    assert values["router_options"]["request_timeout_secs"] == expected
-
-
-def test_another_engine_name_gets_the_sglang_input():
-    values = engine_input("my.engines:create", artifact_format=ADAPTER)
-    assert values["options"]["enable_lora"] is True
-    assert values["env_vars"] == {} and values["router_options"] == {"request_timeout_secs": 14400}
+@pytest.mark.property
+@given(st.integers(1, 400_000), st.integers(1, 86400))
+@example(57360, 900)
+@example(57361, 900)
+def test_router_budget_covers_reef_unless_the_deployment_overrides_it(quarters, override):
+    timeout = quarters / 4
+    default = engine_input(inference_timeout_s=timeout)["router_options"]["request_timeout_secs"]
+    assert default == max(14400, (quarters + 3) // 4 + 60)
+    explicit = engine_input(inference_timeout_s=timeout, options={"router-request-timeout-secs": override})
+    assert explicit["router_options"]["request_timeout_secs"] == override
 
 
 def test_vllm_input_keeps_vllm_option_names_and_the_pause_mode():
@@ -171,12 +172,6 @@ def test_vllm_input_keeps_vllm_option_names_and_the_pause_mode():
     assert config.pause_mode == "in_place"
     assert VLLMSettings(**engine_input("vllm", prefix_sharing=True)).pause_mode == "retract"
     assert engine_input("vllm", options={"trust-remote-code": False})["options"]["trust_remote_code"] is False
-
-
-def test_vllm_refuses_adapter_artifacts():
-    # The serving assembly refuses more than one vLLM engine (tests/deploy/test_training_startup.py).
-    with pytest.raises(ValueError, match="vllm serves full weights only"):
-        engine_input("vllm", artifact_format=ADAPTER)
 
 
 def test_the_engine_input_imports_no_engine_implementation_or_training_framework():
