@@ -141,3 +141,13 @@ def test_bulk_row_normalization_preserves_values_and_wire_types(bits, logprob):
         assert set(map(type, batch["rollout_log_probs"][0])) == {float}
         rows.append(batch)
     assert rows[0] == rows[1]
+
+
+@pytest.mark.unit
+@given(st.integers(2, 512), st.integers(1, 12))
+def test_colliding_integer_values_are_invalid_in_a_binary_mask(size, stride):
+    import sys
+
+    mask = [1, *(k * stride * sys.hash_info.modulus for k in range(1, size))]
+    assert not plain_ints(mask, (0, 1))
+    assert policy_row_violation(range(size + 1), mask, None) == "loss_mask must contain only 0 or 1"

@@ -16,7 +16,7 @@ def plain_ints(values: Sequence[int], allowed: tuple[int, ...] | None = None) ->
     ``allowed`` when that is given, else not negative. An empty sequence has none that is not.
 
     A row has thousands of values, and a check of each in Python costs more than the rest of a job's preparation.
-    This asks for the set of their types and of their values, which Python makes without a call for each value.
+    The type set and membership checks run in built-ins without a Python call for each value.
     The values come from JSON, so the annotation does not say what they are. False says only that they are not all
     plain: the caller then checks each, with its own rule."""
     if not values:
@@ -24,7 +24,8 @@ def plain_ints(values: Sequence[int], allowed: tuple[int, ...] | None = None) ->
     if set(map(type, values)) != {int}:
         return False
     if allowed is not None:
-        return set(values) <= set(allowed)
+        # Hash only the small trusted vocabulary. Stop on the first invalid mask value.
+        return set(allowed).issuperset(values)
     return min(values) >= 0
 
 
