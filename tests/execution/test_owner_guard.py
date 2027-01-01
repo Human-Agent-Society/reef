@@ -10,9 +10,9 @@ import time
 from pathlib import Path
 
 import pytest
-from tests.support.polling import became_true, written_pid
 
 from reef.execution import owner_guard
+from tests.support.polling import became_true, written_pid
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
 

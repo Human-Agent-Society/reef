@@ -18,7 +18,6 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from sqlalchemy import create_engine, event
 from sqlalchemy.exc import OperationalError
-from tests.support.records import report
 
 from reef.core.snapshot import SnapshotRef
 from reef.protocol.base import ReefError
@@ -28,6 +27,7 @@ from reef.storage.sql import setup as sql_setup
 from reef.storage.sql.scenario import sqlite as sqlite_module
 from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from tests.support.records import report
 
 
 def commit(step: int = 1) -> CommitRecord:

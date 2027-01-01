@@ -26,14 +26,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_jobs
-from tests.support.harness_service import harness_dispatcher
-from tests.support.recipe_sources import tar_gz
-from tests.support.records import inference, report
-from tests.support.script_process import run_script
-from tests.support.served_app import Served
-from tests.support.serving import wait_for_serving
-from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
@@ -51,6 +43,14 @@ from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE,
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord
+from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_jobs
+from tests.support.harness_service import harness_dispatcher
+from tests.support.recipe_sources import tar_gz
+from tests.support.records import inference, report
+from tests.support.script_process import run_script
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
+from tests.support.slow_model import SLOW_PARTS, slow_model
 
 ACE_DIRECTORY = Path(__file__).resolve().parents[3] / "recipes" / "ace"
 RECIPE = ACE_DIRECTORY / "recipe"

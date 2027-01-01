@@ -23,10 +23,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tests.recipes.tttd.served_training import SCENARIO, ServedTraining
-from tests.support.polling import wait_until
-from tests.support.round_scripts import TOKEN
-
 from recipes.tttd.examples.guidance_ttt.harness import (
     ExecutionBackend,
     OpenAICompatibleExecutionClient,
@@ -68,6 +64,9 @@ from recipes.tttd.examples.guidance_ttt.harness.state import (
     VerificationResult,
     make_root_node,
 )
+from tests.recipes.tttd.served_training import SCENARIO, ServedTraining
+from tests.support.polling import wait_until
+from tests.support.round_scripts import TOKEN
 
 TASK_DIR = REPO_ROOT / "recipes" / "tttd" / "examples" / "guidance_ttt" / "harbor" / "polyomino_packing"
 SEED = TASK_DIR / "solution" / "gpt_oss_120b_bootstrap_library.json"
@@ -1101,13 +1100,13 @@ def test_a_step_with_a_cut_guidance_reply_commits_and_resumes(
     from dataclasses import replace
 
     from reef_client import ReefClient
-    from tests.recipes.tttd import served_training
-    from tests.support.chat_templates import CharTemplate
-    from tests.support.records import inference
 
     from reef.core.trajectory.rendering import render_job_data
     from reef.train.slime_backend.parameters import StepScheduling
     from reef.train.slime_backend.preparation import prepare_slime_job
+    from tests.recipes.tttd import served_training
+    from tests.support.chat_templates import CharTemplate
+    from tests.support.records import inference
 
     groups, rollouts = 1, 4
     monkeypatch.setattr(served_training, "GRID", {"groups_per_step": groups, "rollouts_per_group": rollouts})

@@ -1,8 +1,6 @@
 """Worker sizing is generic; only component capability checks know the role."""
 
 import pytest
-from tests.support.harness_jobs import deployed_live, harness_component, job_settings
-from tests.support.strategies import resolve_task_scorer
 
 from reef.control.scenario.live_objects import LiveObjects
 from reef.deploy.execution import process_executor_config
@@ -11,6 +9,8 @@ from reef.execution.executor.base import WorkerSpec
 from reef.execution.executor.config import executor_settings, select_executor
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.inference.http import InferenceProxyRuntime
+from tests.support.harness_jobs import deployed_live, harness_component, job_settings
+from tests.support.strategies import resolve_task_scorer
 
 
 def scorer(task, result):

@@ -21,10 +21,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.polling import wait_until
-from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER
-from tests.support.round_machines import MACHINE_PROVIDER, Machine, MachineExecutor
-from tests.support.round_trials import trial_result
 
 from reef.control.recipe.rounds.worker import named_models_url, round_routes_url, served_model_url
 from reef.core.plugins import PluginConfigError
@@ -37,6 +33,10 @@ from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, P
 from reef.execution.sandbox.remote import deployment_owner
 from reef.execution.sandbox.round_machine import MachineTrials, RoundRoutes
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrial, RoundTrialError
+from tests.support.polling import wait_until
+from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER
+from tests.support.round_machines import MACHINE_PROVIDER, Machine, MachineExecutor
+from tests.support.round_trials import trial_result
 
 ROUND_STEPS = [
     *("open", "command -v dockerd", "write", "start", "docker info", "docker build"),

@@ -49,9 +49,9 @@ class LassoJudge(Judge):
                 "-e",
                 "OMP_NUM_THREADS=1",
                 "-v",
-                f'{root / "candidate"}:/candidate:ro',
+                f"{root / 'candidate'}:/candidate:ro",
                 "-v",
-                f'{root / "output"}:/output',
+                f"{root / 'output'}:/output",
                 self.image,
             ]
             try:

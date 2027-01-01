@@ -17,13 +17,6 @@ from unittest.mock import Mock
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_backend_plugin import TestArtifactBackend
-from tests.support.coordination import memory_coordination
-from tests.support.git_lfs import fake_git_lfs
-from tests.support.job_data import job_data_ref
-from tests.support.polling import wait_for_value
-from tests.support.training_deployment import LocalFacts
-from tests.support.trajectories import policy_trajectory
 
 from reef.artifact.artifact import Artifact, ArtifactError, ArtifactPublicationError
 from reef.artifact.backend import ArtifactBackend, StoredFiles
@@ -76,6 +69,13 @@ from reef.train.service.job_queue import (
     unended_jobs,
 )
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
+from tests.support.artifact_backend_plugin import TestArtifactBackend
+from tests.support.coordination import memory_coordination
+from tests.support.git_lfs import fake_git_lfs
+from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_for_value
+from tests.support.training_deployment import LocalFacts
+from tests.support.trajectories import policy_trajectory
 
 __all__ = ["fake_git_lfs"]
 

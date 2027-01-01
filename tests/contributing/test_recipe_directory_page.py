@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 import yaml
 from reef_client.recipe import Reef
-from tests.support.guide_code_blocks import code_blocks
 
 from reef.core.recipe_rounds.manifest import RECIPE_ACTIONS, RecipeBudget, RecipeManifest, read_recipe_manifest
 from reef.core.recipe_rounds.report_schema import (
@@ -24,6 +23,7 @@ from reef.core.recipe_rounds.report_schema import (
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, task_config
 from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.protocol.reports import ReportValidationError
+from tests.support.guide_code_blocks import code_blocks
 
 PAGES = Path(__file__).resolve().parents[2] / "docs" / "user-guide" / "recipes"
 #: The page of ``recipe.yml``, and the page of the scripts and their container.

@@ -9,9 +9,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from aiohttp.test_utils import TestClient
-from tests.support.round_scripts import TOKEN
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
-from tests.support.trajectory_uploads import dispatcher_for, served, upload_trajectories
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
@@ -25,7 +22,9 @@ from reef.harness.adapters import get_adapter
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.facts import HarnessFacts
-
+from tests.support.round_scripts import TOKEN
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
+from tests.support.trajectory_uploads import dispatcher_for, served, upload_trajectories
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 

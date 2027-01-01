@@ -9,11 +9,11 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from tests.support.harness_render import native_json
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import SandboxUnavailableError
 from reef.harness.runners.native.loader import ToolRunner
+from tests.support.harness_render import native_json
 
 
 class ConstantToolRun(ToolRunner):

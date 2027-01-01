@@ -13,9 +13,6 @@ from pathlib import Path
 
 import pytest
 from reef_client.serve import CapturedTurn
-from tests.support.provider_streams import STREAMS, events, folded
-from tests.support.stand_in_reef import StandInReef
-from tests.support.task_split import write_split_manifest
 
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
 from reef.core.http.wire import ROLLOUT_HEADER
@@ -45,6 +42,9 @@ from reef.harness.harbor.rollouts import (
 )
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import TaskRollout
+from tests.support.provider_streams import STREAMS, events, folded
+from tests.support.stand_in_reef import StandInReef
+from tests.support.task_split import write_split_manifest
 
 #: The Harbor environment config of an ``e2b`` trial of a task with no agent time limit: no lifetime, so the sandbox
 #: keeps Harbor's default.
@@ -316,9 +316,9 @@ def test_an_unrecorded_rollout_keeps_its_calls_and_reports_nothing(reef: StandIn
     task_path = written_task(tmp_path / "tasks", "t1")
     ran = runner(reef, tmp_path, StandInLab({"reward": 1.0}), is_reporting=False, is_unrecorded=True).run(task_path)
     assert ran.reward == 1.0 and ran.error == "" and ran.failed_calls == 0
-    assert (
-        ran.receipts == () and ran.report_agent_record_ids == () and reef.reports == []
-    ), "an unrecorded rollout keeps no record"
+    assert ran.receipts == () and ran.report_agent_record_ids == () and reef.reports == [], (
+        "an unrecorded rollout keeps no record"
+    )
     assert [turn.request["messages"][0]["content"] for turn in ran.turns] == ["turn 0", "turn 1"]
     assert all(turn.response["choices"][0]["message"]["content"] == "ls" for turn in ran.turns)
     headers = reef.inferences[0]["headers"]

@@ -8,7 +8,6 @@ from typing import ClassVar
 
 from reef.protocol.evaluation.scores import PairedMeans, RolloutScores, mean_score
 
-
 #: The versions that an evaluation scores, in pairing order: the new version, and the version that it would
 #: replace.
 EVALUATION_SIDES: tuple[str, ...] = ("candidate", "current")

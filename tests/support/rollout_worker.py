@@ -18,8 +18,6 @@ from typing import cast
 from unittest.mock import Mock
 
 from reef_client.serve import CapturedTurn
-from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamLimit
@@ -55,6 +53,8 @@ from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
 
 
 def candidate_artifacts() -> Mock:

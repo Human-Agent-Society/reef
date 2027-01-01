@@ -21,9 +21,6 @@ from threading import Event
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import UNCHANGED, harness_jobs
-from tests.support.harness_service import create_harness_scenario, harness_dispatcher, train_request
-from tests.support.polling import async_wait_for_value
 
 from reef.control.api.app import create_app
 from reef.control.api.pages.artifact import build_artifact_page
@@ -35,6 +32,9 @@ from reef.core.training_request import TrainingRequest
 from reef.harness.tree.tree import TreePatch
 from reef.protocol.records import AgentRecord, RequestType
 from reef.train.harness_backend.backend import JobProgress
+from tests.support.harness_jobs import UNCHANGED, harness_jobs
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher, train_request
+from tests.support.polling import async_wait_for_value
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REFRESH = f'<meta http-equiv="refresh" content="{REFRESH_SECONDS}">'

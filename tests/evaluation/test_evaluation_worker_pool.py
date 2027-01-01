@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import build_harness_backend, harness_jobs
 
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
 from reef.evaluation.harness.runner import EvaluationWorkerPool, evaluation_selection
@@ -16,6 +15,7 @@ from reef.evaluation.harness.scoring import TaskScorer
 from reef.execution.executor.base import WorkerSpec
 from reef.execution.executor.config import ExecutorSettings
 from reef.execution.executor.failure import ExecutorFailedError
+from tests.support.harness_jobs import build_harness_backend, harness_jobs
 
 
 def run_requests(evaluator, *pairings):
@@ -240,9 +240,8 @@ class GraceSubprocessWorker:
 def test_pool_cancel_stops_active_in_process_subprocess_before_returning(tmp_path: Path):
     import signal
 
-    from tests.support.polling import wait_for_value
-
     from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+    from tests.support.polling import wait_for_value
 
     pid_file = tmp_path / "eval.pid"
     selection, requirements = evaluation_selection(Scorer(), ExecutorSettings("uni", workers=1))
@@ -294,11 +293,10 @@ def test_pool_waits_for_batch_scope_cleanup_after_cancellation(tmp_path: Path, p
     import signal
     from typing import Any
 
-    from tests.support.polling import wait_for_value
-
     from reef.execution.executor.base import ExecutorFuture
     from reef.execution.executor.uniproc import UniProcExecutor
     from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+    from tests.support.polling import wait_for_value
 
     pid_file = tmp_path / "eval.pid"
     ready_file = tmp_path / "eval.ready"
@@ -473,14 +471,13 @@ def test_task_evaluation_worker_is_pickleable_and_cancel_stops_active_scope(tmp_
     import signal
     import sys
 
-    from tests.support.polling import wait_for_value
-
     from reef.evaluation.harness.runner import TaskEvaluationWorker, TaskRun
     from reef.evaluation.harness.scoring import ScoredRun
     from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest
     from reef.execution.sandbox.process import LocalExecutor
     from reef.harness.adapters import get_adapter
     from reef.protocol.evaluation.scores import RolloutScore
+    from tests.support.polling import wait_for_value
 
     worker = TaskEvaluationWorker(
         descriptor=get_adapter("pi"),

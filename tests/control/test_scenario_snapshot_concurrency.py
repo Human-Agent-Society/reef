@@ -9,10 +9,6 @@ from pathlib import Path
 from threading import Event
 
 import pytest
-from tests.support.component_trainers import wait_for_job_check
-from tests.support.coordination import memory_coordination
-from tests.support.request_training import queue_request
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
@@ -26,6 +22,10 @@ from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.types.results import TrainingCommit
+from tests.support.component_trainers import wait_for_job_check
+from tests.support.coordination import memory_coordination
+from tests.support.request_training import queue_request
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 
 class _LocalJobs(StubTrainingComponent):

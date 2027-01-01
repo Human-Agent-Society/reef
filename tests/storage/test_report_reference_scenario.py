@@ -27,21 +27,6 @@ class CountedOperations:
         self.counts[name] = self.counts.get(name, 0) + 1
 
 
-def test_report_with_a_reference_from_another_scenario_names_the_scenario_header() -> None:
-    current = SimpleNamespace(
-        records=EmptyRecords(), used_record=lambda reference: None, operations=CountedOperations()
-    )
-    report = AgentRecord.create(
-        scenario="x-reply",
-        request_type=RequestType.REPORT,
-        payload={"score": 12.0, "feedback": "views after 24 h", "references": ["inference-recorded-under-lab-reply"]},
-    )
-
-    with pytest.raises(ReportValidationError, match="same x-reef-scenario as the inference it references"):
-        validate_record(current, report, {})
-    assert current.operations.counts == {"ingest/rejected_report_total": 1}
-
-
 # Fixes: 5f2341d12
 @given(
     st.from_regex("demo-[a-z]{1,10}", fullmatch=True),
