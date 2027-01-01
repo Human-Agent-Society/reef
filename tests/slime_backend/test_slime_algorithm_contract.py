@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
+import dataclasses
 import importlib
+import importlib.util
 import os
 import sys
 from itertools import product
@@ -11,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.objectives import SLIME_ALGORITHMS
 
 from reef.train.slime_backend.objectives.base import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm, module_level_names
@@ -110,8 +115,8 @@ def cookbook_family(name: str) -> SlimeAlgorithm:
     return resolve_loss_family(SLIME_ALGORITHMS.get(name, name))
 
 
-@pytest.mark.unit
-def test_each_built_in_family_resolves_by_its_name_and_trains_its_loss_type() -> None:
+@pytest.mark.integration
+def test_family_identifiers_resolve_without_registering_custom_classes() -> None:
     loss_types = {
         "importance_sampling": "custom_loss",
         "sft": "sft_loss",
@@ -129,10 +134,6 @@ def test_each_built_in_family_resolves_by_its_name_and_trains_its_loss_type() ->
         # The name and the reference of its class give one instance in a process, which the driver stamps by name.
         assert resolve_loss_family(reference) is resolve_loss_family(name)
         assert loss_family_reference(resolve_loss_family(name)) == name
-
-
-@pytest.mark.unit
-def test_a_class_reference_resolves_without_any_table() -> None:
     spec = resolve_loss_family(TOY)
     assert isinstance(spec, ToyAlgorithm)
     assert resolve_loss_family(TOY) is spec
@@ -153,6 +154,16 @@ def test_a_class_reference_resolves_without_any_table() -> None:
         resolve_loss_family(":ALGORITHM")
     with pytest.raises(UnknownLossFamilyError, match="non-empty loss_family"):
         resolve_loss_family(f"{__name__}:UnnamedAlgorithm")
+
+    from reef.train.slime_backend.objectives.loss_families import resolve_args_loss_family
+
+    # Even a stale built-in name cannot override the driver's stamped reference.
+    for name in BUILTIN_LOSS_FAMILIES:
+        args = argparse.Namespace(loss_family=name, loss_family_ref=TOY)
+        assert resolve_args_loss_family(args) is spec
+        args.loss_family_ref = None
+        assert resolve_args_loss_family(args) is resolve_loss_family(name)
+        assert resolve_loss_family(name).loss_type == loss_types[name]
 
 
 @pytest.mark.property
@@ -213,47 +224,39 @@ def test_backend_validation_matches_the_loss_and_source_of_old_probabilities(fam
             spec.validate_backend_args(args)
 
 
-@pytest.mark.unit
-def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
-    # The objective reads its knobs off args by name, so the parse -> stamp
-    # path is what keeps a Megatron actor from silently running a default.
+@pytest.mark.property
+@settings(max_examples=25, deadline=None)
+@given(
+    st.tuples(*[st.integers(-32, 32).map(lambda n: n / 4)] * 3),
+    st.sampled_from(["shortest", "token_optimal", "sequence_optimal"]),
+    st.sampled_from(["student", "teacher", "overlap"]),
+    st.integers(1, 100),
+    st.booleans(),
+)
+@example((0.5, 2.0, 0.25), "shortest", "teacher", 8, True)
+@example((0.0, -0.5, -1.0), "token_optimal", "overlap", 1, False)
+def test_openclawrl_options_survive_cli_parsing_and_do_not_leak_across_jobs(weights, hint, mode, k, joined):
     from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
-    topk = cookbook_family("openclawrl")
-    settings, remaining = topk.parse_driver_options(
-        [
-            "--openclawrl-w-rl=0.5",
-            "--openclawrl-w-opd=2.0",
-            "--openclawrl-adv-diff-clip=0.25",
-            "--openclawrl-hint-selection=shortest",
-            "--openclawrl-subset-mode=teacher",
-            "--openclawrl-topk=8",
-            "--loss-type",
-            "custom_loss",
-        ]
-    )
-
-    assert settings == OpenclawrlSettings(
-        w_rl=0.5,
-        w_opd=2.0,
-        adv_diff_clip=0.25,
-        hint_selection="shortest",
-        subset_mode="teacher",
-        topk=8,
-    )
-    assert remaining == ["--loss-type", "custom_loss"]
-
-    args = SimpleNamespace()
-    topk.apply_driver_options(args, settings)
-    assert args.loss_family == "openclawrl"
-    assert (args.openclawrl_w_rl, args.openclawrl_w_opd, args.openclawrl_adv_diff_clip) == (0.5, 2.0, 0.25)
-    assert (args.openclawrl_hint_selection, args.openclawrl_subset_mode) == ("shortest", "teacher")
-    assert args.openclawrl_topk == 8
-
-    # An argv naming none of the options stamps the paper defaults rather than leaving args bare.
-    defaults = SimpleNamespace()
-    topk.apply_driver_options(defaults, None)
-    assert vars(defaults) == {
+    family = cookbook_family("openclawrl")
+    expected = OpenclawrlSettings(*weights, hint_selection=hint, subset_mode=mode, topk=k)
+    options = []
+    for key, value in dataclasses.asdict(expected).items():
+        flag = "--openclawrl-" + key.replace("_", "-")
+        options.extend([f"{flag}={value}"] if joined else [flag, str(value)])
+    settings, remaining = family.parse_driver_options([*options, "--loss-type", "custom_loss"])
+    assert settings == expected and remaining == ["--loss-type", "custom_loss"]
+    args = argparse.Namespace()
+    family.apply_driver_options(args, settings)
+    assert vars(args) == {
+        "loss_family": "openclawrl",
+        **{f"openclawrl_{key}": value for key, value in dataclasses.asdict(expected).items()},
+    }
+    assert family.bind(settings) is family
+    with pytest.raises(TypeError, match="OpenclawrlSettings"):
+        family.bind(SimpleNamespace(teacher_url="http://teacher"))
+    family.apply_driver_options(args, None)
+    assert vars(args) == {
         "loss_family": "openclawrl",
         "openclawrl_w_rl": 1.0,
         "openclawrl_w_opd": 1.0,
@@ -262,13 +265,6 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
         "openclawrl_subset_mode": "student",
         "openclawrl_topk": 4,
     }
-    # A weight of zero or less and a negative clip are valid settings.
-    OpenclawrlSettings(w_rl=0.0, w_opd=-0.5, adv_diff_clip=-1.0)
-
-    # The driver forwards the parsed Settings into bind on every real boot.
-    assert topk.bind(settings) is topk
-    with pytest.raises(TypeError, match="OpenclawrlSettings"):
-        topk.bind(SimpleNamespace(teacher_url="http://teacher"))
 
 
 @pytest.mark.integration
@@ -301,7 +297,7 @@ def test_openclawrl_rejects_settings_outside_their_domain(name, value) -> None:
     default = getattr(OpenclawrlSettings(), name)
     settings, remaining = family.parse_driver_options([f"--openclawrl-{name.replace('_', '-')}={default}"])
     assert not remaining
-    args = SimpleNamespace()
+    args = argparse.Namespace()
     family.apply_driver_options(args, settings)
     assert getattr(args, f"openclawrl_{name}") == default
 
@@ -443,38 +439,52 @@ def _family_source_files() -> list[Path]:
     return sorted(files)
 
 
-@pytest.mark.unit
-def test_family_packages_never_import_the_adapter_layer() -> None:
-    # The dependency points one way: reef_adapters consumes the registry and
-    # the SlimeAlgorithm interface; no family package may reach back into the
-    # adapter layer.
-    # Every import spelling counts: ``from pkg import reef_adapters`` names the
-    # module in the alias, and a relative import is resolved against the
-    # package so ``from ....reef_adapters import x`` cannot slip through.
-    offenders: list[str] = []
-    for path in _family_source_files():
+def imported_names(tree, package):
+    """Include relative imports, names selected from the parent package and literal dynamic imports."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            parent = importlib.util.resolve_name("." * node.level + (node.module or ""), package)
+            yield from (f"{parent}.{alias.name}" for alias in node.names)
+        elif (
+            isinstance(node, ast.Call)
+            and node.args
+            and ast.unparse(node.func) in ("__import__", "import_module", "importlib.import_module")
+        ):
+            target = node.args[0]
+            if isinstance(target, ast.Constant) and isinstance(target.value, str):
+                yield importlib.util.resolve_name(target.value, package)
+
+
+@pytest.mark.property
+def test_family_dependencies_keep_adapters_out_and_frameworks_on_workers():
+    specs = {_family_spec_file(family) for family in _BUNDLED_FAMILIES}
+    paths = _family_source_files()
+    assert specs and specs.issubset(paths)
+    offenders = []
+    for path in paths:
         package = ".".join(path.parent.relative_to(_REPO_ROOT).parts)
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            targets: list[str] = []
-            if isinstance(node, ast.Import):
-                targets = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                if node.level:
-                    parts = package.split(".")
-                    base = ".".join(parts[: len(parts) - node.level + 1])
-                    module = f"{base}.{node.module}" if node.module else base
-                else:
-                    module = node.module or ""
-                targets = [f"{module}.{alias.name}" for alias in node.names]
-            offenders.extend(
-                f"{path.relative_to(_REPO_ROOT)}: {target}" for target in targets if "reef_adapters" in target
-            )
-    assert offenders == []
+        for target in imported_names(ast.parse(path.read_text(encoding="utf-8")), package):
+            if "reef_adapters" in target or (
+                path in specs and target.split(".", 1)[0] in {"torch", "megatron", "slime"}
+            ):
+                offenders.append((path.relative_to(_REPO_ROOT), target))
+    assert not offenders
+    # Positive controls exercise spellings absent from the real family sources.
+    package = "reef.train.slime_backend.objectives.toy"
+    probe = ast.parse(
+        "from ... import reef_adapters as adapters\nimportlib.import_module('torch.nn')\nfrom megatron import core"
+    )
+    assert list(imported_names(probe, package)) == [
+        "reef.train.slime_backend.reef_adapters",
+        "megatron.core",
+        "torch.nn",
+    ]
 
 
-@pytest.mark.unit
-def test_adapter_layer_never_compares_against_a_family_name() -> None:
+@pytest.mark.property
+def test_adapter_dispatch_does_not_encode_family_identifiers() -> None:
     # The adapter layer stays family-blind: per-family behavior rides the
     # spec's declared attributes, never a family name in code. Scanning every
     # string constant rather than just ``==``/``!=`` operands is what makes
@@ -483,8 +493,12 @@ def test_adapter_layer_never_compares_against_a_family_name() -> None:
     # nothing: the tree has no such literal today. Docstrings and comments are
     # free to name families (a docstring is an Expr, not a bare Constant).
     named = {*_BUNDLED_FAMILIES, *(_family_package_name(family) for family in _BUNDLED_FAMILIES)}
+    # Guard against a vacuous scan if either directory is moved.
+    assert all(_family_package_dir(family).is_dir() for family in _BUNDLED_FAMILIES)
     offenders: list[str] = []
-    for path in sorted(_ADAPTERS_ROOT.rglob("*.py")):
+    sources = sorted(_ADAPTERS_ROOT.rglob("*.py"))
+    assert sources
+    for path in sources:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         docstrings = {
             id(node.value)
@@ -492,6 +506,18 @@ def test_adapter_layer_never_compares_against_a_family_name() -> None:
             if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
         }
         for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"startswith", "endswith"}
+            ):
+                for argument in node.args:
+                    if (
+                        isinstance(argument, ast.Constant)
+                        and isinstance(argument.value, str)
+                        and argument.value.strip("_-") in named
+                    ):
+                        offenders.append(f"{path}:{node.lineno} uses a family-specific prefix")
             if not isinstance(node, ast.Constant) or id(node) in docstrings:
                 continue
             if isinstance(node.value, str) and node.value in named:
@@ -499,14 +525,30 @@ def test_adapter_layer_never_compares_against_a_family_name() -> None:
     assert offenders == []
 
 
-@pytest.mark.unit
-def test_family_flags_carry_the_package_prefix() -> None:
-    # Every option string a family registers starts with --<pkg>-; the
-    # whitelisted deprecated aliases are tolerated next to a canonical flag.
+@pytest.mark.property
+def test_family_flags_match_all_settings_and_leave_other_families_untouched() -> None:
+    # Check both literal flags and those generated from the settings dataclass.
     offenders: list[str] = []
+    original = argparse.ArgumentParser.add_argument
+    registered: list[str] = []
+
+    def capture(parser, *flags, **kwargs):
+        registered.extend(flags)
+        return original(parser, *flags, **kwargs)
+
     for family in _BUNDLED_FAMILIES:
         pkg = _family_package_name(family)
         canonical = f"--{pkg}-"
+        spec = cookbook_family(family)
+        registered.clear()
+        foreign = [f"--{other}-unknown=7" for other in _BUNDLED_FAMILIES if other != family]
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(argparse.ArgumentParser, "add_argument", capture)
+            required = ["--opd-teacher-checkpoint=/teacher"] if family == "opd" else []
+            _, rest = spec.parse_driver_options([*foreign, *required])
+        assert rest == foreign
+        fields = dataclasses.fields(spec.settings_type) if spec.settings_type else ()
+        assert registered == [canonical + f.name.replace("_", "-") for f in fields]
         for path in sorted(_family_package_dir(family).rglob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
@@ -591,24 +633,6 @@ TOY_WORKER_FUNCTIONS = (
 )
 
 
-@pytest.mark.unit
-def test_a_worker_sets_the_path_of_each_function_that_the_class_names(write_module) -> None:
-    assert NamedFunctionsToyAlgorithm.worker_functions() == {
-        "before_train": "toy_named_functions:toy_objective_actor_pre_train",
-        "loss": "toy_named_functions:toy_objective_loss",
-    }
-    write_module("toy_named_functions", TOY_WORKER_FUNCTIONS)
-    args = SimpleNamespace(loss_family="toy_objective", loss_family_ref=f"{__name__}:NamedFunctionsToyAlgorithm")
-
-    resolve_objective_paths(args)
-
-    # Slime loads a function by its dotted path.
-    assert args.custom_loss_function_path == "toy_named_functions.toy_objective_loss"
-    assert args.reef_actor_pre_train_hook_path == "toy_named_functions.toy_objective_actor_pre_train"
-    # A function that the class does not name leaves its argument unset.
-    assert not hasattr(args, "custom_advantage_function_path")
-
-
 @pytest.mark.property
 @pytest.mark.parametrize(
     "reference",
@@ -642,6 +666,7 @@ def test_a_class_that_sets_an_attribute_of_the_older_form_is_refused_when_it_is_
 ) -> None:
     # A removed attribute would be ignored without a word, and the worker would train without the function.
     replacement = type("Worker", (_TestAlgorithm,), {"before_train": "toy_named_functions:toy_objective_loss"})
+    assert issubclass(replacement, _TestAlgorithm)
     assert replacement.worker_functions() == {"before_train": "toy_named_functions:toy_objective_loss"}
     with pytest.raises(TypeError, match=rf"Older sets {attribute}, which was removed: .*{advice}"):
         type("Older", (_TestAlgorithm,), {attribute: "toy_named_functions:toy_objective_loss"})
@@ -649,14 +674,17 @@ def test_a_class_that_sets_an_attribute_of_the_older_form_is_refused_when_it_is_
         type("Unknown", (_TestAlgorithm,), {"required_worker_functions": ("before_step",)})
 
 
-@pytest.mark.unit
-def test_the_training_service_refuses_a_wrong_function_without_importing_its_module(monkeypatch, write_module) -> None:
+@pytest.mark.integration
+def test_worker_reference_is_checked_without_import_then_resolved_after_correction(monkeypatch, write_module) -> None:
     # The training service reads the source file of the module; it imports no worker module.
     imported: list[str] = []
     real_import = importlib.import_module
-    monkeypatch.setattr(
-        importlib, "import_module", lambda name, *rest: imported.append(name) or real_import(name, *rest)
-    )
+
+    def tracked_import(name, *rest):
+        imported.append(name)
+        return real_import(name, *rest)
+
+    monkeypatch.setattr(importlib, "import_module", tracked_import)
     with pytest.raises(
         UnknownLossFamilyError,
         match=(
@@ -676,6 +704,25 @@ def test_the_training_service_refuses_a_wrong_function_without_importing_its_mod
     ):
         resolve_loss_family(f"{__name__}:NamedFunctionsToyAlgorithm")
     assert "toy_named_functions" not in imported and "toy_named_functions" not in sys.modules
+    monkeypatch.setattr(NamedFunctionsToyAlgorithm, "loss", "toy_named_functions:toy_objective_loss")
+    spec = resolve_loss_family(f"{__name__}:NamedFunctionsToyAlgorithm")
+    assert isinstance(spec, NamedFunctionsToyAlgorithm)
+    assert "toy_named_functions" not in imported and "toy_named_functions" not in sys.modules
+    assert NamedFunctionsToyAlgorithm.worker_functions() == {
+        "before_train": "toy_named_functions:toy_objective_actor_pre_train",
+        "loss": "toy_named_functions:toy_objective_loss",
+    }
+    args = argparse.Namespace(loss_family="toy_objective", loss_family_ref=f"{__name__}:NamedFunctionsToyAlgorithm")
+
+    resolve_objective_paths(args)
+
+    # Slime loads a function by its dotted path.
+    assert args.custom_loss_function_path == "toy_named_functions.toy_objective_loss"
+    assert args.reef_actor_pre_train_hook_path == "toy_named_functions.toy_objective_actor_pre_train"
+    # A function that the class does not name leaves its argument unset.
+    assert not hasattr(args, "custom_advantage_function_path")
+    worker = sys.modules["toy_named_functions"]
+    assert callable(worker.toy_objective_actor_pre_train) and callable(worker.toy_objective_loss)
 
 
 @pytest.mark.integration
@@ -693,15 +740,15 @@ def test_only_the_required_loss_channel_unlocks_worker_resolution(write_module, 
                 ):
                     resolve_loss_family(reference)
                 continue
-            args = SimpleNamespace(loss_family="toy_objective", loss_family_ref=reference)
+            args = argparse.Namespace(loss_family="toy_objective", loss_family_ref=reference)
             resolve_objective_paths(args)
             for channel in ("loss", "token_loss"):
                 expected = "toy_named_functions.toy_objective_loss" if getattr(cls, channel) else None
                 assert getattr(args, WORKER_FUNCTION_ARGUMENTS[channel], None) == expected
 
 
-@pytest.mark.unit
-def test_a_worker_whose_module_does_not_import_names_the_class_and_the_attribute(write_module) -> None:
+@pytest.mark.integration
+def test_worker_import_failure_does_not_poison_the_next_attempt(write_module) -> None:
     # The source defines the function, so the service accepts the family; the worker's import fails, and its
     # error names the class, the attribute and the reference.
     write_module(
@@ -713,6 +760,7 @@ def test_a_worker_whose_module_does_not_import_names_the_class_and_the_attribute
     )
     reference = f"{__name__}:BrokenModuleToyAlgorithm"
     assert resolve_loss_family(reference).worker_functions() == {"loss": "toy_broken_worker:toy_objective_loss"}
+    args = argparse.Namespace(loss_family="toy_objective", loss_family_ref=reference)
     with pytest.raises(
         RuntimeError,
         match=(
@@ -720,35 +768,15 @@ def test_a_worker_whose_module_does_not_import_names_the_class_and_the_attribute
             r"import: a package of the GPU workers is missing"
         ),
     ):
-        resolve_objective_paths(SimpleNamespace(loss_family="toy_objective", loss_family_ref=reference))
+        resolve_objective_paths(args)
+    assert "toy_broken_worker" not in sys.modules and not hasattr(args, "custom_loss_function_path")
+    write_module("toy_broken_worker", TOY_WORKER_FUNCTIONS)
+    resolve_objective_paths(args)
+    assert args.custom_loss_function_path == "toy_broken_worker.toy_objective_loss"
 
 
-@pytest.mark.unit
-def test_family_spec_modules_stay_driver_side() -> None:
-    # The spec module is the driver-side half of a family package: the driver
-    # imports it without the GPU stack, so no torch/megatron/slime imports at
-    # any scope. The worker module and the modules that only its hooks
-    # import are worker side.
-    offenders: list[str] = []
-    for family in _BUNDLED_FAMILIES:
-        path = _family_spec_file(family)
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            targets: list[str] = []
-            if isinstance(node, ast.Import):
-                targets = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and not node.level:
-                targets = [node.module or ""]
-            offenders.extend(
-                f"{path.relative_to(_REPO_ROOT)}: {target}"
-                for target in targets
-                if target.split(".", 1)[0] in {"torch", "megatron", "slime"}
-            )
-    assert offenders == []
-
-
-@pytest.mark.unit
-def test_dotted_family_reference_survives_a_fresh_worker_process(tmp_path) -> None:
+@pytest.mark.integration
+def test_stamped_family_loads_and_invokes_its_hook_in_a_fresh_worker(tmp_path) -> None:
     # The recipe's declaration does not travel with args: a worker process that
     # only sees the canonical name of a recipe's family cannot resolve it.
     # loss_family_ref carries the import path across.
@@ -756,12 +784,14 @@ def test_dotted_family_reference_survives_a_fresh_worker_process(tmp_path) -> No
 
     package = tmp_path / "toy_worker_family"
     package.mkdir()
+    (package / "hooks.py").write_text("def before(actor, batch): return actor + batch")
     (package / "__init__.py").write_text(
         "from reef.train.slime_backend.objectives.base import SlimeAlgorithm\n"
         "\n"
         "class ToyWorkerAlgorithm(SlimeAlgorithm):\n"
         "    loss_family = 'toy_worker'\n"
         "    loss_type = 'sft_loss'\n"
+        "    before_train = 'toy_worker_family.hooks:before'\n"
         "\n"
         "    def validate_specific_args(self, args, source):\n"
         "        return None\n",
@@ -779,7 +809,10 @@ def test_dotted_family_reference_survives_a_fresh_worker_process(tmp_path) -> No
         "    print('canonical:unknown')\n"
         "args = Namespace(loss_family='toy_worker', loss_family_ref='toy_worker_family:ToyWorkerAlgorithm')\n"
         "print('ref:' + resolve_args_loss_family(args).loss_family)\n"
+        "import sys, pkgutil\n"
+        "assert 'toy_worker_family.hooks' not in sys.modules\n"
         "resolve_objective_paths(args)\n"
+        "print(pkgutil.resolve_name(args.reef_actor_pre_train_hook_path)(3, 4))\n"
         "print('objective:ok')\n"
     )
     env = {
@@ -787,4 +820,4 @@ def test_dotted_family_reference_survives_a_fresh_worker_process(tmp_path) -> No
         "PYTHONPATH": os.pathsep.join(filter(None, [str(tmp_path), os.environ.get("PYTHONPATH", "")])),
     }
     result = subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True, env=env)
-    assert result.stdout.split() == ["canonical:unknown", "ref:toy_worker", "objective:ok"]
+    assert result.stdout.split() == ["canonical:unknown", "ref:toy_worker", "7", "objective:ok"]

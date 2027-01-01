@@ -63,7 +63,9 @@ class DatasetRolloutGroup(SlimeRolloutGroup):
 
     def generate(self, rollout_id: int) -> str:
         self.events.append(f"generate:{rollout_id}")
-        self.records.append(read_json(self.root / DATASET_FILE))
+        record = read_json(self.root / DATASET_FILE)
+        assert record is not None
+        self.records.append(record)
         return f"rollout-data-{rollout_id}"
 
     def close(self) -> None:
@@ -71,7 +73,7 @@ class DatasetRolloutGroup(SlimeRolloutGroup):
 
 
 def dataset_stack(
-    tmp_path: Path, *, rollouts_per_epoch: int = 4, **overrides: object
+    tmp_path: Path, *, rollouts_per_epoch: int = 4, **overrides: Any
 ) -> tuple[Stack, list[str], DatasetRolloutGroup]:
     events: list[str] = []
     group = DatasetRolloutGroup(events, rollouts_per_epoch=rollouts_per_epoch, root=tmp_path / "save")
@@ -240,58 +242,8 @@ def test_a_checkpoint_keeps_the_reward_that_its_rollout_reported(tmp_path, datas
         stack.component.close()
 
 
-@pytest.mark.unit
-def test_a_dataset_job_trains_slimes_own_rollouts_and_saves_every_interval(tmp_path, dataset_args) -> None:
-    stack, events, group = dataset_stack(tmp_path)
-    try:
-        stack.component.submit(dataset_job(stack, "job-0"))
-        status = finished(stack.component, "job-0")
-        assert status.state == "finished", status.error
-        # Four rollouts of Slime's own sequence: sync, generate, release, train.
-        assert events == [event for rollout in range(4) for event in ("sync", f"generate:{rollout}", "release")]
-        assert stack.group.train_calls == [(rollout, f"rollout-data-{rollout}") for rollout in range(4)]
-        # A checkpoint every two rollouts; its step counts the job's rollouts, with the rollout's reward.
-        assert [(checkpoint.step, Path(checkpoint.path).name) for checkpoint in status.checkpoints] == [
-            (2, "rollout_1"),
-            (4, "rollout_3"),
-        ]
-        assert status.checkpoints[-1].metrics["rollout/raw_reward"] == 0.25
-        assert [rollout for rollout, _ in stack.group.saved] == [1, 3]
-        assert status.metrics["dataset_rollouts"] == 4
-        # The data source served the job's dataset, from its first prompt.
-        assert {(record["job_id"], record["path"], record["skip_rollouts"]) for record in group.records} == {
-            ("job-0", "/data/prompts.jsonl", 0)
-        }
-    finally:
-        stack.component.close()
-
-
-@pytest.mark.unit
-def test_a_resumed_dataset_job_skips_the_rollouts_it_saved(tmp_path, dataset_args, monkeypatch) -> None:
-    stack, _, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
-    job = dataset_job(stack, "job-0", epochs=2)
-    directory = stack.component.job_directory("job-0")
-    directory.mkdir(parents=True)
-    try:
-        # The first driver stops after its first checkpoint, two of the job's four rollouts.
-        monkeypatch.setattr(stack.component, "stopping", lambda directory: len(stack.group.saved) == 1)
-        stack.component.run(job, directory)
-        assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [2]
-        monkeypatch.setattr(stack.component, "stopping", lambda directory: False)
-        group.records.clear()
-        stack.group.train_calls.clear()
-        metrics = stack.component.run(job, directory)
-        # The data source skipped the two saved rollouts' prompts; the job trained the other two.
-        assert {record["skip_rollouts"] for record in group.records} == {2}
-        assert [rollout for rollout, _ in stack.group.train_calls] == [2, 3]
-        assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [2, 4]
-        assert metrics["rollout_id"] == 3
-    finally:
-        stack.component.close()
-
-
 # Fixes: 492b3e5c4, 2739c6237
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("lost_reply", [False, True])
 @settings(max_examples=8, deadline=None)
 @given(st.none() | st.integers(-100, 100).map(float))
@@ -300,7 +252,9 @@ def test_a_resumed_dataset_job_skips_the_rollouts_it_saved(tmp_path, dataset_arg
 def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(lost_reply, reward) -> None:
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         set_dataset_args(patch)
-        interrupt_and_resume(Path(directory).resolve(), reward, lost_reply=lost_reply)
+        checkpoint, published = interrupt_and_resume(Path(directory).resolve(), reward, lost_reply=lost_reply)
+        assert checkpoint.step == 2 and Path(checkpoint.path).name == "rollout_1"
+        assert published == [("job-0", checkpoint)] * (2 if lost_reply else 1)
 
 
 def interrupt_and_resume(tmp_path, reward, *, lost_reply):
@@ -352,40 +306,47 @@ def interrupt_and_resume(tmp_path, reward, *, lost_reply):
         metrics = restarted.component.run(job, directory)
         assert restarted.group.train_calls == []
         checkpoint = restarted.component.saved(directory)[0]
-        assert published == [("job-0", checkpoint)] * (2 if lost_reply else 1)
+        assert len(group.records) == 2
+        assert stack.group.train_calls == [(i, f"rollout-data-{i}") for i in range(2)]
+        assert [i for i, _ in stack.group.saved] == [1] and not restarted.group.saved
         assert checkpoint.metrics == expected_metrics
         assert metrics.get("rollout/raw_reward") == reward
         assert read_json(stack.storage._record_path(1))["reward"] == reward
+        return checkpoint, published
     finally:
         restarted.component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(("failing_call", "started"), [("sync", None), ("generate", {"rollout_id": 0, "step": 1})])
-def test_a_job_records_its_first_rollout_before_it_generates(
+def test_job_start_is_durable_before_generation_even_if_it_fails(
     tmp_path, dataset_args, monkeypatch, failing_call, started
 ) -> None:
     # A new driver takes the job of a failed idle driver only while the job has no such record.
-    stack, _, group = dataset_stack(tmp_path)
+    stack, events, group = dataset_stack(tmp_path)
+
+    directory = stack.component.job_directory("job-0")
+    observed = []
 
     def fail(*arguments) -> None:
+        observed.append(read_json(directory / ROLLOUT_FILE))
         raise RuntimeError(f"{failing_call} failed")
 
     monkeypatch.setattr(group, failing_call, fail)
     try:
         stack.component.submit(dataset_job(stack, "job-0"))
         status = finished(stack.component, "job-0")
-        assert status.state == "failed" and f"{failing_call} failed" in status.error
+        assert status.state == "failed" and status.error is not None and f"{failing_call} failed" in status.error
         assert read_json(stack.component.job_directory("job-0") / ROLLOUT_FILE) == started
-        assert not stack.group.train_calls
+        assert observed == [started]
+        assert not stack.group.train_calls and not stack.group.saved and not status.checkpoints
+        assert events == (["release"] if failing_call == "sync" else ["sync", "release"])
     finally:
         stack.component.close()
 
 
-@pytest.mark.unit
-def test_a_job_that_stopped_in_an_unsaved_rollout_resumes_after_its_last_checkpoint(
-    tmp_path, dataset_args, monkeypatch
-) -> None:
+@pytest.mark.integration
+def test_dataset_restart_replays_only_the_unsaved_suffix(tmp_path, dataset_args, monkeypatch) -> None:
     stack, _, group = dataset_stack(tmp_path)
     job = dataset_job(stack, "job-0")
     directory = stack.component.job_directory("job-0")
@@ -415,18 +376,25 @@ def test_a_job_that_stopped_in_an_unsaved_rollout_resumes_after_its_last_checkpo
         loss_family_override="slime",
     )
     try:
-        restarted.component.run(job, directory)
+        metrics = restarted.component.run(job, directory)
+        assert metrics["trained_steps"] == 4
+        assert stack.group.train_calls == [(0, "rollout-data-0"), (1, "rollout-data-1")]
+        assert [r["skip_rollouts"] for r in group.records] == [0, 0, 2, 2]
+        assert group.records[1]["token"] != group.records[2]["token"]
         assert [rollout for rollout, _ in restarted.group.train_calls] == [2, 3]
         assert [checkpoint.step for checkpoint in restarted.component.saved(directory)] == [2, 4]
     finally:
         restarted.component.close()
 
 
-@pytest.mark.unit
-def test_the_next_dataset_job_on_the_same_workers_has_its_own_prompts(tmp_path, dataset_args, monkeypatch) -> None:
-    stack, events, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
+@pytest.mark.integration
+def test_worker_reuse_resets_prompts_and_reports_optimizer_restart_exactly_once(
+    tmp_path, dataset_args, monkeypatch
+) -> None:
+    stack, events, group = dataset_stack(tmp_path, rollouts_per_epoch=2, start_rollout_id=3, no_load_optim=True)
+    SlimeStart(2, None, {}, None).write(Path(stack.start))
     checks: list[object] = []
-    stack.group.check_health = lambda: checks.append("workers")
+    monkeypatch.setattr(stack.group, "check_health", lambda: checks.append("workers"), raising=False)
     monkeypatch.setattr(group, "check_health", checks.append)
     try:
         stack.component.submit(dataset_job(stack, "job-0", path="/data/a.jsonl"))
@@ -440,6 +408,10 @@ def test_the_next_dataset_job_on_the_same_workers_has_its_own_prompts(tmp_path, 
         second = finished(stack.component, "job-1")
         assert second.state == "finished", second.error
 
+        assert first.metrics.get("optimizer_restarted") == 1
+        assert second.metrics.get("optimizer_restarted") is None
+        assert [item.step for job in (first, second) for item in job.checkpoints] == [2, 2]
+        assert [i for i, _ in stack.group.train_calls] == list(range(3, 7))
         assert [(record["job_id"], record["path"], record["skip_rollouts"]) for record in group.records] == [
             ("job-0", "/data/a.jsonl", 0),
             ("job-0", "/data/a.jsonl", 0),
@@ -450,8 +422,8 @@ def test_the_next_dataset_job_on_the_same_workers_has_its_own_prompts(tmp_path, 
         tokens = [record["token"] for record in group.records]
         assert tokens[0] == tokens[1] and tokens[2] == tokens[3] and tokens[0] != tokens[2]
         # The engines take the workers' weights before each rollout, also before the first one of the second job.
-        assert events == [event for rollout in range(4) for event in ("sync", f"generate:{rollout}", "release")]
-        assert Path(second.checkpoints[-1].path).name == "rollout_3"
+        assert events == [event for rollout in range(3, 7) for event in ("sync", f"generate:{rollout}", "release")]
+        assert Path(second.checkpoints[-1].path).name == "rollout_6"
 
         def lost_session(timeout_s: float) -> None:
             raise RuntimeError("the serving session ended")
@@ -463,26 +435,9 @@ def test_the_next_dataset_job_on_the_same_workers_has_its_own_prompts(tmp_path, 
         stack.component.close()
 
 
-@pytest.mark.unit
-def test_the_first_dataset_job_after_a_load_without_the_optimizer_state_reports_it(tmp_path, dataset_args) -> None:
-    stack, _, _ = dataset_stack(tmp_path, rollouts_per_epoch=1, start_rollout_id=3, no_load_optim=True)
-    SlimeStart(2, None, {}, None).write(Path(stack.start))
-    try:
-        reported = []
-        for job_id in ("job-0", "job-1"):
-            stack.component.submit(dataset_job(stack, job_id))
-            status = finished(stack.component, job_id)
-            assert status.state == "finished", status.error
-            reported.append(status.metrics.get("optimizer_restarted"))
-            stack.start = status.checkpoints[-1].path
-        assert reported == [1, None]
-    finally:
-        stack.component.close()
-
-
-@pytest.mark.unit
-def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -> None:
-    stack, _, _ = dataset_stack(tmp_path)
+@pytest.mark.integration
+def test_invalid_dataset_submissions_can_be_repaired_without_a_new_worker(tmp_path, dataset_args) -> None:
+    stack, events, group = dataset_stack(tmp_path)
     try:
         with pytest.raises(ValueError, match="trains only dataset jobs"):
             stack.component.submit(
@@ -500,6 +455,11 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
             stack.component.submit(
                 TrainingJob("job-1", "slime", stack.start, job_data_ref(batch_for(0)), job.parameters, scenario="s")
             )
+        assert not events and not stack.group.train_calls
+        stack.component.submit(job)
+        status = finished(stack.component, job.job_id)
+        assert status.state == "finished", status.error
+        assert [row["job_id"] for row in group.records] == [job.job_id] * 4
     finally:
         stack.component.close()
     stack = Stack(tmp_path / "sft")
@@ -512,8 +472,8 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
         stack.component.close()
 
 
-@pytest.mark.unit
-def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, make_dataset_source) -> None:
+@pytest.mark.integration
+def test_cyclic_task_cursor_spans_multiple_epochs_across_uneven_reads(tmp_path, make_dataset_source) -> None:
     from reef.train.slime_backend.rollout_state import TaskJobSource
     from reef.train.task_rollouts import HarborSettings
 
@@ -530,16 +490,22 @@ def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, m
     # The job skips its first rollout of 8 groups, so the cursor starts at the third task.
     source = make_dataset_source(tmp_path, rollout_batch_size=8)
 
-    groups = source.get_samples(8)
-    assert [[sample.prompt for sample in group] for group in groups] == [
-        [task, task] for task in ("c", "a", "b", "c", "a", "b", "c", "a")
-    ]
-    assert [group[0].group_index for group in groups] == list(range(8))
-    assert [group[0].prompt for group in source.get_samples(2)] == ["b", "c"]
+    consumed = 0
+    for size in (8, 2, 1, 7, 3):
+        groups = source.get_samples(size)
+        positions = range(consumed, consumed + size)
+        assert [[sample.prompt for sample in group] for group in groups] == [
+            ["abc"[(i + 8) % 3]] * 2 for i in positions
+        ]
+        assert [[sample.group_index for sample in group] for group in groups] == [[i] * 2 for i in positions]
+        assert [sample.index for group in groups for sample in group] == list(
+            range(2 * consumed, 2 * (consumed + size))
+        )
+        consumed += size
 
 
-@pytest.mark.unit
-def test_the_data_source_loads_the_recorded_job_and_skips_its_trained_rollouts(tmp_path, make_dataset_source) -> None:
+@pytest.mark.integration
+def test_dataset_cursor_wraps_and_discards_stale_groups_on_source_change(tmp_path, make_dataset_source) -> None:
     root = tmp_path / "save"
     prompts = tmp_path / "prompts.jsonl"
     prompts.write_text("".join(json.dumps({"input": f"q{index}", "label": str(index)}) + "\n" for index in range(6)))
@@ -559,13 +525,17 @@ def test_the_data_source_loads_the_recorded_job_and_skips_its_trained_rollouts(t
     rows = [{"input": f"p{index}", "label": f"other-{index}"} for index in range(2)]
     other.write_text("".join(json.dumps(row) + "\n" for row in rows))
     write_json(root / DATASET_FILE, {"job_id": "job-1", "path": str(other), "skip_rollouts": 0, "token": "b"})
-    assert [group[0].label for group in source.get_samples(2)] == ["other-0", "other-1"]
+    fresh = source.get_samples(2)
+    assert [[s.label for s in group] for group in fresh] == [["other-0"] * 2, ["other-1"] * 2]
+    assert [s.index for group in fresh for s in group] == [0, 1, 2, 3]
+    assert not source.buffer
+    assert [g[0].label for g in source.get_samples(2)] == ["other-0", "other-1"]
     assert len(source) == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("epochs", [1, 2])
-def test_a_dataset_job_rejects_an_incomplete_rollout_batch(
+def test_incomplete_batch_stops_before_generation_until_data_is_repaired(
     tmp_path, dataset_args, make_dataset_source, monkeypatch, epochs
 ) -> None:
     stack, events, group = dataset_stack(tmp_path)
@@ -582,6 +552,16 @@ def test_a_dataset_job_rejects_an_incomplete_rollout_batch(
         assert "has 5 usable prompts, which do not fill batches of 4" in status.error
         assert not events
         assert not stack.group.train_calls
+        assert not status.checkpoints and not stack.group.saved
+        with prompts.open("a") as stream:
+            for index in range(5, 8):
+                print(json.dumps({"input": f"q{index}", "label": str(index)}), file=stream)
+        repaired = replace(job, job_id="repaired")
+        stack.component.submit(repaired)
+        status = finished(stack.component, repaired.job_id)
+        assert status.state == "finished", status.error
+        assert status.metrics["dataset_rollouts"] == 2 * epochs
+        assert [i for i, _ in stack.group.train_calls] == list(range(2 * epochs))
     finally:
         stack.component.close()
 
@@ -597,7 +577,7 @@ def dataset_runner(**options):
             stack.component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=10, deadline=None)
 @given(per_epoch=st.integers(1, 4), epochs=st.integers(1, 3), interval=st.integers(1, 5), offset=st.integers(0, 8))
 @example(per_epoch=2, epochs=2, interval=2, offset=0)
@@ -636,12 +616,20 @@ def test_dataset_input_offset_is_applied_once(per_epoch, epochs, interval, offse
         assert [record["skip_rollouts"] for record in group.records] == [offset] * (first - offset) + [first] * (
             total - first
         )
-        assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == checkpoints
+        assert events == [event for i in range(total - offset) for event in ("sync", f"generate:{i}", "release")]
+        assert all(r["job_id"] == job.job_id and r["path"] == "/data/prompts.jsonl" for r in group.records)
+        if total > first:
+            assert metrics["rollout_id"] == total - offset - 1
+        saved = stack.component.saved(directory)
+        assert [(c.step, Path(c.path).name) for c in saved] == [
+            (step, f"rollout_{step-offset-1}") for step in checkpoints
+        ]
+        assert [c.metrics["rollout/raw_reward"] for c in saved] == [0.25] * len(saved)
         assert stack.group.train_calls == [(i, f"rollout-data-{i}") for i in range(total - offset)]
         assert [native for native, _ in stack.group.saved] == [step - offset - 1 for step in checkpoints]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=10, deadline=None)
 @given(
     batch=st.integers(1, 8),
@@ -673,9 +661,12 @@ def test_dataset_offset_refuses_variable_prompt_consumption(batch, offset, optio
         assert stack.component.run(job, directory)["trained_steps"] == 4
         assert [record["skip_rollouts"] for record in group.records] == [0] * 4
         assert [item.step for item in stack.component.saved(directory)] == [2, 4]
+        assert len({record["token"] for record in group.records}) == 1
+        assert stack.group.train_calls == [(i, f"rollout-data-{i}") for i in range(4)]
+        assert [read_json(stack.storage._record_path(i))["reward"] for i in (1, 3)] == [0.25, 0.25]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("shuffle", [False, True])
 def test_fresh_dataset_workers_continue_the_same_prompt_groups_across_epochs(
     tmp_path, dataset_args, make_dataset_source, monkeypatch, shuffle
@@ -758,10 +749,17 @@ def test_fresh_dataset_workers_continue_the_same_prompt_groups_across_epochs(
         saved.extend(checkpoints)
     assert actual == expected
     assert saved == steps
+    for epoch in range(3):
+        rows = [row for group in actual[epoch * 3 : epoch * 3 + 3] for row in group]
+        assert sorted(int(label) for label, _, _ in rows) == [i // 2 for i in range(12)]
+        assert [(group, index) for _, group, index in rows] == [
+            (i // 2, i) for i in range(epoch * 12, (epoch + 1) * 12)
+        ]
+        assert all(left[0] == right[0] for left, right in zip(rows[::2], rows[1::2], strict=True))
 
 
 # Fixes: cf04c91db, 5b94174a2
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.integers(1, 16), st.integers(1, 16), st.integers(1, 32), st.booleans(), st.booleans())
 def test_native_rollouts_require_an_actor_only_and_whole_steps(prompts, repeats, size, ppo, critic):
     args = native_args(
@@ -777,6 +775,13 @@ def test_native_rollouts_require_an_actor_only_and_whole_steps(prompts, repeats,
             algorithm.validate_backend_args(args)
     elif (prompts * repeats) % size:
         with pytest.raises(ValueError, match="must divide the samples"):
+            algorithm.validate_backend_args(args)
+    else:
+        algorithm.validate_backend_args(args)
+    # Custom generation relaxes the divisibility check, never the actor-only requirement.
+    args.rollout_function_path = "my.rollout"
+    if ppo or critic:
+        with pytest.raises(RuntimeError, match="cannot train a critic"):
             algorithm.validate_backend_args(args)
     else:
         algorithm.validate_backend_args(args)

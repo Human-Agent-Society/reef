@@ -9,6 +9,7 @@ pytest.importorskip("slime", reason="requires the Slime runtime")
 from slime.ray import actor_group
 
 from reef.execution.executor.base import ExecutorFuture, resolve
+from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.executors.ray import SlimeRayExecutor
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup, merge_rank_metrics
 
@@ -50,7 +51,7 @@ def ray_group(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(actor_group.ray, "kill", lambda actor, *, no_restart: killed.append((actor, no_restart)))
     monkeypatch.setattr(actor_group.time, "sleep", lambda duration: None)
     group = SlimeTrainGroup(
-        args=SimpleNamespace(reef_executor_backend="auto", reef_train_executor_options={}),
+        args=SlimeArguments(reef_executor_backend="auto", reef_train_executor_options={}),
         num_nodes=1,
         num_gpus_per_node=2,
         pg=placement,
@@ -90,14 +91,12 @@ def test_train_group_methods_fan_out(ray_group) -> None:
         "train/grad_norm": 2.0,
         "perf/update_weights_time": 1.5,
     }
-
-
-@pytest.mark.unit
-def test_ray_launcher_preserves_placement_and_releases_only_owned_workers(ray_group) -> None:
     group, workers, allocations, killed, placement = ray_group
 
     assert allocations == [(placement, 0.4, "actor")]
     assert group.executor._launcher._pg is placement
+    assert not killed
+    assert group.create() is None and len(allocations) == 1
     group.release()
     group.release()
 
@@ -107,3 +106,6 @@ def test_ray_launcher_preserves_placement_and_releases_only_owned_workers(ray_gr
     assert all(target is not placement[0] for target, _ in killed)
     with pytest.raises(RuntimeError, match="not running"):
         _ = group.executor
+    with pytest.raises(RuntimeError, match="not running"):
+        group.save_model(5, force_sync=True)
+    assert all(len(worker.save_model.calls) == 1 for worker in workers)

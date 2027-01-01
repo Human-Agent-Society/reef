@@ -60,6 +60,7 @@ def parsed(tmp_path, monkeypatch):
 
     def use(**parsed_values: object) -> None:
         # The deployment names no model, so Slime parses no --hf-checkpoint.
+        values.clear()
         values.update({"megatron_lora_rank": 0, "hf_checkpoint": None, **parsed_values})
 
     return use
@@ -78,7 +79,7 @@ def roots(tmp_path: Path, facts: SlimeFacts) -> list[ScenarioRoot]:
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("options", "parsed_values", "artifact_format"),
     [
@@ -86,16 +87,24 @@ def roots(tmp_path: Path, facts: SlimeFacts) -> list[ScenarioRoot]:
         (LORA, LORA_PARSED, ArtifactFormat("adapter", 8, ("q_proj", "k_proj", "v_proj", "o_proj"))),
     ],
 )
-def test_the_facts_of_a_config_answer_as_the_component_of_the_same_config(
+def test_scenario_roots_match_component_after_recovering_from_a_parser_mismatch(
     tmp_path, parsed, options, parsed_values, artifact_format
 ) -> None:
     config = component_config(tmp_path, options)
     facts = training_backend_facts(config, model_path=MODEL, environ={})
     assert isinstance(facts, SlimeFacts)
     assert facts.artifact_format == artifact_format
+    # A driver using different adapter settings must fail before any roots are exposed.
+    parsed(**({} if options else LORA_PARSED))
+    expected = (8, 0) if options else (0, 8)
+    with pytest.raises(
+        RuntimeError, match=rf"as written state .*lora_rank={expected[0]}.* but Slime parsed .*lora_rank={expected[1]}"
+    ):
+        component_factory(config, MODEL, {})
     parsed(**parsed_values)
     component = component_factory(config, MODEL, {})
     try:
+        assert isinstance(component, slime_component.SlimeTrainingComponent)
         assert component.facts == facts
         # Each scenario trains in its own save root, one job at a time: scenarios share the component and take turns.
         assert facts.shares_scenarios and not facts.concurrent_jobs
@@ -116,20 +125,14 @@ def test_the_facts_of_a_config_answer_as_the_component_of_the_same_config(
         # that trains it.
         model_root, other_root = roots(tmp_path, facts)[:2]
         model_start, other_start = Path(component.root_start(model_root)), Path(component.root_start(other_root))
+        assert Path(component.root_start(model_root)) == model_start
+        assert json.loads((model_start / MODEL_FILE).read_text()) == {"model": MODEL}
         assert model_start != other_start and model_start.parent == other_start.parent
         assert json.loads((other_start / MODEL_FILE).read_text()) == {"model": "/models/other"}
         job = TrainingJob("job-1", "slime", str(other_start), job_data_ref(JobData("data-1", ())), scenario="math")
         assert component.model_of(job) == "/models/other" and component.is_base_start(other_start)
     finally:
         component.close()
-
-
-@pytest.mark.unit
-def test_the_component_refuses_options_whose_written_facts_differ_from_the_parsed_arguments(tmp_path, parsed) -> None:
-    """A service that reads the facts without the component would describe other snapshots than the workers save."""
-    parsed(**LORA_PARSED)
-    with pytest.raises(RuntimeError, match=r"as written state .*lora_rank=0.* but Slime parsed .*lora_rank=8"):
-        component_factory(component_config(tmp_path, FULL), MODEL, {})
 
 
 @pytest.mark.integration
@@ -165,8 +168,8 @@ def test_the_facts_read_each_option_as_the_deployment_writes_it() -> None:
         SlimeFacts("/m", -1)
 
 
-@pytest.mark.unit
-def test_options_without_a_model_start_each_scenario_from_the_model_that_it_names(tmp_path) -> None:
+@pytest.mark.integration
+def test_scenario_models_canonicalize_local_aliases_and_isolate_adapter_roots(tmp_path) -> None:
     config = {"type": SlimeDeployment.component_type, "settings": {"training_backend_options": {"lr": 1e-6}}}
     facts = training_backend_facts(config, model_path="", environ={})
     assert isinstance(facts, SlimeFacts) and facts.hf_checkpoint is None and facts.trains_scenario_models
@@ -179,6 +182,18 @@ def test_options_without_a_model_start_each_scenario_from_the_model_that_it_name
     facts.check_root_start(ScenarioRoot(Artifact.local(tmp_path), RootSource("default", inputs=start.inputs)))
     lora = SlimeFacts(None, 8, 8)
     assert dict(lora.model_start("org/coder").inputs)["lora_rank"] == "8"
+    alias = tmp_path / "alias"
+    model = tmp_path / "model"
+    model.mkdir()
+    alias.symlink_to(model)
+    assert facts.model_start(str(alias)) == facts.model_start(str(model))
+    for creator, other in ((facts, lora), (lora, facts)):
+        root = ScenarioRoot(
+            Artifact.local(tmp_path), RootSource("default", inputs=creator.model_start(str(alias)).inputs)
+        )
+        creator.check_root_start(root)
+        with pytest.raises(ValueError, match="create the scenario again"):
+            other.check_root_start(root)
 
 
 @pytest.mark.property
