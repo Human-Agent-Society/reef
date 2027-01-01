@@ -202,11 +202,11 @@ class TrajectoryBuilder:
     Values: ``include_records`` says whether the trajectory keeps the summary of each record (``call_summary``) in
     ``extra.reef.records``. ``entries`` holds the message entries so far: each new request message once
     (``copied``) and each response (not copied). ``history`` is the request and the responses of the last record
-    added, the only messages that a new record is compared with. ``simple_history`` has the same length as
-    ``history``: the ``simple_history_message`` of each of its messages. A resent message keeps its flag, so that a
-    record compares a resent message of the simple shape by its value alone. A record checks and pickles a resent
-    message of another shape, such as an Anthropic message with content blocks, each time. ``kept`` holds the
-    summaries of the records when ``include_records`` is true and is empty otherwise.
+    added, in the dialect ``history_provider``. Only these messages are compared with the next request.
+    ``simple_history`` holds the ``simple_history_message`` of each message in ``history``.
+    A resent message keeps its flag, so a record compares a resent message of the simple shape by its value alone.
+    A record checks and pickles a resent message of another shape, such as an Anthropic message with content blocks,
+    each time. ``kept`` holds the summaries of the records when ``include_records`` is true and is empty otherwise.
     ``record_ids`` holds the ID of each record added, in order;
     ``first`` and ``last`` are the first and the last record added, both None exactly when none was added.
     ``agent_tools`` holds the last request's tools in the engine's chat dialect.
@@ -230,6 +230,7 @@ class TrajectoryBuilder:
     unfinished_entries: int = 0
     last_replies: list[Mapping[str, Any]] = field(default_factory=list)
     agent_tools: dict[str, Any] = field(default_factory=dict)
+    history_provider: str = OPENAI_CHAT
 
     def add(self, record: AgentRecord) -> None:
         """Add the messages of ``record`` that the last record did not have, and its responses. The last agent step
@@ -251,20 +252,32 @@ class TrajectoryBuilder:
         if self.unfinished_entries:
             self.entries = self.entries[: -self.unfinished_entries]
         provider, request, responses, self.agent_tools = training_exchange(record.payload)
+        history, flags, replies = self.history, self.simple_history, self.last_replies
+        comparing, dialect = request, provider
+        if self.last is not None and self.history_provider != provider:
+            # An imported call can fall back to the original dialect even if its neighbour
+            # converted. Compare both in that dialect, including the original message boundaries.
+            # For example, one Anthropic message can become several Chat tool results.
+            if provider == OPENAI_CHAT:
+                dialect = message_provider(record.payload)
+                comparing, _ = exchange_messages(record.payload)
+            else:
+                previous_request, previous_replies = exchange_messages(self.last.payload)
+                replies = previous_replies if self.last_replies else []
+                history = [*previous_request, *replies]
+                flags = [simple_history_message(message) for message in history]
         simple: list[bool] = []
-        asked = len(self.history) - len(self.last_replies)
-        for index, (previous, was_simple, current) in enumerate(
-            zip(self.history, self.simple_history, request, strict=False)
-        ):
+        asked = len(history) - len(replies)
+        for index, (previous, was_simple, current) in enumerate(zip(history, flags, comparing, strict=False)):
             if not same_history_message(
-                previous, current, provider, previous_is_simple=was_simple, previous_is_reply=index >= asked
+                previous, current, dialect, previous_is_simple=was_simple, previous_is_reply=index >= asked
             ):
                 break
             # A client can spell the message another way, so a message keeps its flag only with its value.
             simple.append((was_simple and previous == current) or simple_history_message(current))
         matched = len(simple)
         shared = matched
-        if shared >= asked and (resend := resend_of(request[asked:], self.last_replies, provider)):
+        if shared >= asked and (resend := resend_of(comparing[asked:], replies, dialect)):
             if resend.is_whole:
                 # The client resent the whole reply, for example without its reasoning: keep the first copy.
                 shared = max(matched, asked + resend.length)
@@ -272,6 +285,11 @@ class TrajectoryBuilder:
                 # The client left before the reply ended, and a proxy between it and Reef read the rest.
                 self.entries = self.entries[: -len(self.last_replies)]
                 shared = asked
+        if dialect != provider:
+            # Only the comparison used native messages. Map its prefix back to the converted
+            # prompt and compute shape flags for the messages we actually keep.
+            shared = converted_prefix_length(record.payload, comparing, shared, request)
+            matched = 0
         self.entries.extend(message_entry(message, provider, copied=True) for message in request[shared:])
         if reason is not None:
             responses = [message for message in responses if has_output(message)]
@@ -290,6 +308,7 @@ class TrajectoryBuilder:
         self.entries.extend(reply)
         self.unfinished_entries = 0 if reason is None else len(reply)
         self.last_replies = list(responses) if reason is None else []
+        self.history_provider = provider
         self.history = [*request, *self.last_replies]
         self.simple_history = [
             *simple[:matched],
@@ -457,6 +476,31 @@ def has_output(message: Mapping[str, Any]) -> bool:
         if key not in ("role", "type", "id", "status", "text_available")
         and not (key == "content" and isinstance(value, list))
     )
+
+
+def converted_prefix_length(
+    payload: Mapping[str, Any],
+    native: Sequence[Mapping[str, Any]],
+    shared: int,
+    converted: Sequence[Mapping[str, Any]],
+) -> int:
+    """How many converted messages the shared native prefix occupies when leaving fallback.
+
+    Trim the unshared suffix from the message list. A top-level system message or instructions
+    already belong to the prefix whenever it is nonempty.
+    """
+    if not shared:
+        return 0
+    if shared == len(native):
+        return len(converted)
+    field = "messages" if "messages" in payload else "input"
+    messages = payload.get(field)
+    suffix = len(native) - shared
+    if not isinstance(messages, list) or len(messages) == suffix:
+        # Only the system message is shared.
+        return 1
+    prefix = {**payload, field: messages[:-suffix]}
+    return len(training_exchange(prefix)[1])
 
 
 def training_exchange(
