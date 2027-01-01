@@ -740,12 +740,11 @@ def check_console_writes(monkeypatch, patched, scenarios):
     monkeypatch.setitem(sys.modules, "wandb", sdk)
     monkeypatch.setitem(sys.modules, "wandb.sdk.lib", lib)
     tracker = WandbExperimentTracker(WandbSettings(enabled=True, mode="offline"), model=None, training_config={})
-    assert tracker._load_client() is sdk
-    assert {name: stream.write for name, stream in streams.items()} == original
     try:
         for number, scenario in enumerate(scenarios, 7):
             tracker.record(_event(scenario=scenario, commit_number=number))
             assert {name: stream.write for name, stream in streams.items()} == original
+        assert tracker._load_client() is sdk
         runs = len(set(scenarios))
         assert [call["settings"] for call in client.init_calls] == [{"console": "off"}] * runs
         assert callbacks == []
@@ -1151,4 +1150,43 @@ def test_offline_sdk_recovers_the_original_run_and_persists_interleaved_metrics(
     finally:
         tracker.close()
     assert tracker.experiment_run(context) is None
-    assert list(tmp_path.rglob(f"run-{run.id}.wandb"))
+    import json
+    import struct
+
+    from wandb.proto import wandb_internal_pb2
+
+    # The failed online attempt can leave a separate file with the same run ID.
+    [saved] = Path(run.dir).parent.glob(f"run-{run.id}.wandb")
+    events = []
+    with saved.open("rb") as log:
+        assert log.read(7).startswith(b":W&B")
+        # W&B's log stores protobufs in 32 KiB blocks, with a seven-byte
+        # checksum, length and fragment-type header for each fragment.
+        message = bytearray()
+        while True:
+            left = 32768 - log.tell() % 32768
+            if left < 7:
+                log.read(left)
+            header = log.read(7)
+            if not header:
+                break
+            _, size, kind = struct.unpack("<IHB", header)
+            assert kind in ((3, 4) if message else (1, 2))
+            fragment = log.read(size)
+            assert len(fragment) == size
+            message.extend(fragment)
+            if kind in (2, 3):
+                continue
+            record = wandb_internal_pb2.Record.FromString(bytes(message))
+            message.clear()
+            for item in record.history.item:
+                key = item.key or "/".join(item.nested_key)
+                if key in {"train/step", "operations/training/queue"}:
+                    events.append((key, json.loads(item.value_json)))
+        assert not message
+    assert events == [
+        ("train/step", 0),
+        ("operations/training/queue", 1),
+        ("train/step", 1),
+        ("operations/training/queue", 2),
+    ]

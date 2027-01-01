@@ -465,17 +465,22 @@ def test_storage_notifications_survive_failures_and_dispatcher_replay(tmp_path) 
 
 
 @pytest.mark.integration
-def test_close_drains_large_commits_and_an_event_racing_with_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("flush_first", [False, True])
+def test_close_drains_large_commits_and_an_event_racing_with_shutdown(
+    monkeypatch: pytest.MonkeyPatch, flush_first
+) -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from reef.observability.open_telemetry import OpenTelemetryRecordObserver
 
     release_export = threading.Event()
+    exporting = threading.Event()
 
     class BlockingExporter(InMemorySpanExporter):
         def export(self, spans):
-            assert release_export.wait(timeout=10)
+            exporting.set()
+            assert release_export.wait(timeout=60)
             return super().export(spans)
 
     exporter = BlockingExporter()
@@ -502,6 +507,31 @@ def test_close_drains_large_commits_and_an_event_racing_with_shutdown(monkeypatc
     observer.record_committed(commit)
     # The spans exist while the exporter still blocks, so they wait in the queue of the span processor.
     observer.pending.join()
+    if not flush_first:
+        closing = threading.Event()
+        put = observer.pending.put
+
+        def signal_stop(event):
+            if event is None:
+                closing.set()
+            put(event)
+
+        monkeypatch.setattr(observer.pending, "put", signal_stop)
+        shutdown = threading.Thread(target=observer.close)
+        shutdown.start()
+        try:
+            assert exporting.wait(30) and closing.wait(30)
+            assert shutdown.is_alive()
+        finally:
+            release_export.set()
+            shutdown.join(30)
+        assert not shutdown.is_alive()
+        delivered = exporter.get_finished_spans()
+        assert len(delivered) == 5001
+        assert {
+            span.attributes["reef.agent_record_id"] for span in delivered if span.name == "trained in commit 1"
+        } == commit.consumed_ids
+        return
     release_export.set()
     observer.flush()
     assert len(exporter.get_finished_spans()) == 5001 and workers == [observer.thread]
@@ -722,6 +752,7 @@ def test_long_prompts_cross_otlp_requests_without_reordering_or_duplication() ->
         def __init__(self) -> None:
             self.request_bytes: list[int] = []
             self.ids: list[str] = []
+            self.prompts: list[str] = []
 
         def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
             self.request_bytes.append(encode_spans(spans).ByteSize())
@@ -730,7 +761,7 @@ def test_long_prompts_cross_otlp_requests_without_reordering_or_duplication() ->
                     for span in scope.spans:
                         attributes = {a.key: a.value.string_value for a in span.attributes}
                         self.ids.append(attributes["reef.agent_record_id"])
-                        assert len(json.loads(attributes["gen_ai.input.messages"])[0]["content"]) == 1024 * 1024
+                        self.prompts.append(attributes["gen_ai.input.messages"])
             return SpanExportResult.SUCCESS
 
     exporter = RequestSizes()
@@ -747,6 +778,9 @@ def test_long_prompts_cross_otlp_requests_without_reordering_or_duplication() ->
     observer.close()
 
     assert exporter.ids == [f"p{i}" for i in range(20)]
+    assert len(exporter.prompts) == 20
+    for prompt in exporter.prompts:
+        assert json.loads(prompt)[0]["content"] == "x" * (1024 * 1024)
     assert len(exporter.request_bytes) > 1
     assert max(exporter.request_bytes) <= MAX_EXPORT_REQUEST_BYTES
 
