@@ -45,6 +45,7 @@ from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
     export_lora_adapter_tensors,
     save_lora_adapter_to_path,
 )
+from reef.train.slime_backend.reef_adapters.megatron.response_logits import install_response_only_logits
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import (
     restore_scheduler_progress,
     save_scheduler_progress,
@@ -155,6 +156,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         if role == "actor" and megatron_lora_enabled(args):
             self.lora_weight_iterator = MegatronToHfWeightIterator(args, self.model, None, None)
         if role == "actor":
+            install_response_only_logits(getattr(self, "model", None), args)
             init_hook = _loss_family_hook(args, "reef_actor_init_hook_path")
             if init_hook is not None:
                 init_hook(self)
