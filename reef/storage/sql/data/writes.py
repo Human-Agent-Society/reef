@@ -49,7 +49,7 @@ from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
-from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json
+from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json, trajectory_json
 from reef.storage.sql.data.uses import SQLItemUses, scenarios_of
 from reef.storage.sql.tables import batches
 
@@ -149,7 +149,7 @@ class ItemWrites:
             with self.database.transaction(read_only=True) as connection:
                 existing = self.database.rows(connection, owner, item_ids, content=False)
             new = [
-                (item.item_id, canonical_json(item.content))
+                (item.item_id, trajectory_json(item.content))
                 for item, metadata, _ in prepared
                 if metadata["kind"] == "trajectory"
                 and isinstance(item.content, Mapping)
@@ -184,13 +184,14 @@ class ItemWrites:
                     node_call_json(payload, shape),
                     declared_item_id(payload, metadata),
                 )
+            encode = trajectory_json if metadata["kind"] in ("record", "trajectory") else canonical_json
             values[item.item_id] = {
                 "owner": owner,
                 "item_id": item.item_id,
                 "kind": metadata["kind"],
                 "digest": digest,
                 "metadata_json": canonical_json(metadata),
-                "content_json": None if content is None or place is not None else canonical_json(content),
+                "content_json": None if content is None or place is not None else encode(content),
                 "message_field": None if shape is None else shape.message_field,
                 "request_type": (
                     content["request_type"] if content is not None and metadata["kind"] == "record" else None
@@ -255,7 +256,7 @@ class ItemWrites:
                 if item.item_id in old or item.item_id in seen:
                     raise ValueError("the new trajectory IDs must be unique and disjoint from the previous IDs")
                 seen.add(item.item_id)
-                yield item, len(canonical_json(item.content).encode("utf-8"))
+                yield item, len(trajectory_json(item.content).encode("utf-8"))
 
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as staged:
             for batch in trajectory_batches(input_sizes()):
@@ -658,7 +659,7 @@ class ItemWrites:
         digest = replaced_trajectory_digest(found, content, self.database.task_files)
         if digest == found.digest:
             return found
-        text = canonical_json(content)
+        text = trajectory_json(content)
         # Large content goes to a new segment before the transaction, as a create's does; ``maintain`` deletes the
         # segment when no row comes to use it, and the old segment line when no row uses its segment any more.
         partition = self.database.partition(owner)
