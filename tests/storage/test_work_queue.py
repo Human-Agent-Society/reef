@@ -38,6 +38,7 @@ from reef.core.work.queue import (
     WorkItem,
     WorkLogLine,
 )
+from reef.core.work.training import RECORD_UPLOADS_KEY, job_records_content
 from reef.execution import workers
 from reef.execution.workers import (
     ItemAttemptFailedError,
@@ -403,6 +404,45 @@ def test_restarts_delay_work_without_spending_retries_or_run_time(open_coordinat
         assert (done.id, done.started_at, done.ended_at) == (key, now, end)
 
     check()
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.booleans(), min_size=2, max_size=6), st.integers(1, 4))
+def test_replaying_old_retry_plans_preserves_each_newer_success_or_failure(outcomes, replays):
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        row = queue.append(job("work"))
+        for attempt, success in enumerate(outcomes, 1):
+            taken = queue.take("jobs", "worker", [row.kind])
+            assert taken.attempt_count == attempt
+            if success:
+                ended = queue.finish("jobs", row.id, "worker", {"attempt": attempt})
+            else:
+                ended = queue.fail("jobs", row.id, "worker", "failure", retryable=False)
+            for previous in range(1, attempt):
+                assert queue.retry("jobs", row.id, expected_attempt=previous, metadata={"stale": True}) == ended
+            assert queue.read("jobs", row.id) == ended
+            if attempt < len(outcomes):
+                for _ in range(replays):
+                    queued = queue.retry("jobs", row.id, expected_attempt=attempt)
+                    assert queued.state == "queued"
+                    assert queued.attempt_count == attempt
+
+
+def test_retry_replays_only_the_expected_attempt(open_coordination):
+    queue = open_coordination().queue
+    row = queue.append(job("work"))
+    for attempt in (1, 2):
+        taken = queue.take("jobs", "worker", [row.kind])
+        assert taken.attempt_count == attempt
+        finished = queue.finish("jobs", row.id, "worker", {"attempt": attempt})
+        replay = queue.retry("jobs", row.id, expected_attempt=1, metadata={"selected": attempt})
+        if attempt == 1:
+            assert replay.state == "queued"
+        else:
+            assert replay == finished == queue.read("jobs", row.id)
+            assert replay.metadata["selected"] == 1
 
 
 @pytest.mark.property
@@ -1902,6 +1942,113 @@ def test_old_claim_cannot_mutate_an_item_retaken_by_the_same_worker(open_coordin
         queue.give_back("jobs", "j", "worker", claim=current, attempt=current.attempt_count + 1, now=6)
     assert queue.read("jobs", "j") == current
     assert queue.finish("jobs", "j", "worker", {}, claim=current, now=6).state == "finished"
+
+
+@pytest.mark.parametrize("outcome", ["finish", "fail", "absent"])
+def test_terminal_job_selects_only_its_own_completed_record_upload(open_coordination, outcome):
+    queue = open_coordination().queue
+    original = queue.append(job("one"))
+    old = queue.take("jobs", "worker", [original.kind])
+    queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, {"1": "uploading"}, lease=old)
+    queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, {"1": "stored"}, lease=old)
+    assert queue.maintenance.requeue_expired(now=queue.current_time() + 60)
+    current = queue.take("jobs", "worker", [original.kind])
+    assert current.attempt_count == 2
+    with pytest.raises(WorkLeaseLostError):
+        queue.finish("jobs", "one", "worker", {}, claim=old)
+    with pytest.raises(ValueError, match="current attempt"):
+        queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, {"2": "uploading"}, lease=current)
+    uploads = {"1": "stored", "2": "absent" if outcome == "absent" else "uploading"}
+    queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, uploads, lease=current)
+    if outcome != "absent":
+        uploads["2"] = "stored"
+        queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, uploads, lease=current)
+    expected = (
+        None
+        if outcome == "absent"
+        else job_records_content("one", created_sequence=original.created_sequence, attempt=2)
+    )
+
+    def complete(target):
+        if outcome == "fail":
+            target.fail("jobs", "one", "worker", "failed", retryable=False, claim=current)
+        else:
+            target.finish("jobs", "one", "worker", {}, claim=current)
+
+    with pytest.raises(WorkLeaseLostError):
+        queue.finish("jobs", "one", "worker", {})
+    with pytest.raises(ValueError, match="current claim"):
+        queue.retry("jobs", "one", metadata={RECORD_UPLOADS_KEY: {}})
+    # Neither side of the selection survives a transaction failure.
+    with pytest.raises(InterruptedError), queue.transaction() as transaction:
+        complete(transaction)
+        assert transaction.retained_job_records("s", "one") == expected
+        raise InterruptedError
+    assert not queue.read("jobs", "one").final
+    assert queue.retained_job_records("s", "one") == job_records_content("one")
+    complete(queue)
+    assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
+    assert queue.read("jobs", "one") is None
+    assert queue.retained_job_records("s", "one") == expected
+    assert queue.retained_job_records("other", "one") == job_records_content("one")
+    queue.forget_job_records("other")
+    assert queue.retained_job_records("s", "one") == expected
+    queue.forget_job_records("s")
+    assert queue.retained_job_records("s", "one") == job_records_content("one")
+
+
+@pytest.mark.parametrize("interruption", ["expiry", "cancel", "retry", "upload"])
+def test_unconfirmed_job_outcome_selects_no_records(queue, interruption):
+    original = queue.append(job("one"))
+    claim = queue.take("jobs", "worker", [original.kind])
+    queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, {"1": "uploading"}, lease=claim)
+    if interruption != "upload":
+        queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, {"1": "stored"}, lease=claim)
+    if interruption == "expiry":
+        assert queue.maintenance.requeue_expired(now=queue.current_time() + 60)
+    elif interruption == "cancel":
+        queue.cancel("jobs", "one", "cancelled")
+    else:
+        queue.fail("jobs", "one", "worker", "failed", retryable=interruption == "retry", claim=claim)
+    expected = None if interruption == "upload" else job_records_content("one")
+    assert queue.retained_job_records("s", "one") == expected
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.booleans(), min_size=1, max_size=4))
+@example([False])
+@example([False, True, False])
+def test_a_terminal_retry_selects_only_its_own_confirmed_upload(retries):
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        original = queue.append(job("one"))
+        uploads = {}
+        previous = None
+        expected = job_records_content("one")
+        for attempt, confirmed in enumerate([True, *retries], start=1):
+            if previous is not None:
+                queue.retry("jobs", "one")
+            claim = queue.take("jobs", "worker", [original.kind])
+            uploads[str(attempt)] = "uploading"
+            queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, uploads, lease=claim)
+            if previous is not None:
+                with pytest.raises(WorkLeaseLostError):
+                    queue.fail("jobs", "one", "worker", "late", retryable=False, claim=previous)
+                assert queue.retained_job_records("s", "one") == expected
+            if confirmed:
+                uploads[str(attempt)] = "stored"
+                queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, uploads, lease=claim)
+            failed = queue.fail("jobs", "one", "worker", "failed", retryable=False, claim=claim)
+            assert failed.metadata[RECORD_UPLOADS_KEY] == uploads
+            expected = (
+                job_records_content("one", created_sequence=original.created_sequence, attempt=attempt)
+                if confirmed
+                else None
+            )
+            assert queue.retained_job_records("s", "one") == expected
+            previous = claim
+        assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
+        assert queue.retained_job_records("s", "one") == expected
 
 
 REQUEST_FINGERPRINT = hashlib.sha256(b"request-body").hexdigest()

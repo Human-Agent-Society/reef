@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from hypothesis import example, given, settings
@@ -125,7 +125,9 @@ class FakeScenario:
         self.name = name
         self.commit_by_artifact = commit_by_artifact
         self.active_by_component = active_by_component
-        self.store = SimpleNamespace(evaluations=evaluations)
+        self.reruns: dict[str, str] = {}
+        reruns = SimpleNamespace(state_document_keys=self.reruns.keys, state_document=self.reruns.get)
+        self.store = SimpleNamespace(evaluations=evaluations, states=SimpleNamespace(open=lambda name: reruns))
         self.activation = SimpleNamespace(handle=lambda event: Activate(event.artifact_id))
         self.artifact_catalog = SimpleNamespace(
             isolated_artifact=self.isolated_artifact,
@@ -299,6 +301,87 @@ def test_reconcile_chooses_newest_commit_independently_of_store_and_finish_order
             assert target.activated == [("s", "a3", "weights")]
             assert evaluations.pending == {}
             assert not activations.due_activations
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("direct", [False, True])
+def test_a_valid_activation_does_not_retire_a_pending_rerun_of_the_same_artifact(direct: bool) -> None:
+    evaluations = FakeEvaluations()
+    current = FakeScenario("s", {("a", "weights"): 1}, {}, evaluations)
+    target = ActivationScenario(current)
+    activations = target.results().activations
+    request = make_request("a")
+    current.reruns["interrupted"] = "pending"
+    blocked = FakePending("interrupted", 1.0, request)
+    evaluations.pending[blocked.evaluation_id] = blocked
+    evaluations.pending["sibling"] = FakePending("sibling", 2.0, request)
+
+    if direct:
+        activations.remember_pending_activation("s", request, "interrupted", 1.0)
+        activations.remember_pending_activation("s", request, "sibling", 2.0)
+        activations.activate_finished("s", request, ("interrupted", 1.0))
+        assert not target.activated
+        activations.activate_finished("s", request, ("sibling", 2.0))
+    else:
+        activations.reconcile_pending_activations()
+    assert target.activated == [("s", "a", "weights")]
+    assert evaluations.pending == {"interrupted": blocked}
+    assert set(activations.reconcile_at) == {"s"}
+
+
+@pytest.mark.property
+@example(known_commit=True, old_finish="deferred", read_fails=False)
+@given(
+    known_commit=st.booleans(),
+    old_finish=st.sampled_from(("deferred", "reopened", "replaced")),
+    read_fails=st.booleans(),
+)
+def test_a_popped_retry_never_activates_a_discarded_finish(
+    known_commit: bool, old_finish: str, read_fails: bool
+) -> None:
+    evaluations = FakeEvaluations()
+    current = FakeScenario("s", {("a", "weights"): 2} if known_commit else {}, {}, evaluations)
+    target = ActivationScenario(current)
+    activations = target.results().activations
+    request = make_request("a")
+    evaluations.pending["old"] = FakePending("old", 1.0, request)
+    activations.remember_pending_activation("s", request, "old", 1.0)
+    activations.remember_activation_commit("s", request, 2 if known_commit else None)
+    target.pending_on.add("a")
+    activations.activate_finished("s", request, ("old", 1.0))
+    with activations.due_settles_lock:
+        key, retry = activations.pop_due(float("inf")).popitem()
+
+    # A sibling settles while the retry waits in the reader's local batch. Its validation
+    # drops all in-memory markers, but neither accepted retry permits the old scores to serve.
+    evaluations.pending["sibling"] = FakePending("sibling", 2.0, request)
+    activations.remember_pending_activation("s", request, "sibling", 2.0)
+    current.reruns["sibling"] = "pending"
+    if old_finish == "deferred":
+        current.reruns["old"] = "pending"
+    else:
+        evaluations.pending.pop("old")
+    activations.activate_finished("s", request, ("sibling", 2.0))
+    assert key not in activations.pending_activation_evaluations
+    if old_finish == "replaced":
+        evaluations.pending["old"] = FakePending("old", 3.0, request)
+        activations.remember_pending_activation("s", request, "old", 3.0)
+    before = dict(evaluations.pending)
+    if read_fails:
+        with patch.object(evaluations, "pending_activations", side_effect=OSError("temporary failure")):
+            activations.activate_due(key, retry)
+        with activations.due_settles_lock:
+            key, retry = activations.pop_due(float("inf")).popitem()
+    activations.activate_due(key, retry)
+    assert target.activated == [("s", "a", "weights")]
+    assert evaluations.pending == before
+    assert not activations.due_activations
+    assert "s" in activations.reconcile_at
+
+    if old_finish == "replaced":
+        activations.activate_finished("s", request, ("old", 3.0))
+        assert target.activated == [("s", "a", "weights")] * 2
+        assert set(evaluations.pending) == {"sibling"}
 
 
 @pytest.mark.property

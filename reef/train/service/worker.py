@@ -62,8 +62,9 @@ it deletes the job's item (``discard_ended_content``), so content that no commit
 retention longer than its job.
 
 Control reads no other file of the training service either. The files that record how a job ran
-(``TrainingComponent.job_records``) are stored content too, under ``job_records_content``, which the worker
-stores when the job ends and which stays for the pages of control. A scenario's own directories of a component
+(``TrainingComponent.job_records``) have a separate name per attempt. The worker records each upload in
+``metadata["record_uploads"]``. The terminal queue transaction selects that attempt's completed upload or
+explicit absence. Only selected records stay with the history of the scenario. A scenario's own directories of a component
 are moved aside by the training service, when control asks (``archive``).
 
 The job's data is not in the item. Control writes it as a job data directory in the data store
@@ -93,11 +94,14 @@ from reef.core.work.training import (
     JOB_KIND_CONTRACT,
     JOBS_QUEUE,
     PROGRESS_METADATA_KEY,
+    RECORD_UPLOADS_KEY,
     STORED_CONTENT_KEY,
     CheckMetadata,
     JobMetadata,
     check_kind,
     job_kind,
+    job_records_content,
+    record_uploads,
 )
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.protocol.base import JsonValue, ReefError
@@ -112,7 +116,6 @@ from reef.train.service.job_queue import (
     UNASKED_CHECK_SECONDS,
     JobQueueComponent,
     checkpoint_content,
-    job_records_content,
     resolved_job,
 )
 
@@ -276,6 +279,11 @@ class TrainingJobWorker(QueueWorker):
         stored_names = list(JobMetadata.of(item).stored_content)
         if self.refuses_deleted_scenario(item):
             raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
+        # Declare the default before submission. If the provider fails or never confirms a stop,
+        # failure needs no further queue read and cannot expose a legacy directory for this job ID.
+        uploads = record_uploads(item)
+        uploads[str(item.attempt_count)] = "absent"
+        self.queue.write_metadata(JOBS_QUEUE, item.id, RECORD_UPLOADS_KEY, dict(uploads), lease=item)
         queued = JOB_KIND_CONTRACT.payload_of(item).training_job(
             item.id, item.scenario, self.data_store.job_directories
         )
@@ -308,7 +316,8 @@ class TrainingJobWorker(QueueWorker):
                                 self.check_job_claim(item, current)
                                 self.component.cancel(job.job_id)
                             # A person reads the records of a refused job first.
-                            self.store_records(item, job)
+                            if status.state == "running":
+                                self.store_records(item, job)
                             raise ItemFailedError(
                                 f"the scenario's check refused checkpoint {checkpoint.step} of job {job.job_id}: {exc}"
                             ) from exc
@@ -396,27 +405,26 @@ class TrainingJobWorker(QueueWorker):
             raise WorkLeaseLostError(f"job {item.id} is no longer held by {self.worker_id}")
 
     def store_records(self, item: WorkItem, job: TrainingJob) -> None:
-        """Store the record files of the ended ``job`` of ``item`` (``TrainingComponent.job_records``) as the content
-        ``job_records_content(item.id)``; nothing when the component kept none. Raise ``WorkLeaseLostError`` on loss
-        of the claim. Discard a cancelled upload when this attempt published no checkpoint. A replacement attempt
-        or a committed step may still read the shared record name."""
+        """Register an attempt before its upload and mark it stored only after a successful write.
+
+        The queue selects the records on finish or terminal failure. A lost lease cannot change another
+        attempt's files. The sweep can retry the discard even if the worker dies during upload.
+        """
         records = self.component.job_records(job.job_id)
         if records is None:
             return
-        self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
-        backend = self.backends(job.scenario)
-        self.store_content(item, job_records_content(item.id), records)
-        current = self.queue.read(JOBS_QUEUE, item.id)
-        if (
-            current is not None
-            and (current.created_sequence, current.attempt_count) == (item.created_sequence, item.attempt_count)
-            and current.state == "failed"
-            and not current.progress
-        ):
-            # Control cancelled this attempt, and no step names the records. The discard runs outside the queue's
-            # lock: it can be a slow push, and only a retry of the final item could reuse the name meanwhile.
-            backend.contents.discard(job_records_content(item.id))
-        self.check_job_claim(item, current)
+        uploads = record_uploads(item)
+        key = str(item.attempt_count)
+        uploads[key] = "uploading"
+        self.queue.write_metadata(JOBS_QUEUE, item.id, RECORD_UPLOADS_KEY, dict(uploads), lease=item)
+        content = job_records_content(item.id, created_sequence=item.created_sequence, attempt=item.attempt_count)
+        self.store_content(item, content, records)
+        uploads[key] = "stored"
+        try:
+            self.queue.write_metadata(JOBS_QUEUE, item.id, RECORD_UPLOADS_KEY, dict(uploads), lease=item)
+        except WorkLeaseLostError:
+            self.backends(job.scenario).contents.discard(content)
+            raise
 
     def store_content(self, item: WorkItem, name: str, directory: Path) -> None:
         """Store ``directory`` as the content ``name`` of the scenario of the job ``item``. Raise
@@ -541,7 +549,7 @@ def discard_ended_content(
     give_up_before: float,
     held: Collection[str] = (),
 ) -> tuple[str, ...]:
-    """Discard the stored content of every checkpoint of the job items that ended before ``ended_before``
+    """Discard unselected record uploads and checkpoints of the job items that ended before ``ended_before``
     (seconds), and return the IDs of those items that must stay because their content could not be discarded.
     ``held`` names the items that stay with their content; the result does not name them.
 
@@ -558,7 +566,16 @@ def discard_ended_content(
             continue
         names: tuple[str, ...] = ()
         try:
+            uploads = record_uploads(item)
+            candidates = [
+                job_records_content(item.id, created_sequence=item.created_sequence, attempt=int(attempt))
+                for attempt, state in uploads.items()
+                if state != "absent"
+            ]
             names = JobMetadata.of(item).stored_content
+            if candidates:
+                retained = queue.retained_job_records(item.scenario, item.id)
+                names = tuple(content for content in (*candidates, *names) if content != retained)
             if not names:
                 # A job that stored nothing needs no artifact store: opening one can be a clone.
                 continue
@@ -568,9 +585,9 @@ def discard_ended_content(
         except Exception:
             # A sweep reads every scenario's backend, also a plugin's: one failure must not stop the others.
             if item.ended_at < give_up_before:
-                logger.exception("gave up on the stored checkpoints %s of job %s; they stay stored", names, item.id)
+                logger.exception("gave up on the stored content %s of job %s; they stay stored", names, item.id)
             else:
-                logger.exception("could not discard the stored checkpoints of job %s; the next sweep tries", item.id)
+                logger.exception("could not discard the stored content of job %s; the next sweep tries", item.id)
                 kept.append(item.id)
     return tuple(kept)
 

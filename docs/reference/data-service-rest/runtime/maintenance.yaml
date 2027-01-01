@@ -29,6 +29,58 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Expired'}
         default: {$ref: common.yaml#/components/responses/Error}
+  /internal/v1/maintenance/job-records:
+    post:
+      operationId: runtimeMaintenanceJobRecords
+      summary: Read the retained record name for one job (Control only)
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scenario: {$ref: common.yaml#/components/schemas/Identifier}
+                job_id: {$ref: common.yaml#/components/schemas/Identifier}
+              required: [scenario, job_id]
+              additionalProperties: false
+      responses:
+        '200':
+          description: Selected content name, null for explicit absence, or the legacy name for older history.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  content: {type: [string, 'null'], minLength: 1}
+                required: [content]
+                additionalProperties: false
+        default: {$ref: common.yaml#/components/responses/Error}
+  /internal/v1/maintenance/forget-job-records:
+    post:
+      operationId: runtimeMaintenanceForgetJobRecords
+      summary: Remove the selections of a deleted scenario (Control only)
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scenario: {$ref: common.yaml#/components/schemas/Identifier}
+              required: [scenario]
+              additionalProperties: false
+      responses:
+        '200':
+          description: The selections have been removed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Empty'}
+        default: {$ref: common.yaml#/components/responses/Error}
   /internal/v1/maintenance/retention:
     post:
       operationId: runtimeMaintenanceRetention

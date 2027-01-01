@@ -39,13 +39,14 @@ from reef.core.work.evaluation import (
     EvaluationRollout,
     RolloutResult,
     rollout_item_id,
+    rollout_of,
 )
 from reef.core.work.queue import NewWork
 from reef.data.assignments import checked_metadata
 from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.storage.scenario.evaluations import EvaluationStart, EvaluationStateConflictError
+from reef.storage.scenario.evaluations import EvaluationSource, EvaluationStart, EvaluationStateConflictError
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 from tests.support.coordination import memory_coordination
@@ -129,8 +130,10 @@ def test_early_decisions_reject_invalid_inputs() -> None:
 @pytest.mark.property
 @pytest.mark.parametrize("enabled", [False, True])
 def test_stop_when_decided_survives_settings_and_request_json(enabled: bool) -> None:
-    settings = ArtifactEvaluationSettings(
-        model="m", task_names=("t1",), **({"stop_when_decided": True} if enabled else {})
+    settings = (
+        ArtifactEvaluationSettings(model="m", task_names=("t1",), stop_when_decided=True)
+        if enabled
+        else ArtifactEvaluationSettings(model="m", task_names=("t1",))
     )
     encoded = settings.to_json()
     assert ("stop_when_decided" in encoded) is enabled
@@ -170,8 +173,8 @@ def evaluation_control(queue: WorkQueue, scenario: SimpleNamespace) -> ArtifactE
         lifecycle=SimpleNamespace(candidates=None, access=access),
         settings=None,
         serving=SimpleNamespace(registry=registry),
-        data=DataAccess(None, queue, None),
-        evaluation_reads=EvaluationReads(source, queue, None),
+        data=DataAccess(None, queue, Mock()),
+        evaluation_reads=EvaluationReads(cast(EvaluationSource, source), queue, None),
         coordination=SimpleNamespace(served_models=None, serving_requests=None),
     )
     return assemble_evaluations(cast(Dispatcher, dispatcher))
@@ -217,7 +220,8 @@ def make_harness_eval(
         sandbox="docker",
         **{"stop_when_decided": True, **request_options},
     )
-    store = SQLiteScenarioDatabase().evaluation_store()
+    database = SQLiteScenarioDatabase()
+    store = database.evaluation_store()
     store.create(
         evaluation_id=evaluation_id,
         owner="owner-1",
@@ -229,11 +233,16 @@ def make_harness_eval(
     scenario = SimpleNamespace(
         name="s1",
         activation_rule=EvaluatedActivation(min_mean_score=min_mean_score, min_scored_share=min_scored_share),
-        store=SimpleNamespace(evaluations=store),
+        store=SimpleNamespace(evaluations=store, states=database.state_storage()),
     )
     for index in range(queued_count):
         queue.append(first_rollout_work(evaluation_id, index))
     return evaluation_control(queue, scenario), queue, store, evaluation_id
+
+
+def present[T](row: T | None) -> T:
+    assert row is not None
+    return row
 
 
 def finish_rollouts(queue: WorkQueue, evaluation_id: str, count: int, score: RolloutScore) -> None:
@@ -244,90 +253,74 @@ def finish_rollouts(queue: WorkQueue, evaluation_id: str, count: int, score: Rol
         queue.finish(EVALUATIONS_QUEUE, claimed.id, "worker-1", RolloutResult(score).to_json())
 
 
-@pytest.mark.unit
-def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
-    evaluations, queue, store, evaluation_id = make_harness_eval(min_scored_share=0.75)
-    # Fail first 2 of 4 rollouts => max scored share is 2/4 = 0.5 < 0.75 regardless of score bounds.
-    finish_rollouts(queue, evaluation_id, 2, RolloutScore.failed())
-    assert evaluations.results.settle_rollout_prefix("s1", store.read(evaluation_id)) is None
-    evaluations.results.settle("s1", evaluation_id)
-    stopped = store.read(evaluation_id)
-    assert (stopped.state, stopped.stop_reason, evaluation_stop_reason(stopped)) == (
-        "failed",
-        "decided_stop",
-        "decided_stop",
+@pytest.mark.property
+def test_settlement_closes_exactly_the_unreachable_shares_until_resume() -> None:
+    # Include unbounded means and a benchmark whose only task has not run yet.
+    mix = EvaluationCollection(
+        name="bench-mix", average="benchmark", benchmarks=(("bench_a", TASK_NAMES[:3]), ("bench_b", TASK_NAMES[3:]))
     )
-    assert stopped.error.startswith(DECIDED_STOP_PREFIX)
-    for index in (2, 3):
-        remaining = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, index, 0))
-        assert (remaining.state, remaining.error, rollout_cancelled(remaining)) == ("failed", DECIDED_ERROR, True)
-
-    # With stop_when_decided=False, the same failed rollouts do NOT stop early.
-    evaluations, queue, store, evaluation_id = make_harness_eval(min_scored_share=0.75, stop_when_decided=False)
-    finish_rollouts(queue, evaluation_id, 2, RolloutScore.failed())
-    evaluations.results.settle("s1", evaluation_id)
-    assert store.read(evaluation_id).state == "running"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("finished_count", "options"),
-    [
-        # RolloutScore permits values > 1, so two scores of 0 do not decide the mean.
-        (2, {}),
-        # Benchmark-weighted collection: three scores of 0 in benchmark A and one task left in benchmark B.
-        (
-            3,
-            {
-                "min_mean_score": 0.4,
-                "collection": EvaluationCollection(
-                    name="bench-mix",
-                    average="benchmark",
-                    benchmarks=(("bench_a", ("t1", "t2", "t3")), ("bench_b", ("t4",))),
-                ),
-            },
-        ),
-    ],
-    ids=["unbounded-mean", "benchmark-mean"],
-)
-def test_settle_keeps_an_evaluation_running_that_no_scored_share_decides(finished_count, options) -> None:
-    evaluations, queue, store, evaluation_id = make_harness_eval(**options)
-    finish_rollouts(queue, evaluation_id, finished_count, RolloutScore.scored(0.0))
-    assert evaluations.results.settle_rollout_prefix("s1", store.read(evaluation_id)) is None
-    evaluations.results.settle("s1", evaluation_id)
-    assert store.read(evaluation_id).state == "running"
-    assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 3, 0)).state == "queued"
-
-
-@pytest.mark.unit
-def test_resume_bypasses_decided_stop() -> None:
-    evaluations, queue, store, evaluation_id = make_harness_eval(min_scored_share=0.75)
-    finish_rollouts(queue, evaluation_id, 2, RolloutScore.failed())
-    evaluations.results.settle("s1", evaluation_id)
-    assert store.read(evaluation_id).stop_reason == "decided_stop"
-
-    assert evaluations.run_again("s1", evaluation_id, "resume").state == "running"
-    assert store.read(evaluation_id).state == "running"
-    first = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
-    assert first.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
-    for index in (2, 3):
-        remaining = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, index, 0))
-        assert remaining.state == "queued" and remaining.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
+    for enabled, finished, failed, collection in product(
+        (True, False), range(1, len(TASK_NAMES)), (False, True), (None, mix)
+    ):
+        evaluations, queue, store, evaluation_id = make_harness_eval(
+            min_mean_score=0.7 if collection is None else 0.4,
+            min_scored_share=0.75 if failed else 0.0,
+            stop_when_decided=enabled,
+            collection=collection,
+        )
+        finish_rollouts(queue, evaluation_id, finished, RolloutScore.failed() if failed else RolloutScore.scored(0.0))
+        assert evaluations.results.settle_rollout_prefix("s1", present(store.read(evaluation_id))) is (
+            None if enabled else False
+        )
+        evaluations.results.settle("s1", evaluation_id)
+        row = present(store.read(evaluation_id))
+        decided = enabled and failed and (4 - finished) / 4 < 0.75
+        ids = [rollout_item_id(evaluation_id, i, 0) for i in range(len(TASK_NAMES))]
+        for i, item_id in enumerate(ids):
+            item = present(queue.read(EVALUATIONS_QUEUE, item_id))
+            if i < finished:
+                assert item.state == "finished"
+            elif decided:
+                assert (item.state, item.error, rollout_cancelled(item)) == ("failed", DECIDED_ERROR, True)
+            else:
+                assert item.state == "queued"
+        if not decided:
+            assert row.state == "running" and row.stop_reason is None
+            continue
+        assert (row.state, row.stop_reason, evaluation_stop_reason(row)) == ("failed", "decided_stop", "decided_stop")
+        assert present(row.error).startswith(DECIDED_STOP_PREFIX)
+        assert present(evaluations.run_again("s1", evaluation_id, "resume")).state == "running"
+        # Re-reading the same prefix after resume must not decide the evaluation again.
+        evaluations.results.settle("s1", evaluation_id)
+        assert present(store.read(evaluation_id)).state == "running"
+        for item_id in [ids[0], *ids[finished:]]:
+            item = present(queue.read(EVALUATIONS_QUEUE, item_id))
+            assert item.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
+            if item_id != ids[0]:
+                assert item.state == "queued"
 
 
-@pytest.mark.unit
-def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> None:
+@pytest.mark.integration
+def test_retry_freezes_unstarted_tasks_until_explicit_resume() -> None:
     evaluations, queue, store, evaluation_id = make_harness_eval(
         min_mean_score=0.5, min_scored_share=1.0, queued_count=1, max_concurrent_rollouts=1
     )
     first_id, second_id = (rollout_item_id(evaluation_id, index, 0) for index in (0, 1))
     finish_rollouts(queue, evaluation_id, 1, RolloutScore.failed())
     evaluations.results.settle("s1", evaluation_id)
-    assert store.read(evaluation_id).stop_reason == "decided_stop"
+    assert present(store.read(evaluation_id)).stop_reason == "decided_stop"
     assert queue.read(EVALUATIONS_QUEUE, second_id) is None
 
-    assert evaluations.run_again("s1", evaluation_id, "retry").state == "running"
-    first = queue.read(EVALUATIONS_QUEUE, first_id)
+    assert present(evaluations.run_again("s1", evaluation_id, "retry")).state == "running"
+    first = present(queue.read(EVALUATIONS_QUEUE, first_id))
+    # Control may freeze the remaining share; a worker cannot forge the same marks.
+    for key, val in ((DECIDED_STOP_BYPASS_METADATA, True), (RETRY_STOP_REASON_METADATA, "decided_stop")):
+        with pytest.raises(ValueError, match=f"metadata key {key!r} is not a worker annotation"):
+            checked_metadata(EVALUATIONS_CONTRACT, first, {key: val})
+        assert checked_metadata(EVALUATIONS_CONTRACT, first, {key: val}, allow_control_keys=True) == {key: val}
+    with pytest.raises(ValueError):
+        checked_metadata(EVALUATIONS_CONTRACT, first, {DECIDED_STOP_BYPASS_METADATA: "yes"}, allow_control_keys=True)
+
     assert first.metadata.get(RETRY_STOP_METADATA) == 3
     assert first.metadata.get(RETRY_STOP_REASON_METADATA) == "decided_stop"
     assert queue.read(EVALUATIONS_QUEUE, second_id) is None
@@ -335,76 +328,57 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
     # After the retried rollout succeeds, unstarted rollouts still wait for resume with decided_stop.
     finish_rollouts(queue, evaluation_id, 1, RolloutScore.scored(1.0))
     evaluations.results.settle("s1", evaluation_id)
-    stopped = store.read(evaluation_id)
+    stopped = present(store.read(evaluation_id))
     assert (stopped.state, stopped.stop_reason) == ("failed", "decided_stop")
-    assert stopped.error.startswith(DECIDED_STOP_PREFIX)
+    assert present(stopped.error).startswith(DECIDED_STOP_PREFIX)
     assert queue.read(EVALUATIONS_QUEUE, second_id) is None
 
     # Explicit resume clears the stop markers, sets bypass, and admits the next unstarted rollout.
-    assert evaluations.run_again("s1", evaluation_id, "resume").state == "running"
-    first = queue.read(EVALUATIONS_QUEUE, first_id)
+    assert present(evaluations.run_again("s1", evaluation_id, "resume")).state == "running"
+    first = present(queue.read(EVALUATIONS_QUEUE, first_id))
     assert first.metadata.get(RETRY_STOP_METADATA) is False
     assert first.metadata.get(RETRY_STOP_REASON_METADATA) is False
     assert first.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
-    assert queue.read(EVALUATIONS_QUEUE, second_id) is not None
+    second = present(queue.read(EVALUATIONS_QUEUE, second_id))
+    assert second.state == "queued" and rollout_of(second).task_name == TASK_NAMES[1]
+    assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 2, 0)) is None
 
 
-@pytest.mark.unit
-def test_worker_metadata_rejects_control_decided_stop_keys() -> None:
-    _, queue, _, evaluation_id = make_harness_eval(queued_count=1)
-    item = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
-    for key, val in ((DECIDED_STOP_BYPASS_METADATA, True), (RETRY_STOP_REASON_METADATA, "decided_stop")):
-        with pytest.raises(ValueError, match=f"metadata key {key!r} is not a worker annotation"):
-            checked_metadata(EVALUATIONS_CONTRACT, item, {key: val})
-        assert checked_metadata(EVALUATIONS_CONTRACT, item, {key: val}, allow_control_keys=True) == {key: val}
-    with pytest.raises(ValueError):
-        checked_metadata(EVALUATIONS_CONTRACT, item, {DECIDED_STOP_BYPASS_METADATA: "yes"}, allow_control_keys=True)
-
-
-@pytest.mark.unit
-def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    evaluations, queue, store, evaluation_id = make_harness_eval(min_scored_share=1.0)
-    item_ids = [rollout_item_id(evaluation_id, index, 0) for index in range(4)]
-    queue.cancel_items(EVALUATIONS_QUEUE, item_ids, CANCELLED_ERROR)
-    store.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=time.time(), stop_reason="cancelled")
-
-    assert evaluations.run_again("s1", evaluation_id, "resume").state == "running"
-    for item_id in item_ids:
-        assert queue.read(EVALUATIONS_QUEUE, item_id).metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
-
-    # If retention removes a row before write_metadata persists the bypass, resume raises conflict before reopening.
-    store.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=time.time(), stop_reason="cancelled")
-    queue.cancel_items(EVALUATIONS_QUEUE, item_ids, CANCELLED_ERROR)
-    monkeypatch.setattr(queue, "write_metadata", Mock(return_value=None))
-    with pytest.raises(EvaluationStateConflictError, match="no longer keeps its rollouts"):
-        evaluations.run_again("s1", evaluation_id, "resume")
-    assert store.read(evaluation_id).state == "failed"
-
-
-@pytest.mark.unit
-def test_resume_pending_start_appends_valid_newwork_and_sets_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
-    def cancelled_before_its_first_work() -> tuple[ArtifactEvaluations, WorkQueue, SQLEvaluationStore, str, str]:
-        work = first_rollout_work("eval-decided-1", 0)
-        evaluations, queue, store, evaluation_id = make_harness_eval(
-            queued_count=0, first_work_json=json.dumps(asdict(work))
-        )
-        store.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=time.time(), stop_reason="cancelled")
-        return evaluations, queue, store, evaluation_id, work.id
-
-    evaluations, queue, store, evaluation_id, work_id = cancelled_before_its_first_work()
-    assert evaluations.run_again("s1", evaluation_id, "resume").state == "running"
-    assert store.pending_start(evaluation_id) is None
-    assert queue.read(EVALUATIONS_QUEUE, work_id).metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
-
-    # When bypass write returns None or raises after append, the appended item is cancelled and the start stays pending.
-    for write, error, message in (
+@pytest.mark.integration
+def test_resume_recovers_cancelled_work_only_after_bypass_is_durable(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = first_rollout_work("eval-decided-1", 0)
+    faults = (
+        (None, None, ""),
         (Mock(return_value=None), EvaluationStateConflictError, "no longer keeps its rollouts"),
         (Mock(side_effect=RuntimeError("metadata write failed")), RuntimeError, "metadata write failed"),
-    ):
-        evaluations, queue, store, evaluation_id, work_id = cancelled_before_its_first_work()
-        monkeypatch.setattr(queue, "write_metadata", write)
-        with pytest.raises(error, match=message):
-            evaluations.run_again("s1", evaluation_id, "resume")
-        assert store.pending_start(evaluation_id) is not None
-        cancelled = queue.read(EVALUATIONS_QUEUE, work_id)
-        assert (cancelled.state, cancelled.error) == ("failed", CANCELLED_ERROR)
+    )
+    for pending, (write, error, message) in product((True, False), faults):
+        evaluations, queue, store, evaluation_id = make_harness_eval(
+            queued_count=0 if pending else 4,
+            first_work_json=json.dumps(asdict(first)) if pending else None,
+            min_scored_share=1.0,
+        )
+        ids = [rollout_item_id(evaluation_id, i, 0) for i in range(1 if pending else 4)]
+        if not pending:
+            queue.cancel_items(EVALUATIONS_QUEUE, ids, CANCELLED_ERROR)
+        store.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=time.time(), stop_reason="cancelled")
+        start = store.pending_start(evaluation_id)
+        if error is None:
+            assert present(evaluations.run_again("s1", evaluation_id, "resume")).state == "running"
+            assert store.pending_start(evaluation_id) is None
+            for item_id in ids:
+                item = present(queue.read(EVALUATIONS_QUEUE, item_id))
+                assert item.state == "queued" and item.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
+            continue
+        with monkeypatch.context() as patch:
+            patch.setattr(queue, "write_metadata", write)
+            with pytest.raises(error, match=message):
+                evaluations.run_again("s1", evaluation_id, "resume")
+        if pending:
+            assert start is not None and store.pending_start(evaluation_id) == start
+        else:
+            assert present(store.read(evaluation_id)).state == "failed"
+        for item_id in ids:
+            cancelled = present(queue.read(EVALUATIONS_QUEUE, item_id))
+            assert (cancelled.state, cancelled.error) == ("failed", CANCELLED_ERROR)
+            assert DECIDED_STOP_BYPASS_METADATA not in cancelled.metadata

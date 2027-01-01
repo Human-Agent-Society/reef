@@ -470,6 +470,7 @@ class WorkQueue(ABC):
         *,
         now: float | None = None,
         keep_deferrals: bool = False,
+        expected_attempt: int | None = None,
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem | None:
         """Make a final item ``queued`` again, for the producer that added it, so that a worker takes it once more.
@@ -481,7 +482,8 @@ class WorkQueue(ABC):
         sets those keys in the same change and cannot contain ``TAKE_RESERVED_METADATA``. It loses its result and its ``ended_at``, keeps the error
         of a failed item as its last error, and is available at ``now``. A worker can take it whatever its ``attempt_count`` is, so the item gets at least one more attempt;
         a retryable failure of that attempt queues it again only while ``has_attempts_left``. Return the item, or
-        None when it does not exist; an item that is not final does not change.
+        None when it does not exist. Leave a nonfinal item unchanged. With ``expected_attempt``, compare the
+        attempt count in the same transaction and leave a different attempt unchanged.
         """
 
     @abstractmethod
@@ -500,7 +502,20 @@ class WorkQueue(ABC):
         string.
 
         The queue reserves ``TAKE_RESERVED_METADATA`` for take. Setting one here raises ValueError.
+        Registering a record upload requires the current jobs claim, including its creation sequence.
         """
+
+    @abstractmethod
+    def retained_job_records(self, scenario: str, job_id: str) -> str | None:
+        """The name of the selected job records, None for explicit absence, or the legacy name for old history.
+
+        A worker's terminal finish or failure selects the records of its own attempt in the same transaction.
+        The selection stays until the scenario is deleted, even after the job expires.
+        """
+
+    @abstractmethod
+    def forget_job_records(self, scenario: str) -> None:
+        """Forget the selected job records of a deleted scenario after its jobs have been cancelled."""
 
     @abstractmethod
     def read(self, queue: str, item_id: str) -> WorkItem | None:

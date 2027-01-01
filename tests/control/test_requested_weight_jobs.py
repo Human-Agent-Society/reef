@@ -39,7 +39,7 @@ from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_jobs import JobStatus
 from reef.core.training_request import TrainingRequest
 from reef.core.work.queue import NewWork, WorkItem
-from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
+from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, job_records_content
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.data.http_client import RemoteQueueUnavailableError
 from reef.execution.listener import bind_listener
@@ -56,7 +56,7 @@ from reef.storage.scenario.store import ScenarioStore
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
-from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, job_records_content, scenario_requests
+from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, scenario_requests
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types.results import TrainingCommit
 from tests.support.component_trainers import checked_commit, stop_workers, wait_for_job_check

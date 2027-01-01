@@ -1385,8 +1385,19 @@ out of new evaluations and training.
        nonnegative integer ``attempt_count``. Only matching failed rollouts run again. A count below the stored count,
        or equal to the count of an attempt that has not ended, replays without changing that rollout.
 
-**Response:** 202 with the fields of `Start an evaluation`_; ``state`` is ``running`` unless ``expected_attempts``
-replayed an already retried selection, in which case the evaluation keeps its current state.
+   ``operation_id`` : string
+       An optional ID for one retry or resume of this evaluation. Use a nonblank string of at most 256 characters.
+       Repeat the same operation, ID and options after a lost reply. Control returns the evaluation's current state,
+       even if the new attempt already failed or the evaluation was cancelled. A different operation or options
+       with that ID return 409. To select newly failed attempts, use a fresh ID.
+
+Control records the selected attempts and concurrency limit before changing the evaluation. After a restart it
+finishes any pending retry or resume before settling the evaluation. While the operation is pending, control
+defers any activation based on the previous scores. A later cancellation supersedes an unfinished operation.
+Control logs the number and age of pending operations on startup. Recovery requires the original queue
+rows. If retention removed one, check the recovery error, cancel the pending operation and start a new evaluation.
+
+**Response:** 202 with the fields of `Start an evaluation`_. A replay returns the current state.
 
 **Errors:**
 
@@ -1397,7 +1408,8 @@ replayed an already retried selection, in which case the evaluation keeps its cu
    404
        An unknown evaluation.
    409
-       ``evaluation_state_conflict``: no matching rollout can run again, or the whole-evaluation retention check
+       ``evaluation_state_conflict``: another operation is pending, the operation ID conflicts,
+       no matching rollout can run again, or the whole-evaluation retention check
        rejected an ended evaluation whose rollouts expired. That check runs before ``expected_attempts`` validation.
        It rejects a ``finished`` evaluation missing any rollout, or an ended evaluation with no kept items or a gap
        in the retained rollout or template layout. Start a new evaluation. ``retry_selection_conflict``: the
@@ -1436,7 +1448,10 @@ failed: use `Retry failed rollouts`_ for it.
    ``max_concurrent_rollouts`` : integer or null : the limit stays
        The new limit of rollouts at once. Null removes it.
 
-**Response:** 202 with the fields of `Start an evaluation`_; ``state`` is ``running``.
+   ``operation_id`` : string
+       As in `Retry failed rollouts`_. The ID is shared across retries and resumes of this evaluation.
+
+**Response:** 202 with the fields of `Start an evaluation`_. A replay returns the current state.
 
 **Errors:**
 
@@ -1447,7 +1462,7 @@ failed: use `Retry failed rollouts`_ for it.
    404
        An unknown evaluation.
    409
-       No such rollout, or the rollouts expired. Start a new evaluation.
+       Another operation is pending, the operation ID conflicts, no such rollout exists, or the rollouts expired.
 
 **Example:**
 
