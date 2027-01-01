@@ -67,7 +67,7 @@ from reef.storage.data.items import (
 )
 from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
-from reef.storage.data.metadata import ListChange
+from reef.storage.data.metadata import ListChange, created_metadata, patched_metadata
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import (
     MAX_SET_ATTRIBUTES_BYTES,
@@ -2772,6 +2772,22 @@ def test_a_trajectory_that_a_verifier_wrote_is_no_scenarios_data(store):
     ):
         with pytest.raises(ValueError, match=message):
             store.create("acme", [NewItem("coding/other", ATIF, metadata)])
+
+
+@given(st.one_of(st.lists(st.integers()), st.dictionaries(st.sampled_from(["a", "b"]), st.booleans())), st.booleans())
+@example([], False)
+def test_evaluation_reply_policy_compares_the_json_value_of_copied_metadata(legacy, policy):
+    field = "evaluation_requires_unique_reply"
+    item = evaluation_call(1, 1, 0)[1]
+    # Before the policy bit existed, metadata could use the name for any JSON value.
+    metadata = created_metadata("acme", {**item.metadata, field: legacy})
+    assert patched_metadata(metadata, {}) == metadata
+    assert patched_metadata(metadata, {"note": "ok"})[field] == legacy
+    current = {**metadata, field: policy}
+    assert patched_metadata(current, {field: policy})[field] is policy
+    for other in (not policy, int(policy), None):
+        with pytest.raises(ValueError, match="reply policy"):
+            patched_metadata(current, {field: other})
 
 
 def test_the_metadata_of_an_evaluation_call_is_checked(store):

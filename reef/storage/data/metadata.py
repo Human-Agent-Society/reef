@@ -373,12 +373,12 @@ def patched_metadata(metadata: Mapping[str, Any], patch: Mapping[str, Any]) -> d
     for key in FIXED_KEYS:
         if patched.get(key) != metadata.get(key):
             raise ValueError(f"metadata.{key} is set at creation and never changes")
-    if (
-        metadata["kind"] == "record"
-        and metadata.get("evaluation_id") is not None
-        and patched.get("evaluation_requires_unique_reply") is not metadata.get("evaluation_requires_unique_reply")
-    ):
-        raise ValueError("an evaluation call's reply policy is set at creation and never changes")
+    if metadata["kind"] == "record" and metadata.get("evaluation_id") is not None:
+        original = metadata.get("evaluation_requires_unique_reply")
+        policy = patched.get("evaluation_requires_unique_reply")
+        # A patch copies legacy container values. Only a literal False permits retry substitution, never 0.
+        if type(policy) is not type(original) or policy != original:
+            raise ValueError("an evaluation call's reply policy is set at creation and never changes")
     if metadata.get("artifact_id") not in (None, patched.get("artifact_id")):
         raise ValueError("metadata.artifact_id is set once and never changes")
     check_finite_numbers(patched, "metadata")
