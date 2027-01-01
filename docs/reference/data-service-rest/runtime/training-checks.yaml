@@ -461,6 +461,20 @@ components:
       oneOf:
       - type: object
         properties:
+          check: {$ref: ../messages.schema.json#/$defs/DraftCheckPayload/properties/check}
+          job_id: {$ref: ../messages.schema.json#/$defs/DraftCheckPayload/properties/job_id}
+          parameters: {$ref: ../messages.schema.json#/$defs/DraftCheckPayload/properties/parameters}
+          sample_kind: {$ref: ../messages.schema.json#/$defs/DraftCheckPayload/properties/sample_kind}
+          scenario: {$ref: common.yaml#/components/schemas/Identifier}
+          check_id: {$ref: common.yaml#/components/schemas/Identifier}
+          ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
+          available_at: {$ref: common.yaml#/components/schemas/UtcTime}
+          max_attempts: {type: integer, minimum: 1}
+          backend: {$ref: common.yaml#/components/schemas/Identifier}
+        required: [check, job_id, parameters, sample_kind, scenario, backend]
+        additionalProperties: false
+      - type: object
+        properties:
           check: {$ref: ../messages.schema.json#/$defs/JobCheckPayload/properties/check}
           job_id: {$ref: ../messages.schema.json#/$defs/JobCheckPayload/properties/job_id}
           job: {$ref: ../messages.schema.json#/$defs/JobCheckPayload/properties/job}

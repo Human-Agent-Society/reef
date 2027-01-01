@@ -21,10 +21,13 @@ from reef.core.errors import InternalError
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.core.work.training_requests import DataProgress, DataProgressSink
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
+from reef.protocol.training.modalities import TEXT_AND_IMAGES, TEXT_ONLY
 from reef.storage.data.items import NewItem
 from reef.storage.data.job_data import job_data_key
+from reef.storage.data.job_directories import JOB_DATA_WRITERS
 from reef.storage.scenario.samples import SampleStore
 from tests.support.harbor_tasks import task_for
 from tests.support.samples import open_sample_store
@@ -94,6 +97,104 @@ def test_admission_excludes_foreign_samples_and_applies_the_trainers_text_policy
     assert job_data.job_parameters(request) == {"seed": 3, "request": request_parameter(request)}
     assert job_data.write(training_request("upload")).sample_ids == ("upload",)
     assert job_data.write(request).directory.key == written.directory.key
+
+
+def image_upload(samples: SampleStore, name: str) -> None:
+    """Upload a trajectory with an image under ``name`` for the training of the scenario."""
+    image = {"type": "image", "source": {"media_type": "image/png", "path": "data:image/png;base64,AAAA"}}
+    row = {**TRAJECTORY.trajectory, "steps": [{"step_id": 1, "source": "user", "message": [image]}]}
+    samples.data.create(samples.owner, [NewItem(name, row, upload_metadata(samples))])
+
+
+class Reports(DataProgressSink):
+    """Keeps the written samples and the sample count of each report; with ``fails``, the store then does not answer."""
+
+    def __init__(self, *, fails: bool = False) -> None:
+        self.fails = fails
+        self.counts: list[tuple[int, int]] = []
+
+    def report_data(self, request_id: str, progress: DataProgress) -> None:
+        assert request_id == "t"
+        self.counts.append((progress.written_samples, progress.sample_count))
+        if self.fails:
+            raise OSError("the queue does not answer")
+
+
+def counted_reads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The count of samples of each later read of content."""
+    read, counts = SampleStore.read, []
+
+    def counted(store: SampleStore, sample_ids: Any) -> Any:
+        counts.append(len(sample_ids))
+        return read(store, sample_ids)
+
+    monkeypatch.setattr(SampleStore, "read", counted)
+    return counts
+
+
+@pytest.mark.integration
+def test_a_refused_draft_reads_no_sample_and_reports_no_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    job_data = request_job_data()
+    upload(job_data.samples.store, "a")
+    reads, reports, kinds = counted_reads(monkeypatch), Reports(), []
+
+    def refuse(kind: str) -> frozenset[str]:
+        kinds.append(kind)
+        raise ValueError("the parameters do not fit the image")
+
+    with pytest.raises(ValueError, match=r"^the parameters do not fit the image$"):
+        job_data.write(training_request("a"), refuse, sink=reports)
+    assert (kinds, reads, reports.counts, job_data.written) == (["trajectory"], [], [], None)
+
+
+@pytest.mark.integration
+def test_the_write_stops_at_the_first_sample_that_the_image_does_not_train_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("reef.control.trainers.request_job_data.REQUEST_BATCH_SAMPLES", 1)
+    job_data = request_job_data()
+    store = job_data.samples.store
+    names = [f"text-{index}" for index in range(100)]
+    upload(store, names[0])
+    image_upload(store, "picture")
+    upload(store, *names[1:])
+    request = training_request(names[0], "picture", *names[1:])
+    reads, reports = counted_reads(monkeypatch), Reports()
+    with pytest.raises(RequestDataError, match=r"^the trajectories 'picture' hold \['image'\], .* \['text'\]"):
+        job_data.write(request, lambda kind: TEXT_ONLY, sink=reports)
+    # The writers can hold some batches already. They start no other one.
+    assert sum(reads) <= 2 * JOB_DATA_WRITERS
+    assert reports.counts[0] == (0, 101)
+    assert all(written <= 1 for written, _ in reports.counts), "nothing after the image is written"
+    assert job_data.written is None and list(job_data.job_directories.directories.root.iterdir()) == []
+
+    # The same request trains with an image that takes images, and with no check, as before.
+    written = job_data.write(request, lambda kind: TEXT_AND_IMAGES)
+    assert (written.directory.sample_count, written.directory.modalities) == (101, TEXT_AND_IMAGES)
+    job_data.written = None
+    assert job_data.write(request).directory.key == written.directory.key
+
+
+@pytest.mark.integration
+def test_progress_counts_distinct_samples_from_zero_to_the_last_one_and_cannot_fail_the_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("reef.control.trainers.request_job_data.REQUEST_BATCH_SAMPLES", 2)
+    job_data = request_job_data()
+    upload(job_data.samples.store, *"abcde")
+    request = training_request(*"abcde")
+    reports = Reports(fails=True)
+    first = job_data.write(request, sink=reports)
+    assert reports.counts == [(0, 5), (5, 5)], "a fast write reports its start and its end alone"
+    assert job_data.write(request, sink=reports) is first and len(reports.counts) == 2, (
+        "written data is not written again"
+    )
+
+    job_data.written = None
+    reports.counts.clear()
+    monkeypatch.setattr("reef.control.trainers.request_job_data.PROGRESS_SECONDS", 0.0)
+    assert job_data.write(request, sink=reports).directory.key == first.directory.key
+    assert reports.counts == [(0, 5), (2, 5), (4, 5), (5, 5)]
 
 
 @pytest.mark.integration

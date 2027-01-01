@@ -160,6 +160,7 @@ def test_an_envelope_restores_private_selection_but_summarizes_only_source_count
         "created_at": "1970-01-01T00:00:00+00:00",
         "state": "queued",
         "error": None,
+        "data_progress": None,
     }
     private = replace(item, payload={**item.payload, "samples": [f"private-{i}" for i in range(len(samples))]})
     assert work_requests.request_of(private) != request

@@ -21,6 +21,8 @@ from reef.core.work.jobs import (
     ArchiveCheckPayload,
     ArtifactCheckPayload,
     CheckPayload,
+    CheckResult,
+    DraftCheckPayload,
     JobCheckPayload,
     JobPayload,
     JobRequestSummary,
@@ -57,10 +59,11 @@ from reef.observability.base import (
     TrainingExperimentEvent,
 )
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import WorkQueue
+from reef.storage.coordination.work_queue import WorkQueue, WorkRefusedError
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import (
     JobCheckPendingError,
+    JobDraft,
     ScenarioRoot,
     SnapshotStart,
     TrainingBackendFacts,
@@ -337,6 +340,10 @@ class JobQueueComponent(TrainingComponent):
       ``snapshot_start(artifact)`` raises as ``component.snapshot_start(artifact)`` does
       (``facts.check_import_start``), else returns ``SnapshotStart(revision).to_text()``. The training service
       makes the component's start of the snapshot when it takes a job that names it (``resolved_job``).
+    - ``check_draft(draft)`` is the answer of ``component.check_draft(draft)``, which it asks and reads as ``submit``
+      does the answer of ``check_job``, under ``DraftCheckPayload.item_id``. During a deployment, a Data Service of an
+      earlier release refuses such a check. The draft is then accepted with ``facts.modalities``: ``submit`` still
+      checks the whole job.
     - ``submit(job)`` adds ``job`` to the jobs queue after the training service accepted it
       (``component.check_job``). The view keeps no state of its own: the check of a job is the item
       ``JobCheckPayload.item_id`` of the ``training_checks`` queue. A call adds the item when there is none, and raises
@@ -411,8 +418,8 @@ class JobQueueComponent(TrainingComponent):
             )
         )
 
-    def read_answer(self, item: WorkItem, subject: str) -> None:
-        """Read the answer of the final check ``item`` about ``subject``: return when the component accepted, raise
+    def read_answer(self, item: WorkItem, subject: str) -> CheckResult:
+        """Read the answer of the final check ``item`` about ``subject``: return it when the component accepted, raise
         ``ValueError`` with its message when it refused, and ``RuntimeError`` when the check did not run."""
         result = CHECK_KIND_CONTRACT.result_of(item)
         if result is None:
@@ -422,22 +429,25 @@ class JobQueueComponent(TrainingComponent):
             )
         if result.refusal is not None:
             raise ValueError(result.refusal)
+        return result
 
-    def require_checked(self, job: TrainingJob) -> None:
-        """Return when the training service accepted ``job``; raise as ``submit`` does otherwise."""
-        check = JobCheckPayload.of(job)
+    def check_answer(self, check: DraftCheckPayload | JobCheckPayload, scenario: str) -> CheckResult:
+        """The answer of the training service that accepted ``check``, which ``scenario`` asks; raise as ``submit``
+        does otherwise."""
         item_id = check.item_id
-        pending = JobCheckPendingError(f"the {self.facts.name} training service has not checked job {job.job_id} yet")
+        pending = JobCheckPendingError(
+            f"the {self.facts.name} training service has not checked job {check.job_id} yet"
+        )
         item = self.queue.read(CHECKS_QUEUE, item_id)
         if item is None:
             self.queue.append(
                 CHECK_KIND_CONTRACT.new_work(
                     CHECKS_QUEUE,
                     item_id,
-                    job.scenario,
+                    scenario,
                     check_kind(self.facts.name),
                     CheckPayload(check),
-                    serial_key=scenario_checks_key(job.scenario),
+                    serial_key=scenario_checks_key(scenario),
                 )
             )
             raise pending
@@ -450,7 +460,23 @@ class JobQueueComponent(TrainingComponent):
             self.queue.write_metadata(CHECKS_QUEUE, item_id, ANSWER_READ_KEY, False)
             raise pending
         self.queue.write_metadata(CHECKS_QUEUE, item_id, ANSWER_READ_KEY, True)
-        self.read_answer(item, f"job {job.job_id}")
+        return self.read_answer(item, f"job {check.job_id}")
+
+    def require_checked(self, job: TrainingJob) -> None:
+        """Return when the training service accepted ``job``; raise as ``submit`` does otherwise."""
+        self.check_answer(JobCheckPayload.of(job), job.scenario)
+
+    def check_draft(self, draft: JobDraft) -> frozenset[str]:
+        check = DraftCheckPayload(draft.job_id, dict(draft.parameters), draft.sample_kind)
+        try:
+            answer = self.check_answer(check, draft.scenario)
+        except WorkRefusedError as exc:
+            # The queue refused the check, not the component the job.
+            logger.warning(
+                "the queue takes no check of a draft; job %s is checked with its data: %s", draft.job_id, exc
+            )
+            return self.facts.modalities
+        return frozenset(answer.modalities)
 
     def check_remote_artifact(self, names: Mapping[str, JsonValue]) -> None:
         # The check belongs to no scenario's work, so the item carries the backend's name in that place.
