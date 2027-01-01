@@ -21,6 +21,15 @@ TOKEN_REQUEST_KEYS = ("logprobs", "return_token_ids")
 #: Claude Code starts its system prompt with a block of this prefix. Its value changes with each request, so it would
 #: end the shared prefix of a conversation's turns, and with it the engine's prefix cache.
 BILLING_HEADER = "x-anthropic-billing-header:"
+#: Placeholder signature for thinking blocks from local models, which do not emit Anthropic's cryptographic
+#: signature. Clients such as pi treat a missing or blank signature as an aborted block and resend the thinking text
+#: as visible assistant content, so Reef sends this non-empty value and ignores it on return.
+LOCAL_THINKING_SIGNATURE = "reef-unsigned"
+
+
+def thinking_signature(value: object) -> str:
+    """Return ``value`` when it is a non-blank string, else ``LOCAL_THINKING_SIGNATURE``."""
+    return value if isinstance(value, str) and value.strip() else LOCAL_THINKING_SIGNATURE
 
 
 def strip_billing_header_blocks[BlockT](blocks: Sequence[BlockT]) -> list[BlockT]:
@@ -103,12 +112,34 @@ def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("Anthropic stop_sequences must be a list of non-empty strings")
         request["stop"] = list(stop_sequences)
 
+    output_config = payload.get("output_config")
+    if output_config is not None:
+        if not isinstance(output_config, Mapping):
+            raise ValueError("Anthropic output_config must be an object")
+        shape = output_config.get("format")
+        if shape is not None:
+            if (
+                not isinstance(shape, Mapping)
+                or shape.get("type") != "json_schema"
+                or not isinstance(shape.get("schema"), Mapping)
+            ):
+                raise ValueError("output_config.format must be a json_schema with an object schema")
+            request["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "output", "schema": shape["schema"], "strict": True},
+            }
+
     tools = anthropic_tools(payload.get("tools"))
     if tools is not None:
         request["tools"] = tools
         request["tool_choice"] = anthropic_tool_choice(payload.get("tool_choice"))
     elif payload.get("tool_choice") is not None:
         raise ValueError("Anthropic tool_choice requires tools")
+    thinking = payload.get("thinking")
+    if isinstance(thinking, Mapping) and thinking.get("type") in ("disabled", "between_tools"):
+        # An engine that takes the Messages call itself never converts through a provider, so name the
+        # Chat Completions form of thinking off, which its prompt renderer turns into a template argument.
+        request["reasoning_effort"] = "none"
     return request
 
 
@@ -290,10 +321,9 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
             {
                 "type": "thinking",
                 "thinking": reasoning,
-                # Local reasoning parsers do not produce Anthropic's
-                # cryptographic signature. Engines' own compatibility
-                # layers likewise emit an empty signature for local models.
-                "signature": "",
+                # Local reasoning parsers do not produce Anthropic's cryptographic signature;
+                # clients treat a blank signature as aborted thinking and resend it as text.
+                "signature": LOCAL_THINKING_SIGNATURE,
             }
         )
     text = message.get("content")
@@ -334,23 +364,55 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
         )
         if value is not None
     }
+    stop_sequence = matched_stop_sequence(original_request, choice)
     return {
         "id": f"msg_{uuid.uuid4().hex}",
         "type": "message",
         "role": "assistant",
         "model": str(original_request.get("model", response.get("model", ""))),
         "content": content,
-        "stop_reason": anthropic_stop_reason(choice.get("finish_reason")),
-        "stop_sequence": None,
+        "stop_reason": anthropic_stop_reason(choice.get("finish_reason"), stop_sequence=stop_sequence),
+        "stop_sequence": stop_sequence,
         "usage": usage_of(response) or {"input_tokens": 0, "output_tokens": 0},
         **aborted,
         **tokens,
     }
 
 
-def anthropic_stop_reason(value: Any) -> str:
+def matched_stop_sequence(original_request: Mapping[str, Any], choice: Mapping[str, Any]) -> str | None:
+    """Return the requested stop sequence that ended ``choice``, or None.
+
+    Reads SGLang's ``meta_info.finish_reason.matched`` and vLLM's ``meta_info.stop_reason`` only when ``choice``
+    stopped normally (``finish_reason`` is ``"stop"``, or ``"tool_calls"`` for a reply whose tool call was parsed),
+    and keeps the match only when it is one of ``original_request["stop_sequences"]``. A tool-call reply keeps
+    ``stop_reason: "tool_use"`` and still names the matched sequence, so its record shows that the model never
+    sampled the end-of-turn token.
+    """
+    if choice.get("finish_reason") not in ("stop", "tool_calls"):
+        return None
+    stop_sequences = original_request.get("stop_sequences")
+    if not isinstance(stop_sequences, Sequence) or isinstance(stop_sequences, (str, bytes)):
+        return None
+    meta = choice.get("meta_info")
+    if not isinstance(meta, Mapping):
+        return None
+    engine_finish = meta.get("finish_reason")
+    if isinstance(engine_finish, Mapping):
+        matched: object = engine_finish.get("matched") if engine_finish.get("type") == "stop" else None
+    elif engine_finish in (None, "stop"):
+        matched = meta.get("stop_reason")
+    else:
+        return None
+    if isinstance(matched, str) and matched and matched in stop_sequences:
+        return matched
+    return None
+
+
+def anthropic_stop_reason(value: object, *, stop_sequence: str | None = None) -> str:
     if value == "tool_calls":
         return "tool_use"
     if value == "length":
         return "max_tokens"
+    if value == "stop" and stop_sequence is not None:
+        return "stop_sequence"
     return "end_turn"

@@ -15,7 +15,7 @@ from dataclasses import replace
 from typing import Any
 
 from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate
-from reef.integration.tinker.sampling import TinkerSampler, TinkerSDKSampler
+from reef.integration.tinker.sampling import POISONED_CLIENT, TinkerSampler, TinkerSDKSampler
 from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerAlgorithm, TinkerCustomLoss, TokenRow
@@ -226,6 +226,8 @@ class TinkerSDKClient(TinkerClient):
     _service: Any
     #: The frozen base model's sampling client, made at the first KL term.
     base_client: Any | None
+    #: Guards lazy initialization and poisoned-client eviction of ``base_client``.
+    base_client_lock: threading.Lock
     #: The context window of each model that the service serves, read at the first need.
     context_windows: dict[str, int]
 
@@ -248,6 +250,7 @@ class TinkerSDKClient(TinkerClient):
         # On a service such as Spindle, a sampling client starts a sampler pool, so the frozen base's client is
         # made at the first KL term. Sampling for requests is the inference runtime's.
         self.base_client = None
+        self.base_client_lock = threading.Lock()
         self.context_windows = {}
 
     def _new_service(self) -> Any:
@@ -433,16 +436,18 @@ class TinkerSDKClient(TinkerClient):
         service = self._new_service()
         status = "errored"
         trainer = None
+        last_index = len(slices) - 1
         try:
             trainer = self._open_trainer(service, start)
-            for slice_steps, slice_rates in zip(slices, slice_learning_rates, strict=True):
+            for index, (slice_steps, slice_rates) in enumerate(zip(slices, slice_learning_rates, strict=True)):
                 # A slice's missing log probabilities come from the weights at the slice's start, as a separate
                 # ``train`` of the slice reads them, and as a recovery that resumes at that slice reads them. Scoring
                 # every slice at the job's start would give a slice other inputs after a restart.
                 step_metrics = self.run_steps(trainer, slice_steps, loss, slice_rates, kl_coef=kl_coef)
                 checkpoint = self._save(trainer)
+                if index == last_index:
+                    status = "success"
                 yield checkpoint, combined_step_metrics(step_metrics)
-            status = "success"
         finally:
             self._release_trainer(service, trainer, status)
 
@@ -477,19 +482,46 @@ class TinkerSDKClient(TinkerClient):
             self.context_windows = served_context_windows(self._service)
         return self.context_windows.get(self._model)
 
+    def get_base_client(self):
+        """The frozen base model's sampling client, created once under ``base_client_lock``."""
+        client = self.base_client
+        if client is None:
+            with self.base_client_lock:
+                client = self.base_client
+                if client is None:
+                    client = self._service.create_sampling_client(base_model=self._model).result(
+                        timeout=self._config.train_timeout_s
+                    )
+                    self.base_client = client
+        return client
+
+    def forget_base_client(self, client: object) -> None:
+        """Clear ``base_client`` when it is still ``client`` so a concurrent replacement is kept."""
+        with self.base_client_lock:
+            if self.base_client is client:
+                self.base_client = None
+
     def chat_template(self, template_kwargs: Mapping[str, Any]) -> ChatTemplate:
-        if self.base_client is None:
-            self.base_client = self._service.create_sampling_client(base_model=self._model)
-        return TokenizerChatTemplate(self.base_client.get_tokenizer(), template_kwargs)
+        return TokenizerChatTemplate(self.get_base_client().get_tokenizer(), template_kwargs)
 
     def _base_logprobs(self, rows: Sequence[TokenRow]) -> list[list[float]]:
-        if self.base_client is None:
-            self.base_client = self._service.create_sampling_client(base_model=self._model)
         timeout = self._config.train_timeout_s
-        futures = [self.base_client.compute_logprobs(self._sdk.ModelInput.from_ints(list(row.tokens))) for row in rows]
+        for attempt in range(2):
+            base_client = self.get_base_client()
+            try:
+                futures = [
+                    base_client.compute_logprobs(self._sdk.ModelInput.from_ints(list(row.tokens))) for row in rows
+                ]
+                values_by_row = [future.result(timeout=timeout) for future in futures]
+                break
+            except self._sdk.BadRequestError as exc:
+                if POISONED_CLIENT in str(exc) and attempt == 0:
+                    # Tinker refuses every later call on a client that it poisoned, such as one left idle too long.
+                    self.forget_base_client(base_client)
+                    continue
+                raise
         result = []
-        for row, future in zip(rows, futures, strict=True):
-            values = future.result(timeout=timeout)
+        for row, values in zip(rows, values_by_row, strict=True):
             if len(values) != len(row.tokens):
                 raise ValueError("Tinker base log probabilities do not align with the captured tokens")
             response = values[-len(row.mask) :]

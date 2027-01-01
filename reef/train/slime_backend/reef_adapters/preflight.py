@@ -9,6 +9,7 @@ again before it builds the model.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
@@ -47,6 +48,45 @@ def validate_slime_args(args: SlimeArguments, spec: SlimeAlgorithm | None) -> No
         )
     if args.release_train:
         raise ValueError("the training workers keep running through a job; remove --release-train")
+    validate_update_weight_transport(args)
+
+
+def validate_update_weight_transport(args: SlimeArguments, *, source: str | None = None) -> None:
+    """Validate ``update_weight_transport`` against ``update_weight_mode``.
+
+    In ``"delta"`` mode, Slime uses ``UpdateWeightFromDiskDelta`` (which reloads
+    rollout engines itself) and requires ``update_weight_transport="disk"``.
+    Otherwise (including ``"full"`` mode, the default), only ``"nccl"`` is
+    accepted because Reef does not run ``RayTrainGroup``'s engine reload after
+    ``UpdateWeightFromDisk``.
+
+    When ``source`` names where the value came from (such as the actor overrides
+    in ``--megatron-config-path``), the error directs the operator to remove
+    that override instead of the CLI flag.
+    """
+    where = "" if source is None else f" in {source}"
+    if args.update_weight_mode == "delta":
+        if args.update_weight_transport == "disk":
+            return
+        fix_disk = (
+            "set --update-weight-transport to disk or remove --update-weight-mode=delta"
+            if source is None
+            else "set update_weight_transport to disk or remove the override"
+        )
+        raise ValueError(
+            f"Slime delta weight sync (update_weight_mode='delta') requires update_weight_transport='disk' "
+            f"(got {args.update_weight_transport!r}){where}; {fix_disk}"
+        )
+    if args.update_weight_transport != "nccl":
+        fix = (
+            "remove --update-weight-transport or set it to nccl"
+            if source is None
+            else "remove the override or set it to nccl"
+        )
+        raise ValueError(
+            f"Reef supports only update_weight_transport='nccl' (got {args.update_weight_transport!r}){where}; "
+            f"disk weight sync does not reload Slime's rollout engines; {fix}"
+        )
 
 
 def enables_expandable_segments(allocator_settings: str) -> bool:
@@ -145,7 +185,12 @@ def validate_advantage_computation(args: SlimeArguments, spec: SlimeAlgorithm | 
 
 
 def prepare_checkpoint_storage(
-    args: SlimeArguments, retention: RetentionSettings, *, check_capacity: bool = True
+    args: SlimeArguments,
+    retention: RetentionSettings,
+    *,
+    check_capacity: bool = True,
+    jobs_root: str | Path | None = None,
+    reconcile: bool = False,
 ) -> CheckpointStorage:
     """Build the checkpoint store, refuse a storage that cannot hold the next checkpoint, and pin paths.
 
@@ -158,6 +203,14 @@ def prepare_checkpoint_storage(
     Without ``check_capacity`` the storage is not checked: a deployment that
     names no model has no checkpoint to estimate, and the driver of each job,
     whose arguments name the scenario's model, checks the storage.
+
+    By default ``reconcile`` is false so preflight inspects capacity without
+    publishing or deleting pending saves, staging directories, receipts, or
+    tombstones while prior workers may still write. Callers that hold the
+    driver lock after confirming prior worker release pass ``reconcile=True``
+    (and ``jobs_root`` so reconciliation can discard an abandoned Case-2 or
+    Case-3 save intent belonging to a terminal job instead of wedging later
+    jobs).
     """
     critic_root = (args.critic_save or f"{args.save}-critic") if args.use_critic else None
     storage = CheckpointStorage(
@@ -170,9 +223,10 @@ def prepare_checkpoint_storage(
         lora=bool(args.megatron_lora_rank),
         critic_save_interval=args.critic_save_interval,
         saves_optimizer=not args.no_save_optim,
+        jobs_root=jobs_root,
     )
     if check_capacity:
-        storage_plan = storage.validate_capacity(active_rollouts=set())
+        storage_plan = storage.validate_capacity(active_rollouts=set(), reconcile=reconcile)
         if storage_plan["blocked"]:
             reasons = "; ".join(storage_plan["reasons"])
             raise RuntimeError(f"checkpoint storage preflight blocked Slime's start: {reasons}")

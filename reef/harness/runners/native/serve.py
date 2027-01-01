@@ -39,7 +39,7 @@ from typing import Any
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import RenderError
 from reef.harness.capture import CaptureError, CaptureProxy
-from reef.harness.runners.native import SESSION_VERSION, TOOL_OUTPUT_DIR, Session, _Loop
+from reef.harness.runners.native import SESSION_VERSION, TOOL_OUTPUT_DIR, Session, _Loop, clean_utf8
 from reef.harness.runners.native.artifact_client import (
     ArtifactClient,
     ArtifactClientError,
@@ -999,7 +999,7 @@ class _Handler(socketserver.StreamRequestHandler):
         except Exception as exc:
             traceback.print_exc()
             reply = _error(f"{type(exc).__name__}: {exc}"[:600])
-        sink.send(json.dumps(reply, ensure_ascii=False, default=str))
+        sink.send(clean_utf8(json.dumps(reply, ensure_ascii=False, default=str)))
 
 
 class _SocketServer(socketserver.ThreadingUnixStreamServer):
@@ -1078,7 +1078,10 @@ def turn_command(args: Any) -> int:
         print(f"reef-native turn: {(reply.get('data') or {}).get('message', reply)}", file=sys.stderr)
         return 2
     data = reply["data"]
-    print(data.get("text", "") if args.quiet else json.dumps(reply, ensure_ascii=False), flush=True)
+    print(
+        clean_utf8(data.get("text", "")) if args.quiet else clean_utf8(json.dumps(reply, ensure_ascii=False)),
+        flush=True,
+    )
     return int(data.get("exit", 1))
 
 

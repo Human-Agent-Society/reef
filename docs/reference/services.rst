@@ -75,7 +75,7 @@ Starts the engines for the versions that each scenario serves, answers model req
 - **Adds work to:** `serving`_, `inference-owner`_
 - **Stores:**
 
-  - coordination store: reads served models; the engine owner writes them
+  - coordination store: replicas read routes and register tracked calls. The engine owner writes routes
   - scenario storage: appends records, and reads whether the round of a recipe script's model call is open
   - artifact repository: stages snapshots in ``storage.artifact-cache-dir``
 
@@ -161,7 +161,7 @@ Each queue has kinds of items. A kind written as ``name:{placeholder}`` is a fam
 ``serving``
 ~~~~~~~~~~~
 
-The serving work of the inference owner. Control adds a serve item for each new selection of a scenario, with the serial key serving:<scenario>, so that the work of one scenario runs in order. The inference owner adds a stop_serving item for each due stop, with the scenario 'serving' and the serial key 'serving', so that the stops run one at a time. When it takes over, it adds a copy of each finished serve item. Control adds one serve_artifact item per dedicated evaluation before admitting rollouts. Other rollouts request their own starts. The serial key is serve_evaluation:<scenario>:<evaluation_id> when dedicated_evaluation is true in the serving config. Shared starts use serve_artifact:<scenario>:<artifact_id>.
+The serving work of the inference owner. Control adds a serve item for each new selection of a scenario, with the serial key serving:<scenario>, so that the work of one scenario runs in order. The inference owner runs one stop_serving item at a time. Early stops omit the 'serving' serial key so a deferred stop cannot delay other deadlines. When the owner takes over, it adds a copy of each finished serve item. Control adds one serve_artifact item per dedicated evaluation before admitting rollouts. Other rollouts request their own starts. The serial key is serve_evaluation:<scenario>:<evaluation_id> when dedicated_evaluation is true in the serving config. Shared starts use serve_artifact:<scenario>:<artifact_id>.
 
 - **Added by:** `control`_, `inference`_, `evaluation`_
 - **Run by:** `inference`_
@@ -207,7 +207,7 @@ Serve a scenario's selected artifact and the artifacts beside it, and publish th
 ``stop_serving`` items
 ^^^^^^^^^^^^^^^^^^^^^^
 
-Stop serving an artifact whose scheduled stop is due, when no route uses its engine any more.
+Stop an unreferenced endpoint at its deadline, or earlier if the runtime opts in and all calls have ended.
 
 **Payload**
 
@@ -216,7 +216,7 @@ Stop serving an artifact whose scheduled stop is due, when no route uses its eng
    ``served`` : object, a ``ServedArtifact``
        the served artifact to stop, with exactly the keys ``artifact_id``, ``url`` and ``model_name`` (non-empty strings).
    ``stop_after`` : number
-       the finite time in seconds since the epoch from which the stop is due.
+       the fallback stop deadline in seconds since the epoch.
 
 **Result**: an empty object, ``{}``.
 
@@ -563,6 +563,7 @@ Metadata keys:
 - ``retry_stop_reason``: on the first rollout item and each rollout item that a retry of a decided stop ran again, the stop reason that left unstarted rollouts waiting for a resume; false or missing otherwise (defaults to failure_stop when RETRY_STOP_METADATA is set). Control writes it, reads it, and sets it to false on a resume.
 - ``failure_cause``: {attempt, cause}: the last attempt, from 1, that failed with a known cause, and the cause, a name of ROLLOUT_FAILURE_CAUSES; the evaluation worker sets it in the change that fails the attempt, and control reads it for a failed rollout whose last attempt is that attempt and that control did not end for lost rollouts.
 - ``agent_calls``: an object of each attempt, as a decimal string, to the number of agent calls that it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls check them against it (agent_calls_kept).
+- ``attempts``: an object of each ended attempt, as a decimal string from 1, to its RolloutAttempt JSON object ({outcome, error, cause, score, trial_exception, started_at, ended_at}); the evaluation worker writes it when an attempt fails or is given back, control archives a final attempt before retrying or resuming it, and evaluation reads expose per-attempt outcomes.
 - ``sandbox_requeue_count``: number of times the worker requeued this rollout at the sandbox provider's request without consuming a retry. Defaults to 0.
 - ``sandbox_stop_record``: provider record used to stop the attempt's sandboxes and confirm they are gone before the rollout runs again. Null or absent when no stop is pending.
 
@@ -759,6 +760,51 @@ Run one attempt of one round of a recipe run as a Harbor trial: src, then the te
        the decision of the tests (``RoundCheckResult``), or null for a recipe without tests or a failed round.
    ``carry`` : string or null
        the base64 of the gzip tar of the files that the round carries to the next, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carries none.
+   ``output`` : object
+       the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes for each script, also of a failed round. Left out when Harbor stored none.
+
+``recipe_round_isolated`` items
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Run one attempt of one round, as recipe_round, in a cloud sandbox of its own: only a worker with sandbox.recipe-rounds takes it.
+
+**Payload**
+
+.. container:: config
+
+   ``run_id`` : string
+       the ID of the recipe run, 32 lowercase hexadecimal digits.
+   ``round`` : integer
+       the round, from 0.
+   ``attempt`` : integer
+       the attempt of the round, from 1.
+   ``source`` : string
+       the SHA-256 of the recipe source that holds the recipe directory, as 64 lowercase hexadecimal digits.
+   ``config`` : object
+       the recipe's config with the run's config merged in.
+   ``start_artifact`` : string or null
+       the training start when the attempt opens: the artifact that a training without ``train_from`` continues, also when it does not serve; null while the runtime has none.
+   ``serving_artifact`` : string or null
+       the active artifact when the attempt opens, also while its runtime is stopped; null while the scenario has none.
+   ``history`` : list of object
+       a summary of each earlier decided round, in increasing order of ``round`` (``RoundSummary``, with its metrics and reason).
+   ``carry`` : string or null
+       the base64 of the gzip tar of the files that the previous round carried, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carried none.
+   ``expires_at`` : integer
+       the Unix time in whole seconds after which the round's tokens open nothing.
+
+**Result**
+
+.. container:: config
+
+   ``error`` : string or null
+       why the round failed: ``src`` exited with an error, or Harbor ran no trial; null when ``src`` ran to its end.
+   ``check`` : object or null
+       the decision of the tests (``RoundCheckResult``), or null for a recipe without tests or a failed round.
+   ``carry`` : string or null
+       the base64 of the gzip tar of the files that the round carries to the next, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carries none.
+   ``output`` : object
+       the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes for each script, also of a failed round. Left out when Harbor stored none.
 
 ``scenario_deletes``
 ~~~~~~~~~~~~~~~~~~~~

@@ -39,6 +39,17 @@ class SetRevisionConflictError(RequestStatusError):
         super().__init__(message, code="precondition_failed", status=412, retryable=False)
 
 
+class HoldPreconditionError(RequestStatusError):
+    """A scenario hold is absent or its generation does not match the caller's precondition (HTTP 412).
+
+    Its code is ``precondition_failed``, its status is 412, and it is not retryable: the caller reads the hold again
+    before sending another release.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="precondition_failed", status=412, retryable=False)
+
+
 class SetInUseError(ResourceConflictError):
     """A set cannot be deleted because items, restorable deleted items, holds, collections, or a Reef workflow
     still use it (HTTP 409).
@@ -295,6 +306,14 @@ def check_expected_instance_id(kind: str, expected_instance_id: object) -> None:
         raise ValueError(f"a set_instance_id matches {INSTANCE_ID_PATTERN.pattern}")
 
 
+def check_expected_generation(expected_generation: object) -> str:
+    """Return ``expected_generation`` when it is a valid hold generation string matching ``INSTANCE_ID_PATTERN``;
+    raise ``ValueError`` otherwise."""
+    if not isinstance(expected_generation, str) or not INSTANCE_ID_PATTERN.fullmatch(expected_generation):
+        raise ValueError(f"a hold generation matches {INSTANCE_ID_PATTERN.pattern}")
+    return expected_generation
+
+
 def held_sets(metadata: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
     """The sets that an item with ``metadata`` is in, with their kind (a key of ``HOLD_ITEM_KINDS``): the names under
     the kind's key of ``SET_KEYS``, none when the key is missing. None for an item of a kind that no set has."""
@@ -334,6 +353,7 @@ class ScenarioHold:
     split: str
     item_count: int
     via: str | None = None
+    generation: str | None = None
 
     def __post_init__(self) -> None:
         check_hold(self.scenario, self.kind, self.name, self.split)
@@ -343,6 +363,15 @@ class ScenarioHold:
             raise ValueError("a hold's via is None or a non-empty string")
         if self.via is not None and self.kind != "benchmark":
             raise ValueError("only a benchmark hold has a via collection")
+        if self.via is not None and self.generation is not None:
+            raise ValueError("only a direct hold has a generation")
+        if self.generation is not None:
+            check_expected_generation(self.generation)
+
+    @property
+    def etag(self) -> str | None:
+        """The strong quoted HTTP validator for a direct hold generation, or None when absent."""
+        return None if self.generation is None else f'"{self.generation}"'
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -352,6 +381,7 @@ class ScenarioHold:
             "split": self.split,
             "item_count": self.item_count,
             "via": self.via,
+            "generation": self.generation,
         }
 
 
@@ -402,9 +432,17 @@ class ScenarioHolds(ABC):
         the keyword only when the caller sent a value, so a store whose ``hold`` lacks it serves the other calls."""
 
     @abstractmethod
-    def release(self, owner: str, scenario: str, kind: str, name: str, split: str) -> bool:
+    def release(
+        self, owner: str, scenario: str, kind: str, name: str, split: str, *, expected_generation: str | None = None
+    ) -> bool:
         """End the hold in ``split`` and the uses that no other hold of the scenario gives, and return True; return
-        False when the scenario does not hold the set or collection in that split."""
+        False on an unconditional release when the scenario does not hold the set or collection in that split.
+
+        ``expected_generation`` is None, or the ``generation`` of the direct hold that the caller read (RFC #3475),
+        which ``check_expected_generation`` validates. With it, the store checks the hold row under the lock of the
+        owner's holds and the scenario: an absent hold or a hold with another ``generation`` raises
+        ``HoldPreconditionError`` and changes nothing. None checks nothing. Control passes the keyword only when the
+        caller sent ``If-Match``, so a store whose ``release`` lacks it serves unconditional calls."""
 
     @abstractmethod
     def of_scenario(self, owner: str, scenario: str) -> tuple[ScenarioHold, ...]:
@@ -509,6 +547,7 @@ __all__ = [
     "RECIPE_ROUND_SOURCE_KEY_PREFIX",
     "RECIPE_RUN_SOURCE_KEY_PREFIX",
     "SET_KEYS",
+    "HoldPreconditionError",
     "ListedSet",
     "ScenarioHold",
     "ScenarioHolds",
@@ -517,6 +556,7 @@ __all__ = [
     "SetRevisionConflictError",
     "StoredSet",
     "StoredSets",
+    "check_expected_generation",
     "check_expected_instance_id",
     "check_expected_instances",
     "check_expected_version",

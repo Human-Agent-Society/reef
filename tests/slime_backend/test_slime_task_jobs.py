@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 import math
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
@@ -120,6 +124,12 @@ def task(root: Path, name: str) -> TaskSample:
 def task_stack(tmp_path, monkeypatch):
     """A Slime component on the slime family, with a fake rollout group."""
 
+    stack, events, group = new_task_stack(tmp_path, monkeypatch)
+    with closing(stack.component):
+        yield stack, events, group
+
+
+def new_task_stack(tmp_path, monkeypatch):
     original = slime_stack.worker_args
 
     def worker_args(tmp_path, **overrides):
@@ -145,8 +155,7 @@ def task_stack(tmp_path, monkeypatch):
         hf_checkpoint=str(tmp_path / "model"),
     )
     group.root = stack.root
-    yield stack, events, group
-    stack.component.close()
+    return stack, events, group
 
 
 def task_job(
@@ -250,6 +259,27 @@ def test_a_group_left_with_two_samples_trains_with_the_others_removed(tmp_path, 
     status = finished(stack.component, "job-0")
     assert status.state == "finished", status.error
     assert (status.metrics["rollout_samples"], status.metrics["removed_rollouts"]) == (3, 1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "scores, expected",
+    [
+        ((1e308, 1e308, None, None), 1e308),
+        ((-1e308, -1e308, None, None), -1e308),
+        ((1e308, 0.0, None, None), 5e307),
+        *((order, 0.0) for order in sorted(set(permutations((1e308, 1e308, -1e308, -1e308))))),
+    ],
+)
+def test_finite_checkpoint_reward_does_not_depend_on_trial_order(tmp_path, task_stack, scores, expected) -> None:
+    stack, _, group = task_stack
+    group.queue_outcomes([(i // 2, score) for i, score in enumerate(scores)])
+    stack.component.submit(task_job(stack, tmp_path, count=2))
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert status.metrics["rollout/raw_reward"] == expected
+    assert status.checkpoints[0].metrics["rollout/raw_reward"] == expected
+    assert read_json(stack.storage._record_path(0))["reward"] == expected
 
 
 @pytest.mark.unit
@@ -515,7 +545,7 @@ def test_a_slime_job_reports_zero_trained_steps_when_stopped_before_training(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("failure", [RuntimeError, SystemExit])
+@pytest.mark.parametrize("failure", [RuntimeError, SystemExit, KeyboardInterrupt])
 def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_path, task_stack, monkeypatch, failure):
     stack, events, group = task_stack
 
@@ -532,7 +562,12 @@ def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_pat
     job = task_job(stack, tmp_path)
     with pytest.raises(failure, match="generation stopped"):
         stack.component.run_slime_loop(job, tmp_path, 0, 1, None)
-    assert events == ["sync", "release"]
+    if issubclass(failure, Exception):
+        assert events == ["sync", "release"]
+        assert not group.generation_interrupted
+    else:
+        assert events == ["sync"]
+        assert group.generation_interrupted
     assert not stack.group.train_calls
 
 
@@ -709,6 +744,8 @@ def test_a_job_names_an_objective_whose_loss_family_slime_trains(tmp_path) -> No
             )
     finally:
         stack.component.close()
+    plan = stack.storage.validate_capacity()
+    assert not plan["blocked"], plan["reasons"]
 
 
 class FakeManager:
@@ -807,3 +844,131 @@ def test_closing_the_rollout_group_detaches_the_driver_and_keeps_the_session() -
     group.close()
     # Slime's failure cleanup detaches the driver; its success cleanup would dispose the session.
     assert closes == [True]
+
+
+# Fixes: 492b3e5c4, 61624ef29
+@pytest.mark.unit
+@settings(max_examples=10, deadline=None)
+@given(st.integers(-12, 12), st.integers(-12, 12), st.booleans())
+@example(-3, 0, True)
+def test_generated_task_jobs_train_with_only_the_scored_rewards_in_the_checkpoint(left, right, failed):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        stack, _, group = new_task_stack(root, patch)
+        with closing(stack.component):
+            rewards = [float(left), float(right), *([None, None] if failed else [0.0, 0.0])]
+            group.queue_outcomes([(index // 2, score) for index, score in enumerate(rewards)])
+            job = task_job(stack, root, count=2)
+            stack.component.submit(job)
+            status = finished(stack.component, job.job_id)
+            assert status.state == "finished", status.error
+            assert stack.group.train_calls == [(0, "rollout-data-0")]
+            expected = (left + right) / (2 if failed else 4)
+            assert status.metrics["rollout/raw_reward"] == expected
+            assert read_json(stack.storage._record_path(0))["reward"] == expected
+
+
+# Fixes: a9e8ef75a
+@pytest.mark.unit
+@settings(max_examples=8, deadline=None)
+@given(st.sampled_from([ValueError, OSError, RuntimeError]), st.booleans())
+def test_the_rollout_failure_survives_an_attempt_to_release_colocated_engines(kind, release_fails):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        stack, events, group = new_task_stack(root, patch)
+        with closing(stack.component):
+            failure = kind("generation stopped")
+
+            def generate(rollout_id):
+                raise failure
+
+            def release():
+                events.append("release")
+                if release_fails:
+                    raise RuntimeError("cannot release")
+
+            patch.setattr(group, "generate", generate)
+            patch.setattr(group, "release", release)
+            with pytest.raises(kind) as caught:
+                stack.component.run_slime_loop(task_job(stack, root), root, 0, 1, None)
+            assert caught.value is failure
+            assert events == ["sync", "release"]
+            assert not stack.group.train_calls
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("colocated", "record_lease", "expected_dirty"),
+    [(True, "lease-1", True), (True, "lease-other", False), (False, "lease-1", False)],
+    ids=["colocated-matching-lease", "colocated-other-lease", "separate-matching-lease"],
+)
+def test_closing_after_interrupted_generation_kills_manager_and_marks_colocated_session(
+    tmp_path, monkeypatch, colocated, record_lease, expected_dirty
+) -> None:
+    events: list[tuple[Any, ...]] = []
+    serving_file = tmp_path / rollout_group_module.SERVING_FILE
+    record = {"session": "rollout:abc", "lease": record_lease, "config_digest": "d" * 64}
+    write_json(serving_file, record)
+    manager = SimpleNamespace(detach_training=SimpleNamespace(remote=lambda: events.append(("detach_manager",))))
+    startup = SimpleNamespace(
+        manager=manager,
+        args=SimpleNamespace(rollout_cleanup_timeout=120),
+        close=lambda *, failed: events.append(
+            ("close", failed, startup.manager, startup.args.rollout_cleanup_timeout)
+        ),
+    )
+    monkeypatch.setattr(
+        rollout_group_module.ray,
+        "kill",
+        lambda actor, no_restart: events.append(("kill", actor, no_restart)),
+    )
+    group = SlimeRolloutGroup(
+        startup,
+        colocated=colocated,
+        router_url="http://router:3000",
+        serving_file=serving_file,
+        lease="lease-1",
+    )
+    group.mark_generation_interrupted()
+    group.close()
+
+    assert events == [
+        ("kill", manager, True),
+        ("close", True, None, rollout_group_module.INTERRUPTED_DETACH_TIMEOUT_S),
+    ]
+    assert group.manager is None
+    assert read_json(serving_file) == ({**record, "needs_dispose": True} if expected_dirty else record)
+
+
+@pytest.mark.unit
+def test_dispose_serving_still_stops_owner_when_manager_dispose_times_out(monkeypatch) -> None:
+    events: list[tuple[str, str]] = []
+    actors = {"rollout:s": "manager", "rollout:s:serving": "owner"}
+
+    def make_actor(label: str) -> Any:
+        def dispose(timeout_s: float) -> str:
+            events.append(("dispose", label))
+            if label == "manager":
+                raise TimeoutError("manager busy")
+            return "ok"
+
+        return SimpleNamespace(dispose=SimpleNamespace(remote=dispose), label=label)
+
+    handles = {name: make_actor(label) for name, label in actors.items()}
+    monkeypatch.setattr(rollout_group_module.ray, "get_actor", lambda name, namespace: handles[name])
+    monkeypatch.setattr(rollout_group_module.ray, "get", lambda value, timeout=None: value)
+    monkeypatch.setattr(
+        rollout_group_module.ray,
+        "kill",
+        lambda actor, no_restart: events.append(("kill", actor.label)),
+    )
+
+    with pytest.raises(TimeoutError, match="manager busy"):
+        rollout_group_module.dispose_serving("rollout:s", 5.0)
+
+    assert events == [
+        ("dispose", "manager"),
+        ("kill", "manager"),
+        ("dispose", "owner"),
+        ("kill", "owner"),
+    ]

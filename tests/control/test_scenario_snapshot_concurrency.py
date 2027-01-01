@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
@@ -437,3 +438,95 @@ def test_committed_record_retry_reports_pointer_failure_without_repeating_step(l
         "state": "pending",
         "error": "storage unavailable",
     }
+
+
+@pytest.mark.unit
+def test_local_flush_oserror_is_reported_settled_and_retried(local_scenario, monkeypatch) -> None:
+    scenario, _ = local_scenario
+    backend = scenario.repository.backend
+    first = _prepare(scenario)
+    message = "failed to flush local repository"
+    real_commit_snapshot = backend.commit_snapshot
+    flush_pending = False
+    ensure_calls = []
+
+    def fail_flush(ref, *, expected_parent):
+        nonlocal flush_pending
+        # Move the head before failing the flush to exercise the head == checkpoint path on retry.
+        real_commit_snapshot(ref, expected_parent=expected_parent)
+        flush_pending = True
+        raise OSError(message)
+
+    def ensure_durable(ref):
+        ensure_calls.append(ref)
+        if flush_pending:
+            raise OSError(message)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "commit_snapshot", fail_flush)
+        patch.setattr(backend, "ensure_durable", ensure_durable)
+        scenario.training_commits.commit(first)
+        committed = scenario.repository.require_current_artifact()
+        # The head already moved to committed, while finish_commit settles the trainer despite the flush OSError.
+        assert backend.current() == committed
+        assert scenario.commit_number == 2
+        assert scenario.trainer.state == first.state
+        assert scenario.repository.checkpoint_artifact == committed
+        assert scenario.commits.commit_status["artifact_head_sync"] == {
+            "state": "pending",
+            "error": message,
+        }
+
+        ensure_calls.clear()
+        ended = _next_commit(scenario)
+        assert ended.artifact is None
+        message = "failed to flush local repository on retry"
+
+        def unexpected_publish(*args, **kwargs):
+            pytest.fail("a commit must not publish while its committed parent is unsynchronized")
+
+        patch.setattr(backend, "publish", unexpected_publish)
+        with pytest.raises(OSError, match=message):
+            scenario.training_commits.commit(ended)
+        assert ensure_calls == [committed]
+        assert scenario.commit_number == 2
+        assert len(scenario.store.history()) == 2
+        assert scenario.repository.require_current_artifact() == committed
+        assert scenario.commits.commit_status["artifact_head_sync"] == {
+            "state": "pending",
+            "error": message,
+        }
+
+        flush_pending = False
+        scenario.training_commits.commit(ended)
+        assert ensure_calls == [committed, committed]
+    assert scenario.commit_number == 3
+    assert len(scenario.store.history()) == 3
+    assert scenario.repository.checkpoint_artifact == backend.current()
+    assert scenario.commits.commit_status["artifact_head_sync"] == {
+        "state": "synchronized",
+        "error": None,
+    }
+
+
+@pytest.mark.unit
+def test_discard_oserror_after_stored_artifact_commit_logs_warning_and_completes(
+    local_scenario, monkeypatch, caplog
+) -> None:
+    scenario, _ = local_scenario
+    backend = scenario.repository.backend
+    first = _prepare(scenario)
+    assert first.artifact is not None and first.artifact.content is not None
+    content = first.artifact.content
+
+    def fail_discard(*args, **kwargs):
+        raise OSError("failed to flush content discard")
+
+    monkeypatch.setattr(backend.contents, "discard", fail_discard)
+    with caplog.at_level(logging.WARNING, logger="reef.control.scenario.training_commits"):
+        scenario.training_commits.commit(first)
+
+    assert scenario.commit_number == 2
+    assert scenario.trainer.state == first.state
+    assert scenario.repository.require_current_artifact() == scenario.repository.checkpoint_artifact
+    assert f"could not discard the stored content {content}" in caplog.text

@@ -4,8 +4,8 @@ Round 0 reads the reports, registers the four runs that passed as a trajectory s
 next round proposes the trained artifact, and the recipe, which has no tests, serves it.
 
 The test needs Docker, Harbor and ``uv``, and a container that reaches this host as ``REEF_HARBOR_E2E_HOST``
-(``host.docker.internal`` by default, as Docker Desktop gives it). It runs only with ``REEF_HARBOR_E2E=1``: CI has no
-such setup. The recipe image installs ``reef-client`` from the submodule, so the test does not need its release.
+(``host.docker.internal`` by default, as Docker Desktop gives it). It runs only with ``REEF_HARBOR_E2E=1``, including
+the optional platform checks of CI. The recipe image installs ``reef-client`` from the submodule.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE
 from reef.deploy.recipe_cli import pack_recipe_directory
+from reef.execution.sandbox.round_machine import HostTrials
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MINIMAL = REPO_ROOT / "recipes" / "minimal" / "recipe"
@@ -103,11 +104,11 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         recipe_api_url=f"http://{host}:{served.port}",
         served_url=None,
         serving=dispatcher.coordination.serving_requests,
-        harbor=shutil.which("harbor") or str(Path(sys.executable).parent / "harbor"),
-        environment="docker",
+        trials=HostTrials(
+            shutil.which("harbor") or str(Path(sys.executable).parent / "harbor"), environment="docker", environ={}
+        ),
         work_directory=tmp_path / "work",
         worker_id="worker",
-        environ={},
     )
     loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, dispatcher.serving)
     try:

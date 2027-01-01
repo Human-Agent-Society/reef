@@ -26,6 +26,7 @@ from reef.core.recipe_rounds.round_task import (
     RoundTaskError,
     write_round_task,
 )
+from reef.core.work.recipe_rounds import MAX_OUTPUT_BYTES, RoundOutput, RoundTrialResult, ScriptOutput
 from reef.protocol.reports import ReportValidationError
 
 MANIFEST = """\
@@ -216,6 +217,79 @@ def test_tests_need_a_section_and_the_section_needs_tests(tmp_path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("deadline", "reason"),
+    [
+        ("2027-02-29T00:00:00Z", "day is out of range for month"),
+        ("2027-01-31T24:00:00Z", "hour must be in 0..23"),
+    ],
+)
+def test_unquoted_invalid_yaml_timestamp_reports_file_and_position(tmp_path, capsys, deadline, reason):
+    from reef.cli import main as cli_main
+
+    manifest_text = MANIFEST.replace("deadline: 2026-12-31T00:00:00Z", f"deadline: {deadline}", 1)
+    expected_line, line_text = next(
+        (idx, line) for idx, line in enumerate(manifest_text.splitlines(), 1) if f"deadline: {deadline}" in line
+    )
+    expected_column = line_text.index(deadline) + 1
+    directory = recipe_directory(tmp_path, manifest_text)
+
+    with pytest.raises(RecipeManifestError, match=re.escape(reason)) as caught:
+        read_recipe_manifest(directory)
+    assert f"recipe.yml is not valid YAML at line {expected_line}, column {expected_column}:" in str(caught.value)
+
+    with pytest.raises(SystemExit) as exited:
+        cli_main(["recipe", "run", "demo", str(directory), "--url", "http://127.0.0.1:9"])
+    assert exited.value.code == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert "[reef] ERROR:" in err
+    assert "recipe.yml" in err
+    assert f"line {expected_line}, column {expected_column}" in err
+    assert reason in err
+
+
+@pytest.mark.unit
+def test_load_config_reports_invalid_unquoted_yaml_date_as_config_error(tmp_path):
+    from reef.config.loading import load_config
+    from reef.core.errors import DeployConfigError
+
+    path = tmp_path / "stack.yaml"
+    path.write_text("reef:\n  when: 2027-02-30\n", encoding="utf-8")
+    with pytest.raises(DeployConfigError, match="day is out of range for month") as caught:
+        load_config(path)
+    assert str(path) in str(caught.value)
+    assert "line 2, column 9" in str(caught.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("tagged_scalar", "secret", "expected_reason"),
+    [
+        ("!!float hunter2_secret", "hunter2_secret", "invalid float value"),
+        ("!!int token_secret_99", "token_secret_99", "invalid int value"),
+        ("!!bool maybe_secret", "maybe_secret", "invalid bool value"),
+        ("!!timestamp soon_secret", "soon_secret", "invalid timestamp value"),
+    ],
+)
+def test_invalid_tagged_scalar_does_not_echo_value(tmp_path, tagged_scalar, secret, expected_reason):
+    from reef.config.loading import load_config
+    from reef.core.errors import DeployConfigError
+
+    manifest_text = MANIFEST.replace("gpu_hours: 200", f"gpu_hours: {tagged_scalar}", 1)
+    directory = recipe_directory(tmp_path / "recipe_case", manifest_text)
+    with pytest.raises(RecipeManifestError, match=re.escape(expected_reason)) as caught:
+        read_recipe_manifest(directory)
+    assert secret not in str(caught.value)
+
+    config_path = tmp_path / "stack.yaml"
+    config_path.write_text(f"reef:\n  value: {tagged_scalar}\n", encoding="utf-8")
+    with pytest.raises(DeployConfigError, match=re.escape(expected_reason)) as config_caught:
+        load_config(config_path)
+    assert secret not in str(config_caught.value)
+
+
+@pytest.mark.unit
 def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
     directory = recipe_directory(tmp_path)
     manifest = read_recipe_manifest(directory)
@@ -355,6 +429,19 @@ def test_the_round_check_serves_nothing_when_the_tests_did_not_decide(tmp_path, 
 
 
 @pytest.mark.unit
+def test_the_round_check_does_not_follow_a_link_left_in_the_trial_directory(tmp_path):
+    # The tests run in a container that can write the trial directory, so a link there can point at a host file.
+    # A decision that is a link reads as no decision, and the outside file is not read.
+    directory = trial_directory(tmp_path, rewards={"reward": 1.0}, decision=None)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"activate": "art-9", "reason": "pulled from the host"}))
+    (directory / "verifier" / "decision.json").symlink_to(outside)
+    result = read_round_check(directory)
+    assert result.activate is None
+    assert "no decision.json" in result.reason
+
+
+@pytest.mark.unit
 def test_a_round_task_for_a_local_environment_leaves_the_network_public(tmp_path):
     directory = recipe_directory(tmp_path)
     local = RoundNetwork("http://127.0.0.1:8900", "http://127.0.0.1:8900/models", restricted=False)
@@ -370,3 +457,27 @@ def test_a_round_task_for_a_local_environment_leaves_the_network_public(tmp_path
     assert "REEF_MODELS_URL" not in task.config.verifier.env
     # A scenario that serves no model gives src no address.
     assert "REEF_MODEL_GATEWAY_URL" not in task.config.solution.env
+
+
+@pytest.mark.unit
+def test_a_round_result_with_and_without_output_reads_back_as_it_was() -> None:
+    output = RoundOutput(ScriptOutput("printed\n", True), None)
+    result = RoundTrialResult("src failed", output=output)
+    assert RoundTrialResult.from_json(result.to_json()) == result
+    # The form of a release that keeps no output is the form of a result without one.
+    without = RoundTrialResult("src failed").to_json()
+    assert set(without) == {"error", "check", "carry"} and RoundTrialResult.from_json(without).output is None
+
+
+@pytest.mark.unit
+def test_the_output_of_a_script_keeps_the_end_that_fits() -> None:
+    text = "é" * MAX_OUTPUT_BYTES + "!"
+    output = ScriptOutput.end_of(text)
+    assert output.truncated and text.endswith(output.text) and len(output.text.encode()) == MAX_OUTPUT_BYTES - 1
+    # The result stays below the 1 MiB of a stored value, also when JSON escapes each byte.
+    control = ScriptOutput("\0" * MAX_OUTPUT_BYTES)
+    assert len(json.dumps(RoundOutput(control, control).document())) < 1 << 20
+    # A release with a higher limit can have written more.
+    assert ScriptOutput.from_document({"text": text, "truncated": False}) == output
+    with pytest.raises(ValueError, match="at most"):
+        ScriptOutput(text)

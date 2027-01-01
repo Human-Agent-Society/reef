@@ -51,7 +51,7 @@ import re
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -109,15 +109,19 @@ class JobRow:
             raise ValueError("only a trajectory can train more than once in one job")
 
 
-def repeated_sample(sample: Sample, copy: int) -> Sample:
+def repeated_sample(sample: Sample, copy: int, reserved: Collection[str] = ()) -> Sample:
     """``sample`` as the job trains it for the time ``copy``, counted from 0. The result shares the document of
     ``sample``. A later copy of a comparison group is a group of its own, because the trajectories of one group are
-    contiguous in a job (``trajectory_groups``). Its name ends with a digest of the original name, so it is not the
-    name of another group."""
+    contiguous in a job (``trajectory_groups``). ``reserved`` holds original group names that a copy could reuse."""
     if copy == 0 or not isinstance(sample, TrajectorySample) or sample.group_id is None:
         return sample
     digest = hashlib.sha256(f"{copy}\0{sample.group_id}".encode()).hexdigest()
-    return replace(sample, group_id=f"{sample.group_id}#{copy + 1}:{digest}")
+    name = f"{sample.group_id}#{copy + 1}:{digest}"
+    # A previous job's generated name can be an original name in this job. Appending '#' cannot collide with
+    # another generated name: removing all trailing '#' recovers the original stem, copy number and digest.
+    while name in reserved:
+        name += "#"
+    return replace(sample, group_id=name)
 
 
 def job_data_kind(data: JobData) -> SampleKind | None:
@@ -275,22 +279,33 @@ def line_repeat(entry: Mapping[str, object], directory: Path) -> int:
     return repeat
 
 
+def sample_entry(line: str | bytes, directory: Path, number: int) -> dict[str, Any]:
+    """Read one sample object, naming its file and line if the JSON is malformed or has the wrong shape."""
+    try:
+        entry = json.loads(line)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{directory}/{SAMPLES_FILE} line {number} is not JSON: {exc}") from exc
+    if not isinstance(entry, dict):
+        raise ValueError(f"{directory}/{SAMPLES_FILE} line {number} is not a JSON object")
+    return entry
+
+
 def decode_rows(lines: Iterable[str | bytes], task_paths: Sequence[Path], directory: Path) -> Iterator[JobRow]:
     """Restore a local path per task and stream the rows without reading any files."""
     paths = iter(task_paths)
-    for line in lines:
-        entry = json.loads(line)
+    for number, line in enumerate(lines, start=1):
+        entry = sample_entry(line, directory, number)
         repeat = line_repeat(entry, directory)
-        if entry.get("kind") == "task":
-            path = next(paths, None)
-            if path is None:
-                raise ValueError(f"{directory} holds more tasks than the {len(task_paths)} task paths")
-            files = {key: value for key, value in entry["files"].items() if key != "name"}
-            entry = {**entry, "files": files, "task_path": str(path)}
         try:
+            if entry.get("kind") == "task":
+                path = next(paths, None)
+                if path is None:
+                    raise ValueError(f"{directory} holds more tasks than the {len(task_paths)} task paths")
+                files = {key: value for key, value in entry["files"].items() if key != "name"}
+                entry = {**entry, "files": files, "task_path": str(path)}
             sample = sample_from_dict({key: value for key, value in entry.items() if key != REPEAT_KEY})
         except (KeyError, TypeError, AttributeError) as exc:
-            raise ValueError(f"malformed job data: {exc!r}") from exc
+            raise ValueError(f"malformed job data: {directory}/{SAMPLES_FILE} line {number}: {exc!r}") from exc
         yield JobRow(sample, repeat)
     if next(paths, None) is not None:
         raise ValueError(f"{directory} holds fewer tasks than the {len(task_paths)} task paths")
@@ -571,12 +586,7 @@ def verify_job_data(directory: Path) -> WrittenJobData:
     with (directory / SAMPLES_FILE).open("rb") as lines:
         for line in lines:
             line_count += 1
-            try:
-                entry = json.loads(line)
-            except (ValueError, RecursionError) as exc:
-                raise ValueError(f"{directory}/{SAMPLES_FILE} line {line_count} is not JSON: {exc}") from exc
-            if not isinstance(entry, dict):
-                raise ValueError(f"{directory}/{SAMPLES_FILE} line {line_count} is not a JSON object")
+            entry = sample_entry(line, directory, line_count)
             if entry.get("kind") != header.kind:
                 raise ValueError(
                     f"{directory}/{SAMPLES_FILE} line {line_count} has kind {entry.get('kind')!r}, "
@@ -614,12 +624,14 @@ def job_data_rows(directory: Path, task_paths: Sequence[Path]) -> Iterator[JobRo
 def job_data_samples(directory: Path, task_paths: Sequence[Path]) -> Iterator[Sample]:
     """The samples of the job data directory ``directory``, in job order, one at a time: the sample of each line, then
     those that train a second time, then those that train a third time, and so on (``repeated_sample``). It reads a
-    repeated line again for each time, and holds one line at a time.
+    repeated line again for each time, and holds one line at a time. It keeps offsets for repeated rows and
+    original group names containing '#', the separator in a repeated name.
 
     ``ValueError`` as ``job_data_rows`` raises it.
     """
-    job_header(directory)
+    repeats = job_header(directory).repeats
     repeated: list[tuple[int, int]] = []
+    reserved: set[str] = set()
     with (directory / SAMPLES_FILE).open("rb") as lines:
         end = 0
 
@@ -631,6 +643,8 @@ def job_data_samples(directory: Path, task_paths: Sequence[Path]) -> Iterator[Sa
 
         start = 0
         for row in decode_rows(_lines(), task_paths, directory):
+            if repeats and isinstance(row.sample, TrajectorySample) and (name := row.sample.group_id) and "#" in name:
+                reserved.add(name)
             if row.repeat > 1:
                 repeated.append((start, row.repeat))
             start = end
@@ -640,7 +654,7 @@ def job_data_samples(directory: Path, task_paths: Sequence[Path]) -> Iterator[Sa
             for start, _ in repeated:
                 lines.seek(start)
                 (row,) = decode_rows([lines.readline()], (), directory)
-                yield repeated_sample(row.sample, copy)
+                yield repeated_sample(row.sample, copy, reserved)
             copy += 1
 
 
@@ -654,9 +668,12 @@ def read_job_data(directory: Path, task_paths: Sequence[Path], data_id: str | No
     header = job_header(directory)
     rows = list(job_data_rows(directory, task_paths))
     samples = [row.sample for row in rows]
+    reserved: set[str] = set()
+    if header.repeats:
+        reserved = {s.group_id for s in samples if isinstance(s, TrajectorySample) and s.group_id is not None}
     copy = 1
     while rows := [row for row in rows if row.repeat > copy]:
-        samples.extend(repeated_sample(row.sample, copy) for row in rows)
+        samples.extend(repeated_sample(row.sample, copy, reserved) for row in rows)
         copy += 1
     return JobData(data_id or header.key, tuple(samples))
 

@@ -12,6 +12,8 @@ from typing import Any
 
 import aiohttp
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
@@ -116,6 +118,34 @@ class StartedElsewhereRuntime(Runtime):
 
     def handler_for(self, url: str) -> InferenceHandler | None:
         return self.engine
+
+
+# Fixes: 509e98c77, f5673ab9c
+@pytest.mark.unit
+@settings(deadline=None, max_examples=25)
+@given(st.booleans(), st.text("abc", min_size=1, max_size=8), st.floats(0.0, 1.0), st.none() | st.floats(0.0, 2.0))
+@example(True, "model", 0.95, None)
+@example(False, "base", 1.0, 0.0)
+def test_evaluation_addresses_the_selected_handler_with_its_admitted_sampling_values(
+    remote, model, top_p, temperature
+):
+    runtime = StartedElsewhereRuntime() if remote else Runtime(any_artifact=True)
+    if not remote:
+        runtime.handler = EngineHandler()
+    served = ServedArtifact("artifact:r7", "https://engine.invalid", model) if remote else None
+    artifact = Artifact(
+        SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
+    )
+    policy = {"top_p": top_p}
+    if temperature is not None:
+        policy["temperature"] = temperature
+    endpoint = ArtifactEndpoint(runtime, artifact, served, serving_config=policy)
+    body = {"model": "agent", "top_p": -1.0, "temperature": -1.0}
+    assert asyncio.run(endpoint.answer("/v1/chat/completions", body)) == (200, {"artifact_id": "artifact:r7"})
+    handler = runtime.engine if remote else runtime.handler
+    assert handler.bodies == [{"model": model if remote else "agent", "temperature": 0.2, **policy}]
+    assert handler.configs == [policy]
+    assert body == {"model": "agent", "top_p": -1.0, "temperature": -1.0}
 
 
 @pytest.mark.unit

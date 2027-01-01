@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.artifact_backend_plugin import TestArtifactBackend
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError, ArtifactSourceError
@@ -451,3 +453,39 @@ def test_no_deployment_can_name_the_in_memory_artifact_backend(tmp_path) -> None
     backend_class = type(InMemoryRepositoryBackend.factory())
     with pytest.raises(ValueError, match="keeps nothing across a restart"):
         backend_class.from_config({}, context=RepositoryBackendContext(work_dir=tmp_path, cache_dir=tmp_path))
+
+
+# Fixes: d53154c17, 63e0dbcaf
+@settings(max_examples=12, deadline=None)
+@given(st.integers(1, 4), st.booleans(), st.booleans())
+def test_deleting_a_stalled_build_never_blocks_or_invalidates_other_scenarios(count, fail, delete):
+    factory = LocalState()
+    original = factory.build_backend
+
+    def build_backend(scenario):
+        if scenario == "demo":
+            return original(scenario)
+        return InMemoryRepositoryBackend(scenario)
+
+    with pytest.MonkeyPatch.context() as mp, ThreadPoolExecutor(3) as pool:
+        mp.setattr(factory, "build_backend", build_backend)
+        if fail:
+            factory.failing.add(0)
+        waiting = pool.submit(factory, "demo")
+        try:
+            assert factory.starts[0].wait(10)
+            others = {f"other-{i}": pool.submit(factory, f"other-{i}").result(10) for i in range(count)}
+            if delete:
+                factory.archive_registration("demo")
+                factory.forget_scenario("demo")
+            assert not waiting.done()
+        finally:
+            factory.releases[0].set()
+        if fail:
+            with pytest.raises(ArtifactSourceError):
+                waiting.result(10)
+        else:
+            waiting.result(10)
+        if delete:
+            assert factory.state == set() and "demo" not in factory.local_scenarios()
+        assert all(factory(name) is repo for name, repo in others.items())

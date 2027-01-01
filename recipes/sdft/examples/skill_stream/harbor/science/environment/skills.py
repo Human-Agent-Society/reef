@@ -10,6 +10,7 @@ prompts and picks the demonstrations, ``eval_science.py`` and
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import random
@@ -24,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from reef_client import ReefClient
+from reef_client import ReefClient, ReefClientError
 
 TASKS = ("tooluse", "science")
 MODEL = "reef"  # the model name the requests carry; Reef's SGLang serves it
@@ -127,16 +128,41 @@ def make_client(timeout_s: float = 1800.0) -> ReefClient:
     return ReefClient(SERVICE_URL, token=TOKEN, timeout_s=timeout_s)
 
 
+#: Retries and exponential backoff base for a single inference call that hits a transient HTTP or connection error.
+ASK_ATTEMPTS = 4
+ASK_RETRY_BASE_S = 1.0
+TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def is_transient_error(error: BaseException) -> bool:
+    """Whether ``error`` is a transient HTTP or connection failure worth retrying."""
+    if isinstance(error, ReefClientError):
+        return error.status in TRANSIENT_HTTP_STATUSES
+    return isinstance(error, (OSError, http.client.HTTPException))
+
+
 def ask(
     client: ReefClient, messages: Sequence[dict[str, str]], *, temperature: float, max_tokens: int
 ) -> tuple[str, str, int]:
-    """One chat completion through Reef: the text, its receipt, and its completion token count."""
-    response, agent_record_id = client.inference_with_record(
-        SCENARIO,
-        "/v1/chat/completions",
-        {"model": MODEL, "messages": list(messages), "max_tokens": max_tokens, "temperature": temperature},
-    )
-    return response["choices"][0]["message"]["content"], agent_record_id, int(response["usage"]["completion_tokens"])
+    """One chat completion through Reef: the text, its receipt, and its completion token count.
+
+    Retries transient HTTP and connection errors with exponential backoff before raising.
+    """
+    payload = {"model": MODEL, "messages": list(messages), "max_tokens": max_tokens, "temperature": temperature}
+    attempt = 0
+    while True:
+        try:
+            response, agent_record_id = client.inference_with_record(SCENARIO, "/v1/chat/completions", payload)
+            return (
+                response["choices"][0]["message"]["content"],
+                agent_record_id,
+                int(response["usage"]["completion_tokens"]),
+            )
+        except (ReefClientError, OSError, http.client.HTTPException) as error:
+            if attempt + 1 >= ASK_ATTEMPTS or not is_transient_error(error):
+                raise
+            time.sleep(ASK_RETRY_BASE_S * (2**attempt))
+            attempt += 1
 
 
 def ask_all(

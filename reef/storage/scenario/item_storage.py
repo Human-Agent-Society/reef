@@ -17,6 +17,7 @@ from functools import partial
 from threading import Event, Lock, get_ident
 from typing import TypeVar
 
+from reef.core.records_types import UNENCODABLE_RECORD_ERRORS
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord
 from reef.storage.data.items import ScenarioArchivedError
@@ -38,14 +39,7 @@ MAX_GROUPED_RECORDS = 32
 #: What an append raises for the record itself: other content for its ID, or a value that is no JSON or that the parse
 #: of its messages does not take. In a write of several records, such an error can come from the record of any call.
 #: The call of that record gets it again when it appends alone, so the failed write of several is not logged.
-REFUSED_RECORD_ERRORS = (
-    RecordConflictError,
-    ValueError,
-    TypeError,
-    AttributeError,
-    LookupError,
-    RecursionError,
-)
+REFUSED_RECORD_ERRORS = (RecordConflictError, *UNENCODABLE_RECORD_ERRORS)
 
 logger = logging.getLogger(__name__)
 

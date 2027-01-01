@@ -7,16 +7,20 @@ import io
 import tarfile
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, created, finished, taken
 from tests.support.harbor_tasks import task_for
 from tests.support.polling import WAIT_SECONDS
 from tests.support.runtime_stubs import served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for
+from tests.support.trajectory_uploads import dispatcher_for, install_policy
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
@@ -45,34 +49,52 @@ from reef.storage.data.local_tasks import files_digest
 from reef.storage.scenario.evaluations import EvaluationStateConflictError
 
 
-def test_an_evaluation_with_a_harbor_agent_starts_without_reading_a_task_file(
-    dispatcher_stack, tmp_path: Path, monkeypatch
-) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+# Fixes: ac65a7687, bbc001ffe
+@settings(max_examples=4, deadline=None)
+@given(st.booleans(), st.booleans(), st.text("bcdefghijklmnopqrstuvwxyz", min_size=2, max_size=9))
+@example(False, True, "sort")
+@example(True, True, "sort")
+def test_an_evaluation_with_a_harbor_agent_starts_without_reading_a_task_file(pinned, log_probs, selected) -> None:
+    with (
+        TemporaryDirectory() as directory,
+        ExitStack() as dispatcher_stack,
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
+        tmp_path = Path(directory)
+        dispatcher = dispatcher_stack.enter_context(
+            dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime()))
+        )
 
-    def refuse(item) -> Path:
-        raise AssertionError(f"the start read the files of {item.item_id}")
+        def refuse(*args, **kwargs) -> Path:
+            raise AssertionError("the start read the task files")
 
-    async def run() -> None:
-        # No worker runs, so only the start can read a task file.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN))
-        async with TestClient(server) as client:
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            monkeypatch.setattr(dispatcher.data.require_store(), "task_path", refuse)
-            body = {
-                "artifact_id": artifact_id,
-                "harness": {"name": "terminus-2"},
-                "task_names": ["sort"],
-                "log_probs": True,
-            }
-            response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
-            assert response.status == 202, await response.text()
-            request = (await response.json())["request"]
-            assert (request["task_names"], request["log_probs"]) == (["sort"], True)
-            [rollout] = dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
-            assert rollout_of(rollout).log_probs is True
+        async def run() -> None:
+            # No worker runs, so only the start can read a task file.
+            evaluations = assemble_evaluations(dispatcher, pin_task_files=pinned)
+            server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
+            async with TestClient(server) as client:
+                artifact_id = await created(client, tmp_path, "add", selected)
+                store = dispatcher.data.require_store()
+                digest = store.read("s", selected).digest
+                for lookup in ("task_path", "task_path_for_digest", "stored_task_path_for_digest"):
+                    monkeypatch.setattr(store, lookup, refuse)
+                body = {
+                    "artifact_id": artifact_id,
+                    "harness": {"name": "terminus-2"},
+                    "task_names": [selected],
+                    "log_probs": log_probs,
+                }
+                response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+                assert response.status == 202, await response.text()
+                request = (await response.json())["request"]
+                assert (request["task_names"], request["log_probs"]) == ([selected], log_probs)
+                [rollout] = dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
+                assert rollout_of(rollout).task_name == selected
+                assert rollout_of(rollout).log_probs is log_probs
+                assert rollout_of(rollout).task_digest == (digest if pinned else None)
+                assert "task_path" not in rollout.payload
 
-    asyncio.run(run())
+        asyncio.run(run())
 
 
 def test_an_evaluation_without_a_sandbox_runs_in_the_deployments_task_sandbox(
@@ -175,49 +197,121 @@ def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_ro
     asyncio.run(run())
 
 
-def test_a_task_lookup_reads_the_task_directory_outside_the_scenario_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A Cell reads its Compose tasks through a view whose path waits until the task's images are built
-    # (reef_cell.execution.compose_images). The wait must not hold the scenario's lock, and a template build, which
-    # makes those images, must not wait for the view.
-    dispatcher = dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime()))
-    store = dispatcher.data.store.task_files
-    stored_path = store.path
-    lock_states: list[bool] = []
+# Fixes: 1ab148380
+@settings(max_examples=3, deadline=None)
+@given(st.booleans(), st.text("abcdef", min_size=1, max_size=8))
+@example(False, "add")
+@example(True, "add")
+def test_a_task_lookup_reads_the_task_directory_outside_the_scenario_lock(stored, task_name) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+        # A Cell reads its Compose tasks through a view whose path waits until the task's images are built
+        # (reef_cell.execution.compose_images). The wait must not hold the scenario's lock, and a template build, which
+        # makes those images, must not wait for the view.
+        dispatcher = dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime()))
+        store = dispatcher.data.store.task_files
+        stored_path = store.path
+        lock_states: list[bool] = []
 
-    def view_path(scenario: str, digest: str) -> Path:
-        def take_lock() -> None:
-            with dispatcher.lifecycle.access.registry.lock_for("s", blocking=False) as acquired:
-                lock_states.append(acquired)
+        def view_path(scenario: str, digest: str) -> Path:
+            def take_lock() -> None:
+                with dispatcher.lifecycle.access.registry.lock_for("s", blocking=False) as acquired:
+                    lock_states.append(acquired)
 
-        other = threading.Thread(target=take_lock)
-        other.start()
-        other.join()
-        return stored_path(scenario, digest)
+            other = threading.Thread(target=take_lock)
+            other.start()
+            other.join()
+            return stored_path(scenario, digest)
+
+        async def run() -> None:
+            async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+                await created(client, tmp_path, task_name)
+
+        try:
+            asyncio.run(run())
+            # Stop background workers so none of them holds the scenario lock when view_path probes it.
+            dispatcher.workers.stop()
+            monkeypatch.setattr(store, "path", stored_path if stored else view_path)
+            monkeypatch.setattr(store, "stored_path", view_path if stored else stored_path)
+            item = dispatcher.data.store.read("s", task_name)
+            assert item is not None
+
+            candidates = dispatcher.lifecycle.candidates
+            path, digest = candidates.candidate_task_version("s", task_name, stored=stored)
+            assert (lock_states, digest, files_digest(path)) == ([True], item.digest, item.digest)
+            assert candidates.candidate_task_for_digest("s", task_name, item.digest, stored=stored) == path
+            assert candidates.candidate_task_version("s", task_name, stored=not stored) == (path, item.digest)
+            assert candidates.candidate_task_for_digest("s", task_name, item.digest, stored=not stored) == path
+            assert lock_states == [True, True]
+            with pytest.raises(ReefError, match="uses no task 'missing'"):
+                dispatcher.lifecycle.candidates.candidate_task_version("s", "missing")
+        finally:
+            dispatcher.close()
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("archived", [False, True])
+def test_a_retry_keeps_access_to_an_archived_eval_task(dispatcher_stack, tmp_path: Path, pinned, archived) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    install_policy(dispatcher)
+    store = dispatcher.data.require_store()
+    queue = dispatcher.coordination.work_queue
+    endpoints = LocalCandidateEndpoints(dispatcher.lifecycle.candidates)
+
+    async def run() -> None:
+        service = assemble_evaluations(dispatcher, pin_task_files=pinned)
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=service))) as client:
+            artifact = await created(client, tmp_path, "add", owner="team")
+            body = {"artifact_id": artifact, "harness": {"name": "terminus-2"}, "task_names": ["add"]}
+            base = "/reef/scenarios/s/evaluations"
+            accepted = await client.post(base, headers=AUTH, json=body)
+            assert accepted.status == 202, await accepted.text()
+            route = f"{base}/{(await accepted.json())['evaluation_id']}"
+            first = await taken(queue)
+            original = endpoints.task_version(rollout_of(first))
+            assert (rollout_of(first).task_digest is not None) is pinned
+            queue.fail(EVALUATIONS_QUEUE, first.id, "w", "test failure", retryable=False)
+            if archived:
+                removed = await client.delete("/reef/namespaces/team/data/add", headers=AUTH)
+                assert removed.status == 200, await removed.text()
+                refused = await client.post(base, headers=AUTH, json=body)
+                assert refused.status == 400, await refused.text()
+
+            retry = await client.post(f"{route}/retry", headers=AUTH)
+            assert retry.status == 202, await retry.text()
+            second = await taken(queue)
+            assert second.id == first.id and second.attempt_count == 2
+            assert endpoints.task_version(rollout_of(second)) == original
+            assert endpoints.stored_task_version(rollout_of(second)) == original
+            if archived:
+                assert store.read("team", "add") is None
+                assert not store.uses.splits("team", "s", ["add"])
+
+    asyncio.run(run())
+
+
+def test_archived_task_access_requires_managed_retention_and_the_original_eval_split(dispatcher_stack, tmp_path):
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    store = dispatcher.data.require_store()
+    candidates = dispatcher.lifecycle.candidates
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            await created(client, tmp_path, "add")
+            await created(client, tmp_path, "add", "sort", "other", owner="team")
+            store.update("team", ["sort"], {"scenarios": {"s": "train"}})
+            store.update("team", ["other"], {"scenarios": {"s": None, "peer": "eval"}})
+            original = candidates.candidate_task_version("s", "add")
+            store.delete_many("team", ["add", "sort", "other"])
+            with pytest.raises(ReefError, match="uses no task"):
+                candidates.candidate_task_version("s", "add")
+            install_policy(dispatcher)
+            assert candidates.candidate_task_version("s", "add") == original
+            assert store.deleted_items.purge("team", "add")
+            for name in ("add", "sort", "other"):
+                with pytest.raises(ReefError, match="uses no task"):
+                    candidates.candidate_task_version("s", name)
 
-    try:
-        asyncio.run(run())
-        # Stop background workers so none of them holds the scenario lock when view_path probes it.
-        dispatcher.workers.stop()
-        monkeypatch.setattr(store, "path", view_path)
-        monkeypatch.setattr(store, "stored_path", stored_path)
-        item = dispatcher.data.store.read("s", "add")
-        assert item is not None
-
-        path, digest = dispatcher.lifecycle.candidates.candidate_task_version("s", "add")
-        assert (lock_states, digest, files_digest(path)) == ([True], item.digest, item.digest)
-        assert dispatcher.lifecycle.candidates.candidate_task_version("s", "add", stored=True) == (path, item.digest)
-        pinned = dispatcher.lifecycle.candidates.candidate_task_for_digest("s", "add", item.digest, stored=True)
-        assert (pinned, lock_states) == (path, [True])
-        with pytest.raises(ReefError, match="uses no task 'missing'"):
-            dispatcher.lifecycle.candidates.candidate_task_version("s", "missing")
-    finally:
-        dispatcher.close()
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("pin_task_files", [False, True])
@@ -628,51 +722,61 @@ def test_a_rollout_that_the_queue_loss_ended_has_no_cause_of_its_earlier_attempt
     asyncio.run(run())
 
 
-def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_its_end(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
-    evaluations = assemble_evaluations(dispatcher)
-    evaluation_reads = evaluations.reads
-    queue = dispatcher.coordination.work_queue
-    sweeper = dispatcher.lifecycle.sweeper
-    sweeper.retention_seconds = 100.0
+# Fixes: 689242c48
+@settings(max_examples=3, deadline=None)
+@given(st.integers(30, 400), st.integers(1000, 7200))
+@example(100, 3600)
+def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_its_end(retention, skew) -> None:
+    with (
+        TemporaryDirectory() as directory,
+        ExitStack() as dispatcher_stack,
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
+        tmp_path = Path(directory)
+        dispatcher = dispatcher_stack.enter_context(
+            dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime()))
+        )
+        evaluations = assemble_evaluations(dispatcher)
+        evaluation_reads = evaluations.reads
+        queue = dispatcher.coordination.work_queue
+        sweeper = dispatcher.lifecycle.sweeper
+        sweeper.retention_seconds = float(retention)
 
-    def sweep_at(now: float) -> set[str]:
-        # The queue's clock is an hour ahead of this process's clock, which gives an evaluation its end.
-        with monkeypatch.context() as patched:
-            patched.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
-            # Only the sweep sees that time: a worker would find its lease expired.
-            sweeping = threading.get_ident()
-            patched.setattr(
-                queue.database,
-                "current_time",
-                lambda: now + 3600 if threading.get_ident() == sweeping else time.time(),
-            )
-            sweeper.sweep()
-        return {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")}
+        def sweep_at(now: float) -> set[str]:
+            # The queue's clock is ahead of this process's clock, which gives an evaluation its end.
+            with monkeypatch.context() as patched:
+                patched.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
+                # Only the sweep sees that time: a worker would find its lease expired.
+                sweeping = threading.get_ident()
+                patched.setattr(
+                    queue.database,
+                    "current_time",
+                    lambda: now + skew if threading.get_ident() == sweeping else time.time(),
+                )
+                sweeper.sweep()
+            return {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")}
 
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            accepted = evaluations.start(
-                "s", {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
-            )
-            evaluation_id = accepted.evaluation_id
-            first = queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND])
-            queue.fail(EVALUATIONS_QUEUE, first.id, "first", "provider unavailable", retryable=False)
-            evaluations.results.settle("s", evaluation_id)
-            peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
-            # The first rollout ended long before the retention, but its evaluation runs.
-            assert sweep_at(time.time() + 1000) == {first.id, peer.id}
-            queue.finish(EVALUATIONS_QUEUE, peer.id, "peer", {"score": RolloutScore(1.0).to_json()})
-            evaluations.results.settle("s", evaluation_id)
-            ended = evaluation_reads.get("s", evaluation_id)
-            assert ended.state == "finished"
-            assert sweep_at(ended.finished_at + 50) == {first.id, peer.id}
-            assert sweep_at(ended.finished_at + 150) == set()
+        async def run() -> None:
+            async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+                artifact_id = await created(client, tmp_path, "add", "sort")
+                accepted = evaluations.start(
+                    "s", {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+                )
+                evaluation_id = accepted.evaluation_id
+                first = queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND])
+                queue.fail(EVALUATIONS_QUEUE, first.id, "first", "provider unavailable", retryable=False)
+                evaluations.results.settle("s", evaluation_id)
+                peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
+                # The first rollout ended long before the retention, but its evaluation runs.
+                assert sweep_at(time.time() + 1000) == {first.id, peer.id}
+                queue.finish(EVALUATIONS_QUEUE, peer.id, "peer", {"score": RolloutScore(1.0).to_json()})
+                evaluations.results.settle("s", evaluation_id)
+                ended = evaluation_reads.get("s", evaluation_id)
+                assert ended.state == "finished"
+                assert sweep_at(ended.finished_at + retention / 2) == {first.id, peer.id}
+                assert sweep_at(ended.finished_at + retention * 1.5) == set()
 
-    asyncio.run(run())
+        asyncio.run(run())
 
 
 def test_a_rollout_refused_for_capacity_lets_a_ready_sibling_run_and_runs_after_its_wait(
@@ -1098,3 +1202,39 @@ def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_cou
             assert data.call_totals.read(owner, "s", evaluation_id, None)[(0, 0)][(1, "agent")].count == 2
 
     asyncio.run(run())
+
+
+# Fixes: a29af32bb
+@settings(max_examples=4, deadline=None)
+@given(st.integers(1, 4))
+def test_the_original_evaluation_cap_is_still_enforced_after_retry(limit):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        dispatcher = dispatcher_for(root, live=served_weights_live(ArtifactRuntime()))
+        queue = dispatcher.coordination.work_queue
+
+        async def run():
+            async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+                artifact = await created(client, root, "add", "sort")
+                body = {
+                    "artifact_id": artifact,
+                    "harness": {"name": "terminus-2"},
+                    "rollouts_per_task": 2,
+                    "max_concurrent_rollouts": limit,
+                }
+                response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+                evaluation = (await response.json())["evaluation_id"]
+                for attempt in range(2):
+                    if attempt:
+                        retried = await client.post(f"/reef/scenarios/s/evaluations/{evaluation}/retry", headers=AUTH)
+                        assert retried.status == 202
+                    for _ in range(4):
+                        item = await taken(queue)
+                        assert 1 <= sum(not row.final for row in queue.items(EVALUATIONS_QUEUE, scenario="s")) <= limit
+                        queue.fail(EVALUATIONS_QUEUE, item.id, "w", "unavailable", retryable=False)
+                    assert (await finished(client, evaluation))["progress"]["failed"] == 4
+
+        try:
+            asyncio.run(run())
+        finally:
+            dispatcher.close()

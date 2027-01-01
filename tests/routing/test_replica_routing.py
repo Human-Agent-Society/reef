@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+import aiohttp
 import pytest
 import yaml
 from aiohttp import web
@@ -33,12 +34,14 @@ from tests.routing.routing_fakes import (
 )
 
 from reef.config.settings import ServiceSettings
-from reef.core.errors import DeployConfigError
+from reef.core.errors import DeployConfigError, ServiceUnavailableError
 from reef.core.http.auth import ClientCredential, client_token_for
 from reef.deploy import orchestrator
 from reef.deploy.routing.cli import main as routing_cli
 from reef.deploy.server.services import LazyRegisteredScenarios, build_service_app
 from reef.inference.api import routed as routed_replica
+from reef.inference.api.routed import ReplicaRecords
+from reef.protocol.base import ReefError
 from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
@@ -373,3 +376,107 @@ def test_render_writes_a_router_config_bound_to_the_replica_loopback(
         False,
     )
     assert "test-token" not in output.read_text(encoding="utf-8")
+
+
+async def read_raw_chat_stream(port: int, body: bytes, extra_headers: bytes = b"") -> bytes:
+    """Send one raw HTTP/1.1 streaming chat request and read until the server closes or resets."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    head = {**routing_headers(), "Host": "reef", "Content-Type": "application/json", "Content-Length": str(len(body))}
+    lines = "".join(f"{name}: {value}\r\n" for name, value in head.items()).encode()
+    sent = bytearray()
+    try:
+        writer.write(b"POST /v1/chat/completions HTTP/1.1\r\n" + lines + extra_headers + b"\r\n" + body)
+        await writer.drain()
+        async with asyncio.timeout(5):
+            try:
+                while data := await reader.read(65536):
+                    sent.extend(data)
+            except ConnectionResetError:
+                pass
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    return bytes(sent)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["latin1-tag", "lone-surrogate"])
+def test_a_routed_stream_with_latin1_tag_or_lone_surrogate_succeeds_and_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Latin-1 tag headers and lone-surrogate payloads finish the stream and persist a record."""
+    text = "cut \ud83d" if case == "lone-surrogate" else "hello"
+    body = json.dumps({"model": "student", "messages": [{"role": "user", "content": text}], "stream": True}).encode()
+    extra = b"Connection: close\r\n" + (b"x-reef-tag-user: Jos\xe9\r\n" if case == "latin1-tag" else b"")
+
+    async def run() -> None:
+        async with replica(tmp_path, monkeypatch) as (client, _):
+            await wait_for_ready_status(client, 200)
+            assert client.port is not None
+            raw = await read_raw_chat_stream(client.port, body, extra)
+            assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"], raw
+            assert b'"content":"a"' in raw
+            assert b"[DONE]" in raw and b'"reef"' in raw
+
+    asyncio.run(run())
+    [record] = stored_records(tmp_path)
+    metadata = record["metadata"]
+    assert isinstance(metadata, dict)
+    if case == "latin1-tag":
+        tags = metadata["tags"]
+        assert isinstance(tags, dict)
+        assert tags["user"] == "José"
+    else:
+        raw_record = record["raw_record"]
+        assert isinstance(raw_record, dict)
+        assert raw_record["encoding"] == "ascii_json"
+        request_json = raw_record["request_json"]
+        assert isinstance(request_json, str)
+        assert r"\ud83d" in request_json
+        assert "response" not in json.loads(request_json)
+        assert record["response"] == {}
+        assert "routing" in metadata
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["reef-error", "service-unavailable"])
+def test_a_routed_stream_whose_persistence_fails_aborts_without_a_second_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Issue #3268: after the first SSE chunk leaves an external replica, persistence errors abort the
+    connection instead of writing a second HTTP response into the open stream."""
+    if case == "reef-error":
+
+        def fail_accept(self: ReplicaRecords, item: object) -> object:
+            raise ReefError("record refused")
+
+        monkeypatch.setattr(ReplicaRecords, "accept_record", fail_accept)
+    else:
+
+        def fail_accept(self: ReplicaRecords, item: object) -> object:
+            raise ServiceUnavailableError("record store down")
+
+        monkeypatch.setattr(ReplicaRecords, "accept_record", fail_accept)
+
+    # Direct manifest target skips router selection so only streaming + persistence run.
+    body = json.dumps(
+        {"model": "student", "messages": [{"role": "user", "content": "hello"}], "stream": True}
+    ).encode()
+
+    async def run() -> None:
+        async with replica(tmp_path, monkeypatch) as (client, _):
+            await wait_for_ready_status(client, 200)
+            assert client.port is not None
+            raw = await read_raw_chat_stream(client.port, body)
+            assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"], raw
+            assert b'"content":"a"' in raw
+            assert b"[DONE]" not in raw and b'"reef"' not in raw
+            async with (
+                asyncio.timeout(5),
+                client.post("/v1/chat/completions", headers=routing_headers(), data=body) as answer,
+            ):
+                assert answer.status == 200
+                with pytest.raises(aiohttp.ClientError):
+                    await answer.read()
+
+    asyncio.run(run())

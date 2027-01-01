@@ -1,16 +1,20 @@
 """Tests for targeted artifact copy requests and full repair pass compatibility."""
 
+from contextlib import closing, nullcontext
 from dataclasses import replace
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from reef.core.work.data import ARTIFACT_COPY_KIND, ArtifactCopyRequest, check_owner
-from reef.core.work.queue import WorkItem
-from reef.data.worker import ArtifactCopy
+from reef.core.work.data import ARTIFACT_COPY_KIND, DATA_QUEUE, ArtifactCopyRequest, ItemCount, check_owner
+from reef.core.work.queue import NewWork, WorkItem
+from reef.data.worker import ArtifactCopy, DataJob, DataWorker
 from reef.protocol.base import MessageError
 from reef.storage.data.artifact_items import artifact_copy_key, request_artifact_copy
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 def test_artifact_copy_request_round_trip_and_validation() -> None:
@@ -81,7 +85,8 @@ def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monke
         components = SimpleNamespace(single=True, components={"model": SimpleNamespace(kind="model")})
         repository = SimpleNamespace(snapshot_uri=lambda ref: f"file:///{ref}/")
 
-        artifact_catalog = SimpleNamespace(artifacts=lambda: rows)
+        def rows(self):
+            return rows
 
         def resolve_artifact(self, artifact_id: str, component: str):
             return None, SimpleNamespace(ref=artifact_id)
@@ -89,7 +94,7 @@ def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monke
     dispatcher = idle_dispatcher
     job = ArtifactCopy(dispatcher.lifecycle.access, replace(dispatcher.data, store=Store()), None)
     monkeypatch.setattr(dispatcher.storage, "read_settings", lambda scenario: SimpleNamespace(owner="owner"))
-    monkeypatch.setattr(dispatcher.lifecycle.registry, "require", lambda scenario: Current())
+    monkeypatch.setattr(dispatcher.lifecycle.access, "artifacts", lambda scenario: nullcontext(Current()))
 
     # Targeted copy reads and creates only a2.
     assert job.copy("scen", artifact_ids=("a2",)) == 1
@@ -172,3 +177,37 @@ def test_artifact_copy_key_names_its_artifacts_in_an_http_request() -> None:
     assert long_key != artifact_copy_key("scen")
     assert long_key != artifact_copy_key("scen", ("short",))
     assert long_key != artifact_copy_key("scen", (long_id, "other"))
+
+
+def test_data_worker_defaults_to_four_slots_and_runs_items_concurrently() -> None:
+    barrier = Barrier(2, timeout=5.0)
+    entered: list[str] = []
+
+    class ConcurrentJob(DataJob):
+        kind = "data_import"
+
+        def run(self, item: WorkItem) -> ItemCount:
+            entered.append(item.id)
+            barrier.wait()
+            return ItemCount(1)
+
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database, lease_seconds=10.0)
+        worker = DataWorker(queue, (ConcurrentJob(),), worker_id="data-test", poll_seconds=0.01)
+        assert worker.slots == 4
+        custom = DataWorker(queue, (ConcurrentJob(),), worker_id="data-custom", poll_seconds=0.01, slots=2)
+        assert custom.slots == 2
+        queue.append(NewWork(DATA_QUEUE, "i1", "s1", "data_import", {}))
+        queue.append(NewWork(DATA_QUEUE, "i2", "s2", "data_import", {}))
+        worker.start()
+        try:
+            deadline_tries = 0
+            while not all(queue.read(DATA_QUEUE, item_id).final for item_id in ("i1", "i2")):
+                deadline_tries += 1
+                assert deadline_tries < 500, "data worker did not run two items concurrently"
+                import time
+
+                time.sleep(0.01)
+        finally:
+            worker.stop()
+        assert sorted(entered) == ["i1", "i2"]

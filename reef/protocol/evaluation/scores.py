@@ -9,9 +9,10 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
-from reef.protocol.base import require_integer
+from reef.protocol.base import finite_float, require_integer
 
 #: The JSON value of a failed rollout's score (``RolloutScore.to_json``).
 FAILED = "failed"
@@ -30,12 +31,12 @@ class RolloutScore:
     value: float | None
 
     def __post_init__(self) -> None:
-        value = self.value
-        if value is None:
+        if self.value is None:
             return
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        value = finite_float(self.value)
+        if value is None:
             raise ValueError("a rollout score is a finite number, or None for a failed rollout")
-        object.__setattr__(self, "value", float(value))
+        object.__setattr__(self, "value", value)
 
     @classmethod
     def scored(cls, value: float) -> RolloutScore:
@@ -144,10 +145,27 @@ class RolloutScores:
         return cls(tuple(tasks))
 
 
+def mean_score_values(values: Sequence[float]) -> float | None:
+    """The mean of the finite values of scored rollouts or benchmarks, or None if there are none."""
+    if not values:
+        return None
+    try:
+        return math.fsum(values) / len(values)
+    except OverflowError:
+        # A partial sum can overflow before opposite scores cancel. Reproduce fsum's rounding
+        # when the final sum fits, so changing the rollout order cannot change a threshold decision.
+        total = sum(map(Fraction, values), Fraction())
+        try:
+            return float(total) / len(values)
+        except OverflowError:
+            # The mean still lies between the smallest and largest score.
+            return float(total / len(values))
+
+
 def mean_score(scores: Iterable[RolloutScore]) -> float | None:
     """The mean of the rollouts that did not fail; None when every rollout failed."""
     values = [score.value for score in scores if score.value is not None]
-    return math.fsum(values) / len(values) if values else None
+    return mean_score_values(values)
 
 
 def pair_rollouts(candidate: RolloutScores, current: RolloutScores) -> Iterator[tuple[RolloutScore, RolloutScore]]:
@@ -190,9 +208,7 @@ class PairedMeans:
         if self.paired == 0:
             if means != (None, None):
                 raise ValueError("paired means without a complete pair are None")
-        elif any(
-            isinstance(mean, bool) or not isinstance(mean, (int, float)) or not math.isfinite(mean) for mean in means
-        ):
+        elif any(finite_float(mean) is None for mean in means):
             raise ValueError("paired means over complete pairs are finite numbers")
 
     @classmethod
@@ -220,7 +236,7 @@ def mean_benchmark_score(benchmark_means: Iterable[float | None]) -> float | Non
     scored_means = [mean for mean in means if mean is not None]
     if not scored_means or len(scored_means) < len(means):
         return None
-    return math.fsum(scored_means) / len(scored_means)
+    return mean_score_values(scored_means)
 
 
 __all__ = [
@@ -230,5 +246,6 @@ __all__ = [
     "RolloutScores",
     "mean_benchmark_score",
     "mean_score",
+    "mean_score_values",
     "pair_rollouts",
 ]

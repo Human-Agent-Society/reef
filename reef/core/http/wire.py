@@ -7,6 +7,7 @@ record in ``reef.protocol.records``.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Mapping
@@ -66,19 +67,40 @@ class RequestHeaders:
     tags: Mapping[str, str] = field(default_factory=dict)
     #: The receipt that ``x-reef-parent`` names, or None.
     parent: str | None = None
+    #: A digest for grouping records. Do not put the routing key itself in the record.
+    session_digest: str | None = None
+
+
+def decode_header_value(value: str) -> str:
+    """Decode an HTTP header string read with UTF-8 ``surrogateescape`` into valid Unicode.
+
+    ASCII values return unchanged. Bytes that form valid UTF-8 stay UTF-8; bytes that do not (such as Latin-1 sent by
+    ``http.client``, ``urllib``, or ``ReefClient``) are decoded as Latin-1. Any remaining lone surrogate is replaced
+    with ``?`` so no surrogate enters stored records.
+    """
+    if value.isascii():
+        return value
+    try:
+        raw = value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "replace").decode("utf-8")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
 
 
 def scenario_header(headers: Mapping[str, str]) -> str:
     """The scenario that a request's headers name; ``HeaderError`` without a scenario."""
-    normalized = {key.lower(): value for key, value in headers.items()}
-    scenario = normalized.get(SCENARIO_HEADER, "").strip()
+    normalized = {decode_header_value(key).lower(): value for key, value in headers.items()}
+    scenario = decode_header_value(normalized.get(SCENARIO_HEADER, "")).strip()
     if not scenario:
         raise HeaderError(f"missing or empty {SCENARIO_HEADER}")
     return scenario
 
 
 def parse_request_headers(headers: Mapping[str, str], request_type: RequestType) -> RequestHeaders:
-    normalized = {key.lower(): value for key, value in headers.items()}
+    normalized = {decode_header_value(key).lower(): decode_header_value(value) for key, value in headers.items()}
     scenario = scenario_header(headers)
 
     tags = {
@@ -87,11 +109,13 @@ def parse_request_headers(headers: Mapping[str, str], request_type: RequestType)
         if key.startswith(TAG_HEADER_PREFIX) and len(key) > len(TAG_HEADER_PREFIX) and value.strip()
     }
 
+    session = normalized.get(SESSION_KEY_HEADER, "").strip()
     return RequestHeaders(
         scenario=scenario,
         request_type=request_type,
         tags=tags,
         parent=normalized.get(PARENT_HEADER, "").strip() or None,
+        session_digest=hashlib.sha256(session.encode("utf-8")).hexdigest() if session else None,
     )
 
 
@@ -127,9 +151,12 @@ class ReportPayload:
         if score is not None:
             if not isinstance(score, (int, float)) or isinstance(score, bool):
                 raise ValueError("score must be a number")
+            try:
+                score = float(score)
+            except OverflowError as exc:
+                raise ValueError("score must be finite") from exc
             if not math.isfinite(score):
                 raise ValueError("score must be finite")
-            score = float(score)
         feedback = payload.get("feedback")
         if feedback is not None and not isinstance(feedback, (str, Mapping)):
             raise ValueError("feedback must be a string or an object")
@@ -162,19 +189,26 @@ class ReportPayload:
 
 
 def with_request_tags(payload: Mapping[str, Any], parsed: RequestHeaders) -> Mapping[str, Any]:
-    """Carry ``x-reef-tag-*`` and ``x-reef-parent`` through to the INFERENCE record's metadata, as ``tags`` and
-    ``parent``.
+    """Copy inference tags, the declared parent and a digest of the session header into record metadata.
+    Only the header can set the digest. A proxy can set the trajectory-scope tag to partition its callers.
 
-    Only inference: a tag is context about a served exchange, and its
-    readers correlate on the inference side. This stores
-    every pair as sent; the service reads no value. The store reads ``parent`` when it links the call
-    (``reef.core.trajectory.index.declared_parent``).
+    Non-mapping ``metadata`` or ``metadata.tags`` values from the client body are ignored only when header values
+    must be written, so tagging an answered call never fails record construction.
     """
-    if parsed.request_type is not RequestType.INFERENCE or not (parsed.tags or parsed.parent):
+    if parsed.request_type is not RequestType.INFERENCE:
         return payload
-    metadata = dict(payload.get("metadata") or {})
+    supplied = payload.get("metadata")
+    if not (parsed.tags or parsed.parent or parsed.session_digest) and not (
+        isinstance(supplied, Mapping) and "session_key_sha256" in supplied
+    ):
+        return payload
+    metadata = dict(supplied) if isinstance(supplied, Mapping) else {}
+    metadata.pop("session_key_sha256", None)
+    if parsed.session_digest:
+        metadata["session_key_sha256"] = parsed.session_digest
     if parsed.tags:
-        metadata["tags"] = {**(metadata.get("tags") or {}), **parsed.tags}
+        existing_tags = metadata.get("tags")
+        metadata["tags"] = {**(existing_tags if isinstance(existing_tags, Mapping) else {}), **parsed.tags}
     if parsed.parent:
         metadata["parent"] = parsed.parent
     return {**payload, "metadata": metadata}

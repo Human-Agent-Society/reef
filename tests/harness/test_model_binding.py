@@ -362,6 +362,25 @@ def test_opencode_binding_gives_the_model_its_limits_from_metadata_env_or_the_de
     )
 
 
+def test_claude_binding_tells_claude_code_the_context_window() -> None:
+    """Claude Code assumes a window of its own for a model id it does not recognize, so the binding states the
+    served model's window; a run's env wins over metadata, and the default stands in for an unknown window."""
+
+    def window(binding: ModelBinding) -> object:
+        ((target, data),) = binding.config_overlays(get_adapter("claude"))
+        assert target == "primary"
+        return data["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+
+    binding = ModelBinding("http://up", "served", api_key="k", api="anthropic")
+    assert window(binding) == str(DEFAULT_CONTEXT_WINDOW)
+    known = replace(binding, metadata=ModelMetadata(context_window=262144, reasoning=True))
+    assert window(known) == "262144"
+    configured = known.with_env_limits({"REEF_CONTEXT_WINDOW": "65536"})
+    assert window(configured) == "65536"
+    files = render_tree(HarnessTree({}), get_adapter("claude"), configured.config_overlays(get_adapter("claude")))
+    assert json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "65536"
+
+
 def test_pi_and_codex_take_the_context_window_that_a_run_sets() -> None:
     """pi gets the binding's window always. Codex's catalog gets an entry only for known metadata or an explicit
     window: a guessed window would replace Codex's own handling of a model it does not know."""
@@ -411,12 +430,37 @@ def test_a_scenarios_runs_call_the_model_that_the_scenario_names() -> None:
     assert (named.served("code", "org/coder").model, named.served("plain").model) == ("org/coder", "small")
 
 
-def test_only_an_adapter_whose_binding_writes_the_metadata_binds_it() -> None:
+def test_only_an_adapter_whose_binding_writes_the_metadata_reads_it_from_the_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert [name for name in BUILTIN_ADAPTERS if writes_model_metadata(get_adapter(name))] == ["codex"]
+    asked: list[str] = []
+    monkeypatch.setattr(
+        "reef.harness.runs.model_binding.provider_model_metadata", lambda *args, **kwargs: asked.append("models")
+    )
     runtime = InferenceProxyRuntime(model_path="small", base_url="http://up")
     metadata = {"small": {"context_window": 640_000, "reasoning": True}}
-    # pi writes no metadata, so its binding neither takes the configured one nor reads the provider's /models.
-    assert deployment_models(runtime, adapter="pi", model_metadata=metadata).served().metadata is None
+    for adapter in ("codex", "opencode", "pi"):
+        served = deployment_models(runtime, adapter=adapter, model_metadata=metadata).served()
+        assert served.context_window_tokens == 640_000
+    assert asked == []
+    assert deployment_models(runtime, adapter="pi").served().metadata is None
+    assert asked == []
+    deployment_models(runtime, adapter="codex").served()
+    assert asked == ["models"]
+
+
+def test_the_deployment_gives_claude_the_configured_context_window() -> None:
+    def window(binding: ModelBinding) -> object:
+        files = render_tree(HarnessTree({}), get_adapter("claude"), binding.config_overlays(get_adapter("claude")))
+        return json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+
+    runtime = InferenceProxyRuntime(model_path="small", base_url="http://up", api="anthropic")
+    metadata = {"small": {"context_window": 65_536, "reasoning": True}}
+    served = deployment_models(runtime, adapter="claude", model_metadata=metadata).served()
+    assert window(served) == "65536"
+    assert window(served.with_env_limits({"REEF_CONTEXT_WINDOW": "16384"})) == "16384"
+    assert window(deployment_models(runtime, adapter="claude").served()) == str(DEFAULT_CONTEXT_WINDOW)
 
 
 def test_unknown_api_is_refused() -> None:
@@ -681,6 +725,73 @@ def test_recorded_binding_keeps_model_metadata() -> None:
     binding = ModelBinding("http://up", "served", api="responses", metadata=ModelMetadata(640_000, True))
     recorded = RecordedBinding(binding, JobCalls([]))
     assert recorded.config_overlays(get_adapter("codex")) == binding.config_overlays(get_adapter("codex"))
+
+
+def test_recorded_binding_stops_new_calls_after_scope_closes() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
+
+    scope = ProcessScope()
+
+    class CancellingBinding(ModelBinding):
+        chat_calls: int = 0
+        complete_calls: int = 0
+
+        def __init__(self, target_scope: ProcessScope) -> None:
+            super().__init__("http://up", "served")
+            object.__setattr__(self, "target_scope", target_scope)
+
+        def chat(self, messages, **kwargs):
+            object.__setattr__(self, "chat_calls", self.chat_calls + 1)
+            self.target_scope.request_stop()
+            return "first-reply"
+
+        def complete(self, body, **kwargs):
+            object.__setattr__(self, "complete_calls", self.complete_calls + 1)
+            self.target_scope.request_stop()
+            return {"ok": True}
+
+    chat_record: list[dict] = []
+    chat_inner = CancellingBinding(scope)
+    chat_calls = JobCalls(chat_record)
+    token = CURRENT_PROCESS_SCOPE.set(scope)
+    try:
+        chat_recorded = RecordedBinding(chat_inner, chat_calls)
+        # An in-flight call finishes normally when the scope stops during it.
+        assert chat_recorded.chat([{"role": "user", "content": "one"}]) == "first-reply"
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            chat_recorded.chat([{"role": "user", "content": "two"}])
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            chat_recorded.complete({"prompt": "two"})
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            pool.submit(chat_recorded.chat, [{"role": "user", "content": "thread"}]).result()
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            pool.submit(chat_recorded.complete, {"prompt": "thread"}).result()
+    assert chat_inner.chat_calls == 1
+    assert chat_inner.complete_calls == 0
+    assert len(chat_record) == 1
+    assert len(chat_calls.activity()) == 2
+
+    complete_scope = ProcessScope()
+    complete_record: list[dict] = []
+    complete_inner = CancellingBinding(complete_scope)
+    token = CURRENT_PROCESS_SCOPE.set(complete_scope)
+    try:
+        complete_recorded = RecordedBinding(complete_inner, JobCalls(complete_record))
+        assert complete_recorded.complete({"prompt": "one"}) == {"ok": True}
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            complete_recorded.complete({"prompt": "two"})
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+    with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(RuntimeError, match="the job was stopped"):
+        pool.submit(complete_recorded.complete, {"prompt": "thread"}).result()
+    assert complete_inner.complete_calls == 1
+    assert len(complete_record) == 1
 
 
 def test_multi_protocol_runtime_selects_matching_dialect_per_adapter() -> None:

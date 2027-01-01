@@ -58,8 +58,9 @@ def curate(
 
 
 def json_object(reply: str, key: str) -> dict[str, Any] | None:
-    """The first JSON object in ``reply`` that has ``key``, with any text or code fence around it; None when the reply
-    has no such object."""
+    """The first JSON object in the answer, the text after the last ``</think>``, that has ``key``, with any text or code
+    fence around it; None when the answer has no such object."""
+    reply = reply.rpartition("</think>")[2]
     decoder = json.JSONDecoder()
     for start, char in enumerate(reply):
         if char != "{":

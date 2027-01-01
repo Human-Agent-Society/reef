@@ -14,6 +14,17 @@ class SlimeArguments(Namespace):
     use_dynamic_batch_size is a bool. A partial namespace defaults it to
     True. Fixed batching requires micro_batch_size to be a positive int.
     Dynamic batching does not use micro_batch_size for step admission.
+
+    update_weight_mode is a str naming Slime's --update-weight-mode ("full" or
+    "delta" in Slime's parser). A partial namespace defaults it to "full".
+
+    update_weight_transport is a str naming Slime's --update-weight-transport
+    carrier ("nccl" or "disk" in Slime's parser). A partial namespace defaults
+    it to "nccl". In "full" mode, Reef's validate_slime_args and actor
+    role_arguments accept only "nccl" because SlimeTrainGroup.update_weights
+    does not run RayTrainGroup's engine reload after UpdateWeightFromDisk
+    writes checkpoints. In "delta" mode, Slime uses UpdateWeightFromDiskDelta
+    (which reloads engines itself) and requires "disk".
     """
 
     num_rollout: int
@@ -58,6 +69,10 @@ class SlimeArguments(Namespace):
     no_save_optim: bool = False
     # Refused by validate_slime_args: the workers keep running through a job.
     release_train: bool
+    # Slime's --update-weight-mode ("full" or "delta").
+    update_weight_mode: str = "full"
+    # Full mode allows only "nccl" (no engine reload after UpdateWeightFromDisk); delta mode requires "disk".
+    update_weight_transport: str = "nccl"
     custom_model_provider_path: str | None
     custom_rollout_data_keys: tuple[str, ...] | list[str] | None = ()
     rollout_data_transport: str
@@ -65,6 +80,11 @@ class SlimeArguments(Namespace):
     disable_grad_buffers_cpu_backup: bool
     disable_param_buffers_cpu_backup: bool
     override_opt_param_scheduler: bool
+    use_checkpoint_opt_param_scheduler: bool = False
+    # Whether load_start_checkpoint deferred the automatic override_opt_param_scheduler default to role derivation.
+    reef_auto_override_opt_param_scheduler: bool = False
+    # Whether job options or role overrides explicitly set override_opt_param_scheduler to false.
+    reef_override_opt_param_scheduler_disabled: bool = False
     no_load_optim: bool = False
     # Slime's --keep-old-actor: the workers keep a copy of the checkpoint that they loaded when they started.
     keep_old_actor: bool = False
@@ -76,6 +96,7 @@ class SlimeArguments(Namespace):
     # Megatron's --moe-router-enable-expert-bias: a training step can change the bias, also if it skips the optimizer.
     moe_router_enable_expert_bias: bool = False
     ckpt_step: int | None
+    reef_startup_scheduler_samples: int | None = None
     reef_executor_backend: str
     reef_train_executor_options: dict[str, object]
     # Slime's --train-env-vars: environment variables of the training workers, over the Ray cluster's.

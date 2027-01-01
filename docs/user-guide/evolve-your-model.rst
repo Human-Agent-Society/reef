@@ -173,7 +173,8 @@ When a step fails
      - Run ``reef recipe status sdft-quickstart RUN_ID``. ``training.error`` of the newest rounds says why a job
        failed, and ``decision`` why a round failed. After a failed job, the next round goes on with later reports.
    * - The run's ``state`` is ``failed``
-     - A round failed three times. The run's ``reason`` has the error. Correct the cause, then start the run again.
+     - A round failed three times. The run's ``reason`` has the error, and ``reef recipe output sdft-quickstart RUN_ID
+       ROUND`` prints what the scripts printed. Correct the cause, then start the run again.
 
 How a round runs
 ----------------
@@ -630,7 +631,7 @@ For another weight recipe, `choose it <recipes.rst>`__ and start from the deploy
 
 To train a LoRA adapter instead of full weights, start from the
 `TTT-Discover example <../../recipes/tttd/examples/tttd/README.md>`__. Reef's SGLang integration serves adapters; its
-vLLM integration serves full weights only. ``inference.max-loaded-adapters`` (default 1) sets how many adapters
+vLLM integration serves full weights only. ``inference.max-loaded-adapters`` (default 2) sets how many adapters
 stay loaded. Set it to the number of scenarios plus one, so that a new adapter loads while the engines generate.
 Without a free slot, each load first waits for the running requests, and the engines refuse new ones until it ends.
 An imported adapter must hold

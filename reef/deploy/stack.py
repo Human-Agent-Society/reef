@@ -23,7 +23,7 @@ from typing import Any
 from reef.core.config import interpolate_config
 from reef.deploy.execution import process_executor_config, process_executor_selection
 from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS, log_status
-from reef.execution.executor.base import Executor
+from reef.execution.executor.base import Executor, LaunchCancellation
 from reef.execution.executor.config import ExecutorSelection, role_executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime
@@ -35,6 +35,19 @@ from reef.routing.managed.reef_lifecycle_client import RoutingControlError
 from reef.routing.managed.registry import RoutingOwnershipError
 
 _WATCHDOG_INTERVAL = 5
+
+
+class StackLaunchCancellation(LaunchCancellation):
+    """Observes a stack's stop intent during executor construction without signal-handler locks."""
+
+    def __init__(self, stack: _Stack) -> None:
+        self.stack = stack
+
+    def is_cancelled(self) -> bool:
+        return self.stack._stopping.is_set() or self.stack.stop_requested
+
+    def is_forced(self) -> bool:
+        return bool(self.stack.force_stop_requested)
 
 
 class _Stack:
@@ -94,7 +107,9 @@ class _Stack:
         if content:
             with (self.run_dir / f"{name}.log").open("a") as handle:
                 handle.write(content)
-            print(content, end="", flush=True)
+            # The run directory keeps the content when the terminal has hung up.
+            with suppress(OSError):
+                print(content, end="", flush=True)
 
     def _wait_ready(self, process: Mapping[str, Any], executor: Executor, deadline: float) -> None:
         while not self._stopping.is_set() and not self.stop_requested:
@@ -137,11 +152,22 @@ class _Stack:
             # themselves, after their dependencies (possibly a Ray head) are ready.
             # Without an address, own one runtime without reserving driver GPUs.
             if ray_processes or not address or address == "local":
-                self._ray_runtime = acquire_ray_runtime(address)
+                on_main_thread = threading.current_thread() is threading.main_thread()
+                previous_sigterm = signal.getsignal(signal.SIGTERM) if on_main_thread else None
+                try:
+                    self._ray_runtime = acquire_ray_runtime(address)
+                finally:
+                    # ray.init() replaces the driver's SIGTERM handler.
+                    if on_main_thread and previous_sigterm is not None:
+                        signal.signal(signal.SIGTERM, previous_sigterm)
                 address = self._ray_runtime.address
+                if self._stopping.is_set() or self.stop_requested:
+                    raise InterruptedError("stack stopped during startup")
             self.config.setdefault("reef", {})["ray_address"] = address
         # Publish all eligible endpoints before any of their processes start.
         for process, selection in zip(processes, selections, strict=True):
+            if self._stopping.is_set() or self.stop_requested:
+                raise InterruptedError("stack stopped during startup")
             self._prepare_process(process, selection)
 
     def _prepare_process(self, process: Mapping[str, Any], selection: ExecutorSelection) -> None:
@@ -163,6 +189,7 @@ class _Stack:
                 selection=selection,
                 source_root=self.source_root,
                 listener=self.listeners.pop(name, None),
+                cancellation=StackLaunchCancellation(self),
             )
         )
         # Register immediately: prepare/start/readiness failures must release it.
@@ -228,7 +255,9 @@ class _Stack:
                     raise
             if self.routing_controller is not None:
                 self.routing_controller.complete_start()
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, InterruptedError) and self.routing_controller is None and self.stop_requested:
+                log_status("received signal during startup, shutting down")
             self.shutdown()
             raise
         log_status(f"stack up. logs: {self.run_dir}/*.log")
@@ -265,7 +294,7 @@ class _Stack:
 
         signal.signal(signal.SIGTERM, _request_stop)
         signal.signal(signal.SIGINT, _request_stop)
-        # A routed deployment's SIGHUP (policy reload) is handled by _run_orchestrator for the whole lifecycle.
+        # _run_orchestrator handles SIGHUP for the whole lifecycle: a routed deployment's policy reload, or a hangup.
         self.run_until_stopped()
 
     def run_until_stopped(self) -> None:
@@ -302,54 +331,75 @@ class _Stack:
             return
         self._closed = True
         self._stopping.set()
-        if self.routing_controller is not None:
-            try:
-                self.routing_controller.request_stop(force=self.force_stop_requested)
-                self.routing_controller.shutdown()
-                if self.routing_controller.failed:
-                    self._unexpected_exit.set()
-            except Exception as exc:
-                log_status(f"routing cleanup incomplete: {exc}")
-                self._unexpected_exit.set()
-        ordered = list(reversed(self._executors.items()))
-        # Signal every dependent before its dependencies, with one grace window.
-        for name, executor in ordered:
-            try:
-                executor.rpc(0, "request_stop", timeout=10)
-            except Exception as exc:
-                log_status(f"{name}: stop RPC failed: {exc}")
-        deadline = time.monotonic() + max(0, grace)
-        pending = ordered
-        while pending and not self.force_stop_requested and time.monotonic() < deadline:
-            living = []
-            for name, executor in pending:
+        previous_sigint = None
+        previous_sigterm = None
+        try:
+            if threading.current_thread() is threading.main_thread():
+
+                def force_stop_during_shutdown(signum: int, frame: FrameType | None) -> None:
+                    # Signal handlers only record intent; the grace loop performs I/O and forced cleanup.
+                    self.force_stop_requested = True
+                    if self.routing_controller is not None:
+                        self.routing_controller.request_stop(force=True)
+
+                previous_sigint = signal.signal(signal.SIGINT, force_stop_during_shutdown)
+                previous_sigterm = signal.signal(signal.SIGTERM, force_stop_during_shutdown)
+            if self.routing_controller is not None:
                 try:
-                    if executor.rpc(0, "tree_alive", timeout=min(2, max(0.01, deadline - time.monotonic()))):
-                        living.append((name, executor))
-                except Exception:
-                    living.append((name, executor))
-            pending = living
-            if pending and not self.force_stop_requested:
-                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-        if pending and self.force_stop_requested:
-            log_status("received another signal, forcing process cleanup")
-        for name, executor in ordered:
-            try:
-                executor.rpc(0, "shutdown", kwargs={"grace": 0}, timeout=15)
-                self._drain_log(name)
-            except Exception as exc:
-                log_status(f"{name}: process cleanup failed: {exc}")
-            finally:
-                try:
-                    executor.shutdown()
+                    self.routing_controller.request_stop(force=self.force_stop_requested)
+                    self.routing_controller.shutdown()
+                    if self.routing_controller.failed:
+                        self._unexpected_exit.set()
                 except Exception as exc:
-                    log_status(f"{name}: executor cleanup failed: {exc}")
-        if self._ray_runtime is not None:
-            self._ray_runtime.close()
-        # A listener whose process never started is released with the stack.
-        for listener in self.listeners.values():
-            listener.close()
-        self.listeners.clear()
+                    log_status(f"routing cleanup incomplete: {exc}")
+                    self._unexpected_exit.set()
+            ordered = list(reversed(self._executors.items()))
+            # Signal every dependent before its dependencies, with one grace window.
+            for name, executor in ordered:
+                try:
+                    executor.rpc(0, "request_stop", timeout=10)
+                except Exception as exc:
+                    log_status(f"{name}: stop RPC failed: {exc}")
+            deadline = time.monotonic() + max(0, grace)
+            pending = ordered
+            while pending and not self.force_stop_requested and time.monotonic() < deadline:
+                living = []
+                for name, executor in pending:
+                    if self.force_stop_requested:
+                        break
+                    try:
+                        if executor.rpc(0, "tree_alive", timeout=min(2, max(0.01, deadline - time.monotonic()))):
+                            living.append((name, executor))
+                    except Exception:
+                        living.append((name, executor))
+                if not self.force_stop_requested:
+                    pending = living
+                if pending and not self.force_stop_requested:
+                    time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+            if pending and self.force_stop_requested:
+                log_status("received another signal, forcing process cleanup")
+            for name, executor in ordered:
+                try:
+                    executor.rpc(0, "shutdown", kwargs={"grace": 0}, timeout=15)
+                    self._drain_log(name)
+                except Exception as exc:
+                    log_status(f"{name}: process cleanup failed: {exc}")
+                finally:
+                    try:
+                        executor.shutdown()
+                    except Exception as exc:
+                        log_status(f"{name}: executor cleanup failed: {exc}")
+            if self._ray_runtime is not None:
+                self._ray_runtime.close()
+            # A listener whose process never started is released with the stack.
+            for listener in self.listeners.values():
+                listener.close()
+            self.listeners.clear()
+        finally:
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
     @property
     def exit_code(self) -> int:

@@ -13,6 +13,7 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
+from reef.core.labels import check_labels
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
@@ -21,7 +22,6 @@ from reef.storage.scenario.evaluations import (
     EvaluationStateConflictError,
     EvaluationStore,
     StoredEvaluation,
-    check_evaluation_labels,
 )
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
 
@@ -238,7 +238,7 @@ def test_labels_survive_a_restart_and_an_older_database_gets_their_table(open_du
     "labels", [{}, {f"k{index}": "v" for index in range(16)}, {"a" * 64: "v" * 256}, {"0_.-": "夜間　評価 👩\u200d💻"}]
 )
 def test_the_label_check_returns_the_labels_unchanged(labels):
-    assert check_evaluation_labels(labels) == labels
+    assert check_labels(labels) == labels
 
 
 @pytest.mark.parametrize(
@@ -249,7 +249,7 @@ def test_the_label_check_returns_the_labels_unchanged(labels):
 )
 def test_the_label_check_refuses_other_names_and_values(labels):
     with pytest.raises(ValueError, match="label"):
-        check_evaluation_labels(labels)
+        check_labels(labels)
 
 
 @pytest.mark.parametrize("labels", [None, ["title"], "title", {"title": 1}, {1: "title"}])
@@ -524,3 +524,23 @@ def test_a_request_without_an_artifact_runs_a_harness_that_calls_no_model():
     ):
         with pytest.raises(ValueError, match=message):
             ArtifactEvaluationRequest(*artifact, **fields)
+
+
+@pytest.mark.parametrize(
+    ("raw_error", "expected"),
+    [
+        ("", "no message"),
+        ("   \n\t", "no message"),
+        ("Stderr: None. ", "Stderr: None."),
+        ("bad\x00record", "bad\\x00record"),
+        ("caf\udce9", "caf\\udce9"),
+    ],
+)
+def test_evaluation_fail_sanitizes_error_text(open_durable_storage, raw_error, expected):
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        evaluations.create(evaluation_id="e1", owner="service-a", request=REQUEST, created_at=10.0)
+        failed = evaluations.fail("e1", error=raw_error, finished_at=20.0)
+        assert failed.state == "failed" and failed.error == expected
+        stored = evaluations.read("e1")
+        assert stored is not None and stored.error == expected

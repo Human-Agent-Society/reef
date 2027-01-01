@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -30,8 +31,13 @@ def main() -> int:
         reply: dict[str, Any] = {"ok": True, "text": _run(request)}
     except Exception as exc:
         reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-    with os.fdopen(reply_fd, "w", encoding="utf-8") as out:
-        json.dump(reply, out, ensure_ascii=False)
+    raw = json.dumps(reply, ensure_ascii=False)
+    try:
+        encoded = raw.encode("utf-8")
+    except UnicodeEncodeError:
+        encoded = re.sub(r"[\ud800-\udfff]", "\ufffd", raw).encode("utf-8")
+    with os.fdopen(reply_fd, "wb") as out:
+        out.write(encoded)
     return 0
 
 

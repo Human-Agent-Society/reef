@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
@@ -101,7 +102,7 @@ def harness_manifest(
                 raise ArtifactNotFoundError(f"scenario {scenario.name!r} evolves no harness that calls a model")
             # The layer's model calls go to the inference service when the deployment names its address.
             model_url = (service_url if inference_url is None else inference_url).rstrip("/")
-            scenario_url = f"{model_url}/reef/scenarios/{scenario.name}"
+            scenario_url = f"{model_url}/reef/scenarios/{quote(scenario.name, safe='')}"
             layer = layer_install(HarnessTree(manifest["files"]), descriptor, served, scenario_url, root)
             manifest["files"] = dict(layer.files)
             install = descriptor.install
@@ -205,10 +206,8 @@ def harness_import(
         )
     finally:
         artifact.discard()
-    with locked_file_scenario(dispatcher, scenario_name) as scenario:
-        _, selected = scenario.resolve_artifact(published.artifact_id, published.component)
-        manifest = harness_manifest_for_artifact(scenario, selected, source=True)
-    return HarnessImportAnswer(manifest["artifact_id"], parent_artifact_id, True, merged, paths, imported.ignored)
+    # Nothing can fail between the commit and the answer: a caller that retries on an error would sync twice.
+    return HarnessImportAnswer(published.artifact_id, parent_artifact_id, True, merged, paths, imported.ignored)
 
 
 def harness_artifacts(dispatcher: Dispatcher, scenario_name: str) -> dict[str, Any]:

@@ -41,8 +41,10 @@ def render_prompt(current_text: str, records: Sequence[Mapping[str, object]]) ->
 
 
 def extract_new_text(reply: str) -> str:
-    """The text between the first and the last fence of ``reply``, without the language tag. A reply that opens a fence
-    and never closes it, or closes one that it never opened, gives the rest, and a reply without a fence all of it."""
+    """The text between the first and the last fence of the answer, the text after the last ``</think>``, without the
+    language tag. A reply that opens a fence and never closes it, or closes one that it never opened, gives the rest,
+    and a reply without a fence all of it."""
+    reply = reply.rpartition("</think>")[2]
     start = reply.find("```") + 3
     end = reply.rfind("```")
     if start >= end:

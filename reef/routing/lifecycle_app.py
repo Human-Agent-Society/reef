@@ -23,6 +23,7 @@ from typing import cast
 from aiohttp import web
 from aiohttp.typedefs import Middleware
 
+from reef.core.http.errors import RESPONSE_STARTED, mark_response_started
 from reef.core.http.payload import UPLOAD_ACCEPTANCE
 from reef.routing.lifecycle import (
     ADMITTED_ROUTING,
@@ -35,7 +36,6 @@ from reef.routing.managed.reef_lifecycle_client import CANDIDATE_CHECK_PATH
 from reef.routing.manifest import RoutingRequestError
 
 logger = logging.getLogger(__name__)
-RESPONSE_STARTED = web.RequestKey("reef_lifecycle_response_started", bool)
 #: The reply to a candidate this child would not publish; the reason goes only to the child's log.
 CANDIDATE_REJECTED = "routing candidate rejected"
 #: The most characters of a refused candidate's reason that the child logs.
@@ -107,12 +107,9 @@ def create_acceptance_middleware(acceptance: RequestAcceptance) -> Middleware:
 
 def register_admission(app: web.Application, acceptance: RequestAcceptance) -> None:
     """Attach managed admission to the public application; it has no lifecycle route."""
-
-    async def response_started(request: web.Request, response: web.StreamResponse) -> None:
-        request[RESPONSE_STARTED] = True
-
     app[REQUEST_ACCEPTANCE] = acceptance
-    app.on_response_prepare.append(response_started)
+    if mark_response_started not in app.on_response_prepare:
+        app.on_response_prepare.append(mark_response_started)
 
 
 def create_control_app(acceptance: RequestAcceptance) -> web.Application:

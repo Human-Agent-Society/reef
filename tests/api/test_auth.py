@@ -10,6 +10,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from reef import assembly
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import (
     ROUND_TOKEN_PREFIX,
@@ -250,6 +251,51 @@ def test_a_page_key_matches_the_raw_path_for_encoded_braces() -> None:
     assert page_key_opens(slash, (digest,)) is False
 
 
+def test_a_page_key_decodes_latin1_scenario_headers() -> None:
+    from urllib.parse import urlencode
+
+    scenario = "caf\u00e9"
+    other = "caf\u00e8"
+    digest = hashlib.sha256(b"secret").digest()
+    key = page_key_for_digest(digest, scenario)
+    query = urlencode({"scenario": scenario, "key": key})
+    path = f"/reef/harness/requests/r1/page?{query}"
+
+    async def run() -> None:
+        async def _ok(request: web.Request) -> web.Response:
+            del request
+            return web.Response(text="ok")
+
+        app = service_application("secret")
+        app.router.add_get("/reef/harness/requests/{record_id}/page", _ok)
+        async with TestServer(app) as server:
+            for header_lines, expected in (
+                ((b"x-reef-scenario: " + scenario.encode("latin-1"),), 200),
+                ((b"x-reef-scenario: " + scenario.encode("utf-8"),), 200),
+                ((b"x-reef-scenario: " + other.encode("latin-1"),), 401),
+                (
+                    (
+                        b"x-reef-scenario: " + scenario.encode("latin-1"),
+                        b"X-Reef-Scenario: " + other.encode("latin-1"),
+                    ),
+                    401,
+                ),
+            ):
+                reader, writer = await asyncio.open_connection(server.host, server.port)
+                writer.write(
+                    f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n".encode("ascii")
+                    + b"\r\n".join(header_lines)
+                    + b"\r\n\r\n"
+                )
+                await writer.drain()
+                status = int((await reader.read()).split()[1])
+                writer.close()
+                await writer.wait_closed()
+                assert status == expected, header_lines
+
+    asyncio.run(run())
+
+
 def test_a_page_query_carries_the_key_of_the_service_token_the_request_presented() -> None:
     """A route hands out page links whose query carries the page key of the token that opened it, by the Bearer
     header or x-api-key; an evaluation token, which opens no page, gets none, and with authentication off the query
@@ -292,7 +338,8 @@ def round_token(scenario: str = "mine", *, expires_at: int | None = None, phase:
     """The round token of round 3, attempt 1, of ``scenario`` for the service token ``secret``."""
     credential = RoundCredential(scenario, "run-1", 3, 1, phase, expires_at or int(time.time()) + 600)  # type: ignore[arg-type]
     token = round_token_for("secret", credential)
-    assert token is not None
+    # A deployment tells a round token from its own credentials by this prefix.
+    assert token is not None and token.startswith(assembly.ROUND_TOKEN_PREFIX)
     return token
 
 
@@ -1207,5 +1254,29 @@ def test_a_service_token_that_is_also_an_evaluation_token_reaches_the_custom_aut
             )
             assert refused.status == 401
             assert calls == ["called"]
+
+    asyncio.run(run())
+
+
+def test_non_utf8_credentials_answer_401_instead_of_500() -> None:
+    from reef.core.http.auth import read_signed_claims, token_digest
+
+    with pytest.raises(UnicodeEncodeError):
+        token_digest("caf\udce9")
+    assert read_signed_claims("reef-client.", b"ctx", "reef-client.YQ.\udce9", (token_digest("secret"),)) is None
+
+    async def run() -> None:
+        app = service_application("secret")
+        app.router.add_get("/reef/status", lambda request: web.json_response({}))
+        async with TestServer(app) as server:
+            for credential in (b"caf\xe9", b"reef-client.YQ.\xe9"):
+                reader, writer = await asyncio.open_connection(server.host, server.port)
+                writer.write(
+                    b"GET /reef/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                    b"Authorization: Bearer " + credential + b"\r\n\r\n"
+                )
+                status = int((await reader.read()).split()[1])
+                writer.close()
+                assert status == 401
 
     asyncio.run(run())

@@ -24,6 +24,11 @@ def killed(monkeypatch: pytest.MonkeyPatch) -> list[tuple[object, dict[str, obje
     """Answer each Ray call in this process, and record the target and the options of each ``ray.kill``."""
     killed: list[tuple[object, dict[str, object]]] = []
     monkeypatch.setattr(ray, "get", lambda handles, **_kwargs: handles)
+    monkeypatch.setattr(
+        ray,
+        "wait",
+        lambda refs, num_returns=1, **_kwargs: (list(refs[:num_returns]), list(refs[num_returns:])),
+    )
     monkeypatch.setattr(ray, "kill", lambda target, **options: killed.append((target, options)))
     return killed
 
@@ -101,6 +106,10 @@ def _worker(group, config=None):
     return bare_worker(sglang_worker.SGLangWorker, "SGLang", config.pause_mode, config=config, cluster=cluster)
 
 
+def healthy_engine() -> types.SimpleNamespace:
+    return types.SimpleNamespace(check_health=_RemoteMethod(None), shutdown=_RemoteMethod(None))
+
+
 class _ServerGroup:
     def __init__(self, engines: list[object | None]) -> None:
         self.all_engines = engines
@@ -108,7 +117,7 @@ class _ServerGroup:
 
     def recover(self):
         self.recover_calls += 1
-        self.all_engines[:] = [engine or object() for engine in self.all_engines]
+        self.all_engines[:] = [engine or healthy_engine() for engine in self.all_engines]
 
 
 class _RemoteMethod:
@@ -121,11 +130,11 @@ class _RemoteMethod:
 
 @pytest.mark.unit
 def test_recovery_starts_only_dead_engines(killed) -> None:
-    healthy = _ServerGroup([object(), object()])
+    healthy = _ServerGroup([healthy_engine(), healthy_engine()])
     assert _worker(healthy).recover_updatable_engines() == 0
     assert healthy.recover_calls == 0
 
-    group = _ServerGroup([object(), None])
+    group = _ServerGroup([healthy_engine(), None])
     assert _worker(group).recover_updatable_engines() == 1
     assert group.recover_calls == 1
     assert all(engine is not None for engine in group.all_engines)
@@ -187,7 +196,9 @@ def test_recovered_engine_is_paused_before_an_in_place_update_continues(killed) 
 
     class DeadServerGroup(_ServerGroup):
         def recover(self):
-            self.all_engines[:] = [types.SimpleNamespace(pause_generation=RecordingRemote("pause"))]
+            self.all_engines[:] = [
+                types.SimpleNamespace(check_health=_RemoteMethod(object()), pause_generation=RecordingRemote("pause"))
+            ]
 
     manager = _worker(DeadServerGroup([None]))
     manager.control.paused = True
@@ -211,7 +222,10 @@ def test_a_pause_before_a_publication_reaches_each_live_engine_in_the_configured
             calls.append(":".join((self.event, *map(str, args))))
             return self.event
 
-    engines = [types.SimpleNamespace(pause_generation=RecordingRemote("pause")) for _ in range(2)]
+    engines = [
+        types.SimpleNamespace(check_health=_RemoteMethod(object()), pause_generation=RecordingRemote("pause"))
+        for _ in range(2)
+    ]
     # The dead slot recovers later; the pause fences the engines that survive.
     group = _ServerGroup([*engines, None])
     manager = _worker(group, SGLangSettings("model", 1, 1, 1, pause_mode=pause_mode))

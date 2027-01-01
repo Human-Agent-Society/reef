@@ -16,6 +16,7 @@ from typing import Any, Self
 from reef.core.evaluation.calls import Caller, EvaluationCallSummary, EvaluationCallTotals
 from reef.core.model_calls import CallSummary
 from reef.core.trajectory.index import declared_parent
+from reef.core.values import check_finite_numbers, check_no_nul
 from reef.core.work.data import ITEM_KINDS, ItemKind, check_owner
 from reef.protocol.base import require_integer
 from reef.storage.data.item_kinds import EVALUATION_SESSION, evaluation_call_location
@@ -40,9 +41,11 @@ RUN_SOURCE = re.compile(r"[a-z][a-z0-9-]{0,30}")
 
 
 def check_item_id(item_id: object) -> str:
-    """Return ``item_id`` if it is a non-empty string; raise ``ValueError`` otherwise."""
+    """Return ``item_id`` if it is a non-empty string without a NUL; raise ``ValueError`` otherwise."""
     if not isinstance(item_id, str) or not item_id:
         raise ValueError(f"an item ID must be a non-empty string, got {item_id!r}")
+    if "\0" in item_id:
+        raise ValueError(f"an item ID must not contain a NUL character, got {item_id!r}")
     return item_id
 
 
@@ -273,6 +276,8 @@ def created_metadata(owner: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
     """
     if not isinstance(metadata, Mapping):
         raise ValueError("metadata must be an object")
+    check_finite_numbers(metadata, "metadata")
+    check_no_nul(metadata, "metadata")
     kind = metadata.get("kind")
     if kind not in ITEM_KINDS:
         raise ValueError(f"metadata.kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
@@ -370,6 +375,8 @@ def patched_metadata(metadata: Mapping[str, Any], patch: Mapping[str, Any]) -> d
             raise ValueError(f"metadata.{key} is set at creation and never changes")
     if metadata.get("artifact_id") not in (None, patched.get("artifact_id")):
         raise ValueError("metadata.artifact_id is set once and never changes")
+    check_finite_numbers(patched, "metadata")
+    check_no_nul(patched, "metadata")
     patched["scenarios"] = check_scenarios(patched.get("scenarios", {}), metadata["kind"])
     check_set_names(patched)
     if metadata["kind"] == "record":

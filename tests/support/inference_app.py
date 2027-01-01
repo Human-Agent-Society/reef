@@ -25,7 +25,7 @@ def build_inference_app(
     evaluation_tokens: str | tuple[str, ...] | None = None,
     max_cache_age_seconds: float = 300.0,
     timeout_seconds: float = 300.0,
-    for_codex: bool = False,
+    stream_rewrites: tuple[str, ...] = (),
     scenarios: KnownScenarios | None = None,
     named_models: NamedModels | None = None,
 ) -> web.Application:
@@ -38,7 +38,7 @@ def build_inference_app(
         storage,
         engines,
         timeout_seconds,
-        for_codex,
+        stream_rewrites,
         named_models=NamedModels({}) if named_models is None else named_models,
     )
     app = service_application(tokens, evaluation_tokens=evaluation_tokens)

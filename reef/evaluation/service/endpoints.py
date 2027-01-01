@@ -13,7 +13,7 @@ import errno
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,7 +24,7 @@ from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns
-from reef.evaluation.service.artifact_endpoint_server import SharedArtifactEndpointHost
+from reef.evaluation.service.artifact_endpoint_server import EndpointRegistration, SharedArtifactEndpointHost
 from reef.execution.workers import ItemDeferredError
 from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import ReefError
@@ -158,7 +158,8 @@ class CandidateArtifacts(ABC):
         return nullcontext()
 
     @abstractmethod
-    def serving_runtime(self, scenario: str, served: ServedArtifact) -> InferenceRuntime: ...
+    def serving_runtime(self, scenario: str, served: ServedArtifact) -> AbstractContextManager[InferenceRuntime]:
+        """Hold the scenario's published runtime for the lifetime of the rollout endpoint."""
 
     @abstractmethod
     def candidate(
@@ -251,28 +252,36 @@ class LocalCandidateEndpoints(CandidateEndpoints):
         artifact = None
         if rollout.served is not None:
             # The calls go to the model that the scenario serves, also those of a harness artifact.
-            runtime = self.artifacts.serving_runtime(rollout.scenario, rollout.served)
+            held = self.artifacts.serving_runtime(rollout.scenario, rollout.served)
         elif rollout.artifact_id is not None:
             runtime, artifact = self.artifacts.candidate(rollout.scenario, rollout.artifact_id, rollout.component)
+            held = nullcontext(runtime)
         else:
             raise ValueError("a rollout without a model has no candidate to open")
         # Each rollout is its own conversation, also when the tasks of an evaluation start with the same messages.
         session_key = f"evaluation:{rollout.evaluation_id}:{rollout.task_index}:{rollout.repeat}"
-        endpoint = ArtifactEndpoint(
-            runtime,
-            artifact,
-            served,
-            log_probs=rollout.log_probs,
-            cooldowns=self.cooldowns,
-            session_key=session_key,
-            serving_config=rollout.serving_config,
-        )
-        host = self.ensure_shared_host()
-        endpoint_id, url = host.register(endpoint)
-        try:
-            yield CandidateEndpoint(url, None)
-        finally:
-            host.unregister(endpoint_id)
+        with ExitStack() as stack:
+            runtime = stack.enter_context(held)
+            endpoint = ArtifactEndpoint(
+                runtime,
+                artifact,
+                served,
+                log_probs=rollout.log_probs,
+                cooldowns=self.cooldowns,
+                session_key=session_key,
+                serving_config=rollout.serving_config,
+            )
+            host = self.ensure_shared_host()
+            entry = EndpointRegistration(endpoint)
+            endpoint_id, url = host.register_entry(entry)
+            try:
+                yield CandidateEndpoint(url, None)
+            finally:
+                try:
+                    host.unregister(endpoint_id)
+                finally:
+                    if rollout.served is not None:
+                        entry.hold_until_idle(stack)
 
     def add_call(self, rollout: EvaluationRollout, call: EvaluationCall) -> None:
         self.artifacts.add_evaluation_call(rollout.scenario, rollout.evaluation_id, rollout.artifact_id, call)

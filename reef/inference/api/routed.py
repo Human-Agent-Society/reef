@@ -19,7 +19,7 @@ from aiohttp.typedefs import Handler
 from reef.config.settings import ServiceSettings
 from reef.core.errors import ServiceUnavailableError
 from reef.core.http.web import add_public_route
-from reef.core.http.wire import SCENARIO_HEADER
+from reef.core.http.wire import SCENARIO_HEADER, decode_header_value
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.inference.api.served_models import ServedModelsCache
@@ -144,13 +144,13 @@ def add_replica_routing(
     settings: ServiceSettings,
     records: ReplicaRecords,
     *,
-    for_codex: bool,
+    stream_rewrites: tuple[str, ...],
     environ: Mapping[str, str] | None = None,
 ) -> None:
     """Serve the Scenarios of ``settings.routing_manifest`` through their router on ``app``, and add ``/readyz``.
 
     Assembly verifies that this deployment trains neither weights nor a harness before calling this function.
-    ``for_codex`` selects the Codex receipt format for its responses.
+    ``stream_rewrites`` are the names of the changes to its streams (``run.stream_rewrites`` of the adapter).
 
     Raise ``ValueError`` when the deployment cannot route: no service token, an invalid manifest or one that does
     not name its router image (Reef builds an image only for a managed
@@ -197,13 +197,13 @@ def add_replica_routing(
 
     @web.middleware
     async def route_manifest_scenarios(request: web.Request, handler: Handler) -> web.StreamResponse:
-        names = (name.strip() for name in request.headers.getall(SCENARIO_HEADER, ()))
+        names = (decode_header_value(name).strip() for name in request.headers.getall(SCENARIO_HEADER, ()))
         if (
             request.method == "POST"
             and request.path == "/v1/chat/completions"
             and any(name in routing.snapshot.scenarios for name in names)
         ):
-            return await serve_routed_chat(request, router.routing, router.routed, for_codex=for_codex)
+            return await serve_routed_chat(request, router.routing, router.routed, stream_rewrites=stream_rewrites)
         return await handler(request)
 
     async def readiness(request: web.Request) -> web.Response:

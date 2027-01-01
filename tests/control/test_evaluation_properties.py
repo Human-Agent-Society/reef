@@ -1,0 +1,248 @@
+"""Selections, retries and activation order under varying task and completion order."""
+
+from contextlib import nullcontext
+from threading import Lock
+from types import SimpleNamespace
+
+import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
+
+from reef.control.evaluation_trajectories import iter_attempt_trajectories
+from reef.control.evaluations.activations import EvaluationActivations
+from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
+from reef.control.evaluations.retries import (
+    RerunSelection,
+    RetrySelectionConflictError,
+    RolloutAdmission,
+    queue_keeps_rollouts,
+    selected_retry_rollouts,
+)
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
+from reef.core.serving import ServedArtifact
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout, rollout_item_id
+from reef.core.work.queue import WorkItem
+
+EVALUATION = "scenario:evaluation"
+
+
+# Fixes: 1cbb473b2
+@pytest.mark.unit
+@given(st.booleans(), st.booleans(), st.booleans(), st.integers(0, 100))
+@example(True, True, False, 1)
+@example(False, True, False, 0)
+def test_an_active_route_must_keep_its_weight_version_and_its_serving_settings(weighted, stale, changed, top_k):
+    """A harness-only activation keeps its route. A new configuration always needs to reach inference first."""
+    current = SimpleNamespace(
+        name="s",
+        components=SimpleNamespace(loaded_component="weights" if weighted else None),
+        serving_artifact_id=lambda: "current",
+        served_serving_config=lambda: {"top_k": top_k},
+        serving_config_refusal=None,
+    )
+    admission = EvaluationAdmission(
+        None,
+        SimpleNamespace(access=None, reads=SimpleNamespace(queue=None)),
+        None,
+        task_sandbox_provider="docker",
+        sources=None,
+        served_models=None,
+        serving_status=SimpleNamespace(current_request=lambda scenario: None),
+        requires_prepared_templates=False,
+        pin_task_files=False,
+    )
+    route = ServedArtifact("old" if stale else "current", "http://engine.invalid", "m")
+    if changed or (weighted and stale):
+        with pytest.raises(ModelNotReadyError) as raised:
+            admission.check_model_stays(current, route, {"top_k": top_k + int(changed)})
+        assert (raised.value.status, raised.value.code, raised.value.retryable) == (409, "model_not_ready", True)
+    else:
+        admission.check_model_stays(current, route, {"top_k": top_k})
+    admission.check_model_stays(current, ServedArtifact("current", route.url, "m"), {"top_k": top_k})
+
+
+def request(size, width, sandbox):
+    return ArtifactEvaluationRequest(
+        "a",
+        "weights",
+        harness={"name": "terminus-2"},
+        task_names=tuple(map(str, range(size))),
+        rollouts_per_task=width,
+        sandbox=sandbox,
+    )
+
+
+def failed(task, repeat, attempts=1):
+    return WorkItem(
+        EVALUATIONS_QUEUE,
+        rollout_item_id(EVALUATION, task, repeat),
+        "s",
+        EVALUATION_ROLLOUT_KIND,
+        {},
+        state="failed",
+        ended_at=1.0,
+        attempt_count=attempts,
+        error="failed",
+    )
+
+
+# Fixes: e1e648993, f4b29bb05, d796f5b55
+@pytest.mark.unit
+@given(st.integers(1, 6), st.integers(1, 6), st.sampled_from(["docker", "e2b"]), st.data())
+def test_missing_retry_is_a_conflict_only_when_a_later_rollout_proves_it_existed(size, width, sandbox, data):
+    """One run spans all tasks locally, while E2B can advance independently per task."""
+    target = data.draw(st.integers(0, size * width - 1))
+    held = data.draw(st.sets(st.integers(0, size * width - 1))) - {target}
+    items = [failed(*divmod(i, width)) for i in sorted(held)]
+    selected = failed(*divmod(target, width)).id
+    was_added = any(i > target and (sandbox == "docker" or i // width == target // width) for i in held)
+    req = request(size, width, sandbox)
+    for count in (0, 1):
+        with pytest.raises(ValueError) as error:
+            selected_retry_rollouts(EVALUATION, req, items, items, {selected: count})
+        assert isinstance(error.value, RetrySelectionConflictError) == (was_added and count == 1)
+
+
+# Fixes: e1e648993, f4b29bb05
+@pytest.mark.unit
+@given(st.lists(st.tuples(st.integers(1, 10), st.integers(-1, 1)), min_size=1, max_size=20))
+def test_selected_attempts_replay_once_in_queue_order(attempts):
+    req = request(1, len(attempts), "docker")
+    items = [failed(0, i, count) for i, (count, _) in enumerate(attempts)]
+    chosen = {items[i].id: count + difference for i, (count, difference) in reversed(list(enumerate(attempts)))}
+    if any(delta > 0 for _, delta in attempts):
+        with pytest.raises(ValueError):
+            selected_retry_rollouts(EVALUATION, req, items, items, chosen)
+    else:
+        result = selected_retry_rollouts(EVALUATION, req, items, items, chosen)
+        assert result == [items[i] for i, (_, delta) in enumerate(attempts) if delta == 0]
+        later = [failed(0, i, count + 1) for i, (count, _) in enumerate(attempts)]
+        assert selected_retry_rollouts(EVALUATION, req, later, later, chosen) == []
+
+
+# Fixes: 99252252f
+@pytest.mark.unit
+@given(st.integers(1, 8), st.integers(1, 6), st.data())
+def test_template_free_prefix_can_precede_template_tasks(size, width, data):
+    first = data.draw(st.integers(0, size))
+    prefix = [failed(*divmod(i, width)) for i in range(first * width)]
+    req = request(size, width, "e2b")
+    templates = {i: failed(i, 0) for i in range(first, size)}
+    assert queue_keeps_rollouts(EVALUATION, req, prefix, templates)
+    if len(prefix) > 1:
+        hole = data.draw(st.integers(0, len(prefix) - 2))
+        assert not queue_keeps_rollouts(EVALUATION, req, prefix[:hole] + prefix[hole + 1 :], templates)
+
+
+@pytest.mark.unit
+@given(
+    st.lists(st.booleans(), min_size=1, max_size=8),
+    st.integers(1, 5),
+    st.integers(0, 10),
+    st.one_of(st.none(), st.integers(1, 12)),
+    st.booleans(),
+)
+def test_retry_admission_partitions_every_item_once(ready, repeats, busy, limit, waiting):
+    rows = tuple(failed(i, j) for i in range(len(ready)) for j in range(repeats))
+    templates = {
+        i: WorkItem("templates", str(i), "s", "template", {}, state="finished", ended_at=1.0, result={})
+        for i, built in enumerate(ready)
+        if built
+    }
+    active = [WorkItem("jobs", str(i), "s", "job", {}) for i in range(busy)]
+    admission = RolloutAdmission(
+        RerunSelection(rows, (), False),
+        [*rows, *active],
+        templates,
+        requires_templates=True,
+        limit=limit,
+        waits_for_server=waiting,
+    )
+    available = [row for i, row in enumerate(rows) if ready[i // repeats]]
+    blocked = [row for i, row in enumerate(rows) if not ready[i // repeats]]
+    slots = 0 if waiting else len(available) if limit is None else max(0, limit - busy)
+    assert admission.runnable == tuple(available[:slots])
+    assert admission.waiting == (*blocked, *available[slots:])
+    assert admission.template_sources == tuple(blocked[::repeats])
+
+
+# Fixes: a648fe809
+@pytest.mark.unit
+@example([("weights", 2), ("harness", 1), ("weights", 1)])
+@given(
+    st.lists(
+        st.tuples(st.sampled_from(["weights", "harness"]), st.integers(1, 100)), min_size=1, max_size=18, unique=True
+    )
+)
+def test_out_of_order_completions_preserve_the_newest_artifact_per_component(order):
+    active = {}
+    registry = object()
+    catalog = SimpleNamespace(active_commit_number=active.get)
+    access = SimpleNamespace(
+        registry=registry, locked=lambda _: nullcontext(SimpleNamespace(artifact_catalog=catalog))
+    )
+
+    def select(scenario, artifact, component):
+        assert scenario == "s"
+        active[component] = int(artifact.removeprefix("a"))
+
+    serving = SimpleNamespace(registry=registry, activate=select)
+    activations = EvaluationActivations(access, serving, Lock())
+    expected = {}
+    for component, number in order:
+        req = ArtifactEvaluationRequest(
+            f"a{number}",
+            component,
+            model="served" if component == "harness" else None,
+            harness={"name": "terminus-2"} if component == "weights" else None,
+        )
+        activations.remember_activation_commit("s", req, number)
+        activations.activate("s", req)
+        expected[component] = max(number, expected.get(component, 0))
+        assert active == expected
+
+
+# Fixes: 73321efe8
+@pytest.mark.unit
+@example(2, "failed", "agent", True)
+@example(3, 0.0, "agent", False)
+@given(
+    st.integers(1, 7),
+    st.one_of(st.just("failed"), st.floats(0, 1)),
+    st.sampled_from(["agent", "verifier"]),
+    st.booleans(),
+)
+def test_the_exported_score_belongs_only_to_the_final_agent_attempt(attempts, score, caller, bodies):
+    rollout = EvaluationRollout(
+        "s", "e1", "a", "weights", 0, "t", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
+    )
+    item = WorkItem(
+        EVALUATIONS_QUEUE,
+        rollout.item_id(),
+        "s",
+        EVALUATION_ROLLOUT_KIND,
+        rollout.to_json(),
+        state="finished",
+        started_at=1.0,
+        ended_at=2.0,
+        attempt_count=attempts,
+        result={"score": score},
+    )
+    calls = [
+        EvaluationCall(
+            EvaluationCallSummary(0, 0, i, 0, "/v1/chat/completions", 200, float(i), 0.5, None, None, "stop", 0),
+            {"model": "m", "messages": [{"role": "user", "content": "go"}]},
+            {"choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]},
+        )
+        for i in range(1, attempts + 1)
+    ]
+    documents = list(iter_attempt_trajectories("s", "e1", item, calls, caller, include_records=bodies))
+    assert len(documents) == attempts
+    for i, document in enumerate(documents, 1):
+        extra = document["extra"]["reef"]
+        assert extra["evaluation"]["attempt"] == i
+        eligible = i == attempts and caller == "agent" and score != "failed"
+        assert extra["evaluation"]["scored"] is eligible
+        assert extra["reward"] == (score if eligible else None)

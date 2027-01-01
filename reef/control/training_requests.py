@@ -22,7 +22,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from reef.core.training_request import TrainingRequest
-from reef.core.work.queue import WorkItem
+from reef.core.work.queue import OPEN_STATES, WorkItem
 from reef.core.work.training import JOBS_QUEUE
 from reef.core.work.training_requests import (
     REQUEST_CANCELLED_ERROR,
@@ -96,11 +96,12 @@ class ScenarioTrainingRequests:
     def queued_items(self) -> tuple[WorkItem, ...]:
         """The items of the requests that no commit consumed yet, oldest first."""
         return tuple(
-            item
-            for item in self.queue.items(
-                TRAINING_REQUESTS_QUEUE, scenario=self.scenario, kind=training_request_kind(self.scenario)
+            self.queue.items(
+                TRAINING_REQUESTS_QUEUE,
+                scenario=self.scenario,
+                kind=training_request_kind(self.scenario),
+                states=OPEN_STATES,
             )
-            if not item.final
         )
 
     def mark_failed(self, request_id: str, error: str) -> None:

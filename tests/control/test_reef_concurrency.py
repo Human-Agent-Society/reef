@@ -12,8 +12,11 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.polling import wait_until
 from tests.support.request_training import file_request, trained_sessions
@@ -24,6 +27,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations import recipe_sets
 from reef.control.workers.serving import ServingWorker
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
@@ -188,50 +192,58 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
         assert nodes == total + 1
 
 
+# Fixes: a4518b4ce
 @pytest.mark.unit
-def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(tmp_path) -> None:
-    from reef.control.operations import recipe_sets
+@settings(max_examples=3, deadline=None)
+@given(st.lists(st.permutations(("desired", "sets", "publish")), min_size=1, max_size=5))
+@example([("desired", "sets", "publish")] * 15)
+def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(orders) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        with closing(
+            assemble_dispatcher(
+                InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+                local_artifact_dir=tmp_path / "staged",
+                scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+                coordination=memory_coordination(),
+            ).start()
+        ) as dispatcher:
+            dispatcher.lifecycle.registry.get_or_create("chat")
+            publisher = dispatcher.lifecycle.publisher
+            assert publisher is not None
+            stop = threading.Event()
+            errors: list[BaseException] = []
 
-    with closing(
-        assemble_dispatcher(
-            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-            local_artifact_dir=tmp_path / "staged",
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-            coordination=memory_coordination(),
-        ).start()
-    ) as dispatcher:
-        dispatcher.lifecycle.registry.get_or_create("chat")
-        publisher = dispatcher.lifecycle.publisher
-        assert publisher is not None
-        stop = threading.Event()
-        errors: list[BaseException] = []
+            def reloader() -> None:
+                try:
+                    while not stop.is_set():
+                        dispatcher.lifecycle.registry.reload("chat")
+                except BaseException as exc:
+                    errors.append(exc)
 
-        def reloader() -> None:
-            try:
-                while not stop.is_set():
-                    dispatcher.lifecycle.registry.reload("chat")
-            except BaseException as exc:
-                errors.append(exc)
+            def reader() -> None:
+                try:
+                    for order in orders:
+                        for action in order:
+                            if action == "desired":
+                                publisher.desired("chat")
+                            elif action == "sets":
+                                recipe_sets.set_trajectories(dispatcher, "chat", ["missing"], {})
+                            else:
+                                current = dispatcher.lifecycle.registry.get_optional("chat")
+                                if current is not None:
+                                    publisher.publish(current)
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    stop.set()
 
-        def reader() -> None:
-            try:
-                for _ in range(15):
-                    publisher.desired("chat")
-                    recipe_sets.set_trajectories(dispatcher, "chat", ["missing"], {})
-                    current = dispatcher.lifecycle.registry.get_optional("chat")
-                    if current is not None:
-                        publisher.publish(current)
-            except BaseException as exc:
-                errors.append(exc)
-            finally:
-                stop.set()
-
-        t1 = threading.Thread(target=reloader)
-        t2 = threading.Thread(target=reader)
-        t1.start()
-        t2.start()
-        t2.join(timeout=15)
-        stop.set()
-        t1.join(timeout=15)
-        assert not t1.is_alive() and not t2.is_alive()
-        assert errors == []
+            t1 = threading.Thread(target=reloader)
+            t2 = threading.Thread(target=reader)
+            t1.start()
+            t2.start()
+            t2.join(timeout=15)
+            stop.set()
+            t1.join(timeout=15)
+            assert not t1.is_alive() and not t2.is_alive()
+            assert errors == []

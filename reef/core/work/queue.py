@@ -12,14 +12,13 @@ The queue runs items with the same serial key in creation order. An item waits u
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any, Generic, Literal, TypeVar
 
 from reef.core.messages import Message
-from reef.protocol.base import JsonValue, MessageError, require_text
+from reef.protocol.base import JsonValue, MessageError, finite_float, require_integer, require_text
 
 #: The state of a work item. ``finished`` and ``failed`` are final.
 WorkState = Literal["queued", "assigned", "running", "finished", "failed"]
@@ -35,6 +34,11 @@ DEFERRED_ATTEMPTS = "deferred_attempts"
 #: The metadata key of the run scope of the current attempt (``WorkQueue.take``, ``WorkItem.run_scope``): a JSON
 #: object ``{"attempt": the attempt count, "scope": a non-empty string}``. Only ``take`` writes it.
 RUN_SCOPE = "reef_worker_run_scope"
+#: The metadata key of when the current attempt was taken (``WorkQueue.take``, ``WorkItem.attempt_started_at``): a
+#: JSON object ``{"attempt": the attempt count, "at": finite Unix seconds}``. Only ``take`` writes it.
+ATTEMPT_STARTED_AT = "reef_attempt_started_at"
+#: Metadata keys reserved for ``WorkQueue.take``; callers cannot pass them to fail, give_back, relabel or write.
+TAKE_RESERVED_METADATA = frozenset({RUN_SCOPE, ATTEMPT_STARTED_AT})
 
 
 @dataclass(frozen=True)
@@ -50,8 +54,10 @@ class WorkItem:
     - ``submission_mode`` records ``append`` or ``coalesce`` admission. Coalescing requires a ``serial_key``;
       the mode stays unchanged across claims, release and retry.
     - ``available_at`` and ``created_at`` are finite times in seconds.
-    - ``started_at`` is None or a finite time: when a worker first took the item. It is None while
-      ``attempt_count`` is 0, and also for an item that a store took before it recorded this time.
+    - ``started_at`` is None or a finite time: when a worker took the item's first attempt that was not given back
+      (``WorkQueue.give_back``), or the current attempt when every earlier attempt was given back. It is None while
+      ``attempt_count`` is 0, while every attempt so far was given back to wait again, and also for an item that a
+      store took before it recorded this time.
     - ``cancelled`` marks a failure caused by an explicit cancellation. Retry clears it.
     - ``ended_at`` is a finite time set exactly when ``state`` is final: when the item finished or failed.
     - ``state`` is one of ``WORK_STATES``. ``worker_id`` and ``lease_expires_at`` are set exactly when ``state`` is
@@ -117,8 +123,7 @@ class WorkItem:
         for optional_time, name in ((self.started_at, "started_at"), (self.ended_at, "ended_at")):
             if optional_time is not None and not is_finite_time(optional_time):
                 raise ValueError(f"{name} is a finite time or None")
-        if isinstance(self.attempt_count, bool) or not isinstance(self.attempt_count, int) or self.attempt_count < 0:
-            raise ValueError("attempt_count is an integer from 0")
+        require_integer(self.attempt_count, "attempt_count")
         stopped = self.stopped_attempt_count
         if isinstance(stopped, bool) or not isinstance(stopped, int) or not 0 <= stopped <= self.attempt_count:
             raise ValueError("stopped_attempt_count is an integer from 0 to attempt_count")
@@ -137,8 +142,8 @@ class WorkItem:
             raise ValueError("a work item has an ended_at exactly when it is final")
         if not isinstance(self.metadata, Mapping):
             raise TypeError("a work item's metadata is a JSON object")
-        if self.created_sequence < 1 or self.changed_sequence < self.created_sequence:
-            raise ValueError("sequences are positive and changed_sequence is not before created_sequence")
+        require_integer(self.created_sequence, "created_sequence", minimum=1)
+        require_integer(self.changed_sequence, "changed_sequence", minimum=self.created_sequence)
 
     @property
     def final(self) -> bool:
@@ -157,6 +162,21 @@ class WorkItem:
         return None
 
     @property
+    def attempt_started_at(self) -> float | None:
+        """When a worker took this attempt (``attempt_count``), or None when unknown."""
+        if self.attempt_count < 1:
+            return None
+        recorded = self.metadata.get(ATTEMPT_STARTED_AT)
+        if isinstance(recorded, Mapping):
+            attempt = recorded.get("attempt")
+            at = finite_float(recorded.get("at"))
+            if not isinstance(attempt, bool) and attempt == self.attempt_count and at is not None:
+                return at
+        if self.attempt_count == 1:
+            return self.started_at
+        return None
+
+    @property
     def deferred_attempt_count(self) -> int:
         """The number of the ``stopped_attempt_count`` attempts that a worker gave back because the work found no
         capacity: ``metadata[DEFERRED_ATTEMPTS]``, or 0 without the key. The other give-backs are those of a worker
@@ -169,7 +189,7 @@ class WorkItem:
 
 def is_finite_time(value: object) -> bool:
     """Whether ``value`` is a finite int or float that is not a bool: a time in seconds."""
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    return finite_float(value) is not None
 
 
 #: The most log lines that one attempt of a work item keeps.
@@ -368,6 +388,7 @@ class QueueContract:
 
 
 __all__ = [
+    "ATTEMPT_STARTED_AT",
     "DEFERRED_ATTEMPTS",
     "FINAL_STATES",
     "HELD_STATES",
@@ -375,6 +396,7 @@ __all__ = [
     "MAX_LOG_MESSAGE",
     "OPEN_STATES",
     "RUN_SCOPE",
+    "TAKE_RESERVED_METADATA",
     "WORK_STATES",
     "AnyWorkKind",
     "NewWork",

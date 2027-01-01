@@ -108,7 +108,7 @@ SERVICES: tuple[ServiceContract, ...] = (
             "(Inference API), and the inference status and target of each scenario."
         ),
         stores=(
-            "coordination store: reads served models; the engine owner writes them",
+            "coordination store: replicas read routes and register tracked calls. The engine owner writes routes",
             "scenario storage: appends records, and reads whether the round of a recipe script's model call is open",
             "artifact repository: stages snapshots in ``storage.artifact-cache-dir``",
         ),

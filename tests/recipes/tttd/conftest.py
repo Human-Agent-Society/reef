@@ -11,9 +11,9 @@ from tests.recipes.tttd.served_training import ServedTraining
 
 
 @pytest.fixture
-def training(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[ServedTraining]:
+def training(tmp_path: Path) -> Iterator[ServedTraining]:
     """A Reef app whose scenario runs the TTT-Discover recipe, with its files under ``tmp_path / "training"``."""
-    served = ServedTraining(tmp_path / "training", monkeypatch)
+    served = ServedTraining(tmp_path / "training")
     try:
         served.start_recipe()
         yield served

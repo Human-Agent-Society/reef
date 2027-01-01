@@ -1,0 +1,199 @@
+"""Provider error classification, stream conversion, delivery and record properties."""
+
+import asyncio
+import gzip
+import json
+import zlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from tests.support.chat_backend import BODIES, ChatBackend, chunk
+from tests.support.replica import SCENARIO, replica_client
+
+from reef.core.errors import UpstreamLimit, UpstreamStatusError
+from reef.inference import dialects
+from reef.inference.api import routed_chat
+from reef.inference.api.streaming import frame_for_codex_from_payload
+from reef.inference.chat_streaming import sse_frame, stored_stream_events, stream_error_frame
+from reef.inference.http import HttpInferenceHandler, error_text
+from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
+
+pytestmark = pytest.mark.unit
+TEXT = st.text(max_size=32)
+DONE = b"data: [DONE]\n\n"
+
+
+# Fixes: dc04cc7ee, e82e0efd0
+@given(st.integers(400, 499), TEXT, st.sampled_from(["GZIP", " deflate ", None]))
+def test_stream_refusals_preserve_the_provider_status_and_message(status, message, encoding):
+    """The caller can read and act on the same refusal regardless of the stream's compression."""
+    raw = message.encode()
+    compress = {"GZIP": gzip.compress, " deflate ": zlib.compress, None: bytes}[encoding]
+    text = error_text(compress(raw), encoding)
+    error = HttpInferenceHandler("http://engine.invalid").status_error(status, text)
+    assert error.status == status and not error.is_unusable_answer
+    assert text == message and str(error).endswith(message)
+
+
+# Fixes: 594b01ec7, d41ca6b82
+@given(TEXT, st.integers(0, 3600), st.sampled_from(["code", "type"]), st.sampled_from([502, 503, 504]))
+def test_limits_use_structured_fields_and_only_real_provider_failures_can_retry(message, wait, field, status):
+    """Text about quota cannot override explicit metadata. An unreadable success cannot be replayed."""
+    handler = HttpInferenceHandler("http://engine.invalid")
+    error = {"message": "insufficient_quota " + message}
+    rate = handler.status_error(429, json.dumps({"error": error}), str(wait))
+    quota = handler.status_error(429, json.dumps({"error": {**error, field: "insufficient_quota"}}), str(wait))
+    assert rate.limit == UpstreamLimit.RATE and rate.retryable
+    assert quota.limit == UpstreamLimit.PAYMENT and not quota.retryable
+    assert rate.retry_after_seconds == quota.retry_after_seconds == wait
+    assert handler.status_error(status, message).retryable
+    assert not UpstreamStatusError(message, status=502, is_unusable_answer=True).retryable
+
+
+# Fixes: 436010a57
+@given(st.lists(st.sampled_from(["message", "openrouter:web_search", "reasoning"]), min_size=1, max_size=6), TEXT)
+def test_search_translation_changes_only_the_tool_type_in_each_event(kinds, query):
+    """Identical actions reach the consumer, with the original events still available to record."""
+    original = [{"type": kind, "action": {"type": "search", "query": query}} for kind in kinds]
+    expected = [
+        {**item, "type": "web_search_call"} if kind == "openrouter:web_search" else item
+        for item, kind in zip(original, kinds, strict=True)
+    ]
+
+    def translate(event):
+        raw = sse_frame(event, event=event["type"])
+        frame = frame_for_codex_from_payload(raw, event)
+        assert frame.startswith(f"event: {event['type']}\n".encode())
+        assert list(stored_stream_events(raw)) == [event]
+        return next(stored_stream_events(frame))
+
+    for stage in ("response.output_item.added", "response.output_item.done"):
+        assert [translate({"type": stage, "item": item})["item"] for item in original] == expected
+    final = translate({"type": "response.completed", "response": {"output": original}})
+    assert final["response"]["output"] == expected
+
+
+# Fixes: 2df771825
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from(tuple(BODIES)), st.text("abcd é好", min_size=1, max_size=12), st.integers(1, 4))
+def test_literal_end_markers_in_model_text_survive_conversion(path, text, count):
+    """Only a standalone data marker terminates a stream, even if an entire text delta is [DONE]."""
+    parts = [text, *(["[DONE]", " data: [DONE] "] * count), "tail"]
+    backend = ChatBackend(frames=[*(chunk({"content": part}) for part in parts), chunk({}, "stop"), DONE])
+
+    async def convert():
+        call = dialects.model_call(backend, path, BODIES[path], model_name="model", serving_config={})
+        stream = await call.open_stream(InferenceArtifact("r1"))
+        try:
+            return b"".join([piece async for piece in stream.chunks])
+        finally:
+            await stream.close()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dialects, "BATCH_SECONDS", 0.0)
+        events = list(stored_stream_events(asyncio.run(convert())))
+    if path == dialects.MESSAGES_PATH:
+        result = [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"]
+    else:
+        result = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
+    assert "".join(result) == "".join(parts)
+    assert backend.closed == 1
+
+
+# Fixes: 9baa18bb7, 32b7292d6
+@settings(max_examples=40, deadline=None)
+@given(TEXT, st.sampled_from(["normal", "error", "cut", "abort-then-error"]), st.data())
+def test_routed_stream_persists_once_before_receipting_or_closing(text, outcome, data):
+    """Chunk boundaries cannot change which routed attempts fail or when the receipt becomes visible."""
+    path = "/v1/chat/completions"
+    body = chunk({"content": text})
+    if outcome == "abort-then-error":
+        body += chunk({}, "abort")
+    if outcome in ("error", "abort-then-error"):
+        body += stream_error_frame(path, "provider refused")
+    if outcome != "cut":
+        body += DONE
+    split = data.draw(st.integers(0, len(body)))
+    events, records = [], []
+
+    class Response:
+        prepared = False
+
+        async def prepare(self, request):
+            assert not self.prepared
+            self.prepared = True
+
+        async def write(self, frame):
+            assert self.prepared
+            if any("reef" in event for event in stored_stream_events(frame)):
+                events.append("receipt")
+
+    class Store:
+        async def persist(self, operation):
+            return await operation
+
+        def record_routed_stream(self, pending, captured, *, aborted):
+            events.append("record")
+            records.append(captured)
+            return pending.item
+
+    async def chunks():
+        yield body[:split]
+        yield body[split:]
+
+    async def close():
+        events.append("close")
+
+    request = SimpleNamespace(path=path, transport=SimpleNamespace(abort=lambda: events.append("abort")))
+    pending = SimpleNamespace(item=SimpleNamespace(agent_record_id="record"))
+    stream = InferenceStream(status=200, headers={}, chunks=chunks(), close=close)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(routed_chat, "web", SimpleNamespace(StreamResponse=lambda **kwargs: Response()))
+        asyncio.run(routed_chat.relay_routed_stream(request, Store(), (), stream, pending))
+    (record,) = records
+    assert record["body"].encode() == body
+    if outcome == "normal":
+        assert record["complete"] and events == ["record", "receipt", "close"]
+    else:
+        assert not record["complete"] and events == ["close", "record", "abort"]
+        assert ("without a terminal event" if outcome == "cut" else "stream error") in record["error"]
+
+
+# Fixes: 31f79f512
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.text("abcdef123", max_size=10), min_size=2, max_size=5))
+def test_concurrent_calls_retain_their_own_routing_key(keys):
+    """Each handler task observes its request's own routing key before and after yielding."""
+
+    class RoutingBackend(ChatBackend):
+        async def inference(self, artifact, path, payload):
+            key = REQUEST_SESSION_KEY.get()
+            await asyncio.sleep(0)
+            return {
+                "choices": [
+                    {"message": {"role": "assistant", "content": json.dumps([key, REQUEST_SESSION_KEY.get()])}}
+                ]
+            }
+
+    async def run(directory):
+        client, store = replica_client(directory, RoutingBackend())
+
+        async def answer(key):
+            headers = {"x-reef-scenario": SCENARIO, "x-reef-session-key": key}
+            body = {"model": "active", "messages": [{"role": "user", "content": "hello"}]}
+            reply = await client.post("/v1/chat/completions", headers=headers, json=body)
+            assert reply.status == 200
+            return json.loads((await reply.json())["choices"][0]["message"]["content"])
+
+        try:
+            async with client:
+                return await asyncio.gather(*(answer(key) for key in keys))
+        finally:
+            store.close()
+
+    with TemporaryDirectory() as directory:
+        assert asyncio.run(run(Path(directory))) == [[key or None] * 2 for key in keys]

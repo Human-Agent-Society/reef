@@ -15,13 +15,15 @@ from reef.artifact.artifact import (
     with_training_starts,
 )
 from reef.artifact.backend import StoredFiles
-from reef.artifact.components import ArtifactLayout
+from reef.artifact.components import ArtifactLayout, ScenarioComponents
+from reef.artifact.repository import Repository
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.commit_sequence import CommitSequence
+from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer
 from reef.control.trainers.trainer_types import owns_record
 from reef.core.artifact_selection import ArtifactSelection, validate_component_name
-from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
+from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT, ComponentEntry, SnapshotComponents
 from reef.core.errors import CommitPendingError
 from reef.core.snapshot import SCENARIO_METADATA_KEY, SnapshotRef
 from reef.core.trainer_stores import TrainerStores
@@ -47,6 +49,87 @@ class ComponentArtifact:
         validate_component_name(self.component)
         if not isinstance(self.artifact_id, str) or not self.artifact_id:
             raise ValueError("artifact_id must be a nonempty string")
+
+
+def snapshot_manifest_of(
+    name: str, components: ScenarioComponents, artifact: Artifact, *, fallback_component: str = RECORDS_COMPONENT
+) -> SnapshotComponents:
+    """The manifest a snapshot carries: its own, or the one-component manifest a flat snapshot implies."""
+    manifest = artifact.components
+    if manifest is not None:
+        return manifest
+    if not components.single:
+        raise ReefError(
+            f"scenario {name!r} serves components {list(components.names)} but snapshot "
+            f"{artifact.ref.revision!r} carries no component manifest"
+        )
+    component = components.names[0] if components.names else fallback_component
+    return SnapshotComponents({component: ComponentEntry(artifact.artifact_id)})
+
+
+def require_snapshot_components(name: str, components: ScenarioComponents, artifact: Artifact) -> None:
+    """Refuse a snapshot that does not bind every component ``name`` serves."""
+    if components.single:
+        return
+    manifest = snapshot_manifest_of(name, components, artifact)
+    missing = [component for component in components.names if component not in manifest.entries]
+    if missing:
+        raise ReefError(
+            f"scenario {name!r} serves components {list(components.names)} but snapshot "
+            f"{artifact.ref.revision!r} binds {list(manifest.names)}"
+        )
+
+
+def find_artifact_snapshot(
+    name: str,
+    queries: ScenarioSnapshots,
+    commit_number: int,
+    names: tuple[str, ...],
+    artifact_id: str,
+    component: str | None,
+    *,
+    records: tuple[CommitRecord, ...] | None = None,
+) -> tuple[str, SnapshotRef]:
+    """Return the resolved component and durable snapshot ref of ``artifact_id`` without materializing it."""
+    if component is None:
+        if len(names) > 1:
+            raise ValueError(f"scenario {name!r} has components {list(names)}: name the component")
+        component = names[0]
+    if component not in names:
+        raise ValueError(f"scenario {name!r} has no component {component!r}")
+    history = queries.projection_records(commit_number) if records is None else records
+    listed = queries.artifacts(commit_number, names, records=history)
+    row = next((row for row in listed if (row["artifact_id"], row["component"]) == (artifact_id, component)), None)
+    if row is None:
+        raise ArtifactNotFoundError(f"scenario {name!r} has no artifact {artifact_id!r} of component {component!r}")
+    found = queries.find_snapshot(row["snapshot"].revision, commit_number=commit_number, records=history)
+    if found is None or not found[1]:
+        raise SnapshotNotRestorableError(f"scenario {name!r} artifact {artifact_id!r} has no durable bytes")
+    return component, found[0]
+
+
+def resolve_snapshot_artifact(
+    name: str,
+    components: ScenarioComponents,
+    repository: Repository,
+    queries: ScenarioSnapshots,
+    commit_number: int,
+    names: tuple[str, ...],
+    artifact_id: str,
+    component: str | None,
+    *,
+    records: tuple[CommitRecord, ...] | None = None,
+) -> tuple[ComponentArtifact, Artifact]:
+    """Resolve ``artifact_id`` of ``component`` to its ``ComponentArtifact`` and snapshot metadata."""
+    resolved_component, ref = find_artifact_snapshot(
+        name, queries, commit_number, names, artifact_id, component, records=records
+    )
+    snapshot = repository.snapshot(ref)
+    try:
+        require_snapshot_components(name, components, snapshot)
+    except ReefError as exc:
+        raise SnapshotNotRestorableError(str(exc)) from exc
+    return ComponentArtifact(resolved_component, artifact_id), snapshot
 
 
 class CommitArtifacts:
@@ -154,14 +237,15 @@ class CommitArtifacts:
             }
         return status
 
-    def was_active(self, artifact_id: str, component: str, commit_number: int) -> bool:
+    def was_active(self, artifact_id: str, component: str, commit_number: int, last: int | None = None) -> bool:
         """Whether ``artifact_id`` was the active artifact of ``component`` right after the commit ``commit_number`` or
-        after a later one, as the commit history tells. False when the store keeps no history: nothing proves it then,
+        after a later one, as the commit history tells. ``last`` is the last commit that counts, None for each one of
+        the history. False when the store keeps no history: nothing proves it then,
         and an empty history does not say that the creation artifact is active."""
         if not self.commits.store.durable:
             return False
         queries = self.commits.snapshot_queries
-        records = queries.records()
+        records = [record for record in queries.records() if last is None or record.commit_number <= last]
         before = active_record([record for record in records if record.commit_number <= commit_number])
         revisions = [queries.creation_artifact.revision if before is None else before.snapshot.revision]
         revisions += [r.snapshot.revision for r in records if r.commit_number > commit_number and r.activates]
@@ -173,17 +257,12 @@ class CommitArtifacts:
 
     def snapshot_manifest(self, artifact: Artifact) -> SnapshotComponents:
         """The manifest a snapshot carries: its own, or the one-component manifest a flat snapshot implies."""
-        manifest = artifact.components
-        if manifest is not None:
-            return manifest
-        components = self.binding.components
-        if not components.single:
-            raise ReefError(
-                f"scenario {self.commits.name!r} serves components {list(components.names)} but snapshot "
-                f"{artifact.ref.revision!r} carries no component manifest"
-            )
-        name = components.names[0] if components.names else self.trainers[0].component
-        return SnapshotComponents({name: ComponentEntry(artifact.artifact_id)})
+        return snapshot_manifest_of(
+            self.commits.name,
+            self.binding.components,
+            artifact,
+            fallback_component=self.trainers[0].component,
+        )
 
     def require_components(self, artifact: Artifact) -> None:
         """Refuse a snapshot that does not bind every component this scenario serves.
@@ -193,16 +272,7 @@ class CommitArtifacts:
         registers or publishes carries a full manifest, so this is a
         misdirected repository, not a supported input.
         """
-        components = self.binding.components
-        if components.single:
-            return
-        manifest = self.snapshot_manifest(artifact)
-        missing = [name for name in components.names if name not in manifest.entries]
-        if missing:
-            raise ReefError(
-                f"scenario {self.commits.name!r} serves components {list(components.names)} but snapshot "
-                f"{artifact.ref.revision!r} binds {list(manifest.names)}"
-            )
+        require_snapshot_components(self.commits.name, self.binding.components, artifact)
 
     def recorded_components(self, artifact: Artifact, revision: str) -> dict[str, str] | None:
         """The ``artifact_id`` of each component that ``artifact``, published as ``revision``, binds; ``None`` for a scenario of one component."""
@@ -232,28 +302,14 @@ class CommitArtifacts:
         are as for :meth:`resolve_artifact`, which raises the same errors, except for the check of the snapshot's
         components.
         """
-        names = self.component_names()
-        if component is None:
-            if len(names) > 1:
-                raise ValueError(f"scenario {self.commits.name!r} has components {list(names)}: name the component")
-            component = names[0]
-        if component not in names:
-            raise ValueError(f"scenario {self.commits.name!r} has no component {component!r}")
-        commit_number = self.commits.commit_number
-        queries = self.commits.snapshot_queries
-        records = queries.projection_records(commit_number)
-        listed = queries.artifacts(commit_number, names, records=records)
-        row = next((row for row in listed if (row["artifact_id"], row["component"]) == (artifact_id, component)), None)
-        if row is None:
-            raise ArtifactNotFoundError(
-                f"scenario {self.commits.name!r} has no artifact {artifact_id!r} of component {component!r}"
-            )
-        found = queries.find_snapshot(row["snapshot"].revision, commit_number=commit_number, records=records)
-        if found is None or not found[1]:
-            raise SnapshotNotRestorableError(
-                f"scenario {self.commits.name!r} artifact {artifact_id!r} has no durable bytes"
-            )
-        return component, found[0]
+        return find_artifact_snapshot(
+            self.commits.name,
+            self.commits.snapshot_queries,
+            self.commits.commit_number,
+            self.component_names(),
+            artifact_id,
+            component,
+        )
 
     def resolve_artifact(self, artifact_id: str, component: str | None) -> tuple[ComponentArtifact, Artifact]:
         """The artifact ``artifact_id`` names as ``component``'s content, and the resolved snapshot that minted it.
@@ -266,14 +322,16 @@ class CommitArtifacts:
         list, and ``SnapshotNotRestorableError`` for a snapshot without durable
         bytes or without every component the scenario serves.
         """
-        component, ref = self.artifact_snapshot(artifact_id, component)
-        # The snapshot carries its metadata; a reader makes local the component that it reads.
-        snapshot = self.commits.repository.snapshot(ref)
-        try:
-            self.require_components(snapshot)
-        except ReefError as exc:
-            raise SnapshotNotRestorableError(str(exc)) from exc
-        return ComponentArtifact(component, artifact_id), snapshot
+        return resolve_snapshot_artifact(
+            self.commits.name,
+            self.binding.components,
+            self.commits.repository,
+            self.commits.snapshot_queries,
+            self.commits.commit_number,
+            self.component_names(),
+            artifact_id,
+            component,
+        )
 
     def snapshot_metadata(
         self,

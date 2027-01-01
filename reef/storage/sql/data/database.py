@@ -4,6 +4,7 @@ and the row reads and segment writes that the operations of the store share."""
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import time
 import uuid
@@ -11,6 +12,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal, NamedTuple
 
 from sqlalchemy import Table, Text, any_, bindparam, insert, select
@@ -33,6 +35,10 @@ from reef.storage.data.segments import (
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.trajectory_nodes import NodeContent, TrajectoryNodes, row_line
 from reef.storage.sql.tables import ScopedTable, batches
+
+#: The ``Connection.info`` flag marking a transaction that deleted or purged rows in ``data_item`` or
+#: ``data_deleted_item``.
+DELETED_ROWS_INFO_KEY = "reef_deleted_rows"
 
 
 class ItemText(NamedTuple):
@@ -66,7 +72,13 @@ def stored_items(rows: Sequence[RowMapping], texts: Mapping[int, ItemText] | Non
                 content["payload"] = provider_payload(text.node.atif_call())
         items.append(
             StoredItem(
-                row["sequence"], row["owner"], row["item_id"], json.loads(row["metadata_json"]), row["digest"], content
+                row["sequence"],
+                row["owner"],
+                row["item_id"],
+                json.loads(row["metadata_json"]),
+                row["digest"],
+                content,
+                metadata_revision=int(row["metadata_revision"]),
             )
         )
     return tuple(items)
@@ -76,16 +88,23 @@ class SQLDataDatabase(ABC):
     """The database of a SQL data store: its tables, its task files, segments and job directories, its transactions,
     and the reads and writes of rows that the operations of the store share.
 
-    Values: the tables are those of ``data_tables``, in its order, each as ``<name>_table``. ``segments`` is None, or
+    Values: ``sqlite`` is ``True`` for SQLite and ``False`` for PostgreSQL. The tables are those of ``data_tables``, in its order, each as ``<name>_table``. ``segments`` is None, or
     the segment store that keeps the content of trajectory items and nodes in the partition of each owner.
     ``job_directory_store`` keeps the job data directories: ``job_directories`` when given, else the
     ``directories`` of ``segments``, else a local directory store in a new temporary directory,
-    ``private_job_directory``, that the store removes when it closes. A subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
-    transactions run at once, ``lock_scenarios`` and ``pack_lock``.
+    ``private_job_directory``, that the store removes when it closes. ``delete_generation`` advances once a
+    transaction marked with ``mark_delete`` commits (``finish_delete_mark``), letting ``RecordRetention.prune``
+    detect in-process deletes and purges in O(1) time. ``data_version`` optionally exposes a backend
+    external-commit counter; ``in_memory`` reports whether the database has no external writers. A subclass gives
+    ``transaction``, ``write_new_items``, the column expressions of its dialect and, where transactions run at once,
+    ``lock_scenarios`` and ``pack_lock``.
 
     Purpose: ``SQLDataStore`` is one, and gives itself to the objects of its operations (``ItemReads``,
     ``ItemWrites`` and the others), which run their SQL in its transactions.
     """
+
+    #: Whether the database is SQLite; else it is PostgreSQL. Each subclass sets it.
+    sqlite: bool
 
     def __init__(
         self,
@@ -115,6 +134,8 @@ class SQLDataDatabase(ABC):
         ) = tables
         self.task_files = task_files
         self.segments = segments
+        self.delete_generation_lock = Lock()
+        self.delete_generation = 0
         self.private_job_directory: Path | None = None
         if job_directories is not None:
             self.job_directory_store = job_directories
@@ -123,6 +144,47 @@ class SQLDataDatabase(ABC):
         else:
             self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
             self.job_directory_store = LocalDirectoryStore(self.private_job_directory)
+
+    def mark_delete(self, connection: Connection) -> None:
+        """Record that ``connection`` deleted or purged rows so ``delete_generation`` advances once it commits."""
+        connection.info[DELETED_ROWS_INFO_KEY] = True
+
+    def finish_delete_mark(self, connection: Connection, *, committed: bool) -> None:
+        """Clear the pending delete marker on ``connection`` and advance ``delete_generation`` when it committed.
+
+        Skip ``connection.info`` when ``connection.invalidated`` is true, because reading ``info`` on an invalidated
+        connection checks out a new pooled connection and an invalidated connection did not commit.
+        """
+        if connection.invalidated:
+            return
+        if connection.info.pop(DELETED_ROWS_INFO_KEY, False) and committed:
+            with self.delete_generation_lock:
+                self.delete_generation += 1
+
+    @property
+    def in_memory(self) -> bool:
+        """Whether this database lives only in this store instance's memory with no external writers."""
+        return False
+
+    def data_version(self) -> int | None:
+        """The backend's external-commit version counter, or ``None`` when the backend does not expose one."""
+        return None
+
+    def release_private_job_directory(self) -> None:
+        """Delete the job directory that this store made for itself, if it made one. A second call does nothing."""
+        if self.private_job_directory is not None:
+            shutil.rmtree(self.private_job_directory)
+            self.private_job_directory = None
+
+    @contextmanager
+    def releasing_private_job_directory(self) -> Iterator[None]:
+        """Release the private job directory when the block raises. A subclass opens its database in the block: no
+        caller gets a store that failed to start, so no caller can close it."""
+        try:
+            yield
+        except BaseException:
+            self.release_private_job_directory()
+            raise
 
     @abstractmethod
     @contextmanager
@@ -185,6 +247,10 @@ class SQLDataDatabase(ABC):
         """The condition that an item row is a record item of the source ``inference``, which ``RecordRetention.prune``
         counts and deletes (``item_is_inference``)."""
 
+    @abstractmethod
+    def item_content_bytes(self) -> ColumnElement[int]:
+        """The UTF-8 size of inline item content, or NULL when the row has no inline content."""
+
     @contextmanager
     def pack_lock(self, owner: str) -> Iterator[bool]:
         """Try to take the lock that lets one caller at a time ``pack`` the content of ``owner``; yield whether it
@@ -221,7 +287,14 @@ class SQLDataDatabase(ABC):
         columns = (
             (items,)
             if content
-            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
+            else (
+                items.c.sequence,
+                items.c.owner,
+                items.c.item_id,
+                items.c.metadata_json,
+                items.c.metadata_revision,
+                items.c.digest,
+            )
         )
         if lock and connection.dialect.name != "sqlite":
             statement = (

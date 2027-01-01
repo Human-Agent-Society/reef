@@ -6,10 +6,13 @@ import json
 from argparse import Namespace
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
@@ -18,6 +21,7 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
 from tests.support.slime_stack import Stack, batch_for
 
+from reef.plugins.training_backend import SaveRoot
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
@@ -104,6 +108,10 @@ def dataset_job(
 def dataset_args(monkeypatch):
     """Stack's workers, started with the slime family instead of sft."""
 
+    set_dataset_args(monkeypatch)
+
+
+def set_dataset_args(monkeypatch):
     original = slime_stack.worker_args
 
     def worker_args(tmp_path, loss_family_override=None, **overrides):
@@ -257,22 +265,54 @@ def test_a_resumed_dataset_job_skips_the_rollouts_it_saved(tmp_path, dataset_arg
         stack.component.close()
 
 
+# Fixes: 492b3e5c4, 2739c6237
 @pytest.mark.unit
-def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_path, dataset_args, monkeypatch) -> None:
+@pytest.mark.parametrize("lost_reply", [False, True])
+@settings(max_examples=8, deadline=None)
+@given(st.none() | st.integers(-100, 100).map(float))
+@example(0.25)
+@example(None)
+def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(lost_reply, reward) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        set_dataset_args(patch)
+        interrupt_and_resume(Path(directory).resolve(), reward, lost_reply=lost_reply)
+
+
+def interrupt_and_resume(tmp_path, reward, *, lost_reply):
     stack, _, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
+    expected_metrics = {} if reward is None else {"rollout/raw_reward": reward, "train/pg_loss": -0.1}
+    stack.group.rank_metrics = [expected_metrics]
     job = dataset_job(stack, "job-0")
     directory = stack.component.job_directory("job-0")
     directory.mkdir(parents=True)
 
+    published = []
+
+    def publish(job_id, checkpoint):
+        published.append((job_id, checkpoint))
+        if lost_reply and len(published) == 1:
+            raise TimeoutError("lost transfer reply")
+
+    stack.component.publish_checkpoint = publish
+
     def interrupt(*args, **kwargs) -> None:
         raise OSError("checkpoint catalog unavailable")
 
-    with monkeypatch.context() as failure:
+    with pytest.MonkeyPatch.context() as failure:
         failure.setattr(stack.storage, "complete", interrupt)
         with pytest.raises(OSError, match="checkpoint catalog unavailable"):
             stack.component.run(job, directory)
     stack.component.close()
 
+    assert not published
+    if lost_reply:
+        save = SaveRoot.of_options(stack.storage.hf_template, str(stack.storage.megatron_root))
+        with pytest.raises(TimeoutError, match="lost transfer reply"):
+            save.retry_publication("job-0", 1, 2, publish_checkpoint=publish)
+
+    # The real driver checks capacity before it loads the job's last rollout.
+    plan = stack.storage.validate_capacity()
+    assert not plan["blocked"], plan["reasons"]
     # A new driver loads the checkpoint that the first driver's workers saved, and records it with its reward.
     restarted = Stack(
         tmp_path,
@@ -283,10 +323,14 @@ def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_pat
         loss_family_override="slime",
     )
     try:
+        restarted.component.publish_checkpoint = publish
         metrics = restarted.component.run(job, directory)
         assert restarted.group.train_calls == []
-        assert metrics["rollout/raw_reward"] == pytest.approx(0.25)
-        assert read_json(stack.storage._record_path(1))["reward"] == pytest.approx(0.25)
+        checkpoint = restarted.component.saved(directory)[0]
+        assert published == [("job-0", checkpoint)] * (2 if lost_reply else 1)
+        assert checkpoint.metrics == expected_metrics
+        assert metrics.get("rollout/raw_reward") == reward
+        assert read_json(stack.storage._record_path(1))["reward"] == reward
     finally:
         restarted.component.close()
 
@@ -480,6 +524,8 @@ def test_the_data_source_loads_the_recorded_job_and_skips_its_trained_rollouts(t
     # Two rollouts of two prompts were trained: the next prompts are q4 and q5, each in a group of two.
     groups = source.get_samples(2)
     assert [[sample.label for sample in group] for group in groups] == [["4", "4"], ["5", "5"]]
+    assert [sample.index for group in groups for sample in group] == [8, 9, 10, 11]
+    assert [group[0].group_index for group in groups] == [4, 5]
     # The same record keeps its position.
     assert [group[0].label for group in source.get_samples(1)] == ["0"]
     # The next job's record loads its own file from the first prompt, without the groups that the last job left.
@@ -513,3 +559,163 @@ def test_a_dataset_job_rejects_an_incomplete_rollout_batch(
         assert not stack.group.train_calls
     finally:
         stack.component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("offset", [0, 1, 2, 4, 5])
+def test_dataset_input_offset_is_applied_once(tmp_path, dataset_args, monkeypatch, offset):
+    stack, _, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
+    try:
+        job = dataset_job(stack, "job-0", epochs=2)
+        job = replace(job, parameters={**job.parameters, "resume_step": offset})
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        if offset > 4:
+            with pytest.raises(ValueError, match="exceeds"):
+                stack.component.run(job, directory)
+            assert not group.records and not stack.group.train_calls
+            return
+        if offset < 2:
+            with monkeypatch.context() as patch:
+                patch.setattr(stack.component, "stopping", lambda directory: len(stack.group.saved) == 1)
+                stack.component.run(job, directory)
+        metrics = stack.component.run(job, directory)
+        assert metrics["dataset_rollouts"] == metrics["trained_steps"] == 4
+        assert [record["skip_rollouts"] for record in group.records] == [
+            max(offset, i // 2 * 2) for i in range(offset, 4)
+        ]
+        assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [
+            i for i in (2, 4) if i > offset
+        ]
+        assert len(stack.group.train_calls) == 4 - offset
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"partial_rollout": True},
+        {"over_sampling_batch_size": 2},
+        {"dynamic_sampling_filter_path": "filter"},
+        {"rollout_function_path": "custom.generate"},
+    ],
+)
+def test_dataset_offset_refuses_variable_prompt_consumption(tmp_path, dataset_args, options):
+    stack, events, _ = dataset_stack(tmp_path, **options)
+    try:
+        job = dataset_job(stack, "job-0")
+        job = replace(job, parameters={**job.parameters, "resume_step": 1})
+        with pytest.raises(ValueError, match="fixed number"):
+            stack.component.run(job, stack.component.job_directory(job.job_id))
+        assert not events and not stack.group.train_calls
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_fresh_dataset_workers_continue_the_same_prompt_groups_across_epochs(
+    tmp_path, dataset_args, make_dataset_source, monkeypatch, shuffle
+):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+    from reef.train.slime_backend.single_job import SaveRoot
+
+    prompts = tmp_path / "input.jsonl"
+    prompts.write_text("".join(json.dumps({"input": f"q{i % 3}", "label": str(i)}) + "\n" for i in range(6)))
+
+    def attempt(name, offset, stop, progress):
+        stack, _, group = dataset_stack(
+            tmp_path / name,
+            rollouts_per_epoch=3,
+            rollout_batch_size=2,
+            n_samples_per_prompt=2,
+            rollout_shuffle=shuffle,
+        )
+        try:
+            source = make_dataset_source(stack.root, rollout_batch_size=2)
+            source.args.rollout_shuffle = shuffle
+            root = SaveRoot(stack.root, stack.storage.megatron_root)
+            start = root.write_base_start(schedule_progress=progress)
+            samples = SlimeStart.read(start).scheduler_samples
+            if offset:
+                assert samples is not None
+            else:
+                samples = 0
+            records = []
+            generate = group.generate
+
+            def sample(rollout_id):
+                data = generate(rollout_id)
+                groups = source.get_samples(2)
+                records.append([(s.label, s.group_index, s.index) for batch in groups for s in batch])
+                return data
+
+            train = stack.group.async_train
+            save = stack.group.save_model
+
+            def update(rollout_id, data):
+                nonlocal samples
+                result = train(rollout_id, data)
+                # Skip both updates before the first save and one after the next epoch starts.
+                if offset + len(records) not in {1, 2, 5}:
+                    samples += len(records[-1])
+                return result
+
+            def checkpoint(rollout_id, force_sync):
+                save_scheduler_progress(root.megatron_root, rollout_id, samples)
+                save(rollout_id, force_sync)
+
+            monkeypatch.setattr(stack.group, "async_train", update)
+            monkeypatch.setattr(stack.group, "save_model", checkpoint)
+            monkeypatch.setattr(group, "generate", sample)
+            monkeypatch.setattr(stack.component, "stopping", lambda directory: offset + len(records) == stop)
+            job = dataset_job(stack, "job", path=str(prompts), epochs=3)
+            job = replace(job, parameters={**job.parameters, "resume_step": offset})
+            directory = stack.component.job_directory(job.job_id)
+            directory.mkdir(parents=True)
+            metrics = stack.component.run(job, directory)
+            saved = []
+            for item in stack.component.saved(directory):
+                native = SlimeStart.read(Path(item.path)).rollout_id
+                progress = root.schedule_progress(native)
+                assert native == item.step - 1
+                saved.append((item.step, progress["scheduler_samples"]))
+            assert metrics["trained_steps"] == stop
+            return records, saved, progress
+        finally:
+            stack.component.close()
+
+    expected, steps, _ = attempt("baseline", 0, 9, None)
+    assert steps == [(2, 0), (4, 8), (6, 12), (8, 20), (9, 24)]
+    assert [index for batch in expected for _, _, index in batch] == list(range(36))
+    actual, saved, progress = [], [], None
+    for stop in [2, 4, 6, 8, 9, 9]:
+        records, checkpoints, progress = attempt(f"worker-{len(saved)}", saved[-1][0] if saved else 0, stop, progress)
+        actual.extend(records)
+        saved.extend(checkpoints)
+    assert actual == expected
+    assert saved == steps
+
+
+# Fixes: cf04c91db, 5b94174a2
+@pytest.mark.unit
+@given(st.integers(1, 16), st.integers(1, 16), st.integers(1, 32), st.booleans(), st.booleans())
+def test_native_rollouts_require_an_actor_only_and_whole_steps(prompts, repeats, size, ppo, critic):
+    args = native_args(
+        advantage_estimator="ppo" if ppo else "grpo",
+        use_critic=critic,
+        rollout_batch_size=prompts,
+        n_samples_per_prompt=repeats,
+        global_batch_size=size,
+    )
+    algorithm = SlimeNativeAlgorithm()
+    if ppo or critic:
+        with pytest.raises(RuntimeError, match="cannot train a critic"):
+            algorithm.validate_backend_args(args)
+    elif (prompts * repeats) % size:
+        with pytest.raises(ValueError, match="must divide the samples"):
+            algorithm.validate_backend_args(args)
+    else:
+        algorithm.validate_backend_args(args)

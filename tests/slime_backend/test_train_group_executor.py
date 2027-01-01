@@ -266,6 +266,245 @@ def test_create_train_groups_releases_actor_when_critic_setup_fails(
             launched.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("overrides", "refusal"),
+    [
+        ({"update_weight_mode": "delta", "update_weight_transport": "disk"}, None),
+        ({"update_weight_transport": "disk"}, r"update_weight_transport='nccl' \(got 'disk'\)"),
+        (
+            {"update_weight_mode": "full", "update_weight_transport": "disk"},
+            r"update_weight_transport='nccl' \(got 'disk'\)",
+        ),
+        (
+            {"update_weight_mode": "delta", "update_weight_transport": "gloo"},
+            r"update_weight_mode='delta'\) requires update_weight_transport='disk' \(got 'gloo'\)",
+        ),
+    ],
+)
+def test_create_train_groups_validates_actor_weight_sync_override_before_launching_workers(
+    make_group, tmp_path, monkeypatch: pytest.MonkeyPatch, overrides, refusal
+) -> None:
+    import yaml
+    from tests.support.slime_component import install_slime_parser_stubs
+
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    config_path = tmp_path / "megatron.yaml"
+    config_path.write_text(
+        yaml.safe_dump({"megatron": [{"name": "actor", "role": "actor", "overrides": overrides}]}),
+        encoding="utf-8",
+    )
+    args = make_group(
+        megatron_config_path=str(config_path),
+        actor_num_nodes=1,
+        actor_num_gpus_per_node=2,
+        kl_coef=0,
+        use_kl_loss=False,
+        use_opd=False,
+        use_critic=False,
+        start_rollout_id=None,
+    ).args
+    # parse_megatron_role_args deep-copies args, so track launches outside the namespace.
+    recorded_launches: list[CpuSlimeExecutor] = []
+    init_executor = CpuSlimeExecutor._init_executor
+
+    def record_launch(executor: CpuSlimeExecutor) -> None:
+        recorded_launches.append(executor)
+        init_executor(executor)
+
+    monkeypatch.setattr(CpuSlimeExecutor, "_init_executor", record_launch)
+
+    if refusal is None:
+        actor_group, critic_group = train_groups.create_train_groups(args, {"actor": "actor-pg"}, actor_cls=_Worker)
+        try:
+            assert critic_group is None
+            assert len(recorded_launches) == 1
+            assert len(actor_group.args.launches) == 1
+            assert (actor_group.args.update_weight_mode, actor_group.args.update_weight_transport) == (
+                "delta",
+                "disk",
+            )
+        finally:
+            actor_group.release()
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            train_groups.create_train_groups(args, {"actor": "actor-pg"}, actor_cls=_Worker)
+        assert recorded_launches == []
+
+
+@pytest.mark.parametrize(
+    ("actor_overrides", "critic_overrides", "expected_actor", "expected_critic"),
+    [
+        ({"use_checkpoint_opt_param_scheduler": True}, {}, (False, True), (True, False)),
+        ({}, {"use_checkpoint_opt_param_scheduler": True}, (True, False), (False, True)),
+        ({"override_opt_param_scheduler": False}, {}, (False, False), (True, False)),
+        ({}, {"override_opt_param_scheduler": False}, (True, False), (False, False)),
+        ({}, {}, (True, False), (True, False)),
+    ],
+)
+def test_create_train_groups_resolves_default_scheduler_override_after_role_overrides(
+    make_group,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    actor_overrides: dict[str, object],
+    critic_overrides: dict[str, object],
+    expected_actor: tuple[bool, bool],
+    expected_critic: tuple[bool, bool],
+) -> None:
+    import yaml
+    from tests.support.slime_component import install_slime_parser_stubs
+
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    config_path = tmp_path / "megatron.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "megatron": [
+                    {"name": "actor", "role": "actor", "overrides": actor_overrides},
+                    {"name": "critic", "role": "critic", "overrides": critic_overrides},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = make_group(
+        megatron_config_path=str(config_path),
+        actor_num_nodes=1,
+        actor_num_gpus_per_node=2,
+        critic_num_nodes=1,
+        critic_num_gpus_per_node=2,
+        kl_coef=0,
+        use_kl_loss=False,
+        use_opd=False,
+        use_critic=True,
+        start_rollout_id=None,
+        finetune=False,
+        no_load_optim=False,
+        override_opt_param_scheduler=False,
+        use_checkpoint_opt_param_scheduler=False,
+        reef_auto_override_opt_param_scheduler=True,
+        reef_override_opt_param_scheduler_disabled=False,
+        critic_save=None,
+        critic_init=None,
+        critic_lr=None,
+        megatron_lora_rank=0,
+        custom_model_provider_path=None,
+        loss_family=None,
+    ).args
+    recorded_launches: list[CpuSlimeExecutor] = []
+    init_executor = CpuSlimeExecutor._init_executor
+
+    def record_launch(executor: CpuSlimeExecutor) -> None:
+        recorded_launches.append(executor)
+        init_executor(executor)
+
+    monkeypatch.setattr(CpuSlimeExecutor, "_init_executor", record_launch)
+    actor_group, critic_group = train_groups.create_train_groups(
+        args,
+        {"actor": "actor-pg", "critic": "critic-pg"},
+        actor_cls=_Worker,
+    )
+    try:
+        assert critic_group is not None
+        assert (
+            actor_group.args.override_opt_param_scheduler,
+            actor_group.args.use_checkpoint_opt_param_scheduler,
+        ) == expected_actor
+        assert (
+            critic_group.args.override_opt_param_scheduler,
+            critic_group.args.use_checkpoint_opt_param_scheduler,
+        ) == expected_critic
+        assert actor_group.args.reef_override_opt_param_scheduler_disabled is (
+            actor_overrides.get("override_opt_param_scheduler") is False
+        )
+        assert critic_group.args.reef_override_opt_param_scheduler_disabled is (
+            critic_overrides.get("override_opt_param_scheduler") is False
+        )
+        assert args.override_opt_param_scheduler is False
+        assert args.reef_override_opt_param_scheduler_disabled is False
+    finally:
+        for group in (critic_group, actor_group):
+            if group is not None:
+                group.release()
+
+
+@pytest.mark.unit
+def test_create_train_groups_does_not_leak_actor_default_override_into_critic_without_optimizer_state(
+    make_group,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from reef.storage.durable_files import write_json
+    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
+
+    critic_save = tmp_path / "megatron-critic"
+    (critic_save / "iter_0000003").mkdir(parents=True)
+    (critic_save / "latest_checkpointed_iteration.txt").write_text("3", encoding="utf-8")
+    write_json(
+        checkpoint_record_path(tmp_path, 3),
+        {
+            "version": 1,
+            "status": "COMPLETE",
+            "job_id": "job",
+            "rollout_id": 3,
+            "bytes": 1,
+            "reward": None,
+            "has_optimizer_state": False,
+        },
+    )
+    args = make_group(
+        megatron_config_path=None,
+        actor_num_nodes=1,
+        actor_num_gpus_per_node=2,
+        critic_num_nodes=1,
+        critic_num_gpus_per_node=2,
+        kl_coef=0,
+        use_kl_loss=False,
+        use_opd=False,
+        use_critic=True,
+        start_rollout_id=None,
+        finetune=False,
+        no_load_optim=False,
+        override_opt_param_scheduler=False,
+        use_checkpoint_opt_param_scheduler=False,
+        reef_auto_override_opt_param_scheduler=True,
+        reef_override_opt_param_scheduler_disabled=False,
+        reef_load_optimizer_state=None,
+        critic_save=str(critic_save),
+        critic_init=None,
+        critic_lr=None,
+        megatron_lora_rank=0,
+        custom_model_provider_path=None,
+        loss_family=None,
+    ).args
+
+    # Keep executor objects off args so prepare_critic_args's deepcopy skips SimpleQueue state.
+    def init_without_storing_on_args(executor: CpuSlimeExecutor) -> None:
+        executor.rpc_waits = []
+        executor.launch_options = dict(executor.config.options)
+        count = executor.launch_options["num_nodes"] * executor.launch_options["num_gpus_per_node"]
+        executor.workers = [executor.launch_options["actor_cls"](rank) for rank in range(count)]
+        executor._local = AttachedTestGroup.from_workers(executor.workers, owned=True)
+
+    monkeypatch.setattr(CpuSlimeExecutor, "_init_executor", init_without_storing_on_args)
+    actor_group, critic_group = train_groups.create_train_groups(
+        args,
+        {"actor": "actor-pg", "critic": "critic-pg"},
+        actor_cls=_Worker,
+    )
+    try:
+        assert critic_group is not None
+        assert actor_group.args.override_opt_param_scheduler is True
+        assert critic_group.args.override_opt_param_scheduler is False
+        assert critic_group.args.no_load_optim is True
+        assert args.override_opt_param_scheduler is False
+    finally:
+        for group in (critic_group, actor_group):
+            if group is not None:
+                group.release()
+
+
 @pytest.mark.parametrize("invalid", [None, {"dp_size": 99}])
 def test_a_start_refuses_a_missing_or_inconsistent_parallel_layout(make_group, monkeypatch, invalid):
     group = make_group()

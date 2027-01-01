@@ -7,10 +7,10 @@ in one place.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from reef.protocol.base import finite_float
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 
 OBJECTIVE_SCHEMA: dict[str, Any] = {
@@ -123,7 +123,7 @@ def check_save_interval(value: int | None) -> None:
 
 def check_finite_number(name: str, value: object) -> None:
     """Raise ``ValueError`` unless ``value`` is a finite ``int`` or ``float`` (not a ``bool``)."""
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+    if finite_float(value) is None:
         raise ValueError(f"{name} must be a finite number")
 
 

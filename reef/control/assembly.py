@@ -52,17 +52,20 @@ class AssembledWorkers:
     - ``sweeper``: ``EndedWorkSweeper | None``. Non-``None`` iff ``services.runs_control`` is true.
     - ``round_loop``: ``RoundLoop | None``. Non-``None`` iff ``services.runs_control`` is true; the dispatcher stops
       it when control loses its lease.
+    - ``serving_worker``: ``ServingWorker | None``. Non-``None`` iff this process runs the inference service with a
+      runtime that serves requests.
 
     Invariant: ``publisher``, ``sweeper`` and ``round_loop`` are all ``None`` (non-control process) or all
-    non-``None`` (control process).
+    non-``None`` (control process). ``serving_worker`` is independent of control.
 
     Purpose: ``assemble_service_workers`` constructs this value and ``assemble_dispatcher`` stores its fields for
-    serving publication, retention sweeping and the round loop.
+    serving publication, retention sweeping, the round loop and serving recovery prioritization.
     """
 
     publisher: ServedModelsPublisher | None = None
     sweeper: EndedWorkSweeper | None = None
     round_loop: RoundLoop | None = None
+    serving_worker: ServingWorker | None = None
 
     def __post_init__(self) -> None:
         if self.publisher is not None and not isinstance(self.publisher, ServedModelsPublisher):
@@ -71,6 +74,8 @@ class AssembledWorkers:
             raise TypeError("sweeper must be an EndedWorkSweeper or None")
         if self.round_loop is not None and not isinstance(self.round_loop, RoundLoop):
             raise TypeError("round_loop must be a RoundLoop or None")
+        if self.serving_worker is not None and not isinstance(self.serving_worker, ServingWorker):
+            raise TypeError("serving_worker must be a ServingWorker or None")
         if not (self.publisher is None) == (self.sweeper is None) == (self.round_loop is None):
             raise ValueError("publisher, sweeper and round_loop must all be set or all be None")
 
@@ -178,7 +183,13 @@ def assemble_service_workers(
     if services.runs_control:
         if publisher is None:
             raise ValueError("publisher is required when services.runs_control is true")
-        round_loop = RoundLoop(registry, coordination.work_queue, live.recipe_sources, round_activation)
+        round_loop = RoundLoop(
+            registry,
+            coordination.work_queue,
+            live.recipe_sources,
+            round_activation,
+            isolated=live.rounds_isolated,
+        )
         workers.add(StoreChangesWatcher(registry, coordination.work_queue, store_changes, round_loop))
         deletions = DeletedScenarioCleanup(
             coordination.work_queue,
@@ -206,21 +217,22 @@ def assemble_service_workers(
         # Another process runs control: this one drops what it keeps of each scenario that a delete marked.
         workers.add(DeletedScenarioFollower(coordination.work_queue, registry))
 
+    serving_worker: ServingWorker | None = None
     if services.runs_inference and live.runtime is not None and live.runtime.serves_requests:
-        workers.add(
-            ServingWorker(
-                live,
-                backend_factory,
-                coordination,
-                worker_id=instance_id("inference-startup"),
-                local_artifact_dir=local_artifact_dir,
-            )
+        serving_worker = ServingWorker(
+            live,
+            backend_factory,
+            coordination,
+            worker_id=instance_id("inference-startup"),
+            local_artifact_dir=local_artifact_dir,
         )
+        workers.add(serving_worker)
 
     return AssembledWorkers(
         publisher=publisher,
         sweeper=sweeper,
         round_loop=round_loop,
+        serving_worker=serving_worker,
     )
 
 
@@ -373,4 +385,5 @@ def assemble_dispatcher(
         hold_local_cycles=hold_local_cycles,
         work_retention_seconds=work_retention_seconds,
         scenario_idle_unload_seconds=scenario_idle_unload_seconds,
+        serving_worker=assembled.serving_worker,
     )

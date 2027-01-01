@@ -7,6 +7,7 @@ service sends that body to the engine and records it, so a record holds the valu
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
@@ -15,7 +16,11 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from reef_client.provider_protocol import StreamFold, stream_events
+from tests.support.chat_backend import ChatBackend
+from tests.support.chat_backend import chunk as chat_chunk
 from tests.support.coordination import memory_coordination
+from tests.support.replica import SCENARIO, replica_client
 from tests.support.serving import serve_payload, take_inference_owner
 
 from reef.artifact.artifact import Artifact
@@ -24,7 +29,7 @@ from reef.core.http.wire import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
-from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, ScenarioModel
+from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE
 from reef.inference.api.app import add_inference_routes
 from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
@@ -37,7 +42,6 @@ from reef.protocol.base import JsonValue
 from reef.protocol.records import RequestType
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
-SCENARIO = "reef-sampling"
 COMPLETION = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
 CHUNKS = (
     {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}}]},
@@ -78,23 +82,6 @@ class FixedSamplingHandler(EchoHandler):
         if payload.get("reasoning_effort") not in (None, "low"):
             raise ValueError(f"reasoning_effort {payload['reasoning_effort']!r} is not served")
         return {**payload, "temperature": 0.6}
-
-
-def replica_client(tmp_path: Path, handler: InferenceHandler) -> tuple[TestClient, SQLiteScenarioStorage]:
-    storage = SQLiteScenarioStorage(tmp_path / "records")
-    coordination = memory_coordination()
-    number = coordination.control_lease.acquire("control-1").number
-    coordination.served_models.write(
-        ScenarioModel(SCENARIO, ACTIVE),
-        ServedArtifact("artifact-1", "http://engine.invalid", "engine-model"),
-        control_lease_number=number,
-    )
-    cache, engines = ServedModelsCache(coordination.served_models), FixedEngineClients(handler)
-    rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
-    replica = InferenceReplica(rows, storage, engines)
-    app = web.Application(middlewares=[translate_errors])
-    add_inference_routes(app, replica)
-    return TestClient(TestServer(app)), storage
 
 
 def recorded_requests(storage: SQLiteScenarioStorage) -> list[dict[str, Any]]:
@@ -273,3 +260,76 @@ def test_the_call_gets_the_serving_config_that_request_payload_received(tmp_path
         assert handler.configs == [("request_payload", SERVING_CONFIG), (call, SERVING_CONFIG)]
 
     asyncio.run(run())
+
+
+def resent_by_pi(content: list[dict[str, Any]]) -> dict[str, Any]:
+    """The assistant message that pi 0.84.2 sends back for a reply (``allowEmptySignature`` false)."""
+    blocks = []
+    for block in content:
+        if block["type"] == "thinking" and not (block.get("signature") or "").strip():
+            block = {"type": "text", "text": block["thinking"]}
+        blocks.append(block)
+    return {"role": "assistant", "content": blocks}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True])
+def test_pi_thinking_blocks_round_trip_as_reasoning_not_text(tmp_path: Path, stream: bool) -> None:
+    """Three-turn regression for #3307: thinking blocks carry a non-empty signature so pi keeps them as thinking."""
+    turns = 3
+    engine = ChatBackend()
+
+    async def run() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        body: dict[str, Any] = {
+            "model": "active",
+            "max_tokens": 100,
+            "stream": stream,
+            "messages": [{"role": "user", "content": "q1"}],
+        }
+        client, storage = replica_client(tmp_path, engine)
+        async with client:
+            for turn in range(1, turns + 1):
+                reply = {"role": "assistant", "reasoning_content": f"<secret {turn}>", "content": f"answer {turn}"}
+                engine.choice = {"index": 0, "finish_reason": "stop", "message": reply}
+                deltas = [{"reasoning_content": reply["reasoning_content"]}, {"content": reply["content"]}]
+                engine.frames = [*map(chat_chunk, deltas), chat_chunk({}, "stop"), b"data: [DONE]\n\n"]
+                answer = await client.post("/v1/messages", json=body, headers={"x-reef-scenario": SCENARIO})
+                raw = await answer.read()
+                assert answer.status == 200, raw
+                if stream:
+                    fold = StreamFold()
+                    for event in stream_events([raw]):
+                        fold.add(event)
+                    assert fold.response is not None
+                    content = fold.response["content"]
+                else:
+                    content = json.loads(raw)["content"]
+                thinking = [block for block in content if block["type"] == "thinking"]
+                assert len(thinking) == 1 and (thinking[0].get("signature") or "").strip()
+                body = copy.deepcopy(body)
+                body["messages"] += [resent_by_pi(content), {"role": "user", "content": f"q{turn + 1}"}]
+        store = storage.open(SCENARIO)
+        try:
+            records = [item for item in store.records.replay(SCENARIO) if item.request_type is RequestType.INFERENCE]
+        finally:
+            store.close()
+        return content, engine.bodies[-1]["messages"], trained_turns(make_trajectory(records).trajectory)[0]
+
+    content, served, trained = asyncio.run(run())
+    assert content[0]["type"] == "thinking" and (content[0].get("signature") or "").strip()
+    assert not any("<secret" in (message.get("content") or "") for message in served)
+    assert [(m["role"], m["content"], m.get("reasoning_content")) for m in served] == [
+        ("user", "q1", None),
+        ("assistant", "answer 1", "<secret 1>"),
+        ("user", "q2", None),
+        ("assistant", "answer 2", "<secret 2>"),
+        ("user", "q3", None),
+    ]
+    assert [(m["role"], m["content"], m.get("reasoning_content")) for m in trained] == [
+        ("user", "q1", None),
+        ("assistant", "answer 1", "<secret 1>"),
+        ("user", "q2", None),
+        ("assistant", "answer 2", "<secret 2>"),
+        ("user", "q3", None),
+        ("assistant", "answer 3", "<secret 3>"),
+    ]

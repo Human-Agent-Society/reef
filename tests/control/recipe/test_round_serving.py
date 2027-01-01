@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.polling import became_true
 from tests.support.recipe_sources import tar_gz
 from tests.support.records import inference
@@ -18,6 +22,7 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 from reef.artifact.backend import DefaultStart
 from reef.control.evaluations.results import EvaluationResults
 from reef.control.operations import recipe_actions, recipe_sets
+from reef.control.operations.recipe_rounds import stop_recipe_run
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
@@ -284,6 +289,44 @@ def test_a_decision_that_runs_again_undoes_no_activation_and_says_whether_its_ch
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("ending", ["stop", "deadline"])
+@pytest.mark.parametrize("stop", ["before-the-activation", "after-the-activation"])
+def test_a_run_that_ends_during_a_decision_says_whether_its_choice_went_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str, ending: str
+) -> None:
+    run = RoundRun(tmp_path, WITH_TESTS)
+    try:
+        choice = run.trained("choice")
+        run.propose(choice)
+        stop_control(monkeypatch, stop)
+        with pytest.raises(ReefError, match="control stopped"):
+            run.end_trial(RoundCheckResult(choice, "better"))
+        if ending == "stop":
+            stop_recipe_run(run.dispatcher.lifecycle.access, "s", run.run.run_id)
+        else:
+            with run.dispatcher.lifecycle.registry.lock_for("s"):
+                scenario_recipe_runs(run.current).write(replace(run.run, deadline=time.time() - 1))
+            run.step()
+        ended = scenario_recipe_runs(run.current).read(run.run.run_id)
+        assert ended.state != "running" and ended.ended_commit == run.current.commit_number
+        # An activation after the end of the run is no result of the run.
+        run.dispatcher.serving.activate("s", run.root)
+        run.dispatcher.serving.activate("s", choice)
+        run.step()
+        summary, record = run.summary(), run.record()
+        assert record.stage == "decided" and run.active() == choice
+        if stop == "after-the-activation":
+            assert (summary.outcome, summary.served_artifact) == ("served", choice)
+            assert summary.reason == f"{ended.reason} (the round's choice {choice} went live before)"
+            assert record.attempts[-1].error is None
+        else:
+            assert (summary.outcome, summary.served_artifact, summary.reason) == ("failed", None, ended.reason)
+            assert record.attempts[-1].error == ended.reason
+    finally:
+        run.close()
+
+
+@pytest.mark.integration
 def test_a_choice_that_a_person_activated_first_stays_served_after_the_person_goes_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -424,3 +467,27 @@ def test_the_first_commit_that_bound_an_artifact_made_it() -> None:
         "unknown": None,
     }
     assert [each for each in made if catalog.isolated_artifact(each)] == ["w1", "w3"]
+
+
+# Fixes: f28261168, 69fb31699
+@pytest.mark.integration
+@settings(max_examples=6, deadline=None)
+@given(st.sampled_from(("before_proposal", "after_proposal", "unchanged")), st.booleans())
+def test_a_training_choice_is_decided_against_the_active_artifact_at_decision_time(when, accepted):
+    with TemporaryDirectory() as directory:
+        run = RoundRun(Path(directory), WITH_TESTS)
+        try:
+            candidate = run.trained("candidate")
+            other = run.trained("other")
+            assert run.active() == run.root
+            if when == "before_proposal":
+                run.dispatcher.serving.activate("s", other)
+            run.propose(candidate)
+            if when == "after_proposal":
+                run.dispatcher.serving.activate("s", other)
+            assert run.active() == (run.root if when == "unchanged" else other)
+            run.end_trial(RoundCheckResult(candidate if accepted else None, "tests ended"))
+            expected = other if when != "unchanged" else candidate if accepted else run.root
+            assert run.active() == expected
+        finally:
+            run.close()

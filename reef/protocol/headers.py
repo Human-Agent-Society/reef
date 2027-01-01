@@ -21,7 +21,7 @@ TAG_HEADER_PREFIX = "x-reef-tag-"
 #: the record as ``metadata.parent``; the store links the call to that call when the content continues it.
 PARENT_HEADER = "x-reef-parent"
 
-#: A client's identifier of a conversation, which keeps the conversation on one artifact of a traffic split.
+#: The conversation key for traffic routing and trajectory matching.
 SESSION_KEY_HEADER = "x-reef-session-key"
 #: The header that carries the ID of the request's record.
 RECORD_HEADER = "x-reef-agent-record-id"

@@ -15,7 +15,7 @@ import pytest
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.config import build_executor
-from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession, ensure_template
+from reef.execution.sandbox.e2b.executor import DELETE_TIMEOUT_S, E2BExecutor, E2BSession, ensure_template
 from reef.execution.sandbox.process import (
     ProgramLaunchError,
     SandboxCapacityError,
@@ -187,6 +187,8 @@ def test_cleanup_failure_is_reported_and_can_be_retried():
     session.close()
     session.close()
     assert sandbox.kill.call_count == 2 and session.closed
+    # A provider that does not answer holds the end of a run for a limited time.
+    assert sandbox.kill.call_args.kwargs == {"request_timeout": DELETE_TIMEOUT_S}
 
 
 def test_session_preserves_script_command_and_deployment_environment(tmp_path, monkeypatch):
@@ -376,8 +378,8 @@ class Pump:
     running: set[int]
     scopes: set[ProcessScope | None]
 
-    def __init__(self, url, secret, port, *, tunnel_headers):
-        self.port = port
+    def __init__(self, url, secret, destination, *, tunnel_headers):
+        self.port = destination.port
 
     def start(self):
         self.started.wait(timeout=10)
@@ -768,3 +770,32 @@ def test_open_raises_create_error_when_timeout_is_followed_by_server_error_and_n
     assert raised.value.__cause__.__cause__ is server_error
     assert e2b_sdk.clock.sleeps == [1.0]
     assert len(fake.create_calls) == 2 and len(fake.list_queries) == 1
+
+
+def test_open_propagates_budget_above_one_hour_to_relay_and_pump(monkeypatch, e2b_sdk):
+    seen: list[float | None] = []
+
+    class AnswerPump:
+        def __init__(self, url, secret, destination, *, tunnel_headers, answer_seconds=None):
+            seen.append(answer_seconds)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr("reef.execution.sandbox.remote.TunnelPump", AnswerPump)
+    sandbox = Mock(traffic_access_token=None)
+    fake = fake_sandbox_class([sandbox])
+    monkeypatch.setattr(e2b_sdk.module, "Sandbox", fake)
+    session = E2BExecutor(api_key="test-key", template="custom", forward_ports=(9000,), timeout_s=7200.0).open()
+    try:
+        assert seen == [7200.0]
+        relay_commands = [
+            call.args[0] for call in sandbox.commands.run.call_args_list if "reef-relay.py --port" in call.args[0]
+        ]
+        assert len(relay_commands) == 1
+        assert "--answer-seconds 7200.0" in relay_commands[0]
+    finally:
+        session.close()

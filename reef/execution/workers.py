@@ -20,9 +20,9 @@ from dataclasses import dataclass, field
 from reef.core.closing import CloseErrors
 from reef.core.errors import ConfigError, InternalError
 from reef.core.plugins import PluginConfigError
-from reef.core.work.queue import RUN_SCOPE, WorkItem
+from reef.core.work.queue import TAKE_RESERVED_METADATA, WorkItem
 from reef.execution.work_logs import capture_log
-from reef.protocol.base import JsonValue
+from reef.protocol.base import JsonValue, failure_text
 from reef.storage.coordination.work_leases import LeasePool
 from reef.storage.coordination.work_queue import FairGroup, WorkLeaseLostError, WorkMaintenance, WorkQueue
 
@@ -316,8 +316,8 @@ class ItemAttemptFailedError(InternalError):
     as any other error of ``run_item``. ``error`` is not an ``ItemAttemptFailedError``, nor an error that ends the
     attempt without a failure (``WorkerStoppedError``, ``ItemHandedBackError``, ``ItemDeferredError`` and
     ``WorkLeaseLostError``): the constructor raises ``TypeError`` for those. The message is the message of ``error``.
-    ``metadata`` holds JSON values by key, without RUN_SCOPE, which the queue reserves for take: the constructor
-    raises ``ValueError`` for it.
+    ``metadata`` holds JSON values by key, without ``TAKE_RESERVED_METADATA``, which the queue reserves for take: the
+    constructor raises ``ValueError`` for them.
 
     Purpose: a worker raises it in ``run_item`` to record why the attempt failed, and ``QueueWorker`` reads it."""
 
@@ -327,8 +327,9 @@ class ItemAttemptFailedError(InternalError):
             (ItemAttemptFailedError, WorkerStoppedError, ItemHandedBackError, ItemDeferredError, WorkLeaseLostError),
         ):
             raise TypeError(f"{type(error).__name__} does not fail the attempt")
-        if RUN_SCOPE in metadata:
-            raise ValueError(f"{RUN_SCOPE} is reserved for queue assignments")
+        for reserved in TAKE_RESERVED_METADATA:
+            if reserved in metadata:
+                raise ValueError(f"{reserved} is reserved for queue assignments")
         super().__init__(str(error))
         self.error = error
         self.metadata = dict(metadata)
@@ -456,6 +457,16 @@ class QueueWorker(ServiceWorker):
     def finish_item(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
         """Commit the result. A worker can include its output writes in this transaction."""
         self.queue.finish(self.queue_name, item.id, self.worker_id, dict(result), claim=item)
+
+    def take_next(self) -> WorkItem | None:
+        """Take the next eligible item from ``queue``; subclasses may override selection order."""
+        return self.queue.take(
+            self.queue_name,
+            self.worker_id,
+            list(self.kinds),
+            run_scope=self.run_scope,
+            fair_group=self.fair_group,
+        )
 
     def start(self) -> None:
         if self.thread is not None:
@@ -597,18 +608,12 @@ class QueueWorker(ServiceWorker):
                     with schedule.lock:
                         schedule.next_at = 0.0
                     raise
-            item = self.queue.take(
-                self.queue_name,
-                self.worker_id,
-                list(self.kinds),
-                run_scope=self.run_scope,
-                fair_group=self.fair_group,
-            )
+            item = self.take_next()
             if item is not None:
                 self.last_lease_at = time.monotonic()
             if item is not None and self.stopped.is_set():
                 # The stop began during the take: the item has not started, so another worker runs it at once.
-                self.queue.give_back(self.queue_name, item.id, self.worker_id, claim=item)
+                self.give_back_stopped(item)
                 item = None
         except BaseException:
             self.free_slots.release()
@@ -658,20 +663,11 @@ class QueueWorker(ServiceWorker):
             logger.warning("worker %s lost %s", self.worker_id, item.id)
             return
         except WorkerStoppedError:
-            try:
-                self.queue.give_back(self.queue_name, item.id, self.worker_id, claim=item)
-            except WorkLeaseLostError:
-                logger.warning("worker %s lost %s", self.worker_id, item.id)
+            self.give_back_stopped(item)
             return
         except ItemHandedBackError as exc:
             reason = str(exc).strip() or "the worker handed the attempt back"
-            logger.info("worker %s hands %s back: %s", self.worker_id, item.id, reason)
-            try:
-                self.queue.give_back(
-                    self.queue_name, item.id, self.worker_id, error=reason, claim=item, metadata=exc.metadata
-                )
-            except WorkLeaseLostError:
-                logger.warning("worker %s lost %s", self.worker_id, item.id)
+            self.give_back_handed_back(item, reason, exc.metadata)
             return
         except ItemAttemptFailedError as exc:
             self.fail_attempt(item, exc.error, exc.metadata)
@@ -683,6 +679,23 @@ class QueueWorker(ServiceWorker):
             self.fail_attempt(item, exc, {})
             return
         self.item_finished(item, result)
+
+    def give_back_stopped(self, item: WorkItem) -> None:
+        """Give ``item`` back to the queue because this worker is stopping."""
+        try:
+            self.queue.give_back(self.queue_name, item.id, self.worker_id, claim=item)
+        except WorkLeaseLostError:
+            logger.warning("worker %s lost %s", self.worker_id, item.id)
+
+    def give_back_handed_back(self, item: WorkItem, reason: str, metadata: Mapping[str, JsonValue]) -> None:
+        """Give ``item`` back to the queue with ``reason`` and ``metadata`` while this worker keeps running.
+        ``failure_text`` cleans ``reason`` first so log and queue match."""
+        reason = failure_text(reason, default="the worker handed the attempt back")
+        logger.info("worker %s hands %s back: %s", self.worker_id, item.id, reason)
+        try:
+            self.queue.give_back(self.queue_name, item.id, self.worker_id, error=reason, claim=item, metadata=metadata)
+        except WorkLeaseLostError:
+            logger.warning("worker %s lost %s", self.worker_id, item.id)
 
     def fail_attempt(self, item: WorkItem, error: Exception, metadata: Mapping[str, JsonValue]) -> None:
         """Fail the attempt of ``item`` that ``run_item`` ended with ``error``, and set ``metadata`` in the same
@@ -702,25 +715,27 @@ class QueueWorker(ServiceWorker):
     def defer(self, item: WorkItem, reason: str) -> None:
         """Give ``item`` back with ``reason``, to wait as ``ItemDeferredError`` says. ``item`` is the item as this
         attempt took it, so its deferral count is the stored one: only this attempt can change it while it holds
-        the item. The queue refuses an error text with surrounding spaces or none, and an exception's message can
-        have them (a sandbox service's answer ends with a newline), so the worker strips ``reason`` first, as
-        ``fail`` does: else the give-back raises, and the item stays held until its lease expires and uses an
-        attempt."""
-        reason = reason.strip() or "waiting for capacity"
-        delay_seconds = self.deferral_seconds(item)
-        logger.info("worker %s gives %s back for %.0f s: %s", self.worker_id, item.id, delay_seconds, reason)
+        the item. ``failure_text`` cleans ``reason`` first so log and queue match."""
+        reason = failure_text(reason, default="waiting for capacity")
+        now = self.queue.current_time()
+        available_at = self.deferral_time(item, now)
+        logger.info("worker %s gives %s back for %.0f s: %s", self.worker_id, item.id, available_at - now, reason)
         try:
             self.queue.give_back(
                 self.queue_name,
                 item.id,
                 self.worker_id,
-                available_at=self.queue.current_time() + delay_seconds,
+                available_at=available_at,
                 error=reason,
                 deferred=True,
                 claim=item,
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
+
+    def deferral_time(self, item: WorkItem, now: float) -> float:
+        """When to retry, using one queue clock reading for both the backoff and any deadline."""
+        return now + self.deferral_seconds(item)
 
     def deferral_seconds(self, item: WorkItem) -> float:
         """The wait of ``item`` after a refusal for want of capacity: ``first_deferral_seconds``, doubled for each
@@ -740,10 +755,9 @@ class QueueWorker(ServiceWorker):
         self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
     ) -> None:
         """Fail ``item`` with ``error`` and set ``metadata`` in the same change (``WorkQueue.fail``), and log a
-        warning when it failed for good; nothing happens when another worker holds it now. The queue refuses an
-        error text with surrounding spaces or none, and an exception's message can have them, so the worker strips
-        ``error`` first."""
-        error = error.strip() or "the work item failed"
+        warning when it failed for good; nothing happens when another worker holds it now. ``failure_text`` cleans
+        ``error`` first so log and queue match."""
+        error = failure_text(error, default="the work item failed")
         delay = self.retry_delay(item) if retryable else 0.0
         available_at = self.queue.current_time() + delay if delay > 0 else None
         try:

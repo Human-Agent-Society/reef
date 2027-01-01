@@ -75,14 +75,18 @@ from reef.train.slime_backend.reef_adapters import startup
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor, check_step_counts, rank_step_counts
 from reef.train.slime_backend.reef_adapters.preflight import PYTORCH_ALLOCATOR_ENVS, SLIME_EXPANDABLE_SEGMENTS_ENV
+from reef.train.slime_backend.reef_adapters.slime_arguments import (
+    configure_reef_loss_args as configure_reef_loss_args_real,
+)
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
     RetentionSettings,
     _allocated_bytes,
     checkpoint_record_path,
     retention_options,
+    write_hf_export_marker,
 )
-from reef.train.slime_backend.rollout_group import SERVING_FILE
+from reef.train.slime_backend.rollout_group import SERVING_FILE, serving_config_digest, serving_session_args
 from reef.train.slime_backend.runner import SlimeJobRunner, start_slime_runner
 from reef.train.slime_backend.settings import SlimeSettings
 
@@ -243,6 +247,49 @@ def test_a_job_trains_one_rollout_and_saves_it_as_the_start_of_the_next_job(tmp_
     # The objective's state continues from the start the job named.
     assert SlimeStart.read(Path(second.checkpoints[0].path)).algorithm_state == {"steps": 2}
     assert [rollout_id for rollout_id, _ in stack.group.train_calls] == [0, 1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("interval", [1, 2, 4, 7, 20])
+def test_checkpoint_slices_do_not_copy_the_trained_prefix(tmp_path, stacks, monkeypatch, interval) -> None:
+    class StepSizes(list):
+        copied = 0
+
+        def __getitem__(self, index):
+            result = super().__getitem__(index)
+            if isinstance(index, slice):
+                self.copied += len(result)
+            return result
+
+    sizes = StepSizes()
+    prepare = slime_runner.prepare_slime_job
+
+    def track_sizes(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        sizes.extend(prepared.payload["external_step_sizes"])
+        return replace(prepared, payload={**prepared.payload, "external_step_sizes": sizes})
+
+    monkeypatch.setattr(slime_runner, "prepare_slime_job", track_sizes)
+    stack = stacks(tmp_path, global_batch_size=2)
+    stack.component.submit(
+        TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(batch_for(0, rewards=(1.0,) * 5)),
+            {**parameters("sft"), "save_interval": interval, "scheduling": {"epochs": 3}},
+            scenario="s",
+        )
+    )
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    expected = [2, 2, 1] * 3
+    assert sizes == expected
+    assert [call["external_step_sizes"] for call in stack.processor.calls] == [
+        expected[i : i + interval] for i in range(0, len(expected), interval)
+    ]
+    # Allow one copy of the plan and one of each emitted step, regardless of the number of saves.
+    assert sizes.copied <= 2 * len(sizes)
 
 
 @pytest.mark.unit
@@ -455,6 +502,30 @@ def test_each_rollout_of_a_job_records_the_schedule_progress_up_to_it(tmp_path, 
 
     progress = [SlimeStart.read(Path(checkpoint.path)).schedule_state for checkpoint in status.checkpoints]
     assert progress == [LearningRateScheduleState(WARMUP, 1), LearningRateScheduleState(WARMUP, 2)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("saved", [False, True])
+def test_a_finite_reward_mean_survives_an_interrupted_sft_save(tmp_path, stacks, saved) -> None:
+    jobs = tmp_path / "reef-jobs" / "job-0"
+    write_json(
+        jobs / "job.json",
+        {
+            "scenario": "s",
+            "start": str(tmp_path / "reef-starts" / "base"),
+            "data": submitted_data(batch_for(0, rewards=(1e308, 1e308))),
+            "parameters": parameters("sft"),
+        },
+    )
+    write_json(jobs / ROLLOUT_FILE, {"rollout_id": 0, "step": 2})
+    if saved:
+        (tmp_path / "hf" / "0").mkdir(parents=True)
+        (tmp_path / "megatron" / "iter_0000000").mkdir(parents=True)
+    stack = stacks(tmp_path, start_rollout_id=int(saved))
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert len(stack.group.train_calls) == int(not saved)
+    assert read_json(stack.storage._record_path(0))["reward"] == 1e308
 
 
 @pytest.mark.unit
@@ -1405,6 +1476,7 @@ def test_checkpoint_storage_records_each_rollout_and_refuses_a_job_it_cannot_hol
 
     assert first.state == "finished"
     stored = json.loads(storage._record_path(0).read_text())
+    assert "publication" not in stored and "publication_result" not in stored
     assert (stored["rollout_id"], stored["job_id"], stored["reward"]) == (0, "job-0", pytest.approx(0.5))
     # The next job's start is protected, so the cap leaves no room for another pair.
     blocked = stack.run("sft", step=1)
@@ -1540,7 +1612,7 @@ def build_calls(tmp_path, monkeypatch):
         calls["groups"] = (FakeTrainGroup(args.save_hf), FakeTrainGroup(None))
         return calls["groups"]
 
-    def storage(received, retention, check_capacity=True):
+    def storage(received, retention, check_capacity=True, jobs_root=None, reconcile=False):
         calls["retention"] = retention
         return checkpoint_storage(tmp_path, critic_root=tmp_path / "megatron-critic")
 
@@ -1678,6 +1750,21 @@ def test_the_step_counts_find_a_later_step_without_a_token_with_loss() -> None:
 
 
 @pytest.mark.unit
+def test_the_runner_accepts_a_full_weight_publisher_and_refuses_it_for_lora(tmp_path, build_calls):
+    def publish(job_id, checkpoint):
+        pytest.fail("no checkpoint during setup")
+
+    runner = start_slime_runner(settings(), *first_job(tmp_path), publish_checkpoint=publish)
+    try:
+        assert runner.publish_checkpoint is publish
+    finally:
+        runner.close()
+    build_calls["args"].megatron_lora_rank = 8
+    with pytest.raises(ValueError, match="requires full weights"):
+        start_slime_runner(settings(), *first_job(tmp_path), publish_checkpoint=publish)
+
+
+@pytest.mark.unit
 def test_the_component_starts_its_workers_on_the_training_gpus_without_rollout_engines(tmp_path, build_calls) -> None:
     component = start_slime_runner(settings(), *first_job(tmp_path))
     try:
@@ -1716,7 +1803,7 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
         placements = {"actor": "session-bundles", "critic": None, "rollout": "session-bundles"}
 
         @classmethod
-        def start(cls, args, lease):
+        def start(cls, args, lease, *, serving_file=None):
             events.append(f"rollout-start:{lease}")
             return cls()
 
@@ -1771,6 +1858,7 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
     monkeypatch.setattr(slime_runner, "serving_exists", lambda session: session in running)
     monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: disposed.append(session))
     monkeypatch.setattr(slime_runner, "retire_lease", lambda lease, processes: retired.append(lease))
+    monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: "digest-fixed")
     math, code = SimpleNamespace(save="/roots/math/megatron"), SimpleNamespace(save="/roots/code/megatron")
     lease = slime_runner.serving_record(math, tmp_path)
     running.add("rollout:/roots/math/megatron")
@@ -1779,7 +1867,11 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
     # Another scenario's job disposes the running session first: one session holds the rollout GPUs at a time.
     other = slime_runner.serving_record(code, tmp_path)
     assert other != lease and (disposed, retired) == (["rollout:/roots/math/megatron"], [lease])
-    assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:/roots/code/megatron", "lease": other}
+    assert read_json(tmp_path / SERVING_FILE) == {
+        "session": "rollout:/roots/code/megatron",
+        "lease": other,
+        "config_digest": "digest-fixed",
+    }
 
 
 @pytest.mark.unit
@@ -1787,7 +1879,7 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
 def test_a_new_session_waits_for_the_processes_of_a_recorded_one_whose_owner_ended(
     tmp_path, monkeypatch, recorded
 ) -> None:
-    record = {"session": recorded, "lease": "0" * 32}
+    record = {"session": recorded, "lease": "0" * 32, "config_digest": "digest-fixed"}
     write_json(tmp_path / SERVING_FILE, record)
     retired: list[str] = []
 
@@ -1802,12 +1894,17 @@ def test_a_new_session_waits_for_the_processes_of_a_recorded_one_whose_owner_end
     monkeypatch.setattr(slime_runner, "serving_exists", lambda session: False)
     monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: None)
     monkeypatch.setattr(slime_runner, "retire_lease", retire)
+    monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: "digest-fixed")
     with pytest.raises(TimeoutError):
         slime_runner.serving_record(SimpleNamespace(), tmp_path)
     assert read_json(tmp_path / SERVING_FILE) == record
     lease = slime_runner.serving_record(SimpleNamespace(), tmp_path)
     assert lease != record["lease"] and retired == [record["lease"]] * 2
-    assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:own", "lease": lease}
+    assert read_json(tmp_path / SERVING_FILE) == {
+        "session": "rollout:own",
+        "lease": lease,
+        "config_digest": "digest-fixed",
+    }
 
 
 @pytest.mark.unit
@@ -2315,6 +2412,37 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
 
 
 @pytest.mark.unit
+def test_bridge_keeps_the_actor_when_slime_recognizes_its_hf_weights(tmp_path: Path) -> None:
+    actor = tmp_path / "actor"
+    actor.mkdir()
+    (actor / "config.json").write_text('{"model_type": "qwen3"}')
+    reference = str(tmp_path / "reference")
+    args = SimpleNamespace(
+        megatron_to_hf_mode="bridge", load=str(actor), ref_load=reference, hf_checkpoint=str(actor), start_rollout_id=0
+    )
+    startup.use_megatron_bridge_first_start_load(args)
+    assert (args.load, args.ref_load, args.start_rollout_id) == (str(actor), reference, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["bridge", "raw"])
+def test_reject_a_reference_substituted_for_an_explicit_actor_before_workers_start(tmp_path, build_calls, mode):
+    job, directory = first_job(tmp_path)
+    actor = tmp_path / "actor"
+    actor.mkdir()
+    (actor / "config.json").write_text('{"model_type": "unsupported"}')
+    args = build_calls["args"]
+    args.megatron_to_hf_mode = mode
+    args.hf_checkpoint = str(actor)
+    args.load = args.ref_load = str(tmp_path / "reference")
+    with pytest.raises(ValueError, match="explicit actor"):
+        start_slime_runner(
+            settings(f"--load={actor}", f"--hf-checkpoint={actor}", f"--ref-load={args.ref_load}"), job, directory
+        )
+    assert "start" not in build_calls["events"]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("resumable", "ref_load", "expected_load", "expected_rollout_id"),
     [
@@ -2402,6 +2530,92 @@ def test_a_job_loads_the_checkpoint_it_continues_and_its_optimizer_state_as_it_c
     assert (args.load, args.ckpt_step, args.no_load_optim) == (str(tmp_path / "megatron"), 23, not is_loaded)
     # A restart of Adam is never silent.
     assert [entry.levelno for entry in caplog.records] == ([] if is_loaded else [logging.WARNING])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("record", "load_optimizer_state", "use_checkpoint_scheduler", "disabled", "expected_auto", "expected_override"),
+    [
+        ({"has_optimizer_state": True}, None, False, False, True, True),
+        ({"has_optimizer_state": True}, True, False, False, True, True),
+        ({"has_optimizer_state": True}, None, True, False, True, False),
+        ({"has_optimizer_state": True}, None, False, True, False, False),
+        ({"has_optimizer_state": True}, False, False, False, False, False),
+        ({"has_optimizer_state": False}, None, False, False, False, False),
+    ],
+)
+def test_load_start_checkpoint_defers_scheduler_override_until_role_resolution(
+    tmp_path: Path,
+    record: dict[str, bool],
+    load_optimizer_state: bool | None,
+    use_checkpoint_scheduler: bool,
+    disabled: bool,
+    expected_auto: bool,
+    expected_override: bool,
+) -> None:
+    from reef.train.slime_backend.reef_adapters.train_groups import resolve_default_scheduler_override
+
+    saved_rollout(tmp_path, 5, record)
+    args = start_args(
+        tmp_path,
+        override_opt_param_scheduler=False,
+        use_checkpoint_opt_param_scheduler=use_checkpoint_scheduler,
+        reef_override_opt_param_scheduler_disabled=disabled,
+    )
+    startup.load_start_checkpoint(args, 5, load_optimizer_state)
+    assert args.override_opt_param_scheduler is False
+    assert args.reef_auto_override_opt_param_scheduler is expected_auto
+    resolved = resolve_default_scheduler_override(args, base_args=args)
+    assert resolved.override_opt_param_scheduler is expected_override
+    if expected_override:
+        assert args.override_opt_param_scheduler is False
+
+    first = start_args(tmp_path / "empty", load="/models/test", override_opt_param_scheduler=False)
+    startup.load_start_checkpoint(first, None, None)
+    assert first.override_opt_param_scheduler is False
+    assert not getattr(first, "reef_auto_override_opt_param_scheduler", False)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("options", "expected_disabled", "expected_use_checkpoint", "expected_override"),
+    [
+        ({}, False, False, True),
+        ({"override-opt-param-scheduler": False}, True, False, False),
+        ({"use-checkpoint-opt-param-scheduler": True}, False, True, False),
+    ],
+)
+def test_job_options_control_scheduler_override_opt_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, object],
+    expected_disabled: bool,
+    expected_use_checkpoint: bool,
+    expected_override: bool,
+) -> None:
+    from reef.train.slime_backend.reef_adapters.train_groups import resolve_default_scheduler_override
+
+    def fake_prepare(arguments: list[str], *, execution: object) -> tuple[SimpleNamespace, object]:
+        parsed = start_args(
+            tmp_path,
+            override_opt_param_scheduler="--override-opt-param-scheduler" in arguments,
+            use_checkpoint_opt_param_scheduler="--use-checkpoint-opt-param-scheduler" in arguments,
+            reef_auto_override_opt_param_scheduler=False,
+            reef_override_opt_param_scheduler_disabled=False,
+        )
+        return parsed, None
+
+    monkeypatch.setattr(argument_module, "prepare_slime_arguments", fake_prepare)
+    monkeypatch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
+    saved_rollout(tmp_path, 5, {"has_optimizer_state": True})
+    parameters = SlimeJobParameters.from_parameters({"objective": REWARD_OBJECTIVE, "options": options})
+    args, _, _ = argument_module.job_slime_arguments(settings(), resolve_loss_family(REWARD_OBJECTIVE), parameters)
+    assert args.reef_override_opt_param_scheduler_disabled is expected_disabled
+    assert args.use_checkpoint_opt_param_scheduler is expected_use_checkpoint
+    startup.load_start_checkpoint(args, 5, None)
+    resolved = resolve_default_scheduler_override(args, base_args=args)
+    assert resolved.override_opt_param_scheduler is expected_override
+    assert not (resolved.override_opt_param_scheduler and resolved.use_checkpoint_opt_param_scheduler)
 
 
 @pytest.mark.unit
@@ -2529,3 +2743,1175 @@ def test_sao_options_are_stripped_from_slimes_arguments_and_projected_onto_args(
     defaults = SimpleNamespace()
     spec.apply_driver_options(defaults, None)
     assert (defaults.sao_length_adaptive_lambda, defaults.sao_lambda_alpha) == (False, 1.5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("updates", [0, 1, 2])
+def test_recover_confirmed_updates_when_the_native_save_precedes_its_record(tmp_path, stacks, monkeypatch, updates):
+    stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": updates}])
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        parameters("sft", WARMUP),
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("stop after native save")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.storage, "complete", interrupt)
+        with pytest.raises(RuntimeError, match="stop after native save"):
+            stack.component.run(job, directory)
+    assert stack.group.saved == [(0, True)]
+    stack.component.close()
+
+    restarted = stacks(tmp_path, start_rollout_id=1)
+    plan = restarted.storage.validate_capacity()
+    assert not plan["blocked"], plan["reasons"]
+    metrics = restarted.component.run(job, directory)
+    assert metrics["resumed"] == 1
+    assert restarted.group.train_calls == []
+    (checkpoint,) = restarted.component.saved(directory)
+    assert SlimeStart.read(Path(checkpoint.path)).schedule_state == LearningRateScheduleState(WARMUP, updates)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("offset", [0, 1, 2, 3])
+def test_trajectory_input_offset_keeps_the_original_horizon(tmp_path, stacks, offset):
+    stack = stacks(tmp_path)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "resume_step": offset, "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    if offset > 2:
+        with pytest.raises(ValueError, match="exceeds"):
+            stack.component.run(job, directory)
+        assert not stack.group.train_calls
+        return
+    metrics = stack.component.run(job, directory)
+    assert metrics["trained_steps"] == 2
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == list(range(offset + 1, 3))
+    assert [call["producing_artifact_ids"] for call in stack.processor.calls] == [
+        [f"artifact-{i}"] for i in range(offset, 2)
+    ]
+    assert len(stack.group.saved) == 2 - offset
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("invalid", [True, False, -1, 1.0, "1", None])
+def test_input_offset_requires_a_nonnegative_integer(tmp_path, stacks, invalid):
+    with pytest.raises(ValueError, match="resume_step"):
+        stacks(tmp_path).component.job_parameters({"objective": "sft", "resume_step": invalid})
+
+
+@pytest.mark.unit
+def test_offset_inside_an_interval_keeps_checkpoint_steps_separate_from_native_ids(tmp_path, stacks):
+    stack = stacks(tmp_path, start_rollout_id=7)
+    SlimeStart(6, None, {}, None).write(Path(stack.start))
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.start,
+        job_data_ref(batch_for(0, rewards=(1.0,) * 5)),
+        {**parameters("sft"), "resume_step": 1, "save_interval": 3},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    metrics = stack.component.run(job, directory)
+    assert metrics["trained_steps"] == 5
+    assert [item.step for item in stack.component.saved(directory)] == [3, 5]
+    assert [item["producing_artifact_ids"] for item in stack.processor.calls] == [
+        ["artifact-1", "artifact-2"],
+        ["artifact-3", "artifact-4"],
+    ]
+    assert stack.group.saved == [(7, True), (8, True)]
+
+
+@pytest.mark.unit
+def test_startup_samples_do_not_override_a_later_local_save(tmp_path, build_calls):
+    job, directory = first_job(tmp_path)
+    SlimeStart(None, None, {}, None, 49).write(Path(job.start))
+    actor = tmp_path / "actor"
+    actor.mkdir()
+    (actor / "config.json").write_text("{}")
+    args = build_calls["args"]
+    args.load = args.hf_checkpoint = str(actor)
+    args.ref_load = str(tmp_path / "reference")
+    args.megatron_to_hf_mode = "bridge"
+    first = start_slime_runner(settings(), job, directory)
+    try:
+        assert first.args.reef_startup_scheduler_samples == 49
+        assert first.args.load == str(actor)
+    finally:
+        first.close()
+    (tmp_path / "megatron" / "iter_0000007").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "megatron" / "latest_checkpointed_iteration.txt").write_text("7")
+    write_json(directory / ROLLOUT_FILE, {"step": 2, "rollout_id": 7})
+    resumed = start_slime_runner(settings(), job, directory)
+    try:
+        assert resumed.args.ckpt_step == 7
+        assert resumed.args.reef_startup_scheduler_samples is None
+    finally:
+        resumed.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("updates", [None, 0, 1])
+def test_continuing_an_input_plan_cannot_reset_the_recipe_schedule(tmp_path, stacks, updates):
+    stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": 1}])
+    job, directory = first_job(tmp_path)
+    job = replace(job, parameters={**parameters("sft", WARMUP), "resume_step": 1})
+    if updates is None:
+        terminal = replace(job, parameters={**job.parameters, "resume_step": 2})
+        assert stack.component.run(terminal, directory)["trained_steps"] == 2
+        assert not stack.component.saved(directory)
+        with pytest.raises(ValueError, match="original recipe"):
+            stack.component.run(job, directory)
+        assert not stack.group.train_calls
+        return
+    state = LearningRateScheduleState(WARMUP, updates)
+    SlimeStart(None, None, {}, state, updates).write(Path(job.start))
+    stack.component.run(job, directory)
+    assert stack.worker_switch(0)["learning_rate_schedule_state"] == state.to_dict()
+    (saved,) = stack.component.saved(directory)
+    assert saved.step == 2
+    assert saved.metrics["learning_rate"] == pytest.approx(WARMUP.learning_rate(updates))
+    assert SlimeStart.read(Path(saved.path)).schedule_state == state.advanced(1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("skip", [set(), {0, 2}])
+def test_fresh_trajectory_workers_replay_inputs_and_confirmed_schedule(tmp_path, stacks, monkeypatch, skip):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+    from reef.train.slime_backend.single_job import SaveRoot
+
+    data = batch_for(0, rewards=(1.0,) * 49)
+
+    def attempt(name, offset, stop, progress):
+        stack = stacks(tmp_path / name, global_batch_size=16)
+        root = SaveRoot(stack.root, stack.storage.megatron_root)
+        start = root.write_base_start(schedule_progress=progress)
+        samples = SlimeStart.read(start).scheduler_samples or 0
+        train = stack.group.async_train
+        save = stack.group.save_model
+
+        def train_step(*args, **kwargs):
+            nonlocal samples
+            index = offset + len(stack.group.train_calls)
+            applied = int(index not in skip)
+            stack.group.rank_metrics = [{"_reef_optimizer_updates": applied}]
+            [size] = stack.processor.calls[-1]["external_step_sizes"]
+            samples += size * applied
+            return train(*args, **kwargs)
+
+        def checkpoint(rollout_id, force_sync):
+            save_scheduler_progress(root.megatron_root, rollout_id, samples)
+            save(rollout_id, force_sync)
+
+        monkeypatch.setattr(stack.group, "async_train", train_step)
+        monkeypatch.setattr(stack.group, "save_model", checkpoint)
+        monkeypatch.setattr(stack.component, "stopping", lambda directory: offset + len(stack.group.saved) == stop)
+        options = {
+            **parameters("sft", WARMUP),
+            "save_interval": 1,
+            "resume_step": offset,
+            "scheduling": {"remainder": "partial"},
+        }
+        job = TrainingJob("job", "slime", str(start), job_data_ref(data), options, scenario="s")
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        assert stack.component.run(job, directory)["trained_steps"] == stop
+        trace = []
+        for call, item in zip(stack.processor.calls, stack.component.saved(directory), strict=True):
+            rollout_id = SlimeStart.read(Path(item.path)).rollout_id
+            progress = root.schedule_progress(rollout_id)
+            trace.append((item.step, call["producing_artifact_ids"], item.metrics.get("learning_rate"), progress))
+        return trace, progress
+
+    expected, end = attempt("reference", 0, 4, None)
+    assert end["scheduler_samples"] == 49 - 16 * len(skip)
+    assert end["schedule_state"]["completed_steps"] == 4 - len(skip)
+    assert [len(row[1]) for row in expected] == [16, 16, 16, 1]
+    progress = None
+    actual = []
+    for offset in range(5):
+        trace, progress = attempt(str(offset), offset, min(offset + 1, 4), progress)
+        actual.extend(trace)
+    assert actual == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["bridge", "raw"])
+@pytest.mark.parametrize("samples", [0, 49])
+def test_startup_schedule_refuses_slime_fallback_to_the_reference(tmp_path, build_calls, mode, samples):
+    job, directory = first_job(tmp_path)
+    SlimeStart(None, None, {}, None, samples).write(Path(job.start))
+    args = build_calls["args"]
+    args.megatron_to_hf_mode = mode
+    args.load = args.ref_load = str(tmp_path / "reference")
+    args.hf_checkpoint = str(tmp_path / "actor")
+    Path(args.load).mkdir()
+    (Path(args.load) / "config.json").write_text("{}")
+    with pytest.raises(ValueError, match="startup schedule"):
+        start_slime_runner(settings(), job, directory)
+    assert "start" not in build_calls["events"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source", ["missing", "tracker", "iter_0000007"])
+def test_startup_schedule_requires_an_hf_actor(tmp_path, source):
+    actor = tmp_path / source
+    actor.mkdir()
+    if source != "missing":
+        (actor / "config.json").write_text("{}")
+    if source == "tracker":
+        (actor / "latest_checkpointed_iteration.txt").write_text("7")
+    args = start_args(tmp_path, load=str(actor), hf_checkpoint=str(actor))
+    with pytest.raises(ValueError, match="startup schedule"):
+        startup.set_startup_schedule(args, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("second_objective", "second_options", "second_load_optimizer_state", "reuses_serving"),
+    [
+        ("slime_dataset", {"lr": 1e-6}, None, True),
+        ("slime_dataset", {"lr": 5e-7, "clip-grad": 0.5}, None, True),
+        ("slime_dataset", {"lr": 1e-6, "weight-decay": 0.1}, None, True),
+        ("slime_dataset", {"lr": 1e-6}, True, True),
+        ("slime_dataset", {"lr": 1e-6}, False, True),
+        ("sft", {"lr": 1e-6, "disable-compute-advantages-and-returns": True}, None, True),
+        ("slime_dataset", {"lr": 1e-6, "rollout-temperature": 0.9}, None, False),
+        ("slime_dataset", {"lr": 1e-6, "rollout-batch-size": 4}, None, False),
+        ("slime_dataset", {"lr": 1e-6, "rollout-max-response-len": 256}, None, False),
+    ],
+    ids=[
+        "same-parameters",
+        "another-lr-and-clip-grad",
+        "another-weight-decay",
+        "load-optimizer-state-true",
+        "load-optimizer-state-false",
+        "sft-after-slime-dataset",
+        "another-rollout-temperature",
+        "another-rollout-batch-size",
+        "another-rollout-max-response-len",
+    ],
+)
+def test_a_job_with_other_parameters_follows_the_serving_session(
+    tmp_path, build_calls, monkeypatch, second_objective, second_options, second_load_optimizer_state, reuses_serving
+) -> None:
+    pytest.importorskip("ray")
+    pytest.importorskip("slime")
+    from slime.ray import placement_group, rollout, serving
+
+    from reef.train.slime_backend import rollout_group
+    from reef.train.slime_backend.reef_adapters import slime_arguments
+
+    monkeypatch.setattr(slime_arguments, "configure_reef_loss_args", configure_reef_loss_args_real)
+
+    actors: dict[str, Any] = {}
+    serving_created: list[int] = []
+    disposed: list[str] = []
+    train_args: list[SlimeArguments] = []
+    base = build_calls["args"]
+    base.rollout_num_gpus = 2
+    base.use_critic = False
+    base.offload_train = False
+    base.rollout_data_transport = "object-store"
+    base.rollout_external = False
+    base.ci_test = False
+    base.check_weight_update_equal = False
+    base.rollout_health_check_timeout = 1
+    base.sglang_router_ip = "127.0.0.1"
+    base.sglang_router_port = 30000
+    base.rollout_temperature = 0.6
+    base.rollout_batch_size = 2
+    base.over_sampling_batch_size = 2
+    base.rollout_max_response_len = 128
+    base.data_source_path = "slime.data.data_source.RolloutDataSourceWithBuffer"
+    base.rollout_function_path = "slime.rollout.sglang_rollout.generate_rollout"
+    base.global_batch_size = 2
+    base.n_samples_per_prompt = 2
+    base.advantage_estimator = "grpo"
+    base.rewards_normalization = True
+    base.use_score_centering = False
+    base.score_centering = False
+    base.score_centering_top_k = 128
+    base.score_centering_min_tail_mass = 1e-6
+    base.reef_rollout_tensor_dtypes = {}
+    base.reef_external_batch_keys = ()
+    base.reef_rollout_log_skip_keys = ()
+    base.lr = 1e-6
+    base.clip_grad = 1.0
+    base.weight_decay = 0.01
+    base.start_weight_decay = 0.01
+    base.end_weight_decay = 0.01
+    base.loss_type = "policy_loss"
+
+    class LocalActor:
+        def __init__(self, value: Any) -> None:
+            self.value = value
+
+        def __getattr__(self, name: str) -> Any:
+            return SimpleNamespace(remote=getattr(self.value, name))
+
+    class FakeManager:
+        def __init__(self, *args: Any, **options: Any) -> None:
+            pass
+
+        def detach_training(self) -> None:
+            pass
+
+        def dispose(self, timeout: float | None = None) -> None:
+            pass
+
+        def attach_training(self, args: Any, deployment: Any) -> Any:
+            return SimpleNamespace(restore_plan=None, reused=deployment.reused, apply=lambda value: value)
+
+    real_serving = serving.ServingCluster.__ray_metadata__.modified_class
+
+    class TrackedServing(real_serving):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            serving_created.append(1)
+            super().__init__(*args, **kwargs)
+
+    def parse(arguments: list[str]) -> SlimeArguments:
+        parsed = SlimeArguments(**vars(base))
+        parsed.compute_advantages_and_returns = "--disable-compute-advantages-and-returns" not in arguments
+        for flag, _, value in (argument.partition("=") for argument in arguments):
+            if flag in ("--lr", "--clip-grad", "--rollout-temperature"):
+                setattr(parsed, flag[2:].replace("-", "_"), float(value))
+            elif flag == "--weight-decay":
+                # Mirror Megatron's validate_args for the default constant weight-decay schedule.
+                parsed.weight_decay = parsed.start_weight_decay = parsed.end_weight_decay = float(value)
+            elif flag in ("--rollout-batch-size", "--rollout-max-response-len"):
+                setattr(parsed, flag[2:].replace("-", "_"), int(value))
+        if "--rollout-batch-size" in [argument.partition("=")[0] for argument in arguments]:
+            parsed.over_sampling_batch_size = parsed.rollout_batch_size
+        return parsed
+
+    def actor_class(ray_class: Any) -> Any:
+        real = getattr(getattr(ray_class, "__ray_metadata__", None), "modified_class", ray_class)
+
+        def options(name: str | None = None, **_: Any) -> Any:
+            def remote(*args: Any, **kwargs: Any) -> LocalActor:
+                if name is None:
+                    return LocalActor(real(*args, **kwargs))
+                if name not in actors:
+                    actors[name] = LocalActor(real(*args, **kwargs))
+                return actors[name]
+
+            return SimpleNamespace(remote=remote)
+
+        return SimpleNamespace(options=options)
+
+    def get_actor(name: str, namespace: str) -> LocalActor:
+        if name not in actors:
+            raise ValueError(name)
+        return actors[name]
+
+    def kill(actor: LocalActor, no_restart: bool) -> None:
+        for name in [key for key, running in actors.items() if running is actor]:
+            actors.pop(name)
+            disposed.append(name)
+
+    fake_ray = SimpleNamespace(
+        get=lambda value, timeout=None: value,
+        kill=kill,
+        get_actor=get_actor,
+        get_runtime_context=lambda: SimpleNamespace(get_job_id=lambda: "driver"),
+    )
+    for module in (placement_group, serving, rollout_group):
+        monkeypatch.setattr(module, "ray", fake_ray)
+    monkeypatch.setattr(
+        placement_group,
+        "create_placement_groups",
+        lambda args: {role: (None, [0, 1], [0, 1]) for role in ("actor", "critic", "rollout")},
+    )
+    monkeypatch.setattr("slime.backends.sglang_utils.deployment.start_rollout_servers", lambda args, pg: ({}, []))
+    monkeypatch.setattr(serving, "Lock", actor_class(object))
+    monkeypatch.setattr(serving, "ServingCluster", actor_class(TrackedServing))
+    monkeypatch.setattr(rollout, "RolloutManager", actor_class(FakeManager))
+    monkeypatch.setattr(startup, "parse_slime_args", parse)
+    monkeypatch.setattr(slime_runner, "retire_lease", lambda lease, nodes: None)
+
+    def create_groups(args: SlimeArguments, *_: Any, **__: Any) -> tuple[FakeTrainGroup, None]:
+        train_args.append(args)
+        return FakeTrainGroup(args.save_hf), None
+
+    monkeypatch.setattr(slime_runner, "create_train_groups", create_groups)
+    monkeypatch.setattr(
+        slime_runner, "prepare_checkpoint_storage", lambda args, retention, **_: checkpoint_storage(tmp_path)
+    )
+    if second_load_optimizer_state is True:
+        started_jobs = 0
+
+        def continued(job: Any, directory: Path, megatron_root: Path) -> int | None:
+            nonlocal started_jobs
+            started_jobs += 1
+            return None if started_jobs == 1 else 0
+
+        monkeypatch.setattr(slime_runner, "continued_rollout_id", continued)
+        monkeypatch.setattr(startup, "check_start_in_save_root", lambda save, rollout_id, load_opt: bool(load_opt))
+
+    def start_job(objective: str, options: dict[str, object], load_optimizer_state: bool | None = None) -> None:
+        job, directory = first_job(tmp_path, objective=objective)
+        job.parameters["options"] = options
+        if objective == "slime_dataset":
+            job.parameters["dataset"] = {"path": str(tmp_path / "prompts.jsonl")}
+        job.parameters["load_optimizer_state"] = load_optimizer_state
+        start_slime_runner(settings(), job, directory, serving=True).close()
+
+    start_job("slime_dataset", {"lr": 1e-6})
+    start_job(second_objective, second_options, second_load_optimizer_state)
+
+    assert len(serving_created) == (1 if reuses_serving else 2)
+    assert bool(disposed) is (not reuses_serving)
+    # Training workers still receive the full job-specific options.
+    if "lr" in second_options:
+        assert train_args[1].lr == second_options["lr"]
+    if "clip-grad" in second_options:
+        assert train_args[1].clip_grad == second_options["clip-grad"]
+    if "weight-decay" in second_options:
+        assert train_args[1].weight_decay == second_options["weight-decay"]
+        assert train_args[1].start_weight_decay == second_options["weight-decay"]
+        assert train_args[1].end_weight_decay == second_options["weight-decay"]
+    assert train_args[1].loss_family == second_objective.removesuffix("_dataset")
+    if second_load_optimizer_state is not None:
+        assert train_args[1].reef_load_optimizer_state is second_load_optimizer_state
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "stale_extra",
+    [{}, {"needs_dispose": True}],
+    ids=["legacy-record-without-digest", "marked-needs-dispose"],
+)
+def test_serving_record_disposes_legacy_or_interrupted_sessions(tmp_path, monkeypatch, stale_extra) -> None:
+    disposed: list[str] = []
+    retired: list[str] = []
+    args = SimpleNamespace(save="/roots/math/megatron")
+    digest = "digest-fixed"
+    old_record = {"session": "rollout:/roots/math/megatron", "lease": "a" * 32, **stale_extra}
+    if "needs_dispose" in stale_extra:
+        old_record["config_digest"] = digest
+    write_json(tmp_path / SERVING_FILE, old_record)
+    monkeypatch.setattr(slime_runner, "serving_session", lambda value: "rollout:/roots/math/megatron")
+    monkeypatch.setattr(slime_runner, "serving_exists", lambda session: True)
+    monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: disposed.append(session))
+    monkeypatch.setattr(slime_runner, "retire_lease", lambda lease, nodes: retired.append(lease))
+    monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: digest)
+
+    lease = slime_runner.serving_record(args, tmp_path)
+
+    assert lease != old_record["lease"]
+    assert (disposed, retired) == (["rollout:/roots/math/megatron"], [old_record["lease"]])
+    assert read_json(tmp_path / SERVING_FILE) == {
+        "session": "rollout:/roots/math/megatron",
+        "lease": lease,
+        "config_digest": digest,
+    }
+
+
+@pytest.mark.unit
+def test_serving_session_args_keeps_rollout_fields_and_normalizes_non_rollout_source() -> None:
+    args = SlimeArguments(
+        lr=2e-6,
+        clip_grad=0.5,
+        weight_decay=0.01,
+        start_weight_decay=0.01,
+        end_weight_decay=0.01,
+        loss_family="sft",
+        loss_family_ref="reef.train.slime_backend.objectives.sft:SftAlgorithm",
+        loss_type="sft_loss",
+        compute_advantages_and_returns=False,
+        reef_load_optimizer_state=True,
+        custom_rollout_data_keys=("k",),
+        rollout_temperature=0.8,
+        rollout_batch_size=4,
+        data_source_path="slime.data.data_source.RolloutDataSourceWithBuffer",
+    )
+    non_rollout = serving_session_args(args, is_rollout=False)
+    for removed in (
+        "lr",
+        "clip_grad",
+        "weight_decay",
+        "start_weight_decay",
+        "end_weight_decay",
+        "loss_family",
+        "loss_family_ref",
+        "loss_type",
+        "compute_advantages_and_returns",
+        "reef_load_optimizer_state",
+        "custom_rollout_data_keys",
+    ):
+        assert removed not in vars(non_rollout)
+        assert removed in vars(args)
+    assert non_rollout.rollout_temperature == 0.8
+    assert non_rollout.rollout_batch_size == 4
+    assert non_rollout.data_source_path == "reef.train.slime_backend.dataset_source.ReefDatasetSource"
+
+    rollout_args = serving_session_args(args, is_rollout=True)
+    assert rollout_args.data_source_path == "slime.data.data_source.RolloutDataSourceWithBuffer"
+
+
+@pytest.mark.unit
+def test_serving_session_args_ignores_weight_decay_and_megatron_derived_fields() -> None:
+    pytest.importorskip("slime")
+    base_fields: dict[str, Any] = {
+        "weight_decay": 0.01,
+        "start_weight_decay": 0.01,
+        "end_weight_decay": 0.01,
+        "rollout_temperature": 0.8,
+        "rollout_batch_size": 4,
+        "data_source_path": "reef.train.slime_backend.dataset_source.ReefDatasetSource",
+    }
+    first = serving_session_args(SlimeArguments(**base_fields), is_rollout=True)
+    second = serving_session_args(
+        SlimeArguments(
+            **{
+                **base_fields,
+                "weight_decay": 0.1,
+                "start_weight_decay": 0.1,
+                "end_weight_decay": 0.1,
+            }
+        ),
+        is_rollout=True,
+    )
+    for removed in ("weight_decay", "start_weight_decay", "end_weight_decay"):
+        assert removed not in vars(first)
+        assert removed not in vars(second)
+    assert vars(first) == vars(second)
+    assert serving_config_digest(first) == serving_config_digest(second)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "hook_fields",
+    [
+        {"custom_rm_path": "pkg.hooks.reward"},
+        {"eval_custom_rm_path": "pkg.hooks.eval_reward"},
+        {"custom_reward_post_process_path": "pkg.hooks.post_reward"},
+        {"custom_convert_samples_to_train_data_path": "pkg.hooks.convert"},
+        {"custom_generate_function_path": "pkg.hooks.generate"},
+        {"rollout_sample_hook_path": ["pkg.hooks.sample"]},
+        {"rollout_sample_filter_path": "pkg.hooks.sample_filter"},
+        {"rollout_all_samples_process_path": "pkg.hooks.process_all"},
+        {"dynamic_sampling_filter_path": "pkg.hooks.dynamic_filter"},
+        {"buffer_filter_path": "pkg.hooks.buffer_filter"},
+        {"custom_rollout_log_function_path": "pkg.hooks.rollout_log"},
+        {"custom_eval_rollout_log_function_path": "pkg.hooks.eval_rollout_log"},
+        {"data_source_path": "pkg.hooks.CustomDataSource"},
+        {"rollout_function_path": "pkg.hooks.custom_rollout"},
+        {"eval_function_path": "pkg.hooks.custom_eval"},
+        {"eval_datasets": [SimpleNamespace(custom_rm_path="pkg.hooks.ds_rm", custom_generate_function_path=None)]},
+        {"eval_datasets": [{"custom_generate_function_path": "pkg.hooks.ds_gen"}]},
+    ],
+)
+def test_serving_session_args_keeps_full_args_when_rollout_hook_is_configured(hook_fields) -> None:
+    pytest.importorskip("slime")
+    base_fields: dict[str, Any] = {
+        "lr": 2e-6,
+        "gamma": 0.99,
+        "loss_type": "policy_loss",
+        "reef_load_optimizer_state": True,
+        "rollout_temperature": 0.8,
+        "rollout_batch_size": 4,
+        "data_source_path": "slime.data.data_source.RolloutDataSourceWithBuffer",
+        "rollout_function_path": "slime.rollout.sglang_rollout.generate_rollout",
+        **hook_fields,
+    }
+    args = SlimeArguments(**base_fields)
+    changed_args = SlimeArguments(**{**base_fields, "lr": 5e-6, "gamma": 0.95, "loss_type": "custom_loss"})
+
+    serving_args = serving_session_args(args, is_rollout=True)
+    changed_serving_args = serving_session_args(changed_args, is_rollout=True)
+
+    assert serving_args.lr == 2e-6
+    assert serving_args.gamma == 0.99
+    assert serving_args.loss_type == "policy_loss"
+    assert serving_args.reef_load_optimizer_state is True
+    assert serving_config_digest(serving_args) != serving_config_digest(changed_serving_args)
+
+
+@pytest.mark.unit
+def test_serving_session_args_strips_training_args_for_builtin_source_and_rollout_paths() -> None:
+    args = SlimeArguments(
+        lr=2e-6,
+        gamma=0.99,
+        loss_type="policy_loss",
+        rollout_sample_hook_path=[],
+        data_source_path="slime.data.queue_data_source.QueueDataSource",
+        rollout_function_path="slime.rollout.fully_async_rollout.generate_rollout_fully_async",
+        eval_function_path="slime.rollout.sglang_rollout.generate_rollout",
+        eval_datasets=[SimpleNamespace(custom_rm_path=None, custom_generate_function_path=None)],
+    )
+    serving_args = serving_session_args(args, is_rollout=True)
+    for removed in ("lr", "gamma", "loss_type"):
+        assert removed not in vars(serving_args)
+
+
+@pytest.mark.unit
+def test_batch_builder_reward_post_process_hook_reads_training_args(tmp_path, monkeypatch) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("slime")
+    install_slime_parser_stubs()
+    from slime.data.batch_builder import BatchBuilder
+
+    hook_file = tmp_path / "custom_rollout_hook.py"
+    hook_file.write_text(
+        "def post_process(args, samples):\n"
+        "    assert args.loss_type == 'policy_loss'\n"
+        "    assert args.gamma == 0.97\n"
+        "    assert args.lr == 3e-6\n"
+        "    raw = [sample.reward for sample in samples]\n"
+        "    return raw, [reward * args.gamma for reward in raw]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    args = SlimeArguments(
+        lr=3e-6,
+        gamma=0.97,
+        loss_type="policy_loss",
+        rollout_function_path="slime.rollout.sglang_rollout.generate_rollout",
+        data_source_path="reef.train.slime_backend.dataset_source.ReefDatasetSource",
+        custom_reward_post_process_path="custom_rollout_hook.post_process",
+        custom_convert_samples_to_train_data_path=None,
+    )
+    serving_args = serving_session_args(args, is_rollout=True)
+    builder = BatchBuilder(serving_args)
+
+    raw, processed = builder._post_process_rewards([SimpleNamespace(reward=2.0)])
+    assert raw == [2.0]
+    assert processed == [pytest.approx(1.94)]
+
+    # Changing a training field read by the hook changes the session digest so engines restart cleanly.
+    changed = SlimeArguments(**{**vars(args), "gamma": 0.5})
+    assert serving_config_digest(serving_session_args(changed, is_rollout=True)) != serving_config_digest(serving_args)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "stop",
+    [
+        "before_tracker",
+        "during_hf_export",
+        "after_save_before_receipt",
+        "between_actor_and_critic",
+        "after_saved_before_record_rollout",
+    ],
+)
+def test_crash_recovery_across_all_slime_save_points(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+    from reef.train.slime_backend.reef_adapters.training_job.storage import (
+        HF_COMPLETE_MARKER,
+        MEGATRON_TRACKER,
+        checkpoint_has_optimizer_state,
+        pending_scheduler_path,
+    )
+    from reef.train.slime_backend.settings import SlimeSettings
+
+    class PassedPreflightError(Exception):
+        """``SlimeWorkers.start`` passed preflight and intent checks."""
+
+    retention = RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0)
+    settings = SlimeSettings(("--unused",), {"execution": {"training": "ray"}}, "ray://unused", "test")
+    with_critic = stop == "between_actor_and_critic"
+    (tmp_path / "model").mkdir(parents=True)
+    (tmp_path / "model" / "model.safetensors").write_bytes(b"0" * 4096)
+    args = worker_args(
+        tmp_path,
+        no_save_optim=False,
+        megatron_lora_rank=0,
+        use_critic=with_critic,
+        critic_save=str(tmp_path / "megatron-critic") if with_critic else None,
+    )
+    storage = CheckpointStorage(
+        retention,
+        hf_template=args.save_hf,
+        megatron_root=args.save,
+        critic_root=args.critic_save,
+        source_hf=args.hf_checkpoint,
+        measure=_allocated_bytes,
+        disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
+        saves_optimizer=True,
+    )
+    stack = Stack(
+        tmp_path,
+        storage=storage,
+        critic=with_critic,
+        megatron_lora_rank=0,
+        use_critic=with_critic,
+        critic_save=args.critic_save,
+    )
+    try:
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(batch_for(0)),
+            {**parameters("sft"), "load_optimizer_state": True},
+            scenario="s",
+        )
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        actor_save = stack.group.save_model
+        record_saved = storage.record_saved
+        complete = storage.complete
+
+        def stopped_actor_save(rollout_id: int, force_sync: bool = False) -> None:
+            if stop == "before_tracker":
+                iteration = storage.megatron_root / f"iter_{rollout_id:07d}"
+                iteration.mkdir(parents=True)
+                (iteration / "partial").write_text("partial", encoding="utf-8")
+                save_scheduler_progress(storage.megatron_root, rollout_id, 2)
+                hf = Path(args.save_hf.format(rollout_id=rollout_id))
+                hf.mkdir(parents=True)
+                (hf / "partial.safetensors").write_text("partial", encoding="utf-8")
+                raise SystemExit(1)
+            actor_save(rollout_id, force_sync=force_sync)
+            if stop == "during_hf_export":
+                hf = Path(args.save_hf.format(rollout_id=rollout_id))
+                (hf / "model.safetensors").unlink()
+                (hf / HF_COMPLETE_MARKER).unlink()
+                raise SystemExit(1)
+
+        def stopped_critic_save(rollout_id: int, force_sync: bool = False) -> None:
+            assert storage.critic_root is not None
+            partial = storage.critic_root / f"iter_{rollout_id:07d}"
+            partial.mkdir(parents=True)
+            (partial / "partial").write_text("partial", encoding="utf-8")
+            save_scheduler_progress(storage.critic_root, rollout_id, 2)
+            raise SystemExit(1)
+
+        def stopped_record_saved(*call_args: Any, **call_kwargs: Any) -> None:
+            if stop == "after_save_before_receipt":
+                raise SystemExit(1)
+            record_saved(*call_args, **call_kwargs)
+
+        def stopped_complete(*call_args: Any, **call_kwargs: Any) -> None:
+            complete(*call_args, **call_kwargs)
+            if stop == "after_saved_before_record_rollout":
+                raise SystemExit(1)
+
+        monkeypatch.setattr(stack.group, "save_model", stopped_actor_save)
+        if with_critic:
+            assert stack.critic is not None
+            monkeypatch.setattr(stack.critic, "save_model", stopped_critic_save)
+        monkeypatch.setattr(storage, "record_saved", stopped_record_saved)
+        monkeypatch.setattr(storage, "complete", stopped_complete)
+
+        with pytest.raises(SystemExit):
+            stack.component.run(job, directory)
+    finally:
+        stack.component.close()
+
+    def probe_start(target_job: TrainingJob, target_dir: Path) -> str:
+        monkeypatch.setattr(slime_runner, "job_slime_arguments", lambda *_: (args, None, retention))
+        monkeypatch.setattr(
+            slime_runner, "SlimeDeploymentResources", lambda *_a, **_kw: (_ for _ in ()).throw(PassedPreflightError())
+        )
+        try:
+            slime_runner.SlimeWorkers().start(settings, target_job, target_dir)
+        except PassedPreflightError:
+            return "starts"
+        except (RuntimeError, ValueError) as exc:
+            return f"{type(exc).__name__}: {exc}"
+        return "unexpected"
+
+    other = TrainingJob("job-1", "slime", stack.component.base_start, job.data, job.parameters, scenario="s")
+    if stop == "before_tracker":
+        # Startup weights carry no optimizer state after Case 1 cleans the uncommitted rollout.
+        assert "startup weights hold no optimizer state" in probe_start(job, directory)
+        retry_job = replace(job, parameters={**parameters("sft"), "load_optimizer_state": None})
+        assert probe_start(retry_job, directory) == "starts"
+    else:
+        assert probe_start(job, directory) == "starts"
+    other_outcome = probe_start(other, stack.component.job_directory("job-1"))
+    if stop == "during_hf_export":
+        assert "rollout 0 of job job-0" in other_outcome and "incomplete save" in other_outcome
+        assert not Path(args.save_hf.format(rollout_id=0)).exists()
+        assert storage.intent_path.exists()
+    else:
+        assert not storage.intent_path.exists()
+        assert not storage.receipt_path.exists()
+        if stop == "before_tracker":
+            assert not (storage.megatron_root / "iter_0000000").exists()
+            assert not pending_scheduler_path(storage.megatron_root, 0).exists()
+            retry_other = replace(other, parameters={**parameters("sft"), "load_optimizer_state": None})
+            assert probe_start(retry_other, stack.component.job_directory("job-1")) == "starts"
+        else:
+            assert "unowned checkpoint assets" not in other_outcome
+            assert storage.check_rollout_owner("job-0", 0)
+            assert checkpoint_has_optimizer_state(storage.megatron_root, 0) is True
+            if with_critic:
+                assert storage.critic_root is not None
+                assert not (storage.critic_root / "iter_0000000").exists()
+                assert not (storage.critic_root / MEGATRON_TRACKER).exists()
+
+    expected_start_rollout = 0 if stop == "before_tracker" else 1
+    assert continued_rollout_id(job, directory, storage.megatron_root) == (None if stop == "before_tracker" else 0)
+    if stop != "before_tracker":
+        assert checkpoint_has_optimizer_state(storage.megatron_root, 0) is True
+
+    monkeypatch.undo()
+    resumed_storage = CheckpointStorage(
+        retention,
+        hf_template=args.save_hf,
+        megatron_root=args.save,
+        critic_root=args.critic_save,
+        source_hf=args.hf_checkpoint,
+        measure=_allocated_bytes,
+        disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
+        saves_optimizer=True,
+    )
+    resumed = Stack(
+        tmp_path,
+        storage=resumed_storage,
+        critic=with_critic,
+        start_rollout_id=expected_start_rollout,
+        megatron_lora_rank=0,
+        use_critic=with_critic,
+        critic_save=args.critic_save,
+    )
+    try:
+        metrics = resumed.component.run(job, directory)
+        (checkpoint,) = resumed.component.saved(directory)
+        assert checkpoint.step == 2
+        assert metrics["trained_steps"] == 2
+        assert checkpoint_has_optimizer_state(resumed_storage.megatron_root, 0) is True
+        assert resumed_storage.check_rollout_owner("job-0", 0)
+        assert not resumed_storage.intent_path.exists()
+        assert not resumed_storage.receipt_path.exists()
+        if stop == "before_tracker":
+            assert resumed.group.train_calls == [(0, ["packed"])]
+            assert resumed.group.hf_exports == []
+        elif stop == "during_hf_export":
+            assert resumed.group.train_calls == []
+            assert resumed.group.hf_exports == [0]
+            assert resumed_storage.is_hf_export_complete(0)
+            assert (Path(args.save_hf.format(rollout_id=0)) / "model.safetensors").is_file()
+        else:
+            assert resumed.group.train_calls == []
+            assert resumed.group.hf_exports == []
+            if with_critic:
+                assert resumed.critic is not None and resumed.critic.saved == []
+    finally:
+        resumed.component.close()
+
+
+@pytest.mark.unit
+def test_resume_slime_loop_reexports_hf_for_case3_intent(tmp_path: Path) -> None:
+    storage = checkpoint_storage(tmp_path)
+    stack = Stack(tmp_path, storage=storage, start_rollout_id=1, rollout_group=SimpleNamespace(close=lambda: None))
+    try:
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(JobData("dataset")),
+            {"objective": "slime_dataset", "dataset": {"path": "/data/a.jsonl"}},
+            scenario="s",
+        )
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        write_json(directory / ROLLOUT_FILE, {"rollout_id": 0, "step": 1, "reward": 0.4})
+        with storage.admit(rollout_id=0):
+            storage.begin_save("job-0", 0, reward=0.4, schedule_state=None)
+            iteration = storage.megatron_root / "iter_0000000"
+            iteration.mkdir(parents=True)
+            (storage.megatron_root / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
+
+        done = stack.component.resume_slime_loop(job, directory)
+        assert done == 1
+        assert stack.group.hf_exports == [0]
+        assert storage.is_hf_export_complete(0)
+        assert storage.check_rollout_owner("job-0", 0)
+        assert not storage.intent_path.exists()
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
+def test_case3_recovery_holds_storage_lock_against_concurrent_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
+
+    retention = RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0)
+    (tmp_path / "model").mkdir(parents=True)
+    (tmp_path / "model" / "model.safetensors").write_bytes(b"0" * 4096)
+    args = worker_args(tmp_path, no_save_optim=False, megatron_lora_rank=0)
+    other_args = worker_args(tmp_path, no_save_optim=False, megatron_lora_rank=0)
+    storage = CheckpointStorage(
+        retention,
+        hf_template=args.save_hf,
+        megatron_root=args.save,
+        source_hf=args.hf_checkpoint,
+        measure=_allocated_bytes,
+        disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
+        saves_optimizer=True,
+    )
+    stack = Stack(tmp_path, storage=storage, start_rollout_id=1, megatron_lora_rank=0)
+    export_started = threading.Event()
+    allow_export_finish = threading.Event()
+    preflight_done = threading.Event()
+    errors: list[BaseException] = []
+    hf_dir, actor_dir = storage.pair_paths(0)
+    staging_dir = storage.hf_root / ".reef-staging-0"
+
+    try:
+        with storage.admit(rollout_id=0):
+            storage.begin_save("job-0", 0, reward=0.4, schedule_state=None)
+            actor_dir.mkdir(parents=True)
+            (actor_dir / "state").write_text("megatron", encoding="utf-8")
+            (storage.megatron_root / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
+
+        original_export_hf = stack.group.export_hf
+
+        def slow_export_hf(rollout_id: int) -> None:
+            hf_dir.mkdir(parents=True, exist_ok=True)
+            (hf_dir / "partial.safetensors").write_bytes(b"partial")
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            (staging_dir / "staged").write_bytes(b"staged")
+            export_started.set()
+            assert allow_export_finish.wait(timeout=5.0)
+            original_export_hf(rollout_id)
+
+        monkeypatch.setattr(stack.group, "export_hf", slow_export_hf)
+
+        def run_recovery() -> None:
+            try:
+                stack.component.complete_recovered_rollout("job-0", 0, reward=0.4, schedule_state=None)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def run_preflight() -> None:
+            try:
+                prepare_checkpoint_storage(other_args, retention)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                preflight_done.set()
+
+        recovery_thread = threading.Thread(target=run_recovery)
+        preflight_thread = threading.Thread(target=run_preflight)
+        recovery_thread.start()
+        assert export_started.wait(timeout=5.0)
+
+        preflight_thread.start()
+        # Concurrent preflight must block on the storage lock rather than reconciling away in-progress dirs.
+        assert not preflight_done.wait(timeout=0.25)
+        assert (hf_dir / "partial.safetensors").is_file()
+        assert (staging_dir / "staged").is_file()
+
+        allow_export_finish.set()
+        recovery_thread.join(timeout=5.0)
+        preflight_thread.join(timeout=5.0)
+        assert not recovery_thread.is_alive()
+        assert not preflight_thread.is_alive()
+        assert preflight_done.is_set()
+        assert errors == []
+        assert storage.is_hf_export_complete(0)
+        assert storage.check_rollout_owner("job-0", 0)
+        assert not storage.intent_path.exists()
+    finally:
+        allow_export_finish.set()
+        stack.component.close()
+
+
+@pytest.mark.unit
+def test_case3_recovery_applies_required_evictions_before_export_hf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path
+    source_hf = tmp_path / "model"
+    source_hf.mkdir(parents=True)
+    # Non-LoRA with optimizer state reserves 8 * source_hf = 1,000 bytes.
+    (source_hf / "model.safetensors").write_bytes(b"0" * 125)
+
+    def logical_bytes(path: Path) -> int:
+        if not path.exists() or path.is_symlink() or path.is_file():
+            return path.lstat().st_size if path.exists() or path.is_symlink() else 0
+        return sum(logical_bytes(child) for child in path.iterdir())
+
+    def disk_usage(_path: Path) -> SimpleNamespace:
+        deleted = 0 if (root / "hf" / "0").exists() else 500
+        free = 100 + deleted
+        return SimpleNamespace(total=4000, used=4000 - free, free=free)
+
+    storage = CheckpointStorage(
+        RetentionSettings(max_storage_bytes=3000, min_free_space_bytes=0),
+        hf_template=str(root / "hf" / "{rollout_id}"),
+        megatron_root=root / "megatron",
+        source_hf=source_hf,
+        measure=logical_bytes,
+        disk_usage=disk_usage,
+        saves_optimizer=True,
+    )
+    stack = Stack(tmp_path, storage=storage, start_rollout_id=3, megatron_lora_rank=0)
+    try:
+        for rollout_id, reward in ((0, 0.1), (1, 0.2)):
+            with storage.admit(rollout_id=rollout_id):
+                hf_i, actor_i = storage.pair_paths(rollout_id)
+                hf_i.mkdir(parents=True, exist_ok=True)
+                (hf_i / "data").write_bytes(b"x" * 100)
+                write_hf_export_marker(hf_i, rollout_id)
+                actor_i.mkdir(parents=True, exist_ok=True)
+                (actor_i / "data").write_bytes(b"x" * 400)
+                (actor_i.parent / "latest_checkpointed_iteration.txt").write_text(str(rollout_id), encoding="utf-8")
+                storage.complete("job-0", rollout_id, reward=reward)
+
+        with storage.admit(rollout_id=2):
+            storage.begin_save("job-0", 2, reward=0.3, schedule_state=None)
+            _hf2, actor2 = storage.pair_paths(2)
+            actor2.mkdir(parents=True, exist_ok=True)
+            (actor2 / "data").write_bytes(b"x" * 800)
+            (actor2.parent / "latest_checkpointed_iteration.txt").write_text("2", encoding="utf-8")
+
+        # Sanity-check the probe: 100B free plans delete=[0].
+        plan = storage.validate_capacity(active_rollouts={2})
+        assert not plan["blocked"], plan
+        assert plan["delete"] == [0]
+
+        original_export_hf = stack.group.export_hf
+        saw_eviction_before_export = False
+
+        def checked_export_hf(rollout_id: int) -> None:
+            nonlocal saw_eviction_before_export
+            assert rollout_id == 2
+            assert not storage.pair_paths(0)[0].exists()
+            assert not storage.pair_paths(0)[1].exists()
+            assert not storage._record_path(0).exists()
+            assert storage.pair_paths(1)[0].exists()
+            assert storage.pair_paths(2)[1].exists()
+            saw_eviction_before_export = True
+            original_export_hf(rollout_id)
+
+        monkeypatch.setattr(stack.group, "export_hf", checked_export_hf)
+        stack.component.complete_recovered_rollout("job-0", 2, reward=0.3, schedule_state=None)
+
+        assert saw_eviction_before_export
+        assert storage.is_hf_export_complete(2)
+        assert storage.check_rollout_owner("job-0", 2)
+        assert not storage.intent_path.exists()
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("owner_terminal", [True, False])
+def test_slime_workers_start_handles_terminal_vs_resumable_case3_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_terminal: bool
+) -> None:
+    from reef.train.local_jobs import RESULT_FILE
+    from reef.train.slime_backend import runner as slime_runner
+    from reef.train.slime_backend.checkpoints import SlimeStart
+    from reef.train.slime_backend.runner import SlimeWorkers
+    from reef.train.slime_backend.settings import SlimeSettings
+
+    (tmp_path / "model").mkdir(parents=True)
+    (tmp_path / "model" / "model.safetensors").write_bytes(b"0" * 4096)
+    args = worker_args(tmp_path, no_save_optim=False, megatron_lora_rank=0)
+    retention = RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0)
+    storage = CheckpointStorage(
+        retention,
+        hf_template=args.save_hf,
+        megatron_root=args.save,
+        source_hf=args.hf_checkpoint,
+        disk_usage=lambda path: SimpleNamespace(total=1 << 40, used=0, free=1 << 40),
+        saves_optimizer=True,
+    )
+    save_root = storage.root
+    owner_dir = save_root / "reef-jobs" / "job-0"
+    next_dir = save_root / "reef-jobs" / "job-1"
+    owner_dir.mkdir(parents=True)
+    next_dir.mkdir(parents=True)
+    if owner_terminal:
+        write_json(owner_dir / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
+
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        _hf0, actor0 = storage.pair_paths(0)
+        actor0.mkdir(parents=True)
+        (actor0 / "weights").write_bytes(b"x" * 16)
+        (actor0.parent / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
+
+    start_dir = save_root / "reef-starts" / "base"
+    SlimeStart(None, None, {}, None).write(start_dir)
+    job = TrainingJob(
+        "job-1",
+        "slime",
+        str(start_dir),
+        job_data_ref(JobData("sft")),
+        {"objective": "sft"},
+        scenario="s",
+    )
+    settings = SlimeSettings(
+        ray_address="auto",
+        namespace="test",
+        execution={"execution": {"training": "ray"}},
+        arguments=(
+            "--hf-checkpoint",
+            args.hf_checkpoint,
+            "--save",
+            args.save,
+            "--save-hf",
+            args.save_hf,
+            "--num-rollout",
+            "1",
+        ),
+    )
+
+    class StopBeforeRayError(RuntimeError):
+        pass
+
+    class FakeResources:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self) -> None:
+            raise StopBeforeRayError("reached resources.start")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(slime_runner, "job_slime_arguments", lambda *_a, **_kw: (args, None, retention))
+    monkeypatch.setattr(slime_runner, "SlimeDeploymentResources", FakeResources)
+    monkeypatch.setattr(
+        slime_runner,
+        "load_start_checkpoint",
+        lambda _args, selected, _load_opt: assert_selected(selected),
+    )
+
+    def assert_selected(selected: int | None) -> None:
+        assert selected is None
+
+    workers = SlimeWorkers()
+    if owner_terminal:
+        with pytest.raises(StopBeforeRayError):
+            workers.start(settings, job, next_dir)
+        assert not storage.intent_path.exists()
+        assert not storage.pair_paths(0)[1].exists()
+        assert not (storage.megatron_root / "latest_checkpointed_iteration.txt").exists()
+    else:
+        with pytest.raises(RuntimeError, match=r"rollout 0 of job job-0 has an incomplete save"):
+            workers.start(settings, job, next_dir)
+        assert storage.intent_path.exists()
+        assert storage.pair_paths(0)[1].is_dir()

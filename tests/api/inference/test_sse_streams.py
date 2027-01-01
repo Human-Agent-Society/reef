@@ -7,9 +7,10 @@ import re
 import pytest
 from aiohttp import web
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
+from tests.support.json_reads import count_json_reads
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
-from reef.core.errors import INFERENCE_ABORT_ERROR
+from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.inference.api import streaming
 from reef.inference.api.streaming import (
     SSERelay,
@@ -18,7 +19,13 @@ from reef.inference.api.streaming import (
     receipt_sse_events,
     stream_record,
 )
-from reef.inference.chat_streaming import frame_ends_stream, is_terminal_sse_payload, parse_sse_payload
+from reef.inference.chat_streaming import (
+    frame_ends_stream,
+    is_terminal_sse_payload,
+    parse_sse_payload,
+    sse_payloads,
+    stored_stream_events,
+)
 
 ANTHROPIC_SSE = (
     'data: {"type":"message_start","message":{}}\n\n'
@@ -62,6 +69,35 @@ def test_aggregate_sse_text_survives_unicode_line_separators_and_multiline_data(
     assert aggregate_sse_text(with_separator) == "a\u2028b"
     multiline = 'data: {"choices":[{"index":0,\ndata: "delta":{"content":"joined"}}]}\n\n'
     assert aggregate_sse_text(multiline) == "joined"
+
+
+def one_unreadable_json_value_frame(event: dict[str, object]) -> str:
+    """One SSE frame whose three data lines make one JSON value that ``json.loads`` refuses, holding ``event``."""
+    line = json.dumps(event)
+    return 'data: {"n": ' + "1" * 4301 + ', "inner": [\ndata: ' + line + "\ndata: ]}\n\n"
+
+
+def one_deeply_nested_json_value_frame(event: dict[str, object]) -> str:
+    """The same, for data nested too deep for ``json.loads``."""
+    line = json.dumps(event)
+    return "data: " + "[" * 200000 + "\ndata: " + line + "\ndata: " + "]" * 200000 + "\n\n"
+
+
+@pytest.mark.parametrize(
+    "body_of",
+    [one_unreadable_json_value_frame, one_deeply_nested_json_value_frame],
+    ids=["unreadable integer", "deep nesting"],
+)
+def test_a_stored_body_of_one_json_value_gives_no_event_of_a_line_inside_it(body_of) -> None:
+    # A line of the data is no payload of its own, as the relay reads the frame (``sse_payloads``).
+    delta = {"type": "response.output_text.delta", "delta": "text that no engine sent"}
+    abort = {"choices": [{"index": 0, "delta": {}, "finish_reason": "abort"}]}
+    body = body_of(delta)
+    assert len(sse_payloads(body.encode())) == 1
+    assert aggregate_sse_text(body) is None
+    assert not any(inference_aborted(event) for event in stored_stream_events(body_of(abort).encode()))
+    record = stream_record(FakeStream(), body.encode("utf-8"), complete=True)
+    assert record["body"] == body and "message" not in record
 
 
 def test_stream_record_stores_the_aggregated_message_next_to_the_raw_body() -> None:
@@ -215,7 +251,7 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
         ("/v1/responses", responses_sse),
         ("/v1/chat/completions", openai_tools),
     ):
-        relay = SSERelay(path, SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+        relay = SSERelay(path, SinkResponse(), stream_rewrites=(), captured_stream=False)  # type: ignore[arg-type]
         asyncio.run(relay.feed(body.encode("utf-8")))
         asyncio.run(relay.finish())
         assert relay.aggregated_text == aggregate_sse_text(body)
@@ -226,7 +262,7 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
         'data: {"choices":[{"index":0,"delta":{},"finish_reason":"abort"}]}\n\n'
         "data: [DONE]\n\n"
     )
-    relay = SSERelay("/v1/chat/completions", SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+    relay = SSERelay("/v1/chat/completions", SinkResponse(), stream_rewrites=(), captured_stream=False)  # type: ignore[arg-type]
     asyncio.run(relay.feed(joined.encode("utf-8")))
     asyncio.run(relay.finish())
     assert relay.aggregated_text == aggregate_sse_text(joined) == "partial"
@@ -238,7 +274,7 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
         'data: {"choices":[{"index":0,"delta":{"content":"B"}}]}\n\n'
         "data: [DONE]\n\n"
     )
-    relay = SSERelay("/v1/chat/completions", SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+    relay = SSERelay("/v1/chat/completions", SinkResponse(), stream_rewrites=(), captured_stream=False)  # type: ignore[arg-type]
     asyncio.run(relay.feed(after_done.encode("utf-8")))
     asyncio.run(relay.finish())
     assert relay.aggregated_text == aggregate_sse_text(after_done) == "A"
@@ -259,7 +295,7 @@ def test_a_relay_reads_a_payload_that_json_cannot_read_as_no_payload() -> None:
         b"data: [DONE]\n\n",
     )
     sink = WrittenFrames()
-    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=False)
+    relay = SSERelay("/v1/chat/completions", sink, stream_rewrites=(), captured_stream=False)
     for frame in frames:
         asyncio.run(relay.feed(frame))
     assert relay.terminal == frames[-1] and relay.error is None
@@ -285,14 +321,7 @@ def chat_chunk(**choice: object) -> bytes:
 
 
 def test_a_captured_stream_is_relayed_without_reading_the_frames_that_change_nothing(monkeypatch) -> None:
-    read: list[str] = []
-    real_loads = json.loads
-
-    def counting_loads(data: str) -> object:
-        read.append(data)
-        return real_loads(data)
-
-    monkeypatch.setattr(streaming.json, "loads", counting_loads)
+    read = count_json_reads(monkeypatch)
     frames = [
         chat_chunk(index=0, delta={"role": "assistant"}),
         chat_chunk(index=0, delta={"content": "The answer"}),
@@ -301,7 +330,7 @@ def test_a_captured_stream_is_relayed_without_reading_the_frames_that_change_not
         chat_chunk(index=0, delta={}, finish_reason="stop"),
     ]
     sink = WrittenFrames()
-    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=True)
+    relay = SSERelay("/v1/chat/completions", sink, stream_rewrites=(), captured_stream=True)
     assert asyncio.run(relay.feed(b"".join(frames) + b"data: [DONE]\n\n")) is True
     assert asyncio.run(relay.finish()) is True
 
@@ -348,12 +377,12 @@ def test_a_captured_stream_still_reports_a_failure_and_data_after_its_terminal_e
         if path == "/v1/chat/completions"
         else b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}\n\n'
     )
-    relay = SSERelay(path, WrittenFrames(), for_codex=False, captured_stream=True)
+    relay = SSERelay(path, WrittenFrames(), stream_rewrites=(), captured_stream=True)
     asyncio.run(relay.feed(plain + plain + frame))
     assert relay.error == error
 
     terminal = b"data: [DONE]\n\n" if path == "/v1/chat/completions" else b'data: {"type":"message_stop"}\n\n'
-    relay = SSERelay(path, WrittenFrames(), for_codex=False, captured_stream=True)
+    relay = SSERelay(path, WrittenFrames(), stream_rewrites=(), captured_stream=True)
     assert asyncio.run(relay.feed(plain + terminal)) is True
     with pytest.raises(ValueError, match="after its terminal event"):
         asyncio.run(relay.feed(plain))
@@ -362,7 +391,7 @@ def test_a_captured_stream_still_reports_a_failure_and_data_after_its_terminal_e
 def test_a_captured_stream_ends_at_a_terminal_event_with_an_escaped_letter() -> None:
     terminal = b'data: {"type":"message_\\u0073top"}\n\n'
     sink = WrittenFrames()
-    relay = SSERelay("/v1/messages", sink, for_codex=False, captured_stream=True)
+    relay = SSERelay("/v1/messages", sink, stream_rewrites=(), captured_stream=True)
     assert asyncio.run(relay.feed(terminal)) is True
     assert relay.terminal == terminal and sink.written == []
 
@@ -394,7 +423,7 @@ def test_the_checked_bytes_cover_each_failure_and_terminal_check_of_the_relay(
 
     def relayed() -> tuple[str | None, str | None, bytes | None, list[bytes], str | None]:
         sink = WrittenFrames()
-        relay = SSERelay(path, sink, for_codex=False, captured_stream=captured_stream)
+        relay = SSERelay(path, sink, stream_rewrites=(), captured_stream=captured_stream)
         asyncio.run(relay.feed(plain + plain + frame))
         return relay.error, relay.stream_error, relay.terminal, sink.written, relay.aggregated_text
 
@@ -409,7 +438,7 @@ def test_the_checked_bytes_cover_each_failure_and_terminal_check_of_the_relay(
 def test_the_frames_before_data_after_the_terminal_event_reach_the_client() -> None:
     plain = chat_chunk(index=0, delta={"content": "partial"})
     sink = WrittenFrames()
-    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=True)
+    relay = SSERelay("/v1/chat/completions", sink, stream_rewrites=(), captured_stream=True)
     with pytest.raises(ValueError, match="after its terminal event"):
         asyncio.run(relay.feed(plain + plain + b"data: [DONE]\n\n" + plain))
     assert sink.written == [plain + plain]
@@ -436,7 +465,7 @@ def test_a_client_that_left_ends_the_stream_at_the_frames_before_a_failure_of_th
     plain = chat_chunk(index=0, delta={"content": "partial"})
 
     def relayed(chunk: bytes) -> SSERelay:
-        relay = SSERelay("/v1/chat/completions", ClientThatLeft(), for_codex=False, captured_stream=captured_stream)
+        relay = SSERelay("/v1/chat/completions", ClientThatLeft(), stream_rewrites=(), captured_stream=captured_stream)
         with pytest.raises(ConnectionResetError):
             asyncio.run(relay.feed(chunk))
         return relay
@@ -448,7 +477,28 @@ def test_a_client_that_left_ends_the_stream_at_the_frames_before_a_failure_of_th
     assert relayed(failure + plain).error is not None
 
     sink = WrittenFrames()
-    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=captured_stream)
+    relay = SSERelay("/v1/chat/completions", sink, stream_rewrites=(), captured_stream=captured_stream)
     asyncio.run(relay.feed(plain + plain + failure + plain))
     assert sink.written == [plain + plain, failure + plain]
     assert relay.error is not None
+
+
+def test_chat_completion_receipt_follows_usage_without_replacing_it() -> None:
+    usage = {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}
+    usage_frame = f'data: {json.dumps({"choices": [], "usage": usage})}\n\n'.encode()
+    terminal = b"data: [DONE]\n\n"
+
+    receipt_frame, done_frame = receipt_sse_events("/v1/chat/completions", {}, terminal, "record-usage")
+
+    assert done_frame == terminal
+    receipt = json.loads(receipt_frame.removeprefix(b"data: ").strip())
+    assert receipt["choices"] == []
+    assert receipt["reef"] == {"agent_record_id": "record-usage"}
+    assert "usage" not in receipt
+
+    latest_usage = None
+    for frame in (usage_frame, receipt_frame):
+        event = json.loads(frame.removeprefix(b"data: ").strip())
+        if event.get("usage") is not None:
+            latest_usage = event["usage"]
+    assert latest_usage == usage

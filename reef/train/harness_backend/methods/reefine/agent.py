@@ -41,6 +41,7 @@ from typing import Any, ClassVar
 
 from reef.core.prompts import untrusted_text
 from reef.core.training_request import TrainingRequest
+from reef.execution.processes import CURRENT_PROCESS_SCOPE
 from reef.execution.sandbox.environment import download_directory
 from reef.execution.sandbox.process import ProcessOutcome, ProgramExecutor, ProgramLaunchError, ProgramTimeoutError
 from reef.harness.adapters import get_adapter
@@ -323,6 +324,7 @@ class AgentRun:
         self.served = services.models.served
         self.gateway: ReefineGateway | None = None
         self.session: ProgramExecutor | None = None
+        self.process_scope = CURRENT_PROCESS_SCOPE.get()
         #: pi runs the tool calls of one turn concurrently, and the gateway serves each on its own thread; the
         #: pull replaces the tree's directory, so one call at a time reads it.
         self.workspace_lock = threading.Lock()
@@ -478,10 +480,16 @@ class AgentRun:
         binding = ModelBinding(base_url=self.gateway.base_url, model=self.served.model, api=self.served.api)
         files = rendered_files(candidate, binding, self.descriptor)
         before = self.gateway.provider_call_count()
+        checksum = candidate.checksum()
+        scope = self.process_scope
+        if scope is not None and scope.closed:
+            return self.record_check(
+                "trial", {"ran": False, "candidate": checksum, "error": "the execution environment was stopped"}
+            )
         # A trial runs where a session of the person's would: outside the job's directory.
         root = Path(tempfile.mkdtemp(prefix="reef-agent-trial-"))
         started = time.monotonic()
-        checksum = candidate.checksum()
+        token = None if scope is None else CURRENT_PROCESS_SCOPE.set(scope)
         try:
             outcome, trajectory = launch_pi(
                 self.descriptor,
@@ -533,6 +541,8 @@ class AgentRun:
             self.services.calls.note("trial", f"trial {trial_number} could not start: {error}", failed=True)
             return self.record_check("trial", {"ran": False, "candidate": checksum, "error": str(error)})
         finally:
+            if token is not None:
+                CURRENT_PROCESS_SCOPE.reset(token)
             shutil.rmtree(root, ignore_errors=True)
         final = final_assistant_text(trajectory) or ""
         made = self.gateway.provider_calls_since(before)
@@ -679,6 +689,9 @@ def answer_with_agent(
             record["trials"] = run.trials
             run.write_checks()
             keep_session(home / run.descriptor.trajectory_path, workspace.output / SESSION_FILE)
+    scope = CURRENT_PROCESS_SCOPE.get()
+    if answer is None and scope is not None and scope.closed:
+        answer = failed({}, "the agent run was stopped")
     if answer is None:
         ended = "ran past its limit" if record.get("timed_out") else f"exited {record.get('exit_code')}"
         services.calls.note(
@@ -687,7 +700,8 @@ def answer_with_agent(
             failed=bool(record.get("timed_out") or record.get("error")) or record.get("exit_code", 0) != 0,
         )
         answer = read_answer(run, request, record)
-    keep_left_tree(workspace, head.apply(answer.patch))
+    if scope is None or not scope.closed:
+        keep_left_tree(workspace, head.apply(answer.patch))
     return answer
 
 

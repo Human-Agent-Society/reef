@@ -71,11 +71,11 @@ def verify_c5_solution(h_values, c5_achieved, n_points):
 def grade(artifact):
     """Run the submitted program and return ``{"reward": float, "reason": str}``."""
     if artifact is None or not Path(artifact).exists():
-        return {"reward": 0.0, "reason": "no solution file"}
+        return {"reward": 0.0, "reason": "no solution file", "valid": False}
 
     source = Path(artifact).read_text()
     if not source.strip():
-        return {"reward": 0.0, "reason": "empty solution"}
+        return {"reward": 0.0, "reason": "empty solution", "valid": False}
 
     with tempfile.TemporaryDirectory() as tmp:
         program = Path(tmp) / "solution.py"
@@ -98,10 +98,10 @@ def grade(artifact):
                 env=_program_environment(),
             )
         except subprocess.TimeoutExpired:
-            return {"reward": 0.0, "reason": f"program exceeded {TIMEOUT_SEC}s"}
+            return {"reward": 0.0, "reason": f"program exceeded {TIMEOUT_SEC}s", "valid": False}
 
     if run.returncode != 0:
-        return {"reward": 0.0, "reason": f"program failed: {run.stderr[-200:]}"}
+        return {"reward": 0.0, "reason": f"program failed: {run.stderr[-200:]}", "valid": False}
 
     import json
 
@@ -109,15 +109,15 @@ def grade(artifact):
         result = json.loads(run.stdout.strip().splitlines()[-1])
         h_values, c5_bound, n_points = result
     except Exception as e:
-        return {"reward": 0.0, "reason": f"cannot parse result: {e}"}
+        return {"reward": 0.0, "reason": f"cannot parse result: {e}", "valid": False}
 
     try:
         c5 = verify_c5_solution(h_values, c5_bound, n_points)
     except Exception as e:
-        return {"reward": 0.0, "reason": f"verification failed: {e}"}
+        return {"reward": 0.0, "reason": f"verification failed: {e}", "valid": False}
 
     if c5 <= 0 or math.isnan(c5) or math.isinf(c5):
-        return {"reward": 0.0, "reason": "C5 must be positive and finite"}
+        return {"reward": 0.0, "reason": "C5 must be positive and finite", "valid": False}
 
     reward = 1.0 / (REWARD_EPSILON + c5)
-    return {"reward": reward, "reason": f"C5 = {c5:.6f}, reward = {reward:.6f}"}
+    return {"reward": reward, "reason": f"C5 = {c5:.6f}, reward = {reward:.6f}", "valid": True}

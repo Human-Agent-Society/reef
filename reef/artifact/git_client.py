@@ -12,13 +12,23 @@ from pathlib import Path
 from reef.artifact.artifact import ArtifactPublicationError, ArtifactSourceError
 
 
+#: Git configuration entries applied by default so global or system line-ending settings cannot alter bytes.
+DEFAULT_GIT_CONFIG: Mapping[str, str] = {
+    "core.autocrlf": "false",
+    "core.eol": "lf",
+    "core.safecrlf": "false",
+}
+
+
 class GitClient:
     """Execute git commands and translate process failures to artifact errors.
 
     ``config`` maps Git config keys to values that every command reads, through Git's environment
     (``GIT_CONFIG_COUNT``), so a secret value, such as an authorization header, appears in no command line,
     config file or error message. ``config`` gives Git configuration only; it cannot set another variable
-    of a command's environment.
+    of a command's environment. ``DEFAULT_GIT_CONFIG`` is applied first so global or system line-ending
+    settings do not rewrite file bytes; caller ``config`` entries override those defaults, and existing
+    ``GIT_CONFIG_*`` entries in the process environment are preserved rather than overwritten.
 
     Each command runs with ``GIT_TERMINAL_PROMPT`` set to ``"0"`` by default, so git does not ask a terminal
     for a credential: a service has no person to answer, and the command would wait without end. A missing
@@ -35,15 +45,30 @@ class GitClient:
     and the standard error of the command, or the system error when there is no standard error. With
     ``timeout_s``, a command that takes longer is killed, with the transport processes that Git started, and
     raises the same error.
+
+    A command reads and writes bytes. Text pipes would translate line ends: on Windows each line of the standard input
+    would end with a carriage return, which Git takes as part of a path, and everywhere a CRLF of the output is lost.
     """
 
     def __init__(self, clone_dir: Path, config: Mapping[str, str] | None = None) -> None:
         self.clone_dir = Path(clone_dir)
-        pairs = tuple((config or {}).items())
-        self.config_environment = {"GIT_CONFIG_COUNT": str(len(pairs))} if pairs else {}
-        for index, (key, value) in enumerate(pairs):
-            self.config_environment[f"GIT_CONFIG_KEY_{index}"] = key
-            self.config_environment[f"GIT_CONFIG_VALUE_{index}"] = value
+        self.config_pairs = tuple({**DEFAULT_GIT_CONFIG, **(config or {})}.items())
+
+    def merged_config_environment(self, base_environment: Mapping[str, str]) -> dict[str, str]:
+        """Append ``self.config_pairs`` after any existing ``GIT_CONFIG_*`` entries in ``base_environment``."""
+        if not self.config_pairs:
+            return {}
+        existing_count = 0
+        raw_count = base_environment.get("GIT_CONFIG_COUNT")
+        if raw_count is not None:
+            with suppress(ValueError):
+                existing_count = max(0, int(raw_count))
+        merged = {"GIT_CONFIG_COUNT": str(existing_count + len(self.config_pairs))}
+        for offset, (key, value) in enumerate(self.config_pairs):
+            index = existing_count + offset
+            merged[f"GIT_CONFIG_KEY_{index}"] = key
+            merged[f"GIT_CONFIG_VALUE_{index}"] = value
+        return merged
 
     def git(self, *args: str) -> str:
         return self.run(("git", *args), cwd=self.clone_dir)
@@ -63,23 +88,29 @@ class GitClient:
             "GIT_TERMINAL_PROMPT": "0",
             **os.environ,
             "GIT_CEILING_DIRECTORIES": os.pathsep.join(ceilings),
-            **self.config_environment,
+            **self.merged_config_environment(os.environ),
             **(environment or {}),
         }
         error = ArtifactSourceError if source_error else ArtifactPublicationError
         try:
             if timeout_s is not None:
                 return self.run_within(command, timeout_s, cwd=cwd, environment=git_environment, input_text=input_text)
-            return subprocess.run(
-                list(command),
-                cwd=cwd,
-                check=True,
-                capture_output=True,
-                text=True,
-                input=input_text,
-                env=git_environment,
-            ).stdout.strip()
+            return (
+                subprocess.run(
+                    list(command),
+                    cwd=cwd,
+                    check=True,
+                    capture_output=True,
+                    input=None if input_text is None else input_text.encode("utf-8", "surrogateescape"),
+                    env=git_environment,
+                )
+                .stdout.decode("utf-8", "surrogateescape")
+                .strip()
+            )
         except subprocess.CalledProcessError as exc:
+            # The caller reads the text of the standard error from the cause.
+            if isinstance(exc.stderr, bytes):
+                exc.stderr = exc.stderr.decode("utf-8", "replace")
             raise error(f"command failed: {' '.join(command)}: {(exc.stderr or str(exc)).strip()}") from exc
         except subprocess.TimeoutExpired as exc:
             raise error(f"command failed: {' '.join(command)}: no answer in {timeout_s:g} seconds") from exc
@@ -105,16 +136,23 @@ class GitClient:
             stdin=subprocess.DEVNULL if input_text is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             start_new_session=True,
         ) as process:
             try:
-                output, errors = process.communicate(input_text, timeout=timeout_s)
+                output, errors = process.communicate(
+                    None if input_text is None else input_text.encode("utf-8", "surrogateescape"), timeout=timeout_s
+                )
             except BaseException:
-                # macOS answers PermissionError for a group whose leader ended just now.
-                with suppress(ProcessLookupError, PermissionError):
-                    os.killpg(process.pid, signal.SIGKILL)
+                if os.name == "nt":
+                    # Windows has no process groups to signal; taskkill ends the process with its children.
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(process.pid)], check=False, capture_output=True
+                    )
+                else:
+                    # macOS answers PermissionError for a group whose leader ended just now.
+                    with suppress(ProcessLookupError, PermissionError):
+                        os.killpg(process.pid, signal.SIGKILL)
                 raise
         if process.returncode != 0:
             raise subprocess.CalledProcessError(process.returncode, list(command), output, errors)
-        return output.strip()
+        return output.decode("utf-8", "surrogateescape").strip()

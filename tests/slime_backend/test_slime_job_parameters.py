@@ -116,7 +116,13 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
         "save_interval": 2,
         "load_optimizer_state": False,
         "algorithm_options": {"lambda-alpha": 0.5, "length-adaptive-lambda": True, "divergence": "jsd"},
-        "options": {"global-batch-size": 16, "lr": "1e-5", "use-tis": True},
+        "options": {
+            "global-batch-size": 16,
+            "lr": "1e-5",
+            "use-tis": True,
+            "override-opt-param-scheduler": False,
+            "use-checkpoint-opt-param-scheduler": True,
+        },
     }
     assert task.is_valid(complete)
     parsed = SlimeJobParameters.from_parameters(complete)

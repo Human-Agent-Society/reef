@@ -29,6 +29,25 @@ from pathlib import Path
 from typing import Any
 
 RESUME_FORMAT_VERSION = 1
+# Mirror reef.core.trajectory.atif_calls.ABNORMAL_FINISH_REASONS and
+# reef.train.entropic_advantages.MIN_COMPARED_ROLLOUTS; this harness package
+# depends only on reef-client, not reef.
+ABNORMAL_FINISH_REASONS = frozenset(
+    {
+        "length",
+        "max_output_tokens",
+        "max_tokens",
+        "model_context_window_exceeded",
+        "stop_sequence",
+        "abort",
+        "content_filter",
+        "refusal",
+        "error",
+        "failed",
+        "cancelled",
+    }
+)
+MIN_COMPARED_ROLLOUTS = 3
 
 
 class GuidanceRunStateError(RuntimeError):
@@ -531,19 +550,28 @@ class GuidanceRunController:
                     "artifact was activated during the step"
                 )
             outcome = self.progress.wait_for_step(after=position, expected_rollout_id=step)
-            grouped_rewards = [
-                [result.reward for result in results[offset : offset + rollouts]]
-                for offset in range(0, len(results), rollouts)
+            grouped_results = [results[offset : offset + rollouts] for offset in range(0, len(results), rollouts)]
+            varied_groups = [
+                group for group in grouped_results if any(result.reward != group[0].reward for result in group[1:])
             ]
-            nonconstant_groups = sum(
-                any(reward != rewards[0] for reward in rewards[1:]) for rewards in grouped_rewards
-            )
+            nonconstant_groups = len(varied_groups)
             valid_rollouts = sum(result.verification.valid for result in results)
             # The recipe trains one group of an otherwise fully
             # constant step so the frozen-base KL transaction remains
-            # well-defined. Mirror that cardinality in the qualification
-            # checks instead of claiming that the trainer consumed no data.
-            retained_trajectories = (nonconstant_groups or 1) * rollouts
+            # well-defined. When Reef renders the job, it excludes replies
+            # whose finish_reason is in ABNORMAL_FINISH_REASONS (such as a
+            # reply cut at its token limit). Mirror both rules here so the
+            # qualification check matches the batch the trainer receives.
+            training_groups = varied_groups or grouped_results[:1]
+            retained_groups = [
+                [result for result in group if result.guidance_finish_reason not in ABNORMAL_FINISH_REASONS]
+                for group in training_groups
+            ]
+            retained_trajectories = sum(len(group) for group in retained_groups)
+            has_retained_signal = any(
+                len(group) >= MIN_COMPARED_ROLLOUTS and any(result.reward != group[0].reward for result in group[1:])
+                for group in retained_groups
+            )
             metrics = dict(outcome.checkpoint_metrics)
             grad_norm = require_step_success(
                 expected_rollouts=expected_rollouts,
@@ -551,7 +579,7 @@ class GuidanceRunController:
                 retained_trajectories=retained_trajectories,
                 outcome=outcome,
                 lora_rank=identity.lora_rank,
-                allow_zero_signal=nonconstant_groups == 0,
+                allow_zero_signal=not has_retained_signal,
             )
 
             snapshot = self.library.snapshot()
@@ -613,6 +641,8 @@ def read_json(path: Path) -> dict[str, Any]:
 
 
 __all__ = [
+    "ABNORMAL_FINISH_REASONS",
+    "MIN_COMPARED_ROLLOUTS",
     "GuidanceRunController",
     "GuidanceRunIdentity",
     "GuidanceRunOutcome",
