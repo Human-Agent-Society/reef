@@ -280,13 +280,16 @@ def test_the_exported_score_belongs_only_to_the_final_agent_attempt(attempts, sc
         assert extra["reward"] == (score if eligible else None)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     st.dictionaries(
         st.text(min_size=1, max_size=12), st.binary(min_size=1, max_size=16).map(bytes.hex), min_size=2, max_size=8
-    )
+    ),
+    st.booleans(),
+    st.integers(1, 8),
 )
-def test_the_precondition_covers_every_collection_member_before_sampling(tasks):
+@example({"abc": "ab", "a": "cd"}, True, 1)
+def test_digest_checks_precede_sampling_and_distinguish_unpinned_task_loss(tasks, explicit, limit):
     names = tuple(tasks)
     left, right = ("a", names), ("b", names[1:])
     group = EvaluationCollection("c", "benchmark", (left, right))
@@ -301,103 +304,109 @@ def test_the_precondition_covers_every_collection_member_before_sampling(tasks):
         benchmark=None,
         collection="c",
         expected_inputs_digest=expected,
-        sampled_task_names=lambda eligible, _: eligible[:1],
+        sampled_task_names=lambda eligible, _: eligible[:limit],
     )
-    selected, _ = EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, tasks)
-    assert selected == names[:1]
-    for name in tasks:
-        changed = {**tasks, name: tasks[name] + "00"}
+    selected, sampled = EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, tasks)
+    assert selected == names[:limit]
+    assert sampled.task_names() == frozenset(selected)
+    assert sampled.benchmarks == ((left[0], selected),) + ((("b", selected[1:]),) if len(selected) > 1 else ())
+
+    def conflict(requested, held):
         with pytest.raises(RequestStatusError) as raised:
-            EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, changed)
+            EvaluationAdmission.evaluated_tasks(admission, "s", requested, settings, held)
         assert (raised.value.status, raised.value.code, raised.value.retryable) == (
             409,
             "evaluation_inputs_changed",
             False,
         )
 
+    for name in tasks:
+        conflict((), {**tasks, name: tasks[name] + "00"})
+        conflict((), {key: value for key, value in tasks.items() if key != name})
+    settings.collection = None
+    settings.expected_inputs_digest = inputs_digest(tasks, None)
+    requested = names if explicit else ()
+    conflict(requested, {})
+    settings.expected_inputs_digest = None
+    with pytest.raises(ValueError, match="holds no task"):
+        EvaluationAdmission.evaluated_tasks(admission, "s", requested, settings, {})
+    assert EvaluationAdmission.evaluated_tasks(admission, "s", requested, settings, tasks) == (selected, None)
 
-@pytest.mark.unit
-@given(size=st.integers(2, 9), width=st.integers(1, 5))
-@example(size=2, width=1)
-def test_retry_keeps_cancelled_template_positions_for_resume(size, width):
+
+@pytest.mark.property
+@given(st.integers(2, 9), st.integers(1, 5), st.integers(1, 8))
+@example(2, 1, 1)
+@example(6, 3, 4)
+def test_retry_then_resume_releases_exactly_the_unstarted_task_suffix(size, width, completed):
     from dataclasses import replace
 
     from reef.control.evaluations.retries import plan_rerun
     from reef.control.evaluations.settlement import EvaluationFailure, plan_settlement
 
     req = request(size, width, "e2b")
-    held = [failed(0, i) for i in range(width)]
-    templates = {i: failed(i, 0) for i in range(1, size)}
+    completed = min(size - 1, completed)
+    held = [failed(task, i) for task in range(completed) for i in range(width)]
+    templates = {i: failed(i, 0) for i in range(completed, size)}
     stored = SimpleNamespace(evaluation_id=EVALUATION, state="failed", stop_reason="cancelled")
-    plan = plan_rerun(
-        stored,
-        req,
-        held,
-        templates,
-        operation="retry",
-        timed_out=False,
-        expected_attempts=None,
-        pending_start=False,
-        has_preparation=False,
-    )
-    rows = [
-        replace(item, metadata={key: value for owner, key, value in plan.marks if owner == item.id}) for item in held
-    ]
+
+    def rerun(operation, items):
+        return plan_rerun(
+            stored,
+            req,
+            items,
+            templates,
+            operation=operation,
+            timed_out=False,
+            expected_attempts=None,
+            pending_start=False,
+            has_preparation=False,
+        )
+
+    def marked(items, plan):
+        return [
+            replace(item, metadata={**item.metadata, **{k: v for owner, k, v in plan.marks if owner == item.id}})
+            for item in items
+        ]
+
+    plan = rerun("retry", held)
+    assert {owner for owner, _, _ in plan.marks} == {row.id for row in held}
+    assert {value for _, _, value in plan.marks} == {(size - completed) * width, "cancelled"}
+    rows = marked(held, plan)
     end = plan_settlement(req, None, None, rows, templates)
     assert isinstance(end, EvaluationFailure) and end.reason == "cancelled"
-    resume = plan_rerun(
-        stored,
-        req,
-        rows,
-        templates,
-        operation="resume",
-        timed_out=False,
-        expected_attempts=None,
-        pending_start=False,
-        has_preparation=False,
-    )
+    resume = rerun("resume", rows)
     assert {(owner, key) for owner, key, _ in resume.marks} == {(owner, key) for owner, key, _ in plan.marks}
     assert resume.marks
     assert all(value is False for _, _, value in resume.marks)
     from reef.control.evaluations.settlement import PendingRollouts
 
-    resumed = [
-        replace(
-            item, metadata={**item.metadata, **{key: value for owner, key, value in resume.marks if owner == item.id}}
-        )
-        for item in rows
-    ]
+    resumed = marked(rows, resume)
     pending = plan_settlement(req, None, None, resumed, templates)
     assert isinstance(pending, PendingRollouts)
-    assert pending.missing == tuple(range(width, size * width))
+    assert pending.missing == tuple(range(completed * width, size * width))
 
 
-@pytest.mark.unit
-@given(st.text(alphabet="abc", min_size=1, max_size=8), st.booleans())
-def test_a_disappearing_task_conflicts_only_when_the_caller_supplied_a_digest(name, explicit):
-    settings = SimpleNamespace(benchmark=None, collection=None)
-    requested = (name,) if explicit else ()
-    expected = inputs_digest({name: "abc"}, None)
-    args = (SimpleNamespace(), "s", requested, settings, {})
-    with pytest.raises(RequestStatusError) as raised:
-        settings.expected_inputs_digest = expected
-        EvaluationAdmission.evaluated_tasks(*args)
-    assert (raised.value.status, raised.value.code, raised.value.retryable) == (
-        409,
-        "evaluation_inputs_changed",
-        False,
-    )
-    settings.expected_inputs_digest = None
-    with pytest.raises(ValueError, match="holds no task"):
-        EvaluationAdmission.evaluated_tasks(*args)
-
-
-@pytest.mark.unit
-@given(st.lists(st.sampled_from(["eval", "train"]), max_size=5), st.booleans())
-def test_an_absent_sample_store_is_an_empty_eval_split(splits, available):
-    rows = [SimpleNamespace(sample_id="task", digest=str(i), split=split) for i, split in enumerate(splits)]
-    samples = SimpleNamespace(listed_imported_tasks=lambda: rows) if available else None
+@pytest.mark.property
+@given(
+    st.lists(st.tuples(st.sampled_from(["task", "second", "third"]), st.sampled_from(["eval", "train"])), max_size=12)
+)
+@example([("task", "train"), ("second", "eval"), ("task", "eval"), ("second", "eval")])
+def test_only_first_eval_rows_in_listing_order_feed_task_selection(entries):
+    rows = [SimpleNamespace(sample_id=name, digest=str(i), split=split) for i, (name, split) in enumerate(entries)]
+    samples = SimpleNamespace(listed_imported_tasks=lambda: rows)
     storage = SimpleNamespace(sample_store=lambda name, store: samples)
     admission = SimpleNamespace(access=SimpleNamespace(registry=SimpleNamespace(storage=storage)))
-    result = EvaluationAdmission.eval_split(admission, SimpleNamespace(name="s", store=None))
-    assert result == ({"task": str(splits.index("eval"))} if available and "eval" in splits else {})
+    current = SimpleNamespace(name="s", store=None)
+    held = EvaluationAdmission.eval_split(admission, current)
+    order = dict.fromkeys(name for name, split in entries if split == "eval")
+    assert list(held.items()) == [(name, str(entries.index((name, "eval")))) for name in order]
+    if held:
+        settings = SimpleNamespace(
+            benchmark=None,
+            collection=None,
+            expected_inputs_digest=inputs_digest(held, None),
+            sampled_task_names=lambda names, _: names,
+        )
+        assert EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, held) == (tuple(order), None)
+    samples = None
+    assert EvaluationAdmission.eval_split(admission, current) == {}
