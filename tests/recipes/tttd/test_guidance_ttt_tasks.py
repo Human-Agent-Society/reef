@@ -431,3 +431,679 @@ def test_executor_output_budget_configuration(monkeypatch):
     monkeypatch.setenv("GUIDANCE_EXECUTOR_MAX_TOKENS", "0")
     with pytest.raises(ValueError, match="max_tokens"):
         RunConfig.load()
+
+
+def start_protocol_judge(judge, *, max_workers: int = 1) -> str:
+    import contextlib
+    import socket
+    import time
+    import urllib.request
+
+    from recipes.tttd.examples.guidance_ttt.judges.protocol import serve
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    thread = threading.Thread(
+        target=serve, args=(judge,), kwargs={"port": port, "max_workers": max_workers}, daemon=True
+    )
+    thread.start()
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(200):
+        with contextlib.suppress(OSError):
+            urllib.request.urlopen(f"{url}/health", timeout=1).close()
+            return url
+        time.sleep(0.02)
+    raise RuntimeError("protocol judge server did not start")
+
+
+def test_judge_queue_wait_does_not_exhaust_candidate_timeout():
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from recipes.tttd.examples.guidance_ttt.judges.protocol import Judge
+
+    first_started = threading.Event()
+
+    class SlowThenFastJudge(Judge):
+        def __call__(self, pid: str, language: str, code: str) -> dict:
+            if "slow" in code:
+                first_started.set()
+                time.sleep(0.35)
+                return {"valid": False, "score": 0.0, "message": "candidate timed out"}
+            time.sleep(0.08)
+            return {"valid": True, "score": 1.5, "message": "ok"}
+
+    url = start_protocol_judge(SlowThenFastJudge(), max_workers=1)
+    scorer = JudgeScorer(url, problem_id="trimul", language="python", timeout_s=0.45, poll_interval_s=0.02)
+
+    def _submit_fast(index: int):
+        return scorer(f"# fast {index}\nx = 1\n")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        slow_future = pool.submit(scorer, "# slow\nx = 1\n")
+        assert first_started.wait(timeout=5)
+        fast_futures = [pool.submit(_submit_fast, index) for index in range(3)]
+        slow_result = slow_future.result(timeout=10)
+        fast_results = [future.result(timeout=10) for future in fast_futures]
+
+    assert (slow_result.valid, slow_result.reward, slow_result.status) == (False, 0.0, "invalid")
+    assert [(result.valid, result.reward) for result in fast_results] == [(True, 1.5)] * 3
+
+
+def test_judge_stalled_queue_times_out_and_keeps_running_budget(monkeypatch):
+    import urllib.error
+
+    from recipes.tttd.examples.guidance_ttt.harness import scorer as scorer_module
+
+    with pytest.raises(ValueError, match="queue timeout"):
+        JudgeScorer("http://judge.invalid", timeout_s=5.0, queue_timeout_s=0.0)
+    with pytest.raises(ValueError, match="queue timeout"):
+        JudgeScorer("http://judge.invalid", timeout_s=5.0, queue_timeout_s=float("inf"))
+
+    now = [0.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(scorer_module.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(scorer_module.time, "sleep", fake_sleep)
+    monkeypatch.setattr(scorer_module, "_submit", lambda *args, **kwargs: "sid-1")
+
+    # Infinite queued responses must fail at queue_timeout_s rather than extending forever.
+    now[0] = 0.0
+    monkeypatch.setattr(scorer_module, "_get_json", lambda *args, **kwargs: {"status": "queued"})
+    stalled = JudgeScorer("http://judge.invalid", timeout_s=5.0, queue_timeout_s=12.0, poll_interval_s=2.0)
+    with pytest.raises(JudgeUnavailableError, match="queue wait timed out after 12s"):
+        stalled("int main() {}")
+    assert now[0] == 12.0
+
+    # A queued submission followed by transient poll errors still stops at queue_timeout_s
+    # instead of waiting until the extended evaluation deadline (8 + 5 = 13s).
+    now[0] = 0.0
+
+    def queued_then_unreachable(*args, **kwargs):
+        if now[0] <= 8.0:
+            return {"status": "queued"}
+        raise urllib.error.URLError("temporary network drop")
+
+    monkeypatch.setattr(scorer_module, "_get_json", queued_then_unreachable)
+    with pytest.raises(JudgeUnavailableError, match="queue wait timed out after 12s"):
+        stalled("int main() {}")
+    assert now[0] == 12.0
+
+    # Healthy queue wait does not shorten the candidate's running evaluation budget,
+    # even when the running candidate finishes after queue_timeout_s.
+    now[0] = 0.0
+
+    def queued_then_running_then_done(*args, **kwargs):
+        if now[0] < 10.0:
+            return {"status": "queued"}
+        if now[0] < 13.0:
+            return {"status": "running"}
+        return {"status": "done", "score": 2.0, "scoreUnbounded": 2.0, "valid": True}
+
+    monkeypatch.setattr(scorer_module, "_get_json", queued_then_running_then_done)
+    healthy = JudgeScorer("http://judge.invalid", timeout_s=5.0, queue_timeout_s=12.0, poll_interval_s=1.0)
+    result = healthy("int main() {}")
+    assert (result.valid, result.reward) == (True, 2.0)
+    assert now[0] == 13.0
+
+
+def test_judge_protocol_reports_queued_and_running_and_times_out_running():
+    import time
+    import urllib.request
+
+    from recipes.tttd.examples.guidance_ttt.harness.scorer import _submit
+    from recipes.tttd.examples.guidance_ttt.judges.protocol import Judge
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingJudge(Judge):
+        def __call__(self, pid: str, language: str, code: str) -> dict:
+            started.set()
+            release.wait(timeout=5)
+            return {"valid": True, "score": 1.0}
+
+    url = start_protocol_judge(BlockingJudge(), max_workers=1)
+    try:
+        first_sid = _submit(url, problem_id="trimul", language="python", code="# first", timeout_s=5)
+        assert started.wait(timeout=5)
+        with urllib.request.urlopen(f"{url}/result/{first_sid}", timeout=5) as response:
+            assert json.loads(response.read())["status"] == "running"
+        second_sid = _submit(url, problem_id="trimul", language="python", code="# second", timeout_s=5)
+        with urllib.request.urlopen(f"{url}/result/{second_sid}", timeout=5) as response:
+            assert json.loads(response.read())["status"] == "queued"
+
+        # A running candidate that never finishes still raises JudgeUnavailableError.
+        running_url = start_protocol_judge(BlockingJudge(), max_workers=1)
+        impatient = JudgeScorer(
+            running_url, problem_id="trimul", language="python", timeout_s=0.15, poll_interval_s=0.02
+        )
+        started_at = time.monotonic()
+        with pytest.raises(JudgeUnavailableError, match="evaluation timed out"):
+            impatient("# hangs")
+        assert time.monotonic() - started_at < 2.0
+    finally:
+        release.set()
+
+
+def test_judge_protocol_preserves_non_ascii_utf8_programs():
+    import contextlib
+    import io
+
+    from recipes.tttd.examples.guidance_ttt.judges.protocol import Judge, parse_submission
+
+    received: list[str] = []
+
+    class CapturingJudge(Judge):
+        def __call__(self, pid: str, language: str, code: str) -> dict:
+            received.append(code)
+            if pid == "trimul":
+                return {"valid": True, "score": 1.0}
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exec(compile(code, "candidate", "exec"), {})
+            return {"valid": True, "score": 1.0, "message": output.getvalue().strip()}
+
+    url = start_protocol_judge(CapturingJudge(), max_workers=1)
+    programs = [
+        ("# λ is the penalty, α ≤ 1\nprint(0.5)\n", "0.5"),
+        ("label = 'α → β'\nprint(len(label))\n", "5"),
+        ("λ_max = 0.5\nprint(λ_max)\n", "0.5"),
+    ]
+    for code, expected in programs:
+        result = JudgeScorer(url, language="python", poll_interval_s=0.02)(code)
+        assert result.valid is True
+        assert result.message == expected
+        assert received[-1] == code
+
+    released = (EXAMPLE_DIR / "solutions" / "trimul_qwen3_14b.py").read_text(encoding="utf-8").strip()
+    result = JudgeScorer(url, problem_id="trimul", language="python", poll_interval_s=0.02)(released)
+    assert result.valid is True
+    assert received[-1] == released
+
+    boundary = "test-boundary"
+    bad_body = (
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="code"; filename="solution.py"\r\n'
+            "Content-Type: text/x-python\r\n\r\n"
+        ).encode()
+        + b"\xff\xfe"
+        + f"\r\n--{boundary}--\r\n".encode()
+    )
+    with pytest.raises(UnicodeDecodeError):
+        parse_submission(f"multipart/form-data; boundary={boundary}", bad_body)
+
+
+@pytest.mark.parametrize(
+    ("task", "initial_env", "expected_url"),
+    [
+        ("polyomino_packing", None, "http://host.docker.internal:8081"),
+        ("polyomino_packing", "", "http://host.docker.internal:8081"),
+        ("polyomino_packing", "http://custom-judge:9999", "http://custom-judge:9999"),
+        ("lasso_path", None, "http://host.docker.internal:8082"),
+        ("ahc058", None, "http://host.docker.internal:8082"),
+        ("trimul", None, "http://host.docker.internal:8082"),
+    ],
+)
+def test_run_py_sets_documented_judge_container_default_and_clears_compose_vars(
+    tmp_path, task: str, initial_env: str | None, expected_url: str
+):
+    import os
+
+    pytest.importorskip("reef_eval")
+    compose = (EXAMPLE_DIR / "harbor" / task / "environment" / "docker-compose.yaml").read_text()
+    assert "FRONTIERCS_JUDGE_URL" not in compose
+    assert "FRONTIERCS_PROBLEM_ID" not in compose
+
+    stub = """
+import json, os, runpy
+from pathlib import Path
+from types import SimpleNamespace
+import reef_eval
+from reef_eval.executors import _unset_compose_vars
+
+class _StubLab:
+    def __init__(self, path):
+        self.store = SimpleNamespace(delete_prefix=lambda _key: None)
+    async def run(self, task_dir, agent):
+        unset = _unset_compose_vars(Path(task_dir))
+        print(json.dumps({"url": os.environ.get("GUIDANCE_JUDGE_CONTAINER_URL"), "unset": unset}))
+        return SimpleNamespace(key="k", tags={}, rewards={"reward": 1.0}, uri="u")
+
+reef_eval.Lab = _StubLab
+runpy.run_path("run.py", run_name="__main__")
+"""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"GUIDANCE_JUDGE_CONTAINER_URL", "FRONTIERCS_JUDGE_URL", "FRONTIERCS_PROBLEM_ID"}
+    }
+    if initial_env is not None:
+        env["GUIDANCE_JUDGE_CONTAINER_URL"] = initial_env
+    env.update(
+        GUIDANCE_TASK=task,
+        GUIDANCE_STATE_DIR=str(tmp_path / "state"),
+        PYTHONPATH=str(EXAMPLE_DIR),
+    )
+    done = subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    reported = json.loads(done.stdout.splitlines()[0])
+    assert reported == {"url": expected_url, "unset": []}
+
+
+@pytest.mark.parametrize(
+    ("dotenv_contents", "initial_env", "expected_url"),
+    [
+        ("GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", None, "http://from-dotenv:9999"),
+        ("export GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", None, "http://from-dotenv:9999"),
+        (
+            'export GUIDANCE_JUDGE_CONTAINER_URL="http://from-dotenv:9999/v1#frag" # comment\n',
+            None,
+            "http://from-dotenv:9999/v1#frag",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL='http://from-dotenv:9999' # comment\n",
+            None,
+            "http://from-dotenv:9999",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999 # comment\n",
+            None,
+            "http://from-dotenv:9999",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999#frag\n",
+            None,
+            "http://from-dotenv:9999#frag",
+        ),
+        (
+            'GUIDANCE_JUDGE_CONTAINER_URL="http://from-dotenv:9999/\\"q\\""\n',
+            None,
+            'http://from-dotenv:9999/"q"',
+        ),
+        (
+            "export GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n",
+            "",
+            "http://from-dotenv:9999",
+        ),
+        ('GUIDANCE_JUDGE_CONTAINER_URL="" # empty\n', None, "http://host.docker.internal:8082"),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://old:1\nGUIDANCE_JUDGE_CONTAINER_URL=\n",
+            None,
+            "http://host.docker.internal:8082",
+        ),
+        (
+            "# GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n",
+            None,
+            "http://host.docker.internal:8082",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n",
+            "http://from-shell:7777",
+            "http://from-shell:7777",
+        ),
+    ],
+)
+def test_run_py_preserves_judge_container_url_from_dotenv(
+    tmp_path, dotenv_contents: str, initial_env: str | None, expected_url: str
+):
+    import os
+
+    example_root = tmp_path / "example"
+    env_dir = example_root / "harbor" / "lasso_path" / "environment"
+    env_dir.mkdir(parents=True)
+    (env_dir / ".env").write_text(dotenv_contents, encoding="utf-8")
+
+    stub = """
+import json, os, runpy, sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+import harness.config as config_module
+
+fake_task_dir = Path(os.environ["FAKE_TASK_DIR"])
+config_module.RunConfig.task_dir = property(lambda self: fake_task_dir)
+
+class _StubLab:
+    def __init__(self, path):
+        self.store = SimpleNamespace(delete_prefix=lambda _key: None)
+    async def run(self, task_dir, agent):
+        print(json.dumps({"url": os.environ.get("GUIDANCE_JUDGE_CONTAINER_URL")}))
+        return SimpleNamespace(key="k", tags={}, rewards={"reward": 1.0}, uri="u")
+
+reef_eval = ModuleType("reef_eval")
+reef_eval.Lab = _StubLab
+sys.modules["reef_eval"] = reef_eval
+runpy.run_path("run.py", run_name="__main__")
+"""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"GUIDANCE_JUDGE_CONTAINER_URL", "FRONTIERCS_JUDGE_URL", "FRONTIERCS_PROBLEM_ID"}
+    }
+    if initial_env is not None:
+        env["GUIDANCE_JUDGE_CONTAINER_URL"] = initial_env
+    env.update(
+        GUIDANCE_TASK="lasso_path",
+        GUIDANCE_STATE_DIR=str(tmp_path / "state"),
+        FAKE_TASK_DIR=str(example_root / "harbor" / "lasso_path"),
+        PYTHONPATH=str(EXAMPLE_DIR),
+    )
+    done = subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.splitlines()[0]) == {"url": expected_url}
+
+
+@pytest.mark.parametrize(
+    ("dotenv_contents", "extra_env", "expected_url"),
+    [
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT}\n",
+            {},
+            "http://custom:9999",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:$JUDGE_PORT\n",
+            {},
+            "http://custom:9999",
+        ),
+        (
+            'export JUDGE_PORT=9999\nBASE="http://custom:$JUDGE_PORT"\nGUIDANCE_JUDGE_CONTAINER_URL="${BASE}/v1"\n',
+            {},
+            "http://custom:9999/v1",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL='http://custom:$JUDGE_PORT/${JUDGE_PORT}/$$'\n",
+            {},
+            "http://custom:$JUDGE_PORT/${JUDGE_PORT}/$$",
+        ),
+        (
+            "RAW='http://custom:${JUDGE_PORT}'\nJUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=${RAW}\n",
+            {},
+            "http://custom:${JUDGE_PORT}",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT}/$$JUDGE_PORT\n",
+            {},
+            "http://custom:9999/$JUDGE_PORT",
+        ),
+        (
+            'JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL="http://custom:${JUDGE_PORT}/$${JUDGE_PORT}/$$$${JUDGE_PORT}"\n',
+            {},
+            "http://custom:9999/${JUDGE_PORT}/$${JUDGE_PORT}",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://custom:${MISSING:-9001}\n",
+            {},
+            "http://custom:9001",
+        ),
+        (
+            "EMPTY=\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${EMPTY:-9002}\n",
+            {},
+            "http://custom:9002",
+        ),
+        (
+            "SET=9003\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${SET:-9002}\n",
+            {},
+            "http://custom:9003",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://custom:${MISSING-9004}\n",
+            {},
+            "http://custom:9004",
+        ),
+        (
+            "EMPTY=\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${EMPTY-9005}/end\n",
+            {},
+            "http://custom:/end",
+        ),
+        (
+            "SET=9006\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${SET-9005}\n",
+            {},
+            "http://custom:9006",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://custom${MISSING:+:9007}/end\n",
+            {},
+            "http://custom/end",
+        ),
+        (
+            "EMPTY=\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${EMPTY:+:9008}/end\n",
+            {},
+            "http://custom/end",
+        ),
+        (
+            "SET=1\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${SET:+:9009}/end\n",
+            {},
+            "http://custom:9009/end",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://custom${MISSING+:9010}/end\n",
+            {},
+            "http://custom/end",
+        ),
+        (
+            "EMPTY=\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${EMPTY+:9011}/end\n",
+            {},
+            "http://custom:9011/end",
+        ),
+        (
+            "SET=1\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${SET+:9012}/end\n",
+            {},
+            "http://custom:9012/end",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=${MISSING:-http://custom:${JUDGE_PORT}}\n",
+            {},
+            "http://custom:9999",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT}\n",
+            {"JUDGE_PORT": "7777"},
+            "http://custom:7777",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT:-8082}\n",
+            {"JUDGE_PORT": ""},
+            "http://custom:8082",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT-8082}/end\n",
+            {"JUDGE_PORT": ""},
+            "http://custom:/end",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${JUDGE_PORT:+:8082}/end\n",
+            {"JUDGE_PORT": ""},
+            "http://custom/end",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${JUDGE_PORT+:8082}/end\n",
+            {"JUDGE_PORT": ""},
+            "http://custom:8082/end",
+        ),
+    ],
+)
+def test_run_py_expands_dotenv_references_with_compose_precedence(
+    tmp_path, dotenv_contents: str, extra_env: dict[str, str], expected_url: str
+):
+    import os
+
+    example_root = tmp_path / "example"
+    env_dir = example_root / "harbor" / "lasso_path" / "environment"
+    env_dir.mkdir(parents=True)
+    (env_dir / ".env").write_text(dotenv_contents, encoding="utf-8")
+
+    stub = """
+import json, os, runpy, sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+import harness.config as config_module
+
+fake_task_dir = Path(os.environ["FAKE_TASK_DIR"])
+config_module.RunConfig.task_dir = property(lambda self: fake_task_dir)
+
+class _StubLab:
+    def __init__(self, path):
+        self.store = SimpleNamespace(delete_prefix=lambda _key: None)
+    async def run(self, task_dir, agent):
+        print(json.dumps({"url": os.environ.get("GUIDANCE_JUDGE_CONTAINER_URL")}))
+        return SimpleNamespace(key="k", tags={}, rewards={"reward": 1.0}, uri="u")
+
+reef_eval = ModuleType("reef_eval")
+reef_eval.Lab = _StubLab
+sys.modules["reef_eval"] = reef_eval
+runpy.run_path("run.py", run_name="__main__")
+"""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "GUIDANCE_JUDGE_CONTAINER_URL",
+            "FRONTIERCS_JUDGE_URL",
+            "FRONTIERCS_PROBLEM_ID",
+            "JUDGE_PORT",
+            "MISSING",
+            "EMPTY",
+            "SET",
+            "RAW",
+            "BASE",
+        }
+    }
+    env.update(extra_env)
+    env.update(
+        GUIDANCE_TASK="lasso_path",
+        GUIDANCE_STATE_DIR=str(tmp_path / "state"),
+        FAKE_TASK_DIR=str(example_root / "harbor" / "lasso_path"),
+        PYTHONPATH=str(EXAMPLE_DIR),
+    )
+    done = subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.splitlines()[0]) == {"url": expected_url}
+
+
+@pytest.mark.parametrize("initial_env", [None, ""])
+def test_run_py_export_dotenv_passes_real_unset_compose_vars(tmp_path, initial_env: str | None):
+    import os
+
+    pytest.importorskip("reef_eval")
+    example_root = tmp_path / "example"
+    env_dir = example_root / "harbor" / "lasso_path" / "environment"
+    env_dir.mkdir(parents=True)
+    compose = (EXAMPLE_DIR / "harbor" / "lasso_path" / "environment" / "docker-compose.yaml").read_text(
+        encoding="utf-8"
+    )
+    (env_dir / "docker-compose.yaml").write_text(compose, encoding="utf-8")
+    (env_dir / ".env").write_text(
+        'export GUIDANCE_JUDGE_CONTAINER_URL="http://from-dotenv:9999" # custom\n', encoding="utf-8"
+    )
+
+    stub = """
+import json, os, runpy
+from pathlib import Path
+from types import SimpleNamespace
+import reef_eval
+from reef_eval.executors import _unset_compose_vars
+import harness.config as config_module
+
+fake_task_dir = Path(os.environ["FAKE_TASK_DIR"])
+config_module.RunConfig.task_dir = property(lambda self: fake_task_dir)
+
+class _StubLab:
+    def __init__(self, path):
+        self.store = SimpleNamespace(delete_prefix=lambda _key: None)
+    async def run(self, task_dir, agent):
+        unset = _unset_compose_vars(Path(task_dir))
+        print(json.dumps({"url": os.environ.get("GUIDANCE_JUDGE_CONTAINER_URL"), "unset": unset}))
+        return SimpleNamespace(key="k", tags={}, rewards={"reward": 1.0}, uri="u")
+
+before = _unset_compose_vars(fake_task_dir)
+reef_eval.Lab = _StubLab
+runpy.run_path("run.py", run_name="__main__")
+print(json.dumps({"before": before}))
+"""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"GUIDANCE_JUDGE_CONTAINER_URL", "FRONTIERCS_JUDGE_URL", "FRONTIERCS_PROBLEM_ID"}
+    }
+    if initial_env is not None:
+        env["GUIDANCE_JUDGE_CONTAINER_URL"] = initial_env
+    env.update(
+        GUIDANCE_TASK="lasso_path",
+        GUIDANCE_STATE_DIR=str(tmp_path / "state"),
+        FAKE_TASK_DIR=str(example_root / "harbor" / "lasso_path"),
+        PYTHONPATH=str(EXAMPLE_DIR),
+    )
+    done = subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    reported = json.loads(lines[0])
+    assert reported == {"url": "http://from-dotenv:9999", "unset": []}
+    before = json.loads(lines[-1])["before"]
+    if initial_env is None:
+        assert before == ["GUIDANCE_JUDGE_CONTAINER_URL"]
+    else:
+        assert before == []
+
+
+def test_run_py_retries_failed_or_rewardless_trial_and_keeps_success(tmp_path):
+    import os
+
+    pytest.importorskip("reef_eval")
+    stub = """
+import os, runpy
+from pathlib import Path
+from reef_eval.executors import HarborExecutor
+from reef_eval.types import EpisodeResult
+
+log = Path(os.environ["TRIAL_LOG"])
+
+async def execute(self, spec):
+    attempt = len(log.read_text().splitlines()) + 1 if log.exists() else 1
+    with log.open("a") as handle:
+        handle.write(f"attempt-{attempt}\\n")
+    if attempt == 1:
+        return EpisodeResult(rewards={}, uri="trial-1", error="transient failure")
+    if attempt == 2:
+        return EpisodeResult(rewards={}, uri="trial-2")
+    return EpisodeResult(rewards={"reward": 2.6}, uri="trial-3")
+
+HarborExecutor.execute = execute
+runpy.run_path("run.py", run_name="__main__")
+"""
+    trial_log = tmp_path / "trials.log"
+    env = {
+        **os.environ,
+        "GUIDANCE_TASK": "lasso_path",
+        "GUIDANCE_STATE_DIR": str(tmp_path / "state"),
+        "TRIAL_LOG": str(trial_log),
+        "PYTHONPATH": str(EXAMPLE_DIR),
+    }
+
+    def run_once() -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
+
+    first = run_once()
+    assert first.returncode != 0
+    assert "Harbor trial failed: transient failure" in first.stderr
+
+    second = run_once()
+    assert second.returncode != 0
+    assert "Harbor trial returned no rewards: trial-2" in second.stderr
+
+    third = run_once()
+    assert third.returncode == 0, third.stderr
+    assert "rollout reward: {'reward': 2.6}" in third.stdout
+
+    fourth = run_once()
+    assert fourth.returncode == 0, fourth.stderr
+    assert "rollout reward: {'reward': 2.6}" in fourth.stdout
+    assert len(trial_log.read_text().splitlines()) == 3
