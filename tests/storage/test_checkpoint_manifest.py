@@ -1,0 +1,217 @@
+"""The files a training image publishes and a backend reads through the public plugin API."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from dataclasses import asdict, replace
+from pathlib import Path
+
+import pytest
+
+from reef.plugins.training_backend import (
+    CheckpointFile,
+    CheckpointManifest,
+    verify_checkpoint,
+    write_checkpoint_atomic,
+)
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def attempt(tmp_path: Path) -> Path:
+    directory = tmp_path / "7" / "run-a"
+    directory.mkdir(parents=True)
+    return directory
+
+
+def shard(name: str, data: bytes) -> CheckpointFile:
+    return CheckpointFile(name, len(data), hashlib.sha256(data).hexdigest())
+
+
+def checkpoint(*files: CheckpointFile) -> CheckpointManifest:
+    return CheckpointManifest(1, "job-1", "run-a", 7, files, {"seed": 10})
+
+
+def test_image_publishes_a_manifest_that_a_backend_can_check(attempt: Path) -> None:
+    # A safetensors file with one U8 tensor of length two and a separate optimizer state.
+    header = b'{"w":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}'.ljust(56)
+    weights = len(header).to_bytes(8, "little") + header + b"ab"
+    (attempt / "model.safetensors").write_bytes(weights)
+    (attempt / "state").mkdir()
+    (attempt / "state/optimizer").write_bytes(b"state")
+    files = (shard("model.safetensors", weights), shard("state/optimizer", b"state"))
+
+    manifest = CheckpointManifest(1, "job-1", "run-a", 7, files, {"seed": 10})
+    marker = write_checkpoint_atomic(attempt, manifest)
+    verified = verify_checkpoint(attempt)
+    if verified.job_id != "job-1":
+        raise ValueError("wrong training job")
+
+    assert verified == manifest
+    assert marker == attempt / "manifest.json"
+    assert json.loads(marker.read_bytes()) == {
+        "schema_version": 1,
+        "job_id": "job-1",
+        "attempt_id": "run-a",
+        "step": 7,
+        "files": [
+            {"relative_path": name, "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            for name, data in [("model.safetensors", weights), ("state/optimizer", b"state")]
+        ],
+        "metadata": {"seed": 10},
+    }
+    (attempt / "state/optimizer").unlink()
+    with pytest.raises(ValueError, match="optimizer"):
+        verify_checkpoint(attempt)
+
+
+def test_every_byte_and_length_matter_before_publication_and_on_each_read(attempt: Path, monkeypatch) -> None:
+    path = attempt / "weights"
+    data = b"abcdefgh"
+    manifest = checkpoint(shard("weights", data))
+    path.write_bytes(data)
+    times = path.stat()
+    fstat = os.fstat
+
+    def same_metadata(fd):
+        # Model a filesystem whose clock did not advance between writes, including ctime.
+        current = fstat(fd)
+        if os.path.samestat(current, times) and current.st_size == times.st_size:
+            return times
+        return current
+
+    monkeypatch.setattr(os, "fstat", same_metadata)
+    mutations = [data[:i] + bytes([byte ^ 1]) + data[i + 1 :] for i, byte in enumerate(data)]
+    for publish in (True, False):
+        if not publish:
+            path.write_bytes(data)
+            write_checkpoint_atomic(attempt, manifest)
+            assert verify_checkpoint(attempt) == manifest
+        for changed in [*mutations, *(data[:i] for i in range(len(data))), data + b"x"]:
+            path.write_bytes(changed)
+            os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+            with pytest.raises(ValueError, match="sha256" if len(changed) == len(data) else "size"):
+                if publish:
+                    write_checkpoint_atomic(attempt, manifest)
+                else:
+                    verify_checkpoint(attempt)
+            if publish:
+                assert list(attempt.iterdir()) == [path]
+    path.write_bytes(data)
+    (attempt / "manifest.json").unlink()
+    with pytest.raises(ValueError, match=r"manifest\.json"):
+        verify_checkpoint(attempt)
+
+
+@pytest.mark.parametrize("data", [b"", b"\x02", (2**64 - 1).to_bytes(8, "little") + b"{}", b"\x02" + bytes(7) + b"{"])
+def test_matching_digest_cannot_hide_a_truncated_safetensors_header(attempt: Path, data: bytes) -> None:
+    name = "model.safetensors"
+    (attempt / name).write_bytes(data)
+    manifest = checkpoint(shard(name, data))
+    with pytest.raises(ValueError, match="header"):
+        write_checkpoint_atomic(attempt, manifest)
+    (attempt / "manifest.json").write_text(json.dumps(asdict(manifest)))
+    with pytest.raises(ValueError, match="header"):
+        verify_checkpoint(attempt)
+
+
+def test_a_stale_attempt_cannot_replace_a_commit_or_publish_under_another_name(attempt: Path) -> None:
+    (attempt / "w").write_bytes(b"a")
+    manifest = checkpoint(shard("w", b"a"))
+    for stale in (replace(manifest, step=8), replace(manifest, attempt_id="run-b")):
+        with pytest.raises(ValueError, match="directory"):
+            write_checkpoint_atomic(attempt, stale)
+        assert not (attempt / "manifest.json").exists()
+    write_checkpoint_atomic(attempt, manifest)
+    with pytest.raises(FileExistsError):
+        write_checkpoint_atomic(attempt, replace(manifest, job_id="another-job"))
+    assert verify_checkpoint(attempt) == manifest
+    elsewhere = attempt.rename(attempt.with_name("run-b"))
+    with pytest.raises(ValueError, match="directory"):
+        verify_checkpoint(elsewhere)
+
+
+@pytest.mark.parametrize("operation", ["fsync", "link"])
+def test_failure_at_publication_leaves_no_marker_or_temporary(attempt: Path, monkeypatch, operation: str) -> None:
+    (attempt / "w").write_bytes(b"w")
+
+    def fail(*args, **kwargs):
+        assert not (attempt / "manifest.json").exists()
+        raise OSError("publish failed")
+
+    monkeypatch.setattr(os, operation, fail)
+    with pytest.raises(OSError, match="publish failed"):
+        write_checkpoint_atomic(attempt, checkpoint(shard("w", b"w")))
+    assert list(attempt.iterdir()) == [attempt / "w"]
+
+
+@pytest.mark.parametrize("entry", ["step", "attempt", "nested", "shard", "marker"])
+def test_a_link_to_identical_content_is_refused(attempt: Path, entry: str) -> None:
+    nested = attempt / "nested"
+    nested.mkdir()
+    weights = nested / "w"
+    weights.write_bytes(b"w")
+    manifest = checkpoint(shard("nested/w", b"w"))
+    marker = write_checkpoint_atomic(attempt, manifest)
+    path = {"step": attempt.parent, "attempt": attempt, "nested": nested, "shard": weights, "marker": marker}[entry]
+    original = path.rename(path.with_name("moved"))
+    path.symlink_to(original)
+    with pytest.raises((OSError, ValueError)):
+        verify_checkpoint(attempt)
+    if entry == "marker":
+        with pytest.raises(FileExistsError):
+            write_checkpoint_atomic(attempt, manifest)
+        assert marker.is_symlink()
+    else:
+        marker.unlink()
+        with pytest.raises((OSError, ValueError)):
+            write_checkpoint_atomic(attempt, manifest)
+        assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "name", ["", ".", "..", "./w", "../w", "/w", "a//w", "a/../w", "a\\w", "w\0", "manifest.json"]
+)
+def test_file_names_are_unambiguous_and_relative(name: str) -> None:
+    with pytest.raises(ValueError, match="relative_path"):
+        shard(name, b"w")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"schema_version": 2},
+        {"schema_version": True},
+        {"step": -1},
+        {"step": True},
+        {"attempt_id": ".."},
+        {"job_id": ""},
+        {"files": []},
+        {"files": [asdict(shard("w", b"a"))] * 2},
+        {"files": [{"relative_path": "w", "size_bytes": True, "sha256": hashlib.sha256(b"a").hexdigest()}]},
+        {"files": [{"relative_path": "w", "size_bytes": 1, "sha256": "?"}]},
+        {"metadata": {"invalid": float("nan")}},
+        {"unknown": None},
+    ],
+)
+def test_bad_format_or_identity_cannot_be_used_to_resume(attempt: Path, change: dict) -> None:
+    (attempt / "w").write_bytes(b"a")
+    value = asdict(checkpoint(shard("w", b"a")))
+    (attempt / "manifest.json").write_text(json.dumps(value | change))
+    with pytest.raises(ValueError):
+        verify_checkpoint(attempt)
+
+
+def test_a_marker_cannot_name_two_job_ids_or_exceed_the_size_limit(attempt: Path) -> None:
+    (attempt / "w").write_bytes(b"a")
+    marker = write_checkpoint_atomic(attempt, checkpoint(shard("w", b"a")))
+    marker.write_bytes(b'{"job_id":"wrong",' + marker.read_bytes()[1:])
+    with pytest.raises(ValueError, match="duplicate key"):
+        verify_checkpoint(attempt)
+    with marker.open("wb") as stream:
+        stream.truncate(16 * 1024 * 1024 + 1)
+    with pytest.raises(ValueError, match="16 MiB"):
+        verify_checkpoint(attempt)
