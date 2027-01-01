@@ -8,6 +8,7 @@ check one part of the metadata, or read a value from it.
 from __future__ import annotations
 
 import copy
+import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields
@@ -373,6 +374,14 @@ def patched_metadata(metadata: Mapping[str, Any], patch: Mapping[str, Any]) -> d
     for key in FIXED_KEYS:
         if patched.get(key) != metadata.get(key):
             raise ValueError(f"metadata.{key} is set at creation and never changes")
+    if metadata["kind"] == "record" and metadata.get("evaluation_id") is not None:
+        original = metadata.get("evaluation_requires_unique_reply")
+        policy = patched.get("evaluation_requires_unique_reply")
+        # A patch copies legacy container values. Only a literal False permits retry substitution, never 0.
+        if "evaluation_requires_unique_reply" in patch and json.dumps(policy, sort_keys=True) != json.dumps(
+            original, sort_keys=True
+        ):
+            raise ValueError("an evaluation call's reply policy is set at creation and never changes")
     if metadata.get("artifact_id") not in (None, patched.get("artifact_id")):
         raise ValueError("metadata.artifact_id is set once and never changes")
     check_finite_numbers(patched, "metadata")
