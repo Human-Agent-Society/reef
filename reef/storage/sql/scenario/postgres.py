@@ -513,7 +513,7 @@ class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
             .join(stores, stores.c.storage_id == database.evaluation_table.c.storage_id)
             .where(stores.c.active_key.is_not(None))
         )
-        with database.transaction(read_only=True) as connection:
+        with database.transaction(single_read=True) as connection:
             return {digest for text in connection.scalars(query) for digest in json.loads(text)}
 
     @property
