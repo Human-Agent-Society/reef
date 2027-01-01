@@ -65,6 +65,32 @@ def pack_carry(carried: Mapping[PurePosixPath, Path]) -> str | None:
     return text
 
 
+def carry_link_target(path: PurePosixPath, links: Mapping[PurePosixPath, str]) -> PurePosixPath | None:
+    """Resolve parent components in the archived tree. The host must never resolve a container path."""
+    target = path.parent / links[path]
+    if ".." not in target.parts:
+        return target
+    # The tar data filter normalizes link names. Resolve intervening aliases first so
+    # alias/../value keeps the parent of the alias destination, even for a later member.
+    current = PurePosixPath("/")
+    pending = list(reversed(target.parts[1:]))
+    followed = 0
+    while pending:
+        part = pending.pop()
+        if part == "..":
+            current = current.parent
+        elif current / part in links and pending:
+            followed += 1
+            if followed > 40:
+                return None
+            replacement = current / links[current / part]
+            current = PurePosixPath("/")
+            pending.extend(reversed(replacement.parts[1:]))
+        else:
+            current /= part
+    return current
+
+
 def unpack_carry(text: str | None, carry: Iterable[PurePosixPath], directory: Path) -> dict[PurePosixPath, Path]:
     """Unpack the carried files of ``text`` (``pack_carry``) into ``directory``, and map each path of ``carry``, an
     absolute container path, that it holds to its copy. A member outside the carry paths, or one that leaves
@@ -73,16 +99,22 @@ def unpack_carry(text: str | None, carry: Iterable[PurePosixPath], directory: Pa
         return {}
     allowed = set(carry)
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(text)), mode="r:gz") as archive:
+        entries = archive.getmembers()
+        links = {PurePosixPath("/", entry.name): entry.linkname for entry in entries if entry.issym()}
         members = []
-        for member in archive.getmembers():
+        for member in entries:
             path = PurePosixPath("/", member.name)
             if ".." in path.parts or not any(path == root or root in path.parents for root in allowed):
                 raise ValueError(f"the carried files hold {member.name}, outside the recipe's carry paths")
             if member.issym():
                 # Interpret links in the container's tree. Never dereference a
                 # container path on the host, even when unpacking an older round.
-                target = PurePosixPath(posixpath.normpath(str(path.parent / member.linkname)))
+                target = carry_link_target(path, links)
+                if target is None:
+                    logger.warning("skipping carried link %s: too many symbolic links", member.name)
+                    continue
                 if not any(target == root or root in target.parents for root in allowed):
+                    logger.warning("skipping carried link %s: target outside carry paths", member.name)
                     continue
                 member = member.replace(linkname=posixpath.relpath(target, path.parent))
             members.append(member)

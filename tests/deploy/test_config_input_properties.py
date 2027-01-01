@@ -36,3 +36,15 @@ def test_yaml_merge_override_is_distinct_from_two_explicit_keys(old, new):
         path.write_text(body + "  port: 3\n")
         with pytest.raises(DeployConfigError, match=r"reef\.port .*lines 4 and 5"):
             load_config(path)
+
+
+@pytest.mark.unit
+@given(value=st.integers(), literal=st.integers())
+def test_literal_merge_spelling_is_independent_of_a_merge_directive(value, literal):
+    from reef.core.yaml_loading import load_yaml_document
+
+    body = f'config:\n  <<: {{lr: {value}}}\n  "<<": {literal}\n'
+    document, repeats = load_yaml_document(body)
+    assert document == {"config": {"lr": value, "<<": literal}}
+    assert not repeats
+    assert load_yaml_document(body + '  "<<": 2\n')[1] == ["config.<< (lines 3 and 4)"]

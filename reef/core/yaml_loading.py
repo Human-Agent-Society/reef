@@ -36,16 +36,18 @@ def repeated_keys(node: yaml.Node, visited: set[yaml.Node], path: str = "") -> l
     visited.add(node)
     repeated: list[str] = []
     if isinstance(node, yaml.MappingNode):
-        first_lines: dict[str, int] = {}
+        first_lines: dict[tuple[str, bool], int] = {}
         for key_node, value_node in node.value:
             if not isinstance(key_node, yaml.ScalarNode):
                 continue
             name = f"{path}.{key_node.value}" if path else key_node.value
             line = key_node.start_mark.line + 1
-            if key_node.value in first_lines:
-                repeated.append(f"{name} (lines {first_lines[key_node.value]} and {line})")
+            # A YAML merge directive and a literal string "<<" have different meanings.
+            identity = (key_node.value, key_node.tag == "tag:yaml.org,2002:merge")
+            if identity in first_lines:
+                repeated.append(f"{name} (lines {first_lines[identity]} and {line})")
             else:
-                first_lines[key_node.value] = line
+                first_lines[identity] = line
             repeated.extend(repeated_keys(value_node, visited, name))
     elif isinstance(node, yaml.SequenceNode):
         for index, item in enumerate(node.value):

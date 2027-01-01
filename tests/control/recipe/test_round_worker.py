@@ -435,3 +435,30 @@ def test_carry_restores_links_without_following_them_on_the_host(target):
         else:
             assert link.is_symlink()
             assert str(link.readlink()) == ("missing" if target == "missing" else "value")
+
+
+@pytest.mark.unit
+@given(absolute=st.booleans(), name=st.sampled_from(["alias", "z-alias"]), content=st.text(max_size=12))
+def test_carry_interprets_parent_after_the_archived_symlink(absolute, name, content):
+    with TemporaryDirectory() as root:
+        source = Path(root) / "notes"
+        (source / "real/sub").mkdir(parents=True)
+        (source / "real/value").write_text(content)
+        (source / "value").write_text("other:" + content)
+        (source / name).symlink_to("real/sub")
+        path = PurePosixPath("/work/notes")
+        (source / "latest").symlink_to((path if absolute else PurePosixPath()) / name / ".." / "value")
+        unpacked = unpack_carry(pack_carry({path: source}), [path], Path(root) / "unpacked")
+        destination = Path(root) / "solution"
+        copy_path(unpacked[path], destination)
+        assert (destination / "latest").is_symlink()
+        assert (destination / "latest").read_bytes() == content.encode()
+
+
+@pytest.mark.unit
+def test_omitted_carry_link_reports_its_member_and_reason(tmp_path, caplog):
+    link = tmp_path / "latest"
+    link.symlink_to("/other/path")
+    path = PurePosixPath("/work/latest")
+    assert not unpack_carry(pack_carry({path: link}), [path], tmp_path / "unpacked")
+    assert "work/latest: target outside carry paths" in caplog.text
