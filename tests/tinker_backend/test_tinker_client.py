@@ -1344,42 +1344,27 @@ def test_failed_sample_futures_preserve_causes_and_leave_the_cached_session_usab
 @pytest.mark.integration
 @pytest.mark.parametrize("path", [None, PATH])
 @pytest.mark.parametrize("fail_first", [False, True])
-def test_concurrent_sample_requests_share_one_pending_session_and_one_recovery(
-    client, sampler, monkeypatch, path, fail_first
-):
+def test_concurrent_sample_requests_share_one_pending_session_and_one_recovery(client, sampler, path, fail_first):
     waiters = threading.Barrier(4, timeout=5)
     failure = APIStatusError("billing issue", status_code=402)
-    release = threading.Event()
-    creations: list[dict] = []
+    replacement = client._service.sampler
 
     class SharedFuture(Future):
         def result(self, timeout=None):
+            assert (sampler.pending_clients[path] if path else sampler.pending_base_client) is self
             waiters.wait()
-            assert release.wait(timeout=5)
             if fail_first:
                 raise failure
             return self.value
 
-    replacement = client._service.sampler
-    pending = SharedFuture(replacement)
-
-    def create(**kwargs):
-        creations.append(kwargs)
-        return pending if len(creations) == 1 else replacement
-
     def invoke():
         return sampler.sample(path, [10, 11], {"max_tokens": 2}, topk_logprobs=0).tokens
 
-    monkeypatch.setattr(client._service, "create_sampling_client", create)
     sampler.base_client = None
+    client._service.sampler = SharedFuture(replacement)
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [pool.submit(invoke) for _ in range(3)]
-        try:
-            waiters.wait()
-            assert len(creations) == 1
-            assert (sampler.pending_clients[path] if path else sampler.pending_base_client) is pending
-        finally:
-            release.set()
+        waiters.wait()
         for job in jobs:
             if fail_first:
                 with pytest.raises(UpstreamStatusError) as failed:
@@ -1390,9 +1375,11 @@ def test_concurrent_sample_requests_share_one_pending_session_and_one_recovery(
     assert sampler.pending_base_client is None and not sampler.pending_clients
     if fail_first:
         assert not sampler.clients and sampler.base_client is None
+    client._service.sampler = replacement
     assert invoke() == invoke() == (20, 21)
     assert (sampler.clients[path] if path else sampler.base_client) is replacement
-    assert creations == [{"model_path": path} if path else {"base_model": client._model}] * (1 + int(fail_first))
+    creations = [event for event in client._sdk.events if event[0] in {"sampler", "base_sampler"}]
+    assert creations == [("sampler", path) if path else ("base_sampler", client._model)] * (1 + int(fail_first))
 
 
 @pytest.mark.integration
@@ -1453,19 +1440,19 @@ def test_competing_template_and_kl_requests_publish_only_a_resolved_base_client(
 ):
     entered, contended, release = threading.Event(), threading.Event(), threading.Event()
     lock = client.base_client_lock
+    error = APIStatusError("service unavailable", status_code=503)
+    replacement = TokenizerSampler(client._sdk.events)
 
     class ObservedLock:
         def __enter__(self):
-            if lock.locked():
+            if not lock.acquire(blocking=False):
                 contended.set()
-            lock.acquire()
+                assert lock.acquire(timeout=5)
 
         def __exit__(self, *args):
             lock.release()
 
-    error = APIStatusError("service unavailable", status_code=503)
-
-    class Blocked(Future):
+    class BlockingFuture(Future):
         def result(self, timeout=None):
             entered.set()
             assert release.wait(timeout=5)
@@ -1473,42 +1460,35 @@ def test_competing_template_and_kl_requests_publish_only_a_resolved_base_client(
                 raise error
             return self.value
 
-    replacement = TokenizerSampler(client._sdk.events)
-    creations = []
-
-    def create(*, base_model):
-        creations.append(base_model)
-        return Blocked(replacement) if len(creations) == 1 else replacement
-
     def invoke(kind):
         if kind == "template":
             return client.chat_template({}).render([{"role": "user", "content": "Hi"}], None, prompt=True)
         return client._base_logprobs([ROW])
 
+    monkeypatch.setattr(client, "base_client_lock", ObservedLock())
     client.base_client = None
-    client.base_client_lock = ObservedLock()
-    monkeypatch.setattr(client._service, "create_sampling_client", create)
+    client._service.sampler = BlockingFuture(replacement)
     second = "kl" if first == "template" else "template"
     expected = {"template": list(b"Hi"), "kl": [[-0.5, -0.7]]}
+    creation = ("base_sampler", client._model)
     with ThreadPoolExecutor(max_workers=2) as pool:
         leader = pool.submit(invoke, first)
         try:
             assert entered.wait(timeout=5)
+            client._service.sampler = replacement
             follower = pool.submit(invoke, second)
             assert contended.wait(timeout=5)
-            assert creations == [client._model] and client.base_client is None
+            assert client._sdk.events.count(creation) == 1 and client.base_client is None
         finally:
             release.set()
         if fail_first:
-            with pytest.raises(APIStatusError) as failure:
-                leader.result(timeout=5)
-            assert failure.value is error
+            assert leader.exception(timeout=5) is error
         else:
             assert leader.result(timeout=5) == expected[first]
         assert follower.result(timeout=5) == expected[second]
     assert invoke(first) == expected[first]
     assert client.base_client is replacement
-    assert creations == [client._model] * (1 + int(fail_first))
+    assert client._sdk.events.count(creation) == (2 if fail_first else 1)
 
 
 @pytest.mark.integration

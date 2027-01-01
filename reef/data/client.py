@@ -404,11 +404,13 @@ class RemoteWorkQueue(RemoteWorkReads):
         *,
         now: float | None = None,
         keep_deferrals: bool = False,
+        expected_attempt: int | None = None,
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem | None:
         item = self.read(queue, item_id)
-        if item is None:
-            return None
+        # The producer body's expected_revision fences the gap between this read and the retry.
+        if item is None or (expected_attempt is not None and item.attempt_count != expected_attempt):
+            return item
         value = self.http.request_json(
             "POST",
             self.item_path(queue, item_id, "retry"),
