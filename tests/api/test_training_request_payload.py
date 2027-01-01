@@ -3,6 +3,8 @@
 from dataclasses import replace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core import training_request as requests
 from reef.core.messages import Message
@@ -101,21 +103,31 @@ def test_a_request_carries_json_job_parameters_and_omits_empty_ones() -> None:
             TrainingRequest.from_json({**base, "parameters": bad})
 
 
-@pytest.mark.unit
-def test_queue_restores_the_envelope_id_and_lists_counts_without_private_sample_ids() -> None:
+@pytest.mark.property
+@settings(deadline=None)
+@given(
+    st.lists(st.from_regex("s-[a-z0-9]{1,6}", fullmatch=True), min_size=2, max_size=12, unique=True),
+    st.integers(min_value=1, max_value=12),
+    st.from_regex("r[0-9]{1,5}", fullmatch=True),
+)
+@example(["x", "y"], 1, "r1")
+def test_an_envelope_restores_private_selection_but_summarizes_only_source_counts(
+    samples: list[str], prefix: int, request_id: str
+) -> None:
+    first = min(len(samples), prefix)
     payload = {
         "text": "train",
         "artifact_id": "a1",
         "session": "private",
-        "samples": ["x", "y"],
+        "samples": samples,
         "sources": [
-            {"kind": "set", "name": "both", "positions": [0, 1]},
-            {"kind": "set", "name": "first", "positions": [0]},
+            {"kind": "set", "name": "both", "positions": list(range(len(samples)))},
+            {"kind": "set", "name": "first", "positions": list(range(first))},
         ],
     }
     with pytest.raises(MessageError, match="select training data with sets"):
         requests.TrainingRequest.from_command(payload)
-    request = requests.TrainingRequest.from_json(payload, request_id="r1")
+    request = requests.TrainingRequest.from_json(payload, request_id=request_id)
     work = work_requests.request_work("demo", request)
     assert (work.queue, work.kind, work.scenario, work.serial_key) == (
         "training_requests",
@@ -127,22 +139,28 @@ def test_queue_restores_the_envelope_id_and_lists_counts_without_private_sample_
     item = WorkItem(work.queue, work.id, work.scenario, work.kind, {**work.payload, "id": "ignored"})
     assert work_requests.request_of(item) == request
     assert requests.request_parameter(request) == {
-        "id": "r1",
+        "id": request_id,
         "text": "train",
         "artifact_id": "a1",
         "session": "private",
         "requires": [],
     }
     assert work_requests.request_json(item) == {
-        "id": "r1",
+        "id": request_id,
         "text": "train",
-        "sample_count": 2,
-        "sources": [{"kind": "set", "name": "both", "count": 2}, {"kind": "set", "name": "first", "count": 1}],
+        "sample_count": len(samples),
+        "sources": [
+            {"kind": "set", "name": "both", "count": len(samples)},
+            {"kind": "set", "name": "first", "count": first},
+        ],
         "train_from": None,
         "created_at": "1970-01-01T00:00:00+00:00",
         "state": "queued",
         "error": None,
     }
+    private = replace(item, payload={**item.payload, "samples": [f"private-{i}" for i in range(len(samples))]})
+    assert work_requests.request_of(private) != request
+    assert work_requests.request_json(private) == work_requests.request_json(item)
 
 
 @pytest.mark.property
