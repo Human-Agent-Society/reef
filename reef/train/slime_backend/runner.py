@@ -409,6 +409,9 @@ class SlimeJobRunner(SlimeJobs):
             (max(first, done), min(first + interval, step_count))
             for first in range(done - done % interval, step_count, interval)
         ]
+        # Slime's --num-steps-per-rollout does not determine the boundaries of external data.
+        for first, last in runs:
+            algorithm.validate_rollout_steps(last - first)
         # Reuse the same step boundaries for preflight and training. A single rollout needs no index.
         offsets = list(accumulate(payload["external_step_sizes"], initial=0)) if len(runs) > 1 else None
         if self.loaded_rollout_id is None and done and self.critic_only_steps and start.next_rollout_id is None:

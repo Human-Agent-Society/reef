@@ -275,6 +275,10 @@ the stopped run. So repeat the other values that you gave to the stopped run, su
 iterations (`Training settings <../reference/configuration-training.rst>`__). On Slime with ``save`` set, Megatron also
 needs ``save-interval`` in ``training.options`` of the deployment file.
 
+For Slime jobs that train recorded samples with OpenClaw-RL, SDFT, OPD, OPSD or SDPO, set ``save_interval`` to
+``1`` when the job has multiple optimizer steps. Each step needs fresh policy or teacher scores. Reef rejects
+a rollout that would reuse those scores across steps before training starts.
+
 Result: ``GET /reef/scenarios/demo/jobs`` lists each job's ``checkpoints`` by ``step``.
 
 Slime retention keeps the checkpoint that the next job starts from. A job fails when its checkpoint does not fit:
