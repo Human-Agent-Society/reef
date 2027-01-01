@@ -3447,6 +3447,29 @@ def test_a_scenario_that_holds_a_collection_follows_the_benchmarks_of_the_collec
     assert uses_of(store, "review") == [("sort", "eval", "full"), ("mul", "eval", "full")]
 
 
+def test_expanded_collection_and_its_task_ids_share_one_snapshot(store, tmp_path, monkeypatch):
+    store.create("acme", [benchmark_task(tmp_path, "z", "a", "b"), benchmark_task(tmp_path, "x", "a")])
+    store.task_collections.write("acme", TaskCollection("inner", ("a", "b")))
+    outer = TaskCollection("outer", ("b", "empty"), ("inner",), "benchmark")
+    store.task_collections.write("acme", outer)
+    with pytest.raises(CollectionNotFoundError):
+        store.task_collections.read_expanded("other", "outer")
+    read_members = store.holds.benchmark_members
+
+    def edit_between_reads(connection, owner, benchmarks):
+        # Only the file-backed stores permit a concurrent write. Make the old expansion stale
+        # before a new task joins it. No snapshot should see both the old collection and this task.
+        if not isinstance(store, SQLiteDataStore) or store.wal_file is not None:
+            store.task_collections.write("acme", TaskCollection("inner", ("b",)))
+            store.create("acme", [benchmark_task(tmp_path, "new", "a")])
+        return read_members(connection, owner, benchmarks)
+
+    monkeypatch.setattr(store.holds, "benchmark_members", edit_between_reads)
+    collection, groups = store.task_collections.read_expanded("acme", "outer")
+    assert collection == outer
+    assert list(groups.items()) == [("b", ("z",)), ("empty", ()), ("a", ("z", "x"))]
+
+
 def test_the_task_counts_of_benchmarks_and_collections_count_a_shared_task_once(store, tmp_path, monkeypatch):
     store.create("acme", [benchmark_task(tmp_path, "t1", "b1", "b2"), benchmark_task(tmp_path, "t2", "b2")])
     counts = {"b1": 1, "b2": 2, "missing": 0}
