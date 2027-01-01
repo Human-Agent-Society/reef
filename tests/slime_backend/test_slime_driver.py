@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import itertools
 import json
@@ -3143,8 +3144,13 @@ def test_a_serving_session_starts_and_ends_with_only_the_lock_of_the_drivers(ste
     assert stepped.take_driver_lock(lock_file) is not None and not session.exists()
     os.close(lock_file)
     monkeypatch.setattr(slime_runner, "serving_session", lambda args: "rollout:abc")
+    monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: "digest-fixed")
     lease = slime_runner.serving_record(types.SimpleNamespace(), stepped.root)
-    assert read_json(session) == {"session": "rollout:abc", "lease": lease}
+    assert read_json(session) == {
+        "session": "rollout:abc",
+        "lease": lease,
+        "config_digest": "digest-fixed",
+    }
 
     stepped.close()
     assert not session.exists() and [event for _, event in driver_events(stepped)] == ["disposed"]
@@ -4878,6 +4884,288 @@ def test_a_refusal_during_a_failed_preparation_is_the_result_of_the_job(stepped,
     status = ran(stepped, sft_job(stepped))
     assert (status.state, status.error) == ("failed", "TooManyRolloutsFailedError: 3 of 4")
     assert status.metrics == refusal["metrics"]
+
+
+def write_slime_stub_dir(directory: Path) -> Path:
+    """Write minimal fallback stub modules for missing optional Slime dependencies into ``directory``."""
+    files = {
+        "wandb": {"wandb.py": ""},
+        "sglang": {
+            "sglang/__init__.py": "",
+            "sglang/srt/__init__.py": "",
+            "sglang/srt/server_args.py": "class ServerArgs:\n    pass\n",
+        },
+        "sglang_router": {
+            "sglang_router/__init__.py": "",
+            "sglang_router/launch_router.py": "class RouterArgs:\n    pass\n",
+        },
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    for package, modules in files.items():
+        spec = importlib.util.find_spec(package)
+        # Earlier tests call install_slime_parser_stubs(), which leaves ModuleSpec(name, loader=None) in sys.modules
+        # with no submodule_search_locations; child processes do not inherit those in-memory stubs.
+        if spec is not None and (spec.loader is not None or spec.submodule_search_locations is not None):
+            continue
+        for rel_path, content in modules.items():
+            path = directory / rel_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+    return directory
+
+
+COLOCATED_CANCEL_DRIVER = r"""
+import os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+import ray
+
+from slime.ray.placement_group import RolloutStartup
+from slime.ray.rollout import RolloutManager
+from slime.ray.training_recovery import RECOVERY_NAMESPACE
+from reef.train.slime_backend import driver, runner as slime_runner
+from reef.train.slime_backend.dataset import save_root
+from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
+from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
+from reef.train.slime_backend.rollout_group import SERVING_FILE, SlimeRolloutGroup
+from reef.train.slime_backend.runner import SlimeJobRunner
+
+SlimeJobRunner.start_jobs = lambda self: None
+root = Path(sys.argv[1]).parent.parent
+colocated = @COLOCATED@
+namespace = @NAMESPACE@
+session = f"rollout:{namespace}"
+
+def generate_rollout(args, rollout_id, data_source, evaluation=False):
+    if (root / "generating").exists():
+        raise RuntimeError("the next job reached its rollout")
+    (root / "generating").touch()
+    time.sleep(600)
+
+class Manager(RolloutManager.__ray_metadata__.modified_class):
+    def __init__(self, serving):
+        self.args = SimpleNamespace(
+            rollout_batch_size=1,
+            load_debug_rollout_data=None,
+            rollout_data_transport="ray",
+            ci_test=False,
+            use_fault_tolerance=False,
+        )
+        self.serving, self.recovery, self.servers, self.data_source = serving, None, {}, [0, 1]
+        self.batch_builder, self.generate_rollout = SimpleNamespace(), generate_rollout
+        self._recovery_admission_was_paused = self.weight_version = None
+
+class Serving:
+    def health_monitoring_pause(self):
+        pass
+
+    def health_monitoring_resume(self):
+        return {}
+
+    def detach_training(self, job_id, timeout=None):
+        pass
+
+    def dispose(self, timeout=None):
+        count_file = root / "disposed_count"
+        count = int(count_file.read_text()) if count_file.exists() else 0
+        count_file.write_text(str(count + 1))
+
+class TrainGroup:
+    train_parallel_config = {"dp_size": 1}
+
+    def set_rollout_manager(self, rollout_manager):
+        pass
+
+    def update_weights(self):
+        pass
+
+    def async_train(self, rollout_id, rollout_data_ref, external_data=None):
+        return [{"train/loss": 0.5}]
+
+    def async_pop_metrics(self):
+        return [{}]
+
+    def save_model(self, rollout_id, force_sync=False):
+        pass
+
+    def release(self):
+        pass
+
+class Workers:
+    is_released, runner = True, None
+
+    def start(self, settings, job, directory, *, serving):
+        self.is_released = False
+        ray.init(
+            address="@ADDRESS@",
+            namespace=namespace,
+            log_to_driver=False,
+            runtime_env={"env_vars": {"PYTHONPATH": os.environ["PYTHONPATH"]}},
+        )
+        slime_runner.serving_session = lambda args: session
+        slime_runner.retire_lease = lambda lease, nodes: None
+        serving_file = root / SERVING_FILE
+        lease = slime_runner.serving_record(SimpleNamespace(), root)
+        options = dict(num_cpus=0, num_gpus=0, namespace=RECOVERY_NAMESPACE, lifetime="detached", get_if_exists=True)
+        owner = ray.remote(Serving).options(name=f"{session}:serving", **options).remote()
+        manager = ray.remote(Manager).options(name=session, **options).remote(owner)
+        startup = RolloutStartup(SimpleNamespace(rollout_cleanup_timeout=60), manager=manager, serving=owner)
+        group = SlimeRolloutGroup(
+            startup,
+            colocated=colocated,
+            router_url="http://unused",
+            serving_file=serving_file,
+            lease=lease,
+        )
+        scenario_root = save_root([a for a in settings.arguments if a.startswith("--save-hf=")][-1].split("=", 1)[1])
+        source = scenario_root / "source-hf"
+        source.mkdir(parents=True, exist_ok=True)
+        args = SlimeArguments(
+            loss_family="slime",
+            loss_type="policy_loss",
+            advantage_estimator="grpo",
+            rewards_normalization=True,
+            n_samples_per_prompt=2,
+            rollout_batch_size=1,
+            over_sampling_batch_size=None,
+            group_rm=False,
+            reward_key=None,
+            custom_generate_function_path=None,
+            data_source_path=None,
+            rollout_function_path="slime.rollout.sglang_rollout.generate_rollout",
+            partial_rollout=False,
+            dynamic_sampling_filter_path=None,
+            rollout_top_p=1.0,
+            use_rollout_routing_replay=False,
+            use_score_centering=False,
+            compute_advantages_and_returns=False,
+            use_rollout_logprobs=False,
+            custom_rollout_data_keys=("producing_artifact_ids",),
+            reef_rollout_tensor_dtypes={},
+            reef_external_batch_keys=(),
+            reef_rollout_log_skip_keys=(),
+            score_centering=False,
+            global_batch_size=1,
+            num_steps_per_rollout=1,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            hf_checkpoint=str(scenario_root / "model"),
+            megatron_lora_rank=0,
+            megatron_lora_alpha=8,
+            megatron_lora_target_modules=None,
+            save_hf=str(scenario_root / "hf" / "{rollout_id}"),
+            save=str(scenario_root / "megatron"),
+            load=None,
+            megatron_to_hf_mode="raw",
+            ref_load=None,
+            start_rollout_id=0,
+            use_critic=False,
+            critic_save=None,
+            critic_save_interval=1,
+            critic_steps_per_actor=None,
+            num_critic_only_steps=0,
+            decoupled_lr=None,
+            megatron_config_path=None,
+            no_load_optim=False,
+        )
+        storage = CheckpointStorage(
+            RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0),
+            hf_template=args.save_hf,
+            megatron_root=scenario_root / "megatron",
+            critic_root=None,
+            source_hf=source,
+            measure=lambda path: 1,
+            disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
+            critic_save_interval=1,
+            saves_optimizer=True,
+        )
+        processor = TrainingBatchProcessor(
+            SlimeArguments(custom_rollout_data_keys=(), reef_rollout_tensor_dtypes={}, use_dynamic_batch_size=True),
+            {"dp_size": 1, "vpp_size": 1},
+        )
+        self.runner = SlimeJobRunner(
+            args,
+            TrainGroup(),
+            None,
+            batch_processor=processor,
+            storage=storage,
+            lora=False,
+            loss_family="slime",
+            rollout_group=group,
+        )
+        return self.runner
+
+    def close(self):
+        if self.runner is not None and not self.is_released:
+            self.runner.close()
+            ray.shutdown()
+            self.is_released = True
+
+driver.SlimeWorkers = Workers
+driver.main()
+"""
+
+
+@pytest.mark.parametrize("colocated", [False, True], ids=["separate", "colocated"])
+def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(tmp_path, monkeypatch, colocated) -> None:
+    ray = pytest.importorskip("ray")
+    pytest.importorskip("slime")
+    stub_dir = write_slime_stub_dir(tmp_path / "slime-stubs")
+    existing_pythonpath = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([*existing_pythonpath, str(stub_dir)]))
+    stub_slime_parser(tmp_path, monkeypatch)
+    namespace = f"slime-cancel-{colocated}"
+    address = ray.init(num_cpus=2, include_dashboard=False, object_store_memory=80_000_000).address_info["address"]
+    arguments = (*SETTINGS.arguments, f"--save={tmp_path}/megatron", f"--save-hf={tmp_path}/hf/{{rollout_id}}")
+    component = ScriptedComponent(replace(SETTINGS, arguments=arguments))
+    component.script = (
+        COLOCATED_CANCEL_DRIVER.replace("@COLOCATED@", str(colocated))
+        .replace("@NAMESPACE@", repr(namespace))
+        .replace("@ADDRESS@", address)
+    )
+    (tmp_path / "prompts.jsonl").write_text(json.dumps({"prompt": "p"}) + "\n")
+    parameters = {"objective": "slime_dataset", "dataset": {"path": str(tmp_path / "prompts.jsonl")}}
+
+    def dataset_job(job_id: str, scenario: str):
+        data = job_data_ref(JobData("empty", ()))
+        return replace(sft_job(component, job_id), data=data, parameters=parameters, scenario=scenario)
+
+    try:
+        component.submit(dataset_job("job-0", "math"))
+        deadline = time.monotonic() + 60
+        component.start_jobs()
+        while not (component.root / "generating").exists():
+            status = component.status("job-0")
+            if status.state != "running" or time.monotonic() >= deadline:
+                log_path = component.job_directory("job-0") / "driver.log"
+                detail = log_path.read_text()[-3000:] if log_path.exists() else (status.error or "no driver.log")
+                raise AssertionError(f"job-0 did not reach generation ({status.state}): {detail}")
+            time.sleep(0.1)
+        started = time.monotonic()
+        component.cancel("job-0")
+        component.submit(dataset_job("job-1", "math"))
+        while (status := component.status("job-1")).state == "running":
+            assert time.monotonic() < started + 45
+            time.sleep(0.1)
+        assert component.release_failure is None
+        assert not (component.root / UNRELEASED_DRIVER_FILE).exists()
+        assert "the next job reached its rollout" in (status.error or "")
+        if colocated:
+            assert (component.root / "disposed_count").read_text() == "1"
+        else:
+            assert not (component.root / "disposed_count").exists()
+
+        component.submit(dataset_job("job-2", "code"))
+        while (code_status := component.status("job-2")).state == "running":
+            assert time.monotonic() < started + 45
+            time.sleep(0.1)
+        assert component.release_failure is None
+        assert "the next job reached its rollout" in (code_status.error or "")
+    finally:
+        component.release_failure = None
+        component.close()
+        ray.shutdown()
 
 
 @pytest.mark.unit
