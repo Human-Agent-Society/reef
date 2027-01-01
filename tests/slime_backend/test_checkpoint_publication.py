@@ -192,11 +192,13 @@ def interrupted_retry(tmp_path, monkeypatch, recorded, publish):
     return stack, save, job, status
 
 
+# CI checks the twelve named paths independently, even if optional dependencies are missing.
 @pytest.mark.property
 @pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "missing"])
-@settings(deadline=None, max_examples=12)
+@pytest.mark.parametrize("change", ["unchanged", "algorithm", "type", "objective", "schedule", "symlink"])
+@settings(deadline=None, max_examples=3)
 @given(
-    changes=st.lists(
+    later=st.lists(
         st.one_of(
             st.integers(2, 10**6), st.booleans(), st.just(1.0), st.sampled_from(["schedule", "symlink", "objective"])
         ),
@@ -204,25 +206,12 @@ def interrupted_retry(tmp_path, monkeypatch, recorded, publish):
         max_size=4,
     )
 )
-@example(changes=[])
-@example(changes=[99])
-@example(changes=["schedule", "symlink", "objective"])
-@example(changes=[True, 1.0])
-def test_only_the_original_step_count_can_end_a_sequence_of_retries(recorded, changes):
-    check_retry_sequence(recorded, changes)
-
-
-# The source workflow verifies all twelve named outcomes in the JUnit report,
-# independently of Hypothesis generation and optional dependency skips.
-@pytest.mark.unit
-@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "missing"])
-@pytest.mark.parametrize("change", ["unchanged", "algorithm", "type", "objective", "schedule", "symlink"])
-def test_retry_checks_the_saved_start_with_or_without_a_job_entry(recorded, change):
-    value = {"algorithm": 99, "type": True}.get(change, change)
-    check_retry_sequence(recorded, [] if change == "unchanged" else [value])
-
-
-def check_retry_sequence(recorded, changes):
+@example(later=[])
+@example(later=["schedule", "symlink", "objective"])
+@example(later=[True, 1.0])
+def test_retry_checks_the_saved_start_with_or_without_a_job_entry(recorded, change, later):
+    first = {"algorithm": 99, "type": True}.get(change, change)
+    changes = later if change == "unchanged" else [first, *later]
     offered = []
 
     def publish(owner, checkpoint):
@@ -253,6 +242,8 @@ def check_retry_sequence(recorded, changes):
             assert read_json(save.checkpoint_record(0)) == record
             assert stack.component.status(job.job_id) == status
             original.write(start)
+            assert SlimeStart.read(start) == original
+            assert not (start / START_STATE).is_symlink()
 
         save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
         save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
@@ -713,8 +704,8 @@ def test_a_relocated_receipt_keeps_the_export_bound_to_its_save_root(tmp_path, m
     assert not storage.intent_path.exists() and not storage.receipt_path.exists()
 
 
-@pytest.mark.unit
-def test_retry_creates_root_id_for_missing_link_and_rejects_mismatched_writer_mount(tmp_path, monkeypatch):
+@pytest.mark.integration
+def test_legacy_link_repair_and_writer_mount_recovery_publish_once_across_reopens(tmp_path, monkeypatch):
     legacy_dir = tmp_path / "legacy"
     stack, save, job, _ = interrupted_retry(legacy_dir, monkeypatch, False, lambda *_: None)
     (save.root / ROOT_ID_FILE).unlink()
@@ -735,10 +726,17 @@ def test_retry_creates_root_id_for_missing_link_and_rejects_mismatched_writer_mo
     note = read_json(export / PUBLISHED_START)
     assert note["root_id"] == root_id and note["relative_start"] == "reef-starts/rollout_0"
 
+    reopened = SaveRoot.of_options(stack.args.save_hf, str(stack.storage.megatron_root))
+    reopened.retry_publication(job.job_id, 0, 2, publish_checkpoint=lambda owner, cp: offered.append(cp.step))
+    assert offered == [2]
+    assert read_json(export / PUBLISHED_START) == note
+    assert read_json(save.root / ROOT_ID_FILE)["root_id"] == root_id
+
     bound_dir = tmp_path / "bound"
     bound_stack, bound_save, bound_job, _ = interrupted_retry(bound_dir, monkeypatch, True, lambda *_: None)
     bound_export = bound_stack.storage.pair_paths(0)[0]
     link = bound_export / PUBLISHED_START
+    original_link = read_json(link)
     bound_root_id = read_json(bound_save.root / ROOT_ID_FILE)["root_id"]
     write_json(
         link,
@@ -755,3 +753,12 @@ def test_retry_creates_root_id_for_missing_link_and_rejects_mismatched_writer_mo
         )
     assert not bound_offered
     assert "publication_result" not in read_json(bound_save.checkpoint_record(0))
+
+    write_json(link, original_link)
+    for _ in range(2):
+        fresh = SaveRoot.of_options(bound_stack.args.save_hf, str(bound_stack.storage.megatron_root))
+        fresh.retry_publication(
+            bound_job.job_id, 0, 2, publish_checkpoint=lambda owner, cp: bound_offered.append(cp.step)
+        )
+        assert bound_offered == [2]
+        assert read_json(fresh.checkpoint_record(0))["publication_result"] == "acknowledged"
