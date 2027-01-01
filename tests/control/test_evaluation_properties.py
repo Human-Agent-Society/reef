@@ -246,3 +246,45 @@ def test_the_exported_score_belongs_only_to_the_final_agent_attempt(attempts, sc
         eligible = i == attempts and caller == "agent" and score != "failed"
         assert extra["evaluation"]["scored"] is eligible
         assert extra["reward"] == (score if eligible else None)
+
+
+@pytest.mark.unit
+@given(size=st.integers(2, 9), width=st.integers(1, 5))
+@example(size=2, width=1)
+def test_retry_keeps_cancelled_template_positions_for_resume(size, width):
+    from dataclasses import replace
+    from reef.control.evaluations.retries import plan_rerun
+    from reef.control.evaluations.settlement import EvaluationFailure, plan_settlement
+
+    req = request(size, width, "e2b")
+    held = [failed(0, i) for i in range(width)]
+    templates = {i: failed(i, 0) for i in range(1, size)}
+    stored = SimpleNamespace(evaluation_id=EVALUATION, state="failed", stop_reason="cancelled")
+    plan = plan_rerun(
+        stored,
+        req,
+        held,
+        templates,
+        operation="retry",
+        timed_out=False,
+        expected_attempts=None,
+        pending_start=False,
+        has_preparation=False,
+    )
+    rows = [
+        replace(item, metadata={key: value for owner, key, value in plan.marks if owner == item.id}) for item in held
+    ]
+    end = plan_settlement(req, None, None, rows, templates)
+    assert isinstance(end, EvaluationFailure) and end.reason == "cancelled"
+    resume = plan_rerun(
+        stored,
+        req,
+        rows,
+        templates,
+        operation="resume",
+        timed_out=False,
+        expected_attempts=None,
+        pending_start=False,
+        has_preparation=False,
+    )
+    assert all(value is False for _, _, value in resume.marks)
