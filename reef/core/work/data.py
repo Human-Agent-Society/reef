@@ -26,6 +26,9 @@ ITEM_KINDS: tuple[ItemKind, ...] = get_args(ItemKind)
 ExportSetKind = Literal["benchmark", "trajectory_set"]
 EXPORT_SET_KINDS: tuple[ExportSetKind, ...] = get_args(ExportSetKind)
 
+#: The most items in one create call, including one trajectory publication.
+MAX_ITEMS_PER_CREATE = 1000
+
 #: The most items that one query returns or one export selects by ID.
 MAX_QUERY_LIMIT = 1000
 
@@ -608,6 +611,7 @@ __all__ = [
     "IMPORT_SNAPSHOT",
     "INSTANCE_ID_PATTERN",
     "ITEM_KINDS",
+    "MAX_ITEMS_PER_CREATE",
     "MAX_QUERY_LIMIT",
     "OWNER_SCOPED_KINDS",
     "ArtifactCopyRequest",

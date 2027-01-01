@@ -134,6 +134,19 @@ class SQLWorkQueue(SQLWorkClaims):
         claim: WorkItem | None = None,
     ) -> WorkItem:
         item = self.row(connection, queue, item_id, lock=True)
+        return self.check_holder(item, queue, item_id, worker_id, now, attempt, claim)
+
+    @staticmethod
+    def check_holder(
+        item: WorkItem | None,
+        queue: str,
+        item_id: str,
+        worker_id: str,
+        now: float,
+        attempt: int | None = None,
+        claim: WorkItem | None = None,
+    ) -> WorkItem:
+        """Check a locked work row against its worker and optional claim at the supplied time."""
         if (
             item is None
             or item.state not in HELD_STATES

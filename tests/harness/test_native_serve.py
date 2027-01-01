@@ -23,7 +23,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from tests.support.harness_render import native_hook, native_json, native_tool
 from tests.support.native_serve import (
@@ -75,6 +75,23 @@ def mounted_tools(server: Server) -> list[str]:
 # -- sessions and turns ------------------------------------------------------------------------------------
 
 
+def test_serve_keeps_only_a_receipt_for_an_answered_call_during_the_turn(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", RULES)
+    reef.replies = [model_reply("answer")]
+    captured = []
+
+    class Observer(serve_types.EventSink):
+        def send(self, line: str) -> None:
+            if json.loads(line)["type"] == "assistant/message":
+                captured.extend(server._proxy.store.snapshot())
+
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+        result = server.turn("hello", None, server.dest, Observer())
+        assert result["receipts"] == ["r-1"]
+        assert [(turn["receipt"], turn["request"], turn["response"]) for turn in captured] == [("r-1", None, None)]
+        assert server._proxy.store.snapshot() == []
+
+
 def test_two_turns_in_one_session_keep_the_messages_and_number_the_turns(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout", "    return 'LOUD'")})
     reef.replies = [
@@ -84,10 +101,13 @@ def test_two_turns_in_one_session_keep_the_messages_and_number_the_turns(tmp_pat
     ]
     with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
         first, streamed = run_turn(server, "say hi")
+        assert not server._proxy.store.keeps_bodies
+        assert server._proxy.store.snapshot() == []
         assert first == {"exit": 0, "session": first["session"], "turn": 1, "text": "hi", "receipts": ["r-1"]}
         assert len(first["session"]) == 12
         assert [event["type"] for event in streamed][:3] == ["session", "turn/start", "stage/enter"]
         second, _ = run_turn(server, "and again", session=first["session"])
+        assert server._proxy.store.snapshot() == []
         # Each turn returns the receipts of its own model calls, so its caller reports against them.
         assert second == {
             "exit": 0,
@@ -703,6 +723,21 @@ def test_validation_refuses_a_tree_tool_with_a_self_tools_name() -> None:
 # -- the pieces on their own -------------------------------------------------------------------------------
 
 
+@given(st.lists(st.integers(min_value=0, max_value=5), min_size=1, max_size=8))
+@example([1])
+def test_draining_each_batch_releases_its_capture_entries(counts: list[int]) -> None:
+    from reef_client.serve import CapturedTurn
+
+    from reef.harness.capture import TaggedStore
+
+    store = TaggedStore({})
+    for batch, count in enumerate(counts):
+        for i in range(count):
+            store.add(CapturedTurn("", "/v1/chat/completions", 200, {}, {}, f"{batch}-{i}", False, 0.0))
+        assert [row["receipt"] for row in store.drain()] == [f"{batch}-{i}" for i in range(count)]
+        assert store.snapshot() == []
+
+
 def test_the_capture_proxy_tags_calls_live_and_drains_each_capture_with_its_tags(reef: FakeReef) -> None:
     import urllib.request
 
@@ -725,6 +760,7 @@ def test_the_capture_proxy_tags_calls_live_and_drains_each_capture_with_its_tags
         call()
         proxy.tags.pop("trial")
         first = [(capture["receipt"], capture["tags"]) for capture in proxy.drain()]
+        assert proxy.store.snapshot() == []
         assert proxy.drain() == []
         call()
         second = [(capture["receipt"], capture["tags"]) for capture in proxy.drain()]

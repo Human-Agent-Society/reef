@@ -182,6 +182,8 @@ def run_child(request: Mapping[str, object]) -> int:
                 module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
                 sys.modules["sitecustomize"] = module
                 spec.loader.exec_module(module)  # type: ignore[union-attr]
+                # A fresh interpreter imports sitecustomize once, from the first matching path.
+                break
         if arguments[0] == "-c":
             sys.argv = ["-c", *arguments[2:]]
             sys.path.insert(0, "")

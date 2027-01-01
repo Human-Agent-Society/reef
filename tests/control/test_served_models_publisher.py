@@ -508,7 +508,8 @@ def held() -> Iterator[HeldRegistry]:
 
 @pytest.mark.unit
 def test_a_scenario_whose_store_read_waits_does_not_stop_the_renewal_of_the_lease(held: HeldRegistry) -> None:
-    store = coordination()
+    # Renew every second while the read is blocked, as in the publisher lifecycle test.
+    store = coordination(lease_seconds=3.0)
     instance = Instance()
     publisher = ServedModelsPublisher(
         held, store, instance, instance_id="control-1", stop_delay_seconds=60, interval_seconds=0.05

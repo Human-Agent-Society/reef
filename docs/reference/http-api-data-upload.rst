@@ -506,6 +506,15 @@ already attempted without a snapshot or selection marker also fails closed, sinc
 batch. Reconcile previously stored items before submitting a new transfer. Drain older workers before upgrading
 so that every attempt enforces the same rule.
 
+When the data worker opens the queue and the data store locally with the same PostgreSQL URL, it checks the
+worker's claim in the transaction of each trajectory batch. A worker that lost its claim cannot add another
+batch. A retry of a committed batch gets its original receipt, even if an item has since changed or been
+deleted. A different batch at the same position raises ``ItemConflictError``. Keep the source files unchanged
+until the transfer ends. Receipts cover the batches already committed, not future input.
+
+With SQLite, a remote queue or separate database URLs, imports keep the ordinary create behavior. A retry
+skips items that it finds stored. Those deployments cannot commit data under the queue's row lock.
+
 Read an import
 --------------
 

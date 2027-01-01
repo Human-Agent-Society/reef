@@ -341,8 +341,14 @@ class ItemWrites:
         return self.write_creates(owner, batch, self.database.transaction())
 
     def write_creates(
-        self, owner: str, batch: Sequence[PendingCreate], transaction: AbstractContextManager[Connection]
+        self,
+        owner: str,
+        batch: Sequence[PendingCreate],
+        transaction: AbstractContextManager[Connection],
+        *,
+        lock_existing: bool = False,
     ) -> list[tuple[StoredItem, ...]]:
+        """With ``lock_existing``, keep a reused item's version stable until its publication receipt commits."""
         prepared = [entry for pending in batch for entry in pending.prepared]
         values: dict[str, dict[str, Any]] = {}
         calls: dict[str, NewNode] = {}
@@ -377,12 +383,16 @@ class ItemWrites:
             # PostgreSQL READ COMMITTED can lose a conflicting row to a delete between INSERT and SELECT.
             # Retry only the vanished IDs, before deriving uses, sets, totals or nodes from the inserted rows.
             skipped = [item_id for item_id in values if item_id not in sequences]
-            stored_rows = self.database.rows(connection, owner, skipped, content=False) if skipped else {}
+            stored_rows = (
+                self.database.rows(connection, owner, skipped, lock=lock_existing, content=False) if skipped else {}
+            )
             while missing := [item_id for item_id in skipped if item_id not in stored_rows]:
                 sequences.update(self.database.write_new_items(connection, [values[item_id] for item_id in missing]))
                 skipped = [item_id for item_id in missing if item_id not in sequences]
                 if skipped:
-                    stored_rows.update(self.database.rows(connection, owner, skipped, content=False))
+                    stored_rows.update(
+                        self.database.rows(connection, owner, skipped, lock=lock_existing, content=False)
+                    )
             if self.item_deletes.lifecycle is not None and sequences:
                 # Check after the unique insert, which serializes with deactivation. Never read retained payloads.
                 inactive = self.database.deleted_table
