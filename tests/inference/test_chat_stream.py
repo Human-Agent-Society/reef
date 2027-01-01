@@ -12,6 +12,7 @@ from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
 from reef.inference.chat_streaming import (
     ChatStreamRelay,
     StreamedToolCall,
+    StreamingToolParser,
     _AnthropicEventWriter,
     _OpenAIChunkWriter,
     _sse_event,
@@ -121,7 +122,7 @@ def test_stream_error_frame_is_detected_by_sse_failure(path: str, event_type: st
     assert sse_failure(frame) == "the provider reported a stream error"
     for cut in range(len(frame) + 1):
         decoder = SSEFrameDecoder()
-        (event,) = (*decoder.feed(frame[:cut]), *decoder.feed(frame[cut:]))
+        (event,) = decoder.feed(frame[:cut]) + decoder.feed(frame[cut:])
         assert json.loads(frame_data(event)) == payload
         assert sse_failure(event) == "the provider reported a stream error"
 
@@ -140,7 +141,7 @@ def test_a_frame_that_json_cannot_read_ends_a_stream_only_with_an_event_of_its_o
                 start = wire.index(terminal.encode())
                 for cut in range(start - len(separator) - 6, start + len(terminal) + 1):
                     decoder = SSEFrameDecoder()
-                    (frame,) = (*decoder.feed(wire[:cut]), *decoder.feed(wire[cut:]))
+                    (frame,) = decoder.feed(wire[:cut]) + decoder.feed(wire[cut:])
                     assert sse_payloads(frame) == expected
                     assert frame_ends_stream(path, frame) is (len(expected) == 2)
     terminal = '{"type": "response.completed"}'
@@ -207,7 +208,7 @@ def test_sse_frame_writes_one_data_line_in_the_form_that_its_caller_asks_for(
     assert frame == expected
     for cut in range(len(frame) + 1):
         decoder = SSEFrameDecoder()
-        (decoded,) = (*decoder.feed(frame[:cut]), *decoder.feed(frame[cut:]))
+        (decoded,) = decoder.feed(frame[:cut]) + decoder.feed(frame[cut:])
         assert json.loads(frame_data(decoded)) == payload
         assert decoder.finish() == b""
 
@@ -229,7 +230,7 @@ def test_a_frame_named_by_its_type_keeps_its_event_line_when_the_type_is_null(wr
         assert json.loads(frame.split(b"data: ")[1]) == {"type": kind}
 
 
-class FixedToolParser:
+class FixedToolParser(StreamingToolParser):
     """Supply a fixed list of streamed tool calls for one chunk."""
 
     def __init__(self, calls: list[StreamedToolCall]) -> None:
@@ -327,25 +328,47 @@ def test_two_calls_of_one_tool_match_in_order_for_every_prefix_of_the_first() ->
         assert fold.response is not None and fold.response["choices"][0]["message"]["tool_calls"] == calls
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("after", ["text", "tool_use", "finish"])
-def test_an_anthropic_stream_writer_emits_signature_delta_before_closing_thinking(after: str) -> None:
+@pytest.mark.property
+@given(
+    plan=st.lists(st.text(min_size=1, max_size=30), min_size=1, max_size=6),
+    after=st.sampled_from(["text", "tool_use", "finish"]),
+    width=st.integers(1, 128),
+)
+@example(plan=["plan"], after="text", width=1)
+@example(plan=["plan"], after="tool_use", width=2)
+@example(plan=["plan"], after="finish", width=3)
+def test_thinking_has_one_signature_before_close_and_folds_back_to_the_original_plan(plan, after, width):
     writer = _AnthropicEventWriter("msg-1", model="model", input_tokens=1)
-    frames = [*writer.start(), *writer.thinking("plan")]
+    frames = writer.start()
+    for piece in plan:
+        frames.extend(writer.thinking(piece))
     if after == "text":
         frames.extend(writer.text("answer"))
     elif after == "tool_use":
-        frames.extend(writer.tool_call(0, "call-1", "bash", "{}", announced=True))
+        frames.extend(writer.tool_call(0, "call-1", "bash", "{", announced=True))
+        frames.extend(writer.tool_call(0, "call-1", "bash", "}", announced=False))
     frames.extend(writer.finish({"stop_reason": "end_turn", "stop_sequence": None}, output_tokens=2))
-    events = [json.loads(line[6:]) for frame in frames for line in frame.splitlines() if line.startswith(b"data: {")]
-    thinking_events = [event for event in events if event.get("index") == 0]
-    kinds = [
-        event["delta"]["type"] if event["type"] == "content_block_delta" else event["type"]
-        for event in thinking_events
+    wire = b"".join(frames)
+    events = list(stream_events(wire[i : i + width] for i in range(0, len(wire), width)))
+    first = [event for event in events if event.get("index") == 0]
+    assert first[0]["type"] == "content_block_start" and first[0]["content_block"]["signature"] == ""
+    assert first[-1]["type"] == "content_block_stop"
+    assert all(event["type"] == "content_block_delta" for event in first[1:-1])
+    assert [event["delta"] for event in first[1:-1]] == [
+        *({"type": "thinking_delta", "thinking": piece} for piece in plan),
+        {"type": "signature_delta", "signature": LOCAL_THINKING_SIGNATURE},
     ]
-    assert kinds == ["content_block_start", "thinking_delta", "signature_delta", "content_block_stop"]
-    assert thinking_events[0]["content_block"]["signature"] == ""
-    assert thinking_events[2]["delta"]["signature"] == LOCAL_THINKING_SIGNATURE
+    fold = StreamFold()
+    for event in events:
+        fold.add(event)
+    assert events[-1]["type"] == "message_stop" and fold.response is not None
+    thinking, *remaining = fold.response["content"]
+    assert thinking == {"type": "thinking", "thinking": "".join(plan), "signature": LOCAL_THINKING_SIGNATURE}
+    assert [item["type"] for item in remaining] == ([] if after == "finish" else [after])
+    if after == "tool_use":
+        assert remaining[0]["input"] == {} and remaining[0]["id"] == "call-1"
+    elif after == "text":
+        assert remaining[0]["text"] == "answer"
 
 
 # Fixes: 8eb099207, 4cae813ad
