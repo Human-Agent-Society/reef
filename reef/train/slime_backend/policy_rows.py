@@ -98,7 +98,9 @@ def validate_policy_columns(
         (
             None
             if action_mask_values is None
-            else action_mask_values if plain_actions else [int(value) for value in action_mask_values]
+            else action_mask_values
+            if plain_actions
+            else [int(value) for value in action_mask_values]
         ),
         float(reward),
     )

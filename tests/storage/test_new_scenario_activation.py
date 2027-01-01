@@ -10,8 +10,6 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -21,6 +19,8 @@ from reef.evaluation.activation import NeverActivate
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 TOKEN = "service-token"
 

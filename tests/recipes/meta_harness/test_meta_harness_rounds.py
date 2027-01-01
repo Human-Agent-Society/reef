@@ -37,13 +37,6 @@ from urllib.parse import urlencode
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.harness_jobs import IdleMethod, harness_jobs
-from tests.support.harness_service import harness_dispatcher
-from tests.support.polling import wait_until
-from tests.support.recipe_sources import tar_gz
-from tests.support.script_process import run_script
-from tests.support.served_app import Served
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
@@ -68,6 +61,13 @@ from reef.harness.adapters import get_adapter
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
+from tests.support.harness_jobs import IdleMethod, harness_jobs
+from tests.support.harness_service import harness_dispatcher
+from tests.support.polling import wait_until
+from tests.support.recipe_sources import tar_gz
+from tests.support.script_process import run_script
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
 
 RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "meta_harness" / "recipe"
 #: The search on ``test_the_rounds_run_the_expected_search``'s replies, by mode. For

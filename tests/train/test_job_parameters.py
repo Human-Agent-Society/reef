@@ -5,13 +5,12 @@ The defaults stay out of the job's ID (``reef.control.trainers.job_loop.JobLoop.
 
 from __future__ import annotations
 
-from tests.support.job_data import submit_data
-from tests.support.runtime_stubs import StubTrainingComponent
-
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
+from tests.support.job_data import submit_data
+from tests.support.runtime_stubs import StubTrainingComponent
 
 TRAJECTORY = TrajectorySample({"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1}]})
 

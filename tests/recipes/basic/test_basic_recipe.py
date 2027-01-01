@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from tests.support.round_scripts import ServedReef, accept_reports, current_resume, finish_reason, run_round
 
 from reef.control.recipe.directory import read_recipe_directory
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.deploy.recipe_cli import pack_recipe_directory
+from tests.support.round_scripts import ServedReef, accept_reports, current_resume, finish_reason, run_round
 
 RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "basic" / "recipe"
 

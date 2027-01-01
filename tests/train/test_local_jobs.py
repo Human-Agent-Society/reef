@@ -14,13 +14,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.local_jobs import WAIT_SECONDS, GatedComponent, close_during_run, on_host, training_job, wait_ended
-from tests.support.polling import wait_until
 
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.storage.durable_files import read_json, write_json
 from reef.train import local_jobs
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, RUN_LOCK_FILE, LocalJobComponent
+from tests.support.local_jobs import WAIT_SECONDS, GatedComponent, close_during_run, on_host, training_job, wait_ended
+from tests.support.polling import wait_until
 
 
 def result_write_fails_once(monkeypatch, component: LocalJobComponent, job_id: str) -> list[float]:

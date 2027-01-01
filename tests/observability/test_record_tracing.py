@@ -12,13 +12,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_versions import ImportingComponent
-from tests.support.coordination import memory_coordination
-from tests.support.json_reads import count_json_reads
-from tests.support.records import report, token_inference
-from tests.support.request_training import train_on_request
-from tests.support.runtime_stubs import live_objects
-from tests.support.sse_streams import FakeStream
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
@@ -33,6 +26,13 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import RecordObserver
 from reef.storage.scenario.samples import consumed_sample_id
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.json_reads import count_json_reads
+from tests.support.records import report, token_inference
+from tests.support.request_training import train_on_request
+from tests.support.runtime_stubs import live_objects
+from tests.support.sse_streams import FakeStream
 
 # -- configuration -----------------------------------------------------------
 
@@ -570,7 +570,6 @@ def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
     from opentelemetry.sdk.trace import ReadableSpan
-
     from opentelemetry.trace import Link, SpanContext
 
     from reef.observability.open_telemetry import span_bytes

@@ -164,6 +164,7 @@ class OfficialPublicEvaluator(Judge):
         # result types from the exact dependency revision in requirements.
         if self.config.get("suite") == "ttt-discover-public-150":
             from types import SimpleNamespace
+
             from ale_bench.data import ProblemType, ScoreType
 
             self.inputs, self.data_root = prepare_ttt_discover_suite(problem_id, cache_dir)

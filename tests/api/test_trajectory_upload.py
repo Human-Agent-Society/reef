@@ -6,6 +6,12 @@ import asyncio
 import json
 
 from aiohttp.test_utils import TestClient, TestServer
+
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.api.app import create_app
+from reef.control.dispatcher import Dispatcher
+from reef.protocol.samples import TrajectorySample
+from reef.storage.data.queries import ItemFilter
 from tests.support.request_training import request_body
 from tests.support.runtime_stubs import RecordedJob
 from tests.support.trajectory_uploads import (
@@ -19,12 +25,6 @@ from tests.support.trajectory_uploads import (
     upload_live,
     upload_trajectories,
 )
-
-from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
-from reef.protocol.samples import TrajectorySample
-from reef.storage.data.queries import ItemFilter
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 

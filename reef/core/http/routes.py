@@ -7,7 +7,6 @@ from typing import Literal, get_args
 
 from reef.core.http.wire import SCENARIO_HEADER, decode_header_value
 
-
 PARAMETER = re.compile(r"\{(\w+)(?::((?:[^{}]|\{[^{}]*\})+))?\}")
 
 

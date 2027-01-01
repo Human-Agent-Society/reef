@@ -10,8 +10,6 @@ from pathlib import Path
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.harbor_tasks import task_for
-from tests.support.samples import made_task, store_older_samples
 
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks.harbor import write_harbor_task
@@ -25,6 +23,8 @@ from reef.storage.scenario.store import ScenarioStore
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from tests.support.harbor_tasks import task_for
+from tests.support.samples import made_task, store_older_samples
 
 
 def trajectory(text: str, **fields) -> TrajectorySample:

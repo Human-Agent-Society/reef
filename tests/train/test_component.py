@@ -7,8 +7,6 @@ from dataclasses import replace
 from itertools import product
 
 import pytest
-from tests.support.job_data import job_data_ref
-from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
 
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
@@ -26,6 +24,8 @@ from reef.train.component import (
 )
 from reef.train.local_jobs import CHECKPOINTS_FILE, saved_checkpoints, submitted_job
 from reef.train.slime_backend.preparation import PreparedJob
+from tests.support.job_data import job_data_ref
+from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
 
 
 @pytest.mark.integration

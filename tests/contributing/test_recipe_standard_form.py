@@ -11,9 +11,9 @@ import json
 from pathlib import Path
 
 import pytest
-from tests.support.cookbook import cookbook_files
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from tests.support.cookbook import cookbook_files
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COOKBOOK = cookbook_files(REPO_ROOT)
@@ -97,9 +97,9 @@ def test_a_recipe_package_has_no_file_of_the_older_layout() -> None:
         for path in COOKBOOK
         if path.name in ("stages.py", "method.py") or path.match("slime/objective.py")
     ]
-    assert (
-        not older
-    ), f"name each file by the service that runs it (samples.py, jobs.py, algorithm.py, worker.py): {older}"
+    assert not older, (
+        f"name each file by the service that runs it (samples.py, jobs.py, algorithm.py, worker.py): {older}"
+    )
 
 
 @pytest.mark.unit

@@ -6,12 +6,12 @@ from itertools import batched, chain
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.schedule import schedule_job_data as slime_schedule
 from reef.train.step_scheduling import StepScheduling, pack_rollouts, plan_rollout_steps
 from reef.train.tinker_backend.schedule import schedule_job_data as tinker_schedule
+from tests.support.trajectories import policy_trajectory
 
 
 @pytest.mark.property

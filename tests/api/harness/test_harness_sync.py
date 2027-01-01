@@ -23,11 +23,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from reef_client import ReefClient
 from reef_client.harness import SYNC_LOG, HarnessInstall, HarnessSyncError, commands_root, connect
-from tests.api.harness.harness_channel import HEADERS, JOBS, PATCHES, channel_dispatcher, evaluated_step
-from tests.api.harness.harness_channel import served as served_client
-from tests.support.harness_jobs import PI_SEED, harness_live
-from tests.support.harness_service import EchoInference, create_harness_scenario, harness_dispatcher, train_request
-from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import create_app
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint
@@ -37,6 +32,11 @@ from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.train.harness_backend.settings import HarnessDeploymentSettings, HarnessJobSettings
+from tests.api.harness.harness_channel import HEADERS, JOBS, PATCHES, channel_dispatcher, evaluated_step
+from tests.api.harness.harness_channel import served as served_client
+from tests.support.harness_jobs import PI_SEED, harness_live
+from tests.support.harness_service import EchoInference, create_harness_scenario, harness_dispatcher, train_request
+from tests.support.serving import wait_for_serving
 
 SKILL = "---\nname: fix\ndescription: Fix the failing test first.\n---\n\nRun the tests, then fix.\n"
 MINE = {"plugin/rules.md": "Mine.\n", "plugin/skills/fix/SKILL.md": SKILL, "pi-agent/auth.json": "{}\n"}

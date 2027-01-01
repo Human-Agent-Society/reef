@@ -321,6 +321,7 @@ def test_the_precondition_covers_every_collection_member_before_sampling(tasks):
 @example(size=2, width=1)
 def test_retry_keeps_cancelled_template_positions_for_resume(size, width):
     from dataclasses import replace
+
     from reef.control.evaluations.retries import plan_rerun
     from reef.control.evaluations.settlement import EvaluationFailure, plan_settlement
 

@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Self
 
-
 #: The fields of the JSON object of one ``PreparedImage``: each one is required, and no other field is allowed.
 PREPARED_IMAGE_FIELDS = ("directory", "source_image", "image", "template_id", "start", "ready")
 #: One label of a registry host name.

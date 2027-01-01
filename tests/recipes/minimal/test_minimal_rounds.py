@@ -18,11 +18,6 @@ import time
 from pathlib import Path
 
 import pytest
-from tests.support.records import inference, report
-from tests.support.round_scripts import TOKEN, SavingComponent
-from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
-from tests.support.served_app import Served
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
@@ -35,6 +30,11 @@ from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE
 from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.execution.sandbox.round_machine import HostTrials
+from tests.support.records import inference, report
+from tests.support.round_scripts import TOKEN, SavingComponent
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
+from tests.support.served_app import Served
+from tests.support.trajectory_uploads import dispatcher_for
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MINIMAL = REPO_ROOT / "recipes" / "minimal" / "recipe"

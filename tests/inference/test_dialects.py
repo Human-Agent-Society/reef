@@ -13,7 +13,6 @@ from aiohttp.test_utils import TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
-from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, ChatBackend, answer_chunks, chunk
 
 from reef.core.chat_requests import BILLING_HEADER, strip_billing_header_blocks
 from reef.core.errors import UpstreamStatusError, inference_aborted
@@ -36,6 +35,7 @@ from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import InferenceProxyRuntime, UpstreamRequestHeaders
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.types import InferenceArtifact, converted_apis
+from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, ChatBackend, answer_chunks, chunk
 
 BOTH = pytest.mark.parametrize("path", [MESSAGES_PATH, RESPONSES_PATH])
 

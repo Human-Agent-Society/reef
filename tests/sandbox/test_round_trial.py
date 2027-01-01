@@ -11,12 +11,12 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.round_trials import trial_result
 
 from reef.core.recipe_rounds.manifest import RecipeManifest, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
 from reef.execution.sandbox.harbor_cli import failure_output, harbor_environment
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrial, RoundTrialError, run_round_trial
+from tests.support.round_trials import trial_result
 
 FAKE_HARBOR = '''#!{python}
 """A stand in for harbor: records its arguments and the round's variables, then writes the trial of its script."""

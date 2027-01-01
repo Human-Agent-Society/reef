@@ -12,14 +12,14 @@ from types import SimpleNamespace
 import pytest
 from harbor.environments.docker.docker import DockerEnvironment
 from litellm.litellm_core_utils import logging_worker
-from tests.support.coordination import memory_coordination
-from tests.support.rollout_worker import OpenEndpoints, ServedWorker, add_rollout, rollout
 
 from reef.core.evaluation.policy import RolloutRequest
 from reef.core.work.evaluation import EVALUATIONS_QUEUE
 from reef.harness.harbor import event_loops
 from reef.harness.harbor.event_loops import LoopFreeLocks, ThreadLoggingWorker, end_rollout_loop, use_rollout_loops
 from reef.harness.harbor.rollouts import ReefEvalLab, RolloutRow, TaskLab, TaskRolloutRunner
+from tests.support.coordination import memory_coordination
+from tests.support.rollout_worker import OpenEndpoints, ServedWorker, add_rollout, rollout
 
 
 @pytest.fixture(autouse=True)

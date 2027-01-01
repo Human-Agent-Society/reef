@@ -12,26 +12,6 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.artifact_evaluations import (
-    AUTH,
-    TOKEN,
-    ArtifactRuntime,
-    EnvironmentCallingLab,
-    JudgingLab,
-    ModelCallingLab,
-    OwnerTemplates,
-    PayloadReads,
-    RolloutMeanActivation,
-    created,
-    evaluating_server,
-    finished,
-    open_items,
-    taken,
-)
-from tests.support.harbor_tasks import task_for
-from tests.support.polling import async_wait_for_value, async_wait_until
-from tests.support.runtime_stubs import served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations, create_app
@@ -62,6 +42,26 @@ from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, KeyedEvaluationStore
 from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
+from tests.support.artifact_evaluations import (
+    AUTH,
+    TOKEN,
+    ArtifactRuntime,
+    EnvironmentCallingLab,
+    JudgingLab,
+    ModelCallingLab,
+    OwnerTemplates,
+    PayloadReads,
+    RolloutMeanActivation,
+    created,
+    evaluating_server,
+    finished,
+    open_items,
+    taken,
+)
+from tests.support.harbor_tasks import task_for
+from tests.support.polling import async_wait_for_value, async_wait_until
+from tests.support.runtime_stubs import served_weights_live
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 @pytest.mark.integration
@@ -406,9 +406,9 @@ def test_a_model_artifact_is_evaluated_with_the_configured_harness_on_the_snapsh
             # Each broken rollout's sandbox does not start: it reaches no model, so all 3 of its attempts run.
             assert runtime.served == [artifact_id] * 10, "inference serves the candidate before each trial"
             newest = dispatcher.coordination.serving_requests.current_request("s").payload.get("serving_config", {})
-            assert (
-                runtime.serve_scenarios == ["s"] * 10 and runtime.serve_configs == [newest] * 10
-            ), "inference serves the candidate with the config of the scenario's newest request"
+            assert runtime.serve_scenarios == ["s"] * 10 and runtime.serve_configs == [newest] * 10, (
+                "inference serves the candidate with the config of the scenario's newest request"
+            )
             routes = dispatcher.coordination.served_models.read_scenario("s")
             assert set(routes) == {
                 "active",

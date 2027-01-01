@@ -12,15 +12,6 @@ from pathlib import Path
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.component_trainers import advance_job
-from tests.support.harbor_tasks import task_for
-from tests.support.job_data import submit_data
-from tests.support.records import memory_records
-from tests.support.request_training import queue_trainer_request, request_trainer
-from tests.support.runtime_stubs import STUB_ROOT
-from tests.support.samples import open_sample_store
-from tests.support.training_deployment import LocalFacts
-from tests.support.trajectories import policy_trajectory
 
 from reef.artifact.artifact import Artifact
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
@@ -39,6 +30,15 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import ScenarioRoot, TrainingComponent
+from tests.support.component_trainers import advance_job
+from tests.support.harbor_tasks import task_for
+from tests.support.job_data import submit_data
+from tests.support.records import memory_records
+from tests.support.request_training import queue_trainer_request, request_trainer
+from tests.support.runtime_stubs import STUB_ROOT
+from tests.support.samples import open_sample_store
+from tests.support.training_deployment import LocalFacts
+from tests.support.trajectories import policy_trajectory
 
 
 class FakeFacts(LocalFacts):

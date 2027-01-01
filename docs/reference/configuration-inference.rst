@@ -153,8 +153,19 @@ Choose where the engines run
      - ``true`` when the components see the files of the Reef host at the same paths. A full-weight load then sends the
        path and not the files. Start each component with ``--shared-filesystem``.
 
-The older ``inference.remote.url`` and ``slot-urls`` still work in place of ``components``. Each URL is a component
-without ``num-gpus``.
+During the transition release, the older ``inference.remote.url`` and ``slot-urls`` still work.
+Each process logs a warning once per old key. Migrate before the next release. Put the first
+URL first, then each slot URL in its original order. Omit ``num-gpus`` to keep the same capacity.
+Replace both old keys together. For example, a primary URL ``https://a.example`` and a slot URL
+``https://b.example`` become
+
+.. code:: yaml
+
+   inference:
+     remote:
+       components:
+         - url: https://a.example
+         - url: https://b.example
 
 To set up the remote host, see `Serve from a remote GPU host
 <../user-guide/production.rst#serve-from-a-remote-gpu-host>`__.

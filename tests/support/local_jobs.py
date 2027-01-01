@@ -8,17 +8,16 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from tests.support.job_data import job_data_ref
-from tests.support.polling import wait_until
-from tests.support.training_deployment import LocalFacts
-from tests.support.trajectories import policy_trajectory
-
 from reef.core.training_jobs import SavedCheckpoint
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import LocalJobData
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
 from reef.train.local_jobs import LocalJobComponent
+from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_until
+from tests.support.training_deployment import LocalFacts
+from tests.support.trajectories import policy_trajectory
 
 WAIT_SECONDS = 60.0
 

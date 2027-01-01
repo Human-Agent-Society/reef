@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.harness_render import write_layer
 
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters import get_adapter
@@ -30,6 +29,7 @@ from reef.harness.runs.trajectory import final_assistant_text
 from reef.harness.sync import layer_install
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
+from tests.support.harness_render import write_layer
 
 REAL_CODEX = os.environ.get("REEF_REAL_CODEX_BINARY", "")
 
