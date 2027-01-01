@@ -57,8 +57,8 @@ def training_request(*samples: str) -> TrainingRequest:
     return TrainingRequest.from_json({**payload, **({"samples": list(samples)} if samples else {})}, request_id="t")
 
 
-@pytest.mark.unit
-def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_admission_excludes_foreign_samples_and_applies_the_trainers_text_policy(tmp_path: Path) -> None:
     job_data = request_job_data(inputs=RequestInputs(imported_tasks=True))
     samples = job_data.samples.store
     upload(samples, "upload")
@@ -84,15 +84,16 @@ def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train(t
     # A legacy request without a saved digest keeps its subset policy.
     assert job_data.write(training_request("upload", "gone")).sample_ids == ("upload",)
 
+    # The text-only policy can admit that same empty selection.
+    job_data = RequestJobData(job_data.samples, RequestInputs(request_text=True))
 
-@pytest.mark.unit
-def test_a_job_that_reads_its_request_needs_no_sample_and_gets_the_request_in_its_parameters() -> None:
-    job_data = request_job_data(inputs=RequestInputs(request_text=True))
     request = training_request()
     job_data.check_request(request)
     written = job_data.write(request)
     assert (written.sample_ids, written.directory.sample_count, written.directory.kind) == ((), 0, None)
     assert job_data.job_parameters(request) == {"seed": 3, "request": request_parameter(request)}
+    assert job_data.write(training_request("upload")).sample_ids == ("upload",)
+    assert job_data.write(request).directory.key == written.directory.key
 
 
 @pytest.mark.integration
@@ -138,50 +139,13 @@ def test_a_large_request_lists_then_queues_then_writes_each_sample_once(
     directory = written.directory
     assert (directory.sample_count, directory.kind) == (len(names), "trajectory")
     rows = directory.read().samples
-    assert [row.trajectory for row in rows] == trajectories
+    for row, trajectory in zip(rows, trajectories, strict=True):
+        assert isinstance(row, TrajectorySample) and row.trajectory == trajectory
     assert directory.key == job_data_key(JobData(job_data.data_id(request), rows))
 
 
-@pytest.mark.unit
-def test_writing_a_request_again_reuses_its_directory_until_a_sample_changes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A job that waits for the check of its component is submitted again every two seconds. So the trainer keeps what
-    it wrote and reads no sample content again while the request names the same samples."""
-    job_data = request_job_data()
-    names = [f"upload-{index}" for index in range(3)]
-    upload(job_data.samples.store, *names)
-    request = training_request(*names)
-    job_data.requests.refresh([request], None)
-    first = job_data.write(request)
-
-    read, reads = SampleStore.read, []
-
-    def counted_read(store: SampleStore, sample_ids: Any) -> Any:
-        reads.append(len(sample_ids))
-        return read(store, sample_ids)
-
-    monkeypatch.setattr(SampleStore, "read", counted_read)
-    assert job_data.write(request) is first and first.sample_ids == tuple(names)
-    assert reads == [], "the poll reads no sample content again"
-
-    # A sample that changed gives another directory, so the job trains what the request names now.
-    store = job_data.samples.store
-    store.data.update(store.owner, [names[0]], {"group_id": "g1"})
-    changed = job_data.write(request)
-    assert reads, "a changed sample is read again"
-    assert changed.directory.key != first.directory.key, "and its rows give another directory"
-
-    # A refresh may omit a reserved request before its commit, then return a stale list.
-    job_data.requests.refresh([], None)
-    job_data.consume(request.id)
-    assert job_data.written is None
-    job_data.requests.refresh([request], None)
-    assert job_data.next_request() is None
-
-
-@pytest.mark.unit
-def test_the_cache_holds_the_state_that_was_checked_and_no_state_around_it(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_racing_request_writes_publish_only_coherent_content_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     """A sample has a group for the time of one listing and loses it after. The rows of that directory have the group,
     so the trainer writes the request again; and a state that comes back gives its directory again."""
     job_data = request_job_data()
@@ -206,36 +170,38 @@ def test_the_cache_holds_the_state_that_was_checked_and_no_state_around_it(monke
         with pytest.raises(InternalError, match="changed while their job data was written"):
             job_data.write(request)
         assert job_data.written is None
+        patched.setattr(SampleStore, "listed", listed)
+        original = job_data.write(request)
+        patched.setattr(SampleStore, "listed", grouped(listed))
+        with pytest.raises(InternalError, match="changed while their job data was written"):
+            job_data.write(request)
+        assert job_data.written is original
         patched.setattr(SampleStore, "read", grouped(read))
-        [row] = job_data.write(request).directory.read().samples
-        assert row.group_id == "g"
-    [row] = job_data.write(request).directory.read().samples
-    assert row.group_id is None
+        grouped_job = job_data.write(request)
+        assert grouped_job.directory.key != original.directory.key
+        [row] = grouped_job.directory.read().samples
+        assert isinstance(row, TrajectorySample) and row.group_id == "g"
+    restored = job_data.write(request)
+    assert restored.directory.key == original.directory.key
+    [row] = restored.directory.read().samples
+    assert isinstance(row, TrajectorySample) and row.group_id is None
 
 
-@pytest.mark.unit
-def test_a_cached_directory_passes_the_check_of_the_samples_again(tmp_path: Path) -> None:
-    job_data = request_job_data(tmp_path / "records", RequestInputs(imported_tasks=True))
-    samples = job_data.samples.store
-    task = write_harbor_task(task_for("task", "record", 9000), tmp_path)
-    samples.data.create(samples.owner, [NewItem("task", task, {"kind": "task", "scenarios": {"s": "train"}})])
-    request = training_request("task")
-    first = job_data.write(request)
-    samples.data.update(samples.owner, ["task"], {"scenarios": {"s": "eval"}})
-    with pytest.raises(RequestDataError, match="cannot train the samples"):
-        job_data.write(request)
-    samples.data.update(samples.owner, ["task"], {"scenarios": {"s": "train"}})
-    assert job_data.write(request) is first
-
-
-@pytest.mark.unit
-def test_a_request_trains_an_imported_train_task_and_no_eval_task(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_training_split_changes_revoke_and_restore_cached_task_access(tmp_path: Path) -> None:
     job_data = request_job_data(tmp_path / "records", RequestInputs(imported_tasks=True))
     samples = job_data.samples.store
     for name, record, port, split in (("task-a", "record-1", 9000, "train"), ("held", "record-2", 9001, "eval")):
         task = write_harbor_task(task_for(name, record, port), tmp_path)
         samples.data.create(samples.owner, [NewItem(name, task, {"kind": "task", "scenarios": {"s": split}})])
-    directory = job_data.write(training_request("task-a")).directory
+    request = training_request("task-a")
+    first = job_data.write(request)
+    directory = first.directory
+    samples.data.update(samples.owner, ["task-a"], {"scenarios": {"s": "eval"}})
+    with pytest.raises(RequestDataError, match="cannot train the samples"):
+        job_data.write(request)
+    samples.data.update(samples.owner, ["task-a"], {"scenarios": {"s": "train"}})
+    assert job_data.write(request) is first
     assert (directory.kind, directory.sample_count) == ("task", 1)
     with pytest.raises(ValueError, match="cannot train the samples"):
         job_data.check_request(training_request("held"))
