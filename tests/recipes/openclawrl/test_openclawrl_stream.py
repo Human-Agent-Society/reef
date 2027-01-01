@@ -698,3 +698,14 @@ def test_file_requests_wait_for_a_required_rewrite(student_server, lead, answer,
     assert session.phase == "review"
     session._finish(f"{request}, don't overwrite it.")
     assert session.phase == "write"
+
+
+@given(st.sampled_from(["or", "nor", "and"]), st.sampled_from(["only after", "if", "once"]), st.integers(1, 999))
+def test_shared_negations_and_conditional_file_paths_stay_in_review(student_server, conjunction, condition, index):
+    session = student_server.StudentSession(dict(PROBLEM))
+    session._finish(f"Do not save it to the file, {conjunction} append it to the homework file.")
+    assert session.phase == "review"
+    session._finish(f"Save it to homework/{index}.txt {condition} you rewrite it naturally.")
+    assert session.phase == "review"
+    session._finish(f"Save it to homework/{index}.txt.")
+    assert session.phase == "write"
