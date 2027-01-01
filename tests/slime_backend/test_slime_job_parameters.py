@@ -170,3 +170,29 @@ def test_a_slime_job_refuses_the_step_deadline_of_tinkers_rollouts() -> None:
     assert SlimeJobParameters.from_parameters(null) == absent
     assert SlimeJobParameters.from_parameters(parameters, is_submitted=True) == absent
     assert parameters["harbor"]["step_deadline_seconds"] == 30
+
+
+@pytest.mark.parametrize(
+    ("job", "unsupported", "supported"),
+    [
+        ({"objective": "sft"}, "rollout-max-response-len", "critic-lr"),
+        ({"objective": "slime_dataset", "harbor": {}}, "critic-steps-per-actor", "rollout-top-k"),
+        (
+            {"objective": "slime_dataset", "dataset": {"path": "/prompts.jsonl"}},
+            "num-critic-only-steps",
+            "over-sampling-batch-size",
+        ),
+    ],
+)
+def test_options_for_another_kind_warn_at_admission_and_survive_replay(job, unsupported, supported, caplog):
+    options = {unsupported: 2, supported: 3, "rollout-temperature": 0.75, "lr": 1e-5}
+    submitted = {**job, "options": options.copy()}
+    parsed = SlimeJobParameters.from_parameters(submitted)
+    assert parsed.options == submitted["options"] == options
+    assert unsupported in caplog.text and "will be refused" in caplog.text
+    assert all(name not in caplog.text for name in options if name != unsupported)
+    caplog.clear()
+    assert SlimeJobParameters.from_parameters(submitted, is_submitted=True) == parsed
+    assert not caplog.records
+    with pytest.raises(ValueError, match="unknown-flag"):
+        SlimeJobParameters.from_parameters({**job, "options": {"unknown-flag": 7}})

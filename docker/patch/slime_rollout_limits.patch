@@ -1,0 +1,146 @@
+--- a/slime/utils/http_utils.py
++++ b/slime/utils/http_utils.py
+@@ -188,3 +188,15 @@
+
++POST_DEADLINE_SECONDS = 1800
++
++
+ async def _post(client, url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
++    async with asyncio.timeout(POST_DEADLINE_SECONDS):
++        return await _post_with_retries(
++            client, url, payload, min(3, max_retries), headers, timeout, score_centering_top_k
++        )
++
++
++async def _post_with_retries(client, url, payload, max_retries, headers, timeout, score_centering_top_k):
++    if max_retries < 1:
++        raise ValueError("A rollout POST requires at least one attempt")
+     retry_count = 0
+@@ -194,4 +206,3 @@
+             request_kwargs = {"json": payload or {}, "headers": headers}
+-            if timeout is not None:
+-                request_kwargs["timeout"] = timeout
++            request_kwargs["timeout"] = POST_DEADLINE_SECONDS if timeout is None else timeout
+             response = await client.post(url, **request_kwargs)
+@@ -208,16 +219,8 @@
+                 output = content.decode() if isinstance(content, bytes) else content
+-        except Exception as e:
++        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
++            # Once sent, even a failed response does not establish whether generation ran.
+             retry_count += 1
+-
+-            if isinstance(e, httpx.HTTPStatusError):
+-                response_text = e.response.text
+-            else:
+-                response_text = None
+-
+-            logger.info(
+-                f"Error: {e!r}, retrying... (attempt {retry_count}/{max_retries}, url={url}, response={response_text})"
+-            )
+             if retry_count >= max_retries:
+-                logger.info(f"Max retries ({max_retries}) reached, failing... (url={url})")
+-                raise e
++                raise
++            logger.info("Retrying rollout POST after %s (attempt %d/%d)", type(error).__name__, retry_count, max_retries)
+             await asyncio.sleep(1)
+@@ -331,25 +334,9 @@
+ async def post(url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
+-    # If distributed mode is enabled and actors exist, dispatch via Ray.
+-    if _distributed_post_enabled and _post_actors:
+-        try:
+-            actor = _next_actor()
+-            if actor is not None:
+-                # Await the Ray ObjectRef directly. The previous
+-                # `asyncio.to_thread(ray.get, obj_ref)` blocked an OS thread
+-                # from the default ThreadPoolExecutor (capped at
+-                # `min(32, cpu+4)`), which becomes a hard upper bound on the
+-                # number of in-flight POSTs that can be waited on in parallel
+-                # and produces large tail latencies under high concurrency.
+-                obj_ref = actor.do_post.remote(
+-                    url,
+-                    payload,
+-                    max_retries,
+-                    headers=headers,
+-                    timeout=timeout,
+-                    score_centering_top_k=score_centering_top_k,
+-                )
+-                return await obj_ref
+-        except Exception as e:
+-            logger.info(f"[http_utils] Distributed POST failed, falling back to local: {e} (url={url})")
+-            # fall through to local
++    actor = _next_actor() if _distributed_post_enabled else None
++    if actor is not None:
++        # Bound time waiting for a Ray worker too. A failed dispatch may already have generated a response.
++        async with asyncio.timeout(POST_DEADLINE_SECONDS):
++            return await actor.do_post.remote(
++                url, payload, max_retries, headers=headers, timeout=timeout, score_centering_top_k=score_centering_top_k
++            )
+
+@@ -367,3 +354,3 @@
+ async def get(url, *, timeout=None):
+-    response = await _http_client.get(url, timeout=timeout)
++    response = await _http_client.get(url, timeout=30 if timeout is None else timeout)
+     try:
+--- a/slime/rollout/sglang_rollout.py
++++ b/slime/rollout/sglang_rollout.py
+@@ -426,3 +426,10 @@
+
+-    results = await asyncio.gather(*tasks.values())
++    try:
++        results = await asyncio.gather(*tasks.values())
++    except BaseException:
++        # gather leaves sibling requests running when one fails.
++        for task in tasks.values():
++            task.cancel()
++        await asyncio.gather(*tasks.values(), return_exceptions=True)
++        raise
+     group = list(group)
+@@ -508,2 +515,22 @@
+     state = GenerateState(args)
++    try:
++        return await _collect_rollout(args, rollout_id, data_source, state)
++    except BaseException:
++        # The next job reuses this manager and its singleton generation state.
++        try:
++            if state.pendings and not state.aborted:
++                await abort(args, rollout_id)
++        except Exception:
++            logger.exception("Failed to drain the interrupted rollout")
++        finally:
++            # Server abort can fail before joining the group tasks. Let them finish their own cleanup
++            # against this rollout's state before clearing the manager for its next caller.
++            for task in state.pendings:
++                task.cancel()
++            await asyncio.gather(*state.pendings, return_exceptions=True)
++            state.reset()
++        raise
++
++
++async def _collect_rollout(args, rollout_id, data_source, state):
+     reader = getattr(data_source, "__self__", None)
+@@ -520,2 +547,4 @@
+     target_data_size = args.rollout_batch_size
++    budget = 10 * max(target_data_size, args.over_sampling_batch_size)
++    remaining = budget
+
+@@ -530,7 +559,17 @@
+         while state.remaining_batch_size < target_data_size:
+-            # get samples from the buffer and submit the generation requests.
++            request = min(remaining, args.over_sampling_batch_size)
++            if request <= 0:
++                pbar.close()
++                raise RuntimeError(
++                    f"Rollout {rollout_id} could not fill {target_data_size} groups within the {budget}-group "
++                    "sampling budget. Check --dynamic-sampling-filter-path and --over-sampling-batch-size."
++                )
+             if hasattr(reader, "get_samples_async"):
+-                samples = await reader.get_samples_async(args.over_sampling_batch_size)
++                samples = await reader.get_samples_async(request)
+             else:
+-                samples = data_source(args.over_sampling_batch_size)
++                samples = data_source(request)
++            if not 0 < len(samples) <= request:
++                pbar.close()
++                raise RuntimeError(f"Rollout {rollout_id} requested {request} groups and received {len(samples)}")
++            remaining -= len(samples)
+             state.submit_generate_tasks(samples)

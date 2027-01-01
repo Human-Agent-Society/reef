@@ -2,7 +2,7 @@
 #
 # The base (slimerl/slime) ships the full serving + RL-training stack in the
 # /opt/sglang virtual environment: CUDA 13.0, torch 2.13, Slime-patched SGLang
-# 0.5.21 (/sgl-workspace/sglang), Megatron-Core 0.19.2 (/root/Megatron-LM),
+# 0.5.21 (/sgl-workspace/sglang), Megatron-Core 0.20.0+ae76c60e6 (/root/Megatron-LM),
 # Transformer Engine 2.18, flash-attention and ray, all pinned by the
 # constraints file that the base's PIP_CONSTRAINT names for every pip install.
 # Reef installs its reviewed Slime pin over the
@@ -193,6 +193,10 @@ RUN SLIME_MODELS=$(python -c "import importlib.util, pathlib; \
     python -c "import torch; from slime_plugins.models.qwen3_5_vl_utils import get_packed_cp_local_indices; \
                assert get_packed_cp_local_indices([0, 3, 4, 7], 1, 0, torch.device('cpu')).tolist() == list(range(7))"
 
+# Bound generation requests and dynamic sampling in the pinned synchronous Slime loop.
+RUN SLIME_SITE=$(python -c "from importlib.metadata import distribution; print(distribution('slime').locate_file(''))") && \
+    git -C "$SLIME_SITE" apply "$PWD/docker/patch/slime_rollout_limits.patch"
+
 # Keep fully masked responses at zero in Slime's REINFORCE++ returns and
 # normalized advantages. Remove this patch when the Slime pin has the fix.
 RUN SLIME_SITE=$(python -c "from importlib.metadata import distribution; print(distribution('slime').locate_file(''))") && \
@@ -200,9 +204,9 @@ RUN SLIME_SITE=$(python -c "from importlib.metadata import distribution; print(d
 
 # Megatron-Bridge supplies the PEFT LoRA implementation reef's LoRA path
 # applies (reef_adapters/megatron/lora.py) and the HF export that publishes
-# adapters. The base does not bundle it. 0.6.2 is the newest release that
-# imports against the base's Megatron-Core 0.19.2 (0.7.0 needs a newer core);
-# reef overrides its Qwen3_5ForConditionalGeneration registration with a
+# adapters. The base does not bundle it. The import check below verifies
+# Bridge 0.6.2 against the pinned image's Megatron-Core 0.20.0+ae76c60e6.
+# Reef overrides its Qwen3_5ForConditionalGeneration registration with a
 # bridge for the layout slime builds
 # (reef_adapters/megatron/bridges/qwen3_5.py), which is what makes Qwen3.5
 # LoRA work. --no-deps because Bridge's newer dependency pins

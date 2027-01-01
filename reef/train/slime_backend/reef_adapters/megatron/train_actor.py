@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -74,10 +73,7 @@ from reef.train.slime_backend.reef_adapters.worker_hooks import (
     resolve_tensor_dtype,
 )
 
-logger = logging.getLogger(__name__)
-
-#: The rollout field that holds the converted samples that Slime's step plan drops. Slime's rollout logger reports
-#: it as ``rollout/dropped_samples``.
+#: Keep the existing ``rollout/dropped_samples`` metric for successful rollouts. It is always zero.
 DROPPED_SAMPLES_KEY = "dropped_samples"
 
 
@@ -178,14 +174,11 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         self.args.reef_learning_rate_schedule_state = worker_switch["learning_rate_schedule_state"]
 
     def check_step_plan(self, rollout_data: dict[str, Any]) -> None:
-        """Raise ``RuntimeError`` on every rank before a rollout trains if one of its steps trains no token.
+        """Refuse empty steps and incomplete rollout plans on every rank before training.
 
-        Each data-parallel rank holds a part of each step, so the ranks sum their counts first. ``raw_reward`` holds
-        one entry per sample that Slime converted; Reef's own data carries none. For converted samples, the method
-        sets ``rollout_data[DROPPED_SAMPLES_KEY]`` to a scalar tensor of the samples that the plan leaves out, which
-        Slime's rollout logger reports as ``rollout/dropped_samples``. Rank 0 also logs a warning when that count is
-        not zero. Startup refuses such a plan for Slime's built-in rollout function (``check_rollout_fills_steps``),
-        so only another rollout function, whose sample count Reef cannot know before the rollout, drops samples.
+        The data-parallel ranks sum their counts first. Slime sends every rank the same raw rewards, one per
+        converted sample. Reef's own trajectory batches carry no raw rewards. A custom rollout function can
+        change the number of samples, so the driver cannot check divisibility before generation.
         """
         loss_masks = rollout_data["loss_masks"]
         loss_token_counts = torch.stack([mask.sum() for mask in loss_masks]).tolist()
@@ -204,17 +197,14 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         if "raw_reward" not in rollout_data:
             return
         converted = len(rollout_data["raw_reward"])
-        record_worker_metrics(trained_reward_metrics(reduced[len(counts) :], rollout_data["raw_reward"], planned))
-        rollout_data[DROPPED_SAMPLES_KEY] = torch.tensor(float(converted - planned))
-        if planned < converted and torch.distributed.get_rank() == 0:
-            logger.warning(
-                "Slime's step plan of the rollout trains %d of its %d samples, in steps of %s rollouts: Slime drops "
-                "the rollouts after the last full step. Make the rollout function return a multiple of "
-                "--global-batch-size samples",
-                planned,
-                converted,
-                list(rollout_data["global_batch_sizes"]),
+        if planned != converted:
+            raise RuntimeError(
+                f"Slime plans {planned} of {converted} converted samples in steps of "
+                f"{list(rollout_data['global_batch_sizes'])} rollouts. Make the rollout function return "
+                "complete steps for --global-batch-size."
             )
+        record_worker_metrics(trained_reward_metrics(reduced[len(counts) :], rollout_data["raw_reward"], planned))
+        rollout_data[DROPPED_SAMPLES_KEY] = torch.tensor(0.0)
 
     def parallel_layout(self) -> dict[str, Any]:
         """Return this rank's training parallel layout, which the component's batch split reads.

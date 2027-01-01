@@ -27,15 +27,23 @@ from reef.train.task_rollouts import HarborSettings, task_rollout_settings
 logger = logging.getLogger(__name__)
 
 
+#: Only trajectory jobs can run a critic. File datasets and Harbor tasks both use Slime's actor-only loop.
+CRITIC_OPTIONS = frozenset({"critic-lr", "critic-steps-per-actor", "num-critic-only-steps"})
+#: These control new generations. Temperature and top-p also affect training on existing trajectories.
+GENERATION_OPTIONS = frozenset(
+    {"over-sampling-batch-size", "rollout-top-k", "rollout-max-response-len", "rollout-max-context-len"}
+)
+
 #: The Slime flags that a job's ``options`` set: the training hyperparameters. The deployment's ``training.options``
 #: refuses them (``SlimeDeployment.prepare``), so each has one source. Every other flag stays in the deployment: it
 #: sizes or places the workers and the rollout engines, which outlive one job.
 SLIME_JOB_OPTIONS = frozenset(
     {
+        *CRITIC_OPTIONS,
+        *GENERATION_OPTIONS,
         # Batches and iterations.
         "global-batch-size",
         "rollout-batch-size",
-        "over-sampling-batch-size",
         "n-samples-per-prompt",
         "num-rollout",
         "num-epoch",
@@ -83,15 +91,9 @@ SLIME_JOB_OPTIONS = frozenset(
         "score-centering",
         "score-centering-top-k",
         "score-centering-min-tail-mass",
-        "critic-lr",
-        "critic-steps-per-actor",
-        "num-critic-only-steps",
         # Rollout sampling.
         "rollout-temperature",
         "rollout-top-p",
-        "rollout-top-k",
-        "rollout-max-response-len",
-        "rollout-max-context-len",
     }
 )
 
@@ -169,7 +171,7 @@ class SlimeJobParameters:
         unknown = set(parameters) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f"Slime jobs accept no parameters {sorted(unknown)}")
-        return cls(
+        job = cls(
             require_objective_parameter(parameters, "Slime"),
             parse_optional_learning_rate_schedule(parameters),
             StepScheduling.from_parameter(parameters.get("scheduling", {})),
@@ -181,6 +183,16 @@ class SlimeJobParameters:
             parameters.get("options", {}),
             parameters.get("resume_step", 0),
         )
+        if not is_submitted:
+            kind = "task" if job.harbor is not None else "dataset" if job.dataset is not None else "trajectory"
+            misplaced = job.options.keys() & (GENERATION_OPTIONS if kind == "trajectory" else CRITIC_OPTIONS)
+            if misplaced:
+                logger.warning(
+                    "Remove %s from the %s job's options. These flags will be refused for this job kind in a future release.",
+                    ", ".join(sorted(misplaced)),
+                    kind,
+                )
+        return job
 
 
 def without_step_deadline(harbor: Mapping[str, Any]) -> dict[str, Any]:
