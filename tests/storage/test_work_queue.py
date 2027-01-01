@@ -1144,8 +1144,9 @@ def test_a_producer_cancels_many_items_in_one_call_and_final_items_stay(open_coo
         queue.extend_lease("jobs", held.id, "w2", now=5)
     assert queue.cancel_items("jobs", requested, "again") == 0
     assert queue.cancel_items("jobs", [], "cancelled") == 0
+    assert queue.cancel_items("jobs", ids, "") == 0
     with pytest.raises(ValueError):
-        queue.cancel_items("jobs", ids, "")
+        queue.write_metadata("jobs", ids[0], "", "v")
 
 
 @pytest.mark.unit
@@ -2149,7 +2150,7 @@ def test_caught_validation_before_opening_sql_aborts_receipt_and_work(open_coord
     def operation(transaction):
         transaction.append(job("rollback-validation"), now=0)
         with suppress(ValueError):
-            transaction.cancel("jobs", "rollback-validation", "")
+            transaction.write_metadata("jobs", "rollback-validation", "", "v")
         return {"ignored": True}
 
     with pytest.raises(ReefError, match="failed queue operation"):
@@ -3063,3 +3064,49 @@ def test_a_backlog_reads_only_the_open_items_of_its_queue() -> None:
         assert "work_item_by_queue_order (queue=? AND state=?)" in steps
         assert "work_item_active_by_serial (queue=? AND serial_key=? AND created_sequence<?)" in steps
         assert "SCAN" not in steps
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw_error", "expected"),
+    [
+        ("", "no message"),
+        ("   \n\t", "no message"),
+        ("Stderr: None. ", "Stderr: None."),
+        ("bad\x00record", "bad\\x00record"),
+        ("caf\udce9", "caf\\udce9"),
+    ],
+)
+def test_failure_text_sanitizes_all_work_queue_error_methods(open_coordination, raw_error, expected):
+    from typing import cast
+
+    from reef.protocol.base import failure_text
+
+    queue = open_coordination().queue
+    queue.append_many([job(f"item-{idx}", serial_key=None) for idx in range(4)], now=0)
+
+    claimed_fail = queue.take("jobs", "w1", ["training_job:tinker"], now=1)
+    assert claimed_fail is not None
+    failed = queue.fail("jobs", claimed_fail.id, "w1", raw_error, retryable=False, claim=claimed_fail, now=2)
+    assert failed.state == "failed" and failed.error == expected
+
+    relabelled = queue.relabel_failed("jobs", failed.id, raw_error, {"note": "updated"})
+    assert relabelled is not None and relabelled.error == expected
+
+    claimed_give_back = queue.take("jobs", "w2", ["training_job:tinker"], now=3)
+    assert claimed_give_back is not None
+    returned = queue.give_back("jobs", claimed_give_back.id, "w2", error=raw_error, claim=claimed_give_back, now=4)
+    assert returned.state == "queued" and returned.error == expected
+
+    cancelled = queue.cancel("jobs", "item-2", raw_error)
+    assert cancelled is not None and cancelled.state == "failed" and cancelled.error == expected
+
+    assert queue.cancel_items("jobs", ["item-3"], raw_error) == 1
+    batch_item = queue.read("jobs", "item-3")
+    assert batch_item is not None and batch_item.state == "failed" and batch_item.error == expected
+
+    # Invalid caller input (non-string error or blank identifiers) is still rejected.
+    with pytest.raises(ValueError, match="string"):
+        failure_text(cast(str, 123))
+    with pytest.raises(ValueError):
+        queue.append(NewWork("jobs", " bad-id ", "s", "job"))

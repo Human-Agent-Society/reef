@@ -643,6 +643,8 @@ def build_app(
             tokens=settings.tokens,
             evaluation_tokens=evaluation_token,
             console_origins=settings.console_origins,
+            allowed_hosts=settings.allowed_hosts,
+            bind_host=settings.host,
             inference_handler=inference_handler,
             close_dispatcher=True,
             record_retention=record_retention,

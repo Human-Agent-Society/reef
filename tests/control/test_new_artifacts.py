@@ -374,7 +374,11 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     monkeypatch.setattr(evaluations.reads, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
     monkeypatch.setattr(evaluations.reads, "templates", lambda eid, s, payload=False: {})
     monkeypatch.setattr(evaluations.results, "clear_wait_marks", lambda s, eid, err: ())
-    monkeypatch.setattr(evaluations.results, "keep_progress", lambda s, store, ended_eval, *, items=None: None)
+    monkeypatch.setattr(
+        evaluations.results,
+        "keep_progress",
+        lambda s, store, ended_eval, *, items=None, only_if_missing=False: None,
+    )
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
     assert evaluations.automatic.pending_cancel_cleanup[("s", "model")] == {"active-auto"}
 

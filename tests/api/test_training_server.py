@@ -773,9 +773,12 @@ def wait_for_stack(tmp_path: Path, phase: str, output: Callable[[], str]) -> int
     # service is ready, just before it blocks; a ready probe that never passes keeps that line away.
     stack_up_lines = 2 if phase == "running" else 1
     deadline = time.monotonic() + 30
-    while time.monotonic() < deadline and not (
-        (tmp_path / "service.pid").exists() and output().count("stack up") >= stack_up_lines
-    ):
+    while time.monotonic() < deadline:
+        # Drain the PTY on every iteration before checking service.pid so a 1024-byte macOS PTY buffer cannot stall
+        # startup logging before the service writes its pid file.
+        seen = output()
+        if (tmp_path / "service.pid").exists() and seen.count("stack up") >= stack_up_lines:
+            break
         time.sleep(0.05)
     assert (tmp_path / "service.pid").exists(), output()
     assert output().count("stack up") == stack_up_lines, output()
@@ -791,7 +794,9 @@ def test_a_closed_terminal_stops_the_services_with_their_grace_period(tmp_path: 
     import pty  # POSIX only
 
     terminal, terminal_side = pty.openpty()
-    make_controlling_terminal = "import fcntl, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0)"
+    make_controlling_terminal = (
+        "import fcntl, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); signal.signal(signal.SIGHUP, signal.SIG_DFL)"
+    )
     serve = subprocess.Popen(
         hangup_deployment(tmp_path, phase, make_controlling_terminal),
         cwd=tmp_path,

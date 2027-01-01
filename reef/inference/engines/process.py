@@ -499,16 +499,26 @@ def stop_process_tree(
 def wait_ready(url: str, process: Any, timeout: float, *, path: str = "/health_generate") -> None:
     """Poll ``url + path`` until it answers 200, the process dies, or ``timeout`` seconds pass."""
     deadline = time.monotonic() + timeout
+
+    def remaining() -> float:
+        if not process.is_alive():
+            raise RuntimeError(f"inference process exited before becoming ready at {url}")
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise RuntimeError(f"inference process timed out waiting for readiness at {url}")
+        return budget
+
     with requests.Session() as session:
-        while process.is_alive() and time.monotonic() < deadline:
+        while True:
             try:
-                response = session.get(url + path, timeout=5)
+                response = session.get(url + path, timeout=min(5, remaining()))
                 if response.status_code == 200:
-                    return
+                    break
             except requests.RequestException:
                 pass
-            time.sleep(1)
-    raise RuntimeError(f"inference process did not become ready at {url}")
+            time.sleep(min(1, remaining()))
+    # The child can exit or the deadline can pass during the request or session cleanup.
+    remaining()
 
 
 def retire_engines(engines: Sequence[Any], *, timeout: float = 30) -> None:

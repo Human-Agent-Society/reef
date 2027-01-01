@@ -62,6 +62,18 @@ def require_text(value: object, name: str) -> str:
     return value
 
 
+def failure_text(text: str, *, default: str = "no message") -> str:
+    """Turn any failure message into non-empty text that SQLite, PostgreSQL and UTF-8 stores keep.
+
+    Escapes lone surrogates with ``backslashreplace``, replaces NUL characters with ``\\x00``, strips surrounding
+    whitespace, and returns ``default`` when nothing remains.
+    """
+    if not isinstance(text, str):
+        raise ValueError("error must be a string")
+    kept = text.encode("utf-8", "backslashreplace").decode("utf-8").replace("\0", "\\x00")
+    return kept.strip() or default
+
+
 def canonical_json(value: object) -> str:
     """Encode a JSON value with sorted keys, compact separators and unescaped Unicode."""
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)

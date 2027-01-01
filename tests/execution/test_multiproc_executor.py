@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 from tests.support.polling import wait_until, written_pid
 
-from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec, resolve
+from reef.execution.executor.base import Executor, ExecutorLaunch, LaunchCancellation, WorkerSpec, resolve
 from reef.execution.executor.failure import ExecutorFailedError
 
 
@@ -46,9 +47,40 @@ class Counter:
     def crash(self):
         os._exit(7)
 
+    def sigint_handler_state(self):
+        handler = signal.getsignal(signal.SIGINT)
+        return callable(handler), handler == signal.SIG_IGN
+
     def shutdown(self):
         if self.marker:
             Path(self.marker).write_text("stopped")
+
+
+class SlowInitWorker:
+    def __init__(self, marker: str):
+        Path(marker).write_text("initializing")
+        time.sleep(60)
+
+
+class ExitingInitWorker:
+    def __init__(self, marker: str):
+        Path(marker).write_text("exiting")
+        os._exit(1)
+
+
+class IgnoreSigtermInitWorker:
+    def __init__(self, marker: str):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        Path(marker).write_text("ignoring-sigterm")
+        time.sleep(60)
+
+
+class MarkerCancellation(LaunchCancellation):
+    def __init__(self, marker: Path) -> None:
+        self.marker = marker
+
+    def is_cancelled(self) -> bool:
+        return self.marker.exists()
 
 
 class Rendezvous:
@@ -235,3 +267,250 @@ def test_killed_worker_does_not_leave_running_harness(tmp_path):
 def test_mp_rejects_node_placement():
     with pytest.raises(ValueError, match="cluster node"):
         Executor.create(ExecutorLaunch(backend="mp", workers=(WorkerSpec(Counter),), node_id="node-1"))
+
+
+class SlowCleanupWorker:
+    def run_until_terminated(self, directory: str, delay_seconds: float) -> None:
+        root = Path(directory)
+        (root / "started").touch()
+        try:
+            time.sleep(30)
+        except SystemExit:
+            time.sleep(delay_seconds)
+            (root / "cleaned").write_text("cleaned")
+            raise
+
+
+def test_mp_shutdown_waits_for_terminate_grace_after_sigterm(tmp_path, monkeypatch):
+    from reef.execution.executor import multiproc
+
+    assert multiproc.TERMINATE_GRACE_S >= 40.0
+    monkeypatch.setattr(multiproc, "STOP_GRACE_S", 0.05)
+    monkeypatch.setattr(multiproc, "TERMINATE_GRACE_S", 2.0)
+    executor = Executor.create(ExecutorLaunch(backend="mp", workers=(WorkerSpec(SlowCleanupWorker),)))
+    pids = [rank.process.pid for rank in executor._ranks]
+    try:
+        executor.rpc(0, "run_until_terminated", args=(str(tmp_path), 0.25), non_block=True)
+        wait_until((tmp_path / "started").exists)
+    finally:
+        executor.shutdown()
+    assert (tmp_path / "cleaned").read_text() == "cleaned"
+    assert not any(child.pid in pids for child in multiprocessing.active_children())
+
+
+def test_mp_launch_cancellation_polls_and_cleans_up_workers(tmp_path):
+    marker = tmp_path / "cancel"
+    before = {child.pid for child in multiprocessing.active_children()}
+    started = time.monotonic()
+    with pytest.raises(InterruptedError, match="executor launch cancelled"):
+        Executor.create(
+            ExecutorLaunch(
+                backend="mp",
+                workers=(WorkerSpec(SlowInitWorker, args=(str(marker),)),),
+                launch_timeout_s=60,
+                cancellation=MarkerCancellation(marker),
+            )
+        )
+    assert time.monotonic() - started < 10
+    assert marker.exists()
+    assert {child.pid for child in multiprocessing.active_children()} == before
+
+
+def test_mp_launch_cancellation_converts_worker_death_to_interrupted_error(tmp_path):
+    marker = tmp_path / "exited"
+    before = {child.pid for child in multiprocessing.active_children()}
+    with pytest.raises(InterruptedError, match="executor launch cancelled"):
+        Executor.create(
+            ExecutorLaunch(
+                backend="mp",
+                workers=(WorkerSpec(ExitingInitWorker, args=(str(marker),)),),
+                launch_timeout_s=60,
+                cancellation=MarkerCancellation(marker),
+            )
+        )
+    assert marker.exists()
+    assert {child.pid for child in multiprocessing.active_children()} == before
+
+
+def test_mp_launch_preserves_constructor_error_when_cancellation_arrives(tmp_path, monkeypatch):
+    from reef.execution.executor import multiproc as multiproc_module
+
+    marker = tmp_path / "cancel"
+    original_receive = multiproc_module._Rank.receive
+
+    def receive_then_cancel(self):
+        try:
+            return original_receive(self)
+        except Exception:
+            marker.write_text("cancelled")
+            raise
+
+    monkeypatch.setattr(multiproc_module._Rank, "receive", receive_then_cancel)
+    before = {child.pid for child in multiprocessing.active_children()}
+    with pytest.raises(ValueError, match="constructor failed"):
+        Executor.create(
+            ExecutorLaunch(
+                backend="mp",
+                workers=(WorkerSpec(Counter, kwargs={"fail": True}),),
+                launch_timeout_s=60,
+                cancellation=MarkerCancellation(marker),
+            )
+        )
+    assert marker.exists()
+    assert {child.pid for child in multiprocessing.active_children()} == before
+
+
+def test_mp_launch_reads_buffered_constructor_error_before_cancellation(tmp_path, monkeypatch):
+    from reef.execution.executor import multiproc as multiproc_module
+
+    marker = tmp_path / "cancel"
+    original_init = multiproc_module._Rank.__init__
+
+    def init_then_wait_and_cancel(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        assert self.connection.poll(5)
+        marker.write_text("cancelled")
+
+    monkeypatch.setattr(multiproc_module._Rank, "__init__", init_then_wait_and_cancel)
+    before = {child.pid for child in multiprocessing.active_children()}
+    with pytest.raises(ValueError, match="constructor failed"):
+        Executor.create(
+            ExecutorLaunch(
+                backend="mp",
+                workers=(WorkerSpec(Counter, kwargs={"fail": True}),),
+                launch_timeout_s=60,
+                cancellation=MarkerCancellation(marker),
+            )
+        )
+    assert marker.exists()
+    assert {child.pid for child in multiprocessing.active_children()} == before
+
+
+def test_mp_launch_preserves_constructor_error_alongside_disconnected_rank(tmp_path, monkeypatch):
+    from reef.execution.executor import multiproc as multiproc_module
+
+    exited = tmp_path / "exited"
+    cancel = tmp_path / "cancel"
+    original_init = multiproc_module._Rank.__init__
+
+    def init_then_wait_and_cancel(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        assert self.connection.poll(5)
+        if self.index == 1:
+            cancel.write_text("cancelled")
+
+    monkeypatch.setattr(multiproc_module._Rank, "__init__", init_then_wait_and_cancel)
+    before = {child.pid for child in multiprocessing.active_children()}
+    with pytest.raises(ValueError, match="constructor failed"):
+        Executor.create(
+            ExecutorLaunch(
+                backend="mp",
+                workers=(
+                    WorkerSpec(ExitingInitWorker, args=(str(exited),)),
+                    WorkerSpec(Counter, kwargs={"fail": True}),
+                ),
+                launch_timeout_s=60,
+                cancellation=MarkerCancellation(cancel),
+            )
+        )
+    assert exited.exists()
+    assert cancel.exists()
+    assert {child.pid for child in multiprocessing.active_children()} == before
+
+
+def test_mp_launch_rescans_ready_replies_when_cancelled_after_initial_scan(monkeypatch):
+    from reef.execution.executor import multiproc as multiproc_module
+
+    class DelayedPollProxy:
+        def __init__(self, connection):
+            self.connection = connection
+            self.polls = 0
+
+        def poll(self, timeout=None):
+            self.polls += 1
+            if self.polls == 1:
+                return False
+            return self.connection.poll(timeout)
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    class CancelOnPendingCheck(LaunchCancellation):
+        def __init__(self) -> None:
+            self.checks = 0
+            self.real_connection = None
+
+        def is_cancelled(self) -> bool:
+            self.checks += 1
+            if self.checks == 1:
+                return False
+            assert self.real_connection is not None and self.real_connection.poll(5)
+            return True
+
+    cancellation = CancelOnPendingCheck()
+    original_init = multiproc_module._Rank.__init__
+
+    def init_with_proxy(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        cancellation.real_connection = self.connection
+        self.connection = DelayedPollProxy(self.connection)
+
+    monkeypatch.setattr(multiproc_module._Rank, "__init__", init_with_proxy)
+    before = {child.pid for child in multiprocessing.active_children()}
+    with pytest.raises(ValueError, match="constructor failed"):
+        Executor.create(
+            ExecutorLaunch(
+                backend="mp",
+                workers=(WorkerSpec(Counter, kwargs={"fail": True}),),
+                launch_timeout_s=60,
+                cancellation=cancellation,
+            )
+        )
+    assert cancellation.checks == 2
+    assert {child.pid for child in multiprocessing.active_children()} == before
+
+
+def test_mp_launch_cancellation_skips_grace_waits_when_forced(tmp_path):
+    marker = tmp_path / "cancel"
+    forced = threading.Event()
+
+    class ForceableCancellation(LaunchCancellation):
+        def is_cancelled(self) -> bool:
+            return marker.exists()
+
+        def is_forced(self) -> bool:
+            return forced.is_set()
+
+    before = {child.pid for child in multiprocessing.active_children()}
+    timer = threading.Timer(0.25, forced.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(InterruptedError, match="executor launch cancelled"):
+            Executor.create(
+                ExecutorLaunch(
+                    backend="mp",
+                    workers=(WorkerSpec(IgnoreSigtermInitWorker, args=(str(marker),)),),
+                    launch_timeout_s=60,
+                    cancellation=ForceableCancellation(),
+                )
+            )
+    finally:
+        timer.cancel()
+    elapsed = time.monotonic() - started
+    assert marker.exists()
+    assert forced.is_set()
+    assert elapsed < 3.0, f"expected forced rollback to skip grace waits, took {elapsed:.2f}s"
+    assert {child.pid for child in multiprocessing.active_children()} == before
+
+
+def test_mp_worker_uses_python_sigint_handler_not_sig_ign():
+    executor = Executor.create(ExecutorLaunch(backend="mp", workers=(WorkerSpec(Counter),)))
+    try:
+        is_callable, is_ignored = executor.rpc(0, "sigint_handler_state", timeout=5)
+        assert is_callable is True
+        assert is_ignored is False
+        os.kill(executor._ranks[0].process.pid, signal.SIGINT)
+        assert executor.rpc(0, "increment", timeout=5) == 1
+    finally:
+        executor.shutdown()

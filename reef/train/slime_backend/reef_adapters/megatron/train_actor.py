@@ -27,6 +27,7 @@ from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
 
+from reef.storage.durable_files import mkdir_durable
 from reef.train.slime_backend.objectives.distill.teacher import TeacherWeights
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, check_step_counts, rank_step_counts
 from reef.train.slime_backend.reef_adapters.megatron.attention_backend import (
@@ -44,12 +45,19 @@ from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
     export_lora_adapter_tensors,
     save_lora_adapter_to_path,
 )
+from reef.train.slime_backend.reef_adapters.megatron.response_logits import install_response_only_logits
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import (
     aligned_optimizer_load,
     restore_scheduler_progress,
     save_scheduler_progress,
 )
 from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
+from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    HF_COMPLETE_MARKER,
+    CheckpointStorageError,
+    sync_hf_export_dir,
+    write_hf_export_marker,
+)
 from reef.train.slime_backend.reef_adapters.worker_hooks import (
     APPLIED_LEARNING_RATE,
     OPTIMIZER_UPDATES_METRIC,
@@ -150,6 +158,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         if role == "actor" and megatron_lora_enabled(args):
             self.lora_weight_iterator = MegatronToHfWeightIterator(args, self.model, None, None)
         if role == "actor":
+            install_response_only_logits(getattr(self, "model", None), args)
             init_hook = _loss_family_hook(args, "reef_actor_init_hook_path")
             if init_hook is not None:
                 init_hook(self)
@@ -301,6 +310,12 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             self.optimizer_updates = None
         return metrics
 
+    def is_global_rank_zero(self) -> bool:
+        """Return whether this worker is global rank 0 (using distributed rank when initialized)."""
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            return torch.distributed.get_rank() == 0
+        return getattr(self.args, "rank", 0) == 0
+
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         # Not ``@timer``: Slime's own ``save_model`` carries that decorator, and
         # its Timer is a singleton that refuses a second start under the same
@@ -316,10 +331,98 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         ):
             save_scheduler_progress(Path(self.args.save), rollout_id, self.opt_param_scheduler.num_steps)
         if not megatron_lora_enabled(self.args):
+            save_hf = getattr(self.args, "save_hf", None)
+            role = getattr(self, "role", None)
+            if not self.args.debug_rollout_only and save_hf is not None and role == "actor":
+                output_dir: Path | None = Path(save_hf.format(rollout_id=rollout_id))
+                is_rank_zero = self.is_global_rank_zero()
+            else:
+                output_dir = None
+                is_rank_zero = False
+            if output_dir is not None:
+                self.prepare_full_hf_export(output_dir, is_rank_zero=is_rank_zero)
             super().save_model(rollout_id, force_sync=force_sync)
+            if output_dir is not None:
+                self.finish_full_hf_export(output_dir, rollout_id, is_rank_zero=is_rank_zero)
             return
         with Timer().context("save_model"):
             self._save_lora_model(rollout_id, force_sync=force_sync)
+
+    def prepare_full_hf_export(self, output_dir: Path, *, is_rank_zero: bool) -> None:
+        """Refuse symlinked export paths, create the HF root durably, and clear any stale completion marker."""
+        marker = output_dir / HF_COMPLETE_MARKER
+        if output_dir.is_symlink() or marker.is_symlink():
+            raise RuntimeError(f"HF checkpoint output path must not be a symlink: {output_dir}")
+        if is_rank_zero:
+            mkdir_durable(output_dir.parent)
+            marker.unlink(missing_ok=True)
+
+    def finish_full_hf_export(self, output_dir: Path, rollout_id: int, *, is_rank_zero: bool) -> None:
+        """Sync exported files on each node writer rank before rank 0 writes the completion marker."""
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            error: str | None = None
+            world_size = torch.distributed.get_world_size()
+            rank = torch.distributed.get_rank()
+            gpus_per_node = max(
+                1,
+                int(
+                    getattr(self.args, "actor_num_gpus_per_node", None)
+                    or getattr(self.args, "num_gpus_per_node", 1)
+                    or 1
+                ),
+            )
+            inferred_nodes = max(1, (world_size + gpus_per_node - 1) // gpus_per_node)
+            configured_nodes = int(getattr(self.args, "actor_num_nodes", None) or inferred_nodes)
+            num_nodes = max(1, min(configured_nodes, inferred_nodes))
+            writer_ranks = {node * gpus_per_node for node in range(num_nodes) if node * gpus_per_node < world_size}
+            if rank in writer_ranks and not is_rank_zero:
+                try:
+                    sync_hf_export_dir(output_dir)
+                except (OSError, CheckpointStorageError) as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+            errors: list[str | None] = [None] * world_size
+            torch.distributed.all_gather_object(errors, error)
+            failures = [item for item in errors if item is not None]
+            if failures:
+                raise RuntimeError(f"failed to fsync HF export directory {output_dir}: {'; '.join(failures)}")
+        if is_rank_zero:
+            write_hf_export_marker(output_dir, rollout_id)
+
+    def export_full_hf(self, rollout_id: int, output_dir: Path) -> None:
+        """Export full actor weights via Slime's HF saver and write the completion marker on rank 0."""
+        is_rank_zero = self.is_global_rank_zero()
+        self.prepare_full_hf_export(output_dir, is_rank_zero=is_rank_zero)
+        from slime.backends.megatron_utils.hf_checkpoint_saver import save_hf_model_to_path
+
+        save_hf_model_to_path(self.args, output_dir, self.model)
+        self.finish_full_hf_export(output_dir, rollout_id, is_rank_zero=is_rank_zero)
+
+    def export_lora_hf(self, rollout_id: int, output_dir: Path) -> None:
+        """Export this rank's LoRA adapter from the actor backup to ``output_dir``."""
+        if self.lora_weight_iterator is None:
+            raise RuntimeError("a LoRA actor saves its adapter, but it built no adapter export")
+        context = torch_memory_saver.disable() if self.args.offload_train else nullcontext()
+        with context:
+            adapter_tensors = export_lora_adapter_tensors(
+                self.lora_weight_iterator, self.weights_backuper.get("actor")
+            )
+            save_lora_adapter_to_path(self.args, output_dir, adapter_tensors, rollout_id=rollout_id)
+
+    def export_hf(self, rollout_id: int) -> None:
+        """Export the actor's already-loaded weights to ``--save-hf`` without re-saving Megatron state."""
+        if self.args.debug_rollout_only or self.args.save_hf is None or self.role != "actor":
+            return
+        if self.args.offload_train:
+            self.wake_up()
+        try:
+            output_dir = Path(self.args.save_hf.format(rollout_id=rollout_id))
+            if megatron_lora_enabled(self.args):
+                self.export_lora_hf(rollout_id, output_dir)
+            else:
+                self.export_full_hf(rollout_id, output_dir)
+        finally:
+            if self.args.offload_train:
+                self.sleep()
 
     def _save_lora_model(self, rollout_id: int, force_sync: bool = False) -> None:
         if self.args.debug_rollout_only:
@@ -340,15 +443,8 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
                 maybe_finalize_async_save(blocking=True)
 
             if self.args.save_hf is not None and self.role == "actor":
-                if self.lora_weight_iterator is None:
-                    raise RuntimeError("a LoRA actor saves its adapter, but it built no adapter export")
                 output_dir = Path(self.args.save_hf.format(rollout_id=rollout_id))
-                context = torch_memory_saver.disable() if self.args.offload_train else nullcontext()
-                with context:
-                    adapter_tensors = export_lora_adapter_tensors(
-                        self.lora_weight_iterator, self.weights_backuper.get("actor")
-                    )
-                    save_lora_adapter_to_path(self.args, output_dir, adapter_tensors, rollout_id=rollout_id)
+                self.export_lora_hf(rollout_id, output_dir)
         finally:
             if self.args.offload_train:
                 self.sleep()

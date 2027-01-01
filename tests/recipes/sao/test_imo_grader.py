@@ -99,3 +99,47 @@ def test_bare_tower_of_powers_gives_no_value_promptly(path):
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "None"
     assert time.monotonic() - started < 10.0
+
+
+@pytest.mark.parametrize(
+    ("task", "answer", "wrong"),
+    [
+        ("imo-4", "2^{u-2}", "2^{u-1}"),
+        ("imo-8", r"-\frac{2023}{2024^2}", r"-\frac{2022}{2023^2}"),
+        ("imo-12", r"\frac{1}{2}", r"\frac{1}{3}"),
+    ],
+)
+def test_harbor_verifiers_accept_their_own_gold_answer(tmp_path, task, answer, wrong):
+    module = load_grader(ROOT / "harbor" / task / "tests" / "grade.py")
+    assert module.answers_equal(module.GOLD_ANSWER, answer)
+    assert module.answers_equal(f" {module.GOLD_ANSWER} ", answer)
+    assert module.answers_equal(module.GOLD_ANSWER, f"{answer}.")
+    assert not module.answers_equal(module.GOLD_ANSWER, wrong)
+
+    answer_file = tmp_path / "answer.txt"
+    reward_file = tmp_path / "reward.txt"
+    paths = {"/workspace/answer.txt": answer_file, "/logs/verifier/reward.txt": reward_file}
+    module.Path = paths.__getitem__
+
+    answer_file.write_text(f"The answer is \\boxed{{{answer}}}.", encoding="utf-8")
+    module.main()
+    assert reward_file.read_text(encoding="utf-8") == "1.0\n"
+
+    answer_file.write_text(f"The answer is \\boxed{{{wrong}}}.", encoding="utf-8")
+    module.main()
+    assert reward_file.read_text(encoding="utf-8") == "0.0\n"
+
+
+@pytest.mark.parametrize("path", GRADERS, ids=lambda path: str(path.relative_to(ROOT)))
+def test_small_gold_uses_relative_tolerance(path):
+    module = load_grader(path)
+    gold = r"$-\frac{2023}{2024^2}$"
+    gold_value = -2023 / (2024**2)
+    for wrong in [r"-\frac{1}{2024}", r"-\frac{2022}{2023^2}", r"-\frac{2024}{2025^2}", r"-\frac{1}{2023}"]:
+        assert not module.answers_equal(gold, wrong), wrong
+    assert module.answers_equal(gold, repr(gold_value * (1 + 5e-7)))
+    assert not module.answers_equal(gold, repr(gold_value * (1 + 2e-6)))
+    assert module.answers_equal("0", "1e-7")
+    assert not module.answers_equal("0", "2e-6")
+    assert module.answers_equal("-0", "1e-7")
+    assert not module.answers_equal("-0", "2e-6")

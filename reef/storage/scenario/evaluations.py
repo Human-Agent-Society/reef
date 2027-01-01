@@ -321,7 +321,8 @@ class EvaluationStore(ABC):
     def fail(
         self, evaluation_id: str, *, error: str, finished_at: float, stop_reason: str | None = None
     ) -> StoredEvaluation:
-        """End a queued or running evaluation with ``error`` and return it; ``EvaluationStateConflictError`` for any
+        """End a queued or running evaluation with ``error`` (cleaned with ``failure_text``) and return it;
+        ``EvaluationStateConflictError`` for any
         other. ``stop_reason`` is a name of ``EVALUATION_STOP_REASONS`` when Reef stopped the evaluation for that
         reason, else None; ``ValueError`` for any other value."""
 

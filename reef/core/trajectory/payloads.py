@@ -252,13 +252,13 @@ def openai_chat_elements(message: Mapping[str, Any], *, copied: bool) -> list[di
     role = message.get("role")
     if role == "tool":
         return [{"source_call_id": str(message.get("tool_call_id")), "content": atif_message(message.get("content"))}]
-    calls = [
-        atif_tool_call(
-            call.get("id"), (call.get("function") or {}).get("name"), (call.get("function") or {}).get("arguments")
-        )
-        for call in message.get("tool_calls") or []
-        if isinstance(call, Mapping)
-    ]
+    raw_calls = message.get("tool_calls")
+    calls: list[dict[str, Any]] = []
+    for call in raw_calls if isinstance(raw_calls, list) else ():
+        if isinstance(call, Mapping):
+            raw_function = call.get("function")
+            function = raw_function if isinstance(raw_function, Mapping) else {}
+            calls.append(atif_tool_call(call.get("id"), function.get("name"), function.get("arguments")))
     source = source_of(role)
     return [
         step(

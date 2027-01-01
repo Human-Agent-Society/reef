@@ -1000,6 +1000,35 @@ one directory, ``mount``
    header = verify_job_data(copy)
    task_directories = [mount / task.files.digest / task.name for task in job_tasks(copy)]
 
+**Checkpoint files of a training image.** A backend and its image can opt into the version 1 checkpoint
+format in ``reef.plugins.training_backend``. Give each job its own root and each attempt a fresh directory
+``<root>/<step>/<attempt_id>/``. Sync the step directory and each parent in which you created a directory.
+Finish writing and syncing the shards and leave them immutable. For each shard
+record a ``CheckpointFile(relative_path, size_bytes, sha256)`` with the lowercase SHA-256 of its bytes.
+Use slash-separated relative names. The directory path and the files must be free of symlinks.
+
+In this example, ``attempt`` ends in ``7/run-a``, and ``files`` is the tuple of files the image wrote
+(`tests/storage/test_checkpoint_manifest.py <../../tests/storage/test_checkpoint_manifest.py>`__).
+
+.. code:: python
+
+   manifest = CheckpointManifest(1, "job-1", "run-a", 7, files, {"seed": 10})
+   marker = write_checkpoint_atomic(attempt, manifest)
+   verified = verify_checkpoint(attempt)
+   if verified.job_id != "job-1":
+       raise ValueError("wrong training job")
+
+The writer verifies the listed files, syncs their directories up to the attempt directory and publishes
+``manifest.json`` last. It needs a POSIX filesystem with
+hard links and directory sync. A second publication raises ``FileExistsError``. The JSON object holds
+``schema_version``, ``job_id``, ``attempt_id``, ``step``, a nonempty list of ``files``, and a ``metadata`` object.
+The manifest may use up to 16 MiB. Only the listed files belong to the checkpoint.
+
+Before reporting success or resuming, call ``verify_checkpoint`` on the destination and check its job ID.
+This checks the step and attempt against the directory, streams each file to check its size and digest, and
+checks that a ``.safetensors`` header fits in its file. It does not load tensors or validate their shapes.
+Treat a missing marker, any ``ValueError`` or any ``OSError`` as an unusable attempt.
+
 **Setting.** In the deployment file, ``serve.yaml``, ``training.backend`` names the backend, and
 ``training.options`` holds its options (`tutorials/tinker/serve.yaml <../../tutorials/tinker/serve.yaml>`__):
 

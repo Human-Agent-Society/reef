@@ -37,6 +37,9 @@ The Reef server: its address, authentication and scenario limits.
    ``reef.console-origins`` : list : []
        Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
 
+   ``reef.allowed-hosts`` : list : []
+       Additional DNS hostnames accepted in the HTTP Host header when authentication is disabled, as a JSON/YAML list, without ports or wildcards. Loopback names, IP literals, reef.console-origins hosts, and a non-wildcard reef.host are always accepted.
+
    ``reef.routing-manifest`` : string : unset
        Path of the manifest that routes requests among external targets, for a deployment that trains nothing. Unset turns routing off; reef.routing-deployment holds the router's settings.
 

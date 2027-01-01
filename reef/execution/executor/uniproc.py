@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import suppress
+from contextvars import copy_context
 from threading import Lock
 from time import monotonic
 from typing import Any
@@ -52,7 +53,7 @@ def shutdown_worker(worker: Any) -> None:
 
 
 class UniProcExecutor(SubmittingExecutor):
-    """Run at most one worker in this process, each RPC on a dedicated thread."""
+    """Run at most one worker in this process, each RPC on a dedicated thread with the caller's context."""
 
     def _init_executor(self) -> None:
         if len(self.config.workers) > 1:
@@ -102,7 +103,10 @@ class UniProcExecutor(SubmittingExecutor):
         return getattr(self._workers[rank], method)(*args, **kwargs)
 
     def _pending(self, rank: int, method: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Future:
-        return self._failure_state.track(self._thread_pool(rank).submit(self._call, rank, method, args, kwargs))
+        context = copy_context()
+        return self._failure_state.track(
+            self._thread_pool(rank).submit(context.run, self._call, rank, method, args, kwargs)
+        )
 
     def _submit(
         self, rank: int, method: str, args: tuple[Any, ...], kwargs: dict[str, Any], timeout: float | None

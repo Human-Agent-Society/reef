@@ -20,8 +20,16 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
 from reef.control.operations.recipe_rounds import run_deadline
+from reef.control.recipe.rounds import loop as round_loop_module
+from reef.control.recipe.rounds import worker as round_worker_module
 from reef.control.recipe.rounds.access import RoundClosedError, require_open_round
-from reef.control.recipe.rounds.loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
+from reef.control.recipe.rounds.loop import (
+    MAX_ATTEMPTS,
+    TOKEN_GRACE_SECONDS,
+    RoundActivation,
+    RoundChoiceError,
+    RoundLoop,
+)
 from reef.control.recipe.rounds.models import (
     KEPT_OUTPUT_ROUNDS,
     MAX_ATTEMPT_ERROR_CHARACTERS,
@@ -38,10 +46,11 @@ from reef.control.recipe.rounds.store import (
     scenario_recipe_rounds,
     scenario_recipe_runs,
 )
-from reef.control.recipe.rounds.worker import pack_carry, unpack_carry
+from reef.control.recipe.rounds.worker import RoundTrialWorker, pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.scenario import RunReports
-from reef.core.http.auth import RoundCredential
+from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.recipe_rounds.round_task import RoundNetwork
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.records_types import RecordLoss
 from reef.core.work.evaluation import round_work_of
@@ -54,7 +63,8 @@ from reef.core.work.recipe_rounds import (
     ScriptOutput,
     round_item_id,
 )
-from reef.execution.sandbox.round_machine import HostTrials
+from reef.execution.sandbox.round_machine import HostTrials, RoundTrials
+from reef.execution.sandbox.round_trial import RoundTrial
 from reef.protocol.base import ReefError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -844,5 +854,173 @@ def test_round_loop_unpacks_manifest_without_holding_scenario_lock(tmp_path: Pat
             release.set()
             worker.join(timeout=5)
         assert rounds_of(dispatcher, run).current() is not None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_runs_stay_alive_when_their_rounds_wait_past_the_queued_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    names = ("a", "b", "c")
+    round_seconds = 9000
+    manifest = b'schema: reef.recipe/1\nname: demo\nversion: "1"\nsrc: {entry: src/run.sh, timeout_sec: 10800}\n'
+    clock = [1_700_000_000.0]
+    fake_time = SimpleNamespace(time=lambda: clock[0])
+    monkeypatch.setattr(round_loop_module, "time", fake_time)
+    monkeypatch.setattr(round_worker_module, "time", fake_time)
+
+    dispatcher = dispatcher_for(tmp_path)
+    dispatcher.lifecycle.round_loop.stop()
+    try:
+        sources, digest = recipe_source(tmp_path, manifest)
+        registry, queue = dispatcher.lifecycle.registry, dispatcher.coordination.work_queue
+        runs = {}
+        for name in names:
+            registry.get_or_create(name)
+            with registry.lock_for(name):
+                runs[name] = scenario_recipe_runs(registry.require(name)).start(digest, "weights", {})
+        loop = RoundLoop(registry, queue, sources, RecordedActivation())
+        ran: list[tuple[str, int, int]] = []
+        observed_past_queued_expiry: list[str] = []
+
+        class ClockTrials(RoundTrials):
+            def script_network(self, reef: RoundNetwork) -> RoundNetwork:
+                return reef
+
+            def secrets(self, manifest):
+                return {}
+
+            def run(self, round_task, manifest, tokens, jobs_path, *, reef, secrets, timeout_seconds):
+                control_steps()
+                scenario = next(
+                    name for name in names if f"/scenarios/{name}/" in (round_task.directory / "task.toml").read_text()
+                )
+                context = json.loads((round_task.directory / "solution" / "round.json").read_text())
+                round_number, attempt = context["round"], context["attempt"]
+                item = queue.read(RECIPE_ROUNDS_QUEUE, round_item_id(runs[scenario].run_id, round_number, attempt))
+                work = round_work_of(item)
+                if clock[0] > work.expires_at:
+                    observed_past_queued_expiry.append(scenario)
+                expected_expiry = int(clock[0] + manifest.src.timeout_seconds + TOKEN_GRACE_SECONDS)
+                assert tokens.src == round_token_for(
+                    "t", RoundCredential(scenario, work.run_id, round_number, attempt, "src", expected_expiry)
+                )
+                assert tokens.tests == round_token_for(
+                    "t", RoundCredential(scenario, work.run_id, round_number, attempt, "tests", expected_expiry)
+                )
+                ran.append((scenario, round_number, attempt))
+                clock[0] += round_seconds
+                return RoundTrial(jobs_path, None, None, {})
+
+        worker = RoundTrialWorker(
+            queue,
+            sources=sources,
+            tokens=("t",),
+            recipe_api_url="http://reef.test",
+            served_url=None,
+            serving=dispatcher.coordination.serving_requests,
+            trials=ClockTrials(),
+            work_directory=tmp_path / "work",
+            worker_id="w",
+        )
+
+        def control_steps() -> None:
+            loop.run_round()
+            loop.run_round()
+
+        control_steps()
+        for _ in range(100):
+            if len(ran) >= 9:
+                break
+            if not worker.run_once():
+                control_steps()
+            for name in names:
+                with registry.lock_for(name):
+                    current = scenario_recipe_runs(registry.require(name)).read(runs[name].run_id)
+                assert current.state == "running", f"scenario {name} entered state {current.state}: {current.reason}"
+
+        assert len(ran) == 9, f"expected 9 completed rounds, got {len(ran)}"
+        assert observed_past_queued_expiry, "the test did not start any round past the queued token expiry"
+        assert all(attempt == 1 for _, _, attempt in ran)
+        assert {name: sum(1 for scenario, _, _ in ran if scenario == name) for name in names} == {
+            "a": 3,
+            "b": 3,
+            "c": 3,
+        }
+        for name in names:
+            with registry.lock_for(name):
+                assert scenario_recipe_runs(registry.require(name)).read(runs[name].run_id).state == "running"
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "raw_error",
+    [
+        "src failed: RuntimeError: Docker compose command failed. Stderr: None. ",
+        "src failed: bad\x00record",
+    ],
+)
+def test_failed_round_with_unsanitized_error_closes_and_lets_next_run_start(tmp_path: Path, raw_error: str) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        for _ in range(MAX_ATTEMPTS):
+            loop.step_scenario("s")
+            finish_trial(dispatcher, RoundTrialResult(raw_error))
+        loop.step_scenario("s")
+        scenario = dispatcher.lifecycle.registry.require("s")
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            runs = scenario_recipe_runs(scenario)
+            assert runs.read(run.run_id).state == "failed"
+            assert rounds_of(dispatcher, run).current().stage == "decided"
+            assert run.run_id not in {item.run_id for item in runs.open_runs()}
+            following = runs.start(run.source, "weights", {"lr": 1e-5})
+        loop.step_scenario("s")
+        queued = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+        assert following.state == "running" and queued is not None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "raw_reason",
+    [
+        "round 0 failed 3 times: Stderr: None. ",
+        "",
+        "   \t\n",
+        "bad\x00record",
+        "caf\udce9",
+    ],
+)
+def test_close_unwedges_stored_ended_run_with_bad_reason_without_cancelling_final_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_reason: str
+) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.step_scenario("s")
+        finish_trial(dispatcher, RoundTrialResult("src failed: Stderr: None. "))
+        scenario = dispatcher.lifecycle.registry.require("s")
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            runs = scenario_recipe_runs(scenario)
+            runs.end(run, "failed", raw_reason, commit_number=scenario.commit_number)
+        monkeypatch.setattr(
+            loop.queue,
+            "cancel",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("cancel called on final item")),
+        )
+        loop.step_scenario("s")
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            runs = scenario_recipe_runs(scenario)
+            assert rounds_of(dispatcher, run).current().stage == "decided"
+            assert run.run_id not in {item.run_id for item in runs.open_runs()}
+            following = runs.start(run.source, "weights", {"lr": 1e-5})
+        loop.step_scenario("s")
+        queued = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+        assert following.state == "running" and queued is not None
     finally:
         dispatcher.close()

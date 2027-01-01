@@ -175,6 +175,14 @@ class SlimeTrainGroup:
             timeout=self.train_timeout_s,
         )
 
+    def export_hf(self, rollout_id: int) -> list[Any]:
+        """Export the actor's already-loaded weights to Hugging Face format without re-saving Megatron state."""
+        return self.executor.collective_rpc(
+            "export_hf",
+            args=(rollout_id,),
+            timeout=self.train_timeout_s,
+        )
+
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         """Hand every worker the Ray handle of the component's rollout manager, whose engines ``update_weights`` loads."""
         self.executor.collective_rpc("set_rollout_manager", args=(rollout_manager,), timeout=self.train_timeout_s)

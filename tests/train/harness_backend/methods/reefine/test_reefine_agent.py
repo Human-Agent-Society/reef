@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
+import subprocess
 import sys
 import textwrap
 import threading
@@ -712,3 +716,236 @@ def test_agent_run_trial_rechecks_budget_after_workspace_lock(tmp_path: Path, up
     assert result[0]["ran"] is False
     assert "budget exhausted" in result[0]["refusal"]
     assert run.trials == 0
+
+
+def node_supports_native_typescript(node: str) -> tuple[bool, str]:
+    """Whether ``node`` loads ``.ts`` files without flags (Node.js 22.18.0+ or 23.6.0+)."""
+    probe = subprocess.run(
+        [node, "--version"],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    version = probe.stdout.strip()
+    if probe.returncode != 0:
+        return False, version or f"exit {probe.returncode}"
+    match = re.match(r"v?(\d+)\.(\d+)\.(\d+)", version)
+    if match is None:
+        return False, version
+    major, minor = int(match.group(1)), int(match.group(2))
+    supported = (major == 22 and minor >= 18) or (major == 23 and minor >= 6) or major >= 24
+    return supported, version
+
+
+def run_agent_tools_script(tmp_path: Path, base_url: str, script: str, *, timeout: float = 30.0) -> dict:
+    """Load ``agent_tools.ts`` in Node against ``base_url`` and return the JSON line printed by ``script``."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    supported, version = node_supports_native_typescript(node)
+    if not supported:
+        pytest.skip(f"node {version} cannot natively load .ts files; Node.js 22.18.0 (or 23.6.0) or newer is required")
+    root = tmp_path / "agent_tools_node"
+    typebox = root / "node_modules" / "typebox"
+    typebox.mkdir(parents=True)
+    (typebox / "package.json").write_text('{"type": "module", "main": "index.js"}\n', encoding="utf-8")
+    (typebox / "index.js").write_text(
+        "export const Type = new Proxy({}, { get: () => () => ({}) });\n", encoding="utf-8"
+    )
+    (root / "agent_tools.ts").write_text(reefine_agent.AGENT_TOOLS.read_text(encoding="utf-8"), encoding="utf-8")
+    (root / "call.mjs").write_text(script, encoding="utf-8")
+    env = {**os.environ, "REEF_AGENT_URL": base_url, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+    proc = subprocess.run(
+        [node, "--no-warnings", "call.mjs"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed ({proc.returncode}): stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    return json.loads(proc.stdout)
+
+
+@pytest.mark.unit
+def test_agent_tools_returns_trial_result_past_undici_idle_timeout(tmp_path: Path) -> None:
+    pi = tmp_path / "pi"
+    pi.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(3600)\n", encoding="utf-8")
+    pi.chmod(0o755)
+    workspace, services = agent_step(
+        tmp_path, ModelBindings(served=ModelBinding(base_url="http://127.0.0.1:9", model="m"))
+    )
+    agent = ReefineAgent(AgentExecution(get_adapter("pi"), LocalExecutor(), str(pi), 60.0), 2.5, None)
+    run = AgentRun(workspace, services, TREE, agent)
+    gateway = ReefineGateway(run.served, services.calls, (CheckTool(run), TrialTool(run)), None)
+    run.gateway = gateway
+    gateway.start()
+    try:
+        output = run_agent_tools_script(
+            tmp_path,
+            gateway.base_url,
+            textwrap.dedent(
+                """\
+                await fetch(process.env.REEF_AGENT_URL + "/none").then(answer => answer.text());
+                const key = Symbol.for("undici.globalDispatcher.1");
+                if (!globalThis[key]) throw new Error("undici global dispatcher missing");
+                globalThis[key] = new globalThis[key].constructor({ headersTimeout: 1000, bodyTimeout: 1000 });
+                const tools = {};
+                (await import("./agent_tools.ts")).default({ on() {}, registerTool(tool) { tools[tool.name] = tool; } });
+                const started = Date.now();
+                const result = await tools.harness_trial.execute("1", { task: "say hello" });
+                console.log(JSON.stringify({ elapsed_ms: Date.now() - started, result }));
+                """
+            ),
+        )
+    finally:
+        gateway.stop()
+
+    assert output["elapsed_ms"] >= 2000
+    details = output["result"]["details"]
+    assert details["ran"] is True
+    assert "timed_out" in details
+    assert json.loads(output["result"]["content"][0]["text"]) == details
+    assert run.checks and details["timed_out"] == run.checks[0]["timed_out"]
+    assert details["candidate"] == run.checks[0]["candidate"]
+
+
+@pytest.mark.unit
+def test_agent_tools_sends_utf8_byte_length(tmp_path: Path, upstream) -> None:
+    task = "héllo 🌍 日本語"
+    assert len(task.encode("utf-8")) > len(task.encode("utf-16-le")) // 2
+    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
+    gateway.start()
+    try:
+        output = run_agent_tools_script(
+            tmp_path,
+            gateway.base_url,
+            f"""\
+const tools = {{}};
+(await import("./agent_tools.ts")).default({{ on() {{}}, registerTool(tool) {{ tools[tool.name] = tool; }} }});
+const result = await tools.harness_trial.execute("1", {{ task: {json.dumps(task, ensure_ascii=False)} }});
+console.log(JSON.stringify(result));
+""",
+        )
+    finally:
+        gateway.stop()
+
+    assert output["details"] == {"task": task}
+    assert json.loads(output["content"][0]["text"]) == {"task": task}
+
+
+@pytest.mark.unit
+def test_agent_tools_propagates_http_400_error(tmp_path: Path, upstream) -> None:
+    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
+    gateway.start()
+    try:
+        output = run_agent_tools_script(
+            tmp_path,
+            gateway.base_url,
+            textwrap.dedent(
+                """\
+                const tools = {};
+                (await import("./agent_tools.ts")).default({ on() {}, registerTool(tool) { tools[tool.name] = tool; } });
+                try {
+                  await tools.harness_trial.execute("1", { task: "hi", script: { steps: [] } });
+                  console.log(JSON.stringify({ rejected: false }));
+                } catch (error) {
+                  console.log(JSON.stringify({ rejected: true, message: error.message }));
+                }
+                """
+            ),
+        )
+    finally:
+        gateway.stop()
+
+    assert output["rejected"] is True
+    assert output["message"].startswith("/trial answered 400:")
+
+
+@pytest.mark.unit
+def test_agent_tools_aborts_in_flight_request_with_signal(tmp_path: Path, upstream) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowRun:
+        def check(self) -> dict:
+            return {"admitted": True}
+
+        def trial(self, task: str, script: dict[str, object] | None = None) -> dict:
+            started.set()
+            release.wait(timeout=10.0)
+            return {"task": task}
+
+    slow = SlowRun()
+    gateway = ReefineGateway(
+        ModelBinding(base_url=upstream.url, model="m"),
+        JobCalls([]),
+        (CheckTool(slow), TrialTool(slow)),
+        None,
+    )
+    gateway.start()
+    try:
+        output = run_agent_tools_script(
+            tmp_path,
+            gateway.base_url,
+            textwrap.dedent(
+                """\
+                const tools = {};
+                (await import("./agent_tools.ts")).default({ on() {}, registerTool(tool) { tools[tool.name] = tool; } });
+                const controller = new AbortController();
+                setTimeout(() => controller.abort(), 150);
+                const t0 = Date.now();
+                try {
+                  await tools.harness_trial.execute("1", { task: "slow" }, controller.signal);
+                  console.log(JSON.stringify({ rejected: false, elapsed_ms: Date.now() - t0 }));
+                } catch (error) {
+                  console.log(JSON.stringify({
+                    rejected: true,
+                    elapsed_ms: Date.now() - t0,
+                    name: error.name,
+                    code: error.code,
+                    message: error.message,
+                  }));
+                }
+                """
+            ),
+            timeout=10.0,
+        )
+    finally:
+        release.set()
+        gateway.stop()
+
+    assert started.is_set()
+    assert output["rejected"] is True
+    assert output["elapsed_ms"] < 3000
+    assert output["name"] == "AbortError"
+    assert output["code"] == "ABORT_ERR"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("v20.19.0", False),
+        ("v22.17.1", False),
+        ("v22.18.0", True),
+        ("v23.5.0", False),
+        ("v23.6.0", True),
+        ("v24.0.0", True),
+        ("v25.1.0", True),
+        ("unknown", False),
+    ],
+)
+def test_node_helper_skips_when_node_cannot_load_typescript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, expected: bool
+) -> None:
+    fake_node = tmp_path / "node"
+    fake_node.write_text(f"#!/bin/sh\necho {version}\n", encoding="utf-8")
+    fake_node.chmod(0o755)
+    assert node_supports_native_typescript(str(fake_node)) == (expected, version)
+    if not expected:
+        monkeypatch.setattr(shutil, "which", lambda name: str(fake_node) if name == "node" else None)
+        with pytest.raises(pytest.skip.Exception, match=r"Node\.js 22\.18\.0"):
+            run_agent_tools_script(tmp_path, "http://127.0.0.1:9", "console.log('{}')")

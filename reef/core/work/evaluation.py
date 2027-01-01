@@ -51,7 +51,7 @@ from reef.core.work.recipe_rounds import (
     RoundTrialResult,
     RoundWork,
 )
-from reef.protocol.base import JsonValue, MessageError, require_text
+from reef.protocol.base import JsonValue, MessageError, failure_text, require_text
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples import FILES_DIGEST_PATTERN
 
@@ -856,10 +856,10 @@ def agent_calls_kept(item: WorkItem, kept: Mapping[int, int]) -> bool:
 
 
 def compact_attempt_error(error: str | None) -> str | None:
-    """Trim ``error`` and bound its length for ``ATTEMPTS_METADATA``; return None for empty or missing text."""
+    """Sanitize, trim and bound ``error`` for ``ATTEMPTS_METADATA``; return None for empty or missing text."""
     if error is None:
         return None
-    trimmed = error.strip()
+    trimmed = failure_text(error, default="")
     if not trimmed:
         return None
     if len(trimmed) <= MAX_ATTEMPT_ERROR_LENGTH:

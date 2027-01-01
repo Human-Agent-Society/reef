@@ -26,7 +26,7 @@ from reef.core.work.queue import (
     WorkItem,
     is_finite_time,
 )
-from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
+from reef.protocol.base import JsonValue, ReefError, canonical_json, failure_text, require_text
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.sql.coordination.database import (
     WORK_SEQUENCE,
@@ -451,7 +451,7 @@ class SQLWorkQueue(SQLWorkClaims):
         available_at: float | None = None,
         requeue_at_back: bool = False,
     ) -> WorkItem:
-        require_text(error, "error")
+        error = failure_text(error)
         if metadata is not None:
             for reserved in TAKE_RESERVED_METADATA:
                 if reserved in metadata:
@@ -492,7 +492,7 @@ class SQLWorkQueue(SQLWorkClaims):
         final: bool = False,
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem:
-        require_text(error, "error")
+        error = failure_text(error)
         if metadata is not None:
             for reserved in TAKE_RESERVED_METADATA:
                 if reserved in metadata:
@@ -569,7 +569,7 @@ class SQLWorkQueue(SQLWorkClaims):
     def relabel_failed(
         self, queue: str, item_id: str, error: str, metadata: Mapping[str, JsonValue]
     ) -> WorkItem | None:
-        require_text(error, "error")
+        error = failure_text(error)
         for reserved in TAKE_RESERVED_METADATA:
             if reserved in metadata:
                 raise ValueError(f"{reserved} is reserved for queue assignments")
@@ -589,7 +589,7 @@ class SQLWorkQueue(SQLWorkClaims):
 
     @queue_operation
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:
-        require_text(error, "error")
+        error = failure_text(error)
         moment = self.database.current_time()
         with self.changes(queue) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
@@ -610,7 +610,7 @@ class SQLWorkQueue(SQLWorkClaims):
 
     @queue_operation
     def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
-        require_text(error, "error")
+        error = failure_text(error)
         open_items = select(self.table.c.item_id).where(
             self.table.c.queue == queue, self.table.c.state.not_in(sorted(FINAL_STATES))
         )

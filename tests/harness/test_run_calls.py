@@ -95,6 +95,21 @@ def test_a_call_that_the_store_refuses_does_not_stop_the_session(tmp_path, caplo
     assert "could not keep call coding/generation:r:1:s1:0" in caplog.text
 
 
+def test_run_calls_merges_tags_when_body_has_non_mapping_metadata_tags(tmp_path):
+    store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
+    calls = RunCalls(RunCallStore(store, "acme", "coding", "generation", "r1", "s1"), tags={"stage": "mine"})
+    for bad_tags in ("prod", ["prod", "eu"]):
+        captured = turn([{"role": "user", "content": "hi"}], "hello")
+        request = {**captured.request, "metadata": {"tags": bad_tags}}
+        calls.call_captured(
+            CapturedTurn("", "/v1/chat/completions", 200, request, captured.response, None, False, 0.5, at=10.0)
+        )
+    calls.close()
+    kept = store.query("acme", ItemFilter(kind="record"))
+    assert len(kept) == 2
+    assert [item.content["payload"]["metadata"]["tags"] for item in kept] == [{"stage": "mine"}, {"stage": "mine"}]
+
+
 def test_a_call_after_the_end_of_a_generation_goes_to_the_current_one(tmp_path):
     store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     session = RunCallStore(store, "acme", "coding", "generation", "r1", "s1")

@@ -180,6 +180,11 @@ class HarnessBackend(HarnessCandidateEvaluator):
 
     # -- the candidate lifecycle ------------------------------------------------------------------------------------
 
+    def cancel_evaluation(self) -> None:
+        """Retire the evaluator's worker pool without waiting for an active batch."""
+        if self.evaluator is not None:
+            self.evaluator.cancel()
+
     def close(self) -> None:
         if self.evaluator is not None:
             self.evaluator.close()

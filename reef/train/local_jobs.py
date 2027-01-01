@@ -160,6 +160,10 @@ class LocalJobComponent(TrainingComponent):
         ``JobFailedWithMetricsError``, else with none.
         """
 
+    def stop_running(self) -> None:
+        """Stop jobs that are currently running when the component closes, before joining the job thread."""
+        return
+
     def close_resources(self) -> None:
         """Release what the subclass owns, after the job thread stopped."""
         return
@@ -263,6 +267,7 @@ class LocalJobComponent(TrainingComponent):
                 return
             self.closed = True
             self.jobs_lock.notify_all()
+        self.stop_running()
         if self.job_thread is not None:
             self.job_thread.join()
         for thread in self.concurrent_threads:
