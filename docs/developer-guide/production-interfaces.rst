@@ -803,6 +803,25 @@ process: the subclass names only its factory.
        a job's parameters name every value that trains it, and leaves them out of the job's ID. The default
        declares none
 
+For work that survives a worker restart, subclass ``RecoverableTrainingComponent``. Give every
+worker that can recover the same attempts a stable, non-secret ``run_scope``. Upgrade control,
+Data and all workers sharing a coordination database before enabling the component. The database
+adds a ``training_stop`` table. Existing local components need no change. A worker without access
+to the coordination store cannot enable this protocol.
+
+The jobs worker records a ``TrainingAttempt`` before calling ``submit_attempt(job, attempt)``.
+Use its job ID, creation sequence and attempt number together in the backend's namespace.
+A lease handoff can continue the same work. Fence late submissions and transfer ownership on
+adoption so that an old stop cannot reach a successor. Continue reporting status by job ID.
+
+Cancellation ends the queue item immediately. It also makes the possible dispatches due for
+``stop_attempt(attempt)``, even after queue retention. This call can race submission and repeat
+after success. Block any delayed submission, stop the attempt and release its resources before
+returning ``True``. Return ``False`` on uncertainty. Use a bounded backend timeout. Failures retry
+after one second, doubling to a minute. Check the worker health counters
+``training_stops_pending`` and ``training_stops_repeated`` before retiring a backend scope.
+Keep a compatible worker running until its pending stops reach zero.
+
 The arguments and results:
 
 .. list-table::

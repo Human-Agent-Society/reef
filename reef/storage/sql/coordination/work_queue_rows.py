@@ -7,17 +7,19 @@
 from __future__ import annotations
 
 import json
+from abc import abstractmethod
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import wraps
 from typing import Concatenate, cast
 
 import sqlalchemy
-from sqlalchemy import ColumnElement, Select, Table, case, exists, func, literal, select, update
+from sqlalchemy import ColumnElement, Select, Table, and_, case, delete, exists, func, literal, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.work.queue import WORK_STATES, WorkItem
+from reef.core.work.training import JOBS_QUEUE
 from reef.protocol.base import ReefError, canonical_json, require_integer
 from reef.storage.coordination.work_queue import (
     PrefixChanges,
@@ -91,6 +93,19 @@ def queue_operation[
     return guarded
 
 
+def settle_training_stops(
+    connection: Connection, table: Table, queue: str, job_ids: Collection[str], *, failed: bool, now: float
+) -> None:
+    """Settle possible dispatches under the locked job rows. Never discard an earlier pending stop on retry."""
+    if queue != JOBS_QUEUE:
+        return
+    active = and_(table.c.job_id.in_(job_ids), table.c.due_at.is_(None))
+    if failed:
+        connection.execute(update(table).where(active).values(due_at=now))
+    else:
+        connection.execute(delete(table).where(active))
+
+
 class SQLWorkPart:
     """A part of one ``SQLWorkQueue``: the queue itself, its log store or its maintenance sweeps.
 
@@ -129,6 +144,19 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
         found = connection.execute(query).mappings().first()
         return None if found is None else item_from_row(found)
 
+    @abstractmethod
+    def held(
+        self,
+        connection: Connection,
+        queue: str,
+        item_id: str,
+        worker_id: str,
+        now: float,
+        attempt: int | None = None,
+        claim: WorkItem | None = None,
+    ) -> WorkItem:
+        """Lock and return a work item only while the worker holds its lease and any supplied claim."""
+
     def write_item(
         self, connection: Connection, counter: SequenceCounter, item: WorkItem, moment: float, **changes: object
     ) -> WorkItem:
@@ -142,6 +170,15 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
             else:
                 values[name] = value
         connection.execute(update(self.table).where(*self.key(item.queue, item.id)).values(**values))
+        if changes.get("state") in ("failed", "finished"):
+            settle_training_stops(
+                connection,
+                self.database.tables.training_stop,
+                item.queue,
+                [item.id],
+                failed=changes["state"] == "failed",
+                now=moment,
+            )
         saved = self.row(connection, item.queue, item.id)
         if saved is None:
             raise ReefError(f"work item {item.queue}/{item.id} disappeared")

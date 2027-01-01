@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Collection, Mapping
 from contextlib import suppress
 from dataclasses import replace
@@ -99,12 +100,12 @@ from reef.core.work.training import (
     check_kind,
     job_kind,
 )
-from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.execution.workers import IntervalWorker, ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.protocol.base import JsonValue, ReefError
-from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import TrainingStops, WorkLeaseLostError, WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.data.training_job import TrainingJob
-from reef.train.component import TrainingComponent
+from reef.train.component import RecoverableTrainingComponent, TrainingComponent
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
@@ -117,6 +118,38 @@ from reef.train.service.job_queue import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class TrainingStopWorker(IntervalWorker):
+    """Redeliver external stops independently of a blocked job submission.
+
+    Values: one backend and run scope with a durable dispatch store. Each poll claims at most eight
+    attempts, one at a time. The store schedules retries even if this process dies during delivery.
+
+    Purpose: the training service keeps delivering cancelled jobs' stops after worker replacement.
+    """
+
+    def __init__(
+        self, component: RecoverableTrainingComponent, stops: TrainingStops, scope: str, poll_seconds: float
+    ) -> None:
+        super().__init__(
+            thread_name="training-stops", interval_seconds=poll_seconds, round_error="could not deliver training stops"
+        )
+        self.component = component
+        self.stops = stops
+        self.kind = job_kind(component.facts.name)
+        self.scope = scope
+
+    def run_round(self) -> None:
+        for _ in range(8):
+            if self.stopped.is_set():
+                return
+            attempt = self.stops.take(self.kind, self.scope)
+            if attempt is None:
+                return
+            # The claim already scheduled redelivery. IntervalWorker logs a backend failure.
+            if self.component.stop_attempt(attempt) is True:
+                self.stops.acknowledge(self.kind, self.scope, attempt)
 
 
 class TrainingJobWorker(QueueWorker):
@@ -164,6 +197,11 @@ class TrainingJobWorker(QueueWorker):
         )
         self.component = component
         self.run_scope = component.run_scope
+        self.stop_worker: TrainingStopWorker | None = None
+        if isinstance(component, RecoverableTrainingComponent):
+            if not self.run_scope or queue.training_stops is None:
+                raise ValueError("recoverable training requires a run scope and durable stop storage")
+            self.stop_worker = TrainingStopWorker(component, queue.training_stops, self.run_scope, poll_seconds)
         self.lost_runs: set[str] = set()
         self.releasing_runs: set[str] = set()
         self.lost_runs_lock = threading.Lock()
@@ -183,12 +221,38 @@ class TrainingJobWorker(QueueWorker):
                 self.component.start_jobs(resume_existing=False)
             else:
                 self.component.start_jobs()
+        if self.stop_worker is not None:
+            self.stop_worker.start()
         super().start()
+
+    def begin_stop(self) -> None:
+        super().begin_stop()
+        if self.stop_worker is not None:
+            self.stop_worker.begin_stop()
+
+    def drain(self, grace_seconds: float) -> bool:
+        deadline = time.monotonic() + grace_seconds
+        drained = super().drain(grace_seconds)
+        if self.stop_worker is not None:
+            drained = self.stop_worker.drain(max(0.0, deadline - time.monotonic())) and drained
+        return drained
+
+    def health_snapshot(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
+        snapshot = super().health_snapshot(max_poll_age_seconds=max_poll_age_seconds)
+        worker = self.stop_worker
+        if worker is not None:
+            pending, repeated = worker.stops.counts(worker.kind, worker.scope)
+            snapshot.update(training_stops_pending=pending, training_stops_repeated=repeated)
+            if worker.thread is None or not worker.thread.is_alive():
+                snapshot["healthy"] = False
+        return snapshot
 
     def stop(self) -> None:
         """Stop taking jobs, give a job in progress back to the queue, wait for the thread, and close the
         component. Another worker continues the job."""
         super().stop()
+        if self.stop_worker is not None:
+            self.stop_worker.stop()
         self.component.close()
 
     def run_once(self) -> bool:
@@ -203,6 +267,11 @@ class TrainingJobWorker(QueueWorker):
         ``releasing_runs`` holds the job ID meanwhile, so no other slot releases the same run. The worker logs an
         error of the cleanup, and a later check tries again.
         """
+        if self.stop_worker is not None:
+            # A job-ID cancellation could reach the successor of the lost attempt.
+            if lost is not None:
+                self.stop_worker.wake()
+            return
         with self.lost_runs_lock:
             if lost is not None:
                 self.lost_runs.add(lost.id)
@@ -281,7 +350,11 @@ class TrainingJobWorker(QueueWorker):
         )
         job = resolved_job(self.component, queued, self.backends, self.local_artifact_dir)
         self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
-        self.component.submit(job)
+        if self.stop_worker is None:
+            self.component.submit(job)
+        else:
+            attempt = self.stop_worker.stops.record(item)
+            self.stop_worker.component.submit_attempt(job, attempt)
         reported = {entry.checkpoint.step for entry in JOB_KIND_CONTRACT.progress_of(item)}
         progress_count = len(item.progress)
         written_progress: Mapping[str, JsonValue] | None = None
@@ -306,7 +379,8 @@ class TrainingJobWorker(QueueWorker):
                         except (ValueError, ReefError) as exc:
                             with self.queue.locked_item(JOBS_QUEUE, item.id) as current:
                                 self.check_job_claim(item, current)
-                                self.component.cancel(job.job_id)
+                                if self.stop_worker is None:
+                                    self.component.cancel(job.job_id)
                             # A person reads the records of a refused job first.
                             self.store_records(item, job)
                             raise ItemFailedError(

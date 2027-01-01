@@ -75,6 +75,7 @@ class RemoteWorkQueue(RemoteWorkReads):
             transport=transport,
         )
         self.lock_queue = lock_queue
+        self.training_stops = None if lock_queue is None else lock_queue.training_stops
         self.clock = HostClock()
         self.claim_lock = threading.Lock()
         self.claims: OrderedDict[tuple[str, str, int, int, str], dict[str, object]] = OrderedDict()

@@ -21,7 +21,7 @@ from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.coordination import memory_coordination
 from tests.support.git_lfs import fake_git_lfs
 from tests.support.job_data import job_data_ref
-from tests.support.polling import wait_for_value
+from tests.support.polling import wait_for_value, wait_until
 from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
@@ -40,7 +40,7 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
 from reef.core.snapshot import RootSource, SnapshotRef
-from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.training_jobs import JobStatus, SavedCheckpoint, TrainingAttempt
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
@@ -56,8 +56,10 @@ from reef.storage.data import store as data_module
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
-from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
+from reef.train.component import JobCheckPendingError, RecoverableTrainingComponent, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
@@ -642,6 +644,128 @@ class RefuseSecondStep(ComponentChecks):
         self.seen.append((scenario, component))
         if (directory / "weights.txt").read_text() == "step 2":
             raise ValueError("the weights of step 2 are refused")
+
+
+class ExternalSteps(StepComponent, RecoverableTrainingComponent):
+    """An external backend whose run and stop markers survive process replacement."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root / "jobs")
+        self.marker = root / "running"
+        self.fence = root / "stopped"
+        self.submitting = threading.Event()
+        self.release = threading.Event()
+        self.calls: list[TrainingAttempt] = []
+        self.reply = True
+
+    def submit_attempt(self, job: TrainingJob, attempt: TrainingAttempt) -> None:
+        self.submitting.set()
+        assert self.release.wait(WAIT_SECONDS)
+        if not self.fence.exists():
+            self.marker.write_text(repr(attempt))
+
+    def status(self, job_id: str) -> JobStatus:
+        return JobStatus(job_id, "running", ())
+
+    def stop_attempt(self, attempt: TrainingAttempt) -> bool:
+        self.calls.append(attempt)
+        if not self.reply:
+            return False
+        self.fence.write_text(repr(attempt))
+        self.marker.unlink(missing_ok=True)
+        return True
+
+    def cancel(self, job_id: str) -> None:
+        raise AssertionError("a stop must name the attempt")
+
+
+def external_worker(root, component, queue, backends):
+    return TrainingJobWorker(
+        component,
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(root / "tasks")),
+        backends,
+        checks=ACCEPT_ALL,
+        worker_id="training",
+        poll_seconds=0.01,
+    )
+
+
+@pytest.mark.unit
+def test_external_stop_precedes_delayed_submission(tmp_path):
+    backends = registered_backends(tmp_path / "artifacts")
+    queue = memory_coordination(lease_seconds=30).work_queue
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    component = ExternalSteps(tmp_path)
+    worker = external_worker(tmp_path, component, queue, backends)
+    worker.start()
+    try:
+        assert component.submitting.wait(WAIT_SECONDS)
+        assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
+        wait_until(component.fence.exists)
+        wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+    finally:
+        component.release.set()
+        worker.stop()
+    assert len(component.calls) == 1
+    assert not component.marker.exists()
+
+
+@pytest.mark.unit
+def test_external_stop_reopens_after_offline_cancel_and_lost_reply(tmp_path, monkeypatch):
+    backends = registered_backends(tmp_path / "artifacts")
+    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
+        queue = SQLWorkQueue(database, lease_seconds=30)
+        queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+        component = ExternalSteps(tmp_path)
+        component.release.set()
+        worker = external_worker(tmp_path, component, queue, backends)
+        worker.start()
+        try:
+            wait_until(component.marker.exists)
+        finally:
+            worker.stop()
+        assert component.marker.exists()
+        assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
+        assert queue.maintenance.delete_final(finished_before=queue.current_time() + 10) == 1
+
+    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
+        queue = SQLWorkQueue(database, lease_seconds=30)
+        replacement = ExternalSteps(tmp_path)
+        worker = external_worker(tmp_path, replacement, queue, backends)
+        replacement.reply = False
+        now = queue.current_time()
+        monkeypatch.setattr(database, "current_time", lambda: now)
+        try:
+            worker.stop_worker.run_round()
+            assert worker.health_snapshot()["training_stops_pending"] == 1
+            assert replacement.marker.read_text() == repr(replacement.calls[0])
+            replacement.reply = True
+            now += 5
+
+            def unavailable(*args):
+                raise ConnectionError("lost reply")
+
+            monkeypatch.setattr(queue.training_stops, "acknowledge", unavailable)
+            with pytest.raises(ConnectionError, match="lost reply"):
+                worker.stop_worker.run_round()
+            assert not replacement.marker.exists()
+            assert worker.health_snapshot()["training_stops_repeated"] == 1
+        finally:
+            worker.stop()
+
+    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
+        queue = SQLWorkQueue(database, lease_seconds=30)
+        monkeypatch.setattr(database, "current_time", lambda: now + 10)
+        final = ExternalSteps(tmp_path)
+        worker = external_worker(tmp_path, final, queue, backends)
+        worker.start()
+        try:
+            wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+            assert final.calls == [replacement.calls[0]]
+            assert replacement.calls == final.calls * 2
+        finally:
+            worker.stop()
 
 
 class HeldSteps(StepComponent):

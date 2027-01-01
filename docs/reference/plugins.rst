@@ -44,7 +44,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 4
    * - `training_backend`_
      - A training backend: what turns a job of samples into a new artifact.
-     - 5
+     - 6
    * - `work_queue`_
      - The work queues between the services, their messages, and the workers that take their items.
      - 1
@@ -396,6 +396,8 @@ Import from ``reef.plugins.training_backend``.
 - ``TrainingComponent``: A training backend that runs whole jobs with its framework's own training loop.
   Abstract: ``cancel``, ``import_start``, ``status``, ``submit``.
   Data to set: ``facts``.
+- ``RecoverableTrainingComponent``: A component that can stop external work even after a worker restart.
+  Abstract: ``cancel``, ``import_start``, ``status``, ``stop_attempt``, ``submit``, ``submit_attempt``.
 - ``TrainingComponentFactory``: Build the training component that a training deployment's component config describes.
   Abstract: ``__call__``, ``facts``.
 - ``TrainingBackendFacts``: What a training backend states about itself from its configuration alone, without a training component.
@@ -414,7 +416,7 @@ Import from ``reef.plugins.training_backend``.
 
 **Other classes and values**
 
-``AgentMethod``, ``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``CheckpointFile``, ``CheckpointManifest``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobPayload``, ``JobRequestSummary``, ``JobRow``, ``JobSource``, ``JobStatus``, ``JobTask``, ``Message``, ``RenderedTrajectory``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TrainingJob``, ``WrittenJobData``.
+``AgentMethod``, ``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``CheckpointFile``, ``CheckpointManifest``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobPayload``, ``JobRequestSummary``, ``JobRow``, ``JobSource``, ``JobStatus``, ``JobTask``, ``Message``, ``RenderedTrajectory``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TrainingAttempt``, ``TrainingJob``, ``WrittenJobData``.
 
 **Constants**
 
