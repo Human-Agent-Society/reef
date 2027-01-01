@@ -13,12 +13,13 @@ What only the component can answer, control asks through the ``training_checks``
 ``TrainingCheckWorker`` answers in the training service. An item of that queue:
 
 - ``kind`` is ``training_check:<component name>``;
-- ``payload`` is a ``CheckPayload`` (``reef.core.work.jobs``): a ``JobCheckPayload`` for
-  ``TrainingComponent.check_job``, an ``ArtifactCheckPayload`` for ``TrainingComponent.check_remote_artifact``, or
+- ``payload`` is a ``CheckPayload`` (``reef.core.work.jobs``): a ``DraftCheckPayload`` for
+  ``TrainingComponent.check_draft``, a ``JobCheckPayload`` for ``TrainingComponent.check_job``, an ``ArtifactCheckPayload`` for ``TrainingComponent.check_remote_artifact``, or
   an ``ArchiveCheckPayload`` for ``TrainingComponent.archive_scenario`` of the item's scenario, which control adds
   when it deletes the scenario and whose answer nobody reads;
-- ``result`` is a ``CheckResult``: the message of the component's ``ValueError``, or null;
-- ``id`` is ``JobCheckPayload.item_id`` for a job check, so control finds the check of a job in the queue,
+- ``result`` is a ``CheckResult``: the message of the component's ``ValueError``, or null, and the
+  ``modalities`` of an accepted draft;
+- ``id`` is the ``item_id`` of the payload for a draft and for a job check, so control finds the check of a job in the queue,
   ``artifact:<random>`` for an artifact check, and ``archive_item_id`` for an archive;
 - ``metadata["asked_at"]`` is the time in seconds when control last asked for the answer, and
   ``metadata["answer_read"]`` is true once control read it.
@@ -87,7 +88,14 @@ from reef.artifact.artifact import ArtifactError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
 from reef.core.training_jobs import TrainingAttempt
-from reef.core.work.jobs import ArchiveCheckPayload, CheckResult, JobCheckPayload, JobResult, StoredCheckpoint
+from reef.core.work.jobs import (
+    ArchiveCheckPayload,
+    CheckResult,
+    DraftCheckPayload,
+    JobCheckPayload,
+    JobResult,
+    StoredCheckpoint,
+)
 from reef.core.work.queue import FINAL_STATES, WorkItem
 from reef.core.work.training import (
     CHECK_KIND_CONTRACT,
@@ -110,7 +118,7 @@ from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.work_queue import TrainingStops, WorkLeaseLostError, WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.data.training_job import TrainingJob
-from reef.train.component import RecoverableTrainingComponent, TrainingComponent
+from reef.train.component import JobDraft, RecoverableTrainingComponent, TrainingComponent
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
@@ -597,7 +605,8 @@ class TrainingCheckWorker(QueueWorker):
 
     ``run_item`` answers ``{"refusal": None}`` when the component accepted and ``{"refusal": message}`` when it
     raised ``ValueError(message)``: ``check_job`` of the job with its own start (``resolved_job``) for a ``job``
-    check, ``check_remote_artifact`` for an ``artifact`` check. An ``archive`` runs ``archive_scenario`` of the
+    check, ``check_remote_artifact`` for an ``artifact`` check, and ``check_draft`` for a ``draft`` check, whose
+    accepted answer also holds ``modalities``. An ``archive`` runs ``archive_scenario`` of the
     item's scenario, drops this service's backend of the scenario (``ArtifactBackend.forget_scenario``), and
     answers ``{"refusal": None}``, however old it is. A payload that is no ``CheckPayload`` fails the item. So does a
     job or artifact check that control last asked for more than ``UNASKED_CHECK_SECONDS`` ago
@@ -640,6 +649,12 @@ class TrainingCheckWorker(QueueWorker):
         asked_at = CheckMetadata.of(item).asked_at
         if self.queue.current_time() - (item.created_at if asked_at is None else asked_at) > UNASKED_CHECK_SECONDS:
             raise ItemFailedError(UNASKED_CHECK_ERROR)
+        if isinstance(check, DraftCheckPayload):
+            draft = JobDraft(check.job_id, item.scenario, check.parameters, check.sample_kind)
+            try:
+                return CheckResult(None, tuple(sorted(self.component.check_draft(draft)))).to_json()
+            except ValueError as exc:
+                return CheckResult(str(exc)).to_json()
         if isinstance(check, JobCheckPayload):
             job = check.job.training_job(check.job_id, item.scenario, self.data_store.job_directories)
             try:

@@ -43,7 +43,7 @@ from reef.core.work.training import (
     STORED_CONTENT_KEY,
     ExperimentRun,
 )
-from reef.core.work.training_requests import REQUEST_FAILURE_KEY
+from reef.core.work.training_requests import DATA_PROGRESS_KEY, REQUEST_FAILURE_KEY, DataProgress
 from reef.data.wire import verify_claim, verify_log_claim
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError
@@ -78,6 +78,8 @@ def checked_metadata(
                 read_text({key: entry}, key)
         elif key == REQUEST_FAILURE_KEY:
             read_text({key: entry}, key)
+        elif key == DATA_PROGRESS_KEY:
+            DataProgress.from_json(object_value(entry, key))
         elif key == STORED_CONTENT_KEY:
             read_texts({key: entry}, key)
         elif key == ATTEMPTS_METADATA:

@@ -3,7 +3,7 @@
 Control adds a training job to the ``jobs`` queue as a ``JobPayload``. The training worker records each checkpoint
 that it stored as a ``StoredCheckpoint`` progress entry, and ends the item with a ``JobResult``. Control asks the
 training service a question through the ``training_checks`` queue with a ``CheckPayload``, which holds one of
-``JobCheckPayload``, ``ArtifactCheckPayload`` and ``ArchiveCheckPayload``; the JSON key ``check`` names which. The
+``DraftCheckPayload``, ``JobCheckPayload``, ``ArtifactCheckPayload`` and ``ArchiveCheckPayload``; the JSON key ``check`` names which. The
 check worker answers with a ``CheckResult``. ``reef.core.work.training`` states both queues (``JOBS_CONTRACT``,
 ``CHECKS_CONTRACT``).
 """
@@ -15,7 +15,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import ClassVar, Generic, Self, TypeVar
+from typing import ClassVar, Generic, Self, TypeVar, cast
 
 from reef.core.messages import (
     DeclarativeMessage,
@@ -32,7 +32,7 @@ from reef.core.messages import (
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import SourceCounts, source_fields
 from reef.protocol.base import JsonValue, MessageError
-from reef.protocol.samples import SAMPLE_KINDS
+from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 from reef.protocol.training import TrainingSource
 
 
@@ -379,6 +379,64 @@ class JobCheckPayload(Message):
 
 
 @dataclass(frozen=True)
+class DraftCheckPayload(Message):
+    """A training check that asks the component about a job whose data is not written yet
+    (``TrainingComponent.check_draft``).
+
+    JSON keys:
+
+    - ``check`` (string): always ``"draft"``.
+    - ``job_id`` (string): the non-empty ID that the job will have.
+    - ``parameters`` (object): the parameters that the job will have, with the component's defaults.
+    - ``sample_kind`` (string): ``"trajectory"`` or ``"task"``, the kind of the samples.
+
+    The kind of the item names the component.
+
+    Purpose: control asks it in ``JobQueueComponent.check_draft`` before it writes the data of a request, which can
+    take half an hour; the training service's ``TrainingCheckWorker`` answers it. The check of the whole job
+    (``JobCheckPayload``) still follows.
+    """
+
+    #: The value of the JSON key ``check``.
+    tag: ClassVar[str] = "draft"
+    job_id: str
+    parameters: Mapping[str, JsonValue]
+    sample_kind: SampleKind
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.job_id, str) or not self.job_id:
+            raise MessageError("job_id must be a non-empty string")
+        if not isinstance(self.parameters, Mapping):
+            raise MessageError("parameters must be a JSON object")
+        if self.sample_kind not in SAMPLE_KINDS:
+            raise MessageError("sample_kind must be trajectory or task")
+
+    @property
+    def item_id(self) -> str:
+        """The ID of the check's queue item: ``draft:<job ID>:<hash of the payload>``, so a draft with other
+        parameters gets its own answer."""
+        encoded = json.dumps(self.to_json(), separators=(",", ":"), sort_keys=True).encode()
+        return f"draft:{self.job_id}:{hashlib.sha256(encoded).hexdigest()}"
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {
+            "check": self.tag,
+            "job_id": self.job_id,
+            "parameters": dict(self.parameters),
+            "sample_kind": self.sample_kind,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        check_tag(value, cls.tag)
+        return cls(
+            read_text(value, "job_id"),
+            read_object(value, "parameters"),
+            cast(SampleKind, read_text(value, "sample_kind")),
+        )
+
+
+@dataclass(frozen=True)
 class ArtifactCheckPayload(Message):
     """A training check that asks the component whether it can read an artifact of a remote store
     (``TrainingComponent.check_remote_artifact``).
@@ -435,32 +493,34 @@ class ArchiveCheckPayload(Message):
 
 
 #: One training check.
-TrainingCheck = JobCheckPayload | ArtifactCheckPayload | ArchiveCheckPayload
+TrainingCheck = DraftCheckPayload | JobCheckPayload | ArtifactCheckPayload | ArchiveCheckPayload
 
 
 @dataclass(frozen=True)
 class CheckPayload(Message):
     """The payload of a ``training_checks`` item: one question that control asks the training service.
 
-    The JSON is the JSON of one ``JobCheckPayload``, ``ArtifactCheckPayload`` or ``ArchiveCheckPayload``. Its key
+    The JSON is the JSON of one ``DraftCheckPayload``, ``JobCheckPayload``, ``ArtifactCheckPayload`` or ``ArchiveCheckPayload``. Its key
     ``check`` names which; an object with another ``check`` does not parse.
 
     JSON keys:
 
-    - ``check`` (string): ``"job"``, ``"artifact"`` or ``"archive"``.
-    - ``job_id`` (string): only when ``check`` is ``"job"``; see ``JobCheckPayload``.
+    - ``check`` (string): ``"draft"``, ``"job"``, ``"artifact"`` or ``"archive"``.
+    - ``job_id`` (string): only when ``check`` is ``"draft"`` or ``"job"``; see ``DraftCheckPayload`` and ``JobCheckPayload``.
+    - ``parameters`` (object): only when ``check`` is ``"draft"``; see ``DraftCheckPayload``.
+    - ``sample_kind`` (string): only when ``check`` is ``"draft"``; see ``DraftCheckPayload``.
     - ``job`` (object, a ``JobPayload``): only when ``check`` is ``"job"``; see ``JobCheckPayload``.
     - ``names`` (object): only when ``check`` is ``"artifact"``; see ``ArtifactCheckPayload``.
 
-    Purpose: control adds the checks in ``JobQueueComponent`` (``submit``, ``check_remote_artifact``,
+    Purpose: control adds the checks in ``JobQueueComponent`` (``check_draft``, ``submit``, ``check_remote_artifact``,
     ``archive_scenario``); the training service's ``TrainingCheckWorker`` answers them.
     """
 
     check: TrainingCheck
 
     def __post_init__(self) -> None:
-        if not isinstance(self.check, JobCheckPayload | ArtifactCheckPayload | ArchiveCheckPayload):
-            raise MessageError("check must be a job, an artifact or an archive check")
+        if not isinstance(self.check, TrainingCheck):
+            raise MessageError("check must be a draft, a job, an artifact or an archive check")
 
     def to_json(self) -> dict[str, JsonValue]:
         return self.check.to_json()
@@ -468,13 +528,15 @@ class CheckPayload(Message):
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
         tag = value.get("check")
+        if tag == DraftCheckPayload.tag:
+            return cls(DraftCheckPayload.from_json(value))
         if tag == JobCheckPayload.tag:
             return cls(JobCheckPayload.from_json(value))
         if tag == ArtifactCheckPayload.tag:
             return cls(ArtifactCheckPayload.from_json(value))
         if tag == ArchiveCheckPayload.tag:
             return cls(ArchiveCheckPayload.from_json(value))
-        raise MessageError(f"a training check is of a job, of an artifact or an archive, not {tag!r}")
+        raise MessageError(f"a training check is of a draft, of a job, of an artifact or an archive, not {tag!r}")
 
 
 @dataclass(frozen=True)
@@ -493,5 +555,16 @@ class CheckResult(DeclarativeMessage):
         description=(
             "the message of the ``ValueError`` with which the component refused; null when it accepted. An archive "
             "always answers null. Missing reads as null."
+        ),
+    )
+    modalities: tuple[str, ...] = message_field(
+        "modalities",
+        kind="texts",
+        default=(),
+        omit_default=True,
+        doc_type="list of string",
+        description=(
+            "what the job of an accepted draft can train on (``reef.protocol.training.modalities``), sorted; absent "
+            "for every other answer."
         ),
     )

@@ -87,6 +87,7 @@ from reef.storage.data.job_data import (
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import (
     JobCheckPendingError,
+    JobDraft,
     JobFailedWithMetricsError,
     RecoverableTrainingComponent,
     ScenarioRoot,
@@ -142,6 +143,7 @@ __all__ = [
     "JobCheckPendingError",
     "JobDataReader",
     "JobDataRef",
+    "JobDraft",
     "JobFailedWithMetricsError",
     "JobPayload",
     "JobRequestSummary",
