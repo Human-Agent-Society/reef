@@ -791,7 +791,7 @@ def test_each_repository_releases_only_its_own_root_in_any_destruction_order(ord
         (root / "root").mkdir()
         backend = InMemoryRepositoryBackend("chat", directory=root / "repository")
         artifact = backend.register(Artifact.local(root / "root"), metadata={})
-        repositories = {i: Repository(backend, artifact) for i in order}
+        repositories = {i: Repository(backend, artifact) for i in range(3)}
         paths = {i: repo.local_root for i, repo in repositories.items()}
         assert len(set(paths.values())) == 3
         assert all(path.is_dir() for path in paths.values())

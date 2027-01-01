@@ -853,9 +853,12 @@ def test_only_failures_before_prepare_can_replace_the_response_even_before_any_f
             expected = 200 if written >= 0 else failure.status_code
             assert re.findall(rb"HTTP/1\.[01] (\d{3})", raw) == [str(expected).encode()]
             if written >= 0:
+                headers, separator, frames = raw.partition(b"\r\n\r\n")
+                assert separator and b"transfer-encoding: chunked" in headers.lower()
+                assert b"content-length:" not in headers.lower()
                 assert b"interrupted" not in raw
-                assert not raw.endswith(b"0\r\n\r\n")
-                assert re.findall(rb"frame-(\d+)\n", raw) == [str(i).encode() for i in range(written)]
+                assert not frames.endswith(b"0\r\n\r\n")
+                assert re.findall(rb"frame-(\d+)\n", frames) == [str(i).encode() for i in range(written)]
             else:
                 assert b"interrupted" in raw
 
