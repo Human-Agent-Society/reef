@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +11,8 @@ from reef.artifact.artifact import Artifact, ArtifactNotFoundError, artifact_com
 from reef.artifact.backend import RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository, selection_digest
-from reef.control.trainers.trainer_types import job_component, record_component
+from reef.control.trainers.job_loop import JobLoopState
+from reef.control.trainers.trainer_types import checkpoint_step, job_component, record_component
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT, WEIGHTS_COMPONENT, SnapshotComponents
 from reef.core.snapshot import SELECTION_VIEW_PREFIX, SnapshotRef
@@ -252,6 +253,42 @@ def unnamed_owner(records: Sequence[CommitRecord], index: int) -> str | None:
     return None
 
 
+def recovered_checkpoint_state(
+    state: Mapping[str, Any] | None, records: Sequence[CommitRecord]
+) -> Mapping[str, Any] | None:
+    """Recover each positive legacy count once, from this trainer's own checkpoint commits.
+
+    Missing, contradictory or duplicate checkpoint events cannot safely identify what remains to publish. Leave
+    the committed job intact for repair. A current state and a zero count need no scan of history.
+    """
+    if not state or not (state.get("jobs") or state.get("job")):
+        return state
+    loop = JobLoopState.from_dict(state)
+    pending = {job.job_id: set[int]() for job in loop.jobs if job.checkpoints_handled and not job.checkpoint_steps}
+    if not pending:
+        return state
+    for record in records:
+        job_id = record.training_job_id
+        if job_id is None or job_id not in pending or not record.trained_artifact:
+            continue
+        step = checkpoint_step(record)
+        if step in pending[job_id]:
+            raise CommitHistoryError(f"duplicate checkpoint {job_id}:{step} during recovery")
+        pending[job_id].add(step)
+    jobs = []
+    for job in loop.jobs:
+        if job.job_id in pending:
+            steps = pending[job.job_id]
+            if len(steps) != job.checkpoints_handled:
+                raise CommitHistoryError(
+                    f"cannot recover checkpoint steps of job {job.job_id}: "
+                    f"expected {job.checkpoints_handled}, found {len(steps)}"
+                )
+            job = replace(job, checkpoint_steps=tuple(sorted(steps)))
+        jobs.append(job)
+    return replace(loop, jobs=tuple(jobs)).to_dict()
+
+
 def recovered_trainer_states(
     records: Sequence[CommitRecord],
     trained: Iterable[str],
@@ -289,7 +326,7 @@ def recovered_trainer_states(
         )
         last = next((record for record in reversed(own) if record.operation == "training"), None)
         states[component] = RecoveredTrainerState(
-            algorithm_state=None if last is None else last.algorithm_state,
+            algorithm_state=None if last is None else recovered_checkpoint_state(last.algorithm_state, own),
             consumed_ids=committed,
         )
     return states

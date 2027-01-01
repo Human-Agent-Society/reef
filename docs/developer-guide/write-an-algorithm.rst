@@ -372,6 +372,14 @@ are in three layers. Most algorithms write only the first:
      - For an algorithm with a second model, such as a critic (SAO), or a teacher engine (the distillation
        base): how one job runs on the worker groups.
 
+Slime's shared ``rollout_log_probs`` column is present only when every row has recorded values.
+For mixed batches, distillation algorithms carry ``distill_sampler_present`` for each row and
+``distill_sampler_log_probs`` for each response token. Missing rows use zero padding so that
+context slices stay aligned. Only the row flag selects the recorded values. A recorded row
+requires one finite value per response token. Score centering with importance sampling still
+requires a complete shared column. Upgrade the driver and workers together. Neither the submitted
+rows nor the checkpoints need migration.
+
 The class of the built-in ``sdft`` algorithm sets only names: its base class ``DistillAlgorithm`` holds the rest
 (`sdft/algorithm.py <../../reef/train/slime_backend/objectives/sdft/algorithm.py>`__):
 

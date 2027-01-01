@@ -230,6 +230,8 @@ def job_slime_arguments(
     if job_options.get("override-opt-param-scheduler") is False:
         args.reef_override_opt_param_scheduler_disabled = True
     family_args, family_config = loss_family_arguments(args, family, family_arguments)
+    # Harbor and prompt datasets share the same Slime data source. Only Harbor discounts across active actions.
+    family_args.reef_harbor_task = parameters.harbor is not None
     return family_args, family_config, retention
 
 

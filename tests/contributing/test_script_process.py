@@ -152,16 +152,19 @@ def test_import_path_precedence_and_customizations_do_not_leak_between_children(
     st.text("cd23_-", min_size=1, max_size=8),
 )
 @example("real_dir", "link_dir")
+@example("-", "-")
 def test_symlinked_script_resolves_sys_path_like_python(target_name: str, link_name: str) -> None:
     """Symlinked script paths put the resolved script directory on sys.path[0], matching Python."""
     env = {"PATH": os.environ["PATH"], "PYTHONPATH": os.environ.get("PYTHONPATH", "")}
     program = "import sys; print(sys.argv[0], sys.path[0])"
     with TemporaryDirectory() as root:
-        target_dir = Path(root) / target_name
-        target_dir.mkdir()
+        # The two alphabets overlap. Equal basenames still need distinct filesystem entries.
+        target_dir = Path(root) / "targets" / target_name
+        target_dir.mkdir(parents=True)
         script = target_dir / "entry.py"
         script.write_text(program)
-        link_dir = Path(root) / link_name
+        link_dir = Path(root) / "links" / link_name
+        link_dir.parent.mkdir()
         link_dir.symlink_to(target_dir, target_is_directory=True)
         linked_script = link_dir / "entry.py"
         ours = run_script([str(linked_script)], env=env, timeout=30)

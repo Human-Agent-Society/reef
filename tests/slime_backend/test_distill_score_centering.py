@@ -154,6 +154,13 @@ def test_opd_loss_matches_full_vocabulary_centered_gradient(
         without_sampler = {key: value for key, value in batch.items() if key != "rollout_log_probs"}
         with pytest.raises(ValueError, match="requires the sampler's log-probabilities"):
             distill_loss(args, without_sampler, logits, reduce)
+        mixed = {
+            **without_sampler,
+            "distill_sampler_present": [True, False, True],
+            "distill_sampler_log_probs": batch["rollout_log_probs"],
+        }
+        with pytest.raises(ValueError, match="requires the sampler's log-probabilities"):
+            distill_loss(args, mixed, logits, reduce)
 
     args.score_centering = False
     plain_loss, plain_metrics = distill_loss(args, batch, logits, reduce)

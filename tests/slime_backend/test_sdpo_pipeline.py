@@ -76,6 +76,8 @@ def test_sdpo_validates_the_saved_student_support_before_and_after_a_bad_job(wid
     assert family.rollout_data_keys == (
         "teacher_tokens",
         "distill_sample_weights",
+        "distill_sampler_present",
+        "distill_sampler_log_probs",
         "distill_teacher_topk_ids",
         "distill_teacher_topk_log_probs",
         "distill_teacher_sampled_log_probs",

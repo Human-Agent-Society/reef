@@ -6,9 +6,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from itertools import batched
 from typing import Any
 
-from sqlalchemy import bindparam, delete, func, insert, select
+from sqlalchemy import bindparam, delete, func, insert, select, tuple_
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from reef.core.errors import ServiceUnavailableError
 from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import ItemUse, StoredItem
@@ -17,7 +20,7 @@ from reef.storage.data.queries import check_page
 from reef.storage.data.sets import held_sets
 from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
-from reef.storage.sql.tables import batches
+from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 
 def scenarios_of(metadata: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -68,6 +71,30 @@ class SQLItemUses(ItemUses):
     def __init__(self, database: SQLDataDatabase, item_sets: ItemSets) -> None:
         self.database = database
         self.item_sets = item_sets
+
+    def sync_revisions(self, scopes: Sequence[tuple[str, str]]) -> dict[tuple[str, str], tuple[str, float]]:
+        if not scopes:
+            return {}
+        if len(scopes) > MAX_QUERY_LIMIT:
+            raise ValueError(f"a sync check names at most {MAX_QUERY_LIMIT} scenarios")
+        table = self.database.sync_revisions_table
+        # Each scope binds two parameters. Larger checks read all batches from the same snapshot.
+        size = IN_LIST_SIZE // 2
+        revisions: dict[tuple[str, str], tuple[str, float]] = {}
+        try:
+            with self.database.transaction(read_only=True, single_read=len(scopes) <= size) as connection:
+                for batch in batches(scopes, size):
+                    rows = connection.execute(select(table).where(tuple_(table.c.owner, table.c.scenario).in_(batch)))
+                    for row in rows:
+                        revisions[row.owner, row.scenario] = (row.revision, row.changed_at)
+        except (OperationalError, InterfaceError, PoolTimeoutError) as exc:
+            raise ServiceUnavailableError("data sync revisions are unavailable") from exc
+        return revisions
+
+    def request_sync(self, owner: str, scenario: str) -> bool:
+        with self.database.transaction() as connection:
+            self.database.mark_sync(connection, check_owner(owner), [check_owner(scenario)])
+        return True
 
     def page(
         self,
@@ -188,6 +215,7 @@ class SQLItemUses(ItemUses):
             for scenario, held_set, split in sorted(current[item_id] - kept)
         ]
         if ended:
+            self.database.mark_sync(connection, owner, (row["row_scenario"] for row in ended))
             connection.execute(
                 delete(uses).where(
                     uses.c.owner == owner,
@@ -212,6 +240,7 @@ class SQLItemUses(ItemUses):
         ]
         if begun:
             connection.execute(insert(uses), begun)
+            self.database.mark_sync(connection, owner, (str(row["scenario"]) for row in begun))
 
     def lock_uses(
         self, connection: Connection, owner: str, metadata: Iterable[Mapping[str, Any]]
@@ -257,3 +286,4 @@ class SQLItemUses(ItemUses):
         connection.execute(delete(uses).where(*where))
         if begun:
             connection.execute(insert(uses), begun)
+            self.database.mark_sync(connection, owner, (str(row["scenario"]) for row in begun))

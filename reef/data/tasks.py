@@ -54,6 +54,7 @@ from reef.core.work.training import (
     CHECKS_QUEUE,
     FAILED_METRICS_KEY,
     JOBS_QUEUE,
+    RECORD_UPLOADS_KEY,
     STORED_CONTENT_KEY,
     JobMetadata,
     check_kind,
@@ -422,6 +423,7 @@ def producer_operation(
             RECOVERY,
             AGENT_CALLS_METADATA,
             STORED_CONTENT_KEY,
+            RECORD_UPLOADS_KEY,
             FAILED_METRICS_KEY,
             "progress",
         }
