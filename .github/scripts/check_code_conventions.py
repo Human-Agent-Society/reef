@@ -269,6 +269,14 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> dict[str, s
 def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
     """Track possible contextlib aliases in execution order, deferring only function and generator bodies."""
     delayed: dict[ast.AST, set[str]] = {}
+    iterations: list[set[str]] = []
+    captured_targets: dict[ast.AST, set[str]] = {}
+
+    def defer(node: ast.AST) -> None:
+        delayed.setdefault(node, set())
+        if iterations:
+            captured_targets[node] = set().union(*iterations)
+
     # Definition keys travel with aliases through branch copies and joins.
     # A key cannot be a Python identifier and belongs to one lexical scope.
     functions: dict[str, dict[str, set[str]]] = {}
@@ -539,7 +547,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if node.returns:
                         yield from scan([node.returns], names, local_imports)
                     bind(names, node.name)
-                delayed.setdefault(node, set())
+                defer(node)
                 # A decorator can replace the callable. Generators and coroutines defer body entry.
                 if (
                     isinstance(node, ast.FunctionDef)
@@ -579,7 +587,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
             elif isinstance(node, ast.GeneratorExp):
                 # Only the outermost iterable is evaluated when a generator expression is created.
                 yield from scan([node.generators[0].iter], names, local_imports)
-                delayed.setdefault(node, set())
+                defer(node)
             elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
                 yield from scan([node.generators[0].iter], names, local_imports)
                 # Keep iteration targets local while publishing writes by known callees.
@@ -602,6 +610,14 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                         if isinstance(part, ast.NamedExpr) and isinstance(part.target, ast.Name)
                     }
                 )
+                iterations.append(
+                    {
+                        part.id
+                        for generator in node.generators
+                        for part in ast.walk(generator.target)
+                        if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)
+                    }
+                )
                 skipped: set[str] = set()
                 for index, generator in enumerate(node.generators):
                     iterable = generator.iter
@@ -621,6 +637,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     elements = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
                     yield from scan(elements, body, None)
                 updated = enclosing(body) | skipped
+                iterations.pop()
                 class_globals.pop()
                 publish_outer(names, updated)
             elif isinstance(node, ast.AnnAssign) and node.value is None:
@@ -742,7 +759,11 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     else:
         yield from scan(ast.iter_child_nodes(scope), names, None)
     for child, live in delayed.items():
-        yield from broad_suppressions(child, names | live | returns[0])
+        # Closure cells for comprehension targets shadow later module bindings.
+        visible = names | live | returns[0]
+        for target in captured_targets.get(child, set()):
+            visible.difference_update((target, f"{target}.suppress"))
+        yield from broad_suppressions(child, visible)
 
 
 def inspect_source(source: str, path: str) -> list[Finding]:

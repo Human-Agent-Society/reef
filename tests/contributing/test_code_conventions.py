@@ -1039,3 +1039,21 @@ def test_nested_comprehensions_see_outer_targets_without_leaking_them(policy, de
 ignore(Exception)
 """
     assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == ([2, 3] if target == "other" else [3])
+
+
+@pytest.mark.unit
+@given(
+    deferred=st.sampled_from(["lambda: ignore(Exception)", "(ignore(Exception) for n in (1,))"]),
+    target=st.sampled_from(["ignore", "item", "(item, ignore)"]),
+    nested=st.booleans(),
+)
+def test_comprehension_closures_keep_their_iteration_cells(policy, deferred, target, nested):
+    element = f"[{deferred} for k in (1,)]" if nested else deferred
+    values = "((1, print),)" if target.startswith("(") else "(print,)"
+    source = f"""from contextlib import suppress as ignore
+funcs = [{element} for {target} in {values}]
+ignore(Exception)
+"""
+    assert sorted(f.line for f in policy.inspect_source(source, "reef/example.py")) == (
+        [2, 3] if target == "item" else [3]
+    )
