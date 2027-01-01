@@ -28,10 +28,11 @@ from typing import Any
 import httpx
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
+from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
 from reef.core.trajectory.atif import prompt_text_parts
 from reef.core.trajectory.streams import without_partial_tool_calls
-from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, strip_billing_header_blocks, thinking_signature
+from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, thinking_signature
 from reef.inference.chat_streaming import sse_failure, sse_frame
 from reef.inference.contracts import InferenceHandler
 from reef.inference.types import InferenceArtifact, InferenceStream

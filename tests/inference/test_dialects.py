@@ -13,14 +13,10 @@ from aiohttp.test_utils import TestServer
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, ChatBackend, answer_chunks, chunk
 
+from reef.core.chat_requests import BILLING_HEADER, strip_billing_header_blocks
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.inference import dialects
-from reef.inference.anthropic import (
-    BILLING_HEADER,
-    LOCAL_THINKING_SIGNATURE,
-    anthropic_request,
-    strip_billing_header_blocks,
-)
+from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, anthropic_request
 from reef.inference.chat import response_json_schema
 from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import (

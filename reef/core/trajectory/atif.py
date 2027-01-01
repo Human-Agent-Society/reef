@@ -13,6 +13,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.errors import unfinished_reason
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, plain_message, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
@@ -485,7 +486,11 @@ def exchange_messages(payload: Mapping[str, Any]) -> tuple[list[Mapping[str, Any
         request = [{"role": "user", "content": request}]
     request = [entry for entry in request if isinstance(entry, Mapping)] if isinstance(request, list) else []
     system = payload.get("system", payload.get("instructions"))
-    if system and not any(message.get("role") == "system" for message in request):
+    if isinstance(system, list) and "system" in payload:
+        system = strip_billing_header_blocks(system)
+    if system and (
+        "request_messages" not in training or not any(message.get("role") == "system" for message in request)
+    ):
         request.insert(0, {"role": "system", "content": system})
     message = training.get("response_message")
     if isinstance(message, Mapping):

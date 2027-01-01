@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.conversations import conversation, turn
 
 from reef.core.trajectory import index as trajectory_index
@@ -358,3 +362,31 @@ def test_the_writes_of_a_store_share_the_hash_of_their_tools(monkeypatch: pytest
         assert call_key(payload, CreateValues(recent=recent)) == call_key(payload)
     # The keys without request values compute their hash each time.
     assert len(calls) == 1 + 3
+
+
+@settings(deadline=None, max_examples=10)
+@given(st.permutations(["one", "two", ""]))
+def test_changing_only_the_billing_header_keeps_the_parent_and_each_calls_raw_system(headers):
+    messages = [USER]
+    records = []
+    for index, header in enumerate(headers):
+        system = [{"type": "text", "text": part} for part in ("Be brief.", "Stay on topic.")]
+        if header:
+            system.insert(index, {"type": "text", "text": f"x-anthropic-billing-header: {header}"})
+        answer = {"role": "assistant", "content": [{"type": "text", "text": f"part {index}"}]}
+        body = {"messages": messages, "system": system, "response": {"type": "message", **answer}}
+        records.append(AgentRecord(str(index), "math", RequestType.INFERENCE, body, float(index)))
+        messages = [*messages, answer, USER]
+    assert conversations(records) == [records]
+    with (
+        TemporaryDirectory() as root,
+        closing(SQLiteDataStore(None, LocalTaskFileStore(Path(root) / "tasks"))) as store,
+    ):
+        store.create("math", [record_item(record) for record in records])
+        assert stored_trajectory(store, "2") == ("0", "1", "2")
+        for record in records:
+            saved = store.read("math", f"math/{record.agent_record_id}").content
+            assert saved["payload"] == record.payload
+    steps = make_trajectory(records).trajectory["steps"]
+    assert [step["source"] for step in steps] == ["system", "user", "agent", "user", "agent", "user", "agent"]
+    assert steps[0]["message"] == "Be brief.\nStay on topic."
