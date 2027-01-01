@@ -77,6 +77,9 @@ class ArchiveCapture:
     def write(self, uri: str, archive: Path) -> None:
         self.target.write_bytes(archive.read_bytes())
 
+    def write_export(self, uri: str, archive: Path) -> None:
+        self.write(uri, archive)
+
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
