@@ -428,6 +428,7 @@ def chat_completion(
 
 def chat_request(payload: dict[str, Any]) -> tuple[list[dict[str, str]], dict[str, Any]]:
     """Validate a text chat request into its messages and Tinker sampling parameters."""
+    payload = {key: value for key, value in payload.items() if value is not None}
     supported = {
         "model",
         "messages",
@@ -468,6 +469,9 @@ def chat_request(payload: dict[str, Any]) -> tuple[list[dict[str, str]], dict[st
     params: dict[str, Any] = {
         key: payload[key] for key in ("temperature", "top_p", "top_k", "seed", "stop") if key in payload
     }
+    # Tinker interprets an empty list as disabling even EOS, while chat clients use it for no extra stops.
+    if params.get("stop") == []:
+        params.pop("stop")
     maximum = payload.get("max_completion_tokens", payload.get("max_tokens"))
     if maximum is not None:
         if isinstance(maximum, bool) or not isinstance(maximum, int) or maximum <= 0:
