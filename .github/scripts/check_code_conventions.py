@@ -191,6 +191,13 @@ def broad_argument(argument: ast.expr) -> bool:
     return isinstance(argument, ast.Name) and argument.id in {"Exception", "BaseException"}
 
 
+def irrefutable(pattern: ast.pattern) -> bool:
+    """Whether a pattern always matches its subject, before evaluating a guard."""
+    if isinstance(pattern, ast.MatchAs):
+        return pattern.pattern is None or irrefutable(pattern.pattern)
+    return isinstance(pattern, ast.MatchOr) and any(irrefutable(part) for part in pattern.patterns)
+
+
 def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
     """Find broad suppress calls using lexical bindings and a single pass over each suite.
 
@@ -265,8 +272,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     yield from scan([case.pattern], matched, local_imports)
                     if case.guard:
                         yield from scan([case.guard], matched, local_imports)
-                    if isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None:
-                        # A capture always succeeds. A false guard leaves the capture bound.
+                    if irrefutable(case.pattern):
+                        # A false guard leaves any captures bound for the next case.
                         remaining = matched.copy() if case.guard else set()
                     yield from scan(case.body, matched, local_imports)
                     names.update(matched)

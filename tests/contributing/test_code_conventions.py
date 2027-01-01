@@ -315,3 +315,20 @@ try: run()
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
         [4] if group and error != "ValueError" else []
     )
+
+
+@pytest.mark.unit
+@given(
+    pattern=st.sampled_from(["matched", "_ as matched", "0 | _", "(0 | _) as matched", "0 as matched", "0 | 1"]),
+    guarded=st.booleans(),
+)
+def test_only_unguarded_irrefutable_patterns_always_replace_an_alias(policy, pattern, guarded):
+    guard = " if enabled" if guarded else ""
+    source = f"""from contextlib import suppress as ignore
+match value:
+    case {pattern}{guard}: ignore = print
+ignore(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    can_skip = guarded or pattern in {"0 as matched", "0 | 1"}
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == ([4] if can_skip else [])
