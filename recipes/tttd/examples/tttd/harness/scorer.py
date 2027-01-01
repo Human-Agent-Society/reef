@@ -39,8 +39,10 @@ class JudgeScorer:
     """Score solutions by POSTing to a judge HTTP endpoint.
 
     The judge runs the program, verifies the result, and returns
-    ``{"score": float, "reason": str}``. This is the standard Harbor
-    pattern — the task is fully declarative (instruction.md + score.py +
+    ``{"score": float, "reason": str}`` with an optional ``"valid": bool``.
+    When ``"valid"`` is omitted, only finite positive scores are accepted;
+    rejected or non-finite results raise ``ValueError``. This is the standard
+    Harbor pattern — the task is fully declarative (instruction.md + score.py +
     judge_server.py) and no task-specific Python code is imported.
     """
 
@@ -60,6 +62,9 @@ class JudgeScorer:
             payload = json.loads(resp.read())
         reward = float(payload["score"])
         reason = payload.get("reason", "")
+        valid = payload.get("valid")
+        if not math.isfinite(reward) or (valid is not True if valid is not None else reward <= 0):
+            raise ValueError(reason or "judge rejected solution")
         return ScoredSolution(
             solution=solution,
             reward=reward,

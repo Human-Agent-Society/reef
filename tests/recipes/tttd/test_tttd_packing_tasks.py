@@ -52,7 +52,35 @@ def test_packing_grade_verifies_geometry_and_ignores_reported_sum(
     result = _load_score(task).grade(artifact)
 
     assert result["reward"] == pytest.approx(float(np.sum(radii)))
+    assert result["valid"] is True
     assert "sum of radii" in result["reason"]
+
+
+@pytest.mark.parametrize(("task", "count"), PACKING_TASKS.items())
+def test_packing_grade_distinguishes_valid_zero_radius_from_invalid(
+    task: str,
+    count: int,
+    tmp_path: Path,
+) -> None:
+    centers, _radii = _grid_packing(count)
+    zero_artifact = tmp_path / "zero.py"
+    zero_artifact.write_text(
+        "import numpy as np\n\n"
+        "def run_packing():\n"
+        f"    centers = np.array({centers.tolist()!r}, dtype=np.float64)\n"
+        f"    return centers, np.zeros({count}, dtype=np.float64), 0.0\n"
+    )
+    invalid_artifact = tmp_path / "invalid.py"
+    invalid_artifact.write_text("def run_packing():\n    raise RuntimeError('boom')\n")
+
+    scorer = _load_score(task)
+    zero_result = scorer.grade(zero_artifact)
+    invalid_result = scorer.grade(invalid_artifact)
+
+    assert zero_result["reward"] == 0.0
+    assert zero_result["valid"] is True
+    assert invalid_result["reward"] == 0.0
+    assert invalid_result["valid"] is False
 
 
 @pytest.mark.parametrize(("task", "count"), PACKING_TASKS.items())

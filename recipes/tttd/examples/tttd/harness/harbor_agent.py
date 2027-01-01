@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import http.client
+import json
+import math
 import os
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +48,25 @@ RUN_CONFIG = RunConfig.load(Path(__file__).resolve().parents[1] / os.environ.get
 GROUPS_PER_STEP = RUN_CONFIG.groups_per_step
 ROLLOUTS_PER_GROUP = RUN_CONFIG.rollouts_per_group
 MAX_WORKERS = 256 if TASK.startswith("circle_packing") else 512  # packing needs the headroom
+FINAL_RESUBMIT_ATTEMPTS = 3
+FINAL_RESUBMIT_BACKOFF_S = 1.0
+FINAL_RESUBMIT_MAX_RETRY_DELAY_S = 60.0
+RETRYABLE_JUDGE_STATUSES = frozenset({500, 502, 503, 504})
+
+
+def retry_delay_for_http_error(exc: urllib.error.HTTPError, attempt: int) -> float | None:
+    """Return the delay before retrying a transient judge HTTP error, or ``None`` if non-retryable."""
+    if exc.code in RETRYABLE_JUDGE_STATUSES:
+        return FINAL_RESUBMIT_BACKOFF_S * (2 ** (attempt - 1))
+    if exc.code == 429:
+        try:
+            body = json.loads(exc.read())
+        except (OSError, ValueError):
+            return None
+        retry_after = body.get("retry_after_sec") if isinstance(body, dict) else None
+        if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and math.isfinite(retry_after):
+            return min(max(float(retry_after), 0.0), FINAL_RESUBMIT_MAX_RETRY_DELAY_S)
+    return None
 
 
 class HarborAgent(BaseAgent):
@@ -78,9 +101,10 @@ class HarborAgent(BaseAgent):
         exploration = 1.0
         invalid_reward = 0.0
 
+        scorer = JudgeScorer(JUDGE_URL)
         harness = ReefTTTDiscoverHarness(
             self._client,
-            JudgeScorer(JUDGE_URL),
+            scorer,
             instruction,
             scenario=SCENARIO,
             model=self.model_name,
@@ -130,6 +154,63 @@ class HarborAgent(BaseAgent):
         )
         if result.return_code != 0:
             raise RuntimeError(f"writing {SOLUTION_PATH} failed: {result.stderr}")
+
+        # A resumed trial starts with a fresh judge whose in-memory log lacks earlier steps' submissions.
+        if outcome.start_step > 0 and not any(
+            rollout.solution == best.solution and rollout.search_value is not None for rollout in outcome.results
+        ):
+            for attempt in range(1, FINAL_RESUBMIT_ATTEMPTS + 1):
+                try:
+                    await asyncio.to_thread(scorer, best.solution)
+                    break
+                except urllib.error.HTTPError as exc:
+                    delay = retry_delay_for_http_error(exc, attempt)
+                    exc.close()
+                    if delay is None or attempt == FINAL_RESUBMIT_ATTEMPTS:
+                        raise
+                    self.logger.warning(
+                        "Final resubmission to judge returned HTTP %s (attempt %s/%s); retrying in %.1fs",
+                        exc.code,
+                        attempt,
+                        FINAL_RESUBMIT_ATTEMPTS,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                except (http.client.HTTPException, OSError, json.JSONDecodeError) as exc:
+                    if attempt == FINAL_RESUBMIT_ATTEMPTS:
+                        raise
+                    delay = FINAL_RESUBMIT_BACKOFF_S * (2 ** (attempt - 1))
+                    self.logger.warning(
+                        "Final resubmission to judge failed transiently (%s, attempt %s/%s); retrying in %.1fs",
+                        exc,
+                        attempt,
+                        FINAL_RESUBMIT_ATTEMPTS,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                except ValueError as exc:
+                    # JudgeScorer does not distinguish a timeout from a permanent rejection, so retry within the
+                    # attempt limit and only swallow a final rejection when this trial has an accepted rollout.
+                    if attempt < FINAL_RESUBMIT_ATTEMPTS:
+                        delay = FINAL_RESUBMIT_BACKOFF_S * (2 ** (attempt - 1))
+                        self.logger.warning(
+                            "Final resubmission of archived best solution was rejected by the judge "
+                            "(%s, attempt %s/%s); retrying in %.1fs",
+                            exc,
+                            attempt,
+                            FINAL_RESUBMIT_ATTEMPTS,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    if any(rollout.search_value is not None for rollout in outcome.results):
+                        self.logger.warning(
+                            "Final resubmission of archived best solution was rejected by the judge; "
+                            "preserving existing judge result: %s",
+                            exc,
+                        )
+                        break
+                    raise
 
         valid_receipts = [r.agent_record_id for r in outcome.results if r.agent_record_id and r.solution]
         metadata = dict(context.metadata or {})
