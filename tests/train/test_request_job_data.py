@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.trainers.request_job_data import (
@@ -211,23 +211,33 @@ def test_training_split_changes_revoke_and_restore_cached_task_access(tmp_path: 
         trajectories.check_request(training_request("task-a"))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=16, deadline=None)
 @given(
     st.permutations(["a", "b", "c"]),
     st.sampled_from(["a", "b", "c"]),
     st.sampled_from(["delete", "group", "replace", "route"]),
 )
+@example(["b", "c", "a"], "b", "delete")
+@example(["c", "b", "a"], "a", "group")
+@example(["b", "a", "c"], "a", "replace")
+@example(["a", "b", "c"], "b", "route")
 def test_dispatch_rejects_drift_in_the_original_listing_without_writing_a_subset(order, changed, action):
     data = request_job_data()
     samples = data.samples.store
-    upload(samples, *order)
+    samples.data.create(
+        samples.owner,
+        [NewItem(name, {**TRAJECTORY.trajectory, "session_id": name}, upload_metadata(samples)) for name in order],
+    )
     selected = data.check_request(training_request("a", "b", "c"))
     assert selected.selection_digest
     assert "selection_digest" not in request_parameter(selected)
     recovered = TrainingRequest.from_json(selected.to_json(), request_id=selected.id)
     assert recovered == selected
-    assert data.write(recovered).sample_ids == tuple(order)
+    original = data.write(recovered)
+    assert original.sample_ids == tuple(order)
+    upload(samples, "unselected")
+    assert data.write(recovered) is original
     if action == "delete":
         samples.data.delete(samples.owner, changed)
     elif action == "group":
@@ -237,30 +247,68 @@ def test_dispatch_rejects_drift_in_the_original_listing_without_writing_a_subset
     else:
         document = {**TRAJECTORY.trajectory, "steps": [{"step_id": 1, "message": "new"}]}
         samples.data.replace_trajectory(samples.owner, changed, document)
-    with pytest.raises(RequestDataError):
-        data.write(recovered)
-    assert data.written.request == selected
+    # Both a warm writer and a restarted one must reject the changed selection.
+    restarted = RequestJobData(data.samples, RequestInputs())
+    for writer in (data, restarted):
+        with pytest.raises(RequestDataError):
+            writer.check_request(recovered)
+        with pytest.raises(RequestDataError):
+            writer.write(recovered)
+    assert restarted.written is None
+    assert data.written is original and original.request == selected
+    assert [row.trajectory["session_id"] for row in original.directory.read().samples] == list(order)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("change", [{"trajectory_sets": ["another"]}, {"scenarios": {"other": "train"}}])
-def test_editing_a_selected_samples_memberships_changes_its_admitted_identity(change):
+@settings(max_examples=8, deadline=None)
+@given(st.lists(st.sampled_from(["a", "b", "c", "d"]), min_size=1, unique=True))
+@example(["a"])
+@example(["d", "a", "b"])
+def test_editing_a_selected_samples_memberships_changes_its_admitted_identity(change, names):
     data = request_job_data()
     samples = data.samples.store
-    upload(samples, "a")
-    selected = data.check_request(training_request("a"))
-    samples.data.update(samples.owner, ["a"], change)
+    upload(samples, *names, "neighbor")
+    request = training_request(*names)
+    selected = data.check_request(request)
+    neighbor = data.check_request(training_request("neighbor"))
+    samples.data.update(samples.owner, [names[-1]], change)
     with pytest.raises(RequestDataError, match="changed after admission"):
         data.write(selected)
     assert data.written is None
-    assert data.write(data.check_request(training_request("a"))).sample_ids == ("a",)
+    assert data.write(neighbor).sample_ids == ("neighbor",)
+    admitted = data.check_request(request)
+    assert admitted.selection_digest != selected.selection_digest
+    assert data.write(admitted).sample_ids == tuple(names)
+    with pytest.raises(RequestDataError, match="changed after admission"):
+        data.write(selected)
+    assert data.written.request == admitted
 
 
-@pytest.mark.unit
-def test_only_a_stored_request_can_supply_its_selection_digest():
-    body = {"text": "train", "session": "s", "artifact_id": "a", "selection_digest": "0" * 64}
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(st.binary(min_size=32, max_size=32).map(bytes.hex))
+@example("0" * 64)
+def test_only_a_stored_request_can_supply_its_selection_digest(digest):
+    body = {"text": "train", "session": "s", "artifact_id": "a", "selection_digest": digest}
     with pytest.raises(ValueError, match="select training data"):
         TrainingRequest.from_command(body)
-    for invalid in (None, "not-a-digest", [], 0):
+    with pytest.raises(ValueError, match="selection_digest"):
+        TrainingRequest.from_json(body)
+    for invalid in (None, "not-a-digest", [], 0, digest[:-1], digest + "0", "A" + digest[1:]):
         with pytest.raises(ValueError, match="selection_digest"):
             TrainingRequest.from_json({**body, "samples": ["one"], "selection_digest": invalid})
+
+    data = request_job_data(inputs=RequestInputs(request_text=True))
+    upload(data.samples.store, "one")
+    admitted = data.check_request(training_request("one"))
+    stored = admitted.to_json()
+    assert stored["selection_digest"] == admitted.selection_digest
+    if digest != admitted.selection_digest:
+        stale = TrainingRequest.from_json({**stored, "selection_digest": digest}, request_id=admitted.id)
+        with pytest.raises(RequestDataError, match="changed after admission"):
+            data.write(stale)
+        assert data.written is None
+    valid = TrainingRequest.from_json(stored, request_id=admitted.id)
+    assert data.write(valid).sample_ids == ("one",)
+    assert "selection_digest" not in data.job_parameters(valid)["request"]

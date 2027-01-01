@@ -345,14 +345,16 @@ def test_a_late_checkpoint_branches_without_reparenting_or_reactivating_newer_st
     dispatcher = deployment.open(training, in_memory=in_memory)
     scenario = loaded(dispatcher)
     root = root_artifact(scenario)
-    earlier = []
+    earlier: Sequence[str | None] = []
     if initial == "job":
         queue_request(scenario)
         submit_job(scenario)
         [previous] = submitted_jobs(training, 1)
         training.finish(previous)
         settle_job(scenario)
-        root = committed_jobs(scenario.store.history())[previous.job_id].artifact_id
+        previous_artifact = committed_jobs(scenario.store.history())[previous.job_id].artifact_id
+        assert previous_artifact is not None
+        root = previous_artifact
         earlier = COMPLETED
     elif initial == "sync":
         synced = tmp_path / "synced"
@@ -372,14 +374,16 @@ def test_a_late_checkpoint_branches_without_reparenting_or_reactivating_newer_st
         path.mkdir()
         (path / VERSION_FILE).write_text(f"w{step}")
         saved[step] = SavedCheckpoint(step, str(path), str(path), {"loss": step})
-        status = "finished" if step == 6 else "running"
-        training.statuses[job.job_id] = JobStatus(job.job_id, status, tuple(saved[s] for s in sorted(saved)))
+        training.statuses[job.job_id] = JobStatus(
+            job.job_id, "finished" if step == 6 else "running", tuple(saved[s] for s in sorted(saved))
+        )
         result = next_commit(scenario)
         assert result.metrics["training_job"]["step"] == result.metrics["loss"] == step
         scenario.training_commits.commit(result)
         if not in_memory:
             scenario = dispatcher.lifecycle.registry.reload("math")
         record = scenario.store.history()[-1]
+        assert record.artifact_ids is not None
         artifacts[step] = record.artifact_ids["weights"]
         assert record.isolated == (step != 8)
         assert record.activated == (step == 8)
@@ -972,25 +976,58 @@ def queue_named(scenario, directory, names, request_id):
     return samples
 
 
-@pytest.mark.unit
-def test_admission_replay_keeps_the_original_members_and_identity(tmp_path: Path, deployment: Deployment) -> None:
-    dispatcher = deployment.open(HeldJobs(tmp_path / "checkpoints"), components=WITHOUT_TRAINING)
+@pytest.mark.integration
+def test_admission_replay_keeps_the_original_members_and_identity(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
     scenario = loaded(dispatcher)
     samples = queue_named(scenario, tmp_path, ("t1", "replaced"), "original")
+    assert scenario.training_requests is not None
     original = scenario.training_requests.get("original")
-    assert original.payload["selection_digest"]
+    assert original is not None and original.payload["selection_digest"]
     sets = [{"name": "set-t1", "repeat": 2}, {"name": "set-replaced"}]
+    body = request_body("", sets=sets)
     add_trajectories(samples, "math", "later", trajectory_sets=["set-replaced"])
-    retry = ingest.file_request(scenario, "original", request_body("", sets=sets), samples)
-    assert retry == original
-    request = scenario.training_requests.queued()[0]
+    assert ingest.file_request(scenario, "original", body, samples) == original
+    (request,) = scenario.training_requests.queued()
+    assert scenario.trainer.job_data is not None
     written = scenario.trainer.job_data.write(request)
     assert written.sample_ids == ("t1", "replaced")
     assert written.directory.sample_count == 3
     replace_one_sample(samples)
-    assert ingest.file_request(scenario, "original", request_body("", sets=sets), samples) == original
+    assert ingest.file_request(scenario, "original", body, samples) == original
     with pytest.raises(RequestDataError, match="changed after admission"):
         scenario.trainer.job_data.write(request)
+    dispatcher.close()
+
+    # A restart loses the directory cache. The durable request must still reject the substituted trajectory.
+    dispatcher = deployment.open(training)
+    current = loaded(dispatcher)
+    workers = manual_cycles(dispatcher, monkeypatch)
+    assert current.trainer.samples is not None and current.training_requests is not None
+    samples = current.trainer.samples.store
+    assert ingest.file_request(current, "original", body, samples) == original
+    assert current.training_requests.queued() == (request,)
+    admitted = ingest.file_request(current, "fresh", body, samples)
+    assert admitted.payload["selection_digest"] != original.payload["selection_digest"]
+    with pytest.raises(RequestDataError, match="changed after admission"):
+        workers.process_step("math")
+    assert workers.process_step("math") is True
+    assert dispatcher.coordination.work_queue.items(JOBS_QUEUE) == ()
+    current = scenario_for(dispatcher)
+    (skipped,) = current.store.history()
+    assert_skipped(skipped, "original", "changed after admission")
+
+    submit_job(current)
+    (job,) = submitted_jobs(training, 1)
+    assert job.request_id == "fresh"
+    assert sorted(trained_sessions(job)) == ["later", "replaced", "t1", "t1"]
+    assert current.store.history()[-1].consumed_ids == consumed("fresh", "t1", "replaced", "later")
+    training.finish(job)
+    settle_job(current)
+    assert job_events(current) == [None, *COMPLETED]
 
 
 def delete_samples(samples):
