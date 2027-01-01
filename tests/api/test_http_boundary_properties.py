@@ -18,24 +18,38 @@ from reef.core.errors import InternalError
 from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.web import service_application
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 
 @given(cursor=st.integers(min_value=2**63), item=st.one_of(st.just({}), st.just([])))
 @example(cursor=2**63, item=[])
-def test_bad_identifiers_fail_before_storage(cursor, item):
-    with pytest.raises(web.HTTPBadRequest):
-        query_int(SimpleNamespace(query={"after": str(cursor)}), "after", 0)
+def test_query_integers_fit_sqlite_exactly_and_invalid_restore_ids_never_reach_storage(cursor, item):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        for value in (2**63 - 1, -(2**63), cursor % (2**63), -(cursor % (2**63))):
+            parsed = query_int(SimpleNamespace(query={"after": str(value)}), "after", 0)
+            assert db.execute("SELECT ?", (parsed,)).fetchone() == (value,)
+        for value in (cursor, -cursor - 1):
+            with pytest.raises(OverflowError):
+                db.execute("SELECT ?", (value,))
+            with pytest.raises(web.HTTPBadRequest, match="Bad Request"):
+                query_int(SimpleNamespace(query={"after": str(value)}), "after", 0)
+
     with pytest.raises(ValueError, match="non-empty string"):
         restore_items(None, "owner", {"ids": [item]})
 
 
 @given(limit=st.integers(5, 50), failure=st.sampled_from([RuntimeError, InternalError]))
 @example(limit=7, failure=InternalError)
+@example(limit=5, failure=RuntimeError)
 @settings(deadline=None, max_examples=8)
-def test_internal_errors_hide_text_and_oversized_json_names_its_actual_limit(limit, failure):
+def test_rejected_and_failed_json_writes_preserve_the_next_request_and_never_share_error_ids(limit, failure):
     async def handle(request):
-        await read_object(request.clone(client_max_size=limit))
+        value = await read_object(request.clone(client_max_size=limit))
+        if "ok" in request.query:
+            return web.json_response(value)
         raise failure("private detail")
 
     async def run():
@@ -50,16 +64,24 @@ def test_internal_errors_hide_text_and_oversized_json_names_its_actual_limit(lim
             assert "private detail" not in str(body)
             large = await client.post("/write", json={"text": "a" * limit})
             assert large.status == 413
-            assert (await large.json())["error"]["details"] == {"max_body_bytes": limit}
+            error = await large.json()
+            assert error["error"]["details"] == {"max_body_bytes": limit}
+            valid = await client.post(
+                "/write?ok", data=b"{}" + b" " * (limit - 2), headers={"Content-Type": "application/json"}
+            )
+            assert valid.status == 200 and await valid.json() == {}
+            assert error["request_id"] == large.headers["X-Request-ID"] != body["request_id"]
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("url", ["/archive", "/reef/scenarios/s/evaluations/e/trajectories"])
-def test_head_leaves_a_clean_connection_and_never_streams_payload(url):
+@settings(deadline=None, max_examples=6)
+@given(st.binary(min_size=1, max_size=256))
+@example(b"payload")
+def test_head_and_download_agree_on_both_routes_across_repeated_reads(payload):
     def archive(root):
         file = root / "item"
-        file.write_bytes(b"payload")
+        file.write_bytes(payload)
         return file, "application/octet-stream"
 
     async def download(request):
@@ -74,34 +96,52 @@ def test_head_leaves_a_clean_connection_and_never_streams_payload(url):
         )
         register_rollout_reads(app, evaluation_reads=reads)
         async with TestClient(TestServer(app)) as client:
-            head = await client.head(url)
-            assert head.status == 200 and await head.read() == b""
-            assert calls == []
-            get = await client.get(url)
-            assert get.status == 200 and await get.read()
-            assert head.content_type == get.content_type
-            assert head.content_length == get.content_length
+            for url in ("/archive", "/reef/scenarios/s/evaluations/e/trajectories") * 2:
+                before = len(calls)
+                head = await client.head(url)
+                assert head.status == 200 and await head.read() == b""
+                assert len(calls) == before
+                get = await client.get(url)
+                body = await get.read()
+                assert get.status == 200 and body
+                assert head.content_type == get.content_type
+                assert head.content_length == get.content_length
+                if url == "/archive":
+                    assert body == payload
+                else:
+                    assert len(calls) > before
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("key,count,length", [("record_id", 100, 256), ("name", 1000, 8)])
-def test_service_accepts_documented_filter_counts(key, count, length):
+@settings(deadline=None, max_examples=6)
+@given(st.integers(0, 1000))
+@example(0)
+def test_large_repeated_filters_keep_order_duplicates_and_the_next_request_separate(offset):
     async def run():
         app = service_application()
 
         async def count_values(request):
-            return web.json_response(len(request.query.getall(key)))
+            return web.json_response(list(request.query.items()))
 
         app.router.add_get("/filter", count_values)
         async with TestClient(TestServer(app)) as client:
-            response = await client.get("/filter", params=[(key, str(i).zfill(length)) for i in range(count)])
-            assert response.status == 200 and await response.json() == count
+            for key, count, length in (("record_id", 100, 256), ("name", 1000, 8), ("record_id", 2, 4)):
+                params = [(key, str((i + offset) % count).zfill(length)) for i in range(count)]
+                if offset:
+                    params[-1] = params[0]
+                response = await client.get("/filter", params=params)
+                assert response.status == 200
+                assert await response.json() == [list(pair) for pair in params]
 
     asyncio.run(run())
 
 
-def test_an_accepted_update_finishes_after_a_client_disconnect():
+@settings(deadline=None, max_examples=4)
+@given(st.text("abc", min_size=1, max_size=6))
+@example("s")
+def test_disconnected_update_is_applied_once_and_a_second_request_still_completes(scenario):
+    updates = []
     started, release, applied = Event(), Event(), Event()
 
     def configure(name, changes):
@@ -110,6 +150,7 @@ def test_an_accepted_update_finishes_after_a_client_disconnect():
         return changes
 
     def serve(name, weights, component):
+        updates.append(name)
         applied.set()
         return {}
 
@@ -124,7 +165,7 @@ def test_an_accepted_update_finishes_after_a_client_disconnect():
         )
         async with TestClient(TestServer(app, handler_cancellation=True)) as client:
             sending = asyncio.create_task(
-                client.post("/reef/scenarios/s/update", json={"activation": {}, "served": {}})
+                client.post(f"/reef/scenarios/{scenario}/update", json={"activation": {}, "served": {}})
             )
             try:
                 assert await asyncio.to_thread(started.wait, 5)
@@ -134,13 +175,16 @@ def test_an_accepted_update_finishes_after_a_client_disconnect():
             finally:
                 release.set()
             assert await asyncio.to_thread(applied.wait, 5)
+            following = await client.post("/reef/scenarios/next/update", json={"activation": {}, "served": {}})
+            assert following.status == 200, await following.text()
+            assert updates == [scenario, "next"]
 
     asyncio.run(run())
 
 
 @settings(max_examples=10, deadline=None)
 @given(data=st.binary(min_size=1, max_size=127))
-def test_raw_uploads_keep_their_bytes_and_report_the_route_limit(data):
+def test_raw_uploads_preserve_bytes_through_exact_limit_and_streamed_overflow(data):
     from aiohttp import web
 
     limit = len(data) + 1
@@ -155,6 +199,18 @@ def test_raw_uploads_keep_their_bytes_and_report_the_route_limit(data):
             response = await client.post("/raw", data=data)
             received = await response.read()
             large = await client.post("/raw", data=data + b"xx")
+
+            async def chunks(suffix):
+                yield data
+                yield suffix
+
+            for suffix, status in ((b"x", 200), (b"xx", 413), (b"", 200)):
+                streamed = await client.post("/raw", data=chunks(suffix))
+                assert streamed.status == status
+                if status == 200:
+                    assert await streamed.read() == data + suffix
+                else:
+                    assert (await streamed.json())["error"]["details"] == {"max_body_bytes": limit}
             return received, large.status, await large.json()
 
     received, status, error = asyncio.run(run())
