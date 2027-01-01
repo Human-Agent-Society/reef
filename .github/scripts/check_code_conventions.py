@@ -297,6 +297,17 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
         # Keep a possible untracked callee across joins, independently of known definitions.
         names.add(f"{name}@other")
 
+    def replace_binding(names: set[str], name: str, binding: str | None, depth: int) -> None:
+        """Apply imports and call effects in the namespace that owns the write."""
+        bind(names, name)
+        if binding is None:
+            return
+        names.add(binding)
+        for owner, temporary, restored in cleanup_scopes:
+            if depth == owner:
+                temporary.discard(binding)
+                restored.add(binding)
+
     def alternatives(
         paths: Iterable[Iterable[ast.AST]], names: set[str], local_imports: set[str] | None
     ) -> Iterator[ast.Call]:
@@ -559,17 +570,9 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 )
             elif isinstance(node, (ast.ImportFrom, ast.Import)):
                 for name, binding in suppression_imports(node):
-                    bind(names, name)
+                    replace_binding(names, name, binding, len(class_parents))
                     if local_imports is not None:
                         local_imports.add(name)
-                    if binding is None:
-                        continue
-                    names.add(binding)
-                    # An explicit import in cleanup survives on normal continuation too.
-                    for depth, temporary, restored in cleanup_scopes:
-                        if depth == len(class_parents):
-                            temporary.discard(binding)
-                            restored.add(binding)
             else:
                 if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
                     bind(names, node.id)
@@ -585,11 +588,9 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                             exception_scopes[-1][1].update(names)
                         for live in targets.values():
                             live.update(enclosing(names))
-                        if definite and not class_parents:
+                        if definite:
                             for name, binding in effects.get(next(iter(targets)), {}).items():
-                                bind(names, name)
-                                if binding:
-                                    names.add(binding)
+                                replace_binding(enclosing(names), name, binding, 0)
                     else:
                         yield from scan(ast.iter_child_nodes(node), names, local_imports)
                     # Calls can fail inside conditions and assignment expressions,

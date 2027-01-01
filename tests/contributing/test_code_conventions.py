@@ -835,3 +835,32 @@ ignore(Exception)
 """
     )
     assert len(policy.inspect_source(source, "reef/example.py")) == 1
+
+
+@pytest.mark.unit
+@given(
+    action=st.sampled_from(["enable()", "disable()"]),
+    suite=st.sampled_from(["class", "cleanup", "class_cleanup"]),
+)
+def test_known_global_effects_are_visible_across_eager_scopes(policy, action, suite):
+    statement = {
+        "class": f"class Holder:\n    {action}",
+        "cleanup": f"try: disable()\nfinally: {action}",
+        "class_cleanup": f"try: disable()\nfinally:\n    class Holder:\n        {action}",
+    }[suite]
+    source = f"""from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+def enable():
+    global ignore
+    from contextlib import suppress as ignore
+def run():
+    ignore(Exception)
+{statement}
+run()
+ignore = print
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == (
+        [9] if action == "enable()" else []
+    )
