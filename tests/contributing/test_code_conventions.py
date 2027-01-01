@@ -703,3 +703,40 @@ except* TypeError:
     ignore(Exception)
 """
     assert len(policy.inspect_source(source, "reef/example.py")) == int(import_alias)
+
+
+@pytest.mark.unit
+@given(
+    jump=st.sampled_from(["continue", "pass"]),
+    first=st.sampled_from(["ignore = print", "from contextlib import suppress as ignore"]),
+    call=st.booleans(),
+)
+def test_a_loop_header_sees_new_bindings_and_reports_each_call_once(policy, jump, first, call):
+    source = f"""{first}
+flag = False
+while True:
+    {"ignore(Exception)" if call else "pass"}
+    if flag: break
+    from contextlib import suppress as ignore
+    flag = True
+    {jump}
+ignore(Exception)
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == ([4, 9] if call else [9])
+
+
+@pytest.mark.unit
+@given(
+    statement=st.sampled_from(["if flag:", "while flag:", "for x in xs:"]), alias=st.sampled_from(["ignore", "quiet"])
+)
+def test_a_possible_later_write_prevents_a_definite_global_removal(policy, statement, alias):
+    source = f"""from contextlib import suppress as {alias}
+def configure():
+    global {alias}
+    {alias} = print
+    {statement}
+        from contextlib import suppress as {alias}
+configure()
+{alias}(Exception)
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == [8]

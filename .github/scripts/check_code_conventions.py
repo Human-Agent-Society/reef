@@ -245,8 +245,11 @@ def global_writes(function: ast.FunctionDef) -> dict[str, str | None]:
                         writes.pop(target.id, None)
         elif isinstance(statement, (ast.Import, ast.ImportFrom)):
             writes.update((name, binding) for name, binding in suppression_imports(statement) if name in declared)
-        else:
+        elif isinstance(statement, (ast.Return, ast.Raise)):
             break
+        else:
+            # A write before a control split is not necessarily the last write.
+            return {}
     return writes
 
 
@@ -431,7 +434,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if node.returns:
                         yield from scan([node.returns], names, local_imports)
                     bind(names, node.name)
-                delayed[node] = set()
+                delayed.setdefault(node, set())
                 # A decorator can replace the callable. Generators and coroutines defer body entry.
                 if (
                     isinstance(node, ast.FunctionDef)
@@ -455,7 +458,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
             elif isinstance(node, ast.GeneratorExp):
                 # Only the outermost iterable is evaluated when a generator expression is created.
                 yield from scan([node.generators[0].iter], names, local_imports)
-                delayed[node] = set()
+                delayed.setdefault(node, set())
             elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
                 yield from scan([node.generators[0].iter], names, local_imports)
                 yield from broad_suppressions(node, enclosing(names))
@@ -472,22 +475,36 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 yield from scan([node.annotation], names, local_imports)
             elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
                 if isinstance(node, ast.While):
-                    yield from scan([node.test], names, local_imports)
                     iteration: list[ast.AST] = list(node.body)
                 else:
                     yield from scan([node.iter], names, local_imports)
                     iteration = [node.target, *node.body]
+                # Join all back edges with the initial entry. Every extra pass
+                # adds at least one name from a finite set of syntactic bindings.
                 loop_exits.append({})
-                # Only a break reaches the next statement after an unconditional loop.
-                forever = isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and bool(node.test.value)
-                if forever:
-                    yield from scan(iteration, names, local_imports)
-                    names.clear()
-                else:
-                    yield from alternatives([[], iteration], names, local_imports)
+                seen: set[ast.Call] = set()
+                while True:
+                    entry = names.copy()
+                    if isinstance(node, ast.While):
+                        for call in scan([node.test], entry, local_imports):
+                            if call not in seen:
+                                seen.add(call)
+                                yield call
+                    exhausted = entry.copy()
+                    if isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and not node.test.value:
+                        break
+                    for call in scan(iteration, entry, local_imports):
+                        if call not in seen:
+                            seen.add(call)
+                            yield call
+                    entry.update(loop_exits[-1].pop("continue", set()))
+                    if entry <= names:
+                        break
+                    names.update(entry)
                 jumps = loop_exits.pop()
-                if not forever:
-                    names.update(jumps.get("continue", set()))
+                names.clear()
+                if not (isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value):
+                    names.update(exhausted)
                     yield from scan(node.orelse, names, local_imports)
                 names.update(jumps.get("break", set()))
             elif isinstance(node, (ast.Break, ast.Continue)) and loop_exits:
