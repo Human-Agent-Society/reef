@@ -18,7 +18,6 @@ from collections.abc import Mapping, Sequence
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.data_access import DataAccess, DataStoreUnavailableError
-from reef.control.operations.data import MAX_ITEMS_PER_CREATE
 from reef.control.operations.data_transfer import ArchiveWriters, run_export, run_import
 from reef.control.scenario.access import ScenarioAccess
 from reef.core.messages import Message
@@ -30,6 +29,7 @@ from reef.core.work.data import (
     DATA_IMPORT_KIND,
     DATA_IMPORT_KIND_CONTRACT,
     DATA_QUEUE,
+    MAX_ITEMS_PER_CREATE,
     ExportResult,
     ItemCount,
 )
@@ -157,7 +157,7 @@ class DataImport(DataJob):
             entry = ItemCount(stored).to_json()
             self.data.queue.append_progress(DATA_QUEUE, item.id, worker_id, entry, number=next(numbers), claim=item)
 
-        return run_import(self.data, self.sources, request, report_stored)
+        return run_import(self.data, self.sources, request, report_stored, claim=item)
 
 
 class DataExport(DataJob):
