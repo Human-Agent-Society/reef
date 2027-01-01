@@ -14,7 +14,6 @@ with no Harbor and no Docker.
 
 from __future__ import annotations
 
-import os
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -58,6 +57,7 @@ sessions.mkdir(parents=True, exist_ok=True)
     "error": "",
     "cwd": os.getcwd(),
     "root": root,
+    "private": os.environ.get("REEF_LOCAL_TEST_VALUE"),
     "docker": {{name: os.environ.get(name) for name in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")}},
     "tree": tree,
     "steps": [{{"step_id": 1, "source": "agent"}}],
@@ -98,8 +98,11 @@ def _stub(tmp_path: Path) -> str:
     return str(binary)
 
 
-@pytest.mark.unit
-def test_a_run_reaches_the_runner_with_the_tree_and_leaves_no_residue(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_successive_runs_use_fresh_roots_and_only_the_current_tree_and_environment(
+    tmp_path: Path, home: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("REEF_LOCAL_TEST_VALUE", "not passed to the runner")
     descriptor = get_adapter("terminus")
     files = render(TREE)
     result = run_task(descriptor, files, "hello-world", binary=_stub(tmp_path), timeout=60.0)
@@ -121,30 +124,29 @@ def test_a_run_reaches_the_runner_with_the_tree_and_leaves_no_residue(tmp_path: 
     # Harbor's trial tree and the session file are run state, not drift.
     assert result.residue == ()
 
+    first = events[0]
+    assert first["private"] is None
+    assert first["docker"] == {"DOCKER_HOST": None, "DOCKER_CONTEXT": None, "DOCKER_CONFIG": str(home / ".docker")}
+    service = {
+        "DOCKER_HOST": "unix:///var/run/docker.sock",
+        "DOCKER_CONTEXT": "colima",
+        "DOCKER_CONFIG": str(tmp_path / "docker-config"),
+    }
+    for name, value in service.items():
+        monkeypatch.setenv(name, value)
+    edited = render({"rules.md": "Different instructions."})
+    result = run_task(descriptor, edited, "t", binary=_stub(tmp_path), timeout=60.0)
+    assert result.trajectory[0]["docker"] == service
+    second = result.trajectory[0]
+    assert second["private"] is None and second["tree"] == sorted(edited)
+    assert result.exit_code == 0 and result.residue == ()
+    assert first["root"] != second["root"]
+    assert all(not Path(event["root"]).exists() for event in (first, second))
 
-@pytest.mark.unit
-def test_the_run_carries_no_host_environment_beyond_the_descriptor(tmp_path: Path) -> None:
-    # The reason the dataset location cannot be a host variable: run_task
-    # keeps only PATH, SYSTEMROOT, TMPDIR and the descriptor's host_env from
-    # the parent.
-    descriptor = get_adapter("terminus")
-    leaked = tmp_path / "leaked.txt"
-    binary = tmp_path / "probe"
-    binary.write_text(
-        f"#!/usr/bin/env python3\nimport os\nopen({str(leaked)!r}, 'w').write(os.environ.get('SECRET', ''))\n"
-    )
-    binary.chmod(0o755)
-    os.environ["SECRET"] = "must-not-reach-the-run"
-    try:
-        run_task(descriptor, render(TREE), "t", binary=str(binary), timeout=60.0)
-    finally:
-        os.environ.pop("SECRET", None)
-    assert leaked.read_text() == ""
 
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
-def test_the_run_root_is_under_the_home_directory_on_macos_only_and_removed(
+def test_each_platform_removes_two_distinct_roots_even_for_the_same_task(
     tmp_path: Path, home: Path, monkeypatch, platform: str
 ) -> None:
     # Harbor bind-mounts the trial directory under the root into the task
@@ -159,6 +161,12 @@ def test_the_run_root_is_under_the_home_directory_on_macos_only_and_removed(
     assert root.parent == expected
     assert not root.exists()
     assert (home / ".reef").exists() == (platform == "darwin")
+
+    repeated = run_task(descriptor, render(TREE), "t", binary=_stub(tmp_path), timeout=60.0)
+    next_root = Path(repeated.trajectory[0]["root"])
+    assert next_root != root and next_root.parent == expected
+    assert not next_root.exists() and not root.exists()
+    assert repeated.trajectory[0]["tree"] == result.trajectory[0]["tree"]
 
 
 @dataclass(frozen=True)
@@ -185,8 +193,8 @@ class RecordingSandbox(BwrapExecutor):
         raise ProgramLaunchError("recorded, not run")
 
 
-@pytest.mark.unit
-def test_a_run_on_e2b_gets_neither_the_local_docker_context_nor_the_macos_root(
+@pytest.mark.integration
+def test_remote_failure_cleans_up_its_root_and_keeps_the_next_local_docker_settings(
     tmp_path: Path, home: Path, monkeypatch
 ) -> None:
     """The service's Docker context and the root under ~/.reef/runs serve local Docker, which on macOS shares
@@ -204,31 +212,17 @@ def test_a_run_on_e2b_gets_neither_the_local_docker_context_nor_the_macos_root(
     assert root.parent == Path(tempfile.gettempdir())
     assert not (home / ".reef").exists()
 
-
-@pytest.mark.unit
-def test_the_run_keeps_the_services_docker_settings(tmp_path: Path, home: Path, monkeypatch) -> None:
-    # HOME is relocated, so without these the docker CLI finds neither
-    # colima's context nor the compose plugin in the service's ~/.docker.
-    descriptor = get_adapter("terminus")
-    files = render(TREE)
-    result = run_task(descriptor, files, "t", binary=_stub(tmp_path), timeout=60.0)
-    unset = {"DOCKER_HOST": None, "DOCKER_CONTEXT": None}
-    assert result.trajectory[0]["docker"] == {**unset, "DOCKER_CONFIG": str(home / ".docker")}
-
-    service = {
-        "DOCKER_HOST": "unix:///var/run/docker.sock",
-        "DOCKER_CONTEXT": "colima",
-        "DOCKER_CONFIG": str(tmp_path / "docker-config"),
-    }
-    for name, value in service.items():
-        monkeypatch.setenv(name, value)
-    result = run_task(descriptor, files, "t", binary=_stub(tmp_path), timeout=60.0)
-    assert result.trajectory[0]["docker"] == service
+    assert not root.exists()
+    result = run_task(descriptor, render(TREE), "task", binary=_stub(tmp_path), timeout=60.0)
+    local = result.trajectory[0]
+    assert local["docker"]["DOCKER_HOST"] == "unix:///var/run/docker.sock"
+    assert Path(local["root"]).parent == home / ".reef" / "runs"
+    assert not Path(local["root"]).exists()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("sandbox", [BwrapExecutor, SeatbeltExecutor])
-def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path, sandbox) -> None:
+def test_local_refusals_leave_a_plain_tree_runnable_after_a_rejected_extension(tmp_path: Path, sandbox) -> None:
     # terminus isolates runs in Harbor's container, which cannot nest in
     # a local sandbox. Every caller of run_task is told, not just one backend.
     descriptor = get_adapter("terminus")
@@ -242,16 +236,15 @@ def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path
             executor=sandbox(),
         )
 
-
-@pytest.mark.unit
-def test_an_extension_cannot_reach_a_local_process(tmp_path: Path) -> None:
-    descriptor = get_adapter("terminus")
     files = render({**TREE, "extensions/agent.py": "class Agent: pass\n"})
     with pytest.raises(TaskRunError, match=r"extension requires sandbox\.harness-runs\.provider: host"):
         run_task(descriptor, files, "hello-world", binary="must-never-be-launched")
+    result = run_task(descriptor, render(TREE), "hello-world", binary=_stub(tmp_path), timeout=60)
+    assert result.exit_code == 0 and result.residue == ()
+    assert result.trajectory[0]["tree"] == sorted(render(TREE))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "egress,credentials,message",
     [
@@ -273,11 +266,20 @@ def test_an_extension_cannot_reach_a_local_process(tmp_path: Path) -> None:
         (("api.example",), {"REEF_TERMINUS_ENVIRONMENT": "docker"}, r"a remote task environment \(e2b or modal\)"),
     ],
 )
-def test_remote_terminus_requires_explicit_network_and_credentials(egress, credentials, message) -> None:
+def test_only_a_fully_configured_remote_job_reaches_the_executor_after_rejection(egress, credentials, message) -> None:
     descriptor = get_adapter("terminus")
-    executor = BwrapExecutor(egress_hosts=egress, env=credentials)
+    executor = RecordingSandbox(egress_hosts=egress, env=credentials)
     with pytest.raises(TaskRunError, match=message):
         run_task(descriptor, render(TREE), "task", executor=executor)
+
+    assert not executor.launched
+    ready = RecordingSandbox(
+        egress_hosts=("api.e2b.dev",), env={"REEF_TERMINUS_ENVIRONMENT": "e2b", "E2B_API_KEY": "dummy"}
+    )
+    with pytest.raises(TaskRunError, match="recorded, not run"):
+        run_task(descriptor, render(TREE), "task", executor=ready)
+    ((root, _),) = ready.launched
+    assert not root.exists()
 
 
 TASK = "/tasks/openenv-00012-003-deduction"
