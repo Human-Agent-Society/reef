@@ -20,7 +20,7 @@ from typing import Any
 
 from reef.core.trajectory.atif import atif_messages, prompt_text_parts, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
-from reef.core.trajectory.payloads import arguments_value
+from reef.core.trajectory.payloads import arguments_value, wrapped_arguments
 from reef.protocol.base import ReefError
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.images import IMAGE_TYPES, check_training_image
@@ -234,7 +234,19 @@ def trained_turns(
     copied = [step.get("is_copied_context", False) for step in agent_steps]
     if any(not isinstance(value, bool) for value in copied):
         raise ValueError("ATIF is_copied_context must be a boolean")
-    abnormal = [step_finish_reason(step) in ABNORMAL_FINISH_REASONS for step in agent_steps]
+    # An empty argument string means no arguments. A nonempty value that was not an object cannot train
+    # as the synthetic object that ATIF uses to carry it. Its original text stays available as context.
+    invalid_arguments = [
+        any(
+            wrapped_arguments(call) and call["arguments"].get("raw_arguments") not in ("", None)
+            for call in step.get("tool_calls") or ()
+        )
+        for step in agent_steps
+    ]
+    abnormal = [
+        invalid or step_finish_reason(step) in ABNORMAL_FINISH_REASONS
+        for step, invalid in zip(agent_steps, invalid_arguments, strict=True)
+    ]
     agent_turns = [index for index, message in enumerate(conversation) if message["role"] == "assistant"]
     trained = [
         index
@@ -243,7 +255,11 @@ def trained_turns(
     ]
     if not trained:
         reasons = sorted(
-            {str(step_finish_reason(step)) for step, ended in zip(agent_steps, abnormal, strict=True) if ended}
+            {
+                "invalid tool arguments" if invalid else str(step_finish_reason(step))
+                for step, ended, invalid in zip(agent_steps, abnormal, invalid_arguments, strict=True)
+                if ended
+            }
         )
         raise ValueError(
             "a trajectory needs one or more agent steps to train; copied context steps and steps whose call ended "
