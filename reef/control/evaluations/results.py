@@ -206,11 +206,36 @@ class EvaluationResults:
         evaluation_id = cancelled.evaluation_id
         items = self.reads.rollouts(evaluation_id, scenario, payload=False)
         templates = self.reads.templates(evaluation_id, scenario, payload=False)
-        self.reads.queue.cancel_items(
-            EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
-        )
+        item_ids = [item.id for item in (*items, *templates.values())]
+        if item_ids:
+            self.reads.queue.cancel_items(EVALUATIONS_QUEUE, item_ids, CANCELLED_ERROR)
         updated_items = self.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
-        self.keep_progress(scenario, store, cancelled, items=updated_items)
+        if not self.complete_ended_items(cancelled, updated_items, time.time()):
+            return
+        # Preserve progress already saved for this end, even if retention pruned some or all items.
+        self.keep_progress(scenario, store, cancelled, items=updated_items, only_if_missing=True)
+
+    def complete_ended_items(self, ended: StoredEvaluation, items: Sequence[WorkItem], now: float) -> bool:
+        """Whether ``items`` can supply complete progress for ``ended`` without risking retention loss."""
+        if not all(rollout_ended(item) for item in items):
+            return False
+        if not items:
+            return (
+                ended.finished_at is not None
+                and evaluation_stop_reason(ended) == "cancelled"
+                and ended.finished_at > now - self.work_retention_seconds
+            )
+        if ended.result is not None:
+            scores = ended.result.scores
+            return len(items) == len(scores.tasks) * scores.count
+        if ended.finished_at is None:
+            return False
+        if ended.finished_at <= now - self.work_retention_seconds:
+            # Within retention the sweeper protects even a partial plan from an early stop.
+            # After that, missing items might have been deleted rather than never scheduled.
+            planned = len(ended.request.task_names) * ended.request.rollouts_per_task
+            return len(items) == planned
+        return True
 
     def clear_wait_marks(self, scenario: str, evaluation_id: str, error: str) -> tuple[WorkItem, ...]:
         """Take ``RETRY_WAIT_METADATA`` off each rollout of an evaluation whose items a cancel or a stop just ended
@@ -249,19 +274,22 @@ class EvaluationResults:
         ended: StoredEvaluation,
         *,
         items: tuple[WorkItem, ...] | None = None,
+        only_if_missing: bool = False,
     ) -> None:
         """Keep in ``store`` the progress of ``ended``, an evaluation that just ended
         (``EvaluationStore.keep_ended_progress``): the ``evaluation_progress`` that its rollouts give now, or None
         without rollouts or a dedicated start. Later reads can use that progress even after the queue deletes the
-        items. The caller holds the scenario's lock and ended the rollouts
-        before the call; it keeps nothing while a rollout has not ended."""
+        items. With ``only_if_missing``, preserve any value already saved for that end. The caller holds the
+        scenario's lock and ended the rollouts before the call; it keeps nothing while a rollout has not ended."""
         try:
             current_items = (
                 self.reads.rollouts(ended.evaluation_id, scenario, payload=False) if items is None else items
             )
             if ended.finished_at is not None and all(rollout_ended(item) for item in current_items):
                 progress = self.reads.progress(ended, current_items, time.time())
-                store.keep_ended_progress(ended.evaluation_id, ended.finished_at, progress)
+                store.keep_ended_progress(
+                    ended.evaluation_id, ended.finished_at, progress, only_if_missing=only_if_missing
+                )
         except (ReefError, OSError, ValueError):
             self.settle_after(
                 scenario, ended.evaluation_id, self.reads.queue.current_time() + DUE_SETTLE_RETRY_SECONDS
@@ -381,6 +409,7 @@ class EvaluationResults:
                 if evaluation_id in evaluations.ended_progress([evaluation_id]):
                     return
                 items = self.reads.rollouts(evaluation_id, scenario, payload=False)
+                now = time.time()
                 if not items:
                     start = self.reads.preparation(evaluation_id)
                     if start is None or not start.final:
@@ -388,26 +417,14 @@ class EvaluationResults:
                     failed_start = start.state == "failed" and stored.error == f"{SERVER_FAILURE}{start.error}"
                     # A cancellation can race with readiness. Only infer zero published rollouts
                     # while the sweeper still protects every item of this end.
-                    cancelled = (
-                        evaluation_stop_reason(stored) == "cancelled"
-                        and stored.finished_at > time.time() - self.work_retention_seconds
+                    cancelled = evaluation_stop_reason(stored) == "cancelled" and stored.finished_at > (
+                        now - self.work_retention_seconds
                     )
                     if not (failed_start or cancelled):
                         return
-                else:
-                    if not all(rollout_ended(item) for item in items):
-                        return
-                    if stored.result is not None:
-                        scores = stored.result.scores
-                        if len(items) != len(scores.tasks) * scores.count:
-                            return
-                    elif stored.finished_at <= time.time() - self.work_retention_seconds:
-                        # Within retention the sweeper protects even a partial plan from an early stop.
-                        # After that, missing items might have been deleted rather than never scheduled.
-                        planned = len(stored.request.task_names) * stored.request.rollouts_per_task
-                        if len(items) != planned:
-                            return
-                progress = evaluation_progress(stored, items, time.time())
+                elif not self.complete_ended_items(stored, items, now):
+                    return
+                progress = evaluation_progress(stored, items, now)
                 evaluations.keep_ended_progress(evaluation_id, stored.finished_at, progress, only_if_missing=True)
                 return
             if self.waiting_for_server(scenario, evaluations, evaluation_id):
