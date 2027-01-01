@@ -36,10 +36,11 @@ from reef.storage.sql.coordination.database import (
     SequenceCounter,
     TransactionCoordinationDatabase,
 )
+from reef.storage.sql.coordination.training_stops import SQLTrainingStops
 from reef.storage.sql.coordination.work_queue_claims import SQLWorkClaims
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
-from reef.storage.sql.coordination.work_queue_rows import item_from_row, queue_operation
+from reef.storage.sql.coordination.work_queue_rows import item_from_row, queue_operation, settle_training_stops
 from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import batches
 
@@ -81,6 +82,7 @@ class SQLWorkQueue(SQLWorkClaims):
         super().__init__(lease_seconds=lease_seconds, max_attempts=max_attempts, default_attempts=default_attempts)
         self.database = database
         self.table = database.tables.work_item
+        self.training_stops = SQLTrainingStops(self)
         self.logs: SQLWorkLogs = SQLWorkLogs(database)
         self.maintenance: SQLWorkMaintenance = SQLWorkMaintenance(self)
 
@@ -707,6 +709,7 @@ class SQLWorkQueue(SQLWorkClaims):
                 ]
                 if changes:
                     connection.execute(cancel_item, changes)
+                    settle_training_stops(connection, self.database.tables.training_stop, queue, found, now=moment)
                 cancelled_count += len(changes)
         return cancelled_count
 

@@ -3148,3 +3148,191 @@ def test_invalid_error_types_do_not_release_a_claim_or_partially_cancel_a_batch(
             queue.cancel_items("jobs", ["held", "next"], invalid)
         assert queue.items("jobs") == before
         assert queue.finish("jobs", "held", "w", {}, claim=claim, now=3).state == "finished"
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.sampled_from(("cancel", "give_back", "finish")), min_size=1, max_size=7))
+@example(["give_back", "finish", "cancel"])
+def test_training_stops_keep_only_unconfirmed_dispatches_after_a_job_ends(history):
+    from reef.plugins import training_backend, work_queue
+
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database, lease_seconds=60)
+        stops = queue.training_stops
+        assert isinstance(stops, work_queue.TrainingStops)
+        assert work_queue.TrainingAttempt is training_backend.TrainingAttempt
+        kind = "training_job:external"
+        queue.append(NewWork("jobs", "job", "s", kind, {}))
+        active = []
+        pending = []
+        for action in history:
+            item = queue.take("jobs", "worker", [kind], run_scope="scope")
+            dispatched = stops.record(item)
+            assert dispatched == work_queue.TrainingAttempt(item.id, item.created_sequence, item.attempt_count)
+            active.append(dispatched)
+            if action == "give_back":
+                queue.give_back("jobs", "job", "worker", claim=item)
+            else:
+                if action == "cancel":
+                    queue.cancel("jobs", "job", "cancel")
+                    pending.extend(active)
+                else:
+                    queue.finish("jobs", "job", "worker", {}, claim=item)
+                    pending.extend(active[:-1])
+                active.clear()
+                queue.retry("jobs", "job")
+            assert stops.counts(kind, "scope") == (len(pending), 0)
+        for attempt in pending:
+            assert stops.take(kind, "scope") == attempt
+            stops.acknowledge(kind, "scope", attempt)
+        assert stops.take(kind, "scope") is None
+
+
+@pytest.mark.unit
+def test_training_stop_for_a_refused_checkpoint_is_claim_bound_and_acknowledged_once(open_coordination):
+    queue = open_coordination().queue
+    stops = queue.training_stops
+    kind = "training_job:external"
+    queue.append(NewWork("jobs", "job", "s", kind, {}))
+    first = queue.take("jobs", "worker", [kind], run_scope="scope")
+    previous = stops.record(first)
+    queue.give_back("jobs", "job", "worker", claim=first)
+    current = queue.take("jobs", "worker", [kind], run_scope="scope")
+    attempt = stops.record(current)
+    with pytest.raises(WorkLeaseLostError):
+        stops.request_stop(first)
+    assert not stops.pending(previous) and not stops.pending(attempt)
+    stops.request_stop(current)
+    assert stops.pending(attempt)
+    assert stops.take(kind, "scope") == attempt
+    stops.request_stop(current)
+    assert stops.counts(kind, "scope") == (1, 0)
+    stops.acknowledge(kind, "scope", attempt)
+    assert not stops.pending(attempt)
+    queue.fail("jobs", "job", "worker", "refused", retryable=False, claim=current)
+    # Final failure promotes only the earlier, still-unconfirmed dispatch.
+    assert stops.take(kind, "scope") == previous
+    assert not stops.pending(attempt)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bulk", [False, True])
+def test_training_stop_survives_retention_and_lost_acknowledgement(open_coordination, monkeypatch, bulk):
+    queue = open_coordination().queue
+    kind = "training_job:external"
+    work = NewWork("jobs", "j", "s", kind, {})
+    queue.append(work)
+    item = queue.take("jobs", "w", [kind], run_scope="one")
+    stops = queue.training_stops
+    attempt = stops.record(item)
+    assert stops.record(item) == attempt
+    assert stops.take(kind, "one") is None
+    if bulk:
+        assert queue.cancel_items("jobs", ["j", "j"], "cancel") == 1
+    else:
+        assert queue.cancel("jobs", "j", "cancel").cancelled
+    assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
+    queue.append(work)
+    replacement = queue.take("jobs", "w", [kind], run_scope="one")
+    assert replacement.attempt_count == item.attempt_count
+    with pytest.raises(WorkLeaseLostError):
+        stops.record(item)
+    later = stops.record(replacement)
+    assert later.created_sequence != attempt.created_sequence
+    assert stops.take(kind, "other") is None
+    assert stops.take("other", "one") is None
+    assert stops.take(kind, "one") == attempt
+    assert stops.take(kind, "one") is None
+    stops.acknowledge(kind, "other", attempt)
+    assert stops.counts(kind, "one") == (1, 0)
+    now = queue.current_time()
+    monkeypatch.setattr(queue.database, "current_time", lambda: now + 2)
+    assert stops.take(kind, "one") == attempt
+    assert stops.counts(kind, "one") == (1, 1)
+    queue.cancel("jobs", "j", "cancel")
+    assert stops.take(kind, "one") == later
+    stops.acknowledge(kind, "one", attempt)
+    stops.acknowledge(kind, "one", attempt)
+    assert stops.counts(kind, "one") == (1, 0)
+    stops.acknowledge(kind, "one", later)
+    assert stops.counts(kind, "one") == (0, 0)
+
+
+@pytest.mark.unit
+def test_training_stop_follows_dispatch_and_final_failure_only(open_coordination):
+    queue = open_coordination(max_attempts={"jobs": 2}).queue
+    stops = queue.training_stops
+    kind = "training_job:external"
+    queue.append(NewWork("jobs", "j", "s", kind, {}))
+    item = queue.take("jobs", "w", [kind], run_scope="one")
+    queue.cancel("jobs", "j", "cancel")
+    with pytest.raises(WorkLeaseLostError):
+        stops.record(item)
+    assert stops.counts(kind, "one") == (0, 0)
+    queue.append(NewWork("jobs", "running", "s", kind, {}))
+    first = queue.take("jobs", "w", [kind], run_scope="one")
+    attempt = stops.record(first)
+    assert queue.maintenance.requeue_expired(now=first.lease_expires_at + 1)[0].state == "queued"
+    second = queue.take("jobs", "w", [kind], run_scope="one")
+    with pytest.raises(WorkLeaseLostError):
+        stops.record(first)
+    later = stops.record(second)
+    assert stops.take(kind, "one") is None
+    assert queue.maintenance.requeue_expired(now=second.lease_expires_at + 1)[0].final
+    assert stops.counts(kind, "one") == (2, 0)
+    queue.retry("jobs", "running")
+    third = queue.take("jobs", "w", [kind], run_scope="one")
+    stops.record(third)
+    queue.finish("jobs", "running", "w", {}, claim=third)
+    assert stops.counts(kind, "one") == (2, 0)
+    assert later.attempt_count > attempt.attempt_count
+
+
+@pytest.mark.unit
+def test_training_stop_after_same_scope_success_preserves_pending_delivery(open_coordination, monkeypatch):
+    queue = open_coordination().queue
+    stops = queue.training_stops
+    kind = "training_job:external"
+    work = NewWork("jobs", "job", "s", kind, {})
+    queue.append(work)
+    retained = stops.record(queue.take("jobs", "old", [kind], run_scope="scope"))
+    queue.cancel("jobs", "job", "cancel")
+    assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
+
+    queue.append(work)
+    first = queue.take("jobs", "a", [kind], run_scope="scope")
+    previous = stops.record(first)
+    assert previous.created_sequence != retained.created_sequence
+    assert queue.maintenance.requeue_expired(now=first.lease_expires_at + 1)[0].state == "queued"
+    current = queue.take("jobs", "b", [kind], run_scope="scope")
+    winner = stops.record(current)
+    assert not stops.pending(previous)
+    now = queue.current_time()
+    monkeypatch.setattr(queue.database, "current_time", lambda: now)
+    assert stops.take(kind, "scope") == retained
+    assert stops.take(kind, "scope") is None
+
+    queue.finish("jobs", "job", "b", {}, claim=current, now=now)
+    assert stops.pending(retained) and not stops.pending(winner)
+    assert stops.take(kind, "scope") == previous
+    stops.acknowledge(kind, "scope", previous)
+    assert stops.take(kind, "scope") is None
+    now += 2
+    assert stops.take(kind, "scope") == retained
+    stops.acknowledge(kind, "scope", retained)
+    assert stops.counts(kind, "scope") == (0, 0)
+
+
+@pytest.mark.unit
+def test_training_stop_on_disjoint_scope_takeover(open_coordination):
+    queue = open_coordination().queue
+    kind = "training_job:external"
+    stops = queue.training_stops
+    queue.append(NewWork("jobs", "j", "s", kind, {}))
+    attempt = stops.record(queue.take("jobs", "w", [kind], run_scope="one"))
+    queue.give_back("jobs", "j", "w")
+    assert stops.take(kind, "one") is None
+    stops.record(queue.take("jobs", "w", [kind], run_scope="two"))
+    assert stops.take(kind, "one") == attempt
+    assert stops.take(kind, "two") is None

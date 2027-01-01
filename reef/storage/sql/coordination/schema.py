@@ -3,6 +3,7 @@
 The services of a deployment hand work to each other through these tables:
 
 - ``served_model``, ``serving_request`` and ``scheduled_stop`` track routes, in-flight calls and retirement;
+- ``training_stop`` holds recoverable dispatches and pending stops through job retention;
 - ``control_lease`` holds the control lease (``reef.storage.coordination.control_lease``);
 - ``work_item`` holds the work queues (``reef.storage.coordination.work_queue``). In PostgreSQL the view
   ``reef_queue_backlog_v1`` counts their open items (``backlog_view_query``);
@@ -54,6 +55,7 @@ class CoordinationTables:
     serving_config: Table
     traffic_weights: Table
     scheduled_stop: Table
+    training_stop: Table
     control_lease: Table
     work_item: Table
     trajectory_publication: Table
@@ -177,6 +179,19 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("model_name", Text, nullable=False),
         Column("stop_after", Float, nullable=False),
         PrimaryKeyConstraint("artifact_id", "url", "model_name"),
+    )
+    training_stop = Table(
+        "training_stop",
+        metadata,
+        Column("job_id", Text, nullable=False),
+        Column("created_sequence", BigInteger, nullable=False),
+        Column("attempt", Integer, nullable=False),
+        Column("kind", Text, nullable=False),
+        Column("scope", Text, nullable=False),
+        Column("due_at", Float),
+        Column("deliveries", Integer, nullable=False),
+        PrimaryKeyConstraint("job_id", "created_sequence", "attempt"),
+        Index("training_stop_by_due", "kind", "scope", "due_at"),
     )
     control_lease = Table(
         "control_lease",
@@ -310,6 +325,7 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         serving_config,
         traffic_weights,
         scheduled_stop,
+        training_stop,
         control_lease,
         work_item,
         trajectory_publication,

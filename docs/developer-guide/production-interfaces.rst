@@ -803,6 +803,38 @@ process: the subclass names only its factory.
        a job's parameters name every value that trains it, and leaves them out of the job's ID. The default
        declares none
 
+For work that survives a worker restart, subclass ``RecoverableTrainingComponent``. Give every
+worker that can recover the same attempts a stable, non-secret ``run_scope``. Upgrade control,
+Data and all workers sharing a coordination database before enabling the component. The database
+adds a ``training_stop`` table. Existing local components need no change. A worker without access
+to the coordination store cannot enable this protocol.
+
+The jobs worker records a ``TrainingAttempt`` before calling ``submit_attempt(job, attempt)``.
+Use its job ID, creation sequence and attempt number together in the backend's namespace.
+A handoff within one scope leaves the run available for adoption. On success Reef clears
+only the completed attempt's dispatch and requests stops for its predecessors. This releases
+any run the successor left behind when it started fresh. If the successor adopts the run,
+transfer ownership atomically so a predecessor's stop cannot reach the successor. Fence late
+submissions and continue reporting status by job ID.
+
+Cancellation ends the queue item immediately. It also makes the possible dispatches due for
+``stop_attempt(attempt)``, even after queue retention. This call can race submission and repeat
+after success. Block any delayed submission, stop the attempt and release its resources before
+returning ``True``. Return ``False`` on uncertainty. Use a bounded backend timeout. Failures retry
+after one second, doubling to a minute.
+
+On a checkpoint refusal during training, the jobs worker requests a durable stop and logs
+the start of a five-second wait. If the stop worker confirms termination in time, the jobs
+worker collects the attempt's records. Keep them available to ``job_records`` after releasing
+resources. Otherwise the job fails with the refusal and a message that records were skipped,
+freeing the training slot. Stop delivery continues independently until confirmed, including
+after worker replacement. Late confirmation does not add records to the failed job.
+
+The health counters ``training_stops_pending`` and ``training_stops_repeated`` exclude running
+jobs whose stop has yet to be requested. To retire a backend scope, first stop submitting new
+work to it. Finish or cancel every outstanding job while a compatible worker is still running.
+Then wait for ``training_stops_pending`` to reach zero before stopping the last compatible worker.
+
 The arguments and results:
 
 .. list-table::
