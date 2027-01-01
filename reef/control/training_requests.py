@@ -25,9 +25,12 @@ from reef.core.training_request import TrainingRequest
 from reef.core.work.queue import WorkItem
 from reef.core.work.training import JOBS_QUEUE
 from reef.core.work.training_requests import (
+    DATA_PROGRESS_KEY,
     REQUEST_CANCELLED_ERROR,
     REQUEST_FAILURE_KEY,
     TRAINING_REQUESTS_QUEUE,
+    DataProgress,
+    DataProgressSink,
     RequestConsumed,
     request_failure,
     request_of,
@@ -58,14 +61,15 @@ class TrainingRequestQueue:
 
 
 @dataclass(frozen=True)
-class ScenarioTrainingRequests:
+class ScenarioTrainingRequests(DataProgressSink):
     """The training requests of one scenario, as items of the training request queue.
 
     Values: ``queue`` is the work queue store; ``scenario`` a non-empty scenario name; ``worker_id`` the worker that
     takes an item to finish it. The items are those of ``TRAINING_REQUESTS_QUEUE`` with this scenario, as the module
     docstring defines them.
     Purpose: the dispatcher files requests (``file``) and cancels them (``cancel``); a scenario gives the queued ones
-    to its trainers and finishes those that a commit consumed (``give``); the request page reads one (``get``).
+    to its trainers and finishes those that a commit consumed (``give``); the request page reads one (``get``). A
+    trainer reports to it how far it wrote the data of a request's job (``report_data``).
     """
 
     queue: WorkQueue
@@ -107,6 +111,10 @@ class ScenarioTrainingRequests:
         """Store that the step of the request ``request_id`` failed with ``error``, so that a reload or a restart
         still consumes the request with a skip row."""
         self.queue.write_metadata(TRAINING_REQUESTS_QUEUE, request_id, REQUEST_FAILURE_KEY, error)
+
+    def report_data(self, request_id: str, progress: DataProgress) -> None:
+        """Store how far the write of the data of the request's job is, for the request listing."""
+        self.queue.write_metadata(TRAINING_REQUESTS_QUEUE, request_id, DATA_PROGRESS_KEY, progress.to_json())
 
     def cancel(self, request_id: str) -> WorkItem | None:
         """Cancel the request ``request_id``: a queued request fails with ``REQUEST_CANCELLED_ERROR``

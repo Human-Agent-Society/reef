@@ -345,12 +345,16 @@ class Scenario:
         if request.train_from is None or failure is not None:
             # The job listing names the artifact of the training start, which the commit history holds.
             return trainer.jobs.submit_job(
-                request, train_from_artifact_id=self.artifact_status()[component]["training_start"]
+                request,
+                train_from_artifact_id=self.artifact_status()[component]["training_start"],
+                progress_sink=self.training_requests,
             )
         artifact_id = request.train_from
         _, snapshot = self.commit_artifacts.resolve_artifact(artifact_id, component)
         start = training_start(component_trainer, snapshot, single=self.commit_artifacts.binding.components.single)
-        return trainer.jobs.submit_job(request, start=start, train_from_artifact_id=artifact_id)
+        return trainer.jobs.submit_job(
+            request, start=start, train_from_artifact_id=artifact_id, progress_sink=self.training_requests
+        )
 
     def fail_pending_request(self, error: str, component: str | None = None) -> bool:
         """Store that ``component``'s reserved request failed with ``error``, so that its next step is a skip row,

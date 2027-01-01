@@ -321,6 +321,7 @@ Train once on what the person asked for; the item ID is the request ID, and the 
 Metadata keys:
 
 - ``failure``: A string: what the failed step of the request said, or REQUEST_CANCELLED_ERROR when a client cancelled it. Control writes it; the trainers then consume the request with a skip row and no job, and a job of the request that control submits later is cancelled.
+- ``data_progress``: A ``DataProgress`` object: how far control wrote the data of the request's job. Control writes it when the write starts, at most every ten seconds while it runs, and when the last sample is written. A write that starts again starts at 0.
 
 ``jobs``
 ~~~~~~~~
@@ -409,9 +410,13 @@ Ask the named training component whether it can train a job or read an artifact,
 .. container:: config
 
    ``check`` : string
-       ``"job"``, ``"artifact"`` or ``"archive"``.
+       ``"draft"``, ``"job"``, ``"artifact"`` or ``"archive"``.
    ``job_id`` : string
-       only when ``check`` is ``"job"``; see ``JobCheckPayload``.
+       only when ``check`` is ``"draft"`` or ``"job"``; see ``DraftCheckPayload`` and ``JobCheckPayload``.
+   ``parameters`` : object
+       only when ``check`` is ``"draft"``; see ``DraftCheckPayload``.
+   ``sample_kind`` : string
+       only when ``check`` is ``"draft"``; see ``DraftCheckPayload``.
    ``job`` : object, a ``JobPayload``
        only when ``check`` is ``"job"``; see ``JobCheckPayload``.
    ``names`` : object
@@ -423,6 +428,8 @@ Ask the named training component whether it can train a job or read an artifact,
 
    ``refusal`` : string or null
        the message of the ``ValueError`` with which the component refused; null when it accepted. An archive always answers null. Missing reads as null.
+   ``modalities`` : list of string
+       what the job of an accepted draft can train on (``reef.protocol.training.modalities``), sorted; absent for every other answer.
 
 Metadata keys:
 

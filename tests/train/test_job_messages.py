@@ -14,6 +14,7 @@ from reef.core.work.jobs import (
     ArtifactCheckPayload,
     CheckPayload,
     CheckResult,
+    DraftCheckPayload,
     JobCheckPayload,
     JobPayload,
     JobRequestSummary,
@@ -85,9 +86,14 @@ OLD_AND_NEW: list[tuple[dict, Message]] = [
         {"check": "job", "job_id": "j1", "job": old_job_payload(JOB)},
         CheckPayload(JobCheckPayload.of(JOB)),
     ),
+    (
+        {"check": "draft", "job_id": "j1", "parameters": {"lr": 1e-5}, "sample_kind": "trajectory"},
+        CheckPayload(DraftCheckPayload("j1", {"lr": 1e-5}, "trajectory")),
+    ),
     ({"check": "artifact", "names": {"path": "known"}}, CheckPayload(ArtifactCheckPayload({"path": "known"}))),
     ({"check": "archive"}, CheckPayload(ArchiveCheckPayload())),
     ({"refusal": None}, CheckResult(None)),
+    ({"refusal": None, "modalities": ["image", "text"]}, CheckResult(None, ("image", "text"))),
     ({"refusal": "this component cannot train the job"}, CheckResult("this component cannot train the job")),
 ]
 
@@ -133,7 +139,7 @@ def test_items_stored_before_read_with_the_defaults_of_their_readers() -> None:
         (JobPayload, old_job_payload(JOB) | {"request": {"text": "t"}}, "id must be a non-empty string"),
         (StoredCheckpoint, {"step": 1, "path": "/p", "metrics": {}, "changed_parts": []}, "a checkpoint's content"),
         (JobResult, {"state": "failed", "metrics": {}}, 'state must be "finished"'),
-        (CheckPayload, {"check": "weights"}, "a training check is of a job, of an artifact or an archive"),
+        (CheckPayload, {"check": "weights"}, "a training check is of a draft, of a job, of an artifact or an archive"),
         (CheckPayload, {"check": "artifact", "names": "known"}, "names must be a JSON object"),
         (CheckPayload, {"check": "job", "job": old_job_payload(JOB)}, "job_id must be a non-empty string"),
     ],

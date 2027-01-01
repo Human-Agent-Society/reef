@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 from aiohttp import web
-from tests.support.component_trainers import checked_commit, stop_workers, wait_for_job_check
+from tests.support.component_trainers import accept_drafts, checked_commit, stop_workers, wait_for_job_check
 from tests.support.harbor_tasks import task_for
 from tests.support.polling import became_true
 from tests.support.request_training import (
@@ -395,9 +395,12 @@ def test_a_job_queued_after_the_delete_does_not_run_when_the_cycle_stops_before_
 
 
 @pytest.mark.unit
-def test_a_job_that_waits_for_its_check_holds_nothing_of_the_scenario(tmp_path: Path, deployment: Deployment) -> None:
+def test_a_job_that_waits_for_its_check_holds_nothing_of_the_scenario(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """No training service answers. The job's data is not reserved between two polls, so the scenario's other
     operations run, and nothing is consumed. Once the check is answered, the next poll submits the job."""
+    accept_drafts(monkeypatch)
     training = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
     scenario = loaded(dispatcher)
@@ -479,6 +482,7 @@ def test_a_pass_without_news_does_not_read_the_commit_history(
 def test_a_pass_that_fails_changes_nothing_and_the_next_one_submits_the_job(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
+    accept_drafts(monkeypatch)
     training = HeldJobs(tmp_path / "checkpoints")
     scenario = loaded(deployment.open(training))
     queue_request(scenario, "t1", request_id="r1")
@@ -711,8 +715,8 @@ def test_a_request_fails_when_the_samples_of_its_accepted_job_are_unknown(
     lost = lose_submission_answers(dispatcher, monkeypatch)
     write = RequestJobData.write
 
-    def write_one(self: RequestJobData, asked: TrainingRequest) -> WrittenRequest:
-        return write(self, replace(asked, samples=("t1",), sources=()))
+    def write_one(self: RequestJobData, asked: TrainingRequest, *args: Any, **named: Any) -> WrittenRequest:
+        return write(self, replace(asked, samples=("t1",), sources=()), *args, **named)
 
     checks = deployment.check_worker(dispatcher, training)
     checks.start()
@@ -803,6 +807,7 @@ def run_until_submitted(dispatcher: Dispatcher, workers: LocalTrainingWorkers) -
 def test_a_request_that_gives_no_job_data_fails_once_and_the_next_one_runs(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, case: str, restart: str
 ) -> None:
+    accept_drafts(monkeypatch)
     names, change, message = UNUSABLE[case]
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
@@ -847,6 +852,7 @@ def test_a_sample_that_changes_for_the_time_of_its_read_trains_no_job(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """The sample changes after its check and changes back after its read, so its state before and after is equal."""
+    accept_drafts(monkeypatch)
     names, change, _ = UNUSABLE[case]
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
@@ -883,6 +889,7 @@ def test_an_error_of_a_store_that_ends_does_not_end_a_request(
 ) -> None:
     """The task file store does not answer. Its error can have the type of one for missing files, so the store says
     whether it holds the files."""
+    accept_drafts(monkeypatch)
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
     scenario = loaded(dispatcher)
@@ -909,6 +916,7 @@ def test_an_error_of_a_store_that_ends_does_not_end_a_request(
 def test_an_error_of_a_store_that_lasts_fails_the_request_and_the_next_one_runs(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    accept_drafts(monkeypatch)
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
     scenario = loaded(dispatcher)
@@ -994,6 +1002,7 @@ def test_a_slow_write_blocks_no_status_and_no_request(
 ) -> None:
     """A request can name gigabytes. While control writes them, a client reads the status, and files, checks and
     cancels requests."""
+    accept_drafts(monkeypatch)
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
     scenario = loaded(dispatcher)
@@ -1049,10 +1058,10 @@ def test_a_scenario_that_is_deleted_during_the_write_leaves_no_job(
 
     with ThreadPoolExecutor(1) as threads:
 
-        def delete_meanwhile(self: RequestJobData, request: TrainingRequest) -> WrittenRequest:
+        def delete_meanwhile(self: RequestJobData, request: TrainingRequest, *args, **named) -> WrittenRequest:
             deletes.append(threads.submit(dispatcher.lifecycle.delete_scenario, "math"))
             assert marked.wait(10)
-            return write(self, request)
+            return write(self, request, *args, **named)
 
         monkeypatch.setattr(registry, "archive_registration", archive_and_tell)
         monkeypatch.setattr(RequestJobData, "write", delete_meanwhile)

@@ -57,6 +57,28 @@ class JobCheckPendingError(ReefError):
 
 
 @dataclass(frozen=True)
+class JobDraft:
+    """A job whose data is not written yet, as far as Reef knows it before it reads a sample's content.
+
+    Values: ``job_id`` is the ID that the job will have, and ``scenario`` its scenario, both non-empty.
+    ``parameters`` is the job's parameters, with the component's defaults. ``sample_kind`` is the kind of its samples:
+    a job without samples has no data to wait for, and no draft.
+    Purpose: ``JobLoop`` makes it from a training request, and ``TrainingComponent.check_draft`` reads it.
+    """
+
+    job_id: str
+    scenario: str
+    parameters: Mapping[str, Any]
+    sample_kind: SampleKind
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.job_id, str) or not self.job_id:
+            raise ValueError("JobDraft.job_id must be a non-empty string")
+        if not isinstance(self.scenario, str) or not self.scenario:
+            raise ValueError("JobDraft.scenario must be a non-empty string")
+
+
+@dataclass(frozen=True)
 class SnapshotStart:
     """A job's start that names a snapshot of the job's scenario, for the training service to resolve.
 
@@ -500,6 +522,18 @@ class TrainingComponent(ABC):
         ``TaskSample`` values here.
         """
         return
+
+    def check_draft(self, draft: JobDraft) -> frozenset[str]:
+        """What the job of ``draft`` can train on, a subset of ``facts.modalities`` with ``text``. Raise
+        ``ValueError`` for a draft whose job ``check_job`` would refuse whatever its samples hold.
+
+        Reef calls it before it writes the data of a training request, which can take half an hour, and stops the write
+        at the first sample with another modality. ``check_job`` still checks the whole job, so a draft needs no
+        complete check. The default accepts every draft with ``facts.modalities``. A component whose jobs name a
+        training image checks the image and its parameters here, and returns the modalities of the image. In control,
+        ``JobQueueComponent`` raises ``JobCheckPendingError`` until the training service answered.
+        """
+        return self.facts.modalities
 
     def check_modalities(self, job: TrainingJob) -> None:
         """Raise ``ValueError`` for a job whose data has a modality that the backend does not train on. Reef calls it

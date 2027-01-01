@@ -547,6 +547,43 @@ def test_the_job_of_a_request_lists_the_requests_parameters_and_its_times(tmp_pa
     assert job["experiment"] is None
 
 
+class TextImage(StubTrainingComponent):
+    """A component whose facts allow images, and whose jobs name an image that trains on text alone."""
+
+    def check_draft(self, draft):
+        return frozenset({"text"})
+
+
+def test_a_request_with_an_image_fails_during_its_write_and_lists_how_far_it_came(
+    tmp_path, open_dispatcher, monkeypatch
+):
+    monkeypatch.setattr("reef.control.trainers.request_job_data.REQUEST_BATCH_SAMPLES", 1)
+    component = TextImage(tmp_path / "checkpoints")
+    dispatcher = open_dispatcher(live_objects(component))
+    upload(dispatcher, *(f"text-{index}" for index in range(20)))
+    picture = atif("picture")
+    image = {"type": "image", "source": {"media_type": "image/png", "path": "data:image/png;base64,AAAA"}}
+    picture["steps"] = [{**picture["steps"][0], "message": [image]}, *picture["steps"][1:]]
+    store = dispatcher.storage.sample_store("s", dispatcher.lifecycle.registry.get_or_create("s").store)
+    store.data.create(store.owner, [NewItem("picture", picture, {"kind": "trajectory", "scenarios": {"s": "train"}})])
+    file_request(dispatcher, "with-image", "picture", *(f"text-{index}" for index in range(20)))
+    assert became_true(lambda: committed_skip(dispatcher, "with-image") == "request failed"), job_events(dispatcher)
+    file_request(dispatcher, "text-only", "text-0", "text-1")
+    assert became_true(lambda: (None, "finished") in job_events(dispatcher)), job_events(dispatcher)
+
+    async def listing():
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            return (await (await client.get("/reef/scenarios/s/requests")).json())["requests"]
+
+    failed, trained = asyncio.run(listing())
+    assert failed["state"] == "failed" and "'picture' hold ['image']" in failed["error"]
+    assert failed["data_progress"]["sample_count"] == 21 and failed["data_progress"]["written_samples"] < 21
+    assert trained["state"] == "consumed"
+    assert (trained["data_progress"]["written_samples"], trained["data_progress"]["sample_count"]) == (2, 2)
+    assert trained["data_progress"]["updated_at"] >= trained["created_at"]
+    assert [job.request_id for job in component.submitted] == ["text-only"]
+
+
 def test_each_job_lists_the_artifact_that_it_started_from(tmp_path, open_dispatcher):
     component = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = open_dispatcher(live_objects(component))

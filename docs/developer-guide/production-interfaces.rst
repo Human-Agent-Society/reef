@@ -778,6 +778,13 @@ process: the subclass names only its factory.
      - Yes
      - A trainer starts training from a version (``train-from``)
      - The start that later jobs train from
+   * - ``TrainingComponent.check_draft(draft)``
+     - No
+     - Before Reef writes the data of a training request, which can take half an hour
+     - The modalities that the job can train on. ``draft`` is a ``JobDraft``: ``job_id``, ``scenario``, ``parameters``
+       and ``sample_kind``. Reef stops the write at the first sample with another modality; a raise refuses the job.
+       The default returns ``TrainingBackendFacts.modalities``. A backend whose jobs name a training image checks the
+       image and the parameters here. ``check_job`` still checks the whole job
    * - ``TrainingComponent.check_job(job)``
      - No
      - Before a job enters the queue
@@ -903,7 +910,7 @@ A finished job without checkpoints makes no version.
    * - Raised by
      - Error
      - Meaning
-   * - ``check_job``, ``submit``
+   * - ``check_draft``, ``check_job``, ``submit``
      - ``ValueError``
      - The backend refuses the job, for example its parameters. ``submit`` then records nothing.
    * - ``submit``
@@ -978,7 +985,8 @@ which images can train. ``TrainingJob.data.modalities`` is what the job's data h
 ``TrainingBackendFacts.modalities`` is what the backend's jobs can train on: ``text`` alone by default. With ``image``,
 control accepts trajectory items with images. Reef refuses a job with another modality before the backend gets it. A
 backend whose jobs name a training image refuses, in ``check_job``, a job with a modality that its image does not
-state.
+state, and returns the modalities of the image from ``check_draft``, so that Reef stops before it writes the whole
+data.
 
 ``reef.plugins.training_backend`` reads the format without a data store:
 

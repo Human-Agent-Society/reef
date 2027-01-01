@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
+from functools import partial
 from threading import Lock
 from typing import Any
 
@@ -12,6 +13,7 @@ from reef.control.trainers.job_loop import JobCommit, JobLoop, JobLoopState
 from reef.control.trainers.request_job_data import RequestJobData
 from reef.control.trainers.trainer_types import PendingTrainingResult
 from reef.core.training_request import TrainingRequest
+from reef.core.work.training_requests import DataProgressSink
 from reef.observability.operations import OperationMetrics
 from reef.storage.scenario.records import RecordStore
 from reef.train.component import JobCheckPendingError
@@ -127,7 +129,12 @@ class TrainerJobs:
             return request
 
     def submit_job(
-        self, request: TrainingRequest, *, start: str | None = None, train_from_artifact_id: str | None = None
+        self,
+        request: TrainingRequest,
+        *,
+        start: str | None = None,
+        train_from_artifact_id: str | None = None,
+        progress_sink: DataProgressSink | None = None,
     ) -> TrainingCommit | None:
         """Write the data of ``request``, which ``reserve_job`` gave, submit its job, and return its commit. Return
         None while the training component waits for the check of the job (``JobCheckPendingError``): nothing is
@@ -137,7 +144,8 @@ class TrainerJobs:
 
         The job of a request that names ``train_from`` starts from ``start``, what ``import_start`` gave for that
         artifact. Any other job gives no ``start`` and continues the training start; ``train_from_artifact_id`` is
-        then the artifact of the training start, which the job records for the job listing. A failed request
+        then the artifact of the training start, which the job records for the job listing. ``progress_sink`` gets how
+        far the write of the data is. A failed request
         (``request_failure``) submits no job: its commit consumes the request alone. After any error the request stays
         reserved, and the worker decides about it (``LocalTrainingWorkers.settle_submission_error``).
         """
@@ -153,7 +161,11 @@ class TrainerJobs:
                 submitted: JobCommit | None = JobCommit(skipped, frozenset({request.id}))
             else:
                 submitted = self.submit_to_job_loop(
-                    observed_state, request, start=start, train_from_artifact_id=train_from_artifact_id
+                    observed_state,
+                    request,
+                    start=start,
+                    train_from_artifact_id=train_from_artifact_id,
+                    progress_sink=progress_sink,
                 )
         if submitted is None:
             return None
@@ -171,6 +183,7 @@ class TrainerJobs:
         *,
         start: str | None,
         train_from_artifact_id: str | None,
+        progress_sink: DataProgressSink | None,
     ) -> JobCommit | None:
         """Submit the job of the reserved ``request`` through the job loop, from the trainer state ``observed_state``,
         and return the job loop's commit. The caller does not hold the lock.
@@ -185,7 +198,7 @@ class TrainerJobs:
                 JobLoopState.from_dict(observed_state),
                 request,
                 job_data.job_parameters(request),
-                job_data.write,
+                partial(job_data.write, sink=progress_sink),
                 start=start,
                 train_from=None if start is None else request.train_from,
                 train_from_artifact_id=train_from_artifact_id,

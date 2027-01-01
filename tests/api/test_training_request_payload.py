@@ -142,6 +142,7 @@ def test_queue_restores_the_envelope_id_and_lists_counts_without_private_sample_
         "created_at": "1970-01-01T00:00:00+00:00",
         "state": "queued",
         "error": None,
+        "data_progress": None,
     }
 
 

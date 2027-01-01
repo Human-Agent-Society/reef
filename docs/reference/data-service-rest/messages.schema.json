@@ -1036,6 +1036,35 @@
       "additionalProperties": false,
       "x-source": "reef/core/work/jobs.py"
     },
+    "DraftCheckPayload": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "const": "draft"
+        },
+        "job_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parameters": {
+          "$ref": "#/$defs/JsonObject"
+        },
+        "sample_kind": {
+          "enum": [
+            "trajectory",
+            "task"
+          ]
+        }
+      },
+      "required": [
+        "check",
+        "job_id",
+        "parameters",
+        "sample_kind"
+      ],
+      "additionalProperties": false,
+      "description": "Control asks it before it writes the data of a job. The check of the whole job follows."
+    },
     "JobCheckPayload": {
       "type": "object",
       "properties": {
@@ -1089,6 +1118,9 @@
     "CheckPayload": {
       "oneOf": [
         {
+          "$ref": "#/$defs/DraftCheckPayload"
+        },
+        {
           "$ref": "#/$defs/JobCheckPayload"
         },
         {
@@ -1112,13 +1144,22 @@
               "type": "null"
             }
           ]
+        },
+        "modalities": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "image",
+              "text"
+            ]
+          }
         }
       },
       "required": [
         "refusal"
       ],
       "additionalProperties": false,
-      "description": "A nonnull refusal is a successful check with a negative domain answer; it is not a retryable transport failure. Archive answers null.",
+      "description": "A nonnull refusal is a successful check with a negative domain answer; it is not a retryable transport failure. Archive answers null. Only an accepted draft has modalities, what its job can train on.",
       "x-source": "reef/core/work/jobs.py"
     },
     "PolicyModel": {

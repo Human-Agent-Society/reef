@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import logging
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import batched
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from reef.control.trainers.trainer_requests import TrainerRequests
 from reef.core.errors import InternalError, ReefError
 from reef.core.training_request import TrainingRequest, request_parameter
+from reef.core.work.training_requests import DataProgress, DataProgressSink
 from reef.protocol.samples import Sample, SampleKind, TrajectorySample
+from reef.protocol.training.modalities import MODALITIES
 from reef.storage.data.item_kinds import task_partition
 from reef.storage.data.items import SetMembers
 from reef.storage.data.job_data import JobDataRef, SampleBatches, job_task_files
@@ -18,10 +24,18 @@ from reef.storage.data.job_directories import JobDirectories
 from reef.storage.data.tasks import TaskStoreError
 from reef.storage.scenario.samples import ListedSample, StoredSample, TrainerSamples
 
+logger = logging.getLogger(__name__)
+
 #: The most samples of a request that control reads and writes at once.
 REQUEST_BATCH_SAMPLES = 128
 #: The most sample IDs that a message names.
 NAMED_SAMPLES = 5
+#: The shortest time between two reports of how far the write of one job's data is, apart from its first and its last.
+PROGRESS_SECONDS = 10.0
+
+#: Checks the job of a request before its data is written, by the kind of its samples, and returns the modalities that
+#: the job trains on (``JobLoop.submit``).
+DraftCheck = Callable[[SampleKind], frozenset[str]]
 
 
 class RequestDataError(ReefError, ValueError):
@@ -40,6 +54,41 @@ def named(sample_ids: Sequence[str]) -> str:
     first = ", ".join(repr(name) for name in sample_ids[:NAMED_SAMPLES])
     others = len(sample_ids) - NAMED_SAMPLES
     return first if others <= 0 else f"{first} and {others} more"
+
+
+class DataWriteProgress:
+    """Counts the samples that the write of one request's job data wrote, and reports them.
+
+    Values: ``request_id`` names the request, ``sample_count`` is the number of its distinct samples, a positive int,
+    and ``sink`` takes each ``DataProgress``. ``written`` is the number of samples written.
+
+    ``start`` reports 0. ``add(count)`` reports the new count when the last report is at least ``PROGRESS_SECONDS``
+    old, or when it is the last one. A report that the store refuses or does not answer is logged and changes nothing else: the data matters, and the
+    progress only informs.
+    Purpose: ``RequestJobData.write`` makes it, and ``RequestBatches.batch_written`` calls it.
+    """
+
+    def __init__(self, request_id: str, sample_count: int, sink: DataProgressSink) -> None:
+        self.request_id = request_id
+        self.sample_count = sample_count
+        self.sink = sink
+        self.written = 0
+        self.reported_at = 0.0
+
+    def start(self) -> None:
+        self.send()
+
+    def add(self, count: int) -> None:
+        self.written += count
+        if self.written == self.sample_count or time.monotonic() - self.reported_at >= PROGRESS_SECONDS:
+            self.send()
+
+    def send(self) -> None:
+        try:
+            self.sink.report_data(self.request_id, DataProgress(self.written, self.sample_count, time.time()))
+        except (ReefError, OSError, SQLAlchemyError):
+            logger.warning("could not report the data progress of request %s", self.request_id, exc_info=True)
+        self.reported_at = time.monotonic()
 
 
 @dataclass(frozen=True)
@@ -64,6 +113,8 @@ class RequestBatches(SampleBatches):
     into tuples of at most ``REQUEST_BATCH_SAMPLES``. ``repeats`` maps the ID of a sample that the job trains more than
     once to the number of times (``TrainingRequest.repeated_samples``). A trajectory without a group of its own trains
     in the group that the store holds for it. A read refuses a sample that is no longer as it was checked.
+    ``modalities`` is what the job trains on: a batch with a sample of another modality raises ``RequestDataError``,
+    which stops the write. ``progress`` counts the written samples, or is None.
 
     Purpose: ``RequestJobData`` makes it, and the data store writes the job data directory from it
     (``JobDirectories.write_batches``), several batches at once.
@@ -72,6 +123,8 @@ class RequestBatches(SampleBatches):
     samples: TrainerSamples
     batches: tuple[tuple[ListedSample, ...], ...]
     repeats: Mapping[str, int]
+    modalities: frozenset[str] = MODALITIES
+    progress: DataWriteProgress | None = None
 
     @classmethod
     def of(cls, samples: TrainerSamples, listed: Sequence[ListedSample], repeats: Mapping[str, int]) -> RequestBatches:
@@ -117,6 +170,23 @@ class RequestBatches(SampleBatches):
 
     def read_repeats(self, index: int) -> tuple[int, ...]:
         return tuple(self.repeats.get(entry.sample_id, 1) for entry in self.batches[index])
+
+    def check_modalities(self, index: int, modalities: Sequence[frozenset[str]]) -> None:
+        refused = {
+            entry.sample_id: held - self.modalities
+            for entry, held in zip(self.batches[index], modalities, strict=True)
+            if not held <= self.modalities
+        }
+        if refused:
+            raise RequestDataError(
+                f"the trajectories {named(list(refused))} hold {sorted(frozenset().union(*refused.values()))}, and the "
+                f"job trains on {sorted(self.modalities)}. Reef stopped at the first ones that it found, so others can "
+                "hold them too. Send a request without such trajectories, or with a training image that trains on them"
+            )
+
+    def batch_written(self, index: int) -> None:
+        if self.progress is not None:
+            self.progress.add(len(self.batches[index]))
 
 
 @dataclass(frozen=True)
@@ -244,8 +314,14 @@ class RequestJobData:
             return {**request.parameters, "request": request_parameter(request)}
         return dict(request.parameters)
 
-    def write(self, request: TrainingRequest) -> WrittenRequest:
+    def write(
+        self, request: TrainingRequest, check: DraftCheck | None = None, *, sink: DataProgressSink | None = None
+    ) -> WrittenRequest:
         """List and check the samples of ``request``, and write its job data directory.
+
+        Before the write of samples, ``check`` checks the job with their kind, and its errors propagate. The write
+        stops at the first batch with a modality that ``check`` did not return. ``sink`` gets how far the write is
+        (``DataWriteProgress``). None checks or reports nothing.
 
         The store reads ``JOB_DATA_WRITERS`` batches of ``REQUEST_BATCH_SAMPLES`` samples at once and writes each before
         it reads another, so the call holds that many batches of sample content. A sample that trains more than once is
@@ -253,8 +329,8 @@ class RequestJobData:
         ``written``, by their identities: the rows of that directory are then the rows of this check. A job that waits
         for its training component is submitted again every two seconds, and each call then costs the listing alone.
 
-        Raise ``RequestDataError`` when the content of the request gives no data: as ``listed_samples`` and
-        ``RequestBatches.of`` do, for a sample that the data store refuses to encode (``ValueError``), and for a task
+        Raise ``RequestDataError`` when the content of the request gives no data: as ``listed_samples``,
+        ``RequestBatches.of`` and ``RequestBatches.check_modalities`` do, for a sample that the data store refuses to encode (``ValueError``), and for a task
         whose files the task file store does not hold. Raise ``InternalError`` when a sample changed after its check
         (``RequestBatches.read_batch``), so the job trains only what was checked. An error of a store propagates.
         """
@@ -264,6 +340,12 @@ class RequestJobData:
         if written is not None and (written.request, written.identities) == (request, identities):
             return written
         batches = RequestBatches.of(self.samples, listed, request.repeated_samples)
+        if check is not None and listed:
+            batches = replace(batches, modalities=check(listed[0].kind))
+        if sink is not None and listed:
+            progress = DataWriteProgress(request.id, len(listed), sink)
+            progress.start()
+            batches = replace(batches, progress=progress)
         try:
             directory = self.job_directories.write_batches(self.data_id(request), batches)
             self.copy_task_files(directory)
@@ -276,6 +358,8 @@ class RequestJobData:
                 f"the task file store holds no files of the tasks {named(missing)}; upload these tasks again and send "
                 "a new request"
             ) from None
+        except RequestDataError:
+            raise
         except ValueError as exc:
             raise RequestDataError(f"the samples of the request give no job data: {exc}") from exc
         self.written = WrittenRequest(request, tuple(entry.sample_id for entry in listed), identities, directory)
@@ -311,7 +395,10 @@ class RequestJobData:
 
 
 __all__ = [
+    "PROGRESS_SECONDS",
     "REQUEST_BATCH_SAMPLES",
+    "DataWriteProgress",
+    "DraftCheck",
     "RequestBatches",
     "RequestDataError",
     "RequestInputs",
