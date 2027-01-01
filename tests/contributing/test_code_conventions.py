@@ -886,3 +886,29 @@ ignore = print
     assert sorted(f.line for f in policy.inspect_source(source, "reef/example.py")) == (
         [6, 11] if condition else [11] if local else []
     )
+
+
+@pytest.mark.unit
+@given(
+    shadow=st.sampled_from(["pass", "if flag: ignore = print", "ignore = print", "ignore = print; del ignore"]),
+    cleanup=st.booleans(),
+)
+def test_a_class_can_fall_back_to_a_restored_global_on_any_unshadowed_path(policy, shadow, cleanup):
+    action = "try: disable()\n    finally: enable()" if cleanup else "disable()\n    enable()"
+    source = f'''from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+def enable():
+    global ignore
+    from contextlib import suppress as ignore
+class Holder:
+    """A holder."""
+    {shadow}
+    {action}
+    ignore(Exception)
+ignore(Exception)
+'''
+    assert sorted(f.line for f in policy.inspect_source(source, "reef/example.py")) == (
+        [14] if shadow == "ignore = print" else [13, 14]
+    )

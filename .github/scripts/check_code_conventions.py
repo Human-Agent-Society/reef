@@ -304,15 +304,15 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
         names.update(f"@outer:{key}" for key in outer)
         for key in previous ^ outer:
             name = key.partition("@")[0].partition(".")[0]
-            if f"@local:{name}" not in names:
-                if key in outer:
+            if key in outer:
+                if f"@fallback:{name}" in names:
                     names.add(key)
-                else:
-                    names.discard(key)
+            elif f"@local:{key}" not in names:
+                names.discard(key)
 
     def bind(names: set[str], name: str, *, module: bool = False) -> None:
         if class_parents and not module:
-            names.add(f"@local:{name}")
+            names.difference_update((f"@fallback:{name}", f"@local:{name}", f"@local:{name}.suppress"))
         names.difference_update((name, f"{name}.suppress"))
         names.difference_update(functions.get(name, {}))
         # Keep a possible untracked callee across joins, independently of known definitions.
@@ -324,10 +324,18 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
         if binding is None:
             return
         names.add(binding)
+        if depth:
+            names.add(f"@local:{binding}")
         for owner, temporary, restored in cleanup_scopes:
             if depth == owner:
                 temporary.discard(binding)
                 restored.add(binding)
+            elif depth == 0:
+                # A module write in class cleanup restores both the outer version and
+                # its visible fallback. The exit intersection excludes shadowed names.
+                versions = {binding, f"@outer:{binding}"}
+                temporary.difference_update(versions)
+                restored.update(versions)
 
     def alternatives(
         paths: Iterable[Iterable[ast.AST]], names: set[str], local_imports: set[str] | None
@@ -516,6 +524,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 # Methods close over the enclosing function or module, outside this class namespace.
                 outer = enclosing(names)
                 body = outer | {f"@outer:{key}" for key in outer}
+                # An unbound entry can still fall back to globals after a conditional shadow.
+                body.update(f"@fallback:{part.id}" for part in ast.walk(node) if isinstance(part, ast.Name))
                 class_parents.append(outer)
                 yield from scan(node.body, body, None)
                 updated = enclosing(body)
@@ -601,6 +611,11 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
             else:
                 if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
                     bind(names, node.id)
+                    if class_parents and isinstance(node.ctx, ast.Del):
+                        names.add(f"@fallback:{node.id}")
+                        names.discard(f"{node.id}@other")
+                        outer = enclosing(names)
+                        names.update(outer.intersection({node.id, f"{node.id}.suppress", *functions.get(node.id, {})}))
                 elif isinstance(node, ast.Call):
                     if any(broad_argument(argument) for argument in node.args) and ast.unparse(node.func) in names:
                         yield node
