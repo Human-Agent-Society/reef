@@ -806,7 +806,7 @@ class CheckpointStorage:
             )
 
     def finish_publication(
-        self, job_id: str, rollout_id: int, step: int, *, publish: Callable[[], None] | None
+        self, job_id: str, rollout_id: int, step: int, *, publish: Callable[[Mapping[str, Any]], None] | None
     ) -> None:
         """Resolve one pending pin. Only an explicit abandonment passes no publisher.
 
@@ -839,7 +839,7 @@ class CheckpointStorage:
                         f"checkpoint publication in progress for rollout {rollout_id}"
                     ) from exc
             if publish is not None:
-                publish()
+                publish(record)
             with self.hold_lock():
                 if self.completed_record(job_id, rollout_id) != record:
                     raise CheckpointStorageError("checkpoint changed during publication")
