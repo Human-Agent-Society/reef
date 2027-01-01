@@ -5,14 +5,18 @@ from __future__ import annotations
 import threading
 from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations
 from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
-from reef.core.errors import CommitPendingError
+from reef.core.errors import CommitPendingError, ServiceUnavailableError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, RETRY_WAIT_METADATA, rollout_item_id
@@ -422,3 +426,158 @@ def test_startup_reconciliation_retries_a_failed_scenario_list(dispatcher_stack,
         assert results.thread.is_alive()
     finally:
         results.close()
+
+
+@pytest.mark.integration
+@settings(max_examples=8, deadline=None)
+@given(extra_waits=st.integers(0, 3), reopen=st.booleans())
+def test_exhausted_activation_rechecks_the_durable_marker_once_per_deadline(extra_waits, reopen):
+    with (
+        TemporaryDirectory() as folder,
+        dispatcher_for(Path(folder), live=served_weights_live(StubInferenceRuntime())) as dispatcher,
+    ):
+        dispatcher.lifecycle.create_scenario("s")
+        results = assemble_evaluations(dispatcher).results
+        activations = results.activations
+        request = _request("candidate")
+        with dispatcher.lifecycle.access.locked("s") as current:
+            current.set_activation_rule(EvaluatedActivation(0.5))
+            evaluations = current.store.evaluations
+            evaluations.create(evaluation_id="e", owner="u", request=request, created_at=1.0)
+            assert results.end(current, "e", request, _result())
+
+        calls = []
+
+        def busy(_scenario, artifact_id, _component):
+            calls.append(artifact_id)
+            if len(calls) <= ACTIVATION_ATTEMPTS + extra_waits:
+                raise CommitPendingError("commit still pending")
+
+        with patch.object(dispatcher.serving, "activate", side_effect=busy):
+            activations.activate("s", request)
+            for _ in range(ACTIVATION_ATTEMPTS - 1):
+                key, retry = activations.due_activations.popitem()
+                activations.activate_due(key, retry)
+            assert len(calls) == ACTIVATION_ATTEMPTS
+            for attempt in range(extra_waits + 1):
+                assert not activations.due_activations
+                assert set(activations.reconcile_at) == {"s"}
+                activations.reconcile_due(results.stopped)
+                assert len(calls) == ACTIVATION_ATTEMPTS + attempt
+                if reopen and attempt == extra_waits:
+                    with dispatcher.lifecycle.access.locked("s") as current:
+                        current.store.evaluations.reopen("e")
+                activations.reconcile_at["s"] = 0.0
+                activations.reconcile_due(results.stopped)
+            assert calls == ["candidate"] * (ACTIVATION_ATTEMPTS + extra_waits + int(not reopen))
+            assert not activations.reconcile_at and not activations.due_activations
+            with dispatcher.lifecycle.access.locked("s") as current:
+                assert not current.store.evaluations.pending_activations()
+
+
+def test_a_failed_marker_scan_and_temporary_activation_error_retry_on_the_live_reader(
+    dispatcher_stack, tmp_path, monkeypatch
+):
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
+    )
+    dispatcher.lifecycle.create_scenario("s")
+    results = assemble_evaluations(dispatcher).results
+    request = _request("candidate")
+    with dispatcher.lifecycle.access.locked("s") as current:
+        evaluations = current.store.evaluations
+        evaluations.create(evaluation_id="e", owner="u", request=request, created_at=1.0)
+        evaluations.finish("e", result=_result(), finished_at=2.0, activation_pending=True)
+        pending = evaluations.pending_activations
+
+    attempts = []
+    activated = threading.Event()
+
+    def activate(_scenario, artifact_id, _component):
+        attempts.append(artifact_id)
+        if len(attempts) == 1:
+            raise ServiceUnavailableError("serving unavailable")
+        activated.set()
+
+    def marker_read():
+        monkeypatch.setattr(evaluations, "pending_activations", pending)
+        raise OSError("one scenario is offline")
+
+    monkeypatch.setattr(evaluations, "pending_activations", marker_read)
+    monkeypatch.setattr(dispatcher.serving, "activate", activate)
+    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RECONCILE_SECONDS", 0.01)
+    monkeypatch.setattr("reef.control.evaluations.results.RESULT_POLL_SECONDS", 0.005)
+    results.open()
+    try:
+        assert activated.wait(5)
+        with dispatcher.lifecycle.access.locked("s") as current:
+            assert not current.store.evaluations.pending_activations()
+        assert attempts == ["candidate", "candidate"]
+    finally:
+        results.close()
+
+
+def test_a_lost_evaluation_finish_reply_reconciles_unless_control_stopped(dispatcher_stack, tmp_path, monkeypatch):
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
+    )
+    dispatcher.lifecycle.create_scenario("s")
+    results = assemble_evaluations(dispatcher).results
+    request = _request("candidate")
+    calls = []
+    monkeypatch.setattr(dispatcher.serving, "activate", lambda s, a, c: calls.append(a))
+    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RECONCILE_SECONDS", 0.0)
+    with dispatcher.lifecycle.access.locked("s") as current:
+        current.set_activation_rule(EvaluatedActivation(0.5))
+        evaluations = current.store.evaluations
+        finish = evaluations.finish
+
+        def lost(*args, **kwargs):
+            finish(*args, **kwargs)
+            raise ConnectionError("reply lost")
+
+        monkeypatch.setattr(evaluations, "finish", lost)
+        for stopped in (False, True):
+            evaluation_id = str(stopped)
+            evaluations.create(evaluation_id=evaluation_id, owner="u", request=request, created_at=1.0)
+            with pytest.raises(ConnectionError):
+                results.end(current, evaluation_id, request, _result())
+            if stopped:
+                results.close()
+            results.activations.reconcile_due(results.stopped)
+            assert bool(evaluations.pending_activations()) == stopped
+            assert calls == ["candidate"]
+
+
+def test_scheduled_check_keeps_a_shared_hot_retry_when_one_evaluation_reopens(dispatcher_stack, tmp_path, monkeypatch):
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
+    )
+    dispatcher.lifecycle.create_scenario("s")
+    results = assemble_evaluations(dispatcher).results
+    request = _request("candidate")
+    with dispatcher.lifecycle.access.locked("s") as current:
+        evaluations = current.store.evaluations
+        for index in (1, 2):
+            name = str(index)
+            evaluations.create(evaluation_id=name, owner="u", request=request, created_at=0.0)
+            evaluations.finish(name, result=_result(), finished_at=float(index), activation_pending=True)
+    calls = []
+
+    def activate(_scenario, artifact_id, _component):
+        calls.append(artifact_id)
+        if len(calls) == 1:
+            raise CommitPendingError("busy")
+
+    monkeypatch.setattr(dispatcher.serving, "activate", activate)
+    activations = results.activations
+    activations.remember_pending_activation("s", request, "1", 1.0)
+    activations.activate("s", request)
+    activations.reconcile_at["s"] = 0.0
+    activations.reconcile_due(results.stopped)
+    assert calls == ["candidate"]
+    evaluations.reopen("1")
+    key, retry = activations.due_activations.popitem()
+    activations.activate_due(key, retry)
+    assert calls == ["candidate", "candidate"]
+    assert not evaluations.pending_activations()
