@@ -6,6 +6,7 @@ import json
 import re
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 
 import pytest
 from harbor.models.task.config import NetworkMode, VerifierEnvironmentMode
@@ -15,6 +16,8 @@ from harbor.models.trial.config import TaskConfig as TrialTaskConfig
 from harbor.models.trial.config import TrialConfig
 from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.core.recipe_rounds.manifest import RecipeBudget, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.report_schema import check_report_body, read_report_schema
@@ -481,3 +484,28 @@ def test_the_output_of_a_script_keeps_the_end_that_fits() -> None:
     assert ScriptOutput.from_document({"text": text, "truncated": False}) == output
     with pytest.raises(ValueError, match="at most"):
         ScriptOutput(text)
+
+
+@pytest.mark.unit
+@given(key=st.sampled_from(["agent", "parameters", "lr"]))
+@example(key="lr")
+def test_manifest_refuses_duplicate_nested_settings(key):
+    with TemporaryDirectory() as root:
+        manifest = MANIFEST.replace(
+            "config: {agent: {harness: opencode, model: glm5.3}}", f"config:\n  {key}: 1\n  {key}: 2"
+        )
+        with pytest.raises(RecipeManifestError, match=rf"config.{key} .*lines"):
+            read_recipe_manifest(recipe_directory(Path(root), manifest))
+
+
+@pytest.mark.unit
+@given(child=st.from_regex("[a-z]{1,10}", fullmatch=True), reverse=st.booleans())
+@example(child="a", reverse=True)
+def test_carry_roots_are_disjoint_in_either_order(child, reverse):
+    paths = ["/work", f"/work/{child}"]
+    if reverse:
+        paths.reverse()
+    with TemporaryDirectory() as root:
+        recipe = recipe_directory(Path(root), MANIFEST.replace("/workspace/notes", ", ".join(paths)))
+        with pytest.raises(RecipeManifestError, match="overlap"):
+            read_recipe_manifest(recipe)

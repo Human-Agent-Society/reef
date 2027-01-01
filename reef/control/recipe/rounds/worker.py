@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import posixpath
 import tarfile
 import tempfile
 import threading
@@ -72,13 +73,22 @@ def unpack_carry(text: str | None, carry: Iterable[PurePosixPath], directory: Pa
         return {}
     allowed = set(carry)
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(text)), mode="r:gz") as archive:
+        members = []
         for member in archive.getmembers():
             path = PurePosixPath("/", member.name)
-            if not any(path == root or root in path.parents for root in allowed):
+            if ".." in path.parts or not any(path == root or root in path.parents for root in allowed):
                 raise ValueError(f"the carried files hold {member.name}, outside the recipe's carry paths")
-        archive.extractall(directory, filter="data")
+            if member.issym():
+                # Interpret links in the container's tree. Never dereference a
+                # container path on the host, even when unpacking an older round.
+                target = PurePosixPath(posixpath.normpath(str(path.parent / member.linkname)))
+                if not any(target == root or root in target.parents for root in allowed):
+                    continue
+                member = member.replace(linkname=posixpath.relpath(target, path.parent))
+            members.append(member)
+        archive.extractall(directory, members=members, filter="data")
     copies = {path: directory / str(path).lstrip("/") for path in allowed}
-    return {path: copy for path, copy in copies.items() if copy.exists()}
+    return {path: copy for path, copy in copies.items() if copy.is_symlink() or copy.exists()}
 
 
 def round_routes_url(recipe_api_url: str, scenario: str) -> str:
@@ -229,7 +239,14 @@ class RoundTrialWorker(QueueWorker):
                     error = hidden.hide_in_error(f"src failed: {trial.src_error}")
                     return RoundTrialResult(error, output=output)
                 return RoundTrialResult(None, trial.check, pack_carry(trial.carried), output)
-            except (RecipeSourceError, RecipeManifestError, RoundTaskError, RoundTrialError, ValueError) as exc:
+            except (
+                RecipeSourceError,
+                RecipeManifestError,
+                RoundTaskError,
+                RoundTrialError,
+                ValueError,
+                tarfile.TarError,
+            ) as exc:
                 error = hidden.hide_in_error(str(exc) or type(exc).__name__)
                 logger.warning("round %s of recipe run %s of %r failed: %s", work.round, work.run_id, scenario, error)
                 # A Harbor run that failed or ran too long can have left the output of its scripts.
