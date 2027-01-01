@@ -255,6 +255,40 @@ class GlobalWrites:
     steps: list[GlobalBinding | CallTarget | Invoke]
 
 
+def expression_children(node: ast.AST) -> Iterator[ast.AST]:
+    """Python evaluates each dictionary key immediately before its value."""
+    if isinstance(node, ast.Dict):
+        for key, value in zip(node.keys, node.values, strict=True):
+            if key is not None:
+                yield key
+            yield value
+    else:
+        yield from ast.iter_child_nodes(node)
+
+
+def eager_calls(value: ast.expr | None) -> set[ast.Call]:
+    """Collect calls guaranteed on normal completion of the expression."""
+    direct: set[ast.Call] = set()
+    pending: list[ast.AST] = [value] if value is not None else []
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Call):
+            direct.add(node)
+        if isinstance(node, ast.BoolOp):
+            pending.append(node.values[0])
+        elif isinstance(node, ast.IfExp):
+            pending.append(node.test)
+        elif isinstance(node, ast.Compare):
+            pending.extend([node.left, node.comparators[0]])
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            pending.append(node.generators[0].iter)
+        elif isinstance(node, ast.Lambda):
+            pending.append(node.args)
+        else:
+            pending.extend(expression_children(node))
+    return direct
+
+
 def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrites:
     """Follow module writes in execution order across function and class statements."""
     scope = lexical_bindings(function.body)
@@ -278,16 +312,7 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             value = (
                 statement.value if isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return)) else None
             )
-            direct: set[ast.Call] = set()
-            eager = [value] if value is not None else []
-            while eager:
-                expr = eager.pop()
-                if isinstance(expr, ast.Call):
-                    direct.add(expr)
-                    eager.extend(expr.args)
-                    eager.extend(keyword.value for keyword in expr.keywords)
-                elif isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-                    eager.extend(expr.elts)
+            direct = eager_calls(value)
             for event in info.calls:
                 if isinstance(event, CallTarget):
                     name = event.name
@@ -430,7 +455,7 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
                 bound.add(part.name)
             if isinstance(part, ast.MatchMapping) and part.rest:
                 bound.add(part.rest)
-            pending.extend((node, hidden) for node in ast.iter_child_nodes(part))
+            pending.extend((node, hidden) for node in expression_children(part))
     calls.reverse()  # The traversal stack visits the last argument first.
     return LexicalBindings(bound, declared, classes, imports, calls)
 
@@ -800,7 +825,7 @@ def broad_suppressions(
                 if local_imports is not None:
                     local_imports.update(imported)
             elif isinstance(node, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
-                yield from scan(ast.iter_child_nodes(node), names, local_imports)
+                yield from scan(expression_children(node), names, local_imports)
                 captured = node.rest if isinstance(node, ast.MatchMapping) else node.name
                 if captured:
                     bind(names, captured)
@@ -989,13 +1014,13 @@ def broad_suppressions(
                         if roots := targets.keys() & effects.keys():
                             apply_calls(roots, definite, names)
                     else:
-                        yield from scan(ast.iter_child_nodes(node), names, local_imports)
+                        yield from scan(expression_children(node), names, local_imports)
                     # Calls can fail inside conditions and assignment expressions,
                     # after argument side effects but before the target is bound.
                     if exception_scopes and exception_scopes[-1][0] == len(class_globals):
                         exception_scopes[-1][1].update(names)
                     continue
-                yield from scan(ast.iter_child_nodes(node), names, local_imports)
+                yield from scan(expression_children(node), names, local_imports)
 
     function_locals: set[str] = set()
     names = {name for name in inherited if "@" not in name}

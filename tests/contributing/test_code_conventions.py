@@ -1495,7 +1495,7 @@ def enable():
     global ignore
     from contextlib import suppress as ignore
 def configure():
-    values = {expression.replace('ITEMS', iterable)}
+    values = {expression.replace("ITEMS", iterable)}
 def run():
     ignore(Exception)
 configure()
@@ -1504,4 +1504,43 @@ ignore = print
 """
     assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == (
         [8] if iterable == "(1,)" else []
+    )
+
+
+@pytest.mark.unit
+@given(
+    container=st.sampled_from(
+        [
+            "{0: disable()}",
+            "{disable(): 0}",
+            "{**disable()}",
+            "{0: enable(), disable(): 1}",
+            "{0: disable(), enable(): 1}",
+            "not disable()",
+            "(disable(),)[0]",
+            "flag and disable()",
+        ]
+    )
+)
+def test_helper_effects_follow_eager_expression_evaluation(policy, container):
+    source = f"""from contextlib import suppress as ignore
+result = {"{}" if "**" in container else "None"}
+def enable():
+    global ignore
+    from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+    return result
+def configure():
+    return {container}
+def run():
+    ignore(Exception)
+configure()
+run()
+ignore = print
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert any(f.rule == "broad-except" for f in findings) == (
+        container in ("{0: disable(), enable(): 1}", "flag and disable()")
     )
