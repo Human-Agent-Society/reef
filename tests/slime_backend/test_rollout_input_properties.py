@@ -21,7 +21,7 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.slime_backend.dataset import DATASET_FILE
-from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
+from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat, chat_request
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
@@ -169,3 +169,10 @@ def test_failed_builds_are_shared_within_a_group_and_retried_between_groups(outc
         assert builds == [task] * attempts
 
     asyncio.run(scenario())
+
+
+@given(st.integers(1, 100), st.sampled_from(["max_tokens", "max_completion_tokens"]))
+def test_null_rollout_options_are_equivalent_to_omission(limit, key):
+    body = {"messages": [{"role": "user", "content": "go"}], key: limit}
+    nulls = dict.fromkeys(["max_tokens", "max_completion_tokens", "temperature", "n"])
+    assert chat_request({**nulls, **body}) == chat_request(body)

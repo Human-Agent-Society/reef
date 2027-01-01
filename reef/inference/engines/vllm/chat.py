@@ -90,6 +90,7 @@ class VLLMGenerateClient(NativeGenerateClient):
             "repetition_penalty",
             "stop",
             "stop_token_ids",
+            "include_stop_str_in_output",
             "ignore_eos",
             "skip_special_tokens",
             "logit_bias",
@@ -241,7 +242,7 @@ class DeferredStreamingToolParser(StreamingToolParser):
 class IncrementalTokenDecoder:
     """Decode appended token IDs incrementally without splitting UTF-8 sequences.
 
-    Values: ``tokenizer`` supplies ``decode(ids, skip_special_tokens=True)``. ``lock`` serializes calls to
+    Values: ``tokenizer`` supplies ``decode(ids, skip_special_tokens=...)``. ``lock`` serializes calls to
     ``tokenizer.decode``. ``token_ids`` holds every token ID passed to ``push`` so far. ``prefix_offset`` is an
     index into ``token_ids`` with ``0 <= prefix_offset <= len(token_ids)``. ``anchor_id`` is None or the latest
     non-whitespace anchor token ID; when set, ``anchor_text`` is its decoded text and ``tail_offset`` is the index
@@ -260,7 +261,8 @@ class IncrementalTokenDecoder:
     ``ReasoningStreamSplitter``.
     """
 
-    def __init__(self, tokenizer: Any, lock: threading.Lock) -> None:
+    def __init__(self, tokenizer: Any, lock: threading.Lock, *, skip_special_tokens: bool = True) -> None:
+        self.skip_special_tokens = skip_special_tokens
         self.tokenizer = tokenizer
         self.lock = lock
         self.token_ids: list[int] = []
@@ -294,13 +296,13 @@ class IncrementalTokenDecoder:
             decode_ids = self.token_ids[self.prefix_offset :]
         else:
             decode_ids = [self.anchor_id, *self.token_ids[self.tail_offset :]]
-        window = self.tokenizer.decode(decode_ids, skip_special_tokens=True)
+        window = self.tokenizer.decode(decode_ids, skip_special_tokens=self.skip_special_tokens)
         if window.endswith("\ufffd") or not window.startswith(self.prefix_text):
             return ""
         delta = window[len(self.prefix_text) :]
         last_index = len(self.token_ids) - 1
         if self.anchor_id is None or last_index > self.prefix_offset:
-            anchor = self.tokenizer.decode(self.token_ids[last_index:], skip_special_tokens=True)
+            anchor = self.tokenizer.decode(self.token_ids[last_index:], skip_special_tokens=self.skip_special_tokens)
             if anchor.strip() and "\ufffd" not in anchor:
                 self.prefix_offset = last_index
                 self.tail_offset = last_index + 1
@@ -315,7 +317,9 @@ class IncrementalTokenDecoder:
                 if self.anchor_id is None:
                     if new_tail <= self.prefix_offset:
                         continue
-                    candidate = self.tokenizer.decode(self.token_ids[new_tail:], skip_special_tokens=True)
+                    candidate = self.tokenizer.decode(
+                        self.token_ids[new_tail:], skip_special_tokens=self.skip_special_tokens
+                    )
                     # An empty window, such as a run of bare leading spaces, trims to an empty suffix.
                     if (candidate or not window) and "\ufffd" not in candidate and window.endswith(candidate):
                         self.prefix_offset = new_tail
@@ -324,7 +328,7 @@ class IncrementalTokenDecoder:
                         break
                 else:
                     candidate = self.tokenizer.decode(
-                        [self.anchor_id, *self.token_ids[new_tail:]], skip_special_tokens=True
+                        [self.anchor_id, *self.token_ids[new_tail:]], skip_special_tokens=self.skip_special_tokens
                     )
                     tail_text = candidate[len(self.anchor_text) :]
                     if (
@@ -453,6 +457,50 @@ class VLLMStreamCapture:
         return result
 
 
+def stop_strings(sampling: Mapping[str, Any]) -> tuple[str, ...]:
+    """The nonempty stop strings for vLLM's decoded sample."""
+    stop = sampling.get("stop")
+    if isinstance(stop, str):
+        return (stop,) if stop else ()
+    return tuple(s for s in stop if isinstance(s, str) and s) if isinstance(stop, list) else ()
+
+
+def first_stop(text: str, stops: tuple[str, ...]) -> tuple[int, str] | None:
+    """End offset and string of the first completed match, breaking ties in request order."""
+    matches = ((index + len(stop), stop) for stop in stops if (index := text.find(stop)) >= 0)
+    return min(matches, key=lambda pair: pair[0], default=None)
+
+
+class StopBuffer:
+    """Keep possible stop-string prefixes out of the stream until the completed response reconciles them.
+
+    A future match can reach back at most the length of the longest stop minus one. After a match, the finish
+    reason determines how much of the rest to show. The final parse can supply that suffix in either case.
+    """
+
+    def __init__(self, stops: tuple[str, ...]) -> None:
+        self.stops = stops
+        self.hold = max(map(len, stops), default=1) - 1
+        self.pending = ""
+        self.matched = False
+
+    def feed(self, delta: str) -> str:
+        """Return the part of the decoded text safe to show immediately."""
+        if not self.stops:
+            return delta
+        if self.matched:
+            return ""
+        text = self.pending + delta
+        match = first_stop(text, self.stops)
+        if match is not None:
+            self.matched = True
+            end, stop = match
+            return text[: end - len(stop)]
+        boundary = max(0, len(text) - self.hold)
+        self.pending = text[boundary:]
+        return text[:boundary]
+
+
 class VLLMInferenceHandler(TokenNativeChatHandler):
     """Serve OpenAI or Anthropic chat over vLLM, streaming its incremental output.
 
@@ -489,6 +537,27 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
             chat_template_kwargs=chat_template_kwargs,
             request_headers=request_headers,
         )
+
+    def reply_tokens(self, call: ChatCall, captured: CapturedGeneration) -> list[int]:
+        """Preserve special parser markers, dropping only a terminal EOS or matched stop token."""
+        tokens = captured.output_ids
+        if call.tool_parser is None or captured.finish_reason != "stop" or not tokens:
+            return tokens
+        eos = getattr(self.decoding_tokenizer, "eos_token_id", None)
+        return tokens[:-1] if tokens[-1] in (eos, captured.public_meta.get("stop_reason")) else tokens
+
+    def decoded_reply(self, call: ChatCall, captured: CapturedGeneration) -> tuple[str, dict[str, Any]]:
+        """vLLM returns the whole token that completed a stop string, including any characters after the match."""
+        text, meta = super().decoded_reply(call, captured)
+        if captured.finish_reason == "stop" and not isinstance(meta.get("stop_reason"), int):
+            match = first_stop(text, stop_strings(call.sampling_params))
+            if match is not None:
+                end, stop = match
+                meta.setdefault("stop_reason", stop)
+                if not call.sampling_params.get("include_stop_str_in_output"):
+                    end -= len(stop)
+                text = text[:end]
+        return text, meta
 
     async def inference_stream(
         self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
@@ -534,7 +603,10 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         """Forward vLLM's incremental token events as client frames, then record the exact sample."""
         capture = VLLMStreamCapture()
         self.load_tokenizers()
-        decoder = IncrementalTokenDecoder(self.decoding_tokenizer, self.decoding_lock)
+        decoder = IncrementalTokenDecoder(
+            self.decoding_tokenizer, self.decoding_lock, skip_special_tokens=call.tool_parser is None
+        )
+        stops = StopBuffer(stop_strings(call.sampling_params))
         wants_logprobs = not call.anthropic and call.request.get("logprobs") is True
         path = ANTHROPIC_MESSAGES_PATH if call.anthropic else CHAT_COMPLETIONS_PATH
 
@@ -593,7 +665,7 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
                                 await asyncio.to_thread(decode_steps, accepted[len(decoded) :], decoded)
                         finally:
                             for delta, decoded_logprobs in decoded:
-                                for kind, value in reasoning.feed(delta):
+                                for kind, value in reasoning.feed(stops.feed(delta)):
                                     frames.extend(relay.piece(kind, value))
                                 if decoded_logprobs is not None:
                                     frames.extend(relay.writer.logprobs(decoded_logprobs))
@@ -603,9 +675,11 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
                     raise
                 if frames:
                     yield b"".join(frames)
-            for kind, value in reasoning.finish():
-                for frame in relay.piece(kind, value):
-                    yield frame
+            # A stop buffer may hold part of a reasoning tag. Reconcile the entire suffix after the final split.
+            if not stops.stops:
+                for kind, value in reasoning.finish():
+                    for frame in relay.piece(kind, value):
+                        yield frame
 
             engine_finish_reason, response = await asyncio.to_thread(assemble_response)
             provider_response, frames = self._finish_frames(

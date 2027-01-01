@@ -9,6 +9,8 @@ from unittest.mock import ANY
 import pytest
 from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import given
+from hypothesis import strategies as st
 from reef_client.provider_protocol import fold_stream, stream_events
 from tests.support import tokenizers
 from tests.support.coordination import memory_coordination
@@ -2855,3 +2857,28 @@ def test_sglang_sampling_params_preserve_explicit_limits_and_send_null_when_unse
 def test_sglang_sampling_params_reject_invalid_token_limits(bad_limit) -> None:
     with pytest.raises(ValueError, match="max_completion_tokens must be a positive integer"):
         SGLangGenerateClient().sampling_params({"max_completion_tokens": bad_limit, "max_tokens": 10}, {})
+
+
+@pytest.mark.unit
+@given(st.integers(1, 100), st.sampled_from(["max_tokens", "max_completion_tokens"]), st.booleans())
+def test_sglang_retains_control_tokens_only_for_active_parsers(limit, key, enabled):
+    client = RecordingClient(object, {})
+    handler = SGLangInferenceHandler(
+        "http://unused",
+        model_path="model",
+        tokenizer=FakeTokenizer(),
+        sampling_defaults={"temperature": 0.8},
+        client=client,
+        tool_call_parser="mistral",
+    )
+    body = {
+        "messages": [{"role": "user", "content": "go"}],
+        "tools": [{"type": "function", "function": {"name": "read", "parameters": {}}}],
+        "tool_choice": "auto" if enabled else "none",
+        key: limit,
+    }
+    nulls = dict.fromkeys(["max_tokens", "max_completion_tokens", "temperature", "n"])
+    sampling = handler._chat_call("/v1/chat/completions", {**nulls, **body}).sampling_params
+    assert sampling.get("skip_special_tokens", True) is not enabled
+    assert sampling["temperature"] == 0.8
+    assert sampling["max_new_tokens"] == limit

@@ -391,7 +391,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
     def _chat_call(self, path: str, payload: dict[str, Any]) -> ChatCall:
         """Normalize the provider request and render the prompt once for either endpoint."""
         anthropic = path == ANTHROPIC_MESSAGES_PATH
-        request = anthropic_request(payload) if anthropic else dict(payload)
+        request = (
+            anthropic_request(payload)
+            if anthropic
+            else {key: value for key, value in payload.items() if value is not None}
+        )
         if request.get("n", 1) != 1:
             raise ValueError("token-native chat requires n=1")
         refused_choice = refused_tool_choice(request)
@@ -406,14 +410,25 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             tool_parser=self._configured_tool_parser(request),
         )
 
+    def decoded_reply(self, call: ChatCall, captured: CapturedGeneration) -> tuple[str, dict[str, Any]]:
+        """The text for the parser and public metadata. Keep the sample intact for token IDs and log probabilities."""
+        meta = dict(captured.public_meta)
+        if captured.text is not None:
+            return captured.text, meta
+        self.load_tokenizers()
+        tokenizer = self.decoding_tokenizer
+        with self.decoding_lock:
+            tokens = self.reply_tokens(call, captured)
+            text = tokenizer.decode(tokens, skip_special_tokens=call.tool_parser is None)
+        return text, meta
+
+    def reply_tokens(self, call: ChatCall, captured: CapturedGeneration) -> list[int]:
+        """Sampled tokens for local decoding. An engine can omit terminal tokens from the text only."""
+        return captured.output_ids
+
     def _response_from_capture(self, call: ChatCall, captured: CapturedGeneration, tool_parser: Any) -> dict[str, Any]:
         """The OpenAI-shaped response of one exact sample."""
-        text = captured.text
-        if text is None:
-            self.load_tokenizers()
-            tokenizer = self.decoding_tokenizer
-            with self.decoding_lock:
-                text = tokenizer.decode(captured.output_ids, skip_special_tokens=True)
+        text, meta = self.decoded_reply(call, captured)
         pre_opened = self.reasoning_is_pre_opened(call.prompt_ids)
         message, parsed_tool_calls = self._assistant_message(text, tool_parser, force_reasoning=pre_opened)
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -433,7 +448,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             "index": 0,
             "message": message,
             "finish_reason": finish_reason,
-            "meta_info": dict(captured.public_meta),
+            "meta_info": meta,
         }
         if call.request.get("logprobs") is True:
             if captured.rollout_log_probs is None:
