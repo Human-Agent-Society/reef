@@ -1,7 +1,10 @@
 """Exhaustive finite models checked against the harness implementation."""
 
+import json
 from collections import defaultdict, deque
 from itertools import product
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -9,10 +12,9 @@ import pytest
 from reef.harness.runners.native.artifact_client import HeadWatch
 from reef.harness.tree.tree import HarnessTree, TreePatch
 
-pytestmark = pytest.mark.unit
 
-
-def test_diff_is_the_unique_minimum_patch_and_apply_preserves_the_file_tree():
+@pytest.mark.property
+def test_every_minimum_patch_round_trips_on_disk_and_rolls_back_to_the_original_tree():
     """All four-path snapshots and patches, including an ancestor, grandchild and sibling.
 
     File contents range over absence, empty text and nonempty text. A patch also has the
@@ -34,6 +36,14 @@ def test_diff_is_the_unique_minimum_patch_and_apply_preserves_the_file_tree():
         files = {path: body for path, body in zip(paths, state, strict=True) if body is not None}
         trees[state] = HarnessTree(files)
     assert len(trees) == 17
+
+    with TemporaryDirectory() as root:
+        for index, (state, tree) in enumerate(trees.items()):
+            directory = Path(root) / str(index)
+            tree.write(directory)
+            restored = HarnessTree.read(directory)
+            assert restored == tree and restored.checksum() == tree.checksum()
+            trees[state] = restored
 
     edits = {
         change: TreePatch({path: body for path, body in zip(paths, change, strict=True) if body is not keep})
@@ -60,7 +70,13 @@ def test_diff_is_the_unique_minimum_patch_and_apply_preserves_the_file_tree():
         for after, patches in alternatives.items():
             minimum = min(len(patch.changes) for patch in patches)
             best = [patch for patch in patches if len(patch.changes) == minimum]
-            assert best == [tree.diff(trees[after])]
+            forward = tree.diff(trees[after])
+            assert best == [forward]
+            restored = tree.apply(TreePatch.from_json(json.loads(json.dumps(forward.to_json()))))
+            assert restored == trees[after] and restored.apply(forward) == restored
+            inverse = restored.diff(tree)
+            assert restored.apply(inverse) == tree
+            assert inverse.changes.keys() == forward.changes.keys()
     assert (accepted, rejected) == (1488, 2864)
 
 
@@ -116,7 +132,8 @@ def replay_head_events(trace):
     return state, tuple(calls)
 
 
-def test_every_reachable_head_watch_transition_delivers_only_new_or_retryable_heads():
+@pytest.mark.property
+def test_head_watch_can_recover_and_redeliver_after_failure_from_every_reachable_transition():
     """Close the sequential transition graph under every event on three distinct artifact IDs.
 
     Each state has a witness trace from an empty watch. The three state fields compare
@@ -142,6 +159,17 @@ def test_every_reachable_head_watch_transition_delivers_only_new_or_retryable_he
                     deliveries += 1
                     if before[2] and event[1] == before[1]:
                         retries += 1
+            # Exercise recovery from the actual history, even when a shorter witness reaches the same state.
+            target = next(name for name in ids if name != after[0])
+            suffix = (
+                ("mount", None),
+                ("poll", target),
+                ("lost", target),
+                ("listener_error", target),
+                ("poll", target),
+            )
+            recovered, delivered = replay_head_events((*trace, *suffix))
+            assert recovered == (None, target, False) and delivered == ((target, "poll"),)
             if after not in traces:
                 traces[after] = trace
                 frontier.append(after)

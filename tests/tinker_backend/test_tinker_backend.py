@@ -441,9 +441,7 @@ def test_a_root_of_an_older_reef_that_holds_the_untrained_adapter_starts_from_th
     assert started_from(client) == [UNTRAINED.state_path]
 
 
-def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from_the_default_start(
-    config, objective, tmp_path
-):
+def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from_the_default_start(config, objective):
     """The service chooses the initial adapter of a LoRA without a seed, so the jobs from the default start restore
     one saved adapter, as they did when the root held its manifest."""
     unseeded = replace(config, seed=None)

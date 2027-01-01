@@ -486,7 +486,7 @@ print({output!r}, flush=True)
 
 
 @pytest.mark.integration
-def test_a_cancel_stops_the_driver_and_a_close_leaves_the_job_to_resume(tmp_path, parsed):
+def test_a_cancel_stops_the_driver_and_a_close_leaves_the_job_to_resume(parsed):
     component = Component(SETTINGS)
     component.start_jobs()
     component.script = WAITING_DRIVER
@@ -3247,7 +3247,7 @@ class SameRoleConfigAlgorithm(PgAlgorithm):
 
 @pytest.mark.property
 def test_algorithm_role_selection_is_independent_of_deployment_file_contents_and_stale_copies(
-    role_config, tmp_path, monkeypatch
+    role_config, monkeypatch
 ):
     def configure(args, family, arguments):
         family.configure_backend_args(args)

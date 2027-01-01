@@ -455,9 +455,7 @@ def test_stack_graceful_shutdown_ignores_deliberate_child_termination(tmp_path: 
 
 @pytest.mark.integration
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group lifecycle")
-def test_shutdown_reaps_a_leader_removes_its_pid_and_can_run_again_after_its_child_exits(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_shutdown_reaps_a_leader_removes_its_pid_and_can_run_again_after_its_child_exits(tmp_path: Path) -> None:
     from reef.deploy.process import ProcessWorker as _Stack
 
     run_dir = tmp_path / "stack"

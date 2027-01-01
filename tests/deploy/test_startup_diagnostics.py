@@ -48,7 +48,7 @@ def test_file_command_line_automatic_and_default_sources(tmp_path):
     assert "reef.console-origins" not in settings
 
 
-def test_command_line_startup_reports_environment_and_flag_sources(monkeypatch):
+def test_command_line_startup_reports_environment_and_flag_sources():
     environ = {"REEF_UPSTREAM_URL": "http://localhost:8000", "REEF_TOKEN": "env-secret"}
     base = command_line_config(environ)
     overrides = {"reef.port": "9001"}

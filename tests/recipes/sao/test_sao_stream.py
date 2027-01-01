@@ -100,12 +100,18 @@ def test_the_driver_waits_only_for_the_batches_of_rollouts_that_train(stream, mo
         assert progress.waited == [endings.count("stop") // 2]
 
 
-@pytest.mark.unit
-def test_a_failed_job_ends_the_driver_before_its_budget_is_spent(stream, monkeypatch) -> None:
+@pytest.mark.integration
+def test_an_early_training_failure_leaves_the_full_budget_for_a_restarted_driver(stream, monkeypatch) -> None:
     reasons = ["stop"] * 6
     with pytest.raises(RuntimeError, match="out of memory"):
         run_driver(stream, monkeypatch, Progress(5, 5, 5, RuntimeError("out of memory")), reasons)
     assert len(reasons) >= 4
+
+    progress = Progress(5)
+    retry = ["stop"] * 6
+    reports = run_driver(stream, monkeypatch, progress, retry)
+    assert retry == [] and progress.waited == [3]
+    assert reports == [{"score": 1.0, "references": ["receipt"]}] * 6
 
 
 @pytest.mark.property

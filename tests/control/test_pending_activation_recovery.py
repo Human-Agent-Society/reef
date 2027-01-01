@@ -494,9 +494,7 @@ def test_transient_marker_read_failure_requeues_activation_retry(
     assert activation_key not in results.activations.pending_activation_evaluations
 
 
-def test_fail_stopped_waits_for_an_admission_that_holds_the_scenario(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_fail_stopped_waits_for_an_admission_that_holds_the_scenario(dispatcher_stack, tmp_path: Path) -> None:
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )

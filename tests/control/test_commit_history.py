@@ -12,13 +12,17 @@ import hashlib
 import json
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
@@ -165,44 +169,48 @@ def test_only_training_commits_can_restore_trainer_state(operation) -> None:
             CommitRecord.from_dict({**encoded, "record_progress": progress})
 
 
-@pytest.mark.unit
-def test_an_import_names_its_source_and_may_name_its_parent() -> None:
-    source = {"uri": "recipe-round:r:k", "version": "v"}
-    for metrics in ({"source": source}, {"source": source, "parent_artifact_id": "artifact:a"}):
-        record = operation_record("import", 1, "r1", checkpoint=True, metrics=metrics)
+@pytest.mark.property
+@given(
+    st.from_regex("artifact:[a-z0-9]{1,12}", fullmatch=True),
+    st.integers(1, 100000),
+    st.from_regex("v[a-z0-9]{0,6}", fullmatch=True),
+)
+@example("artifact:a", 1, "v")
+def test_imports_and_nonpublishing_operations_round_trip_only_valid_selections(parent, number, version):
+    source = {"uri": "recipe-round:r:k", "version": version}
+    for metrics in ({"source": source}, {"source": source, "parent_artifact_id": parent}):
+        record = operation_record("import", number, parent, checkpoint=True, metrics=metrics)
         assert CommitRecord.from_dict(record.to_dict()).metrics == metrics
     for refused in (None, {}, {"source": source, "loss": 1.0}, {"source": source, "parent_artifact_id": ""}):
         with pytest.raises(CommitHistoryError, match="an import commit's"):
-            operation_record("import", 1, "r1", checkpoint=True, metrics=refused)
-
-
-@pytest.mark.unit
-def test_each_operation_names_its_artifact_exactly() -> None:
-    # A one-component activation names the snapshot that made the artifact; a composed one names the snapshot it
-    # published, with the component and the manifest.
-    # A serve and its stop name the snapshot that serves the artifact in the same way.
+            operation_record("import", number, parent, checkpoint=True, metrics=refused)
     for operation in ("activate", "serve", "stop_serving"):
-        operation_record(operation, 1, "r1")
-        operation_record(operation, 1, "r1", component="harness", components={"harness": "c", "weights": "w"})
+        for record in (
+            operation_record(operation, number, parent),
+            operation_record(
+                operation, number, parent, component="harness", components={"harness": "c", "weights": parent}
+            ),
+        ):
+            assert CommitRecord.from_dict(json.loads(json.dumps(record.to_dict()))) == record
         for changes in (
             {"component": "harness"},
             {"components": {"harness": "c"}},
             {"component": "config", "components": {"harness": "c"}},
         ):
             with pytest.raises(CommitHistoryError, match=f"operation '{operation}' names a component"):
-                operation_record(operation, 1, "r1", **changes)
+                operation_record(operation, number, parent, **changes)
     for operation in ("activate", "train_from", "serve", "stop_serving"):
         with pytest.raises(CommitHistoryError, match="makes no artifact"):
-            operation_record(operation, 1, "r1", checkpoint=True)
+            operation_record(operation, number, parent, checkpoint=True)
     # A new start names a trainer's component and publishes nothing.
-    operation_record("train_from", 1, "r1", component="weights")
+    operation_record("train_from", number, parent, component="weights")
     with pytest.raises(CommitHistoryError, match="publishes no snapshot"):
-        operation_record("train_from", 1, "r1", components={"weights": "c"})
+        operation_record("train_from", number, parent, components={"weights": "c"})
     for operation in ("rollback", "promote", "creation"):
         with pytest.raises(CommitHistoryError, match="operation must be"):
-            operation_record(operation, 1, "r1")
+            operation_record(operation, number, parent)
     with pytest.raises(CommitHistoryError, match="scenario must be a non-empty string"):
-        operation_record("activate", 1, "r1", scenario="")
+        operation_record("activate", number, parent, scenario="")
     with pytest.raises(CommitHistoryError, match="only a training commit that made an artifact is activated"):
         replace(sample_record(), activated=True)
 
@@ -458,38 +466,51 @@ def checkpoint_commit(scenario: Scenario) -> TrainingCommit:
     return results[0]
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("invalid", [None, "missing", "duplicate", "job", "event", "step", "checkpoint", "extra"])
-def test_legacy_checkpoint_recovery_requires_matching_durable_events(invalid):
-    state = JobLoopState("path-8", (RunningJob("one", "base", 1),)).to_dict()
-    event = {"job_id": "one", "event": "checkpoint", "step": 8}
-    if invalid in ("job", "event", "step"):
-        event.update({"job": {"job_id": "two"}, "event": {"event": "submitted"}, "step": {"step": True}}[invalid])
-    checkpoint = sample_record(
-        checkpoint=invalid != "checkpoint",
-        training_job_id="two" if invalid == "missing" else "one",
-        metrics={"training_job": event},
-    )
-    records = [checkpoint]
-    if invalid in ("duplicate", "extra"):
-        repeated = {**event, "step": 8 if invalid == "duplicate" else 4}
-        records.append(replace(checkpoint, commit_number=2, metrics={"training_job": repeated}))
-    records.append(replace(sample_record(commit_number=3), algorithm_state=state))
-    if invalid:
+@pytest.mark.property
+@settings(deadline=None)
+@example([279])
+@given(st.lists(st.integers(1, 1000), min_size=1, max_size=6, unique=True))
+@example([8])
+@example([8, 2, 6])
+def test_legacy_checkpoint_recovery_requires_matching_durable_events(steps):
+    state = JobLoopState("base", (RunningJob("one", "base", len(steps)),)).to_dict()
+
+    def checkpoint(index, step):
+        event = {"job_id": "one", "event": "checkpoint", "step": step}
+        return sample_record(
+            commit_number=index, checkpoint=True, training_job_id="one", metrics={"training_job": event}
+        )
+
+    records = [checkpoint(index, step) for index, step in enumerate(steps, 1)]
+    latest = replace(sample_record(commit_number=len(steps) + 2), algorithm_state=state)
+    original = json.dumps(state, sort_keys=True)
+    recovered = recovered_trainer_states([*records, latest], ["weights"], None)["weights"]
+    assert JobLoopState.from_dict(recovered.algorithm_state).jobs[0].checkpoint_steps == tuple(sorted(steps))
+    # Once recovered, a compacted log containing just the latest state suffices.
+    for current in (recovered.algorithm_state, JobLoopState("base", (RunningJob("one", "base"),)).to_dict()):
+        only = replace(latest, algorithm_state=current)
+        assert recovered_trainer_states([only], ["weights"], None)["weights"].algorithm_state == current
+
+    last = records[-1]
+    event = last.metrics["training_job"]
+    invalid = [
+        [replace(last, training_job_id="two")],
+        [replace(last, checkpoint=False)],
+        [last, checkpoint(len(steps) + 1, steps[0])],
+        [last, checkpoint(len(steps) + 1, max(steps) + 1)],
+    ]
+    for wrong in ({"job_id": "two"}, {"event": "submitted"}, {"step": True}):
+        invalid.append([replace(last, metrics={"training_job": {**event, **wrong}})])
+    for suffix in invalid:
         with pytest.raises(CommitHistoryError, match="checkpoint"):
-            recovered_trainer_states(records, ["weights"], None)
-        assert records[-1].algorithm_state == state
-    else:
-        recovered = recovered_trainer_states(records, ["weights"], None)["weights"]
-        assert JobLoopState.from_dict(recovered.algorithm_state).jobs[0].checkpoint_steps == (8,)
-        # Persisted step IDs and a zero count both skip the history lookup.
-        for current in (recovered.algorithm_state, JobLoopState("base", (RunningJob("one", "base"),)).to_dict()):
-            only = replace(records[-1], algorithm_state=current)
-            assert recovered_trainer_states([only], ["weights"], None)["weights"].algorithm_state == current
+            recovered_trainer_states([*records[:-1], *suffix, latest], ["weights"], None)
+        assert json.dumps(latest.algorithm_state, sort_keys=True) == original
 
 
-@pytest.mark.unit
-def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_log(dispatcher_stack, tmp_path) -> None:
+@pytest.mark.integration
+def test_a_restart_recovers_exact_job_records_even_after_compaction_before_the_checkpoint(
+    dispatcher_stack, tmp_path
+) -> None:
     agent_record_dir = tmp_path / "agent-record"
     backend_factory = repository_factory(tmp_path)
     component = SourceRecordingComponent(tmp_path / "exported")
@@ -507,6 +528,7 @@ def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_l
     assert [record.training_job_id for record in records] == [first_job] * 3 + [second_job] * 3
     submitted, _, finished = records[:3]
     # The submission consumes the request and its trajectory; the later commits of the job consume none.
+    assert submitted.algorithm_state is not None and finished.algorithm_state is not None
     assert submitted.algorithm_state["jobs"] == [
         {
             "job_id": first_job,
@@ -552,15 +574,55 @@ def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_l
     # The next job starts from the second job's checkpoint.
     assert recovered.trainer.state["finished_jobs"] == 2
     assert recovered.trainer.state["start"] == str(tmp_path / "exported" / "2")
+    second.close()
+    dispatcher.close()
+    delete_commits(agent_record_dir, 3)
+    damaged = committed_records(agent_record_dir)
+    assert [row.commit_number for row in damaged] == [1, 2, 4, 5, 6]
+    third = dispatcher_stack.enter_context(
+        build_training_dispatcher(
+            SourceRecordingComponent(), tmp_path, backend_factory, agent_record_dir=agent_record_dir
+        )
+    )
+    restored = third.lifecycle.registry.get_or_create("math")
+    assert restored.commit_number == 6 and restored.trainer.state == committed_state
+    assert restored.repository.require_current_artifact() == committed_head
+    assert committed_records(agent_record_dir) == damaged
 
 
-@pytest.mark.unit
-def test_recovery_skips_consumption_after_the_trainer_failed_to_release(tmp_path, monkeypatch) -> None:
-    """A committed batch cannot train twice even if the trainer fails after the commit."""
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(st.integers(1, 5))
+def test_recovery_rejects_each_gap_after_the_last_checkpoint_without_rewriting_history(missing: int) -> None:
+    with TemporaryDirectory() as root:
+        tmp_path = Path(root)
+        agent_record_dir = tmp_path / "agent-record"
+        backend_factory = repository_factory(tmp_path)
+
+        def start():
+            return build_training_dispatcher(
+                SourceRecordingComponent(), tmp_path, backend_factory, agent_record_dir=agent_record_dir
+            )
+
+        with start() as first:
+            for index in (1, 2, 3):
+                train_item(first, index)
+        assert [record.commit_number for record in committed_records(agent_record_dir)] == list(range(1, 7))
+        delete_commits(agent_record_dir, missing)
+        damaged = committed_records(agent_record_dir)
+        with start() as reopened, pytest.raises(ReefError, match="corrupt"):
+            reopened.lifecycle.registry.get_or_create("math")
+        assert committed_records(agent_record_dir) == damaged
+
+
+@pytest.mark.integration
+def test_release_failure_then_loss_of_the_checkpoint_record_replays_the_job_once(
+    dispatcher_stack, tmp_path, monkeypatch
+) -> None:
     agent_record_dir = tmp_path / "agent-record"
     backend_factory = repository_factory(tmp_path)
-    first_component = SourceRecordingComponent(tmp_path / "first")
-    first = build_training_dispatcher(first_component, tmp_path, backend_factory, agent_record_dir=agent_record_dir)
+    component = SourceRecordingComponent(tmp_path / "first")
+    first = build_training_dispatcher(component, tmp_path, backend_factory, agent_record_dir=agent_record_dir)
     scenario = first.lifecycle.registry.get_or_create("math")
 
     original_release = scenario.trainer.job_data.requests.release
@@ -576,39 +638,9 @@ def test_recovery_skips_consumption_after_the_trainer_failed_to_release(tmp_path
     # The failed cycle does not wake its worker again; the worker polls the recovered running job.
     monkeypatch.setattr(training_workers, "POLL_SECONDS", 0.01)
     train_item(first, 1)
-    assert first_component.trained_data == [["i1"]]
+    assert component.trained_data == [["i1"]]
     assert crash["armed"] is False
     first.close()
-
-    second_component = SourceRecordingComponent(tmp_path / "second")
-    second = build_training_dispatcher(second_component, tmp_path, backend_factory, agent_record_dir=agent_record_dir)
-    recovered = second.lifecycle.registry.get_or_create("math")
-    assert recovered.commit_number == 3
-
-    train_item(second, 2)
-    assert second_component.trained_data == [["i2"]]
-    # The job's three commits land on the scenario that serves now; a failed cycle can replace the instance.
-    wait_until(
-        lambda: second.lifecycle.registry.get_or_create("math").commit_number == 6,
-        message="the job's commits did not all land",
-    )
-    second.close()
-
-
-@pytest.mark.unit
-def test_recovery_adopts_a_checkpoint_whose_record_was_lost(dispatcher_stack, tmp_path) -> None:
-    """Crash window: checkpoint published to the snapshot chain, record never appended.
-
-    The checkpoint head is then ahead of the commit history. Its metadata carries
-    the same record fields, so recovery adopts it and heals the history.
-    """
-    agent_record_dir = tmp_path / "agent-record"
-    backend_factory = repository_factory(tmp_path)
-    component = SourceRecordingComponent(tmp_path / "exported")
-    first = dispatcher_stack.enter_context(
-        build_training_dispatcher(component, tmp_path, backend_factory, agent_record_dir=agent_record_dir)
-    )
-    train_item(first, 1)
     submitted, checkpoint, _ = committed_records(agent_record_dir)
     assert checkpoint.checkpoint is True
     assert checkpoint.activated is True
@@ -648,36 +680,29 @@ def test_recovery_adopts_a_checkpoint_whose_record_was_lost(dispatcher_stack, tm
     wait_for_jobs(second, 1)
     assert [record.commit_number for record in committed_records(agent_record_dir)] == [1, 2, 3]
     assert component.trained_data == [["i1"]]
+    second.close()
+    third_component = SourceRecordingComponent(tmp_path / "third")
+    third = build_training_dispatcher(third_component, tmp_path, backend_factory, agent_record_dir=agent_record_dir)
+    recovered = third.lifecycle.registry.get_or_create("math")
+    assert recovered.commit_number == 3
 
-
-@pytest.mark.unit
-def test_recovery_rejects_a_gapped_log(dispatcher_stack, tmp_path) -> None:
-    agent_record_dir = tmp_path / "agent-record"
-    backend_factory = repository_factory(tmp_path)
-    # The component saves no checkpoint, so every commit lies after the checkpointed commit number 0.
-    first = dispatcher_stack.enter_context(
-        build_training_dispatcher(
-            SourceRecordingComponent(), tmp_path, backend_factory, agent_record_dir=agent_record_dir
-        )
+    train_item(third, 2)
+    assert third_component.trained_data == [["i2"]]
+    # The job's three commits land on the scenario that serves now; a failed cycle can replace the instance.
+    wait_until(
+        lambda: third.lifecycle.registry.get_or_create("math").commit_number == 6,
+        message="the job's commits did not all land",
     )
-    for index in (1, 2, 3):
-        train_item(first, index)
-    assert [record.commit_number for record in committed_records(agent_record_dir)] == [1, 2, 3, 4, 5, 6]
-
-    delete_commits(agent_record_dir, 3)
-
-    second = dispatcher_stack.enter_context(
-        build_training_dispatcher(
-            SourceRecordingComponent(), tmp_path, backend_factory, agent_record_dir=agent_record_dir
-        )
-    )
-    with pytest.raises(ReefError, match="corrupt"):
-        second.lifecycle.registry.get_or_create("math")
+    third.close()
+    assert [row.training_job_id for row in committed_records(agent_record_dir)] == [
+        component.submitted[0].job_id
+    ] * 3 + [third_component.submitted[0].job_id] * 3
 
 
-@pytest.mark.unit
-def test_no_commit_log_without_an_agent_record_dir(dispatcher_stack, tmp_path) -> None:
-    """In-memory deployments keep pre-log semantics: version-chain-only recovery."""
+@pytest.mark.integration
+def test_memory_only_restart_forgets_failed_jobs_but_recovers_a_published_checkpoint(
+    dispatcher_stack, tmp_path
+) -> None:
     backend_factory = repository_factory(tmp_path)
     component = SourceRecordingComponent()
     first = dispatcher_stack.enter_context(build_training_dispatcher(component, tmp_path, backend_factory))
@@ -691,40 +716,32 @@ def test_no_commit_log_without_an_agent_record_dir(dispatcher_stack, tmp_path) -
     # The component saved no checkpoint, so the job failed and published no snapshot.
     assert committed["metrics"]["training_job"]["event"] == "failed"
     assert not list(tmp_path.rglob("*.sqlite3"))
-
-    # Recovery still works from the snapshot chain, as before the commit history
-    # existed: the step reverts to the checkpointed 0.
+    first.close()
     second = dispatcher_stack.enter_context(
-        build_training_dispatcher(SourceRecordingComponent(), tmp_path, backend_factory)
+        build_training_dispatcher(SourceRecordingComponent(tmp_path / "exported"), tmp_path, backend_factory)
     )
     recovered = second.lifecycle.registry.get_or_create("math")
     assert recovered.commit_number == 0
     assert recovered.store.history() == ()
     assert second.training_status.build()["scenarios"]["math"]["last_training_commit"] is None
-
-
-@pytest.mark.unit
-def test_checkpoint_status_metrics_survive_without_a_commit_log(tmp_path) -> None:
-    backend_factory = repository_factory(tmp_path)
-    first = build_training_dispatcher(SourceRecordingComponent(tmp_path / "exported"), tmp_path, backend_factory)
-    train_item(first, 1)
-    checkpoint = first.lifecycle.registry.get_or_create("math").store.history()[1]
+    train_item(second, 1)
+    checkpoint = second.lifecycle.registry.get_or_create("math").store.history()[1]
     assert checkpoint.checkpoint is True
 
-    first.close()
+    second.close()
     # Inspect checkpoint recovery before the worker can commit the missing job's failure.
-    second = build_training_dispatcher(SourceRecordingComponent(), tmp_path, backend_factory, hold_local_cycles=True)
-    recovered = second.lifecycle.registry.get_or_create("math")
+    third = build_training_dispatcher(SourceRecordingComponent(), tmp_path, backend_factory, hold_local_cycles=True)
+    recovered = third.lifecycle.registry.get_or_create("math")
 
     # The snapshot chain ends at the checkpoint, so recovery returns to its step and metrics.
     assert recovered.commit_number == 2
     assert not recovered.store.durable
-    recovered_status = second.training_status.build()["scenarios"]["math"]["last_training_commit"]
+    recovered_status = third.training_status.build()["scenarios"]["math"]["last_training_commit"]
     assert recovered_status["commit_number"] == 2
     assert recovered_status["metrics"] == checkpoint.metrics
     assert not list(tmp_path.rglob("*.sqlite3"))
 
-    second.close()
+    third.close()
 
 
 def build_harness_evolve_dispatcher(
@@ -761,16 +778,22 @@ def train(dispatcher: Dispatcher, jobs: HarnessJobs, request_id: str, *, scenari
     dispatcher.records.accept_request(scenario, train_request(request_id, jobs), request_id=request_id)
 
 
-@pytest.mark.unit
-def test_harness_growth_does_not_block_acceptance_or_other_scenarios(tmp_path) -> None:
+@pytest.mark.integration
+def test_a_blocked_harness_accepts_reports_and_another_scenario_can_queue_fail_and_retry(tmp_path) -> None:
     started = Event()
     release = Event()
 
+    calls = []
+
     def blocking_method(workspace, services):
-        if workspace.request().id != "a-t1":
-            return
-        started.set()
-        assert release.wait(10)
+        request_id = workspace.request().id
+        if request_id == "a-t1":
+            started.set()
+            assert release.wait(60)
+        else:
+            calls.append(request_id)
+            if request_id == "b-t1":
+                raise RuntimeError("the method failed")
 
     dispatcher, jobs = build_harness_evolve_dispatcher(tmp_path, harness_repository(tmp_path), method=blocking_method)
     for name in ("skills-a", "skills-b"):
@@ -779,92 +802,43 @@ def test_harness_growth_does_not_block_acceptance_or_other_scenarios(tmp_path) -
     assert started.wait(5), "harness growth did not start in time"
     dispatcher.records.accept_record(trace_inference("a-i1", scenario="skills-a"))
 
-    returned = Event()
-    errors: list[Exception] = []
-
-    def accept_report() -> None:
+    with dispatcher, ThreadPoolExecutor(2) as readers:
         try:
-            dispatcher.records.accept_record(
-                trace_report("a-r1", "a-i1", scenario="skills-a"),
+            report = readers.submit(
+                dispatcher.records.accept_record, trace_report("a-r1", "a-i1", scenario="skills-a")
             )
-        except Exception as exc:
-            errors.append(exc)
+            response = readers.submit(dispatcher.training_status.build)
+            report.result(10)
+            status = response.result(10)["scenarios"]["skills-a"]
+            assert status["commit_number"] == 1
+            assert status["last_training_commit"]["metrics"]["training_job"]["event"] == "submitted"
+            train(dispatcher, jobs, "b-t1", scenario="skills-b")
+            # Control admits the second scenario while the single training worker is busy.
+            wait_for_commit(dispatcher, 1, scenario="skills-b")
+            assert dispatcher.training_status.build()["scenarios"]["skills-a"]["commit_number"] == 1
         finally:
-            returned.set()
-
-    request = Thread(target=accept_report)
-    request.start()
-    status_values = []
-    status_returned = Event()
-
-    def read_status() -> None:
-        try:
-            status_values.append(dispatcher.training_status.build())
-        except Exception as exc:
-            errors.append(exc)
-        finally:
-            status_returned.set()
-
-    status_request = Thread(target=read_status)
-    status_request.start()
-    try:
-        # The proposer holds until ``release``, which only this block's end sets.
-        assert returned.wait(5), "report acceptance waited for harness growth"
-        assert status_returned.wait(5), "status waited for harness growth"
-        status = status_values[0]["scenarios"]["skills-a"]
-        # The step's job is submitted, and runs while the scenario takes reports.
-        assert status["commit_number"] == 1
-        assert status["last_training_commit"]["metrics"]["training_job"]["event"] == "submitted"
-        train(dispatcher, jobs, "b-t1", scenario="skills-b")
-        wait_for_commit(dispatcher, 1, scenario="skills-b")
-    finally:
-        release.set()
-        request.join()
-        status_request.join()
-
-    assert errors == []
-    scenario = dispatcher.lifecycle.registry.get_or_create("skills-a")
-    wait_for_commit(dispatcher, 2, scenario="skills-a")
-    assert scenario.commit_number == 2
-    dispatcher.close()
+            release.set()
+        wait_for_commit(dispatcher, 2, scenario="skills-a")
+        assert dispatcher.training_status.build()["scenarios"]["skills-a"]["commit_number"] == 2
+        wait_for_commit(dispatcher, 2, scenario="skills-b")
+        committed = dispatcher.training_status.build()["scenarios"]["skills-b"]["last_training_commit"]
+        assert committed["metrics"]["skipped"] == "request failed"
+        assert committed["metrics"]["error"] == "RuntimeError: the method failed"
+        assert committed["metrics"]["training_job"]["event"] == "failed"
+        assert calls == ["b-t1"]
+        train(dispatcher, jobs, "b-t2", scenario="skills-b")
+        wait_for_commit(dispatcher, 4, scenario="skills-b")
+        assert calls == ["b-t1", "b-t2"]
+        committed = dispatcher.training_status.build()["scenarios"]["skills-b"]["last_training_commit"]
+        assert committed["metrics"]["skipped"] == "the method left the head tree unchanged"
+        assert dispatcher.training_status.build()["error"] is None
 
 
-@pytest.mark.unit
-def test_a_failed_harness_job_ends_with_its_error_and_the_next_request_trains(tmp_path) -> None:
-    calls = 0
-    should_fail = True
-
-    def method(workspace, services):
-        nonlocal calls
-        calls += 1
-        if should_fail:
-            raise RuntimeError("the method failed")
-
-    dispatcher, jobs = build_harness_evolve_dispatcher(tmp_path, harness_repository(tmp_path), method=method)
-    create_harness_scenario(dispatcher, "skills")
-    train(dispatcher, jobs, "t1")
-
-    # The step's job fails, and its end names the error: the job consumed the request, and no step runs it again.
-    wait_for_commit(dispatcher, 2, scenario="skills")
-    committed = dispatcher.training_status.build()["scenarios"]["skills"]["last_training_commit"]
-    assert committed["metrics"]["skipped"] == "request failed"
-    assert committed["metrics"]["error"] == "RuntimeError: the method failed"
-    assert committed["metrics"]["training_job"]["event"] == "failed"
-    assert calls == 1
-
-    should_fail = False
-    train(dispatcher, jobs, "t2")
-    wait_for_commit(dispatcher, 4, scenario="skills")
-    assert calls == 2
-    committed = dispatcher.training_status.build()["scenarios"]["skills"]["last_training_commit"]
-    assert committed["metrics"]["skipped"] == "the method left the head tree unchanged"
-    assert dispatcher.training_status.build()["error"] is None
-    dispatcher.close()
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failure_point", ["stage", "publish", "commit_history"])
-def test_artifact_commit_failure_keeps_the_pending_request_retryable(tmp_path, monkeypatch, failure_point) -> None:
+def test_checkpoint_faults_before_and_after_the_write_leave_one_submission_and_one_publication(
+    tmp_path, monkeypatch, failure_point
+) -> None:
     agent_record_dir = tmp_path / "records" if failure_point == "commit_history" else None
     dispatcher, backend = build_saved_artifact_dispatcher(
         tmp_path,
@@ -878,7 +852,45 @@ def test_artifact_commit_failure_keeps_the_pending_request_retryable(tmp_path, m
     assert submitted is not None
     pending = scenario.trainer.pending_request
     assert pending is not None
-    scenario.training_commits.commit(submitted)
+
+    def commit_after_release_failure(result: TrainingCommit) -> None:
+        pending = scenario.trainer.pending_request
+        commits_before = scenario.commit_number
+        state_before = dict(scenario.trainer.state)
+        requests = scenario.trainer.job_data.requests
+        release = requests.release
+
+        def fail_after_effect(record_ids):
+            release(record_ids)
+            raise RuntimeError("injected release_requests failure")
+
+        # The record is stored, and the commit then fails.
+        with monkeypatch.context() as patch:
+            patch.setattr(requests, "release", fail_after_effect)
+            with pytest.raises(RuntimeError, match="injected release_requests failure"):
+                scenario.training_commits.commit(result)
+        assert scenario.commit_number == commits_before
+        assert scenario.trainer.state == state_before
+        assert scenario.trainer.pending_request is pending
+        recorded = scenario.store.history()
+        assert len(recorded) == commits_before + 1
+        with pytest.raises(RuntimeError, match="does not match the pending commit"):
+            scenario.training_commits.commit(replace(result, state={"steps": 999}))
+
+        scenario.training_commits.commit(result)
+
+        assert scenario.commit_number == commits_before + 1
+        assert scenario.trainer.state == result.state
+        assert scenario.trainer.pending_request is None
+        # A second publication of the checkpoint would give the record another snapshot.
+        assert scenario.store.history() == recorded
+        assert scenario.repository.require_current_artifact() == recorded[-1].snapshot
+
+    if failure_point == "commit_history":
+        commit_after_release_failure(submitted)
+    else:
+        scenario.training_commits.commit(submitted)
+    assert scenario.trainer.pending_request is None
     submitted_state = dict(scenario.trainer.state)
     result = checkpoint_commit(scenario)
 
@@ -900,73 +912,27 @@ def test_artifact_commit_failure_keeps_the_pending_request_retryable(tmp_path, m
     assert scenario.repository.require_current_artifact() == active
     assert scenario.commit_number == 1
     assert scenario.trainer.state == submitted_state
-    scenario.training_commits.commit(result)
+    if failure_point == "commit_history":
+        commit_after_release_failure(result)
+    else:
+        scenario.training_commits.commit(result)
 
     # The component ran the one job of the pending batch, once.
     assert [job.job_id for job in backend.submitted] == [submitted.training_job_id]
     assert scenario.trainer.state == result.state
     assert scenario.repository.require_current_artifact() != active
     assert len(scenario.store.history()) == 2
+    assert [row.checkpoint for row in scenario.store.history()] == [False, True]
+    assert {row.training_job_id for row in scenario.store.history()} == {submitted.training_job_id}
     dispatcher.close()
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("event", ["submitted", "checkpoint"])
-def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp_path, monkeypatch, event) -> None:
-    dispatcher, backend = build_saved_artifact_dispatcher(tmp_path, agent_record_dir=tmp_path / "records")
-    scenario = dispatcher.lifecycle.registry.get_or_create("math")
-    wait_for_serving(dispatcher)
-    queue_request(scenario, "i1", request_id="r1")
-    result = checked_commit(scenario)
-    assert result is not None
-    if event == "checkpoint":
-        scenario.training_commits.commit(result)
-        result = checkpoint_commit(scenario)
-    pending = scenario.trainer.pending_request
-    assert (pending is None) == (event == "checkpoint")
-    commits_before = scenario.commit_number
-    state_before = dict(scenario.trainer.state)
-    requests = scenario.trainer.job_data.requests
-    release = requests.release
-
-    def fail_after_effect(record_ids):
-        release(record_ids)
-        raise RuntimeError("injected release_requests failure")
-
-    # The record is stored, and the commit then fails.
-    with monkeypatch.context() as patch:
-        patch.setattr(requests, "release", fail_after_effect)
-        with pytest.raises(RuntimeError, match="injected release_requests failure"):
-            scenario.training_commits.commit(result)
-    assert scenario.commit_number == commits_before
-    assert scenario.trainer.state == state_before
-    assert scenario.trainer.pending_request is pending
-    recorded = scenario.store.history()
-    assert len(recorded) == commits_before + 1
-    with pytest.raises(RuntimeError, match="does not match the pending commit"):
-        scenario.training_commits.commit(replace(result, state={"steps": 999}))
-
-    scenario.training_commits.commit(result)
-
-    assert scenario.commit_number == commits_before + 1
-    assert scenario.trainer.state == result.state
-    assert scenario.trainer.pending_request is None
-    # A second publication of the checkpoint would give the record another snapshot.
-    assert scenario.store.history() == recorded
-    assert scenario.repository.require_current_artifact() == recorded[-1].snapshot
-    # The training worker hands the queued job to the component on its own thread.
-    wait_until(lambda: bool(backend.submitted), message="the training worker did not run the job")
-    assert [job.job_id for job in backend.submitted] == [result.training_job_id]
-    dispatcher.close()
-
-
-@pytest.mark.unit
-def test_durable_local_backend_recovers_after_post_commit_notification_failure(tmp_path) -> None:
+@pytest.mark.integration
+def test_no_artifact_notification_recovery_serializes_activation_and_survives_restart(tmp_path) -> None:
+    backend_factory = harness_repository(tmp_path)
     synchronization_timeout_seconds = 10
     agent_record_dir = tmp_path / "agent-record"
-    dispatcher, jobs = build_harness_evolve_dispatcher(
-        tmp_path, harness_repository(tmp_path), agent_record_dir=agent_record_dir
-    )
+    dispatcher, jobs = build_harness_evolve_dispatcher(tmp_path, backend_factory, agent_record_dir=agent_record_dir)
     original = create_harness_scenario(dispatcher, "skills")
     # The creation's artifact is the scenario's root snapshot.
     activation_target = original.repository.materialize(original.repository.start_artifact).artifact_id
@@ -1021,7 +987,7 @@ def test_durable_local_backend_recovers_after_post_commit_notification_failure(t
     # The step's job committed its submission (step 1) and, after the recovery, its end (step 2).
     wait_for_commit(dispatcher, 2, scenario="skills")
     recovered = dispatcher.lifecycle.registry.get_or_create("skills")
-    assert recovered is not original
+    assert recovered is not None and recovered is not original
     assert recovered.records.read("skills", "i1") is not None
     assert recovered.records.read("skills", "r1") is not None
     status = dispatcher.training_status.build()["scenarios"]["skills"]
@@ -1033,58 +999,39 @@ def test_durable_local_backend_recovers_after_post_commit_notification_failure(t
     assert records[1].metrics is not None
     assert records[1].metrics["skipped"] == "the method left the head tree unchanged"
 
-    train(dispatcher, jobs, "t2")
-    wait_for_commit(dispatcher, 4, scenario="skills")
-
-    assert [record.commit_number for record in committed_records(agent_record_dir, scenario="skills")] == [1, 2, 3, 4]
-    status = dispatcher.training_status.build()["scenarios"]["skills"]
-    assert status["commit_number"] == 4
-    assert status["last_training_commit"]["commit_number"] == 4
-    dispatcher.close()
-
-
-@pytest.mark.unit
-def test_no_artifact_commit_appends_a_record_and_survives_a_restart(tmp_path) -> None:
-    """A step that publishes no artifact must still enter the commit history.
-
-    Harness evolution frequently proposes nothing (or a losing candidate);
-    the trainer still consumed records and advanced its algorithm state.
-    Recording that progress keeps the commit history the single durable commit point: a
-    crash loses neither the batch nor the record watermark, and recovery
-    restores the step, the state, and the record progress without re-training compacted rows.
-    """
-    agent_record_dir = tmp_path / "agent-record"
-    backend_factory = harness_repository(tmp_path)
-    first, jobs = build_harness_evolve_dispatcher(tmp_path, backend_factory, agent_record_dir=agent_record_dir)
-    create_harness_scenario(first, "skills")
-    first.records.accept_record(trace_inference("i1"))
-    first.records.accept_record(trace_report("r1", "i1"))
-    scenario = first.lifecycle.registry.get_or_create("skills")
-    train(first, jobs, "t1")
-    # The step's job commits its submission, which consumes the request, and its end.
-    wait_for_commit(first, 2, scenario="skills")
-    assert scenario.commit_number == 2
-    committed = first.training_status.build()["scenarios"]["skills"]["last_training_commit"]
-    assert committed["commit_number"] == 2
-    assert committed["metrics"]["skipped"] == "the method left the head tree unchanged"
+    scenario = recovered
+    committed = status["last_training_commit"]
     submitted, ended = committed_records(agent_record_dir, scenario="skills")
     assert (submitted.commit_number, ended.commit_number) == (1, 2)
     assert submitted.checkpoint is False and ended.checkpoint is False
     current = scenario.repository.require_current_artifact()
     located = scenario.store.history()
     assert located[0].snapshot == located[1].snapshot == current  # no new artifact published
+    assert ended.algorithm_state is not None
     state = JobLoopState.from_dict(ended.algorithm_state)
-    assert state.jobs == () and state.finished_jobs == 1 and state.last_job.event == "finished"
+    assert (
+        state.jobs == ()
+        and state.finished_jobs == 1
+        and state.last_job is not None
+        and state.last_job.event == "finished"
+    )
     # A job consumes only its request, so the records of the scenario stay unconsumed.
     assert submitted.high_water_sequence == ended.high_water_sequence == 0
     assert submitted.consumed_ids == frozenset({"t1"})
-
+    dispatcher.close()
     second, jobs = build_harness_evolve_dispatcher(tmp_path, backend_factory, agent_record_dir=agent_record_dir)
     recovered = second.lifecycle.registry.get_or_create("skills")
+    assert recovered is not None
     assert recovered.commit_number == 2
     assert recovered.trainer.state == ended.algorithm_state
     assert second.training_status.build()["scenarios"]["skills"]["last_training_commit"] == committed
-    first.close()
+    train(second, jobs, "t2")
+    wait_for_commit(second, 4, scenario="skills")
+
+    assert [record.commit_number for record in committed_records(agent_record_dir, scenario="skills")] == [1, 2, 3, 4]
+    status = second.training_status.build()["scenarios"]["skills"]
+    assert status["commit_number"] == 4
+    assert status["last_training_commit"]["commit_number"] == 4
     second.close()
 
 
@@ -1143,97 +1090,10 @@ def test_a_commit_record_with_another_snapshot_differs_unless_it_has_a_selection
     assert commits.CommitRecord.from_dict(selected.to_dict()) == selected
 
 
-@pytest.mark.unit
-def test_snapshot_catalog_caches_projections_and_reads_history_once_per_commit(tmp_path) -> None:
-    storage = SQLiteScenarioStorage(tmp_path / "records")
-    dispatcher = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=live_objects(),
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=storage,
-        coordination=memory_coordination(),
-    ).start()
-    try:
-        scenario = dispatcher.lifecycle.registry.get_or_create("math")
-        base_id = scenario.serving_artifact_id()
-        calls = 0
-        real_history = scenario.store.history
-        test_thread = threading.current_thread()
-
-        def counting_history():
-            nonlocal calls
-            # The dispatcher's workers read the history too, on their own threads: count the reads of this test.
-            if threading.current_thread() is test_thread:
-                calls += 1
-            return real_history()
-
-        scenario.store.history = counting_history
-        scenario.artifact_catalog.artifacts()
-        assert calls <= 1
-        calls = 0
-        # Repeat reads at the same commit hit the projection cache with zero history reads.
-        scenario.artifact_catalog.artifacts()
-        scenario.artifact_catalog.harness_snapshot_rows()
-        scenario.commit_artifacts.artifact_snapshot(base_id, None)
-        assert calls == 0
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_the_published_artifacts_follow_each_commit_and_read_no_history_between_commits(tmp_path) -> None:
-    from reef.artifact.artifact import Artifact
-
-    dispatcher = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=live_objects(),
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-        coordination=memory_coordination(),
-    ).start()
-    try:
-        scenario = dispatcher.lifecycle.registry.get_or_create("math")
-
-        def read_from_the_store() -> tuple[str, tuple[str, ...]]:
-            """What the publisher named before ``published_artifacts``: both values, each from a read of the history."""
-            active = tuple(
-                each["active"] for each in scenario.artifact_status().values() if each["active"] is not None
-            )
-            return scenario.serving_artifact_id(), active
-
-        first = scenario.serving_artifact_id()
-        assert scenario.published_artifacts() == read_from_the_store() == (first, (first,))
-        candidate = tmp_path / "v2"
-        candidate.mkdir()
-        (candidate / "model.txt").write_text("v2")
-        scenario.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
-        second = scenario.serving_artifact_id()
-        assert second != first
-        assert scenario.published_artifacts() == read_from_the_store() == (second, (second,))
-        scenario.artifact_changes.activate(first)
-        assert scenario.published_artifacts() == read_from_the_store() == (first, (first,))
-
-        calls = 0
-        real_history = scenario.store.history
-        test_thread = threading.current_thread()
-
-        def counting_history():
-            nonlocal calls
-            # The dispatcher's publisher reads the history too, on its own threads: count the reads of this test.
-            if threading.current_thread() is test_thread:
-                calls += 1
-            return real_history()
-
-        scenario.store.history = counting_history
-        # Nothing was committed since the last call, so the publisher's read of an idle scenario reads no history.
-        assert scenario.published_artifacts() == (first, (first,))
-        assert calls == 0
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_non_control_scenario_access_follows_activate_without_reloading(tmp_path, monkeypatch) -> None:
+@pytest.mark.integration
+def test_a_warm_catalog_and_a_read_only_follower_track_commits_and_repeated_activation_without_reloads(
+    tmp_path, monkeypatch
+) -> None:
     from reef.artifact.artifact import Artifact
     from reef.control.scenario.access import ScenarioAccess
 
@@ -1254,21 +1114,51 @@ def test_non_control_scenario_access_follows_activate_without_reloading(tmp_path
     ).start()
     try:
         writer_scenario = writer.lifecycle.registry.get_or_create("math")
-        first_artifact = writer_scenario.serving_artifact_id()
+        scenario = writer_scenario
+        assert scenario is not None
+        base_id = scenario.serving_artifact_id()
+        assert base_id
+        calls = 0
+        real_history = scenario.store.history
+        test_thread = threading.current_thread()
+
+        def counting_history():
+            nonlocal calls
+            # The dispatcher's workers read the history too, on their own threads: count the reads of this test.
+            if threading.current_thread() is test_thread:
+                calls += 1
+            return real_history()
+
+        monkeypatch.setattr(scenario.store, "history", counting_history)
+        scenario.artifact_catalog.artifacts()
+        assert calls <= 1
+        calls = 0
+        # Repeat reads at the same commit hit the projection cache with zero history reads.
+        scenario.artifact_catalog.artifacts()
+        scenario.artifact_catalog.harness_snapshot_rows()
+        scenario.commit_artifacts.artifact_snapshot(base_id, None)
+        assert calls == 0
+
+        def read_from_the_store() -> tuple[str, tuple[str, ...]]:
+            """What the publisher named before ``published_artifacts``: both values, each from a read of the history."""
+            active = tuple(
+                each["active"] for each in scenario.artifact_status().values() if each["active"] is not None
+            )
+            return scenario.serving_artifact_id(), active
+
+        first = base_id
+        assert scenario.published_artifacts() == read_from_the_store() == (first, (first,))
         candidate = tmp_path / "v2"
         candidate.mkdir()
         (candidate / "model.txt").write_text("v2")
-        writer_scenario.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
-        second_artifact = writer_scenario.serving_artifact_id()
-        assert second_artifact != first_artifact
-
-        # Load follower after commit 1, then activate first_artifact in writer (commit 2).
+        scenario.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
+        second = scenario.serving_artifact_id()
+        assert second is not None and second != first
+        assert scenario.published_artifacts() == read_from_the_store() == (second, (second,))
         follower_access = ScenarioAccess(follower.lifecycle.registry, runs_control=False)
         with follower_access.locked("math") as initial:
             before_commit = initial.commit_number
             assert before_commit >= 1
-        writer_scenario.artifact_changes.activate(first_artifact)
-
         load_calls = 0
         real_load = follower.lifecycle.registry.factory.load_or_create
 
@@ -1278,10 +1168,17 @@ def test_non_control_scenario_access_follows_activate_without_reloading(tmp_path
             return real_load(*args, **kwargs)
 
         monkeypatch.setattr(follower.lifecycle.registry.factory, "load_or_create", counting_load)
-        with follower_access.locked("math") as updated:
-            assert updated is initial
-            assert updated.commit_number == before_commit + 1
-            assert updated.active_artifact_ids() == {"weights": first_artifact}
+        for offset, artifact_id in enumerate((first, second, first), start=1):
+            scenario.artifact_changes.activate(artifact_id)
+            assert scenario.published_artifacts() == read_from_the_store() == (artifact_id, (artifact_id,))
+            calls = 0
+            assert scenario.published_artifacts() == (artifact_id, (artifact_id,))
+            assert calls == 0
+            with follower_access.locked("math") as updated:
+                assert updated is initial
+                assert updated.commit_number == before_commit + offset
+                assert updated.active_artifact_ids() == {"weights": artifact_id}
+                assert updated.artifact_catalog.artifacts() == scenario.artifact_catalog.artifacts()
         assert load_calls == 0
     finally:
         follower.close()
