@@ -1834,3 +1834,39 @@ def test_only_an_integer_can_match_the_recorded_schedule_position(tmp_path, repl
             storage.complete("job", 0, reward=None, schedule_state=schedule.to_dict())
         else:
             save.schedule_progress(0)
+
+
+@pytest.mark.unit
+@settings(max_examples=4, deadline=None)
+@given(samples=st.integers(0, 100))
+def test_publication_requires_an_explicit_schedule_when_the_actor_saved_a_count(samples):
+    with TemporaryDirectory() as directory:
+        storage = _storage(Path(directory))
+        save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+        publication = {"step": 2, "metrics": {}, "objective": None, "algorithm_state": {}}
+        with storage.admit(rollout_id=0):
+            storage.begin_save("job", 0, reward=None, schedule_state=None, publication=publication)
+            hf, actor = storage.pair_paths(0)
+            _write_bytes(hf, 10)
+            checkpoint_storage.write_hf_export_marker(hf, 0)
+            _write_bytes(actor, 10)
+            (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0")
+            (actor / checkpoint_storage.SCHEDULER_SAMPLES).write_text(str(samples))
+            storage.record_saved("job", 0, reward=None, schedule_state=None)
+
+        record = save.checkpoint_record(0)
+        original = record.read_bytes()
+        changed = durable_io.read_json(record)
+        assert changed.pop("schedule_state") is None
+        durable_io.write_json(record, changed)
+        offered = []
+
+        def publish(owner, checkpoint):
+            offered.append(checkpoint.step)
+
+        with pytest.raises(CheckpointStorageError, match="schedule"):
+            save.retry_publication("job", 0, 2, publish_checkpoint=publish)
+        assert not offered and durable_io.read_json(record) == changed
+        record.write_bytes(original)
+        save.retry_publication("job", 0, 2, publish_checkpoint=publish)
+        assert offered == [2]

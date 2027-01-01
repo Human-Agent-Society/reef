@@ -850,6 +850,8 @@ class CheckpointStorage:
         rollout_id = record["rollout_id"]
         if not self.is_hf_export_complete(rollout_id):
             raise CheckpointStorageError(f"incomplete checkpoint export for rollout {rollout_id}")
+        if "scheduler_samples" in record and "schedule_state" not in record:
+            raise CheckpointStorageError("missing schedule state for checkpoint scheduler samples")
         counts = record.get("scheduler_samples", {})
         if not isinstance(counts, dict):
             raise CheckpointStorageError("invalid checkpoint scheduler samples")

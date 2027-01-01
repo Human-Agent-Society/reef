@@ -20,8 +20,14 @@ from tests.support.slime_stack import Stack, batch_for, parameters
 from reef.plugins.training_backend import SaveRoot, TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
-from reef.train.local_jobs import RESULT_FILE
-from reef.train.slime_backend.checkpoints import START_STATE, SlimeStart, published_start, write_published_start
+from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE
+from reef.train.slime_backend.checkpoints import (
+    PUBLISHED_START,
+    START_STATE,
+    SlimeStart,
+    published_start,
+    write_published_start,
+)
 from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorageError, RetentionSettings
 
 
@@ -435,7 +441,29 @@ def test_direct_abandonment_only_reconciles_the_matching_save(tmp_path, monkeypa
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("change", ["state", "link", "record", "marker", "samples"])
+def test_an_earlier_step_cannot_claim_the_same_start_or_export(tmp_path, monkeypatch):
+    _, save, job, _ = interrupted_retry(tmp_path, monkeypatch, True, None)
+    entries = save.job_directory(job.job_id) / CHECKPOINTS_FILE
+    original = entries.read_bytes()
+    changed = read_json(entries)
+    changed["checkpoints"][0]["step"] = 1
+    write_json(entries, changed)
+    offered = []
+
+    def publish(owner, checkpoint):
+        offered.append(checkpoint.step)
+
+    with pytest.raises(ValueError, match="no matching saved checkpoint"):
+        save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
+    assert not offered
+    assert "publication_result" not in read_json(save.checkpoint_record(0))
+    entries.write_bytes(original)
+    save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
+    assert offered == [2]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("change", ["state", "link", "relative", "record", "marker", "samples"])
 def test_a_change_during_transfer_keeps_the_export_pending(tmp_path, monkeypatch, change):
     stack, save, job, status = interrupted_retry(tmp_path, monkeypatch, True, None)
     start = save.rollout_start(0)
@@ -443,7 +471,8 @@ def test_a_change_during_transfer_keeps_the_export_pending(tmp_path, monkeypatch
     record = save.checkpoint_record(0)
     target = {
         "state": start / START_STATE,
-        "link": export / "reef-slime-start.json",
+        "link": export / PUBLISHED_START,
+        "relative": export / PUBLISHED_START,
         "record": record,
         "marker": export / ".reef-complete",
         "samples": save.megatron_checkpoint(0) / "reef_scheduler_samples.txt",
@@ -455,6 +484,10 @@ def test_a_change_during_transfer_keeps_the_export_pending(tmp_path, monkeypatch
             replace(SlimeStart.read(start), algorithm_state={"steps": True}).write(start)
         elif change == "link":
             write_published_start(export, save.rollout_start(1))
+        elif change == "relative":
+            changed = read_json(target)
+            changed["relative_start"] = save.rollout_start(1).relative_to(save.root).as_posix()
+            write_json(target, changed)
         elif change == "record":
             changed = read_json(record)
             changed["publication"]["algorithm_state"]["steps"] = 1.0
@@ -506,7 +539,7 @@ def test_worker_recovery_preserves_the_start_and_record_after_a_transfer_retry_f
         changed = read_json(record)
         changed["publication"]["algorithm_state"]["steps"] = 1.0
         write_json(record, changed)
-    paths = (start / START_STATE, export / "reef-slime-start.json", record)
+    paths = (start / START_STATE, export / PUBLISHED_START, record)
     before = [path.read_bytes() for path in paths]
     with pytest.raises(ValueError):
         save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)

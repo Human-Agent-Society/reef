@@ -32,6 +32,8 @@ from reef.train.slime_backend.checkpoints import (
     START_STATE,
     SlimeStart,
     published_start,
+    read_root_id,
+    resolve_published_start,
     write_published_start,
 )
 from reef.train.slime_backend.dataset import save_root
@@ -179,8 +181,14 @@ def check_publication_start(start: Path, export: Path, expected: SlimeStart, *, 
     link = export / PUBLISHED_START
     if any(path.is_symlink() for path in (start.parent, start, state, export, link)):
         raise ValueError("unsafe checkpoint start")
-    if (not allow_missing or link.exists()) and published_start(export) != str(start):
-        raise ValueError("no matching saved checkpoint for the published start")
+    if not allow_missing or link.exists():
+        # Import can use the root-relative path even when the absolute path is correct.
+        root = start.parent.parent
+        root_id = read_root_id(root)
+        if published_start(export) != str(start) or (
+            root_id is not None and resolve_published_start(export, root=root, root_id=root_id) != str(start)
+        ):
+            raise ValueError("no matching saved checkpoint for the published start")
     if (not allow_missing or state.exists()) and not same_checkpoint_state(
         asdict(SlimeStart.read(start)), asdict(expected)
     ):
@@ -212,7 +220,15 @@ def publish_saved_checkpoint(
 
         def check_entry(*, required: bool = False) -> bool:
             saved = saved_checkpoints(directory)
-            if not saved or saved[-1].step < step:
+            # Cancellation can leave an earlier step, but its paths must belong to another rollout.
+            recorded = bool(saved and saved[-1].step == step)
+            earlier = saved[:-1] if recorded else saved
+            if any(
+                entry.step >= step or entry.path == checkpoint.path or entry.artifact_path == checkpoint.artifact_path
+                for entry in earlier
+            ):
+                raise ValueError(f"no matching saved checkpoint for job {job_id} step {step}")
+            if not recorded:
                 if required:
                     raise ValueError("the saved checkpoint disappeared during publication")
                 return False
