@@ -6,6 +6,8 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.conversations import conversation, turn
 
 from reef.core.trajectory import index as trajectory_index
@@ -318,6 +320,59 @@ def test_the_index_links_the_calls_as_the_data_store_does() -> None:
     assert index.trajectory("missing") == ()
     assert index.continued("call-2") and index.continued("retry")
     assert not index.continued("call-3") and not index.continued("first")
+
+
+@settings(max_examples=12, deadline=None)
+@given(count=st.integers(3, 32), batch_size=st.integers(1, 10), position=st.integers(0, 31))
+@example(count=3, batch_size=1, position=0)
+@example(count=5, batch_size=3, position=2)
+def test_repeated_requests_take_constant_depth_and_remember_each_reply(count, batch_size, position):
+    """Equal requests share one prefix. A continuation can still select any retry via the answer it resends."""
+    chosen = position % count
+    first = conversation("r0", 1)
+    records = [
+        replace(
+            first,
+            agent_record_id=f"r{i}",
+            payload={**first.payload, "response": {"choices": [{"message": turn(2 * i + 1)}]}},
+        )
+        for i in range(count)
+    ]
+    later = conversation("later", 1)
+    later.payload["messages"] += [turn(2 * chosen + 1), turn(2)]
+    index = TrajectoryIndex()
+    linked = TrajectoryIndex()
+    ids = [record.agent_record_id for record in records]
+    with closing(LocalTaskFileStore(None)) as files, closing(SQLiteDataStore(None, files)) as store:
+        for offset in range(0, count, batch_size):
+            store.create("math", [record_item(r) for r in records[offset : offset + batch_size]])
+        store.create("math", [record_item(later)])
+        links = store.record_links("math", [f"math/{name}" for name in [*ids, "later"]])
+        for record in records:
+            index.add(record)
+            parent = links[f"math/{record.agent_record_id}"]
+            linked.add(
+                record, link=replace(parent, parent=parent.parent.removeprefix("math/") if parent.parent else None)
+            )
+        for current in (index, linked):
+            assert max(len(current.path(name)) for name in ids) == 2
+            assert current.conversations(ids) == [(ids[-1],)]
+            assert [current.next_call(name) for name in ids] == [*ids[1:], None]
+        index.add(later)
+        assert index.trajectory("later") == stored_trajectory(store, "later") == (f"r{chosen}", "later")
+        assert len(index.path("later")) <= 3
+        assert store.read("math", "math/later").content == record_item(later).content
+
+
+def test_a_reused_id_cannot_transfer_a_retry_to_an_unrelated_prompt():
+    index = TrajectoryIndex()
+    index.add(conversation("first", 1))
+    index.add(conversation("reused", 1))
+    index.forget(["reused"])
+    index.add(conversation("reused", 1, filler="different"))
+    index.add(conversation("last", 1))
+    assert index.is_end("reused")
+    assert index.next_call("reused") is None
 
 
 def test_forgetting_a_call_keeps_it_while_a_later_call_links_to_it() -> None:
