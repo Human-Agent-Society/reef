@@ -236,7 +236,7 @@ class GlobalWrites:
     possible: set[str]
     overwritten: set[str]
     aliases: set[str]
-    calls: set[str | None]
+    calls: list[tuple[str | None, bool]]
 
 
 def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrites:
@@ -246,7 +246,7 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
     possible: set[str] = set()
     overwritten: set[str] = set()
     aliases: set[str] = set()
-    calls: set[str | None] = set()
+    calls: list[tuple[str | None, bool]] = []
     replaced: set[str] = set()
 
     def write(name: str, binding: str | None) -> None:
@@ -262,8 +262,13 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             possible.update(info.bound & declared)
             # Resolve calls before assigning the result. A replaced name no longer
             # denotes its entry definition, even if the replacement has unknown effects.
-            for callee in info.calls:
-                calls.add(None if callee in hidden or callee in replaced else callee)
+            value = (
+                statement.value if isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return)) else None
+            )
+            direct = value.elts if isinstance(value, (ast.List, ast.Tuple, ast.Set)) else [value]
+            for call, callee in info.calls:
+                target = None if callee in hidden or callee in replaced else callee
+                calls.append((target, not conditional and target is not None and call in direct))
             # Class locals shadow the module only after their binding executes.
             if not conditional and isinstance(
                 statement, (ast.Assign, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef)
@@ -324,7 +329,7 @@ class LexicalBindings:
     declared: set[str]
     classes: list[ast.ClassDef]
     imports: set[tuple[str, str]]
-    calls: set[str | None]
+    calls: list[tuple[ast.Call, str | None]]
 
     def local_names(self, args: ast.arguments) -> set[str]:
         parameters = {arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg)}
@@ -337,7 +342,7 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
     declared: set[str] = set()
     classes: list[ast.ClassDef] = []
     imports: set[tuple[str, str]] = set()
-    calls: set[str | None] = set()
+    calls: list[tuple[ast.Call, str | None]] = []
     pending: list[tuple[ast.AST, frozenset[str]]] = [(node, frozenset()) for node in body]
     while pending:
         part, hidden = pending.pop()
@@ -378,12 +383,14 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
             bound.add(part.id)
         else:
             if isinstance(part, ast.Call):
-                calls.add(part.func.id if isinstance(part.func, ast.Name) and part.func.id not in hidden else None)
+                name = part.func.id if isinstance(part.func, ast.Name) and part.func.id not in hidden else None
+                calls.append((part, name))
             if isinstance(part, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and part.name:
                 bound.add(part.name)
             if isinstance(part, ast.MatchMapping) and part.rest:
                 bound.add(part.rest)
             pending.extend((node, hidden) for node in ast.iter_child_nodes(part))
+    calls.reverse()  # The traversal stack visits the last argument first.
     return LexicalBindings(bound, declared, classes, imports, calls)
 
 
@@ -425,36 +432,41 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
         return {key.removeprefix("@outer:") for key in names if key.startswith("@outer:")}
 
     def apply_calls(targets: set[str], definite: bool, names: set[str]) -> None:
-        """Follow each reachable definition once. Nested calls may execute conditionally."""
-        entry = enclosing(names)
-        outer = entry.copy()
-        pending = list(targets)
-        visited: set[str] = set()
-        while pending:
-            key = pending.pop()
-            if key in visited:
-                continue
-            visited.add(key)
+        """Resolve each helper at its call site and publish its writes before the next call."""
+        outer = enclosing(names).copy()
+        # A frame holds the next call to visit. Stop recursive cycles without using Python recursion.
+        stack = [(key, definite, 0) for key in targets]
+        active: dict[str, frozenset[str]] = {}
+        completed: dict[tuple[str, bool, frozenset[str]], set[str]] = {}
+        while stack:
+            key, certain, index = stack.pop()
+            if not index:
+                state = frozenset(outer)
+                if (key, certain, state) in completed:
+                    outer = completed[key, certain, state].copy()
+                    continue
+                active[key] = state
             summary = effects[key]
-            outer.update(f"{name}@other" for name in summary.possible)
-            if key not in targets:
-                for binding in summary.aliases:
-                    record_alias(outer, binding, 0)
-            for callee in summary.calls:
-                known = set(functions.get(callee, ())) & entry if callee else set()
-                pending.extend(known & effects.keys())
-                if not known or f"{callee}@other" in entry:
-                    # An unresolved call may replace any function visible at this call site.
+            if index < len(summary.calls):
+                callee, unconditional = summary.calls[index]
+                stack.append((key, certain, index + 1))
+                known = set(functions.get(callee, ())) & outer if callee else set()
+                resolved = len(known) == 1 and f"{callee}@other" not in outer
+                if not resolved:
                     outer.update(f"{name}@other" for name in functions)
-        # Only overwrites that remain definite at normal return survive the
-        # summary scan. They supersede any earlier, transitive alias imports.
-        for key in targets:
-            summary = effects[key]
-            if definite:
+                stack.extend(
+                    (child, certain and unconditional and resolved, 0)
+                    for child in known & effects.keys()
+                    if child not in active
+                )
+                continue
+            if certain:
                 for name in summary.overwritten:
                     bind(outer, name, module=True)
+            outer.update(f"{name}@other" for name in summary.possible)
             for binding in summary.aliases:
                 record_alias(outer, binding, 0)
+            completed[key, certain, active.pop(key)] = outer.copy()
         publish_outer(names, outer)
 
     def publish_outer(names: set[str], outer: set[str]) -> None:

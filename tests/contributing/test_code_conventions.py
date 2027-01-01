@@ -1383,3 +1383,31 @@ ignore = print
     assert len([f for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"]) == int(
         kind not in ("after", "lazy")
     )
+
+
+@pytest.mark.unit
+@given(reverse=st.booleans(), conditional=st.booleans(), depth=st.integers(0, 3))
+def test_nested_calls_see_the_bindings_left_by_earlier_helpers(policy, reverse, conditional, depth):
+    helpers = ""
+    action = "replace()"
+    for index in range(depth):
+        helpers += f"def helper{index}():\n    {action}\n"
+        action = f"helper{index}()"
+    if conditional:
+        action = "if flag: " + action
+    first, second = ("enable()", action) if reverse else (action, "enable()")
+    source = f"""ignore = print
+def enable():
+    global ignore
+    from contextlib import suppress as ignore
+def replace():
+    global enable
+    enable = print
+{helpers}def configure():
+    {first}
+    {second}
+configure()
+ignore(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert any(f.rule == "broad-except" for f in findings) == (reverse or conditional)
