@@ -49,6 +49,10 @@ class LaunchCancellation(ABC):
     def is_cancelled(self) -> bool:
         """Return whether executor construction should be cancelled."""
 
+    def is_forced(self) -> bool:
+        """Return whether shutdown grace waits should be skipped after cancellation."""
+        return False
+
 
 @dataclass(frozen=True)
 class ExecutorLaunch:

@@ -19,7 +19,14 @@ from time import monotonic
 from typing import Any
 
 from reef.core.errors import InternalError
-from reef.execution.executor.base import ExecutorFuture, SubmittingExecutor, check_rank, remaining_time, resolve_class
+from reef.execution.executor.base import (
+    ExecutorFuture,
+    LaunchCancellation,
+    SubmittingExecutor,
+    check_rank,
+    remaining_time,
+    resolve_class,
+)
 from reef.execution.executor.failure import ExecutorFailure, FailureState
 from reef.execution.executor.uniproc import ConcurrentExecutorFuture, shutdown_worker
 
@@ -168,10 +175,18 @@ class _Rank:
         self.process.close()
 
 
-def _join_all(ranks: Iterable[_Rank], grace_s: float) -> None:
+def _join_all(ranks: Iterable[_Rank], grace_s: float, *, cancellation: LaunchCancellation | None = None) -> None:
     deadline = monotonic() + grace_s
     for rank in ranks:
-        rank.process.join(remaining_time(deadline))
+        while rank.process.is_alive():
+            if cancellation is not None and cancellation.is_forced():
+                return
+            remaining = remaining_time(deadline)
+            if remaining is not None and remaining <= 0:
+                break
+            if cancellation is not None:
+                remaining = CANCEL_POLL_S if remaining is None else min(CANCEL_POLL_S, remaining)
+            rank.process.join(remaining)
 
 
 def _alive(ranks: Iterable[_Rank]) -> list[_Rank]:
@@ -226,6 +241,10 @@ class MultiprocExecutor(SubmittingExecutor):
                     drain_ready(pending, ready_now)
                     continue
                 if cancellation is not None and cancellation.is_cancelled():
+                    ready_now = [rank for rank in pending if rank.connection.poll(0)]
+                    if ready_now:
+                        drain_ready(pending, ready_now)
+                        continue
                     raise InterruptedError("executor launch cancelled")
                 remaining = remaining_time(deadline)
                 if cancellation is not None:
@@ -320,14 +339,19 @@ class MultiprocExecutor(SubmittingExecutor):
             self._monitor_thread.join()
         for rank in self._ranks:
             rank.enqueue_stop()
+        cancellation = self.config.cancellation
+        forced = cancellation is not None and cancellation.is_forced()
         if self.failure is not None:
             # Peers of a dead rank get no grace: the group cannot continue.
             for rank in _alive(self._ranks):
                 rank.process.terminate()
-        _join_all(self._ranks, STOP_GRACE_S)
+        if not forced:
+            _join_all(self._ranks, STOP_GRACE_S, cancellation=cancellation)
+            forced = cancellation is not None and cancellation.is_forced()
         for rank in _alive(self._ranks):
             rank.process.terminate()
-        _join_all(self._ranks, TERMINATE_GRACE_S)
+        if not forced:
+            _join_all(self._ranks, TERMINATE_GRACE_S, cancellation=cancellation)
         for rank in self._ranks:
             if rank.process.is_alive():
                 rank.process.kill()

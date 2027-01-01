@@ -46,6 +46,9 @@ class StackLaunchCancellation(LaunchCancellation):
     def is_cancelled(self) -> bool:
         return self.stack._stopping.is_set() or self.stack.stop_requested
 
+    def is_forced(self) -> bool:
+        return bool(self.stack.force_stop_requested)
+
 
 class _Stack:
     """Dependency orchestration over Executor RPCs, independent of placement.
