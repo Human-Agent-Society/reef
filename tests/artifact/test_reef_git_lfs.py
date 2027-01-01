@@ -4241,3 +4241,131 @@ def test_open_repository_uses_single_config_read_fast_path_for_configured_clone(
     assert any(cmd[:2] == ("lfs", "install") for cmd in commands.commands)
     assert run_git("--git-dir", git_dir, "config", "--local", "--get", "filter.lfs.clean") == "git-lfs clean -- %f"
     assert run_git("--git-dir", git_dir, "config", "--local", "--get", "filter.LFS.clean") == "git-lfs clean -- %f"
+
+
+@pytest.mark.unit
+def test_all_factory_ref_reads_bound_the_wait_for_a_silent_remote(tmp_path, monkeypatch):
+    from reef.artifact import git_lfs
+
+    limits = []
+
+    def refs(*args, **kwargs):
+        limits.append(kwargs["timeout_s"])
+        return {}
+
+    monkeypatch.setattr(git_lfs, "read_remote_refs", refs)
+    factory = GitLFSRepositoryBackend.factory(
+        "https://example.invalid/artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    assert not factory.has_persisted_registration("demo")
+    assert not factory.has_archived_registration("demo")
+    assert factory.persisted_registrations() == ()
+    assert limits == [git_lfs.REGISTRATION_CHECK_TIMEOUT_SECONDS] * 3
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+def test_git_cache_reclaims_cold_weights_but_retains_live_adapter_paths(tmp_path):
+    remote = tmp_path / "artifacts.git"
+    cache = tmp_path / "reader-cache"
+    writer = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "writer", cache_dir=tmp_path / "published")
+    reader = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "reader", cache_dir=cache)
+    first = writer.register(root_tree(tmp_path / "first", {"adapter/model.bin": "weights"}), metadata={})
+    saved = reader.materialize(first).local_path / "adapter"
+    latest = first
+    records = []
+    for step in range(5):
+        latest = writer.publish(root_tree(tmp_path / str(step), {"model.bin": str(step)}), expected_parent=latest)
+        records.append(latest)
+        assert (reader.materialize(latest).local_path / "model.bin").read_text() == str(step)
+    # Serving retains the adapter subdirectory after the temporary Artifact goes out of scope.
+    assert (saved / "model.bin").read_text() == "weights"
+    assert not (cache / records[0].revision).exists()
+    assert not (tmp_path / "published" / records[0].revision).exists()
+    del saved
+    assert (reader.materialize(records[0]).local_path / "model.bin").read_text() == "0"
+    assert not (cache / first.revision).exists()
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+@settings(max_examples=24, deadline=None)
+@given(retain=st.lists(st.booleans(), min_size=3, max_size=12))
+def test_cache_reclamation_never_removes_a_live_view_or_stored_content(retain):
+    from reef.artifact.git_lfs_cache import pin_checkout, trim_checkouts
+
+    with TemporaryDirectory() as root:
+        cache = Path(root)
+        content = cache / ("b" * 40)
+        content.mkdir()
+        live = []
+        for index, keep in enumerate(retain):
+            entry = cache / (f"{index:040x}" + (".component" if index % 2 else ""))
+            entry.mkdir()
+            view = pin_checkout(entry)
+            assert view is not None
+            if keep:
+                live.append(view / "adapter")
+        del view
+        trim_checkouts(cache / ".checkouts")
+        assert content.is_dir()
+        assert all(path.parent.is_dir() for path in live)
+        assert sum(path.is_dir() for path in cache.iterdir()) <= 2 + len(live) + git_lfs_workspace.KEPT_UPLOADS
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+@settings(max_examples=24, deadline=None)
+@given(readers=st.lists(st.booleans(), min_size=1, max_size=10), release_first=st.integers(min_value=0, max_value=10))
+def test_forgetting_a_checkout_waits_for_every_live_reader(readers, release_first):
+    from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout
+
+    with TemporaryDirectory() as root:
+        entry = Path(root) / ("a" * 40 + ".component")
+        entry.mkdir()
+        (entry / "weights").write_text("model")
+        paths = [pin_checkout(entry) / "weights" if file else pin_checkout(entry) for file in readers]
+        del paths[:release_first]
+        forget_checkout(entry)
+        while paths:
+            assert (entry / "weights").read_text() == "model"
+            paths.pop()
+        assert not entry.exists()
+        assert not (Path(root) / ".checkouts" / entry.name).exists()
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+def test_trim_retries_retirement_interrupted_after_rename(tmp_path, monkeypatch):
+    from reef.artifact.git_lfs_cache import forget_checkout, trim_checkouts
+
+    entry = tmp_path / ("c" * 40)
+    entry.mkdir()
+    (entry / "weights").write_text("model")
+
+    def interrupted(path):
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", interrupted)
+        forget_checkout(entry)
+    assert not entry.exists() and list(tmp_path.rglob("weights"))
+    trim_checkouts(tmp_path / ".checkouts")
+    assert not list(tmp_path.rglob("weights"))
+    assert not (tmp_path / ".checkouts" / entry.name).exists()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+def test_scenario_cleanup_honors_a_second_services_checkout(tmp_path, fake_git_lfs):
+    remote, cache = tmp_path / "artifacts.git", tmp_path / "cache"
+    control = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "control", cache_dir=cache)
+    reader = GitLFSRepositoryBackend("demo", remote, work_dir=tmp_path / "reader", cache_dir=cache)
+    ref = control("demo").register(root_tree(tmp_path / "root", {"adapter/weights": "model"}), metadata={})
+    weights = reader.materialize(ref).local_path / "adapter" / "weights"
+    control.archive_registration("demo")
+    control.forget_local_state("demo")
+    assert weights.read_text() == "model"
+    del weights
+    assert not (cache / ref.revision).exists()
+    assert not (cache / ".checkouts" / ref.revision).exists()

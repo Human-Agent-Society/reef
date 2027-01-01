@@ -605,7 +605,9 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
                 if not serving and self.backend.recover():
                     self.restart_engines(engines_replaced=True)
                 # Only while generation is paused may the scenario's own adapter make room for its new one.
-                self.residency.activate(scenario, version, self.adapter_engine, files=files, supersede=not serving)
+                self.residency.activate(
+                    scenario, version, self.adapter_engine, files=files, checkout=path, supersede=not serving
+                )
                 self.loaded_artifact_ids[version] = artifact_id
                 if serving:
                     self.finish_restoration()
@@ -707,7 +709,11 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
                 continue
             try:
                 self.residency.activate(
-                    adapter.scenario, adapter.runtime_load_id, self.adapter_engine, files=adapter.files
+                    adapter.scenario,
+                    adapter.runtime_load_id,
+                    self.adapter_engine,
+                    files=adapter.files,
+                    checkout=adapter.checkout,
                 )
             except InferenceOwnerLostError:
                 raise
@@ -811,6 +817,8 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
     ) -> None:
         self.served_artifact_id: str | None = None
         self.served_files: WeightFiles | None = None
+        # Keep the original leased path with the verified recovery target across failed updates.
+        self.served_checkout: Path | None = None
         # One activation at a time, also while it sends files outside ``lock``; taken before ``lock``.
         self.activation_lock = threading.Lock()
         self.release_count = 0
@@ -902,6 +910,7 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
                     backend.resume()
                     self.served_artifact_id = artifact_id
                     self.served_files = files
+                    self.served_checkout = path
                     self.loaded_version = version
                     self.recovery_pending = False
                     return version
@@ -952,6 +961,7 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
             backend.pause()
             self.served_artifact_id = None
             self.served_files = None
+            self.served_checkout = None
 
     def reload_served(self) -> None:
         """Restore the last successfully activated snapshot under its version, or refuse when no snapshot is known."""

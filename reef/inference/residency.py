@@ -12,6 +12,7 @@ import base64
 import logging
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from threading import RLock
 from typing import Any, Literal
 
@@ -108,6 +109,8 @@ class ResidentAdapter:
     files: WeightFiles
     order: int
     state: ResidentState = "active"
+    # The weights plugin may have rebuilt files.path without the checkout's lease.
+    checkout: Path | None = None
 
 
 class AdapterResidencyManager:
@@ -161,6 +164,7 @@ class AdapterResidencyManager:
         engine: AdapterEngine,
         *,
         files: WeightFiles,
+        checkout: Path | None = None,
         supersede: bool = False,
     ) -> str:
         """Make ``runtime_load_id`` the revision ``scenario`` serves; return its engine name.
@@ -187,7 +191,9 @@ class AdapterResidencyManager:
                     f"succeeds: {unload_error}"
                 ) from unload_error
             self.make_room(scenario, engine, supersede=supersede)
-            self.adapters[name] = ResidentAdapter(name, scenario, runtime_load_id, files, self.next_order)
+            self.adapters[name] = ResidentAdapter(
+                name, scenario, runtime_load_id, files, self.next_order, checkout=checkout
+            )
             self.next_order += 1
             try:
                 engine.load_adapter(name, files)
