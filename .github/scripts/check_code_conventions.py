@@ -199,16 +199,19 @@ def irrefutable(pattern: ast.pattern) -> bool:
     return isinstance(pattern, ast.MatchOr) and any(irrefutable(part) for part in pattern.patterns)
 
 
-def function_locals(table: symtable.SymbolTable) -> Iterator[tuple[tuple[int, str], tuple[str, ...]]]:
-    """Use Python's lexical locals, including bindings inside optional suites, excluding global and nonlocal."""
+def named_scopes(table: symtable.SymbolTable) -> Iterator[tuple[tuple[int, str], symtable.SymbolTable]]:
+    """Index Python's lexical scope information for named definitions."""
     for child in table.get_children():
-        if isinstance(child, symtable.Function):
-            yield (child.get_lineno(), child.get_name()), child.get_locals()
-        yield from function_locals(child)
+        if isinstance(child, (symtable.Function, symtable.Class)):
+            yield (child.get_lineno(), child.get_name()), child
+        yield from named_scopes(child)
 
 
 def broad_suppressions(
-    scope: ast.AST, inherited: set[str], bindings: dict[tuple[int, str], tuple[str, ...]]
+    scope: ast.AST,
+    inherited: set[str],
+    bindings: dict[tuple[int, str], symtable.SymbolTable],
+    module: set[str] | None = None,
 ) -> Iterator[ast.Call]:
     """Find broad suppress calls using lexical bindings and a single pass over each suite.
 
@@ -223,6 +226,18 @@ def broad_suppressions(
 
     def bind(names: set[str], name: str) -> None:
         names.difference_update((name, f"{name}.suppress"))
+
+    def namespace(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, parent: set[str]) -> set[str]:
+        result = parent.copy()
+        for symbol in bindings[node.lineno, node.name].get_symbols():
+            if symbol.is_local() or symbol.is_declared_global():
+                name = symbol.get_name()
+                bind(result, name)
+                # Function locals start unbound. An unbound class attribute falls back to the module.
+                if isinstance(node, ast.ClassDef) or symbol.is_declared_global():
+                    globals_at_entry = parent if module is None else module
+                    result.update(globals_at_entry.intersection((name, f"{name}.suppress")))
+        return result
 
     def alternatives(paths: Iterable[Iterable[ast.AST]], names: set[str]) -> Iterator[ast.Call]:
         """Keep any alias live on a possible exit after scanning each path from the same entry."""
@@ -261,6 +276,8 @@ def broad_suppressions(
                     if handler.name:
                         bind(handled, handler.name)
                     yield from scan(handler.body, handled)
+                    if handler.name:
+                        bind(handled, handler.name)  # Python deletes the exception target on exit.
                     names.update(handled)
                     if isinstance(node, ast.TryStar):
                         # Several except* suites may run for the same group.
@@ -300,7 +317,7 @@ def broad_suppressions(
                 yield from scan([*node.decorator_list, *node.bases, *node.keywords], names)
                 # Class attributes are visible here, but do not form a closure for nested bodies.
                 class_parents.append(enclosing(names))
-                yield from scan(node.body, class_parents[-1].copy())
+                yield from scan(node.body, namespace(node, class_parents[-1]))
                 class_parents.pop()
                 bind(names, node.name)
             elif isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
@@ -308,7 +325,7 @@ def broad_suppressions(
                 if isinstance(node, ast.GeneratorExp):
                     delayed.append(node)
                 else:
-                    yield from broad_suppressions(node, enclosing(names), bindings)
+                    yield from broad_suppressions(node, enclosing(names), bindings, module)
             elif isinstance(node, ast.AnnAssign) and node.value is None:
                 # A bare annotation does not replace a value already bound in this scope.
                 if not isinstance(node.target, ast.Name):
@@ -352,8 +369,7 @@ def broad_suppressions(
 
     names = inherited.copy()
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        for name in bindings[scope.lineno, scope.name]:
-            bind(names, name)
+        names = namespace(scope, inherited)
         yield from scan(scope.body, names)
     elif isinstance(scope, ast.Lambda):
         # Multiple lambdas can share a line and the same symbol table name.
@@ -370,7 +386,7 @@ def broad_suppressions(
     else:
         yield from scan(ast.iter_child_nodes(scope), names)
     for child in delayed:
-        yield from broad_suppressions(child, names, bindings)
+        yield from broad_suppressions(child, names, bindings, names if module is None else module)
 
 
 def inspect_source(source: str, path: str) -> list[Finding]:
@@ -383,7 +399,7 @@ def inspect_source(source: str, path: str) -> list[Finding]:
         if name not in TECHNICAL_NAMES and UNCOMMON_WORDS & {word.lower() for word in WORD_BOUNDARY.split(name)}:
             found.append((line, "uncommon-word", name))
     if "suppress" in source and path.startswith(RULES["broad-except"].roots):
-        bindings = dict(function_locals(symtable.symtable(source, path, "exec")))
+        bindings = dict(named_scopes(symtable.symtable(source, path, "exec")))
         suppressors = {"suppress", "contextlib.suppress"}
         found.extend(
             (call.lineno, "broad-except", ast.unparse(call))

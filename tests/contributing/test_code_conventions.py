@@ -369,3 +369,48 @@ def outer():
     assert [finding.subject for finding in findings if finding.rule == "broad-except"] == (
         [f"ignore({error})"] if expected else []
     )
+
+
+@pytest.mark.unit
+@given(
+    module_import=st.booleans(),
+    lookup=st.sampled_from(["class-global", "class-local", "class-free", "function-global", "function-free"]),
+)
+def test_nested_names_use_the_module_only_for_global_or_class_local_lookup(policy, module_import, lookup):
+    module, outer = "from contextlib import suppress as ignore", "ignore = print"
+    if not module_import:
+        module, outer = outer, module
+    header = "class Holder:" if lookup.startswith("class") else "def inner():"
+    declaration = "global ignore" if lookup.endswith("global") else "pass"
+    assignment = "ignore = print" if lookup == "class-local" else "pass"
+    source = f"""{module}
+def outer():
+    {outer}
+    {header}
+        {declaration}
+        value = ignore(Exception)
+        {assignment}
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    uses_module = not lookup.endswith("free")
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
+        [6] if uses_module == module_import else []
+    )
+
+
+@pytest.mark.unit
+@given(target=st.sampled_from(["error", "ignore"]), star=st.booleans())
+def test_only_the_exception_target_is_cleared_when_the_handler_exits(policy, target, star):
+    keyword = "except*" if star else "except"
+    source = f"""ignore = print
+try: run()
+{keyword} OSError as {target}:
+    from contextlib import suppress as ignore
+    ignore(Exception)
+else: ignore = print
+ignore(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
+        [5] if target == "ignore" else [5, 7]
+    )
