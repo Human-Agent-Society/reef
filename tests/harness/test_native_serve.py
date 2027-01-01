@@ -75,6 +75,23 @@ def mounted_tools(server: Server) -> list[str]:
 # -- sessions and turns ------------------------------------------------------------------------------------
 
 
+def test_serve_keeps_only_a_receipt_for_an_answered_call_during_the_turn(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", RULES)
+    reef.replies = [model_reply("answer")]
+    captured = []
+
+    class Observer(serve_types.EventSink):
+        def send(self, line: str) -> None:
+            if json.loads(line)["type"] == "assistant/message":
+                captured.extend(server._proxy.store.snapshot())
+
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+        result = server.turn("hello", None, server.dest, Observer())
+        assert result["receipts"] == ["r-1"]
+        assert [(turn["receipt"], turn["request"], turn["response"]) for turn in captured] == [("r-1", None, None)]
+        assert server._proxy.store.snapshot() == []
+
+
 def test_two_turns_in_one_session_keep_the_messages_and_number_the_turns(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout", "    return 'LOUD'")})
     reef.replies = [
@@ -743,8 +760,8 @@ def test_the_capture_proxy_tags_calls_live_and_drains_each_capture_with_its_tags
         call()
         proxy.tags.pop("trial")
         first = [(capture["receipt"], capture["tags"]) for capture in proxy.drain()]
-        assert proxy.drain() == []
         assert proxy.store.snapshot() == []
+        assert proxy.drain() == []
         call()
         second = [(capture["receipt"], capture["tags"]) for capture in proxy.drain()]
     finally:
