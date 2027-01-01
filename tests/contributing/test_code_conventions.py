@@ -8,12 +8,15 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 
-@pytest.fixture
-def policy(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / ".github/scripts"))
-    return importlib.import_module("check_code_conventions")
+@pytest.fixture(scope="module")
+def policy() -> ModuleType:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[2] / ".github/scripts"))
+        return importlib.import_module("check_code_conventions")
 
 
 @pytest.mark.unit
@@ -21,6 +24,19 @@ def policy(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     ("source", "rule"),
     [
         ("with suppress(Exception): pass", "broad-except"),
+        (
+            "from contextlib import suppress as ignore\ndef run(*, value=ignore(Exception), **ignore): pass",
+            "broad-except",
+        ),
+        (
+            'class Holder:\n    "A holder."\n    from contextlib import suppress as ignore\n    def run(self, value=ignore(Exception)): pass',
+            "broad-except",
+        ),
+        ("from contextlib import suppress as ignore\nignore: object\nwith ignore(Exception): pass", "broad-except"),
+        ("from contextlib import suppress as ignore\nignore = ignore(Exception)", "broad-except"),
+        ("from contextlib import suppress as ignore\nfor ignore in [ignore(Exception)]: pass", "broad-except"),
+        ("from contextlib import suppress as ignore\nif (ignore := ignore(Exception)): pass", "broad-except"),
+        ("from contextlib import suppress as ignore\ndef ignore(x=ignore(Exception)): pass", "broad-except"),
         ("with contextlib.suppress(OSError, BaseException): pass", "broad-except"),
         ("with contextlib.suppress(*(OSError, Exception)): pass", "broad-except"),
         ("from contextlib import suppress as f\ndef run(f=f(Exception)): pass", "broad-except"),
@@ -135,3 +151,26 @@ def test_a_missing_baseline_fails(policy: ModuleType, monkeypatch: pytest.Monkey
     monkeypatch.setattr(policy, "BASELINE", policy.ROOT / "no-baseline.txt")
     monkeypatch.setattr("sys.argv", ["check_code_conventions.py"])
     assert policy.main() == 1
+
+
+@pytest.mark.unit
+@given(
+    alias=st.sampled_from(["ignore", "skip", "handle"]),
+    error=st.sampled_from(["Exception", "BaseException", "OSError"]),
+    expression=st.sampled_from(
+        [
+            "def run(*, value={call}, **{alias}): pass",
+            "def {alias}(value={call}): pass",
+            "{alias}: object\n{call}",
+            "{alias} = {call}",
+            "if ({alias} := {call}): pass",
+            "for {alias} in [{call}]: pass",
+        ]
+    ),
+)
+def test_suppression_uses_the_alias_before_a_signature_or_target_binds_it(policy, alias, error, expression):
+    call = f"{alias}({error})"
+    source = f"from contextlib import suppress as {alias}\n" + expression.format(call=call, alias=alias)
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = [] if error == "OSError" else [call]
+    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected

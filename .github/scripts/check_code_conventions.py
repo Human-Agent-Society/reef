@@ -195,7 +195,16 @@ def broad_suppressions(scope: ast.AST, inherited: dict[str, str]) -> Iterator[as
     """Follow contextlib imports in one scope, retaining only aliases visible to each nested scope."""
     names = inherited.copy()
     nested = []
-    pending = list(ast.iter_child_nodes(scope))[::-1]
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        # The enclosing scope has already evaluated the signature.
+        for parameter in ast.iter_child_nodes(scope.args):
+            if isinstance(parameter, ast.arg):
+                names.pop(parameter.arg, None)
+        pending: list[ast.AST] = [scope.body] if isinstance(scope, ast.Lambda) else list(reversed(scope.body))
+    elif isinstance(scope, ast.ClassDef):
+        pending = list(reversed(scope.body))
+    else:
+        pending = list(ast.iter_child_nodes(scope))[::-1]
     if isinstance(scope, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
         # Each iterable is evaluated before binding its target, and the result expression comes last.
         pending = [child for child in pending if not isinstance(child, ast.comprehension)]
@@ -204,16 +213,39 @@ def broad_suppressions(scope: ast.AST, inherited: dict[str, str]) -> Iterator[as
             pending.extend((generator.target, generator.iter))
     while pending:
         node = pending.pop()
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            names.pop(node.name, None)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            # Decorators, bases and defaults see the current bindings, even inside a class.
+            # Only the body has a fresh scope. Bind the defined name after its signature.
+            nested.append(node)
+            if not isinstance(node, ast.Lambda):
+                pending.append(ast.Name(id=node.name, ctx=ast.Store()))
+                pending.extend(node.decorator_list)
+            if isinstance(node, ast.ClassDef):
+                pending.extend(node.bases)
+                pending.extend(node.keywords)
+            else:
+                pending.extend(node.args.defaults)
+                pending.extend(value for value in node.args.kw_defaults if value is not None)
+                pending.extend(
+                    arg.annotation
+                    for arg in ast.iter_child_nodes(node.args)
+                    if isinstance(arg, ast.arg) and arg.annotation is not None
+                )
+                if not isinstance(node, ast.Lambda) and node.returns is not None:
+                    pending.append(node.returns)
+            continue
+        if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
             nested.append(node)
             continue
-        if isinstance(node, (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
-            nested.append(node)
+        if isinstance(node, ast.AnnAssign) and node.value is None:
+            pending.append(node.annotation)
             continue
-        if isinstance(node, ast.arguments):
-            # Defaults are evaluated before the function's parameters shadow enclosing bindings.
-            pending.extend(ast.iter_child_nodes(node))
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign, ast.For, ast.AsyncFor)):
+            # Python evaluates the right side before binding targets, unlike AST field order.
+            value = node.iter if isinstance(node, (ast.For, ast.AsyncFor)) else node.value
+            pending.extend(reversed([child for child in ast.iter_child_nodes(node) if child is not value]))
+            if value is not None:
+                pending.append(value)
             continue
         if isinstance(node, (ast.ImportFrom, ast.Import)):
             for alias in node.names:
