@@ -394,7 +394,9 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
     return LexicalBindings(bound, declared, classes, imports, calls)
 
 
-def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | None = None) -> Iterator[ast.Call]:
+def broad_suppressions(
+    scope: ast.AST, inherited: set[str], entry: set[str] | None = None, helpers: dict[str, GlobalWrites] | None = None
+) -> Iterator[ast.Call]:
     """Track possible contextlib aliases in execution order, deferring only function and generator bodies."""
     delayed: dict[ast.AST, set[str]] = {}
     iterations: list[set[str]] = []
@@ -952,6 +954,23 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
         # A call can publish a global that was absent at its own entry.
         module = entry if entry is not None else names
         names.update({f"@module:{key}" for key in module if key.partition(".")[0] in function_locals})
+    if helpers:
+        # Reuse the definitions visible at call time, keeping the child's local
+        # bindings distinct from globals that an enclosing helper can change.
+        state = entry or inherited
+        for key, effect in helpers.items():
+            name = key.partition("@")[0]
+            if key in state and name not in function_locals:
+                functions.setdefault(name, {})[key] = set()
+                effects[key] = GlobalWrites(
+                    effect.possible - function_locals,
+                    effect.overwritten - function_locals,
+                    {alias for alias in effect.aliases if alias.partition(".")[0] not in function_locals},
+                    effect.calls,
+                )
+                names.add(key)
+                if f"{name}@other" in state:
+                    names.add(f"{name}@other")
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         # The enclosing scope has already evaluated the signature.
         for parameter in ast.iter_child_nodes(scope.args):
@@ -971,7 +990,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
         visible = names | live | returns[0]
         for target in captured_targets.get(child, set()):
             visible.difference_update((target, f"{target}.suppress"))
-        yield from broad_suppressions(child, visible, live or None)
+        yield from broad_suppressions(child, visible, live or None, effects)
 
 
 def inspect_source(source: str, path: str) -> list[Finding]:

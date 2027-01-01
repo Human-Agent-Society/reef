@@ -1411,3 +1411,23 @@ ignore(Exception)
 """
     findings = policy.inspect_source(source, "reef/example.py")
     assert any(f.rule == "broad-except" for f in findings) == (reverse or conditional)
+
+
+@pytest.mark.unit
+@given(shadow=st.sampled_from(["none", "local", "argument", "branch"]))
+def test_deferred_calls_use_the_available_helper_binding(policy, shadow):
+    local = {"local": "disable = lambda: None", "branch": "if flag: disable = lambda: None"}.get(shadow, "pass")
+    source = f"""from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+def run({"disable" if shadow == "argument" else ""}):
+    {local}
+    disable()
+    ignore(Exception)
+run({"lambda: None" if shadow == "argument" else ""})
+ignore = print
+"""
+    assert len([f for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"]) == int(
+        shadow != "none"
+    )
