@@ -559,11 +559,12 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
         iterable = generator.iter
         if index:
             yield from scan([iterable], body, None)
-        literal = isinstance(iterable, (ast.Tuple, ast.List, ast.Set))
-        if literal and not iterable.elts:
+        items = iterable.elts if isinstance(iterable, (ast.Tuple, ast.List, ast.Set)) else None
+        if items == []:
             return
-        starred = literal and any(isinstance(item, ast.Starred) for item in iterable.elts)
-        exits = body.copy() if not literal or starred else set()
+        unknown_length = items is None or any(isinstance(item, ast.Starred) for item in items)
+        singleton = items is not None and not unknown_length and len(items) == 1
+        exits = body.copy() if unknown_length else set()
         header = body.copy()
         while True:
             entry = header.copy()
@@ -576,7 +577,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
             else:
                 yield from scan(elements, entry, None)
             exits.update(entry)
-            if (literal and not starred and len(iterable.elts) == 1) or entry <= header:
+            if singleton or entry <= header:
                 break
             header.update(entry)
         body.clear()
@@ -771,12 +772,12 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
                             body.add(key)
                 body.update(f"@fallback:{name}" for name in declared)
                 class_globals.append(declared - shadowed)
-                escaping: set[str] = set()
-                yield from scan_exit_suite(node.body, body, None, escaping)
+                class_failures: set[str] = set()
+                yield from scan_exit_suite(node.body, body, None, class_failures)
                 updated = enclosing(body)
-                escaped_outer = enclosing(escaping)
+                escaped_outer = enclosing(class_failures)
                 class_globals.pop()
-                if escaping and exception_scopes:
+                if class_failures and exception_scopes:
                     failed = names.copy()
                     publish_outer(failed, escaped_outer)
                     exception_scopes[-1][1].update(failed)
