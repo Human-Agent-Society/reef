@@ -91,13 +91,19 @@ def test_every_installed_recipe_reaches_the_round_check_in_both_interpreters() -
 def test_consecutive_scripts_have_isolated_modules_and_different_hash_seeds() -> None:
     program = "import json; print(getattr(json, 'left', 'nothing'), hash('a')); json.left = 'something'"
     previous = None
-    for _ in range(4):
-        result = run_script(["-c", program], env=dict(os.environ), timeout=30)
-        assert result.returncode == 0, result.stderr
+    for attempt in range(4):
+        code = program + ("; raise SystemExit(19)" if attempt == 1 else "")
+        result = run_script(["-c", code], env=dict(os.environ), timeout=30)
+        assert result.returncode == (19 if attempt == 1 else 0), result.stderr
         state, seed = result.stdout.split()
         assert state == "nothing"
         assert seed != previous
         previous = seed
+
+    # One failure must not leak module writes even into the next run on the same worker.
+    replay = run_script(["-c", program], env=dict(os.environ), timeout=30)
+    assert replay.returncode == 0
+    assert replay.stdout.split()[0] == "nothing"
 
 
 @pytest.mark.integration

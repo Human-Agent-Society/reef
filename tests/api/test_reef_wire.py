@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from email.message import Message
+from functools import partial
+from http.client import parse_headers
+from io import BytesIO
 from itertools import product
 
 import pytest
@@ -15,6 +20,7 @@ from reef.core.http.wire import (
     parse_request_headers,
     with_request_tags,
 )
+from reef.execution.sandbox.relay import SizedReplyReader
 from reef.execution.sandbox.relay import parse_content_length as relay_parse_content_length
 from reef.protocol.records import RequestType, inference_references, parse_references
 
@@ -70,13 +76,25 @@ def test_x_reef_parent_names_the_call_that_an_inference_follows() -> None:
 def test_content_length_is_independent_of_header_case_padding_and_representation(parser) -> None:
     assert parser({}) == parser(Message()) == 0
     for name, padding, value in product(
-        ("Content-Length", "content-length", "CONTENT-LENGTH"), ("", " ", "\t", " \t"), (0, 7, 12, 42, 2**32)
+        ("Content-Length", "content-length", "CONTENT-LENGTH", "CoNtEnT-LeNgTh"),
+        ("", " ", "\t", " \t"),
+        (0, 7, 12, 42, 2**32),
     ):
         for digits in (str(value), f"{value:012d}"):
             raw = padding + digits + padding
             message = Message()
             message[name] = raw
-            assert parser({name: raw}) == parser(message) == value, (name, raw)
+            body = bytes(range(min(value, 42)))
+            stream = BytesIO(f"{name}: {raw}\r\n\r\n".encode() + body + b"next")
+            length = parser(parse_headers(stream))
+            assert parser({name: raw}) == parser(message) == length == value, (name, raw)
+            reader = SizedReplyReader(stream, length)
+            if value > len(body):
+                with pytest.raises(EOFError, match="truncated"):
+                    reader.finish()
+            else:
+                assert b"".join(iter(partial(reader.read_some, 5), b"")) == body
+                assert reader.done and stream.read() == b"next"
 
 
 @pytest.mark.property
@@ -125,16 +143,30 @@ def test_only_the_header_sets_the_recorded_session_digest() -> None:
 def test_wire_and_route_agree_on_utf8_and_latin1_headers() -> None:
     route = PublicRoute("POST", "/v1/chat/completions", access="use", scenario_header=True)
     names = ("x-reef-scenario", "x-reef-tag-user", "x-reef-parent", "x-reef-session-key")
-    for codepoint in range(256):
-        text = f"a{chr(codepoint)}b"
-        raw = text.encode("latin-1").decode("utf-8", "surrogateescape")
+    # A valid multibyte sequence uses UTF-8. A truncated or mixed sequence falls back as a whole.
+    octets = [bytes([codepoint]) for codepoint in range(256)]
+    octets.extend([b"\xc3\xa9", b"\xc3\xa9\xff", "雪🚀".encode(), "雪🚀".encode()[:-1]])
+    for middle in octets:
+        value = b"a" + middle + b"b"
+        try:
+            text = value.decode("utf-8")
+        except UnicodeDecodeError:
+            text = value.decode("latin-1")
+        raw = value.decode("utf-8", "surrogateescape")
         assert decode_header_value(raw) == decode_header_value(text) == text
         # The same value reaches routing, the record and the session digest under either encoding.
         parsed = parse_request_headers(dict.fromkeys(names, raw), RequestType.INFERENCE)
         assert parsed == parse_request_headers(dict.fromkeys(names, text), RequestType.INFERENCE)
         assert parsed.scenario == parsed.parent == text
         assert route.target({}, {"x-reef-scenario": raw}, {}).scenario == text
-        assert parsed.tags == {"user": text} and parsed.session_digest is not None
+        assert parsed.tags == {"user": text}
+        body = with_request_tags({"metadata": {"session_key_sha256": "forged"}}, parsed)
+        encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        assert json.loads(encoded)["metadata"] == {
+            "tags": {"user": text},
+            "parent": text,
+            "session_key_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        }
     assert decode_header_value("a\ud800b") == "a?b"
 
 

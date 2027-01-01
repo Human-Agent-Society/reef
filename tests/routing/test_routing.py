@@ -603,10 +603,12 @@ def test_readiness_probes_a_shared_endpoint_once_and_requires_every_enabled_mode
                 with pytest.raises(RoutingRequestError, match=error) as captured:
                     await adapter.check_ready()
                 assert (captured.value.status, captured.value.code) == (503, "target_unavailable")
+                body = listing(available)
+                await adapter.check_ready()
 
             body = listing([*reversed(available), "other"])
             await adapter.check_ready()
-            assert calls == ["Bearer readiness-secret"] * (len(failures) + 2)
+            assert calls == ["Bearer readiness-secret"] * (2 * len(failures) + 2)
 
     asyncio.run(run())
 
