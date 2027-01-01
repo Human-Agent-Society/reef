@@ -66,6 +66,11 @@ def test_harness_service_isolation_preserves_the_last_commit_after_conflicting_r
     dispatcher_stack, tmp_path: Path
 ) -> None:
     repository = harness_repository(tmp_path)
+    with (
+        open_service(tmp_path, repository, frozenset(SERVICE_NAMES))[1] as combined,
+        pytest.raises(ValueError, match="without control"),
+    ):
+        create_harness_app(combined)
     _, control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
     with pytest.raises(ValueError, match="without control"):
         create_harness_app(control)

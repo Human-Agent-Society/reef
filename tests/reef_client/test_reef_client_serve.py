@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 import urllib.error
@@ -203,7 +204,7 @@ def test_proxy_sessions_and_captures_stay_isolated_across_an_upstream_failure_an
         _post(f"{proxy.url}/v1/chat/completions", {"model": "m", "messages": []})
         assert "x-openclawrl-session-id" not in upstream.requests[1]["headers"]
 
-        turns = proxy.store.snapshot()
+        turns = copy.deepcopy(proxy.store.snapshot())
         assert len(turns) == 2
         assert turns[0]["session_id"] == "personal-3"
         assert turns[0]["receipt"] == "receipt-1"
@@ -293,7 +294,7 @@ def test_serve_reports_502_when_upstream_is_down() -> None:
             assert _post(f"{proxy.url}/v1/chat/completions", payload)[0] == 200
         finally:
             upstream.close()
-        captured = proxy.store.snapshot()
+        captured = copy.deepcopy(proxy.store.snapshot())
         status, body, _ = _post(f"{proxy.url}/v1/chat/completions", payload)
         assert status == 502
         assert "reef-client serve" in json.loads(body)["error"]["message"]

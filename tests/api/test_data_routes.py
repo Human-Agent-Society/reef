@@ -1626,7 +1626,7 @@ def test_collection_sync_and_batched_export_preserve_archive_order_and_replay_wi
                 member = saved.extractfile(row["path"])
                 assert member is not None
                 payloads.append(json.load(member))
-            assert payloads[0] == payloads[2] != payloads[1]
+            assert payloads == [rec2.content, rec1.content, rec2.content]
         read_many_calls.clear()
         assert run_export(data, writers, three, export_id="repeat") == completed
         assert not read_many_calls

@@ -45,7 +45,7 @@ def test_an_unblocked_catalog_finishes_before_the_locked_catalog_and_neither_lea
                 assert not catalog.done()
                 other = await asyncio.wait_for(client.get("/reef/scenarios/other/artifacts"), 30)
                 assert other.status == 200
-                assert (await other.json())["artifacts"] == expected_other
+                assert [row["artifact_id"] for row in (await other.json())["artifacts"]] == [expected_other]
                 assert not catalog.done()
                 health = await asyncio.wait_for(client.get("/healthz"), 30)
                 assert not expired.is_set(), "health did not answer before the lock holder timed out"
@@ -54,14 +54,12 @@ def test_an_unblocked_catalog_finishes_before_the_locked_catalog_and_neither_lea
                 release.set()
             response = await asyncio.wait_for(catalog, 30)
             assert response.status == 200
-            assert (await response.json())["artifacts"] == expected_math
+            assert [row["artifact_id"] for row in (await response.json())["artifacts"]] == [expected_math]
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
-        assert dispatcher.lifecycle.registry.get_or_create("math") is not None
-        assert dispatcher.lifecycle.registry.get_or_create("other") is not None
-        expected_math = list(list_artifacts("math"))
-        expected_other = list(list_artifacts("other"))
+        expected_math = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
+        expected_other = dispatcher.lifecycle.registry.get_or_create("other").serving_artifact_id()
         assert expected_math != expected_other
         holder.start()
         try:
