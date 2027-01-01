@@ -728,17 +728,18 @@ def test_external_stop_precedes_delayed_submission(tmp_path):
 @settings(max_examples=10, deadline=None)
 @given(st.booleans(), st.integers(1, 4), st.booleans())
 def test_a_new_external_attempt_survives_late_stops_of_its_predecessor(stop_first, repeats, recreate):
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
+    with (
+        TemporaryDirectory() as directory,
+        closing(ExternalSteps(Path(directory))) as original,
+        closing(ExternalSteps(Path(directory))) as replacement,
+    ):
         submitted = job("j1")
         first = TrainingAttempt("j1", 1, 1)
         successor = TrainingAttempt("j1", 2, 1) if recreate else TrainingAttempt("j1", 1, 2)
-        original = ExternalSteps(root)
         original.release.set()
         original.submit_attempt(submitted, first)
         if stop_first:
             assert original.stop_attempt(first)
-        replacement = ExternalSteps(root)
         replacement.release.set()
         replacement.submit_attempt(submitted, successor)
         original.submit_attempt(submitted, first)
@@ -751,12 +752,7 @@ def test_a_new_external_attempt_survives_late_stops_of_its_predecessor(stop_firs
         assert not replacement.marker.exists()
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("interruption", ["unconfirmed", "lost_reply", "cancel"])
-def test_refusal_reads_external_records_only_after_the_attempt_confirms_termination(
-    tmp_path, monkeypatch, interruption
-):
-    queue = memory_coordination(lease_seconds=30).work_queue
+def refused_external_job(tmp_path, queue, monkeypatch):
     backends = registered_backends(tmp_path / "artifacts")
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
     component = ExternalSteps(tmp_path)
@@ -767,7 +763,70 @@ def test_refusal_reads_external_records_only_after_the_attempt_confirms_terminat
     checkpoint.mkdir()
     (checkpoint / "weights.txt").write_text("step 2")
     saved = SavedCheckpoint(2, str(checkpoint), str(checkpoint), {})
-    monkeypatch.setattr(component, "status", lambda job_id: JobStatus(job_id, "running", (saved,)))
+
+    def status(job_id):
+        return JobStatus(job_id, "running", (saved,)) if job_id == "j1" else JobStatus(job_id, "finished", ())
+
+    monkeypatch.setattr(component, "status", status)
+    return worker, component
+
+
+@pytest.mark.property
+@settings(max_examples=3, deadline=None)
+@given(st.sampled_from(["blocked", "offline", "unconfirmed"]))
+def test_a_refusal_deadline_releases_the_only_slot_and_preserves_stop_delivery(outage):
+    with (
+        TemporaryDirectory() as directory,
+        closing(memory_coordination(lease_seconds=30)) as coordination,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        queue = coordination.work_queue
+        worker, component = refused_external_job(Path(directory), queue, patch)
+        patch.setattr("reef.train.service.worker.REFUSAL_STOP_SECONDS", 0.2)
+        entered, release = threading.Event(), threading.Event()
+        stop = component.stop_attempt
+        reads = []
+
+        def interrupted(attempt):
+            entered.set()
+            if not release.is_set():
+                if outage == "offline":
+                    raise ConnectionError("offline")
+                if outage == "unconfirmed":
+                    return False
+                assert release.wait(WAIT_SECONDS)
+            return stop(attempt)
+
+        patch.setattr(component, "stop_attempt", interrupted)
+        patch.setattr(component, "job_records", reads.append)
+        try:
+            assert worker.run_once()
+            refused = queue.read(JOBS_QUEUE, "j1")
+            assert refused.state == "failed" and "refused checkpoint 2" in refused.error
+            assert "records skipped" in refused.error and not reads
+            assert entered.wait(WAIT_SECONDS)
+            assert worker.health_snapshot()["training_stops_pending"] == 1
+            queue.append(NewWork(JOBS_QUEUE, "j2", "s", job_kind("steps"), JobPayload.of(job("j2")).to_json()))
+            assert worker.run_once()
+            assert queue.read(JOBS_QUEUE, "j2").state == "finished"
+            assert queue.maintenance.delete_final(finished_before=queue.current_time() + 10) == 2
+            release.set()
+            wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+            assert component.calls == [TrainingAttempt("j1", refused.created_sequence, refused.attempt_count)]
+            assert reads == ["j2"]
+        finally:
+            release.set()
+            worker.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("interruption", ["unconfirmed", "lost_reply", "cancel"])
+def test_refusal_reads_external_records_only_after_the_attempt_confirms_termination(
+    tmp_path, monkeypatch, interruption
+):
+    queue = memory_coordination(lease_seconds=30).work_queue
+    worker, component = refused_external_job(tmp_path, queue, monkeypatch)
+    backends = worker.backends
     records = tmp_path / "records"
     records.mkdir()
     (records / "reason.txt").write_text("refused")
@@ -804,8 +863,7 @@ def test_refusal_reads_external_records_only_after_the_attempt_confirms_terminat
         item = queue.read(JOBS_QUEUE, "j1")
         if interruption == "cancel":
             assert item.cancelled and not reads and not uploads
-            worker.stop_worker.run_round()
-            assert worker.health_snapshot()["training_stops_pending"] == 0
+            wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
             return
         assert item.state == "failed" and "refused checkpoint 2" in item.error
         assert reads == [("j1", False)]

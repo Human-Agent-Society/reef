@@ -120,6 +120,9 @@ from reef.train.service.job_queue import (
 
 logger = logging.getLogger(__name__)
 
+#: How long a refused job can occupy a training slot for the sake of collecting final records.
+REFUSAL_STOP_SECONDS = 5.0
+
 
 class TrainingStopWorker(IntervalWorker):
     """Redeliver external stops independently of a blocked job submission.
@@ -257,6 +260,9 @@ class TrainingJobWorker(QueueWorker):
         self.component.close()
 
     def run_once(self) -> bool:
+        # A caller can run a single round directly, without starting the jobs thread.
+        if self.stop_worker is not None and self.stop_worker.thread is None and not self.stopped.is_set():
+            self.stop_worker.start()
         self.check_lost_runs()
         return super().run_once()
 
@@ -324,32 +330,29 @@ class TrainingJobWorker(QueueWorker):
         return resources
 
     def stop_refused_attempt(
-        self,
-        item: WorkItem,
-        lease_lost: threading.Event,
-        component: RecoverableTrainingComponent,
-        attempt: TrainingAttempt,
-    ) -> None:
-        """Wait for external records to become final while this worker still owns the job.
+        self, item: WorkItem, lease_lost: threading.Event, worker: TrainingStopWorker, attempt: TrainingAttempt
+    ) -> bool:
+        """Request a durable stop and wait briefly for records without calling the backend on the job thread.
 
-        The call may block or repeat, so take no queue lock across it. A concurrent cancellation
-        activates durable stop delivery and takes away our right to publish records.
+        Acknowledgement removes the stop. A concurrent cancellation takes away our right to publish
+        records. A timeout leaves the stop due, even after the job fails or its row is swept.
         """
-        delay = 1.0
+        deadline = time.monotonic() + REFUSAL_STOP_SECONDS
+        worker.stops.request_stop(item)
+        worker.wake()
+        logger.warning("waiting up to %gs for refused training attempt %s to stop", REFUSAL_STOP_SECONDS, attempt)
         while not self.stopped.is_set():
             if lease_lost.is_set():
                 raise WorkLeaseLostError(f"job {item.id} is no longer held by {self.worker_id}")
+            pending = worker.stops.pending(attempt)
             self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
-            try:
-                stopped = component.stop_attempt(attempt)
-            except (OSError, ReefError, RuntimeError):
-                logger.warning("will retry stopping refused training attempt %s", attempt, exc_info=True)
-            else:
-                if stopped is True:
-                    self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
-                    return
-            self.stopped.wait(delay)
-            delay = min(60.0, delay * 2)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("stop unconfirmed at the deadline for %s, skipping records", attempt)
+                return False
+            if not pending:
+                return True
+            self.stopped.wait(min(remaining, self.poll_seconds, 0.25))
         raise WorkerStoppedError
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
@@ -358,7 +361,7 @@ class TrainingJobWorker(QueueWorker):
         The component gets the job with its own start (``resolved_job``). For each checkpoint that the item does
         not hold yet, the worker first runs the admission check of the job's component on the checkpoint's
         ``artifact_path`` (``ComponentChecks.validate``). A refusal (``ValueError`` or ``ReefError``) cancels the
-        component's run. The worker stores the job's record files, fails the job with the refusal's message, and then
+        component's run. The worker stores records if the stop is confirmed in time, fails the job with the refusal's message, and then
         releases the run's resources (``fail_attempt``). Earlier checkpoints stay recorded. The worker tracks each
         content name in metadata before storing the files. Each attempt uses its own name. The worker then appends
         the checkpoint reference and changed parts under the same lease. If it loses the lease, it discards only the
@@ -411,8 +414,13 @@ class TrainingJobWorker(QueueWorker):
                                 with self.queue.locked_item(JOBS_QUEUE, item.id) as current:
                                     self.check_job_claim(item, current)
                                     self.component.cancel(job.job_id)
-                            elif status.state == "running":
-                                self.stop_refused_attempt(item, lease_lost, self.stop_worker.component, attempt)
+                            elif status.state == "running" and not self.stop_refused_attempt(
+                                item, lease_lost, self.stop_worker, attempt
+                            ):
+                                raise ItemFailedError(
+                                    f"Stop unconfirmed at deadline, records skipped. The scenario's check "
+                                    f"refused checkpoint {checkpoint.step} of job {job.job_id}: {exc}"
+                                ) from exc
                             # A person reads the records of a refused job first.
                             if status.state == "running":
                                 self.store_records(item, job)

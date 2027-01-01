@@ -3041,6 +3041,33 @@ def test_training_stops_keep_only_unconfirmed_cancelled_attempts(history):
 
 
 @pytest.mark.unit
+def test_training_stop_for_a_refused_checkpoint_is_claim_bound_and_acknowledged_once(open_coordination):
+    queue = open_coordination().queue
+    stops = queue.training_stops
+    kind = "training_job:external"
+    queue.append(NewWork("jobs", "job", "s", kind, {}))
+    first = queue.take("jobs", "worker", [kind], run_scope="scope")
+    previous = stops.record(first)
+    queue.give_back("jobs", "job", "worker", claim=first)
+    current = queue.take("jobs", "worker", [kind], run_scope="scope")
+    attempt = stops.record(current)
+    with pytest.raises(WorkLeaseLostError):
+        stops.request_stop(first)
+    assert not stops.pending(previous) and not stops.pending(attempt)
+    stops.request_stop(current)
+    assert stops.pending(attempt)
+    assert stops.take(kind, "scope") == attempt
+    stops.request_stop(current)
+    assert stops.counts(kind, "scope") == (1, 0)
+    stops.acknowledge(kind, "scope", attempt)
+    assert not stops.pending(attempt)
+    queue.fail("jobs", "job", "worker", "refused", retryable=False, claim=current)
+    # Final failure promotes only the earlier, still-unconfirmed dispatch.
+    assert stops.take(kind, "scope") == previous
+    assert not stops.pending(attempt)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("bulk", [False, True])
 def test_training_stop_survives_retention_and_lost_acknowledgement(open_coordination, monkeypatch, bulk):
     queue = open_coordination().queue

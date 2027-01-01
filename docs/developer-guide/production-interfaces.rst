@@ -818,9 +818,14 @@ Cancellation ends the queue item immediately. It also makes the possible dispatc
 ``stop_attempt(attempt)``, even after queue retention. This call can race submission and repeat
 after success. Block any delayed submission, stop the attempt and release its resources before
 returning ``True``. Return ``False`` on uncertainty. Use a bounded backend timeout. Failures retry
-after one second, doubling to a minute. For a checkpoint refusal during training, the worker
-waits for the attempt to stop before collecting its records. Keep the ended attempt's records
-available to ``job_records`` after releasing its resources.
+after one second, doubling to a minute.
+
+On a checkpoint refusal during training, the jobs worker requests a durable stop and logs
+the start of a five-second wait. If the stop worker confirms termination in time, the jobs
+worker collects the attempt's records. Keep them available to ``job_records`` after releasing
+resources. Otherwise the job fails with the refusal and a message that records were skipped,
+freeing the training slot. Stop delivery continues independently until confirmed, including
+after worker replacement. Late confirmation does not add records to the failed job.
 
 The health counters ``training_stops_pending`` and ``training_stops_repeated`` exclude running
 jobs whose stop has yet to be requested. To retire a backend scope, first stop submitting new

@@ -67,6 +67,14 @@ class TrainingStops(ABC):
         """Record possible dispatch only while the given attempt still holds the job."""
 
     @abstractmethod
+    def request_stop(self, item: WorkItem) -> None:
+        """Make the recorded attempt's stop due under its current claim, preserving any earlier delivery."""
+
+    @abstractmethod
+    def pending(self, attempt: TrainingAttempt) -> bool:
+        """Whether a requested stop still awaits acknowledgement."""
+
+    @abstractmethod
     def take(self, kind: str, scope: str) -> TrainingAttempt | None:
         """Claim one due stop for a bounded interval, or return None."""
 

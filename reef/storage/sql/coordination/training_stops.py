@@ -71,6 +71,28 @@ class SQLTrainingStops(TrainingStops, SQLWorkPart):
             return attempt
 
     @queue_operation
+    def request_stop(self, item: WorkItem) -> None:
+        if item.queue != JOBS_QUEUE or item.worker_id is None:
+            raise WorkLeaseLostError("a checkpoint refusal requires a held job")
+        with self.database.connection(write=True) as connection:
+            held = self.queue.held(
+                connection, JOBS_QUEUE, item.id, item.worker_id, self.database.current_time(), claim=item
+            )
+            now = self.database.current_time()
+            if held.lease_expires_at is not None and held.lease_expires_at < now:
+                raise WorkLeaseLostError(f"lost the dispatch of job {item.id}")
+            attempt = TrainingAttempt(held.id, held.created_sequence, held.attempt_count)
+            connection.execute(
+                update(self.table).where(self.key(attempt), self.table.c.due_at.is_(None)).values(due_at=now)
+            )
+
+    def pending(self, attempt: TrainingAttempt) -> bool:
+        columns = self.table.c
+        with self.database.read() as connection:
+            query = select(columns.job_id).where(self.key(attempt), columns.due_at.is_not(None))
+            return connection.execute(query).first() is not None
+
+    @queue_operation
     def take(self, kind: str, scope: str) -> TrainingAttempt | None:
         columns = self.table.c
         query = (
