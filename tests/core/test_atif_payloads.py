@@ -526,37 +526,42 @@ def test_a_chat_reply_gives_its_reasoning_field_as_the_reasoning_of_its_step() -
     assert both is not None and both.reply[0][0]["reasoning_content"] == "Other"
 
 
-@pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
-def test_a_trajectory_holds_once_a_reply_that_the_agent_resends_with_its_reasoning(field: str) -> None:
-    question = {"role": "user", "content": "Read"}
-    first: dict[str, object] = {
-        "messages": [question],
-        "response": {
-            "choices": [
-                {"message": {"role": "assistant", "content": "", field: "Read it first", "tool_calls": [READ_CALL]}}
-            ]
+def chat_resend_steps(
+    question: str, reply: dict[str, Any], followup: list[dict[str, Any]], answer: str
+) -> list[dict[str, Any]]:
+    """Record two Chat Completions calls with the client's version of the first reply in the second request."""
+    user = {"role": "user", "content": question}
+    payloads = (
+        {"messages": [user], "response": {"choices": [{"message": reply}]}},
+        {
+            "messages": [user, *followup],
+            "response": {"choices": [{"message": {"role": "assistant", "content": answer}}]},
         },
-    }
-    second: dict[str, object] = {
-        "messages": [
-            question,
-            # An agent sends the reasoning back as ``reasoning_content``, whichever field the engine wrote.
-            {"role": "assistant", "content": "", "reasoning_content": "Read it first", "tool_calls": [READ_CALL]},
-            {"role": "tool", "tool_call_id": "r1", "content": "file"},
-        ],
-        "response": {"choices": [{"message": {"role": "assistant", "content": "Done"}}]},
-    }
+    )
     records = [
         AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
-        for index, payload in enumerate((first, second))
+        for index, payload in enumerate(payloads)
     ]
     trajectory = make_trajectory(records).trajectory
-    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
+    Trajectory.model_validate(trajectory)
+    return [step for step in trajectory["steps"] if step["source"] == "agent"]
+
+
+@pytest.mark.parametrize(
+    ("field", "send_reasoning"),
+    [("reasoning", True), ("reasoning_content", True), ("reasoning_content", False)],
+)
+def test_a_trajectory_holds_the_resent_tool_call_and_its_reasoning_once(field: str, send_reasoning: bool) -> None:
+    call = {"role": "assistant", "content": "", "tool_calls": [READ_CALL]}
+    # The client always uses reasoning_content when it forwards the engine's reasoning.
+    resent = {**call, "reasoning_content": "Read it first"} if send_reasoning else call
+    observation = {"role": "tool", "tool_call_id": "r1", "content": "file"}
+    agent = chat_resend_steps("Read", {**call, field: "Read it first"}, [resent, observation], "Done")
     assert [step["message"] for step in agent] == ["", "Done"]
     assert not any(step.get("is_copied_context") for step in agent)
+    assert agent[0]["tool_calls"] == [{"tool_call_id": "r1", "function_name": "read", "arguments": {"path": "a.txt"}}]
     assert agent[0]["reasoning_content"] == "Read it first"
     assert agent[0]["observation"]["results"][0]["content"] == "file"
-    Trajectory.model_validate(trajectory)
 
 
 @pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
@@ -567,73 +572,12 @@ def test_a_trajectory_holds_once_a_reply_that_the_agent_resends_with_its_reasoni
 def test_a_trajectory_holds_once_a_reply_that_the_agent_resends_without_its_reasoning(
     field: str, content: str, resent_content: str
 ) -> None:
-    question = {"role": "user", "content": "2+2?"}
     reply = {"role": "assistant", "content": content, field: "two and two"}
-    records = [
-        AgentRecord(
-            "r0",
-            "s",
-            RequestType.INFERENCE,
-            {"messages": [question], "response": {"choices": [{"message": reply}]}},
-            0.0,
-        ),
-        AgentRecord(
-            "r1",
-            "s",
-            RequestType.INFERENCE,
-            {
-                "messages": [
-                    question,
-                    {"role": "assistant", "content": resent_content},
-                    {"role": "user", "content": "Sure?"},
-                ],
-                "response": {"choices": [{"message": {"role": "assistant", "content": "Yes, 4."}}]},
-            },
-            1.0,
-        ),
-    ]
-    trajectory = make_trajectory(records).trajectory
-    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
+    followup = [{"role": "assistant", "content": resent_content}, {"role": "user", "content": "Sure?"}]
+    agent = chat_resend_steps("2+2?", reply, followup, "Yes, 4.")
     assert [step["message"] for step in agent] == [content, "Yes, 4."]
     assert not any(step.get("is_copied_context") for step in agent)
     assert agent[0]["reasoning_content"] == "two and two"
-    Trajectory.model_validate(trajectory)
-
-
-def test_a_trajectory_holds_once_a_reply_whose_tool_calls_the_agent_resends_without_its_reasoning() -> None:
-    question = {"role": "user", "content": "Read"}
-    reply = {"role": "assistant", "content": "", "reasoning_content": "Read it first", "tool_calls": [READ_CALL]}
-    records = [
-        AgentRecord(
-            "r0",
-            "s",
-            RequestType.INFERENCE,
-            {"messages": [question], "response": {"choices": [{"message": reply}]}},
-            0.0,
-        ),
-        AgentRecord(
-            "r1",
-            "s",
-            RequestType.INFERENCE,
-            {
-                "messages": [
-                    question,
-                    {"role": "assistant", "content": "", "tool_calls": [READ_CALL]},
-                    {"role": "tool", "tool_call_id": "r1", "content": "file"},
-                ],
-                "response": {"choices": [{"message": {"role": "assistant", "content": "Done"}}]},
-            },
-            1.0,
-        ),
-    ]
-    trajectory = make_trajectory(records).trajectory
-    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
-    assert [step["message"] for step in agent] == ["", "Done"]
-    assert not any(step.get("is_copied_context") for step in agent)
-    assert agent[0]["tool_calls"] == [{"tool_call_id": "r1", "function_name": "read", "arguments": {"path": "a.txt"}}]
-    assert agent[0]["reasoning_content"] == "Read it first"
-    assert agent[0]["observation"]["results"][0]["content"] == "file"
-    Trajectory.model_validate(trajectory)
 
 
 @pytest.mark.parametrize(
@@ -704,23 +648,10 @@ def test_a_trajectory_holds_once_an_anthropic_reply_that_the_agent_resends_witho
 @pytest.mark.parametrize("content", ["4", ""])
 def test_a_trajectory_holds_once_a_reply_that_another_agent_message_follows(content: str) -> None:
     """The client leaves out the reasoning. With no content, the reply was its reasoning alone."""
-    question = {"role": "user", "content": "2+2?"}
     reply = {"role": "assistant", "content": content, "reasoning_content": "two and two"}
     resent = {"role": "assistant", "content": content}
     note = {"role": "assistant", "content": "A note"}
-    payloads = (
-        {"messages": [question], "response": {"choices": [{"message": reply}]}},
-        {
-            "messages": [question, resent, note, {"role": "user", "content": "Sure?"}],
-            "response": {"choices": [{"message": {"role": "assistant", "content": "Yes"}}]},
-        },
-    )
-    records = [
-        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
-        for index, payload in enumerate(payloads)
-    ]
-    trajectory = make_trajectory(records).trajectory
-    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
+    agent = chat_resend_steps("2+2?", reply, [resent, note, {"role": "user", "content": "Sure?"}], "Yes")
     assert [step["message"] for step in agent] == [content, "A note", "Yes"]
     assert [bool(step.get("is_copied_context")) for step in agent] == [False, True, False]
 
@@ -771,36 +702,11 @@ def test_a_trajectory_holds_once_each_item_of_a_responses_reply_that_the_agent_r
 
 
 def test_a_trajectory_keeps_a_different_resend_of_a_reply_as_copied_context() -> None:
-    question = {"role": "user", "content": "2+2?"}
     reply = {"role": "assistant", "content": "4", "reasoning_content": "two and two"}
-    records = [
-        AgentRecord(
-            "r0",
-            "s",
-            RequestType.INFERENCE,
-            {"messages": [question], "response": {"choices": [{"message": reply}]}},
-            0.0,
-        ),
-        AgentRecord(
-            "r1",
-            "s",
-            RequestType.INFERENCE,
-            {
-                "messages": [
-                    question,
-                    {"role": "assistant", "content": "5"},
-                    {"role": "user", "content": "Sure?"},
-                ],
-                "response": {"choices": [{"message": {"role": "assistant", "content": "No."}}]},
-            },
-            1.0,
-        ),
-    ]
-    trajectory = make_trajectory(records).trajectory
-    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
+    followup = [{"role": "assistant", "content": "5"}, {"role": "user", "content": "Sure?"}]
+    agent = chat_resend_steps("2+2?", reply, followup, "No.")
     assert [step["message"] for step in agent] == ["4", "5", "No."]
     assert [step.get("is_copied_context") for step in agent] == [None, True, None]
-    Trajectory.model_validate(trajectory)
 
 
 def test_a_responses_call_with_a_string_input_gives_its_output_items_as_one_agent_step() -> None:
