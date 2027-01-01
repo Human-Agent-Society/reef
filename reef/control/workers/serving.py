@@ -464,13 +464,13 @@ class ServingWorker(QueueWorker):
                 return
         super().fail(item, error, retryable=retryable, metadata=metadata)
 
-    def deferral_seconds(self, item: WorkItem) -> float:
-        """Cap the backoff for early stops at the original deadline."""
-        delay = super().deferral_seconds(item)
+    def deferral_time(self, item: WorkItem, now: float) -> float:
+        """Cap early stops at the absolute deadline. An overdue stop is ready immediately."""
+        retry_at = super().deferral_time(item, now)
         if item.kind != STOP_SERVING_KIND:
-            return delay
+            return retry_at
         deadline = STOP_SERVING_KIND_CONTRACT.payload_of(item).stop_after
-        return min(delay, max(0.0, deadline - self.queue.current_time()))
+        return min(retry_at, max(now, deadline))
 
     def has_running_work(self) -> bool:
         """Whether any multi-slot item thread is still running or committing its result."""

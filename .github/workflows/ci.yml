@@ -4,8 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited, labeled, unlabeled]
   workflow_dispatch:
+    inputs:
+      fix_base:
+        description: Check fix commits since this revision (defaults to the last commit)
+        type: string
+        required: false
+      platform_checks:
+        description: Also run Seatbelt on macOS and Docker Harbor and local Ray on Linux
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,10 +36,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Require a new property for every declared fix
+        run: python -m verification.fixes --event "$GITHUB_EVENT_PATH"
       # Cache uv itself as well as packages; only a cold cache needs pip.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: uv-cache
@@ -73,7 +85,7 @@ jobs:
       # Type check the service package, including its training-runtime adapters.
       # huggingface_hub and harbor are declared core dependencies
       # (pyproject.toml); without them installed mypy degrades their call sites to Any.
-      - run: uv pip install --system --python python mypy aiohttp pyyaml huggingface_hub "harbor==0.30.0" "sqlalchemy>=2.0,<3" tomli-w
+      - run: uv pip install --system --python python mypy -r pyproject.toml
       - run: python -m mypy
 
   # The suites start beside lint, not after it: lint takes about 1.5 minutes and fails rarely, so waiting for it
@@ -114,9 +126,20 @@ jobs:
       # workflow that passed completely, from a branch of this repository, on the last head of the pull request that
       # this push merged. Another branch can run another workflow file, but not on that head. If a request fails or
       # takes more than a minute, the suites run.
+      # A squash can introduce a fix title even if the PR was unlabelled. Do not reuse a run
+      # that never checked generation for the newly declared regression.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check for fixes on main
+        id: fixes
+        if: github.event_name == 'push'
+        run: python3 -m verification.fixes --event "$GITHUB_EVENT_PATH" --output "$GITHUB_OUTPUT"
       - name: Look for a pull request run that passed on the same files
         id: tested
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && steps.fixes.outputs.fixes == 'false'
         timeout-minutes: 1
         continue-on-error: true
         env:
@@ -153,7 +176,8 @@ jobs:
     name: ${{ matrix.suite }} tests (${{ matrix.python-version }})
     # Nested bubblewrap jails require the verified Ubuntu 24.04 runner configuration.
     runs-on: ${{ matrix.suite == 'sandbox' && 'ubuntu-24.04' || 'blacksmith-8vcpu-ubuntu-2404' }}
-    timeout-minutes: 10
+    # The source matrix includes generated cases, full history and the serial retired suite.
+    timeout-minutes: ${{ matrix.suite == 'source' && 20 || 10 }}
     services:
       postgres:
         image: ${{ matrix.suite == 'source' && 'postgres:16' || '' }}
@@ -167,6 +191,9 @@ jobs:
           --health-cmd "pg_isready -U reef -d reef_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
       REEF_TEST_POSTGRES_URL: ${{ matrix.suite == 'source' && 'postgresql://reef:reef_test@localhost:5432/reef_test' || '' }}
       REEF_REQUIRE_SANDBOX: ${{ matrix.suite == 'sandbox' && '1' || '0' }}
       COVERAGE_FILE: .coverage.${{ matrix.suite }}
@@ -183,7 +210,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The source job also runs contracts against pinned, retired implementations.
+          fetch-depth: 0
           persist-credentials: false
+      - name: Set up Node.js for the retired harness tests
+        if: matrix.suite == 'source'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
       - run: git submodule update --init third_party/reef-client
       # bubblewrap so the sandbox executor's live tests run here rather than
       # skip: the nested tool jail is only ever proven on a host that has it.
@@ -229,7 +263,11 @@ jobs:
         run: python -m pip install --no-deps --ignore-installed --prefix "$UV_INSTALL_DIR" uv==0.12.13
       - name: Add uv to PATH
         run: echo "$UV_INSTALL_DIR/bin" >> "$GITHUB_PATH"
-      - run: uv pip install --system --python python pytest pytest-cov "coverage==$COVERAGE_VERSION" pytest-xdist==3.8.0 numpy ray openai "psutil>=5.9"
+      # Install the published core and sandbox constraints directly from the package metadata.
+      - run: >-
+          uv pip install --system --python python -r pyproject.toml --extra e2b --extra postgres --extra opentelemetry
+          "hypothesis>=6.100" "z3-solver>=4.13" pytest pytest-cov "coverage==$COVERAGE_VERSION" pytest-xdist==3.9.0
+          numpy ray openai setproctitle "psutil>=5.9"
       # Install the pinned training runtime without its GPU dependencies: the
       # tests need it importable, not its GPU stack, and the
       # full requirements pull CUDA torch and the nvidia wheels, which
@@ -345,7 +383,7 @@ jobs:
             selection=(-m sandbox -n 0)
           else
             test_paths=(tests)
-            selection=(-m "not sandbox" -n 8 --dist worksteal --junitxml="$RUNNER_TEMP/source.xml")
+            selection=(-p verification.property_runs -m "not sandbox" -n 8 --dist worksteal --junitxml=source.xml)
           fi
           python -m pytest "${test_paths[@]}" "${selection[@]}" --cov --cov-report= --cov-fail-under=0
         env:
@@ -355,7 +393,7 @@ jobs:
       - name: Require passing Slime checkpoint retries
         if: matrix.suite == 'source'
         run: |
-          python - "$RUNNER_TEMP/source.xml" <<'PY'
+          python - source.xml <<'PY'
           import sys
           from xml.etree import ElementTree
 
@@ -381,6 +419,46 @@ jobs:
               sys.exit(f"Missing Slime checkpoint retries: {sorted(missing)}")
           print(f"Verified {len(passed)} Slime checkpoint retry cases")
           PY
+      - name: Verify the regression inventory and replay retired contracts
+        if: matrix.suite == 'source'
+        run: |
+          python -m verification.fixes --event "$GITHUB_EVENT_PATH" --junit source.xml
+          python -m pytest verification/retired --junitxml=retired.xml
+          python verification/history.py --full --junit source.xml --junit retired.xml
+          python verification/history.py --required-report source.xml --modules \
+            tests/inference/engines/vllm/test_vllm_engine.py tests/inference/test_local_engine.py \
+            tests/storage/test_data_store.py tests/deploy/test_open_file_limit.py
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_SYSTEM: /dev/null
+      - name: Compare the pinned Codex CLI with the adapter on a local model server
+        if: matrix.suite == 'source'
+        run: |
+          version=$(python -c 'import yaml; print(yaml.safe_load(open("reef/harness/adapters/codex/adapter.yaml"))["install"]["version"])')
+          npm install --prefix "$RUNNER_TEMP/codex" "@openai/codex@$version"
+          export REEF_REAL_CODEX_BINARY="$RUNNER_TEMP/codex/node_modules/.bin/codex"
+          python -m pytest -n 0 --runxfail tests/smoke/test_real_codex.py --junitxml=codex.xml
+          python verification/history.py --required-report codex.xml --modules tests/smoke/test_real_codex.py
+      - name: Run offline SDK contracts and reject missing or skipped cases
+        if: matrix.suite == 'source'
+        env:
+          HF_HUB_OFFLINE: "1"
+          WANDB_MODE: offline
+          TOKENIZERS_PARALLELISM: "false"
+        run: |
+          # Uses the CPU Torch and optional SDK extras installed above for the source suite.
+          modules=(
+            tests/observability/test_wandb_tracking.py
+            tests/sandbox/test_task_environment.py
+            tests/spindle_backend/test_spindle_full.py
+            tests/tinker_backend/test_tinker_client.py
+            tests/core/test_prompt_encoding.py
+            tests/slime_backend/test_slime_dataset_jobs.py
+            tests/slime_backend/test_megatron_lora.py
+            tests/inference/engines/vllm/test_vllm_chat_capture.py
+          )
+          python -m pytest -n 0 "${modules[@]}" --junitxml=optional.xml
+          python verification/history.py --required-report optional.xml --modules "${modules[@]}"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.suite == 'source' && github.event_name == 'push' && steps.rewrite-cache.outputs.cache-hit != 'true'
         with:
@@ -394,6 +472,56 @@ jobs:
           path: .coverage.${{ matrix.suite }}
           include-hidden-files: true
           if-no-files-found: error
+
+  # These checks need macOS or a Linux runner with a local Docker bridge.
+  platform-checks:
+    if: github.event_name == 'workflow_dispatch' && inputs.platform_checks
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git submodule update --init third_party/reef-client
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install uv==0.12.13
+          uv pip install --system --python python ./third_party/reef-client -e . \
+            "hypothesis>=6.100" pytest pytest-xdist==3.9.0 psutil
+      - name: Run Seatbelt on macOS or Harbor and Ray on Linux
+        shell: bash
+        env:
+          RAY_USAGE_STATS_ENABLED: "0"
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            command -v sandbox-exec
+            tests=(
+              tests/harness/test_native_harness.py::test_a_seatbelt_run_runs_tool_calls_under_the_run_profile
+              tests/harness/test_program_executor.py::test_seatbelt_confines_reads_and_writes_to_the_run
+              tests/harness/test_program_executor.py::test_seatbelt_network_reaches_only_forwarded_loopback_ports
+            )
+          else
+            uv pip install --system --python python ray
+            host=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+            test -n "$host"
+            export REEF_HARBOR_E2E_HOST="$host" REEF_HARBOR_E2E=1 REEF_TEST_RAY=1
+            tests=(
+              tests/recipes/minimal/test_minimal_rounds.py
+              tests/deploy/test_process_executor_ray.py
+              tests/harness/test_evolution_executor_ray.py
+              tests/inference/engines/sglang/test_inference_control.py
+              tests/recipes/openclawrl/test_openclawrl_gpu_pool.py
+            )
+          fi
+          python -m pytest -n 0 "${tests[@]}" --junitxml=platform.xml
+          python verification/history.py --required-report platform.xml --modules "${tests[@]%%::*}"
 
   # The one required check per suite; Reef supports Python 3.12 only.
   test:
@@ -683,7 +811,7 @@ jobs:
       # contracts skip without the E2B SDK, so it is installed only now, at
       # the bounds of Reef's own e2b extra (pyproject.toml).
       - if: steps.wheel-suite.outputs.suite != 'skip'
-        run: uv pip install --system --python python pytest pytest-xdist==3.8.0 "psutil>=5.9" "harbor[e2b]==0.30.0" "e2b>=2.56" "connectrpc>=0.11.1,<0.14"
+        run: uv pip install --system --python python "hypothesis>=6.100" pytest pytest-xdist==3.9.0 "psutil>=5.9" -r pyproject.toml --extra e2b
       # A missing E2B SDK must fail here: pytest would skip the E2B contracts.
       - name: Require the E2B SDK
         if: steps.wheel-suite.outputs.suite != 'skip'

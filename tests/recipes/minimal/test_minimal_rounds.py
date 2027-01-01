@@ -4,8 +4,8 @@ Round 0 reads the reports, registers the four runs that passed as a trajectory s
 next round proposes the trained artifact, and the recipe, which has no tests, serves it.
 
 The test needs Docker, Harbor and ``uv``, and a container that reaches this host as ``REEF_HARBOR_E2E_HOST``
-(``host.docker.internal`` by default, as Docker Desktop gives it). It runs only with ``REEF_HARBOR_E2E=1``: CI has no
-such setup. The recipe image installs ``reef-client`` from the submodule, so the test does not need its release.
+(``host.docker.internal`` by default, as Docker Desktop gives it). It runs only with ``REEF_HARBOR_E2E=1``, including
+the optional platform checks of CI. The recipe image installs ``reef-client`` from the submodule.
 """
 
 from __future__ import annotations

@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
+from reef.core.trajectory.atif import atif_messages, prompt_text_parts, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
 from reef.core.trajectory.payloads import arguments_value
 from reef.protocol.base import ReefError
@@ -80,6 +80,8 @@ def normalize_messages_for_template(
     """Messages as a chat template expects them: text content, chat roles, tool arguments as objects, one leading
     system message (``merge_leading_system``).
 
+    Text parts of a request use the line breaks of ``prompt_text_parts``. A trajectory's generated replies
+    must already be joined as they were sampled (``atif_messages`` with ``fold_replies``).
     With ``keep_images``, the content of a message with an image stays a list of its text and ``image_url`` parts.
     ``ValueError``: a message holds an image without ``keep_images``, so its text alone would train; or, with it, an
     image that cannot train (``check_training_image``), or one in a message that is not a user or tool message.
@@ -103,7 +105,8 @@ def normalize_messages_for_template(
                 check_training_image(part)
             entry["content"] = [part for part in parts if part.get("type") in ("text", *IMAGE_TYPES)]
         elif content is not None and not isinstance(content, str):
-            entry["content"] = flatten_content(content)
+            text = prompt_text_parts(content)
+            entry["content"] = text if text is not None else flatten_content(content)
         if entry.get("tool_calls"):
             entry["tool_calls"] = [normalize_tool_call(call) for call in entry["tool_calls"]]
         normalized.append(entry)
@@ -223,7 +226,9 @@ def trained_turns(
     does not render a trained turn after its own generation prompt.
     """
     steps = trajectory.get("steps") or []
-    conversation = normalize_messages_for_template(atif_messages(trajectory), keep_images=keep_images)
+    conversation = normalize_messages_for_template(
+        atif_messages(trajectory, fold_replies=True), keep_images=keep_images
+    )
     # atif_messages turns each agent step into exactly one assistant message, in step order.
     agent_steps = [step for step in steps if step["source"] == "agent"]
     copied = [step.get("is_copied_context", False) for step in agent_steps]

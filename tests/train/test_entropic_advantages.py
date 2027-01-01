@@ -7,6 +7,8 @@ import math
 from dataclasses import replace
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.trajectories import recorded_trajectory
 
 from reef.protocol.samples import TrajectorySample
@@ -235,3 +237,40 @@ def test_comparison_set_advantages_handles_single_and_constant_multi_segment_gro
     assert metrics["adaptive_betas"] == (0.0, expected_beta)
     assert metrics["small_groups"] == 1
     assert metrics["constant_groups_retained"] == 1
+
+
+# Fixes: 8f3c96e86
+@pytest.mark.unit
+@given(st.lists(st.tuples(st.integers(-5, 5), st.integers(1, 6)), min_size=1, max_size=8))
+@example([(0, 1), (1, 4), (2, 2)])
+@example([(0, 4), (1, 3)])
+@example([(2, 4), (2, 1), (2, 2)])
+def test_segment_counts_do_not_reweight_group_baselines_or_entropic_advantages(attempts):
+    """Each reward contributes once to the baseline. Every segment receives its attempt's advantage."""
+    from reef.train.tinker_backend.objectives.group_mean_baseline import GroupMeanBaselineAlgorithm
+
+    samples = tuple(
+        sample for i, (reward, count) in enumerate(attempts) for sample in segmented_attempt(f"a{i}", reward, count)
+    )
+    data = JobData("segmented", samples)
+    rewards = [r for r, _ in attempts]
+
+    def broadcast(values):
+        return tuple(value for value, (_, count) in zip(values, attempts, strict=True) for _ in range(count))
+
+    signal = GroupMeanBaselineAlgorithm().prepare_job(data, {"steps": 3})
+    if len(set(rewards)) == 1:
+        assert (signal.action, signal.next_algorithm_state) == ("skip", {"steps": 3})
+    else:
+        mean = sum(rewards) / len(rewards)
+        assert signal.action == "train"
+        assert signal.advantages == pytest.approx(broadcast([r - mean for r in rewards]))
+
+    if len(attempts) < 3:
+        with pytest.raises(ValueError, match="no comparison set"):
+            comparison_set_advantages(data)
+    else:
+        expected, beta = adaptive_entropic_advantages(rewards)
+        values, metrics = comparison_set_advantages(data)
+        assert values == broadcast(expected)
+        assert metrics["adaptive_betas"] == (beta,)

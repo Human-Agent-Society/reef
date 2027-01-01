@@ -1,9 +1,12 @@
 """Control commits artifact selections while inference prepares their serving routes."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.request_training import queue_request
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
@@ -23,6 +26,12 @@ from reef.train.component import ScenarioRoot
 
 @pytest.fixture
 def deferred_factory(tmp_path: Path):
+    with open_deferred_factory(tmp_path) as factory:
+        yield factory
+
+
+@contextmanager
+def open_deferred_factory(tmp_path: Path):
     runtime = StubInferenceRuntime()
     training = StubTrainingComponent(tmp_path / "checkpoints")
     with (
@@ -89,4 +98,23 @@ def test_a_request_trains_while_the_selected_artifact_does_not_serve(deferred_fa
         scenario.training_commits.commit(result)
         (job,) = scenario.training_component.submitted
         assert job.request_id == "t1"
+        assert runtime.activated == []
+
+
+# Fixes: cde19f96b
+@settings(max_examples=6, deadline=None)
+@given(st.from_regex("job-[a-z]{1,8}", fullmatch=True), st.from_regex("task-[0-9]{1,4}", fullmatch=True))
+def test_a_manual_request_does_not_wait_for_activation_of_its_start(request_id, name):
+    with (
+        TemporaryDirectory() as directory,
+        open_deferred_factory(Path(directory)) as (factory, runtime, _),
+        closing(factory.load_or_create(name)) as scenario,
+    ):
+        assert scenario.served_artifact_id() is None
+        queue_request(scenario, request_id=request_id)
+        result = scenario.next_commit()
+        assert result is not None
+        scenario.training_commits.commit(result)
+        (job,) = scenario.training_component.submitted
+        assert job.request_id == request_id
         assert runtime.activated == []

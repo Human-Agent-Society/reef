@@ -5,6 +5,8 @@ import asyncio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 
 from reef.config.parsing import service_config_from_mapping
@@ -175,12 +177,24 @@ def test_streaming_responses_and_errors_have_cors_headers():
     asyncio.run(run())
 
 
-def test_browser_access_is_disabled_by_default():
+# Fixes: 8b8309cdb
+@settings(max_examples=12, deadline=None)
+@given(
+    st.builds(
+        lambda scheme, port: f"{scheme}://client.example:{port}",
+        st.sampled_from(["https", "http"]),
+        st.integers(1, 65535),
+    )
+)
+@example(ORIGIN)
+@example("http://localhost:8000")
+@example("https://console.example")
+def test_browser_access_is_disabled_by_default(origin):
     async def run():
         client, calls = make_client(())
         async with client:
             preflight = await client.options(
-                "/reef/train", headers={"Origin": ORIGIN, "Access-Control-Request-Method": "POST"}
+                "/reef/train", headers={"Origin": origin, "Access-Control-Request-Method": "POST"}
             )
             assert preflight.status == 403
             assert "Access-Control-Allow-Origin" not in preflight.headers
@@ -188,7 +202,7 @@ def test_browser_access_is_disabled_by_default():
             simple = await client.post(
                 "/reef/train",
                 headers={
-                    "Origin": ORIGIN,
+                    "Origin": origin,
                     "Authorization": "Bearer local-secret",
                     "Content-Type": "text/plain",
                 },
@@ -200,6 +214,7 @@ def test_browser_access_is_disabled_by_default():
             assert calls == []
             non_browser = await client.post("/reef/train", headers={"Authorization": "Bearer local-secret"})
             assert non_browser.status == 200
+            assert calls == ["/reef/train"]
             assert "Access-Control-Allow-Origin" not in non_browser.headers
 
     asyncio.run(run())

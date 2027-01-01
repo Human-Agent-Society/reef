@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import os
 import sqlite3
 from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from sqlalchemy import event, func, select
 from tests.support.conversations import calls
 
@@ -191,28 +197,41 @@ def test_maintain_moves_waiting_content_into_segments_and_reads_stay_exact(open_
         assert store.record_links("acme", ["coding/call-4"])["coding/call-4"].parent == "coding/call-3"
 
 
+# Fixes: a338e2ca3
 def test_maintain_reads_the_waiting_content_of_postgres_a_few_rows_at_a_time(postgres_config, monkeypatch, tmp_path):
-    url, schema = postgres_config
-    task_files = LocalTaskFileStore(tmp_path / "task-files")
-    items = calls(1, 2, 3)
-    with closing(PostgresDataStore(url, task_files, schema=schema)) as store:
-        store.create("acme", items)
-    monkeypatch.setattr(compaction, "PACK_BYTES", 1)
-    segments = LocalSegmentStore(tmp_path / "segments")
-    with closing(PostgresDataStore(url, task_files, schema=schema, segments=segments)) as store:
-        content_cursors = []
+    cases = itertools.count()
 
-        @event.listens_for(store.engine, "before_cursor_execute")
-        def keep_cursor(connection, cursor, statement, parameters, context, executemany):
-            if statement.startswith("SELECT") and "call_json" in statement:
-                content_cursors.append(type(cursor).__name__)
+    @settings(max_examples=3, deadline=None)
+    @given(st.integers(2, 7), st.integers(1, 4))
+    @example(5, 2)
+    def check(number, batch):
+        owner = f"client-{next(cases)}"
+        url, schema = postgres_config
+        task_files = LocalTaskFileStore(tmp_path / "task-files")
+        items = [*calls(*range(1, number + 1)), *(trajectory(f"t{i}", str(i)) for i in range(number))]
+        with closing(PostgresDataStore(url, task_files, schema=schema)) as store:
+            store.create(owner, items)
+            assert waiting_rows(store) == (number, number)
+        monkeypatch.setattr(compaction, "PACK_BYTES", 1)
+        monkeypatch.setattr(compaction, "PACK_READ_ROWS", batch)
+        segments = LocalSegmentStore(tmp_path / "segments")
+        with closing(PostgresDataStore(url, task_files, schema=schema, segments=segments)) as store:
+            content_cursors = []
 
-        store.maintain()
-        # A client-side cursor holds every waiting row of the owner at once, which can be many segments.
-        assert content_cursors and set(content_cursors) == {"ServerCursor"}
-        assert waiting_rows(store) == (0, 0)
-        assert [item.content for item in store.query("acme", ItemFilter())] == [item.content for item in items]
-    task_files.close()
+            @event.listens_for(store.engine, "before_cursor_execute")
+            def keep_cursor(connection, cursor, statement, parameters, context, executemany):
+                if statement.startswith("SELECT") and " AS key" in statement:
+                    field = "calls" if "call_json" in statement else "items"
+                    content_cursors.append((field, type(cursor).__name__, context.execution_options.get("yield_per")))
+
+            store.maintain()
+            # A client-side cursor holds every waiting row of the owner at once, which can be many segments.
+            assert set(content_cursors) == {("calls", "ServerCursor", batch), ("items", "ServerCursor", batch)}
+            assert waiting_rows(store) == (0, 0)
+            assert [item.content for item in store.query(owner, ItemFilter())] == [item.content for item in items]
+        task_files.close()
+
+    check()
 
 
 def test_maintain_merges_the_segments_of_small_writes_and_reads_stay_exact(open_store, monkeypatch, tmp_path):
@@ -310,24 +329,34 @@ def test_a_replaced_trajectory_goes_to_a_new_segment_and_maintain_deletes_the_ol
         assert store.read("acme", "t1").content == replaced
 
 
+# Fixes: 3d649e13d
 def test_pack_preserves_a_concurrent_trajectory_replacement(open_store, monkeypatch):
-    original = trajectory("t", "A" * 1024)
-    replacement = trajectory("t", "B")
-    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 8192)
-    monkeypatch.setattr(compaction, "CREATE_SEGMENT_BYTES", 8192)
-    monkeypatch.setattr(compaction, "PACK_BYTES", 1024)
-    with closing(open_store()) as store:
-        store.create("acme", [original])
-        write = store.write_segment
+    owners = itertools.count()
 
-        def replace_before_publish(partition, lines):
-            places = write(partition, lines)
-            store.replace_trajectory("acme", "t", replacement.content)
-            return places
+    @settings(max_examples=4, deadline=None)
+    @given(st.integers(1024, 4096), st.text(max_size=32))
+    @example(1024, "B")
+    def check(size, newer):
+        owner = f"client-{next(owners)}"
+        original = trajectory("t", "A" * size)
+        replacement = trajectory("t", newer)
+        monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 8192)
+        monkeypatch.setattr(compaction, "CREATE_SEGMENT_BYTES", 8192)
+        monkeypatch.setattr(compaction, "PACK_BYTES", 1024)
+        with closing(open_store()) as store:
+            store.create(owner, [original])
+            write = store.write_segment
 
-        monkeypatch.setattr(store, "write_segment", replace_before_publish)
-        assert store.segment_compaction.pack("acme") == 0
-        assert store.read("acme", "t").content == replacement.content
+            def replace_before_publish(partition, lines):
+                places = write(partition, lines)
+                store.replace_trajectory(owner, "t", replacement.content)
+                return places
+
+            monkeypatch.setattr(store, "write_segment", replace_before_publish)
+            assert store.segment_compaction.pack(owner) == 0
+            assert store.read(owner, "t").content == replacement.content
+
+    check()
 
 
 def test_merging_small_segments_counts_only_the_items_still_at_their_old_locations(open_store, tmp_path, monkeypatch):
@@ -350,20 +379,42 @@ def test_merging_small_segments_counts_only_the_items_still_at_their_old_locatio
         assert store.read("acme", "second").content == trajectory("second", "original").content
 
 
-def test_failed_segment_sync_leaves_no_staged_file(tmp_path, monkeypatch):
-    import os
+# Fixes: 3d649e13d
+@settings(max_examples=12, deadline=None)
+@given(st.binary(max_size=1024))
+@example(b"payload")
+def test_failed_segment_sync_leaves_no_staged_file(payload) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+        store = LocalSegmentStore(tmp_path)
+        target = store.path("acme", "s")
+        target.parent.mkdir()
 
-    store = LocalSegmentStore(tmp_path)
-    target = store.path("acme", "s")
-    target.parent.mkdir()
+        def fail_sync(descriptor):
+            raise OSError("disk error")
 
-    def fail_sync(descriptor):
-        raise OSError("disk error")
+        monkeypatch.setattr(os, "fsync", fail_sync)
+        with pytest.raises(OSError, match="disk error"):
+            store.write("acme", "s", payload)
+        assert list(target.parent.iterdir()) == []
 
-    monkeypatch.setattr(os, "fsync", fail_sync)
-    with pytest.raises(OSError, match="disk error"):
-        store.write("acme", "s", b"payload")
-    assert list(target.parent.iterdir()) == []
+        events = []
+
+        def sync_data(descriptor):
+            assert not target.exists()
+            assert target.with_name(".s.partial").read_bytes() == payload
+            events.append("data")
+
+        def sync_directory(directory):
+            assert directory == target.parent
+            assert target.read_bytes() == payload
+            events.append("directory")
+
+        monkeypatch.setattr(os, "fsync", sync_data)
+        monkeypatch.setattr(segments_module, "fsync_dir", sync_directory)
+        store.write("acme", "s", payload)
+        assert events == ["data", "directory"]
+        assert list(target.parent.iterdir()) == [target]
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -655,38 +706,44 @@ def test_a_sqlite_segment_read_keeps_another_stores_reclaim_out_until_it_ends(tm
             other.close()
 
 
-def test_a_sqlite_read_whose_segment_a_cleanup_deletes_reads_the_new_content(tmp_path, monkeypatch):
-    monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
-    task_files = LocalTaskFileStore(tmp_path / "task-files")
-    segments = LocalSegmentStore(tmp_path / "segments")
-    with (
-        closing(task_files),
-        closing(SQLiteDataStore(tmp_path / "data", task_files, segments)) as store,
-        closing(SQLiteDataStore(tmp_path / "data", task_files, LocalSegmentStore(tmp_path / "segments"))) as other,
-    ):
-        store.create("acme", [trajectory("t", "A")])
-        read = segments.read
-
-        def read_after_cleanup(partition, lines):
-            # The snapshot names the segment of "A". Its content moves, and the segment goes, before the file is open.
-            monkeypatch.setattr(segments, "read", read)
-            other.replace_trajectory("acme", "t", trajectory("t", "B").content)
-            assert other.segment_compaction.delete_unused_segments() == 1
-            return read(partition, lines)
-
-        for read_item in (
-            lambda: store.read("acme", "t"),
-            lambda: store.query("acme", ItemFilter())[0],
+# Fixes: 3d649e13d
+@settings(max_examples=5, deadline=None)
+@given(st.text(min_size=1, max_size=40))
+@example("B")
+def test_a_sqlite_read_whose_segment_a_cleanup_deletes_reads_the_new_content(text) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+        monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
+        task_files = LocalTaskFileStore(tmp_path / "task-files")
+        segments = LocalSegmentStore(tmp_path / "segments")
+        with (
+            closing(task_files),
+            closing(SQLiteDataStore(tmp_path / "data", task_files, segments)) as store,
+            closing(SQLiteDataStore(tmp_path / "data", task_files, LocalSegmentStore(tmp_path / "segments"))) as other,
         ):
-            other.replace_trajectory("acme", "t", trajectory("t", "A").content)
-            other.segment_compaction.delete_unused_segments()
-            monkeypatch.setattr(segments, "read", read_after_cleanup)
-            assert read_item().content == trajectory("t", "B").content
-        # A segment that a row still names is lost, not moved.
-        for path in segment_files(tmp_path):
-            path.unlink()
-        with pytest.raises(SegmentNotFoundError):
-            store.read("acme", "t")
+            store.create("acme", [trajectory("t", "old-" + text)])
+            read = segments.read
+
+            def read_after_cleanup(partition, lines):
+                # Replace the item and reclaim its old segment after lookup but before opening the file.
+                monkeypatch.setattr(segments, "read", read)
+                other.replace_trajectory("acme", "t", trajectory("t", text).content)
+                assert other.segment_compaction.delete_unused_segments() == 1
+                return read(partition, lines)
+
+            for read_item in (
+                lambda: store.read("acme", "t"),
+                lambda: store.query("acme", ItemFilter())[0],
+            ):
+                other.replace_trajectory("acme", "t", trajectory("t", "old-" + text).content)
+                other.segment_compaction.delete_unused_segments()
+                monkeypatch.setattr(segments, "read", read_after_cleanup)
+                assert read_item().content == trajectory("t", text).content
+            # A segment that a row still names is lost, not moved.
+            for path in segment_files(tmp_path):
+                path.unlink()
+            with pytest.raises(SegmentNotFoundError):
+                store.read("acme", "t")
 
 
 def test_record_archive_keeps_links_and_versions_across_restart(open_store, tmp_path):

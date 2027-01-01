@@ -12,10 +12,13 @@ import weakref
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.harbor_tasks import task_for
 from tests.support.runtime_stubs import StubFacts
@@ -1335,7 +1338,19 @@ def record_item_body(record_id: str, content: object, scenarios: dict[str, str])
     return {"items": [{"id": f"old/{record_id}", "content": record, "metadata": metadata}]}
 
 
-def test_a_deployment_that_trains_weights_refuses_each_new_item_that_holds_an_image(tmp_path: Path) -> None:
+# Fixes: ce4735ac8
+@settings(max_examples=6, deadline=None)
+@given(st.integers(0, 5), st.integers(0, 5))
+@example(0, 0)
+@example(1, 0)
+def test_a_deployment_that_trains_weights_refuses_each_new_item_that_holds_an_image(before, after):
+    text = {"type": "text", "text": "q"}
+    parts = [text] * before + [IMAGE_PART] + [text] * after
+    with TemporaryDirectory() as root:
+        check_image_item(Path(root), parts)
+
+
+def check_image_item(tmp_path: Path, parts) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
     data = "/reef/namespaces/acme/data"
     image_step = {"step_id": 1, "source": "user", "message": [{"type": "image", "source": {"path": "a.png"}}]}
@@ -1349,7 +1364,7 @@ def test_a_deployment_that_trains_weights_refuses_each_new_item_that_holds_an_im
     async def check(client: TestClient) -> None:
         # Also an item that names no scenario.
         for record_id, scenarios in [("r1", {"s": "train"}), ("r2", {})]:
-            refused = await client.post(data, headers=AUTH, json=record_item_body(record_id, [IMAGE_PART], scenarios))
+            refused = await client.post(data, headers=AUTH, json=record_item_body(record_id, parts, scenarios))
             assert refused.status == 400
             assert f"item 'old/{record_id}' holds an image" in await refused.text()
         refused = await upload_trajectories(client, AUTH, lines=(json.dumps(trajectory) + "\n").encode(), base=data)

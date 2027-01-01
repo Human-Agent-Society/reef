@@ -19,9 +19,12 @@ import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from tests.support.harness_render import native_hook, native_json, native_tool
 from tests.support.native_serve import (
     NATIVE,
@@ -299,6 +302,38 @@ def test_a_poll_that_times_out_retries_at_the_interval_and_a_reef_that_is_down_b
     assert [event["retry_in_s"] for event in events] == [0.01, 0.01, 0.01, 0.01, 0.02]
 
 
+def mount_logged(log: Path, artifact_id: str) -> bool:
+    return any(event["artifact_id"] == artifact_id for event in typed(logged_events(log), "harness/mount"))
+
+
+# Fixes: a026d69b0
+@pytest.mark.unit
+@given(
+    st.lists(st.sampled_from(["harness/mount-failed", "artifact/poll-failed", "harness/mount"]), max_size=12),
+    st.integers(min_value=2, max_value=999),
+)
+def test_retry_waits_for_the_target_mount_in_the_log(intervening: list[str], target: int) -> None:
+    """Simulate a status change that precedes installation by any number of log entries."""
+    artifact = f"r{target}"
+    with TemporaryDirectory() as directory:
+        log = Path(directory) / serve_types.SERVE_LOG
+        assert not mount_logged(log, artifact)
+        with log.open("w") as events:
+
+            def append(kind: str, name: str) -> None:
+                events.write(json.dumps({"type": kind, "data": {"artifact_id": name}}) + "\n")
+                events.flush()
+
+            append("harness/mount", "r1")
+            append("harness/mount-failed", artifact)
+            assert not mount_logged(log, artifact)
+            for kind in intervening:
+                append(kind, "r1" if kind == "harness/mount" else artifact)
+                assert not mount_logged(log, artifact)
+            append("harness/mount", artifact)
+            assert mount_logged(log, artifact)
+
+
 def test_a_manifest_fetch_that_times_out_is_retried_by_the_next_poll(tmp_path: Path, reef: FakeReef) -> None:
     """The head moved, the poll saw it, and the manifest read then waited behind the next step's lock: the mount
     fails on the timeout, and the next poll that names the head announces it again instead of leaving it."""
@@ -309,7 +344,7 @@ def test_a_manifest_fetch_that_times_out_is_retried_by_the_next_poll(tmp_path: P
         reef.publish("r2", {**tool_files("one"), **tool_files("two")}, parent="r1")
         # The artifact ID changes before installation and the mount log write finish.
         wait_until(
-            lambda: any(m["artifact_id"] == "r2" for m in typed(logged_events(log), "harness/mount")),
+            lambda: mount_logged(log, "r2"),
         )
         assert server.status()["artifact_id"] == "r2"
         failed = typed(logged_events(log), "harness/mount-failed")

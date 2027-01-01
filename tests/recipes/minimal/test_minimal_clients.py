@@ -3,9 +3,12 @@
 import runpy
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import reef_client
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "examples"
 
@@ -54,6 +57,25 @@ def test_a_client_waits_until_the_new_version_serves(monkeypatch, capsys, script
     assert statuses == []
     assert reports == [1.0] * 4
     assert ("a new version serves: a2" in capsys.readouterr().out) == starts
+
+
+# Fixes: 3e5083f7e
+@pytest.mark.unit
+@pytest.mark.parametrize("script", ["client.py", "agent.py"])
+@settings(max_examples=12, deadline=None)
+@given(polls=st.integers(0, 25), message=st.text("abcxyz", min_size=1, max_size=16))
+def test_clients_stop_at_the_first_startup_failure(script, polls, message):
+    answers = [status("starting", "a1")] * polls + [status("failed", "a1", message)]
+    stand_in = Mock()
+    stand_in.get.side_effect = answers
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(reef_client, "ReefClient", Mock(return_value=stand_in))
+        patch.setattr(time, "sleep", lambda seconds: None)
+        patch.setenv("REEF_TOKEN", "fixture")
+        with pytest.raises(SystemExit, match=message):
+            runpy.run_path(str(EXAMPLES / script), run_name="__main__")
+    assert stand_in.get.call_count == polls + 1
+    stand_in.inference_with_record.assert_not_called()
 
 
 @pytest.mark.unit

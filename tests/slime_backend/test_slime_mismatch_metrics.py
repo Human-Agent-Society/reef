@@ -1,19 +1,24 @@
 """Check the pinned Slime policy loss with mismatch diagnostics, IcePop, and a TIS function that rejects tokens."""
 
 import ast
+import math
 from argparse import Namespace
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
 
 
-def test_mismatch_metrics_keep_the_policy_gradient_without_tis(patched_slime):
+@pytest.fixture(scope="module")
+def policy_functions(patched_slime):
     from slime.utils.ppo_utils import compute_policy_loss, get_pg_loss_type, importance_weights
 
     source = patched_slime / "slime/backends/megatron_utils"
@@ -58,12 +63,30 @@ def test_mismatch_metrics_keep_the_policy_gradient_without_tis(patched_slime):
         return namespace["get_sum_of_sample_mean"](total_lengths, response_lengths, loss_masks)
 
     namespace.update(reject_every_token=reject_every_token, reduce_with_masks=reduce_with_masks)
+    return namespace
+
+
+# Fixes: 0c0a9aff7, db334c2a9
+@settings(max_examples=10, deadline=None)
+@given(gap=st.floats(min_value=0.0, max_value=3.0))
+@example(gap=math.log(4))
+@example(gap=1e-6)
+def test_mismatch_metrics_keep_the_policy_gradient_without_tis(policy_functions, gap):
+    """The reported gap is a measurement with no fixed tolerance. Diagnostics do not change the update."""
+    readme = (Path(__file__).resolve().parents[2] / "docker/README.md").read_text()
+    assert "train/train_rollout_logprob_abs_diff" in readme
+    explanation = readme.split("train/train_rollout_logprob_abs_diff", 1)[1].split("\n\n", 1)[0]
+    assert "1e-5" not in explanation.lower()
+
+    namespace = policy_functions
     cases = [
         (tis_function, reducer_path, diagnostics, use_tis)
         for tis_function, reducer_path in (("icepop_function", None), ("reject_every_token", "reduce_with_masks"))
         for diagnostics, use_tis in ((False, False), (True, False), (False, True))
     ]
     for tis_function, reducer_path, diagnostics, use_tis in cases:
+        if use_tis and gap < 1.0:
+            continue  # Compare rejection only well above the IcePop ratio of 2.
         args = Namespace(
             advantage_estimator="grpo",
             use_rollout_logprobs=False,
@@ -84,7 +107,7 @@ def test_mismatch_metrics_keep_the_policy_gradient_without_tis(patched_slime):
         batch = {
             "advantages": [torch.ones(2)],
             "log_probs": [torch.full((2,), -torch.log(torch.tensor(2.0)))],
-            "rollout_log_probs": [torch.full((2,), -torch.log(torch.tensor(8.0)))],
+            "rollout_log_probs": [torch.full((2,), -math.log(2.0) - gap)],
             "response_lengths": [2],
             "total_lengths": [3],
             "unconcat_tokens": [torch.tensor([0, 0, 0])],
@@ -99,6 +122,9 @@ def test_mismatch_metrics_keep_the_policy_gradient_without_tis(patched_slime):
         expected_gradient = torch.zeros((2, 2)) if use_tis else torch.tensor([[-0.5, 0.5], [0.0, 0.0]])
         torch.testing.assert_close(logits.grad, expected_gradient)
         assert loss.item() == pytest.approx(0 if use_tis else -1)
+        if not use_tis:
+            assert metrics["train_rollout_logprob_abs_diff"].item() == pytest.approx(gap, abs=2e-7)
         if diagnostics or use_tis:
-            assert metrics["tis"].item() == pytest.approx(4)
-            assert metrics["tis_clipfrac"].item() == pytest.approx(1)
+            assert metrics["tis"].item() == pytest.approx(math.exp(gap) if tis_function == "icepop_function" else 4)
+            if gap >= 1.0:
+                assert metrics["tis_clipfrac"].item() == pytest.approx(1)
