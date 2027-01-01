@@ -657,6 +657,10 @@ Write items of one owner, by ID, by set, or by kind and scenario, to a tar.gz ar
    ``bytes`` : integer
        the size of the archive in bytes, from 0.
 
+Metadata keys:
+
+- ``import_snapshot``: A trajectory import's source manifest digest and optional Hub commit, fixed before the first batch.
+
 ``data_sync``
 ~~~~~~~~~~~~~
 

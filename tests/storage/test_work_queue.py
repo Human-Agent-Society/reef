@@ -3003,3 +3003,25 @@ def test_invalid_error_types_do_not_release_a_claim_or_partially_cancel_a_batch(
             queue.cancel_items("jobs", ["held", "next"], invalid)
         assert queue.items("jobs") == before
         assert queue.finish("jobs", "held", "w", {}, claim=claim, now=3).state == "finished"
+
+
+def test_only_the_current_import_claim_can_install_a_snapshot_once(open_coordination):
+    from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, IMPORT_SNAPSHOT
+
+    queue = open_coordination(lease_seconds=120).queue
+    payload = {"owner": "acme", "uri": "file:///example", "metadata": {"kind": "trajectory"}}
+    queue.append(NewWork(DATA_QUEUE, "transfer", "acme", DATA_IMPORT_KIND, payload))
+    first = queue.take(DATA_QUEUE, "worker", [DATA_IMPORT_KIND])
+    queue.write_metadata(DATA_QUEUE, first.id, IMPORT_SNAPSHOT, {}, lease=first)
+    queue.give_back(DATA_QUEUE, first.id, "worker")
+    second = queue.take(DATA_QUEUE, "worker", [DATA_IMPORT_KIND])
+    candidate = {"digest": "a" * 64}
+    for stale in (None, first, ("worker", second.attempt_count)):
+        with pytest.raises(WorkLeaseLostError):
+            queue.write_metadata(DATA_QUEUE, first.id, IMPORT_SNAPSHOT, candidate, lease=stale)
+    winner = queue.write_metadata(DATA_QUEUE, second.id, IMPORT_SNAPSHOT, candidate, lease=second)
+    other = {"digest": "b" * 64}
+    assert queue.write_metadata(DATA_QUEUE, second.id, IMPORT_SNAPSHOT, other, lease=second) == winner
+    with pytest.raises(ValueError):
+        queue.give_back(DATA_QUEUE, second.id, "worker", metadata={IMPORT_SNAPSHOT: other})
+    assert queue.read(DATA_QUEUE, first.id).metadata[IMPORT_SNAPSHOT] == candidate

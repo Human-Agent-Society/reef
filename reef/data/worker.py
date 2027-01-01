@@ -157,7 +157,7 @@ class DataImport(DataJob):
             entry = ItemCount(stored).to_json()
             self.data.queue.append_progress(DATA_QUEUE, item.id, worker_id, entry, number=next(numbers), claim=item)
 
-        return run_import(self.data, self.sources, request, report_stored)
+        return run_import(self.data, self.sources, request, report_stored, claim=item)
 
 
 class DataExport(DataJob):

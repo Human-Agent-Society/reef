@@ -32,6 +32,7 @@ from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.composite import link_or_copy
 from reef.artifact.files import ArtifactFiles, DirectoryFiles, path_order
 from reef.core.config import config_option
+from reef.core.errors import ResourceConflictError
 from reef.core.plugins import ConfiguredPlugin, PluginSettings
 
 #: The one file of a reference artifact: the Hugging Face revision whose files are the artifact's content.
@@ -42,6 +43,12 @@ S3_HASH_CHUNK_BYTES = 1 << 20
 #: Small S3 objects that one import downloads at the same time. Most of a small download is waiting for S3, so more
 #: threads are faster, but they delay the requests that the service answers in the same process.
 S3_DOWNLOAD_THREADS = 16
+
+
+class SourceChangedError(ResourceConflictError, ValueError):
+    """An import cannot read the files of its selected source snapshot."""
+
+    code = "source_conflict"
 
 
 class SourceFiles(ArtifactFiles):
@@ -68,6 +75,20 @@ class SourceFiles(ArtifactFiles):
 
     @abstractmethod
     def copy_into(self, directory: Path) -> None: ...
+
+    def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
+        """Copy the source and verify selected file digests. Version-aware readers can stage just those paths.
+
+        The destination is a private, empty directory. Callers supply normalized paths from this listing.
+        A reader that links must ensure its linked files are immutable, as with the Hub's content cache.
+        """
+        expected = {path: self.sha256(path) for path in paths}
+        self.copy_into(directory)
+        staged = DirectoryFiles(directory)
+        for path, digest in expected.items():
+            if (directory / path).is_symlink() or staged.sha256(path) != digest:
+                raise SourceChangedError("source changed during staging")
+        return expected
 
 
 class DirectorySource(DirectoryFiles, SourceFiles):
@@ -139,7 +160,7 @@ class S3PrefixFiles(SourceFiles):
         self.size_bytes: dict[str, int] = {}
         # The raw key of each path, by the path's canonical caseless form.
         caseless_keys: dict[str, str] = {}
-        etags: list[tuple[str, str]] = []
+        self.etags: dict[str, str] = {}
         try:
             for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
                 for item in page.get("Contents", ()):
@@ -160,7 +181,7 @@ class S3PrefixFiles(SourceFiles):
                         )
                     self.keys[path] = item["Key"]
                     self.size_bytes[path] = item.get("Size", 0)
-                    etags.append((path, str(item["ETag"])))
+                    self.etags[path] = str(item["ETag"])
         except client_errors as exc:
             raise ArtifactSourceError(f"failed to read {uri}: {exc}") from exc
         if not self.keys:
@@ -181,7 +202,7 @@ class S3PrefixFiles(SourceFiles):
                     "normalization. One filesystem can store them as one file or folder"
                 )
         self.listed = tuple(sorted(self.keys, key=path_order))
-        self.etag_version = hashlib.sha256(json.dumps(sorted(etags)).encode()).hexdigest()
+        self.etag_version = hashlib.sha256(json.dumps(sorted(self.etags.items())).encode()).hexdigest()
 
     @property
     def version(self) -> str:
@@ -210,6 +231,34 @@ class S3PrefixFiles(SourceFiles):
                 return cast(bytes, body.read())
         except self.client_errors as exc:
             raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+
+    def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
+        """Stream the listed objects conditional on their ETags. Each digest covers exactly the staged bytes."""
+        from botocore.exceptions import ClientError
+
+        digests = {}
+        for path in paths:
+            key = self.key(path)
+            target = directory / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256()
+            try:
+                response = self.client.get_object(Bucket=self.bucket, Key=key, IfMatch=self.etags[path])
+                with contextlib.closing(response["Body"]) as body, target.open("xb") as staged:
+                    while chunk := body.read(S3_HASH_CHUNK_BYTES):
+                        digest.update(chunk)
+                        staged.write(chunk)
+            except self.client_errors as exc:
+                if isinstance(exc, ClientError) and exc.response["Error"]["Code"] in {
+                    "404",
+                    "412",
+                    "NoSuchKey",
+                    "PreconditionFailed",
+                }:
+                    raise SourceChangedError("a listed object changed or disappeared") from None
+                raise ArtifactSourceError("could not read the listed objects") from None
+            digests[path] = digest.hexdigest()
+        return digests
 
     def copy_into(self, directory: Path) -> None:
         from boto3.s3.transfer import TransferConfig

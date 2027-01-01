@@ -16,7 +16,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from reef.core.messages import read_text
-from reef.core.work.data import DATA_SYNC_KIND
+from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, DATA_SYNC_KIND, IMPORT_SNAPSHOT, check_import_snapshot
 from reef.core.work.queue import (
     DEFERRED_ATTEMPTS,
     FINAL_STATES,
@@ -460,7 +460,7 @@ class SQLWorkQueue(SQLWorkClaims):
     ) -> WorkItem:
         error = failure_text(error)
         if metadata is not None:
-            for reserved in TAKE_RESERVED_METADATA:
+            for reserved in TAKE_RESERVED_METADATA | {IMPORT_SNAPSHOT}:
                 if reserved in metadata:
                     raise ValueError(f"{reserved} is reserved for queue assignments")
         if available_at is not None and not is_finite_time(available_at):
@@ -501,7 +501,7 @@ class SQLWorkQueue(SQLWorkClaims):
     ) -> WorkItem:
         error = failure_text(error)
         if metadata is not None:
-            for reserved in TAKE_RESERVED_METADATA:
+            for reserved in TAKE_RESERVED_METADATA | {IMPORT_SNAPSHOT}:
                 if reserved in metadata:
                     raise ValueError(f"{reserved} is reserved for queue assignments")
         if available_at is not None and not is_finite_time(available_at):
@@ -545,7 +545,7 @@ class SQLWorkQueue(SQLWorkClaims):
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem | None:
         if metadata is not None:
-            for reserved in TAKE_RESERVED_METADATA:
+            for reserved in TAKE_RESERVED_METADATA | {IMPORT_SNAPSHOT}:
                 if reserved in metadata:
                     raise ValueError(f"{reserved} is reserved for queue assignments")
         moment = self.database.moment(now)
@@ -577,7 +577,7 @@ class SQLWorkQueue(SQLWorkClaims):
         self, queue: str, item_id: str, error: str, metadata: Mapping[str, JsonValue]
     ) -> WorkItem | None:
         error = failure_text(error)
-        for reserved in TAKE_RESERVED_METADATA:
+        for reserved in TAKE_RESERVED_METADATA | {IMPORT_SNAPSHOT}:
             if reserved in metadata:
                 raise ValueError(f"{reserved} is reserved for queue assignments")
         moment = self.database.current_time()
@@ -672,6 +672,27 @@ class SQLWorkQueue(SQLWorkClaims):
             else:
                 worker_id, attempt = lease
                 item = self.held(connection, queue, item_id, worker_id, moment, attempt)
+            if name == IMPORT_SNAPSHOT:
+                if (
+                    not isinstance(lease, WorkItem)
+                    or item is None
+                    or (lease.queue, lease.id) != (queue, item_id)
+                    or queue != DATA_QUEUE
+                    or item.kind != DATA_IMPORT_KIND
+                    or item.lease_expires_at is None
+                    or item.lease_expires_at <= self.database.current_time()
+                    or item.payload != lease.payload
+                    or item.scenario != lease.scenario
+                ):
+                    raise WorkLeaseLostError("an import snapshot requires the current import claim")
+                check_import_snapshot(value)
+                # The first claim marks an unstarted import with {} before any source access. A previous
+                # attempt without this marker could have committed an unreported batch on older software.
+                if name not in item.metadata and (item.attempt_count > 1 or item.progress):
+                    return item
+                # An empty proposal reads the winning selection under the claim. Never overwrite a winner.
+                if name in item.metadata and item.metadata[name] != {}:
+                    return item
             if item is None or (
                 name in item.metadata and canonical_json(item.metadata[name]) == canonical_json(value)
             ):
