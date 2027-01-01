@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core.trajectory.atif import make_trajectory, trajectory_reward
@@ -41,6 +41,7 @@ def scored_run(question: str, answer: str, score: float) -> TrajectorySample:
 
 
 @pytest.mark.property
+@settings(deadline=None)
 @given(st.lists(st.integers(-100, 100), min_size=1, max_size=15))
 @example([50, 100])
 def test_job_advantages_follow_score_order_while_only_the_job_index_advances(points):

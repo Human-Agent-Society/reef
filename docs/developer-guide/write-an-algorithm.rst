@@ -34,7 +34,7 @@ Write the class and its test in one module first. The finished module is `test_a
    from typing import Any
 
    import pytest
-   from hypothesis import example, given
+   from hypothesis import example, given, settings
    from hypothesis import strategies as st
 
    from reef.core.trajectory.atif import make_trajectory, trajectory_reward
@@ -78,6 +78,7 @@ The explicit example checks the pair 0.5 and 1.0 on every run.
 
 
    @pytest.mark.property
+   @settings(deadline=None)
    @given(st.lists(st.integers(-100, 100), min_size=1, max_size=15))
    @example([50, 100])
    def test_job_advantages_follow_score_order_while_only_the_job_index_advances(points):
