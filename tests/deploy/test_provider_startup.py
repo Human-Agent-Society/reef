@@ -297,8 +297,10 @@ def test_a_loopback_reef_server_starts_without_a_token(host):
 
 
 @pytest.fixture
-def local_provider():
+def local_provider(monkeypatch):
     """Keep the same upstream through a full Reef shutdown and restart."""
+    for key in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(key, "127.0.0.1,localhost")
     requests = []
 
     class Provider(BaseHTTPRequestHandler):
