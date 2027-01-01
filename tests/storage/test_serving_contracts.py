@@ -6,6 +6,8 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.messages import EmptyMessage
@@ -34,7 +36,7 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import NewWork, WorkItem
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol.base import MessageError
+from reef.protocol.base import JsonValue, MessageError
 from tests.support.coordination import memory_coordination
 
 SERVED = ServedArtifact("artifact-1", "http://engine:8000", "math-v1")
@@ -115,10 +117,15 @@ def test_startup_reports_and_final_routes_survive_the_serving_queue_in_order() -
             assert SERVE_KIND_CONTRACT.progress_of(finished) == tuple(reports)
 
 
-@pytest.mark.unit
-def test_a_stop_and_a_candidate_keep_their_json() -> None:
-    stop = ScheduledStop(SERVED, 30.0)
-    old_stop = {"served": dict(SERVED.to_json()), "stop_after": 30.0}
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(st.integers(0, 3600), st.integers(1, 8))
+@example(30, 2)
+def test_legacy_stop_and_candidate_payloads_round_trip_through_claims_and_terminal_results(
+    delay: int, replicas: int
+) -> None:
+    stop = ScheduledStop(SERVED, float(delay))
+    old_stop: dict[str, JsonValue] = {"served": dict(SERVED.to_json()), "stop_after": float(delay)}
     assert stop.to_json() == old_stop
     # The stop item's ID hashes the same JSON.
     assert hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest() == (
@@ -128,13 +135,27 @@ def test_a_stop_and_a_candidate_keep_their_json() -> None:
     candidate = ServeArtifactRequest(SELECTION, "weights")
     old_candidate = {"selection": {"weights": "artifact-1", "records": "records-1"}, "component": "weights"}
     assert candidate.to_json() == old_candidate
-    for fields in [{}, {"replicas": 2}]:
-        pinned = ServeArtifactRequest(SELECTION, "weights", fields, "eval-1")
-        assert ServeArtifactRequest.from_json(pinned.to_json()) == pinned
-        assert pinned.to_json()["serving_config"] == fields
-    finished = item(SERVE_ARTIFACT_KIND, old_candidate, result={"served": SERVED.to_json()})
-    assert SERVE_ARTIFACT_KIND_CONTRACT.payload_of(finished) == candidate
-    assert SERVE_ARTIFACT_KIND_CONTRACT.result_of(finished) == ServeArtifactResult(SERVED)
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        queue.append(NewWork(SERVING_QUEUE, "stop", "math", STOP_SERVING_KIND, old_stop))
+        claim = queue.take(SERVING_QUEUE, "worker", [STOP_SERVING_KIND])
+        assert claim is not None and STOP_SERVING_KIND_CONTRACT.payload_of(claim) == stop
+        queue.finish(SERVING_QUEUE, "stop", "worker", {}, claim=claim)
+        for index, fields in enumerate((None, {}, {"replicas": replicas})):
+            request = candidate if fields is None else ServeArtifactRequest(SELECTION, "weights", fields, "eval-1")
+            if fields is not None:
+                assert ServeArtifactRequest.from_json(request.to_json()) == request
+                assert request.to_json()["serving_config"] == fields
+            key = f"candidate-{index}"
+            queue.append(NewWork(SERVING_QUEUE, key, "math", SERVE_ARTIFACT_KIND, request.to_json()))
+            claim = queue.take(SERVING_QUEUE, "worker", [SERVE_ARTIFACT_KIND])
+            assert claim is not None and SERVE_ARTIFACT_KIND_CONTRACT.payload_of(claim) == request
+            result = ServeArtifactResult(None if fields == {} else SERVED)
+            queue.finish(SERVING_QUEUE, key, "worker", result.to_json(), claim=claim)
+            finished = queue.read(SERVING_QUEUE, key)
+            assert finished is not None
+            assert SERVE_ARTIFACT_KIND_CONTRACT.payload_of(finished) == request
+            assert SERVE_ARTIFACT_KIND_CONTRACT.result_of(finished) == result
     assert ServeArtifactResult(None).to_json() == {"served": None}
     assert ServeArtifactResult.from_json({"served": None}) == ServeArtifactResult(None)
 
