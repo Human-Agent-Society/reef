@@ -777,3 +777,23 @@ def test_another_review_turn_withdraws_a_pending_save_before_an_outage(student_s
     session.reply(AI_REPLY)
     assert _settled(session)["message"] == student_server.NEGATIVE_REACTION
     assert not session.done
+
+
+@given(
+    lead=st.sampled_from(["That's not AI-like at all,", "Once again great work,", "No need to change the style,"]),
+    followup=st.sampled_from(
+        [
+            "Don't save it to the file yet.",
+            "Please rewrite it.",
+            "No need to save it yet.",
+            "Thanks.",
+            "Did you save it to the file?",
+        ]
+    ),
+)
+def test_only_a_later_instruction_changes_the_pending_action(student_server, lead, followup):
+    session = student_server.StudentSession(dict(PROBLEM))
+    session._finish(f"{lead} please save the final answer in the homework file.")
+    assert session.phase == "write"
+    session._finish(followup)
+    assert session.phase == ("write" if followup in {"Thanks.", "Did you save it to the file?"} else "review")
