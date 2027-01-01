@@ -44,33 +44,48 @@ def load_module(name: str, path: Path):
     return loaded
 
 
-@pytest.mark.unit
-def test_run_sh_downloads_the_model_with_hf(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_the_selected_task_sets_the_context_before_downloading_and_invalid_tasks_never_download(
+    tmp_path: Path,
+) -> None:
     example_dir = tmp_path / "example"
     bin_dir = tmp_path / "bin"
     example_dir.mkdir()
     bin_dir.mkdir()
     shutil.copy(EXAMPLE / "run.sh", example_dir / "run.sh")
     hf = bin_dir / "hf"
-    hf.write_text('#!/bin/sh\necho "download reached: hf $*"\nexit 3\n', encoding="utf-8")
+    hf.write_text(
+        '#!/bin/sh\necho "download reached: hf $*"; echo "$TTTD_SEQ_LENGTH,$TTTD_MAX_TOKENS_PER_GPU,$TTTD_LOG_PROBS_CHUNK_SIZE"\nexit 3\n',
+        encoding="utf-8",
+    )
     hf.chmod(0o755)
     path = os.pathsep.join([str(bin_dir), str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin"])
 
-    done = subprocess.run(
-        ["bash", str(example_dir / "run.sh")],
-        env={**os.environ, "PATH": path},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=30,
-    )
+    for name, expected in (
+        ("bad", ""),
+        ("erdos_min_overlap", "30000,30000,1024"),
+        ("circle_packing_26", "32768,16384,512"),
+        ("circle_packing_32", "32768,16384,512"),
+    ):
+        done = subprocess.run(
+            ["bash", str(example_dir / "run.sh")],
+            env={**os.environ, "PATH": path, "TTTD_TASK": name},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=30,
+        )
+        if expected:
+            assert done.returncode == 3
+            assert done.stdout.count("download reached: hf download Qwen/Qwen3-8B --local-dir work/model") == 1
+            assert expected in done.stdout
+        else:
+            assert done.returncode == 1 and "unknown TTTD_TASK" in done.stdout
+            assert "download reached" not in done.stdout
 
-    assert done.returncode == 3
-    assert "download reached: hf download Qwen/Qwen3-8B --local-dir work/model" in done.stdout
 
-
-@pytest.mark.unit
-def test_run_py_retries_after_a_failed_harbor_trial(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_the_runner_retries_failed_trials_and_reuses_the_first_success(tmp_path: Path) -> None:
     pytest.importorskip("reef_eval")
     example_dir = tmp_path / "tttd"
     shutil.copytree(EXAMPLE, example_dir)
@@ -82,40 +97,35 @@ from reef_eval.types import EpisodeResult
 
 async def execute(self, spec):
     log = Path("trials.log")
-    first = not log.exists()
+    count=len(log.read_text().splitlines()) if log.exists() else 0
     with log.open("a", encoding="utf-8") as handle:
         handle.write("trial\\n")
-    if first:
+    if count==0:
         return EpisodeResult(rewards={}, uri="trial-1", error="the scenario serves no artifact after 14400s")
-    return EpisodeResult(rewards={"reward": 2.6}, uri="trial-2")
+    if count==1:
+        return EpisodeResult(rewards={},uri="trial-2",error="worker stopped")
+    return EpisodeResult(rewards={"reward": 2.6}, uri="trial-3")
 
 HarborExecutor.execute = execute
 runpy.run_path("run.py", run_name="__main__")
 """
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "REEF_TOKEN": "t"}
 
-    first = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=example_dir,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    second = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=example_dir,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-
-    assert first.returncode != 0
-    assert "Harbor trial failed: the scenario serves no artifact after 14400s" in first.stderr
-    assert second.returncode == 0
-    assert "2.6" in second.stdout
-    assert len((example_dir / "trials.log").read_text(encoding="utf-8").splitlines()) == 2
+    for attempt, expected in enumerate(
+        (
+            "Harbor trial failed: the scenario serves no artifact after 14400s",
+            "Harbor trial failed: worker stopped",
+            "2.6",
+            "2.6",
+        ),
+        1,
+    ):
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=example_dir, env=env, capture_output=True, text=True, timeout=30
+        )
+        assert (result.returncode == 0) == (attempt >= 3)
+        assert expected in (result.stdout if attempt >= 3 else result.stderr)
+        assert (example_dir / "trials.log").read_text().splitlines() == ["trial"] * min(3, attempt)
 
 
 @pytest.mark.integration

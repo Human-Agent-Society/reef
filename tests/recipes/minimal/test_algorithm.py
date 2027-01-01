@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.core.trajectory.atif import make_trajectory, trajectory_reward
 from reef.protocol.records import AgentRecord, RequestType
@@ -38,14 +40,19 @@ def scored_run(question: str, answer: str, score: float) -> TrajectorySample:
     return make_trajectory([call], score)
 
 
-@pytest.mark.unit
-def test_each_run_trains_with_its_score_as_the_advantage():
-    data = JobData("demo:request:1", (scored_run("2 + 2?", "5", 0.5), scored_run("3 + 3?", "6", 1.0)))
-
-    first = ScoredRuns().prepare_job(data, {})
-    assert first.action == "train"
-    assert first.advantages == (0.5, 1.0)
-
-    # The next job gets the state that this one returned.
-    second = ScoredRuns().prepare_job(data, first.next_algorithm_state)
-    assert second.next_algorithm_state == {"jobs": 2}
+@pytest.mark.property
+@given(st.lists(st.integers(-100, 100), min_size=1, max_size=15))
+@example([50, 100])
+def test_job_advantages_follow_score_order_while_only_the_job_index_advances(points):
+    scores = tuple(value / 100 for value in points)
+    state = {}
+    for index, order in enumerate((scores, scores[::-1], scores), 1):
+        data = JobData(
+            f"demo:request:{index}",
+            tuple(scored_run(f"question {i}", "answer", score) for i, score in enumerate(order)),
+        )
+        prepared = ScoredRuns().prepare_job(data, state)
+        assert prepared.action == "train"
+        assert prepared.advantages == order
+        assert prepared.next_algorithm_state == {"jobs": index}
+        state = prepared.next_algorithm_state

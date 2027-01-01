@@ -4,9 +4,13 @@ import json
 import socket
 from collections import deque
 from collections.abc import Callable
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from recipes.tttd.examples.tttd.harness.run_controller import (
     ReefTrainingStatusClient,
@@ -91,43 +95,67 @@ def _status(finished_jobs, served_artifact_id, *, running_job_id=None, failed_jo
     )
 
 
-@pytest.mark.unit
-def test_two_by_two_smoke_waits_for_each_training_commit(tmp_path) -> None:
-    events = []
-    harness = _Harness(events)
-    reader = _StatusReader(
-        [
-            _status(0, "v0"),  # initial restore check
-            _status(0, "v0"),  # step 0 precondition
-            _status(0, "v0", running_job_id="job-0"),  # step 0's job runs and commits its checkpoint
-            _status(1, "v1"),  # step 0's job ended
-            _status(1, "v1"),  # step 1 precondition
-            _status(1, "v1", running_job_id="job-1"),
-            _status(2, "v2"),  # step 1's job ended
-        ],
-        events,
-    )
-    store = TTTDRunStateStore(tmp_path / "state.json", _identity())
-    controller = TTTDRunController(
-        harness,
-        reader,
-        store,
-        poll_interval_s=0.01,
-        sleep=lambda _seconds: events.append(("sleep", None)),
-        emit=lambda event: events.append((event["event"], event.get("step"))),
-    )
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.lists(st.tuples(st.integers(0, 3), st.integers(0, 3)), min_size=1, max_size=5))
+@example([(1, 0), (1, 0)])
+@example([(0, 1)])
+def test_every_checkpoint_must_serve_before_the_next_step_and_restart_skips_committed_work(delays):
+    statuses = [_status(0, "v0")]
+    for step, (running, activating) in enumerate(delays):
+        statuses.append(_status(step, f"v{step}"))
+        statuses.extend([_status(step, f"v{step}", running_job_id=f"job-{step}")] * running)
+        statuses.extend([_status(step + 1, f"v{step}")] * activating)
+        statuses.append(_status(step + 1, f"v{step + 1}"))
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "state.json"
+        events = []
+        committed = []
 
-    outcome = controller.run(2)
+        def emit(event):
+            if event["event"] == "tttd_step_committed":
+                events.append(("commit", event["step"]))
+                committed.append(event)
 
-    assert len(outcome.results) == 8
-    assert (outcome.start_step, outcome.next_step, outcome.served_artifact_id) == (0, 2, "v2")
-    assert events.index(("tttd_step_committed", 0)) < events.index(("run", 1))
-    assert store.load()["phase"] == "committed"
-    assert store.load()["archive"] == {"steps": [0, 1]}
+        events_reader = _StatusReader(statuses, events)
+        store = TTTDRunStateStore(path, _identity())
+        controller = TTTDRunController(
+            _Harness(events),
+            events_reader,
+            store,
+            poll_interval_s=0.01,
+            sleep=lambda seconds: events.append(("sleep", None)),
+            emit=emit,
+        )
+        count = len(delays)
+        result = controller.run(count)
+        assert (result.start_step, result.next_step, result.served_artifact_id) == (0, count, f"v{count}")
+        assert result.results == tuple(f"step-{step}-rollout-{i}" for step in range(count) for i in range(4))
+        assert [(kind, n) for kind, n in events if kind in ("run", "commit")] == [
+            (kind, n) for n in range(count) for kind in ("run", "commit")
+        ]
+        assert not events_reader.statuses
+        assert events.count(("sleep", None)) == sum(a + b for a, b in delays)
+        assert committed == [
+            {
+                "event": "tttd_step_committed",
+                "step": i,
+                "next_step": i + 1,
+                "served_artifact_id": f"v{i + 1}",
+                "archive_size": i + 1,
+                "archive_best_reward": float(i + 1),
+            }
+            for i in range(count)
+        ]
+        reopened = TTTDRunStateStore(path, _identity())
+        assert reopened.load()["phase"] == "committed" and reopened.load()["archive"] == {"steps": list(range(count))}
+        harness = _Harness([])
+        resumed = TTTDRunController(harness, _StatusReader([_status(count, f"v{count}")]), reopened).run(count)
+        assert resumed.results == () and harness.archive.steps == list(range(count))
 
 
-@pytest.mark.unit
-def test_pending_archive_finishes_recovered_training_before_resuming(tmp_path) -> None:
+@pytest.mark.integration
+def test_pending_archive_recovers_and_rebinds_the_next_activated_version_without_retraining(tmp_path) -> None:
     store = TTTDRunStateStore(tmp_path / "state.json", _identity())
     store.save_pending(next_step=1, previous_served_artifact_id="v0", archive={"steps": [0]})
     harness = _Harness([])
@@ -141,53 +169,11 @@ def test_pending_archive_finishes_recovered_training_before_resuming(tmp_path) -
     assert store.load()["phase"] == "committed"
     assert store.load()["served_artifact_id"] == "v1"
 
-
-@pytest.mark.unit
-def test_commit_waits_until_the_new_checkpoint_serves(tmp_path) -> None:
-    events = []
-    emitted = []
-    harness = _Harness(events)
-    reader = _StatusReader(
-        [
-            _status(0, "v0"),  # initial restore check
-            _status(0, "v0"),  # step 0 precondition
-            _status(1, "v0"),  # the job ended; its checkpoint does not serve yet
-            _status(1, "v1"),  # Reef activated the job's checkpoint
-        ],
-        events,
-    )
-    controller = TTTDRunController(
-        harness,
-        reader,
-        TTTDRunStateStore(tmp_path / "state.json", _identity()),
-        poll_interval_s=0.01,
-        sleep=lambda _seconds: events.append(("sleep", None)),
-        emit=emitted.append,
-    )
-
-    outcome = controller.run(1)
-
-    assert outcome.served_artifact_id == "v1"
-    assert ("sleep", None) in events
-    assert emitted[-1] == {
-        "event": "tttd_step_committed",
-        "step": 0,
-        "next_step": 1,
-        "served_artifact_id": "v1",
-        "archive_size": 1,
-        "archive_best_reward": 1.0,
-    }
-
-
-@pytest.mark.unit
-def test_resume_records_the_artifact_that_serves_now(tmp_path) -> None:
-    store = TTTDRunStateStore(tmp_path / "state.json", _identity())
-    store.save_committed(next_step=1, served_artifact_id="v1", archive={"steps": [0]})
     events = []
     controller = TTTDRunController(
         _Harness(events),
         _StatusReader([_status(1, "activated-v1")]),
-        store,
+        TTTDRunStateStore(tmp_path / "state.json", _identity()),
         poll_interval_s=0.01,
         sleep=lambda _seconds: None,
         emit=events.append,
@@ -206,6 +192,7 @@ def test_resume_records_the_artifact_that_serves_now(tmp_path) -> None:
             "served_artifact_id": "activated-v1",
         }
     ]
+    assert store.load()["archive"] == {"steps": [0]}
 
 
 @pytest.mark.property
@@ -297,16 +284,21 @@ def test_the_status_client_follows_the_jobs_of_a_scenario(training: ServedTraini
     assert failed.served_artifact_id == finished.served_artifact_id
 
 
-@pytest.mark.unit
-def test_a_status_that_does_not_come_in_time_is_not_an_error() -> None:
+@pytest.mark.integration
+def test_two_network_timeouts_do_not_prevent_reading_a_live_scenario(training: ServedTraining) -> None:
     """Reef may hold the status back while an engine starts: the controller asks again until its own timeout."""
     with socket.create_server(("127.0.0.1", 0)) as silent:
         client = ReefTrainingStatusClient(f"http://127.0.0.1:{silent.getsockname()[1]}", timeout_s=0.1)
         assert client.scenario_status(SCENARIO) is None
 
+        assert client.scenario_status(SCENARIO) is None
+    ready = ReefTrainingStatusClient(training.url, token=TOKEN)
+    status = ready.scenario_status(SCENARIO)
+    assert status is not None and status.finished_jobs == 0 and status.served_artifact_id
 
-@pytest.mark.unit
-def test_controller_training_deadline_is_not_a_builtin_timeout(tmp_path, monkeypatch) -> None:
+
+@pytest.mark.integration
+def test_a_training_timeout_preserves_the_pending_archive_for_a_clean_retry(tmp_path, monkeypatch) -> None:
     store = TTTDRunStateStore(tmp_path / "state.json", _identity())
     store.save_pending(next_step=1, previous_served_artifact_id="v0", archive={"steps": [0]})
     controller = TTTDRunController(
@@ -327,3 +319,10 @@ def test_controller_training_deadline_is_not_a_builtin_timeout(tmp_path, monkeyp
         controller.run(1)
 
     assert not isinstance(raised.value, TimeoutError)
+
+    monkeypatch.undo()
+    assert store.load()["phase"] == "pending"
+    harness = _Harness([])
+    recovered = TTTDRunController(harness, _StatusReader([_status(1, "v1")]), store).run(1)
+    assert recovered.served_artifact_id == "v1" and recovered.results == ()
+    assert harness.archive.steps == [0] and store.load()["phase"] == "committed"

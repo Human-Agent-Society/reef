@@ -548,8 +548,9 @@ def test_the_time_of_a_call_covers_each_part_of_it(monkeypatch: pytest.MonkeyPat
             model.ask("Extract.")
 
 
-@pytest.mark.unit
-def test_the_last_run_of_a_round_ends_before_reef_stops_the_script() -> None:
+@pytest.mark.integration
+@pytest.mark.parametrize("extra", [0, 1])
+def test_the_manifest_leaves_an_import_window_after_both_model_calls(start: Any, extra: int) -> None:
     script = (RECIPE / "src" / "run.py").read_text()
     seconds = dict(re.findall(r"^(ROUND_SECONDS|RUN_SECONDS) = (\d+)$", script, re.MULTILINE))
     limit = read_recipe_manifest(RECIPE).src.timeout_seconds
@@ -557,13 +558,12 @@ def test_the_last_run_of_a_round_ends_before_reef_stops_the_script() -> None:
     # Five minutes remain to import the harness.
     assert int(seconds["ROUND_SECONDS"]) + int(seconds["RUN_SECONDS"]) == limit - 300
 
-
-@pytest.mark.integration
-@pytest.mark.parametrize(("timeout_s", "refused"), [(750, False), (751, True)])
-def test_models_whose_calls_do_not_fit_in_a_round_are_refused(start: Any, timeout_s: int, refused: bool) -> None:
-    finished = start({"model_timeout_s": timeout_s}).step()
-    assert (finished.returncode != 0) == refused
-    assert ("model_timeout_s is at most 750" in finished.stderr) == refused
+    maximum = (limit // 2 - 300) // 2
+    assert maximum == 750
+    timeout = maximum + extra
+    finished = start({"model_timeout_s": timeout}).step()
+    assert (finished.returncode == 0) == (timeout == maximum)
+    assert (f"model_timeout_s is at most {maximum}" in finished.stderr) == (timeout > maximum)
 
 
 def open_now(rounds: Rounds) -> None:

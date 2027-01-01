@@ -34,6 +34,8 @@ Write the class and its test in one module first. The finished module is `test_a
    from typing import Any
 
    import pytest
+   from hypothesis import example, given
+   from hypothesis import strategies as st
 
    from reef.core.trajectory.atif import make_trajectory, trajectory_reward
    from reef.protocol.records import AgentRecord, RequestType
@@ -60,8 +62,9 @@ Write the class and its test in one module first. The finished module is `test_a
 ``register_set`` of a recipe's script gives each run the score of its report as the reward, which
 ``trajectory_reward`` reads.
 
-**2. Test it.** Make the data of a job, and call ``prepare_job``. The test scores two runs with 0.5 and 1.0. The
-algorithm must return the advantages ``(0.5, 1.0)`` in that order, and count the jobs in its state.
+**2. Test it.** Generate batches of scores, reverse each batch and restore its original order.
+The advantages must follow the scores, while the job count advances on every call.
+The explicit example checks the pair 0.5 and 1.0 on every run.
 
 .. code:: python
 
@@ -74,17 +77,22 @@ algorithm must return the advantages ``(0.5, 1.0)`` in that order, and count the
        return make_trajectory([call], score)
 
 
-   @pytest.mark.unit
-   def test_each_run_trains_with_its_score_as_the_advantage():
-       data = JobData("demo:request:1", (scored_run("2 + 2?", "5", 0.5), scored_run("3 + 3?", "6", 1.0)))
-
-       first = ScoredRuns().prepare_job(data, {})
-       assert first.action == "train"
-       assert first.advantages == (0.5, 1.0)
-
-       # The next job gets the state that this one returned.
-       second = ScoredRuns().prepare_job(data, first.next_algorithm_state)
-       assert second.next_algorithm_state == {"jobs": 2}
+   @pytest.mark.property
+   @given(st.lists(st.integers(-100, 100), min_size=1, max_size=15))
+   @example([50, 100])
+   def test_job_advantages_follow_score_order_while_only_the_job_index_advances(points):
+       scores = tuple(value / 100 for value in points)
+       state = {}
+       for index, order in enumerate((scores, scores[::-1], scores), 1):
+           data = JobData(
+               f"demo:request:{index}",
+               tuple(scored_run(f"question {i}", "answer", score) for i, score in enumerate(order)),
+           )
+           prepared = ScoredRuns().prepare_job(data, state)
+           assert prepared.action == "train"
+           assert prepared.advantages == order
+           assert prepared.next_algorithm_state == {"jobs": index}
+           state = prepared.next_algorithm_state
 
 Run it from the root of the checkout:
 

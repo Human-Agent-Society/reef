@@ -492,14 +492,19 @@ def test_training_wait_fails_on_a_wrong_rollout_a_failed_job_and_a_training_erro
         progress.wait_for_step(after=after_first, expected_rollout_id=1)
 
 
-@pytest.mark.unit
-def test_the_position_asks_again_when_the_status_does_not_come_in_time() -> None:
+@pytest.mark.integration
+def test_a_progress_deadline_does_not_affect_the_next_live_scenario_position(training: ServedTraining) -> None:
     """Reef may hold the status back while an engine starts: only the progress's own timeout ends the wait."""
     with socket.create_server(("127.0.0.1", 0)) as silent:
         url = f"http://127.0.0.1:{silent.getsockname()[1]}"
         progress = StatusTrainingProgress(url, SCENARIO, timeout_s=0.3, poll_interval_s=0.01, request_timeout_s=0.1)
         with pytest.raises(GuidanceTrainingTimeoutError, match="serves no artifact"):
             progress.position()
+
+    ready = _progress(training)
+    before = ready.position()
+    assert before.finished_jobs == 0 and before.served_artifact_id
+    assert ready.position(before.served_artifact_id).served_artifact_id == before.served_artifact_id
 
 
 def test_a_read_after_the_sampling_is_asked_again_while_reef_fails(monkeypatch) -> None:
