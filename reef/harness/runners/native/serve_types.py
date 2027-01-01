@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.errors import InternalError
-from reef.harness.runners.native import Session
+from reef.harness.runners.native import Session, clean_utf8
 from reef.harness.runners.native.artifact_client import ArtifactClient, EventWriter
 from reef.harness.runners.native.enforce import Enforcer, InProcessEnforcer, Tool
 from reef.harness.tree.tree import HarnessTree
@@ -149,7 +149,7 @@ class ServeSession(Session):
         with self._lock:
             event = {"type": type_, "seq": self._seq, "time": int(time.time() * 1000), "data": dict(data)}
             self._seq += 1
-            line = json.dumps(event, ensure_ascii=False, default=str)
+            line = clean_utf8(json.dumps(event, ensure_ascii=False, default=str))
             self._handle.write(line + "\n")
             self._handle.flush()
             if self._sink is not None:
