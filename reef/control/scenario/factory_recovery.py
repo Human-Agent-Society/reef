@@ -258,7 +258,7 @@ def recovered_checkpoint_state(
 ) -> Mapping[str, Any] | None:
     """Recover each positive legacy count once, from this trainer's own checkpoint commits.
 
-    Missing, contradictory or duplicate evidence cannot safely identify what remains to publish. Leave
+    Missing, contradictory or duplicate checkpoint events cannot safely identify what remains to publish. Leave
     the committed job intact for repair. A current state and a zero count need no scan of history.
     """
     if not state or not (state.get("jobs") or state.get("job")):

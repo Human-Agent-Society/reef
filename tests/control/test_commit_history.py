@@ -482,7 +482,7 @@ def test_legacy_checkpoint_recovery_requires_matching_durable_events(invalid):
     else:
         recovered = recovered_trainer_states(records, ["weights"], None)["weights"]
         assert JobLoopState.from_dict(recovered.algorithm_state).jobs[0].checkpoint_steps == (8,)
-        # Once persisted, no evidence is required. A zero count never needs evidence.
+        # Persisted step IDs and a zero count both skip the history lookup.
         for current in (recovered.algorithm_state, JobLoopState("base", (RunningJob("one", "base"),)).to_dict()):
             only = replace(records[-1], algorithm_state=current)
             assert recovered_trainer_states([only], ["weights"], None)["weights"].algorithm_state == current

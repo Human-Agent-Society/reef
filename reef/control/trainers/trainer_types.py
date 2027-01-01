@@ -117,7 +117,7 @@ def owns_record(record: CommitRecord, component: str, names: Sequence[str], stor
 
 
 def checkpoint_step(record: CommitRecord) -> int:
-    """The step with both checkpoint and job evidence in a retained training commit."""
+    """The step whose checkpoint and job IDs match the retained training commit."""
     event = (record.metrics or {}).get("training_job")
     step = event.get("step") if isinstance(event, Mapping) else None
     if (

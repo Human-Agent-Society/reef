@@ -422,6 +422,22 @@ class CommitArtifacts:
         artifact_ids[selected.component] = selected.artifact_id
         return repository.select(ArtifactSelection(artifact_ids))
 
+    def training_start_snapshot(self, start: str, component: str) -> SnapshotRef:
+        """Resolve the parent of a publication, including an inactive checkpoint retained in memory.
+
+        Public projections expose only the creation and current selection without a durable store. A late step
+        can still descend from an earlier checkpoint of this trainer in the same process.
+        """
+        if not self.commits.store.durable:
+            for record in self.commits.store.history():
+                if (
+                    record.trained_artifact
+                    and self.owns(record, component)
+                    and (record.artifact_ids or {}).get(component) == start
+                ):
+                    return record.snapshot
+        return self.artifact_snapshot(start, component)[1]
+
     def with_training_starts(
         self, publication: SavedArtifactPublication, train_from: str | None
     ) -> SavedArtifactPublication:
@@ -438,7 +454,7 @@ class CommitArtifacts:
         if start is None:
             return publication
         # The start's own metadata names its starts; its files stay in the artifact store.
-        _, ref = self.artifact_snapshot(start, component)
+        ref = self.training_start_snapshot(start, component)
         metadata = self.commits.repository.snapshot_metadata(ref)
         if not self.binding.components.single:
             snapshot = Artifact(ref, None, metadata=metadata)

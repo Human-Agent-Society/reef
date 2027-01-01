@@ -109,12 +109,13 @@ class Deployment:
         training: StubTrainingComponent,
         *,
         hold_local_cycles: bool = True,
+        in_memory: bool = False,
         components: frozenset[str] = frozenset(SERVICE_NAMES),
     ) -> Dispatcher:
         """A dispatcher of scenarios without a recipe whose jobs ``training`` runs. With ``hold_local_cycles``, no
         trainer's worker makes a commit, so the test makes each one."""
         records = self.tmp_path / "records"
-        storage = SQLiteScenarioStorage(records)
+        storage = SQLiteScenarioStorage(None if in_memory else records)
         dispatcher = assemble_dispatcher(
             self.backends,
             live=LiveObjects(runtime=StubInferenceRuntime(), training=training, data_store=storage.data),
@@ -334,11 +335,12 @@ def test_restarts_preserve_the_job_and_block_start_changes_until_its_checkpoint_
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("in_memory", [True, False])
 def test_a_late_checkpoint_branches_without_reparenting_or_reactivating_newer_steps(
-    tmp_path: Path, deployment: Deployment
+    tmp_path: Path, deployment: Deployment, in_memory: bool
 ) -> None:
     training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
+    dispatcher = deployment.open(training, in_memory=in_memory)
     scenario = loaded(dispatcher)
     root = root_artifact(scenario)
     queue_request(scenario)
@@ -356,12 +358,17 @@ def test_a_late_checkpoint_branches_without_reparenting_or_reactivating_newer_st
         result = next_commit(scenario)
         assert result.metrics["training_job"]["step"] == result.metrics["loss"] == step
         scenario.training_commits.commit(result)
-        scenario = dispatcher.lifecycle.registry.reload("math")
+        if not in_memory:
+            scenario = dispatcher.lifecycle.registry.reload("math")
         record = scenario.store.history()[-1]
         artifacts[step] = record.artifact_ids["weights"]
         assert record.isolated == (step != 8)
         assert record.activated == (step == 8)
-        assert scenario.artifact_status()["weights"] == {"active": artifacts[8], "training_start": artifacts[8]}
+        assert scenario.artifact_status()["weights"]["active"] == artifacts[8]
+        if not in_memory:
+            assert scenario.artifact_status()["weights"]["training_start"] == artifacts[8]
+        if step == 6:
+            assert record.train_from == artifacts[4]
         assert loop_state(scenario).start == saved[8].path
         assert loop_state(scenario).jobs[0].checkpoint_steps == tuple(sorted(artifacts))
         if step != 6:
@@ -370,6 +377,10 @@ def test_a_late_checkpoint_branches_without_reparenting_or_reactivating_newer_st
     assert scenario.next_commit() is None
     assert job_events(scenario) == ["submitted", *(["checkpoint"] * 4), "finished"]
     assert committed_jobs(scenario.store.history())[job.job_id].artifact_id == artifacts[8]
+    if in_memory:
+        with pytest.raises(ArtifactNotFoundError):
+            scenario.artifact_snapshot(artifacts[4], "weights")
+        return
     parents = scenario.snapshot_queries.artifact_parents(scenario.commit_number, ("weights",))
     assert {step: parents[artifact] for step, artifact in artifacts.items()} == {
         8: root,
