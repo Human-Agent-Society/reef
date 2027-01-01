@@ -19,18 +19,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.harbor_tasks import task_for
-from tests.support.runtime_stubs import StubFacts
-from tests.support.trajectory_uploads import (
-    TOKEN,
-    dispatcher_for,
-    install_policy,
-    served,
-    trajectory_lines,
-    upload_live,
-    upload_trajectories,
-)
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -50,6 +38,18 @@ from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.harbor_tasks import task_for
+from tests.support.runtime_stubs import StubFacts
+from tests.support.trajectory_uploads import (
+    TOKEN,
+    dispatcher_for,
+    install_policy,
+    served,
+    trajectory_lines,
+    upload_live,
+    upload_trajectories,
+)
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 

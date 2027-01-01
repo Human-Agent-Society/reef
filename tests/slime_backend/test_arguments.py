@@ -10,8 +10,6 @@ import pytest
 
 pytest.importorskip("torch")
 
-from tests.support.objectives import SLIME_ALGORITHMS
-
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.slime_arguments import (
     REEF_BEFORE_TRAIN_STEP_HOOK_PATH,
@@ -21,6 +19,7 @@ from reef.train.slime_backend.reef_adapters.slime_arguments import (
     configure_reef_loss_args,
     finalize_reef_slime_args,
 )
+from tests.support.objectives import SLIME_ALGORITHMS
 
 
 def slime_args(**overrides):
@@ -269,9 +268,9 @@ def test_prepare_slime_arguments_validates_weight_sync_mode_and_transport(monkey
 )
 def test_role_arguments_enforce_weight_sync_only_on_the_actor(tmp_path, mode, transport, accepted):
     import yaml
-    from tests.support.slime_component import install_slime_parser_stubs
 
     from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
+    from tests.support.slime_component import install_slime_parser_stubs
 
     install_slime_parser_stubs()
     pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
@@ -568,10 +567,10 @@ def test_slimes_refusal_of_the_arguments_is_a_value_error_with_its_message(monke
 def test_preflight_and_actor_overrides_require_transport_for_effective_weight_mode(tmp_path):
     """A partial actor override can invalidate a previously valid pair in either direction."""
     import yaml
-    from tests.support.slime_component import install_slime_parser_stubs
 
     from reef.train.slime_backend.reef_adapters.preflight import validate_slime_args
     from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
+    from tests.support.slime_component import install_slime_parser_stubs
 
     install_slime_parser_stubs()
     pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")

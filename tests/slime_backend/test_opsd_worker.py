@@ -16,13 +16,24 @@ from argparse import Namespace
 from datetime import timedelta
 from itertools import product
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
+from torch import Tensor
+from torch.nn import Module
+
+from reef.train.slime_backend.objectives.distill import objective
+from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_KEYS
+from reef.train.slime_backend.objectives.opsd import worker
+from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
+from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import scheduler_samples_to_restore
 from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters
 from tests.support.distill_worker_cpu import (
     assert_same_loss,
@@ -32,33 +43,8 @@ from tests.support.distill_worker_cpu import (
     two_step_teacher_passes,
 )
 
-from reef.train.slime_backend.objectives.distill import objective
-from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_KEYS
-from reef.train.slime_backend.objectives.opsd import worker
-from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
-from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import scheduler_samples_to_restore
-
 TOP_K_KEYS = TEACHER_BATCH_KEYS[1:]
 OPSD_METRICS = ("opsd_hinted_divergence", "opsd_anchor_divergence", "opsd_anchor_share")
-
-
-def mixed_batch() -> dict[str, Any]:
-    """The samples of one step: the second is a solved attempt, whose teacher sequence is its own sequence."""
-    batch = step_batch()
-    batch["teacher_tokens"][1] = batch["tokens"][1].clone()
-    return batch
-
-
-def two_mixed_batches() -> tuple[dict[str, Any], dict[str, Any]]:
-    """The samples of two steps, each a ``mixed_batch``."""
-    return mixed_batch(), mixed_batch()
-
-
-def solved_batch() -> dict[str, Any]:
-    """The samples of one step without a failed attempt: each teacher sequence is the student's own."""
-    batch = step_batch()
-    batch["teacher_tokens"] = [tokens.clone() for tokens in batch["tokens"]]
-    return batch
 
 
 def fresh_worker(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,94 +114,106 @@ def test_a_solved_attempt_is_a_sample_whose_teacher_sequence_holds_the_same_toke
         assert weights == [2.0 * scale, 1.0, 2.0]
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("update_rate", [0.0, 0.05, 1.0])
-@pytest.mark.parametrize("top_k", [1, 3])
-def test_the_teacher_sequence_of_a_sample_selects_the_weights_that_score_it(
-    monkeypatch: pytest.MonkeyPatch, update_rate: float, top_k: int
-) -> None:
-    settings = OpsdSettings(teacher_update_rate=update_rate, top_k=top_k)
-    frozen = OpsdSettings(teacher_update_rate=0.0, top_k=top_k)
-    # The library's pass scores every sample with one teacher: the self-teacher, and a copy that does not move.
-    self_teacher = two_step_teacher_passes(
-        monkeypatch, objective.distill_actor_pre_train, OpsdAlgorithm(), settings, two_mixed_batches()
-    )
-    start = two_step_teacher_passes(
-        monkeypatch, objective.distill_actor_pre_train, OpsdAlgorithm(), frozen, two_mixed_batches()
-    )
-
-    fresh_worker(monkeypatch)
-    run = two_step_teacher_passes(
-        monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, two_mixed_batches()
-    )
-
-    for batch, by_self_teacher, by_start in (
-        (run.first, self_teacher.first, start.first),
-        (run.second, self_teacher.second, start.second),
-    ):
-        assert batch["opsd_anchor_samples"] == [0.0, 1.0, 0.0]
-        assert "distill_teacher_log_probs" not in batch
-        for key in TOP_K_KEYS:
-            # The failed attempts: the self-teacher, which follows the trained weights by the update rate.
-            assert torch.equal(batch[key][0], by_self_teacher[key][0]), key
-            assert torch.equal(batch[key][2], by_self_teacher[key][2]), key
-            # The solved attempt: the weights of the start, in every step.
-            assert torch.equal(batch[key][1], by_start[key][1]), key
-    assert [ids.shape for ids in run.first["distill_teacher_topk_ids"]] == [(2, top_k), (1, top_k), (1, top_k)]
-    # The anchor does not move: the solved attempt has the same values after a training step.
-    assert torch.equal(
-        run.first["distill_teacher_sampled_log_probs"][1], run.second["distill_teacher_sampled_log_probs"][1]
-    )
-    # Each step has two passes, one for each teacher, and the model holds the trained weights afterwards.
-    assert len(run.passes) == 4
-    assert run.timed == ["distill_teacher", "opsd_anchor", "distill_teacher", "opsd_anchor"]
-    assert run.weights == [2.0, 2.0, 2.0]
-    assert run.loaded == []
+def teaching_batch(anchor_mask):
+    batch = step_batch()
+    for index, tokens in enumerate(batch["tokens"]):
+        if anchor_mask & (1 << index):
+            batch["teacher_tokens"][index] = tokens.clone()
+    return batch
 
 
-@pytest.mark.unit
-def test_a_step_without_a_failed_attempt_has_one_pass_and_still_starts_the_self_teacher(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    settings = OpsdSettings(teacher_update_rate=0.05, top_k=2)
-    expected = two_step_teacher_passes(
-        monkeypatch, objective.distill_actor_pre_train, OpsdAlgorithm(), settings, (step_batch(), step_batch())
-    )
+@pytest.mark.property
+@settings(max_examples=16, deadline=None)
+@given(st.integers(0, 7), st.integers(0, 7), st.sampled_from([0.0, 0.05, 0.5, 1.0]), st.integers(0, 6))
+@example(2, 2, 0.0, 1)
+@example(2, 2, 0.05, 1)
+@example(2, 2, 1.0, 1)
+@example(2, 2, 0.0, 3)
+@example(2, 2, 0.05, 3)
+@example(2, 2, 1.0, 3)
+@example(2, 2, 0.05, 0)
+@example(2, 7, 0.05, 2)
+@example(7, 0, 0.05, 2)
+@example(7, 7, 0.5, 2)
+def test_every_row_follows_its_teacher_across_changes_of_hint_and_weight(first, second, rate, k) -> None:
+    config = OpsdSettings(teacher_update_rate=rate, top_k=k, anchor_weight=0.2)
 
-    fresh_worker(monkeypatch)
-    run = two_step_teacher_passes(
-        monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, (solved_batch(), step_batch())
-    )
+    def batches():
+        return teaching_batch(first), teaching_batch(second)
 
-    assert run.first["opsd_anchor_samples"] == [1.0, 1.0, 1.0]
-    assert run.second["opsd_anchor_samples"] == [0.0, 0.0, 0.0]
-    # The first step has the anchor's pass only, the second the self-teacher's only.
-    assert len(run.passes) == 2
-    # The self-teacher's copy starts from the weights of the first step, not from the weights that a step trained:
-    # its values in the second step are those of a worker whose first step had failed attempts.
-    for key in TOP_K_KEYS:
-        for values, expected_values in zip(run.second[key], expected.second[key], strict=True):
-            assert torch.equal(values, expected_values), key
-    assert run.weights == [2.0, 2.0, 2.0]
+    with pytest.MonkeyPatch.context() as patch:
+        # Evaluate every sequence independently under both teachers, then compare the routed rows.
+        moving = two_step_teacher_passes(patch, objective.distill_actor_pre_train, OpsdAlgorithm(), config, batches())
+        fixed = two_step_teacher_passes(
+            patch,
+            objective.distill_actor_pre_train,
+            OpsdAlgorithm(),
+            OpsdSettings(teacher_update_rate=0.0, top_k=k),
+            batches(),
+        )
+        fresh_worker(patch)
+        switches = []
+        switch = FakeActor._switch_model
+
+        def track(self, tag):
+            switches.append(tag)
+            switch(self, tag)
+
+        patch.setattr(FakeActor, "_switch_model", track)
+        run = two_step_teacher_passes(patch, worker.opsd_actor_pre_train, OpsdAlgorithm(), config, batches())
+    assert run.timed == ["distill_teacher", "opsd_anchor"] * 2
+    assert run.weights == [2.0] * 3 and run.loaded == []
+    assert len(run.passes) == sum(1 if mask in (0, 7) else 2 for mask in (first, second))
+    if first == second == 7:
+        assert len(switches) == 4
+    keys = TOP_K_KEYS if k else ("distill_teacher_log_probs",)
+    for step, mask in (("first", first), ("second", second)):
+        batch = getattr(run, step)
+        anchors = [bool(mask & (1 << i)) for i in range(3)]
+        assert batch["opsd_anchor_samples"] == [float(anchor) for anchor in anchors]
+        assert batch["distill_sample_weights"] == [
+            0.2 * reward if anchor else 1.0 for anchor, reward in zip(anchors, [0, 1, 0], strict=True)
+        ]
+        assert set(batch).intersection(TEACHER_BATCH_KEYS) == set(keys)
+        for index, anchor in enumerate(anchors):
+            expected = getattr(fixed if anchor else moving, step)
+            for key in keys:
+                assert torch.equal(batch[key][index], expected[key][index]), (step, key, index)
+            length = [2, 1, 1][index]
+            if k:
+                assert batch["distill_teacher_topk_ids"][index].shape == (length, k)
+            else:
+                assert batch["distill_teacher_log_probs"][index].shape[0] == length
+            if anchor and first & second & (1 << index):
+                for key in keys:
+                    assert torch.equal(run.first[key][index], run.second[key][index])
 
 
-@pytest.mark.unit
-def test_a_named_checkpoint_is_the_anchor(monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = OpsdSettings(top_k=2, anchor_checkpoint="/models/base")
+@pytest.mark.property
+def test_frozen_anchor_loads_on_first_use_once_and_does_not_change_hinted_scores(monkeypatch) -> None:
+    for first, second in product((0, 2, 7), repeat=2):
 
-    fresh_worker(monkeypatch)
-    run = two_step_teacher_passes(
-        monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, two_mixed_batches()
-    )
+        def run(checkpoint, first=first, second=second):
+            fresh_worker(monkeypatch)
+            return two_step_teacher_passes(
+                monkeypatch,
+                worker.opsd_actor_pre_train,
+                OpsdAlgorithm(),
+                OpsdSettings(top_k=2, anchor_checkpoint=checkpoint),
+                (teaching_batch(first), teaching_batch(second)),
+            )
 
-    # The worker loads the checkpoint once, for the first anchor pass, and keeps it for the later steps. It loads
-    # it as weights that the job does not train (``load_frozen_checkpoint``).
-    assert run.loaded == [("opsd_anchor", "/models/base")]
-    assert run.frozen_loads == 1
-    assert torch.equal(
-        run.first["distill_teacher_sampled_log_probs"][1], run.second["distill_teacher_sampled_log_probs"][1]
-    )
-    assert run.weights == [2.0, 2.0, 2.0]
+        regular = run("")
+        named = run("/models/base")
+        assert named.loaded == ([("opsd_anchor", "/models/base")] if first or second else [])
+        assert named.frozen_loads == len(named.loaded) and named.weights == [2.0] * 3
+        for step, mask in (("first", first), ("second", second)):
+            key = "distill_teacher_sampled_log_probs"
+            for index, values in enumerate(getattr(named, step)[key]):
+                anchor = mask & (1 << index)
+                assert torch.equal(values, getattr(regular, step)[key][index]) == (not anchor)
+                if first & second & (1 << index):
+                    assert torch.equal(values, named.first[key][index])
 
 
 @pytest.mark.integration
@@ -244,28 +242,48 @@ def test_the_first_start_of_the_scenario_is_the_anchor_when_no_checkpoint_is_nam
     assert anchor("", None, None) == ""
 
 
-@pytest.mark.unit
-def test_the_self_teacher_of_the_next_job_goes_on_from_the_kept_copy(tmp_path) -> None:
-    path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
-    # The first job: the copy starts from the weights of the start, 1.0, and the job trains them to 2.0.
-    # It loads the startup weights and trains rollout 0.
-    first_job = JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0)
-    assert teacher_weight(worker.KeptCopy(0.5, path), first_job) == 1.0
-
-    # The second job has a new worker, which starts from the checkpoint of rollout 0. The copy moves from the
-    # kept 1.0 half of the way to 2.0. A copy that only the worker's memory holds would be 2.0.
-    second_job = JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=1)
-    assert teacher_weight(worker.KeptCopy(0.5, path), second_job) == 1.5
-    assert float(second_job.model["w"][0]) == 2.0
-    memory_only = JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=1)
-    assert teacher_weight(worker.KeptCopy(0.5, None), memory_only) == 2.0
-
-    # The second job runs again, from the same checkpoint: the copy does not move a second time.
-    again = JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=1)
-    assert teacher_weight(worker.KeptCopy(0.5, path), again) == 1.5
-    # The third job moves it again.
-    third_job = JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=2)
-    assert teacher_weight(worker.KeptCopy(0.5, path), third_job) == 2.25
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.integers(2, 5), st.sampled_from([0.0, 0.25, 0.5, 0.75, 0.875]), st.integers(1, 128))
+@example(4, 0.5, 4)
+@example(4, 0.5, 64)
+@example(4, 0.5, 16)
+@example(2, 0.5, 12)
+@example(3, 0.0, 8)
+def test_warm_and_restarted_workers_follow_one_moving_average_even_when_the_estimate_changes(
+    count, rate, estimate
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        warm = worker.KeptCopy(rate, root / "warm.pt")
+        actor = JobActor(1, 0)
+        expected = 1.0
+        for rollout in range(count):
+            weight = 1.0 + rollout
+            actor.model["w"].fill_(weight)
+            actor.opt_param_scheduler.num_steps = rollout * 8
+            actor.training_rollout_id = rollout
+            expected += rate * (weight - expected)
+            visible = torch.tensor(expected, dtype=actor.model["w"].dtype).item()
+            assert teacher_weight(warm, actor) == visible
+            assert actor.model["w"].tolist() == [weight] * 3
+            start = rollout - 1 if rollout else None
+            assert teacher_weight(worker.KeptCopy(rate, None), restarted_actor(start)) == weight
+            for path in (root / "warm.pt", root / "cold.pt"):
+                # A replica can estimate a different progress count when it loads the same checkpoint.
+                for samples, writer in ((estimate, False), (rollout * 8, True), (estimate, False)):
+                    retry = JobActor(
+                        weight,
+                        samples,
+                        loaded_rollout=start,
+                        trains_rollout=rollout,
+                        no_load_optim=samples != rollout * 8,
+                    )
+                    assert teacher_weight(worker.KeptCopy(rate, path, writes_kept=writer), retry) == visible
+                    assert retry.model["w"].tolist() == [weight] * 3
+        # A job can also replay its final checkpoint with an optimizer reporting a different sample count.
+        retry = JobActor(weight, estimate, loaded_rollout=start, trains_rollout=rollout)
+        assert teacher_weight(worker.KeptCopy(rate, root / "warm.pt"), retry) == visible
 
 
 def three_warm_jobs(path: Path, **options: Any) -> list[float]:
@@ -336,39 +354,6 @@ def previous_version_weight(path: Path, actor: JobActor) -> float:
     return model_weight
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("loaded_rollout", "trained_samples", "expected"),
-    [
-        # The new worker trains rollout 2 again: the copy of that pass does not move a second time.
-        (1, 16, 2.25),
-        # The new worker goes on after rollout 2: the copy moves half of the way to the new weights.
-        (2, 24, 3.125),
-        # A checkpoint without the optimizer state holds no count. The new worker estimates fewer samples than the
-        # last one counted, more, or as many as at an earlier pass.
-        (1, 4, 2.25),
-        (1, 64, 2.25),
-        (2, 16, 3.125),
-    ],
-)
-def test_a_new_worker_takes_the_kept_copy_of_a_worker_that_trained_several_jobs(
-    tmp_path, loaded_rollout: int, trained_samples: int, expected: float
-) -> None:
-    path = tmp_path / "rank-0.pt"
-    assert three_warm_jobs(path) == [1.0, 1.5, 2.25]
-
-    # A checkpoint holds the weights after its rollout: rollout 1 holds 3.0, and rollout 2 holds 4.0.
-    new = JobActor(
-        weight=2.0 + loaded_rollout,
-        trained_samples=trained_samples,
-        loaded_rollout=loaded_rollout,
-        trains_rollout=loaded_rollout + 1,
-        # The optimizer state restores the count of the last worker, which trained 8 samples for each rollout.
-        no_load_optim=trained_samples != 8 * (loaded_rollout + 1),
-    )
-    assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
-
-
 @pytest.mark.property
 @pytest.mark.parametrize("format_name", ["loaded", "held", "separate_metadata"])
 def test_legacy_teacher_files_and_separate_metadata_agree_on_resume_and_retry(tmp_path, format_name):
@@ -404,21 +389,52 @@ def test_legacy_teacher_files_and_separate_metadata_agree_on_resume_and_retry(tm
             assert actor.model["w"].tolist() == [3.0] * 3
 
 
-@pytest.mark.unit
-def test_metadata_for_other_weights_is_ignored(tmp_path) -> None:
-    path = tmp_path / "rank-0.pt"
-    three_warm_jobs(path)
-    # An earlier version wrote weights for a job that loaded rollout 2. The stale metadata
-    # would move the copy again after rollout 2.
-    weights = {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}
-    torch.save({"loaded_rollout": 2, "trained_rollout": 3, "moved_at": 24, "weights": weights}, path)
-    os.utime(path, ns=(0, 0))
-    assert teacher_weight(worker.KeptCopy(0.5, path), restarted_actor(2)) == 9.0
+@pytest.mark.property
+def test_wrong_branch_and_unidentified_files_restart_from_the_actor_regardless_of_sample_progress(tmp_path) -> None:
+    # An older checkpoint and the checkpoint on a different branch match neither side of the stored step.
+    for loaded, trained, source, source_count, checkpoint, next_id in ((2, 3, 4.0, 24, 0, 4), (3, 9, 5.0, 400, 7, 10)):
+        for count in (8, source_count, 800):
+            path = tmp_path / f"rank-{loaded}-{count}.pt"
+            previous = JobActor(source, source_count, loaded_rollout=loaded, trains_rollout=trained)
+            assert teacher_weight(worker.KeptCopy(0.5, path), previous) == source
+            for _ in range(2):
+                resume = JobActor(2.0, count, loaded_rollout=checkpoint, trains_rollout=next_id)
+                assert teacher_weight(worker.KeptCopy(0.5, path), resume) == 2.0
+            # The earliest weights carry no rollout identity. A matching count cannot establish ancestry.
+            torch.save({"moved_at": 0, "weights": {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}}, path)
+            os.utime(path, ns=(0, 0))
+            assert (
+                teacher_weight(worker.KeptCopy(0.5, path), JobActor(3.0, 8, loaded_rollout=0, trains_rollout=1)) == 3.0
+            )
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("moment", ["after the metadata", "before the weights"])
-def test_a_replica_has_the_writers_copy_when_the_writer_replaces_the_file_while_it_reads(
+@pytest.mark.property
+def test_stale_or_unreadable_metadata_cannot_move_replaced_weights_twice(tmp_path) -> None:
+    for fault in ("time", "size", "invalid", "non-object", "absent"):
+        path = tmp_path / f"{fault}.pt"
+        three_warm_jobs(path)
+        meta = metadata_path(path)
+        stale = json.loads(meta.read_text())
+        weights = {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}
+        torch.save({"loaded_rollout": 2, "trained_rollout": 3, "moved_at": 24, "weights": weights}, path)
+        if fault in ("time", "size"):
+            write_metadata(path, stale)
+            # Invalidate exactly one field of the file identity.
+            stamp = json.loads(meta.read_text())
+            stamp["weights_mtime_ns" if fault == "time" else "weights_size"] += 1
+            meta.write_text(json.dumps(stamp))
+        elif fault == "absent":
+            meta.unlink()
+        else:
+            meta.write_text("{" if fault == "invalid" else "[]")
+        for _ in range(2):
+            assert teacher_weight(worker.KeptCopy(0.5, path), restarted_actor(2)) == 9.0
+        assert teacher_weight(worker.KeptCopy(0.5, path), restarted_actor(3)) == 7.0
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("moment", ["after the metadata", "before the weights", "after the weights"])
+def test_replacement_at_any_read_boundary_gives_the_replica_a_consistent_read_only_copy(
     tmp_path, monkeypatch: pytest.MonkeyPatch, moment: str
 ) -> None:
     path = tmp_path / "rank-0.pt"
@@ -442,8 +458,11 @@ def test_a_replica_has_the_writers_copy_when_the_writer_replaces_the_file_while_
         return meta
 
     def _write_then_load(*arguments: Any, **options: Any) -> Any:
+        if moment == "before the weights":
+            _write_once()
+        data = load(*arguments, **options)
         _write_once()
-        return load(*arguments, **options)
+        return data
 
     if moment == "after the metadata":
         monkeypatch.setattr(worker.KeptCopy, "read_meta", _read_meta_then_write)
@@ -459,6 +478,10 @@ def test_a_replica_has_the_writers_copy_when_the_writer_replaces_the_file_while_
     assert {file.name: file.read_bytes() for file in tmp_path.iterdir()} == files
     writer.record_skipped_rollout(restarted_actor(2).weights_backuper.get)
     assert json.loads(metadata_path(path).read_text())["held_rollouts"] == [2, 3]
+    for loaded in (2, 3):
+        other = restarted_actor(loaded, skipped_rollouts=loaded - 2)
+        assert teacher_weight(worker.KeptCopy(0.5, path, writes_kept=False), other) == 3.125
+        assert other.model["w"].tolist() == [4.0] * 3
 
 
 @pytest.mark.integration
@@ -590,16 +613,18 @@ def save_skipped_rollouts(path: Path, last_rollout: int, **options: Any) -> None
         copy.record_skipped_rollout(actor.weights_backuper.get)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("loaded_rollout", [0, 1])
-def test_the_weights_file_alone_continues_the_copy_of_a_skipped_rollout(tmp_path, loaded_rollout: int) -> None:
-    path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
-    save_skipped_rollouts(path, 1)
-    # A backup that does not keep the times of the files has the same effect. The weights file does not say that
-    # rollout 1 was skipped, but the count of the optimizer state does.
-    metadata_path(path).unlink()
-    new = restarted_actor(loaded_rollout, skipped_rollouts=loaded_rollout)
-    assert teacher_weight(worker.KeptCopy(0.5, path), new) == 1.5
+@pytest.mark.property
+def test_weights_without_metadata_disambiguate_a_skipped_rollout_using_only_restored_progress(tmp_path) -> None:
+    for loaded, estimated in product((0, 1), (False, True)):
+        path = tmp_path / f"rank-{loaded}-{estimated}.pt"
+        save_skipped_rollouts(path, 1)
+        metadata_path(path).unlink()
+        # The file alone holds the copy that scored rollout 1. Without the optimizer, a resume cannot prove a skip.
+        expected = 1.75 if loaded == 1 and estimated else 1.5
+        for _ in range(2):
+            new = restarted_actor(loaded, skipped_rollouts=loaded, no_load_optim=estimated)
+            assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
+            assert new.model["w"].tolist() == [2.0] * 3
 
 
 @pytest.mark.integration
@@ -649,31 +674,34 @@ def test_a_retry_with_a_new_number_keeps_the_copy_for_the_saved_rollouts(
     assert new_worker_weights(path, 4, skipped_rollouts=3, **options) == (2.25, 2.25)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("update_rate", [0.0, 0.01, 0.9])
-def test_skipped_rollouts_leave_every_bit_of_the_copy(tmp_path, update_rate: float) -> None:
-    path = tmp_path / "rank-0.pt"
-    copy, actor = worker.KeptCopy(update_rate, path), JobActor(weight=0.0, trained_samples=0)
-    for rollout_id, weights in enumerate(([0.3, -7.1, 1e-3], [0.7, 2.9, -4e-2])):
-        actor.model["w"].copy_(torch.tensor(weights))
-        actor.opt_param_scheduler.num_steps = 8 * rollout_id
-        actor.training_rollout_id = rollout_id
-        teacher_weight(copy, actor)
-    expected = copy.weights["w"].clone()
-
-    for rollout_id in range(2, 12):
-        copy.record_skipped_rollout(actor.weights_backuper.get)
-        actor.training_rollout_id = rollout_id
-        teacher_weight(copy, actor)
-    assert torch.equal(copy.weights["w"], expected)
-
-    # A new worker has the same copy.
-    copy.record_skipped_rollout(actor.weights_backuper.get)
-    new_copy = worker.KeptCopy(update_rate, path)
-    new_actor = JobActor(weight=0.0, trained_samples=8, loaded_rollout=11, trains_rollout=12)
-    new_actor.model["w"].copy_(actor.model["w"])
-    teacher_weight(new_copy, new_actor)
-    assert torch.equal(new_copy.weights["w"], expected)
+@pytest.mark.property
+@settings(deadline=None, max_examples=14)
+@given(st.floats(min_value=0.0, max_value=0.99), st.integers(1, 15))
+@example(0.0, 11)
+@example(0.01, 11)
+@example(0.9, 11)
+def test_skips_preserve_every_bit_in_memory_and_on_disk_for_each_checkpoint(update_rate, last) -> None:
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "rank-0.pt"
+        copy, actor = worker.KeptCopy(update_rate, path), JobActor(0.0, 0)
+        for rollout, values in enumerate(([0.3, -7.1, 1e-3], [0.7, 2.9, -4e-2])):
+            actor.model["w"].copy_(torch.tensor(values))
+            actor.opt_param_scheduler.num_steps = 8 * rollout
+            actor.training_rollout_id = rollout
+            teacher_weight(copy, actor)
+        expected = copy.weights["w"].clone()
+        persisted = path.read_bytes()
+        for rollout in range(1, last + 1):
+            copy.record_skipped_rollout(actor.weights_backuper.get)
+            actor.training_rollout_id = rollout + 1
+            teacher_weight(copy, actor)
+            assert torch.equal(copy.weights["w"], expected) and path.read_bytes() == persisted
+        for checkpoint in range(last + 1):
+            fresh = worker.KeptCopy(update_rate, path, writes_kept=False)
+            resumed = JobActor(0.0, 8, loaded_rollout=checkpoint, trains_rollout=last + 1)
+            resumed.model["w"].copy_(actor.model["w"])
+            teacher_weight(fresh, resumed)
+            assert torch.equal(fresh.weights["w"], expected)
 
 
 #: The expert bias of a router, as Slime's backups name it.
@@ -709,7 +737,9 @@ def test_a_skipped_rollout_moves_the_copy_only_if_it_changed_an_expert_bias(
     def new_copy(root: Path) -> worker.KeptCopy:
         fresh_worker(monkeypatch)
         args = Namespace(save=str(root / "megatron"), moe_router_enable_expert_bias=True)
-        return worker.process_self_teacher(args, OpsdSettings(teacher_update_rate=0.5, top_k=2))
+        copy = worker.process_self_teacher(args, OpsdSettings(teacher_update_rate=0.5, top_k=2))
+        assert isinstance(copy, worker.KeptCopy)
+        return copy
 
     def new_worker_pass(loaded_rollout: int) -> tuple[float, float]:
         """The first pass of a new worker that loaded the checkpoint of ``loaded_rollout``. The live files stay."""
@@ -745,16 +775,16 @@ def test_a_skipped_rollout_moves_the_copy_only_if_it_changed_an_expert_bias(
 
 
 def pipeline_stage(rank: int, root: str) -> None:
-    """One of two pipeline stages, of which only the first has a router. The skipped rollout 1 changes its expert bias,
-    and the skipped rollout 2 does not. Both stages must decide the same."""
+    """Run both possible router placements through a bias update and an unchanged step."""
     rendezvous, limit = f"file://{root}/ranks", timedelta(seconds=60)
     torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=limit)
     slime_groups = ModuleType("slime.utils.distributed_utils")
     vars(slime_groups)["get_gloo_group"] = lambda: torch.distributed.group.WORLD
     sys.modules[slime_groups.__name__] = slime_groups
-    biases = {EXPERT_BIAS: torch.tensor([0.0])} if rank == 0 else {}
-    path = Path(root) / f"rank-{rank}.pt"
-    try:
+
+    def run(owner: int) -> None:
+        biases = {EXPERT_BIAS: torch.tensor([0.0])} if rank == owner else {}
+        path = Path(root) / f"owner-{owner}-rank-{rank}.pt"
         copy, actor = worker.KeptCopy(0.5, path, has_expert_bias=True), JobActor(weight=1.0, trained_samples=0)
         actor.model.update(biases)
         weights = [teacher_weight(copy, actor)]
@@ -775,59 +805,33 @@ def pipeline_stage(rank: int, root: str) -> None:
         actor.training_rollout_id = 3
         weights.append(teacher_weight(copy, actor))
         assert weights == [1.0, 1.5, 1.75, 1.75]
+
+    try:
+        for owner in (0, 1):
+            run(owner)
     finally:
         torch.distributed.destroy_process_group()
 
 
-@pytest.mark.unit
-def test_all_pipeline_stages_move_the_copy_when_one_changed_its_expert_bias(tmp_path) -> None:
+@pytest.mark.integration
+def test_both_stages_agree_on_the_checkpoint_and_held_rollouts_whichever_owns_the_router(tmp_path) -> None:
     torch.multiprocessing.spawn(pipeline_stage, args=(str(tmp_path),), nprocs=2, join=True)
-
-
-@pytest.mark.unit
-def test_a_self_teacher_that_does_not_move_keeps_the_weights_of_the_start_over_the_jobs(tmp_path) -> None:
-    path = tmp_path / "rank-0.pt"
-    # With the update rate 0 the copy stays at the weights of the start, 1.0. Each job still writes the file,
-    # which names the rollout that the job trains, so the next job finds its copy.
-    jobs = [
-        JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0),
-        JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=1),
-        JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=2),
-    ]
-    assert [teacher_weight(worker.KeptCopy(0.0, path), job) for job in jobs] == [1.0, 1.0, 1.0]
-
-
-@pytest.mark.unit
-def test_a_kept_copy_of_later_weights_is_left_out(tmp_path) -> None:
-    path = tmp_path / "rank-0.pt"
-    later = JobActor(weight=4.0, trained_samples=24, loaded_rollout=2, trains_rollout=3)
-    assert teacher_weight(worker.KeptCopy(0.5, path), later) == 4.0
-    # The scenario went back to an earlier checkpoint: the kept copy followed weights that this run does not have.
-    earlier = JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=4)
-    assert teacher_weight(worker.KeptCopy(0.5, path), earlier) == 2.0
-
-
-@pytest.mark.unit
-def test_a_kept_copy_of_another_branch_is_left_out(tmp_path) -> None:
-    path = tmp_path / "rank-0.pt"
-    # A job of another branch loaded the checkpoint of rollout 3 at 400 trained samples and trained rollout 9.
-    branch = JobActor(weight=5.0, trained_samples=400, loaded_rollout=3, trains_rollout=9)
-    assert teacher_weight(worker.KeptCopy(0.5, path), branch) == 5.0
-    # This job goes on from rollout 7, at 800 trained samples. The copy moved at fewer samples, but it follows
-    # the weights of the other branch: it loaded neither rollout 7 nor the checkpoint of this job.
-    resumed = JobActor(weight=2.0, trained_samples=800, loaded_rollout=7, trains_rollout=10)
-    assert teacher_weight(worker.KeptCopy(0.5, path), resumed) == 2.0
-    # A file of the earlier format names no rollout, and belongs to no checkpoint.
-    torch.save({"moved_at": 0, "weights": {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}}, path)
-    old_file = JobActor(weight=3.0, trained_samples=8, loaded_rollout=0, trains_rollout=1)
-    assert teacher_weight(worker.KeptCopy(0.5, path), old_file) == 3.0
+    for owner, rank in product((0, 1), repeat=2):
+        path = tmp_path / f"owner-{owner}-rank-{rank}.pt"
+        weights = torch.load(path, weights_only=True)["weights"]
+        assert weights["w"].tolist() == [1.75] * 3
+        assert (EXPERT_BIAS in weights) == (rank == owner)
+        if rank == owner:
+            assert weights[EXPERT_BIAS].item() == 1.0
+        metadata = json.loads(metadata_path(path).read_text())
+        assert (metadata["trained_rollout"], metadata["held_rollouts"]) == (3, [1, 2])
 
 
 @pytest.mark.integration
 def test_the_kept_copy_is_a_file_beside_the_checkpoints(tmp_path) -> None:
     root = tmp_path / "scenario"
     path = worker.kept_copy_path(Namespace(save=str(root / "megatron")))
-    assert path == root / "opsd-self-teacher" / "rank-0.pt"
+    assert path is not None and path == root / "opsd-self-teacher" / "rank-0.pt"
     actor = JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0)
     assert teacher_weight(worker.KeptCopy(0.5, path), actor) == 1.0
     assert path.is_file()
@@ -836,24 +840,12 @@ def test_the_kept_copy_is_a_file_beside_the_checkpoints(tmp_path) -> None:
     assert worker.kept_copy_path(Namespace(save=None)) is None
 
 
-@pytest.mark.unit
-def test_the_whole_distribution_of_each_teacher_is_kept_with_top_k_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = OpsdSettings(top_k=0)
-
-    fresh_worker(monkeypatch)
-    run = two_step_teacher_passes(
-        monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, two_mixed_batches()
-    )
-
-    assert [rows.shape[0] for rows in run.first["distill_teacher_log_probs"]] == [2, 1, 1]
-    assert "distill_teacher_topk_ids" not in run.first
-
-
 @pytest.mark.integration
 def test_a_batch_without_teacher_sequences_is_refused() -> None:
     actor = FakeActor()
     actor.args = Namespace()
     OpsdAlgorithm().apply_driver_options(actor.args, OpsdSettings())
+    batch: dict[str, Any]
     for batch in ({}, {"teacher_tokens": []}, {"teacher_tokens": None}):
         with pytest.raises(ValueError, match="teacher_tokens"):
             worker.opsd_actor_pre_train(actor, batch)
@@ -913,37 +905,44 @@ def test_the_loss_is_the_library_loss_with_the_two_kinds_of_sample_apart(
             assert not rows.any()
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("block_size", [1, 2, 16])
-def test_half_precision_logits_give_the_values_of_their_float32_rows(
-    monkeypatch: pytest.MonkeyPatch, block_size: int
-) -> None:
-    install_cpu_batch_adapters(monkeypatch)
-    torch.manual_seed(0)
-    args, batch = top_k_loss_inputs(
-        OpsdAlgorithm(), OpsdSettings(top_k=4), sample_weights=[1.0, 0.1], rollout_log_probs=False
-    )
-    args.log_probs_chunk_size = block_size
-    base_logits = torch.randn(5, 11, dtype=torch.float32)
-    bf16_logits = base_logits.to(torch.bfloat16).requires_grad_(True)
-    ref_logits = bf16_logits.detach().float().requires_grad_(True)
-    settings = worker.settings_from_args(args)
-
-    values = worker.block_top_k_divergences(args, settings, batch, bf16_logits)
-    torch.cat(values).sum().backward()
-    ref_values = objective.top_k_divergences(settings, batch, objective.student_response_rows(args, batch, ref_logits))
-    ref_masks = batch["loss_masks"]
-    sum((val * mask).sum() for val, mask in zip(ref_values, ref_masks, strict=True)).backward()
-
-    for val, ref_val, mask in zip(values, ref_values, ref_masks, strict=True):
-        assert val.dtype == torch.float32
-        keep = mask > 0
-        torch.testing.assert_close(val[keep], ref_val[keep], rtol=1e-5, atol=1e-6)
-        assert torch.count_nonzero(val[~keep]) == 0
-    assert bf16_logits.grad.dtype == torch.bfloat16
-    torch.testing.assert_close(bf16_logits.grad.float(), ref_logits.grad, rtol=2e-2, atol=1e-5)
-    # The masked token of sample 0 (row 1) trains nothing.
-    assert torch.count_nonzero(bf16_logits.grad[1]) == 0
+@pytest.mark.property
+@settings(max_examples=14, deadline=None)
+@given(st.integers(1, 16), st.integers(0, 1000), st.sampled_from(["forward", "jsd", "reverse"]))
+@example(1, 0, "forward")
+@example(2, 0, "forward")
+@example(16, 0, "forward")
+def test_half_precision_blocks_preserve_dense_values_probabilities_and_gradients(block_size, seed, divergence) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        install_cpu_batch_adapters(patch)
+        args, batch = top_k_loss_inputs(
+            OpsdAlgorithm(),
+            OpsdSettings(top_k=4, divergence=divergence),
+            sample_weights=[1.0, 0.1],
+            rollout_log_probs=False,
+        )
+        args.log_probs_chunk_size = block_size
+        config = worker.settings_from_args(args)
+        base = torch.randn(5, 11, generator=torch.Generator().manual_seed(seed), dtype=torch.float32)
+        masks = torch.cat(batch["loss_masks"])
+        ids = torch.cat([tokens[1:] for tokens in batch["unconcat_tokens"]])
+        for dtype in (torch.bfloat16, torch.float16):
+            logits = base.to(dtype).requires_grad_()
+            dense = logits.detach().float().requires_grad_()
+            reference = torch.cat(
+                objective.top_k_divergences(config, batch, objective.student_response_rows(args, batch, dense))
+            )
+            sampled = torch.log_softmax(dense.detach(), -1).gather(1, ids[:, None]).flatten()
+            values, probabilities = worker.block_top_k_divergences_with_sampled(args, config, batch, logits)
+            assert torch.cat(values).dtype == torch.float32
+            torch.testing.assert_close(values, worker.block_top_k_divergences(args, config, batch, logits))
+            assert not torch.cat(values)[masks == 0].any()
+            torch.testing.assert_close(torch.cat(values), reference * masks, rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(torch.cat(probabilities), sampled * masks, rtol=1e-5, atol=1e-6)
+            torch.cat(values).sum().backward()
+            (reference * masks).sum().backward()
+            assert logits.grad.dtype == dtype
+            torch.testing.assert_close(logits.grad.float(), dense.grad, rtol=2e-2, atol=1e-5)
+            assert not logits.grad[masks == 0].any()
 
 
 @pytest.mark.property
@@ -1046,7 +1045,7 @@ def _sharded_block_top_k_worker(rank: int, world: int, rendezvous_file: str) -> 
 
         for divergence in ("forward", "reverse", "jsd"):
             for distribution in ("renormalized", "tail"):
-                ns = SimpleNamespace()
+                ns = Namespace()
                 OpsdAlgorithm().apply_driver_options(
                     ns, OpsdSettings(divergence=divergence, top_k=4, top_k_distribution=distribution)
                 )
@@ -1072,46 +1071,68 @@ def _sharded_block_top_k_worker(rank: int, world: int, rendezvous_file: str) -> 
                 torch.testing.assert_close(local_vals, dense_vals.detach(), atol=1e-9, rtol=1e-9)
                 torch.testing.assert_close(local_lp, dense_lp.detach(), atol=1e-9, rtol=1e-9)
                 torch.testing.assert_close(local.grad, dense.grad[:, shard], atol=1e-9, rtol=1e-9)
+                expected = (logits_full / 0.8).log_softmax(-1)[rows, sampled]
+                torch.testing.assert_close(local_lp, expected, atol=1e-9, rtol=1e-9)
+                shards = [torch.empty_like(local.grad) for _ in range(world)]
+                dist.all_gather(shards, local.grad)
+                gradient = torch.cat(shards, dim=-1)
+                torch.testing.assert_close(gradient, dense.grad, atol=1e-9, rtol=1e-9)
+                # A shared shift cannot change a row's probabilities.
+                torch.testing.assert_close(gradient.sum(-1), torch.zeros_like(expected), atol=1e-9, rtol=1e-9)
     finally:
         dist.all_reduce = original_all_reduce
         dist.destroy_process_group()
 
 
-@pytest.mark.unit
-def test_sharded_block_top_k_uses_two_forward_and_zero_backward_collectives(tmp_path) -> None:
+@pytest.mark.integration
+def test_two_forward_collectives_recover_sampled_probabilities_and_a_zero_sum_sharded_gradient(tmp_path) -> None:
     import torch.multiprocessing as multiprocessing
 
     rendezvous_file = str(tmp_path / "opsd-ranks")
     multiprocessing.spawn(_sharded_block_top_k_worker, args=(2, rendezvous_file), nprocs=2, join=True)
 
 
-class HalfPrecisionWrapper(torch.nn.Module):
+class HalfPrecisionWrapper(Module):
     """Megatron's ``Float16Module`` for a test: the output is float32 unless the caller asks otherwise."""
 
-    def forward(self, rows: torch.Tensor, fp32_output: bool = True) -> torch.Tensor:
+    def forward(self, rows: Tensor, fp32_output: bool = True) -> Tensor:
         return rows.float() if fp32_output else rows
 
 
-@pytest.mark.unit
-def test_the_wrapped_model_hands_out_its_logits_in_the_dtype_of_the_weights(monkeypatch: pytest.MonkeyPatch) -> None:
-    fresh_worker(monkeypatch)
+@pytest.mark.property
+def test_wrapper_precision_tracks_the_loss_path_even_when_jobs_reuse_the_same_layers(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "megatron.core.transformer", ModuleType("megatron.core.transformer"))
     monkeypatch.setitem(
         sys.modules, "megatron.core.transformer.module", SimpleNamespace(Float16Module=HalfPrecisionWrapper)
     )
-    wrapper = HalfPrecisionWrapper()
-    actor = SimpleNamespace(model=[torch.nn.Sequential(wrapper)])
-    rows = torch.ones(2, 3, dtype=torch.bfloat16)
-    assert wrapper(rows).dtype == torch.float32
+    keep = worker.keep_logits_dtype
+    for k, cap in product((0, 2), (0.0, 2.0)):
+        fresh_worker(monkeypatch)
+        first, second = HalfPrecisionWrapper(), HalfPrecisionWrapper()
+        actor = SimpleNamespace(model=[torch.nn.Sequential(first), torch.nn.Sequential(first, second)])
+        assert first(torch.ones(2, 3, dtype=torch.bfloat16)).dtype == torch.float32
 
-    # A second job of the same process finds the model already set.
-    worker.keep_logits_dtype(actor)
-    worker.keep_logits_dtype(actor)
+        def apply_to_wrapped_model(_actor, wrapped=actor):
+            keep(_actor)
+            keep(wrapped)
 
-    assert wrapper(rows).dtype == torch.bfloat16
-    assert len(worker.LOGITS_DTYPE_KEPT) == 1
-    # A model that is no Megatron module, as in the CPU tests of the passes, is left as it is.
-    worker.keep_logits_dtype(FakeActor())
+        monkeypatch.setattr(worker, "keep_logits_dtype", apply_to_wrapped_model)
+        two_step_teacher_passes(
+            monkeypatch,
+            worker.opsd_actor_pre_train,
+            OpsdAlgorithm(),
+            OpsdSettings(top_k=k, importance_sampling_cap=cap),
+            (teaching_batch(2), teaching_batch(2)),
+        )
+        low_precision = k > 0 and cap == 0
+        assert ([first, second] if low_precision else []) == worker.LOGITS_DTYPE_KEPT
+        for dtype in (torch.float16, torch.bfloat16):
+            rows = torch.arange(6, dtype=dtype).reshape(2, 3).requires_grad_()
+            output = actor.model[1](rows)
+            assert output.dtype == (dtype if low_precision else torch.float32)
+            output.sum().backward()
+            assert torch.equal(rows.grad, torch.ones_like(rows))
+            assert first(rows, fp32_output=True).dtype == torch.float32
 
 
 @pytest.mark.integration
@@ -1142,56 +1163,8 @@ def test_score_centering_trains_with_the_library_loss(monkeypatch: pytest.Monkey
     assert actual[2].isfinite().all() and actual[2].abs().sum() > 0
 
 
-@pytest.mark.unit
-def test_the_pass_before_a_step_sets_the_weight_of_each_sample(monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = OpsdSettings(top_k=2, anchor_weight=0.2)
-    fresh_worker(monkeypatch)
-    # The scores of a step's samples are 0, 1 and 0. In the first step the second sample has no hint and is
-    # solved. In the second step no sample has a hint, so the two failed attempts have no target.
-    run = two_step_teacher_passes(
-        monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, (mixed_batch(), solved_batch())
-    )
-    assert run.first["distill_sample_weights"] == [1.0, 0.2, 1.0]
-    assert run.second["distill_sample_weights"] == [0.0, 0.2, 0.0]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(("cap", "kept"), [(0.0, True), (2.0, False)])
-def test_the_logits_stay_float32_for_the_importance_weights(
-    monkeypatch: pytest.MonkeyPatch, cap: float, kept: bool
-) -> None:
-    # Slime's function of the importance weights reads the whole tensor of the logits and needs float32.
-    calls: list[object] = []
-    monkeypatch.setattr(worker, "keep_logits_dtype", calls.append)
-    fresh_worker(monkeypatch)
-    settings = OpsdSettings(top_k=2, importance_sampling_cap=cap)
-    two_step_teacher_passes(monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, two_mixed_batches())
-    assert bool(calls) == kept
-
-
-@pytest.mark.unit
-def test_empty_hinted_indices_advances_kept_copy_without_model_swap(monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = OpsdSettings(teacher_update_rate=0.5, top_k=2)
-    fresh_worker(monkeypatch)
-    swaps = 0
-    original_switch = FakeActor._switch_model
-
-    def counting_switch(self, tag: str) -> None:
-        nonlocal swaps
-        swaps += 1
-        original_switch(self, tag)
-
-    monkeypatch.setattr(FakeActor, "_switch_model", counting_switch)
-    run = two_step_teacher_passes(
-        monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, (solved_batch(), solved_batch())
-    )
-    assert run.first["opsd_anchor_samples"] == [1.0, 1.0, 1.0]
-    # Only the anchor pass switches in and out (2 swaps per step, 0 swaps for the empty self-teacher).
-    assert swaps == 4
-
-
-@pytest.mark.unit
-def test_kept_copy_zero_rate_writes_weights_once_and_skips_torch_load_on_mismatch(
+@pytest.mark.property
+def test_frozen_teacher_updates_only_metadata_and_rejects_other_branches_without_reading_tensor_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "rank-0.pt"
@@ -1210,14 +1183,17 @@ def test_kept_copy_zero_rate_writes_weights_once_and_skips_torch_load_on_mismatc
         JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=2),
     ):
         assert teacher_weight(worker.KeptCopy(0.0, path), job) == 1.0
-    assert saves == 1
-    assert path.with_name("rank-0.pt.meta.json").is_file()
+        assert saves == 1
+        metadata = json.loads(metadata_path(path).read_text())
+        assert metadata["trained_rollout"] == job.training_rollout_id
+        assert metadata["held_rollout"] == job.args.ckpt_step
 
     def forbid_load(*_args, **_kwargs):
         raise AssertionError("branch mismatch must reject using meta.json without torch.load")
 
     monkeypatch.setattr(torch, "load", forbid_load)
     other_branch = JobActor(weight=9.0, trained_samples=40, loaded_rollout=7, trains_rollout=8)
+    assert other_branch.training_rollout_id is not None
     assert not worker.KeptCopy(0.5, path).read_kept(other_branch.args, other_branch.training_rollout_id, 40)
     assert other_branch.model["w"][0].item() == 9.0
 
@@ -1228,68 +1204,68 @@ def test_kept_copy_zero_rate_writes_weights_once_and_skips_torch_load_on_mismatc
         JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0),
     )
     assert not readonly.exists()
+    assert not metadata_path(readonly).exists()
+    before = path.read_bytes(), metadata_path(path).read_bytes()
+    for loaded in (None, 0, 7, 40):
+        actor = restarted_actor(loaded)
+        assert teacher_weight(worker.KeptCopy(0.0, path, writes_kept=False), actor) == actor.model["w"][0].item()
+        assert (path.read_bytes(), metadata_path(path).read_bytes()) == before
 
 
-@pytest.mark.unit
-def test_kept_copy_warm_worker_continuation_and_retry_recovery(tmp_path: Path) -> None:
-    path = tmp_path / "rank-0.pt"
-    copy = worker.KeptCopy(0.5, path)
-    # Job 0 trains from startup weights (rollout None) to rollout 0.
-    actor = JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0)
-    assert teacher_weight(copy, actor) == 1.0
-    # Warm worker continues rollout 1 at weight 2.0 (moved once toward 2.0 -> 1.5).
-    actor.model["w"].fill_(2.0)
-    actor.opt_param_scheduler.num_steps = 8
-    actor.training_rollout_id = 1
-    assert teacher_weight(copy, actor) == 1.5
-    # New worker retries rollout 1 from held_rollout=0 with different sample count estimate: copy must NOT move again.
-    retry = JobActor(weight=2.0, trained_samples=12, loaded_rollout=0, trains_rollout=1)
-    assert teacher_weight(worker.KeptCopy(0.5, path), retry) == 1.5
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("cap", [0.0, 2.0])
-def test_opsd_loss_all_masked_microbatch_keeps_gradient_path(monkeypatch: pytest.MonkeyPatch, cap: float) -> None:
+@pytest.mark.property
+def test_all_mask_patterns_match_the_dense_gradient_with_and_without_importance_sampling(monkeypatch) -> None:
     install_cpu_batch_adapters(monkeypatch)
-    args, batch = top_k_loss_inputs(
-        OpsdAlgorithm(),
-        OpsdSettings(top_k=4, divergence="reverse", top_k_distribution="tail", importance_sampling_cap=cap),
-        sample_weights=[1.0, 1.0],
-        rollout_log_probs=cap > 0,
-    )
-    batch["loss_masks"] = [torch.zeros_like(mask) for mask in batch["loss_masks"]]
-    batch["opsd_anchor_samples"] = [0.0, 0.0]
+    for cap in (0.0, 2.0):
+        args, batch = top_k_loss_inputs(
+            OpsdAlgorithm(),
+            OpsdSettings(top_k=4, divergence="reverse", top_k_distribution="tail", importance_sampling_cap=cap),
+            sample_weights=[1.0, 1.0],
+            rollout_log_probs=cap > 0,
+        )
+        batch["opsd_anchor_samples"] = [0.0, 0.0]
+        for bits in product((0, 1), repeat=sum(batch["response_lengths"])):
+            mask = torch.tensor(bits)
+            batch["loss_masks"] = list(mask.split(batch["response_lengths"]))
+            loss, _, gradient = loss_and_gradient(worker.opsd_loss, args, batch)
+            expected, _, dense = loss_and_gradient(objective.distill_loss, args, batch)
+            assert gradient is not None and not gradient[mask == 0].any()
+            if not any(bits):
+                assert loss.item() == 0.0
+            torch.testing.assert_close(loss, expected)
+            torch.testing.assert_close(gradient, dense, rtol=1e-10, atol=1e-12)
 
-    loss, _metrics, grad = loss_and_gradient(worker.opsd_loss, args, batch)
 
-    assert loss.item() == 0.0
-    assert grad is not None
-    assert torch.count_nonzero(grad).item() == 0
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("divergence", ["forward", "reverse", "jsd"])
-@pytest.mark.parametrize("distribution", ["renormalized", "tail"])
-def test_block_top_k_preserves_shifted_probabilities_and_gradients(divergence, distribution):
-    args = SimpleNamespace()
-    OpsdAlgorithm().apply_driver_options(
-        args, OpsdSettings(divergence=divergence, top_k=2, top_k_distribution=distribution)
-    )
-    settings = worker.settings_from_args(args)
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.integers(-4, 4), min_size=8, max_size=8), st.integers(0, 15), st.integers(1, 5))
+@example([0] * 8, 28, 1)
+@example([0, 0, 0, 0, 0, 3, -2, -3], 0, 1)
+def test_row_shifts_and_block_partitioning_preserve_probabilities_and_gradients(entries, power, block) -> None:
     teacher = torch.tensor([[1.0, 0.0, -1.0, -2.0]]).log_softmax(-1).expand(2, -1)
-    ids = torch.tensor([[0, 1, 1], [0, 1, 3]])
-    if divergence == "reverse" and distribution == "renormalized":
-        ids = ids[:, -1:]
-    sampled = teacher.gather(1, ids[:, -1:]).flatten()
+    rows = torch.tensor(entries, dtype=torch.float32).reshape(2, 4)
+    indices = torch.tensor([[0, 1, 1], [0, 1, 3]])
+    sampled = teacher.gather(1, indices[:, -1:]).flatten()
 
-    def evaluate(offsets):
-        logits = offsets[:, None].expand(-1, 4).clone().requires_grad_()
-        values, log_probs = worker.BlockTopKDivergence.apply(
-            logits, torch.arange(2), ids, teacher[:, :2], sampled, 1.0, settings, 1, None, 1, 0
+    def evaluate(logits, ids, config, chunk):
+        logits = logits.clone().requires_grad_()
+        values, probs = worker.BlockTopKDivergence.apply(
+            logits, torch.arange(2), ids, teacher[:, :2], sampled, 1.0, config, chunk, None, 1, 0
         )
         values.sum().backward()
-        return values, log_probs, logits.grad
+        assert not probs.requires_grad
+        return values, probs, logits.grad
 
-    expected = evaluate(torch.zeros(2))
-    shifted = evaluate(torch.tensor([2**28, -(2**28)], dtype=torch.float32))
-    torch.testing.assert_close(shifted, expected)
+    for divergence, distribution in product(("forward", "reverse", "jsd"), ("renormalized", "tail")):
+        args = Namespace()
+        OpsdAlgorithm().apply_driver_options(
+            args, OpsdSettings(divergence=divergence, top_k=2, top_k_distribution=distribution)
+        )
+        config = worker.settings_from_args(args)
+        ids = indices[:, -1:] if (divergence, distribution) == ("reverse", "renormalized") else indices
+        expected = evaluate(rows, ids, config, 1)
+        actual = evaluate(rows + torch.tensor([[2**power], [-(2**power)]]), ids, config, block)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(actual[1], rows.log_softmax(-1).gather(1, indices[:, -1:]).flatten())
+        # Summing the gradients of a sharply peaked tail loses precision in float32.
+        _, _, gradient = evaluate(rows.double(), ids, config, block)
+        torch.testing.assert_close(gradient.sum(-1), torch.zeros_like(gradient[:, 0]), atol=1e-9, rtol=0)

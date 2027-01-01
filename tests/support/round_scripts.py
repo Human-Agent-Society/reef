@@ -17,12 +17,6 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
-from tests.support.records import inference, report
-from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.script_process import run_script
-from tests.support.served_app import Served
-from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
-
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
 from reef.control.operations.recipe_sets import MAX_SET_RECORDS
@@ -35,6 +29,11 @@ from reef.core.work.recipe_rounds import RoundWork
 from reef.inference.named_models import NamedModels
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.training_job import TrainingJob
+from tests.support.records import inference, report
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.script_process import run_script
+from tests.support.served_app import Served
+from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOKEN = "service-token"

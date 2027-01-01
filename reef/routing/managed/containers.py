@@ -18,7 +18,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-
 from reef.core.errors import InternalError
 from reef.execution import owner_guard
 from reef.routing.managed.registry import DeploymentOwnership

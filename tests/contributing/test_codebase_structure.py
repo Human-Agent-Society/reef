@@ -132,7 +132,7 @@ def test_every_reverse_edge_reports_a_cycle_until_the_import_is_removed(
         original = source_path.read_text(), target_path.read_text()
         target_path.write_text(f"import {source_module}\n")
         assert structure.check(nested_repository) == []
-        for statement in (f"import {target}", f"from {target.rsplit('.',1)[0]} import {target.rsplit('.',1)[1]}"):
+        for statement in (f"import {target}", f"from {target.rsplit('.', 1)[0]} import {target.rsplit('.', 1)[1]}"):
             source_path.write_text(f"def load():\n    {statement}\n")
             (error,) = (message for message in structure.check(nested_repository) if "dependency cycle" in message)
             assert target in error and source_module in error and ".api" in error

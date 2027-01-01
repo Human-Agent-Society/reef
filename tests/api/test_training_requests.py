@@ -10,6 +10,22 @@ from threading import Event
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+
+from reef.artifact.sources import DirectorySource
+from reef.control.api.app import create_app
+from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
+from reef.control.trainers.request_job_data import RequestInputs
+from reef.control.trainers.trainer import Trainer
+from reef.control.training_requests import ScenarioTrainingRequests
+from reef.core.training_request import TrainingRequest
+from reef.core.trajectory.atif import source_record_id
+from reef.harness.tree.tree import TreePatch
+from reef.storage.data.items import NewItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from tests.support.component_trainers import advance_job
 from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import UNCHANGED, changed_rules, harness_jobs
@@ -27,31 +43,6 @@ from tests.support.runtime_stubs import (
 )
 from tests.support.serving import wait_for_serving
 from tests.support.trajectory_uploads import atif
-
-from reef.artifact.sources import DirectorySource
-from reef.control.api.app import create_app
-from reef.control.scenario.live_objects import LiveObjects
-from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.control.trainers.request_job_data import RequestInputs
-from reef.control.trainers.trainer import Trainer
-from reef.control.training_requests import ScenarioTrainingRequests
-from reef.core.training_request import TrainingRequest
-from reef.core.trajectory.atif import source_record_id
-from reef.harness.tree.tree import TreePatch
-from reef.storage.data.items import NewItem
-from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX
-from reef.storage.sql.data.store import SQLiteDataStore
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-
-
-def commit_running_job(trainer):
-    """Commit the end of the job whose submission ``trainer`` committed, when one runs: a ``RecordingComponent`` job
-    ends in ``submit``, so its end is the trainer's next result."""
-    while trainer.job_running:
-        ended = advance_job(trainer.jobs)
-        assert ended is not None, "the running job has its end to commit"
-        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
 
 
 def train_body(receipt, samples=()):
@@ -869,8 +860,8 @@ def test_a_client_cancels_a_queued_request_and_the_job_of_a_request(tmp_path, op
     # The queue moves on to the next request, and the cancelled one never got a job.
     assert became_true(lambda: ("three", "submitted") in job_events(dispatcher)), job_events(dispatcher)
     assert became_true(lambda: dispatcher.lifecycle.registry.get_or_create("s").pending_requests() == 0)
-    assert became_true(
-        lambda: [job.request_id for job in component.submitted] == ["one", "three"]
-    ), component.submitted
+    assert became_true(lambda: [job.request_id for job in component.submitted] == ["one", "three"]), (
+        component.submitted
+    )
     # A second cancel changes nothing.
     assert asyncio.run(cancel("two")) == (200, {"scenario": "s", "request_id": "two", "queued": False, "job": None})

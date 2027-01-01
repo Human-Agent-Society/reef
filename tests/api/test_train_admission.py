@@ -11,11 +11,11 @@ from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.harness_jobs import harness_jobs
-from tests.support.harness_service import create_harness_scenario, drive_job, harness_dispatcher, train_request
 
 from reef.control.api.app import create_app
 from reef.protocol.records import AgentRecord, RequestType
+from tests.support.harness_jobs import harness_jobs
+from tests.support.harness_service import create_harness_scenario, drive_job, harness_dispatcher, train_request
 
 TEXT = "add a skill that runs the tests before it answers"
 
