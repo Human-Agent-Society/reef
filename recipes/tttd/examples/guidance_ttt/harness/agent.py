@@ -175,7 +175,7 @@ class ReefGuidanceTTTHarness(SearchHarness):
             )
         # A full grid of reports can start training immediately. Publish only after the archive save succeeds.
         with ThreadPoolExecutor(max_workers=min(self.max_workers, len(results))) as pool:
-            list(pool.map(self._report, results))
+            list(pool.map(self.report_rollout, results))
         return results
 
     def _prepare_group(self, group: int, archive_timestep: int) -> _GroupContext:
@@ -342,7 +342,7 @@ class ReefGuidanceTTTHarness(SearchHarness):
             guidance_finish_reason=guidance_finish_reason,
         )
 
-    def _report(self, result: GuidanceRolloutResult) -> None:
+    def report_rollout(self, result: GuidanceRolloutResult) -> None:
         verification = result.verification
         self.client.report(
             self.scenario,
