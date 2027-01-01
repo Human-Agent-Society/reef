@@ -668,3 +668,166 @@ def test_aligned_optimizer_load_wraps_chained_optimizers_and_restores_on_error(m
         model_module.load_checkpoint(None, custom_opt, None, {})
     assert custom_calls[0]["optimizer"]["param_groups"][0]["max_lr"] == 3e-6
     assert custom_opt.__dict__["load_state_dict"] is custom_load
+
+
+def install_fake_megatron_override_loader(monkeypatch, saved_opt: dict, saved_sched: dict, consumed: int, step: int):
+    def fake_load(ddp_model, optimizer, opt_param_scheduler, checkpointing_context):
+        optimizer.load_state_dict(saved_opt)
+        opt_param_scheduler.load_state_dict(saved_sched)
+        # Megatron's override block resets num_steps to consumed_train_samples and refreshes lr/wd.
+        opt_param_scheduler.num_steps = consumed
+        opt_param_scheduler.step(increment=0)
+        return step, 0
+
+    model_module = types.ModuleType("slime.backends.megatron_utils.model")
+    model_module.load_checkpoint = fake_load
+    optim_module = types.ModuleType("megatron.core.optimizer")
+    optim_module.param_group_identifier_keys = MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS
+    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.model", model_module)
+    monkeypatch.setitem(sys.modules, "megatron.core.optimizer", optim_module)
+    return model_module, fake_load
+
+
+def make_override_contract(max_lr: float, min_lr: float, start_wd: float, end_wd: float, total_steps: int):
+    optimizer = SimpleNamespace(
+        param_groups=[
+            {
+                "max_lr": max_lr,
+                "min_lr": min_lr,
+                "start_wd": start_wd,
+                "end_wd": end_wd,
+                "wd_mult": 1.0,
+                "lr_mult": 1.0,
+                "is_expert_parallel": False,
+                "is_decoupled_lr": False,
+                "lr": max_lr,
+                "betas": (0.9, 0.95),
+                "eps": 1e-8,
+                "weight_decay": start_wd,
+            }
+        ],
+        load_state_dict=lambda state_dict: None,
+    )
+    scheduler = MegatronSchedulerContract(
+        optimizer,
+        max_lr=max_lr,
+        min_lr=min_lr,
+        lr_decay_steps=total_steps,
+        start_wd=start_wd,
+        end_wd=end_wd,
+        wd_incr_steps=total_steps,
+        override_opt_param_scheduler=True,
+    )
+    return optimizer, scheduler
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("saved_steps", "consumed"), [(49, 16), (0, 64)])
+def test_aligned_optimizer_load_preserves_saved_scheduler_steps_without_count_file(
+    monkeypatch, tmp_path, saved_steps, consumed
+) -> None:
+    iteration = 3
+    (tmp_path / f"iter_{iteration:07d}").mkdir()
+    _, saved_sched = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+    saved_sched.step(saved_steps)
+    saved_state = saved_sched.state_dict()
+
+    opt, resumed = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+    model_module, fake_load = install_fake_megatron_override_loader(
+        monkeypatch, {"optimizer": {"param_groups": copy.deepcopy(opt.param_groups)}}, saved_state, consumed, iteration
+    )
+    args = resume_args(
+        load=str(tmp_path),
+        save=str(tmp_path),
+        ckpt_step=iteration,
+        no_load_optim=False,
+        override_opt_param_scheduler=True,
+        consumed_train_samples=consumed,
+    )
+    with aligned_optimizer_load(args):
+        loaded_iteration, _ = model_module.load_checkpoint(None, opt, resumed, {})
+
+    assert loaded_iteration == iteration
+    assert model_module.load_checkpoint is fake_load
+    assert "load_state_dict" not in resumed.__dict__
+    assert resumed.num_steps == saved_steps
+    _, uninterrupted = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+    uninterrupted.step(saved_steps)
+    assert opt.param_groups[0]["lr"] == pytest.approx(uninterrupted.optimizer.param_groups[0]["lr"])
+    assert opt.param_groups[0]["weight_decay"] == pytest.approx(
+        uninterrupted.optimizer.param_groups[0]["weight_decay"]
+    )
+    assert restore_scheduler_progress(args, loaded_iteration + 1, resumed) == 0
+    assert resumed.num_steps == saved_steps
+
+
+@pytest.mark.unit
+def test_aligned_optimizer_load_lets_scheduler_count_file_win(monkeypatch, tmp_path) -> None:
+    iteration = 3
+    ckpt_dir = tmp_path / f"iter_{iteration:07d}"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "reef_scheduler_samples.txt").write_text("37\n")
+    _, saved_sched = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+    saved_sched.step(49)
+    saved_state = saved_sched.state_dict()
+
+    opt, resumed = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+    model_module, fake_load = install_fake_megatron_override_loader(
+        monkeypatch, {"optimizer": {"param_groups": copy.deepcopy(opt.param_groups)}}, saved_state, 16, iteration
+    )
+    args = resume_args(
+        load=str(tmp_path),
+        save=str(tmp_path),
+        ckpt_step=iteration,
+        no_load_optim=False,
+        override_opt_param_scheduler=True,
+        consumed_train_samples=16,
+    )
+    with aligned_optimizer_load(args):
+        loaded_iteration, _ = model_module.load_checkpoint(None, opt, resumed, {})
+
+    assert model_module.load_checkpoint is fake_load
+    assert "load_state_dict" not in resumed.__dict__
+    assert resumed.num_steps == 16
+    assert restore_scheduler_progress(args, loaded_iteration + 1, resumed) == 37 - 16
+    assert resumed.num_steps == 37
+    _, uninterrupted = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+    uninterrupted.step(37)
+    assert opt.param_groups[0]["lr"] == pytest.approx(uninterrupted.optimizer.param_groups[0]["lr"])
+    assert opt.param_groups[0]["weight_decay"] == pytest.approx(
+        uninterrupted.optimizer.param_groups[0]["weight_decay"]
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reason", ["stateless", "different_save", "bool_steps", "negative_steps"])
+def test_aligned_optimizer_load_skips_legacy_restore_when_not_applicable(monkeypatch, tmp_path, reason) -> None:
+    iteration = 3
+    (tmp_path / f"iter_{iteration:07d}").mkdir()
+    _, saved_sched = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+    saved_state = saved_sched.state_dict()
+    if reason == "bool_steps":
+        saved_state["num_steps"] = True
+    elif reason == "negative_steps":
+        saved_state["num_steps"] = -5
+    else:
+        saved_state["num_steps"] = 49
+
+    opt, resumed = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+    model_module, fake_load = install_fake_megatron_override_loader(
+        monkeypatch, {"optimizer": {"param_groups": copy.deepcopy(opt.param_groups)}}, saved_state, 16, iteration
+    )
+    args = resume_args(
+        load=str(tmp_path),
+        save=str(tmp_path / "other" if reason == "different_save" else tmp_path),
+        ckpt_step=iteration,
+        no_load_optim=False,
+        override_opt_param_scheduler=True,
+        use_stateless_adam=reason == "stateless",
+    )
+    with aligned_optimizer_load(args):
+        model_module.load_checkpoint(None, opt, resumed, {})
+
+    assert model_module.load_checkpoint is fake_load
+    assert "load_state_dict" not in resumed.__dict__
+    assert resumed.num_steps == 16

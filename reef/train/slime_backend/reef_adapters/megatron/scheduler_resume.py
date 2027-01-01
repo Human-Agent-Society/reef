@@ -120,11 +120,14 @@ def align_saved_optimizer_state_dict(
 
 @contextmanager
 def aligned_optimizer_load(args: object) -> Iterator[None]:
-    """Align saved optimizer param groups during Slime's checkpoint load when overriding the scheduler.
+    """Align saved optimizer param groups and preserve legacy scheduler progress during checkpoint load.
 
     Only active when loading optimizer state with ``override_opt_param_scheduler``
-    enabled and ``finetune`` disabled. Restores Slime's checkpoint loader and
-    each optimizer's ``load_state_dict`` attribute on exit.
+    enabled and ``finetune`` disabled. When loading and saving the same root
+    without ``use_stateless_adam``, also captures the checkpoint scheduler's
+    saved ``num_steps`` and restores it after Megatron's override if the loaded
+    iteration has no ``reef_scheduler_samples.txt`` count file. Restores Slime's
+    checkpoint loader and each wrapped ``load_state_dict`` attribute on exit.
     """
     if (
         getattr(args, "no_load_optim", False)
@@ -139,6 +142,7 @@ def aligned_optimizer_load(args: object) -> Iterator[None]:
 
     loader_attr = "load_checkpoint"
     method_attr = "load_state_dict"
+    step_attr = "step"
     original_load: Callable[[object, object, object, object], object] = getattr(slime_model, loader_attr)
 
     def load_with_aligned_param_groups(
@@ -168,8 +172,37 @@ def aligned_optimizer_load(args: object) -> Iterator[None]:
 
             setattr(target, method_attr, load_state_dict)
             saved_methods.append((target, had_instance_method, original_method))
+        root = getattr(args, "load", None)
+        capture_scheduler = (
+            opt_param_scheduler is not None
+            and not getattr(args, "use_stateless_adam", False)
+            and isinstance(root, (str, Path))
+            and bool(root)
+            and root == getattr(args, "save", None)
+        )
+        saved_num_steps: int | None = None
+        if capture_scheduler:
+            scheduler_dict = getattr(opt_param_scheduler, "__dict__", None)
+            had_scheduler_method = isinstance(scheduler_dict, dict) and method_attr in scheduler_dict
+            original_scheduler_method: Callable[[Mapping[str, object]], object] = getattr(
+                opt_param_scheduler, method_attr
+            )
+
+            def capture_scheduler_state_dict(
+                state_dict: Mapping[str, object],
+                method: Callable[[Mapping[str, object]], object] = original_scheduler_method,
+            ) -> object:
+                nonlocal saved_num_steps
+                if isinstance(state_dict, Mapping):
+                    raw_steps = state_dict.get("num_steps")
+                    if type(raw_steps) is int and raw_steps >= 0:
+                        saved_num_steps = raw_steps
+                return method(state_dict)
+
+            setattr(opt_param_scheduler, method_attr, capture_scheduler_state_dict)
+            saved_methods.append((opt_param_scheduler, had_scheduler_method, original_scheduler_method))
         try:
-            return original_load(ddp_model, optimizer, opt_param_scheduler, checkpointing_context)
+            result = original_load(ddp_model, optimizer, opt_param_scheduler, checkpointing_context)
         finally:
             for target, had_instance_method, original_method in saved_methods:
                 instance_dict = getattr(target, "__dict__", None)
@@ -177,6 +210,23 @@ def aligned_optimizer_load(args: object) -> Iterator[None]:
                     instance_dict.pop(method_attr, None)
                 else:
                     setattr(target, method_attr, original_method)
+        if (
+            capture_scheduler
+            and isinstance(root, (str, Path))
+            and saved_num_steps is not None
+            and isinstance(result, tuple)
+            and result
+            and type(result[0]) is int
+            and result[0] >= 0
+        ):
+            count, _ = saved_progress(Path(root), result[0])
+            if count is None:
+                current: int = getattr(opt_param_scheduler, "num_steps", 0)
+                delta = saved_num_steps - current
+                if delta != 0:
+                    step_fn: Callable[..., object] = getattr(opt_param_scheduler, step_attr)
+                    step_fn(increment=delta)
+        return result
 
     setattr(slime_model, loader_attr, load_with_aligned_param_groups)
     try:
