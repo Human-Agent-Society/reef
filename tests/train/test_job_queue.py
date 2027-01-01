@@ -1319,6 +1319,7 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
     assert worker.run_once()
 
     item = queue.read(JOBS_QUEUE, "j1")
+    assert item is not None
     if deleted == "while a different scenario reuses the ID":
         assert (item.scenario, item.state, item.error) == ("other", "queued", None)
     else:
@@ -1346,7 +1347,8 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
         )
         try:
             assert replacement.run_once()
-            assert queue.read(JOBS_QUEUE, "j1").state == "finished"
+            finished = queue.read(JOBS_QUEUE, "j1")
+            assert finished is not None and finished.state == "finished"
         finally:
             replacement.stop()
 
