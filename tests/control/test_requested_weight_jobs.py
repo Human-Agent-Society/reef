@@ -972,9 +972,41 @@ def queue_named(scenario, directory, names, request_id):
     return samples
 
 
+@pytest.mark.unit
+def test_admission_replay_keeps_the_original_members_and_identity(tmp_path: Path, deployment: Deployment) -> None:
+    dispatcher = deployment.open(HeldJobs(tmp_path / "checkpoints"), components=WITHOUT_TRAINING)
+    scenario = loaded(dispatcher)
+    samples = queue_named(scenario, tmp_path, ("t1", "replaced"), "original")
+    original = scenario.training_requests.get("original")
+    assert original.payload["selection_digest"]
+    sets = [{"name": "set-t1", "repeat": 2}, {"name": "set-replaced"}]
+    add_trajectories(samples, "math", "later", trajectory_sets=["set-replaced"])
+    retry = ingest.file_request(scenario, "original", request_body("", sets=sets), samples)
+    assert retry == original
+    request = scenario.training_requests.queued()[0]
+    written = scenario.trainer.job_data.write(request)
+    assert written.sample_ids == ("t1", "replaced")
+    assert written.directory.sample_count == 3
+    replace_one_sample(samples)
+    assert ingest.file_request(scenario, "original", request_body("", sets=sets), samples) == original
+    with pytest.raises(RequestDataError, match="changed after admission"):
+        scenario.trainer.job_data.write(request)
+
+
 def delete_samples(samples):
     for name in ("d1", "d2"):
         samples.data.delete(samples.owner, name)
+
+
+def delete_one_sample(samples):
+    samples.data.delete(samples.owner, "gone")
+
+
+def replace_one_sample(samples):
+    stored = samples.data.read(samples.owner, "replaced")
+    samples.data.replace_trajectory(
+        samples.owner, "replaced", {**stored.content, "steps": [{"step_id": 1, "message": "new"}]}
+    )
 
 
 def split_group(samples):
@@ -992,6 +1024,8 @@ def lose_task_files(samples):
 
 
 UNUSABLE = {
+    "one-deleted": (("kept", "gone"), delete_one_sample, "holds no samples ['gone']"),
+    "same-id-replaced": (("other", "replaced"), replace_one_sample, "selected samples changed after admission"),
     "deleted": (("d1", "d2"), delete_samples, "uses no sample of the request any more: 'd1', 'd2'"),
     "group": (("t1", "t2"), split_group, "'t1' trains 2 times and 't2' 1 times"),
     "evaluation": (("task",), make_eval_task, "cannot train the samples ['task']"),
@@ -1009,12 +1043,12 @@ def assert_skipped(record: CommitRecord, request: str, message: str) -> None:
 @settings(deadline=None, max_examples=4)
 @given(
     st.permutations(tuple(UNUSABLE)),
-    st.lists(st.sampled_from(["none", "before", "checked", "failed"]), min_size=4, max_size=4),
+    st.lists(st.sampled_from(["none", "before", "checked", "failed"]), min_size=len(UNUSABLE), max_size=len(UNUSABLE)),
 )
-@example(list(UNUSABLE), ["none"] * 4)
-@example(list(UNUSABLE), ["before"] * 4)
-@example(list(UNUSABLE), ["checked"] * 4)
-@example(list(UNUSABLE), ["failed"] * 4)
+@example(list(UNUSABLE), ["none"] * len(UNUSABLE))
+@example(list(UNUSABLE), ["before"] * len(UNUSABLE))
+@example(list(UNUSABLE), ["checked"] * len(UNUSABLE))
+@example(list(UNUSABLE), ["failed"] * len(UNUSABLE))
 def test_only_bad_requests_are_skipped_in_order_across_mixed_restart_points(
     order: Sequence[str], restarts: list[str]
 ) -> None:
@@ -1135,7 +1169,7 @@ def test_missing_sample_identity_cancels_a_partial_submission_before_the_next_re
 
         def write_subset(self: RequestJobData, asked: TrainingRequest) -> WrittenRequest:
             subset = names[1:] if from_end else names[:-1]
-            return write(self, replace(asked, samples=subset, sources=()))
+            return write(self, replace(asked, samples=subset, sources=(), selection_digest=None))
 
         with deployment.checking(dispatcher, training), patch.context() as temporarily:
             temporarily.setattr(RequestJobData, "write", write_subset)

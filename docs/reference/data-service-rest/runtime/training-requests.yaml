@@ -468,6 +468,7 @@ components:
         parameters: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/parameters}
         samples: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/samples}
         sources: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/sources}
+        selection_digest: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/selection_digest}
         extra_positions: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/extra_positions}
         train_from: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/train_from}
         component: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/component}
@@ -481,6 +482,7 @@ components:
       additionalProperties: false
       dependentRequired:
         sources: [samples]
+        selection_digest: [samples]
         extra_positions: [sources]
         isolated: [train_from]
       description: Omit the resource ID to allocate one. Idempotent retries keep the allocated ID. ordering_key
