@@ -213,7 +213,7 @@ def test_rollout_refusals_depend_on_the_last_answer_and_the_tool_bearing_subsequ
 @example([(502, 0, 49), (200, 999, 1)])
 @example([(502, 0, 50), (200, 999, 1)])
 @example([(502, 490, 50), (200, 0, 1000)])
-def test_failure_verdict_matches_every_prefix_including_gaps_and_overlaps(turns):
+def test_failure_result_matches_every_prefix_including_gaps_and_overlaps(turns):
     endpoints = UnreachableEndpoints()
     pending = PendingCalls()
     calls = RolloutCalls(endpoints, rollout(), 1, pending)
@@ -342,7 +342,7 @@ def test_delayed_writer_replays_cannot_duplicate_synchronous_fallbacks(failures,
 @given(widths=st.lists(st.integers(1, 256), min_size=1, max_size=8))
 @example(widths=[1])
 @example(widths=[4096])
-def test_stream_completion_and_retry_verdict_are_independent_of_chunk_boundaries(route, ending, widths):
+def test_stream_completion_and_retry_decisions_are_independent_of_chunk_boundaries(route, ending, widths):
 
     wire = STREAMS[route, ending]
     whole = SSEAccumulator()
