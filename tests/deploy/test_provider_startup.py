@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -99,17 +100,6 @@ def test_selected_unreadable_file_does_not_fall_back_to_provider(tmp_path, filen
         main(arguments)
     assert result.value.code == 2
     assert not (tmp_path / ".reef").exists()
-
-
-@pytest.mark.usefixtures("provider_environment")
-def test_provider_startup_can_take_all_inputs_from_declared_environment(monkeypatch, captured_stack):
-    monkeypatch.setenv("REEF_UPSTREAM_URL", "http://localhost:8000")
-    monkeypatch.setenv("REEF_UPSTREAM_API_KEY", "env-key")
-    with pytest.raises(SystemExit) as result:
-        main(["serve"])
-    assert result.value.code == 0
-    settings = service_config_from_mapping(captured_stack["config"])
-    assert (settings.upstream_url, settings.upstream_api_key) == ("http://localhost:8000", "env-key")
 
 
 @pytest.mark.usefixtures("provider_environment")
@@ -307,8 +297,10 @@ def test_a_loopback_reef_server_starts_without_a_token(host):
 
 
 @pytest.fixture
-def provider_service(tmp_path):
-    """Yield the URL of a ``reef serve`` process, the requests that its local provider gets, and its log path."""
+def local_provider(monkeypatch):
+    """Keep the same upstream through a full Reef shutdown and restart."""
+    for key in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(key, "127.0.0.1,localhost")
     requests = []
 
     class Provider(BaseHTTPRequestHandler):
@@ -325,6 +317,19 @@ def provider_service(tmp_path):
         def log_message(self, *args):
             pass
 
+    provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    thread = threading.Thread(target=provider.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{provider.server_port}", requests
+    finally:
+        provider.shutdown()
+        provider.server_close()
+        thread.join(timeout=5)
+
+
+@contextmanager
+def provider_service(tmp_path, upstream_url, *, from_environment):
     # Fail any optional training import in both the launcher and the Reef server process.
     (tmp_path / "sitecustomize.py").write_text(
         "import sys\n"
@@ -337,61 +342,39 @@ def provider_service(tmp_path):
     env = {key: value for key, value in os.environ.items() if not key.startswith("REEF_")}
     env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(Path(reef.__file__).resolve().parents[1])))
     env["REEF_UPSTREAM_API_KEY"] = "test-upstream-key"
-    provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
-    thread = threading.Thread(target=provider.serve_forever, daemon=True)
-    thread.start()
+    env["HOME"] = str(tmp_path)
+    arguments = [sys.executable, "-m", "reef.cli", "serve", "--reef.host", "127.0.0.1", "--reef.port", "0"]
+    if from_environment:
+        env["REEF_UPSTREAM_URL"] = upstream_url
+        env["REEF_TOKEN"] = "test-token"
+    else:
+        arguments.extend(["--inference.upstream-url", upstream_url, "--reef.tokens", '["test-token"]'])
     log_path = tmp_path / "launch.log"
-    try:
-        with log_path.open("w") as log:
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "reef.cli",
-                    "serve",
-                    "--inference.upstream-url",
-                    f"http://127.0.0.1:{provider.server_port}",
-                    # reef serve binds a free port before it starts the server, so no other process can take it.
-                    "--reef.port",
-                    "0",
-                    "--reef.tokens",
-                    '["test-token"]',
-                ],
-                cwd=tmp_path,
-                env=env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
+    with log_path.open("w") as log:
+        process = subprocess.Popen(arguments, cwd=tmp_path, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            base_url = reef_server_url(process, log_path, timeout_seconds=60)
+            port = int(base_url.rsplit(":", 1)[1])
+            assert port != 0
+            with urlopen(f"{base_url}/healthz", timeout=WAIT_SECONDS) as response:
+                assert response.status == 200
+            yield base_url, log_path
+        finally:
+            process.send_signal(signal.SIGTERM)
             try:
-                base_url = reef_server_url(process, log_path, timeout_seconds=60)
-                port = int(base_url.rsplit(":", 1)[1])
-                assert port != 0
-                with urlopen(f"{base_url}/healthz", timeout=WAIT_SECONDS) as response:
-                    assert response.status == 200
-                yield base_url, requests, log_path
-            finally:
-                process.send_signal(signal.SIGTERM)
-                try:
-                    process.wait(timeout=20)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-            assert process.returncode == 0, log_path.read_text()
-    finally:
-        provider.shutdown()
-        provider.server_close()
-        thread.join(timeout=5)
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        assert process.returncode == 0, log_path.read_text()
     assert not (tmp_path / "reef.yaml").exists()
     assert "test-upstream-key" not in log_path.read_text()
     with socket.socket() as sock:
         assert sock.connect_ex(("127.0.0.1", port)) != 0
 
 
-@pytest.mark.integration
-def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_gpu_imports(
-    provider_service, record_property
-):
-    base_url, requests, log_path = provider_service
+def send_demo_feedback(base_url, requests, *, create_status):
+    start = len(requests)
     headers = {
         "Content-Type": "application/json",
         "Authorization": "Bearer test-token",
@@ -402,7 +385,7 @@ def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_
         Request(f"{base_url}/reef/scenarios", json.dumps({"name": "demo", "model": "demo"}).encode(), headers),
         timeout=WAIT_SECONDS,
     ) as response:
-        assert response.status == 201
+        assert response.status == create_status
 
     def ready() -> bool:
         with urlopen(
@@ -419,18 +402,19 @@ def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_
     ) as response:
         receipt = response.headers["x-reef-agent-record-id"]
         assert json.load(response)["choices"][0]["message"]["content"] == "hello"
-    assert requests == [("/v1/chat/completions", "Bearer test-upstream-key", payload)]
-    record_property(
-        "reef_call", json.dumps({"path": requests[0][0], "payload": payload, "reply": "hello", "receipt": receipt})
-    )
+    assert requests[start:] == [("/v1/chat/completions", "Bearer test-upstream-key", payload)]
     report = {"score": 1.0, "references": [receipt]}
     with urlopen(
         Request(f"{base_url}/reef/report", json.dumps(report).encode(), headers), timeout=WAIT_SECONDS
     ) as response:
         assert json.load(response)["scenario"] == "demo"
 
+    return {"path": requests[start][0], "payload": payload, "reply": "hello", "receipt": receipt}
+
+
+def run_quickstarts(base_url, log_path):
     # The README's commands run on the same server, with their own scenario.
-    requests.clear()
+    receipts = []
     root = Path(__file__).resolve().parents[2]
     env = {**os.environ, "REEF_TOKEN": "test-token"}
 
@@ -453,19 +437,74 @@ def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_
         terminal = [block for block in blocks if '"$H"' in block]
         assert terminal[0].startswith("H="), name
         assert ["/inference/status" in block for block in terminal] == [True, False, False], name
-        assert '"request_type": "report"' in run("\n".join(terminal)), name
-    forwarded = [(path, key, payload["model"]) for path, key, payload in requests]
-    # The README's scenario names the model that Reef requests from the provider.
-    assert forwarded == [("/v1/chat/completions", "Bearer test-upstream-key", "gpt-4o-mini")] * 2
-    headers = {"Authorization": "Bearer test-token"}
-    with urlopen(
-        Request(f"{base_url}/reef/scenarios/hello/records", headers=headers), timeout=WAIT_SECONDS
-    ) as response:
-        records = json.load(response)["records"]
-    receipts = [record["agent_record_id"] for record in records if record["request_type"] == "inference"]
-    reports = [(record["score"], record["references"]) for record in records if record["request_type"] == "report"]
-    assert len(receipts) == 2 and reports == [(1.0, [receipt]) for receipt in receipts]
-    record_property("reef_records", json.dumps({"scenario": "hello", "receipts": receipts, "reports": reports}))
+        output = run("\n".join(terminal) + '\nprintf "\\n%s\\n" "$RECEIPT"')
+        assert '"request_type": "report"' in output, name
+        receipts.append(output.splitlines()[-1])
+    return receipts
+
+
+def read_records(base_url, scenario):
+    path = f"/reef/scenarios/{scenario}/records"
+    request = Request(base_url + path, headers={"Authorization": "Bearer test-token"})
+    with urlopen(request, timeout=WAIT_SECONDS) as response:
+        data = json.load(response)
+    assert data["scenario"] == scenario
+    fields = ("request_type", "agent_record_id", "score", "references")
+    return [{key: row[key] for key in fields} for row in data["records"]]
+
+
+def check_feedback(rows, receipts):
+    assert [row["request_type"] for row in rows] == ["inference", "report"] * len(receipts)
+    assert [row["agent_record_id"] for row in rows[::2]] == receipts
+    assert all(row["score"] is None for row in rows[::2])
+    reports = [(row["score"], row["references"]) for row in rows[1::2]]
+    assert reports == [(1.0, [receipt]) for receipt in receipts]
+    return reports
+
+
+@pytest.mark.integration
+def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_gpu_imports(
+    tmp_path, local_provider, record_property
+):
+    upstream, requests = local_provider
+    with provider_service(tmp_path, upstream, from_environment=True) as (base_url, log_path):
+        listing = Request(f"{base_url}/reef/scenarios", headers={"Authorization": "Bearer test-token"})
+        with urlopen(listing, timeout=WAIT_SECONDS) as response:
+            assert json.load(response)["scenarios"] == []
+        demo = send_demo_feedback(base_url, requests, create_status=201)
+        record_property("reef_call", json.dumps(demo))
+        receipts = run_quickstarts(base_url, log_path)
+        forwarded = [(path, key, payload["model"]) for path, key, payload in requests[1:]]
+        assert forwarded == [("/v1/chat/completions", "Bearer test-upstream-key", "gpt-4o-mini")] * 2
+
+        before = {name: read_records(base_url, name) for name in ("demo", "hello")}
+        check_feedback(before["demo"], [demo["receipt"]])
+        reports = check_feedback(before["hello"], receipts)
+        record_property("reef_records", json.dumps({"scenario": "hello", "receipts": receipts, "reports": reports}))
+
+    # Only disk state survives. Reading either scenario must not replay a provider call.
+    with provider_service(tmp_path, upstream, from_environment=False) as (base_url, _):
+        after = {name: read_records(base_url, name) for name in before}
+        assert after == before
+        calls_after_read = len(requests)
+        assert calls_after_read == 3
+        # Reopen the same scenario and append through the flag-configured provider.
+        resumed = send_demo_feedback(base_url, requests, create_status=200)
+        updated = read_records(base_url, "demo")
+        assert updated[:2] == before["demo"]
+        check_feedback(updated[2:], [resumed["receipt"]])
+        ids = [row["agent_record_id"] for row in updated + after["hello"]]
+        assert all(isinstance(value, str) and value for value in ids)
+        assert len(set(ids)) == len(ids)
+    assert len(requests) == 4
+    restart = {
+        "before": before,
+        "after": after,
+        "calls_after_read": calls_after_read,
+        "resumed_call": resumed,
+        "updated_demo": updated,
+    }
+    record_property("reef_restart", json.dumps(restart))
 
 
 def test_port_zero_resolves_to_a_bound_port_for_serving_and_to_a_free_example_for_checking(tmp_path):
