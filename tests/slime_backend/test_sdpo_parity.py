@@ -1,6 +1,8 @@
 """SDPO top-K plus tail: independent dense value and gradient checks."""
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
@@ -8,14 +10,22 @@ from reef.train.slime_backend.objectives.distill.objective import restricted_div
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, native_topk_ids
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("divergence", ["forward", "reverse", "jsd"])
-@pytest.mark.parametrize("k", [1, 4, 11])
-def test_student_selected_topk_tail_value_and_gradient(divergence, k):
-    rng = torch.Generator().manual_seed(219)
-    logits = torch.randn(5, 11, generator=rng, dtype=torch.float64).requires_grad_()
-    teacher = torch.randn(5, 11, generator=rng, dtype=torch.float64).log_softmax(-1)
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.integers(0, 3000), st.integers(5, 23), st.integers(1, 23))
+@example(219, 11, 4)
+def test_student_support_values_and_gradients_match_dense_tail_buckets_at_any_width(seed, vocab, width):
+    for k in sorted({1, min(width, vocab), vocab // 2, vocab}):
+        for divergence in ("forward", "reverse", "jsd"):
+            check_tail(seed, vocab, k, divergence)
+
+
+def check_tail(seed, vocab, k, divergence):
+    rng = torch.Generator().manual_seed(seed)
+    logits = torch.randn(5, vocab, generator=rng, dtype=torch.float64).requires_grad_()
+    teacher = torch.randn(5, vocab, generator=rng, dtype=torch.float64).log_softmax(-1)
     ids = native_topk_ids(logits.detach(), k, None, 1, 0)
+    assert torch.equal(ids.sort(1).values, logits.detach().argsort(descending=True)[:, :k].sort(1).values)
     student_at = gather_log_probs_at_ids(logits, ids, None, 1, 0)
     teacher_at = teacher.gather(-1, ids)
     got = restricted_divergence(student_at, teacher_at, divergence=divergence, distribution="tail")
@@ -67,8 +77,18 @@ def test_token_importance_weights_are_detached_and_clipped_independently():
         torch.testing.assert_close(token_importance_weights(student - 2, rollout - 2, cap), weights)
 
 
-@pytest.mark.unit
-def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkeypatch):
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.integers(1, 6), min_size=2, max_size=8))
+@example([1, 2])
+@example([3, 2, 2, 4, 1])
+def test_duplicate_teacher_prompts_follow_each_student_across_packing_budgets(tokens):
+    for budget in (3, 6, 3 * len(tokens)):
+        with pytest.MonkeyPatch.context() as patch:
+            check_packing(patch, tokens, budget)
+
+
+def check_packing(monkeypatch, tokens, budget):
     """The teacher scores each student's chosen ids, through packing and for identical teacher prompts."""
     import sys
     from types import SimpleNamespace
@@ -85,8 +105,7 @@ def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkey
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
     monkeypatch.setattr(teacher, "TEACHER_CACHE", [])
     settings = SdpoSettings(top_k=1, teacher_update_rate=1)
-    # A six-token budget packs both three-token sequences into one microbatch.
-    args = SimpleNamespace(seq_length=32, max_tokens_per_gpu=6, rollout_temperature=1.0, log_probs_chunk_size=2)
+    args = SimpleNamespace(seq_length=32, max_tokens_per_gpu=budget, rollout_temperature=1.0, log_probs_chunk_size=2)
     SdpoAlgorithm().apply_driver_options(args, settings)
 
     class Iterator:
@@ -130,19 +149,22 @@ def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkey
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.model", SimpleNamespace(forward_only=forward_only))
     identical_teacher = torch.tensor([0, 2, 3])
     batch = {
-        "tokens": [torch.tensor([1, 2, 3]), torch.tensor([2, 2, 3])],
-        "teacher_tokens": [identical_teacher, identical_teacher],
-        "response_lengths": [1, 1],
-        "loss_masks": [torch.ones(1), torch.ones(1)],
+        "tokens": [torch.tensor([token, 2, 3]) for token in tokens],
+        "teacher_tokens": [identical_teacher] * len(tokens),
+        "response_lengths": [1] * len(tokens),
+        "loss_masks": [torch.ones(1) for _ in tokens],
     }
     actor = SimpleNamespace(args=args, model=object())
     teacher.compute_teacher_rows(actor, batch, teacher.process_teacher_weights(settings), settings)
-    # One student pass and one teacher pass, each one packed microbatch of both samples.
-    assert passes == [[[0, 1]], [[0, 1]]]
-    assert [ids.item() for ids in batch["distill_teacher_topk_ids"]] == [1, 2]
+    assert len(passes) == 2
+    for schedule in passes:
+        assert sorted(i for indices in schedule for i in indices) == list(range(len(tokens)))
+        assert len(schedule) == (len(tokens) * 3 + budget - 1) // budget
+        assert all(len(indices) * 3 <= budget for indices in schedule)
+    assert [row.item() for row in batch["distill_teacher_topk_ids"]] == tokens
     expected = torch.arange(7).float().log_softmax(-1)
-    for index, log_probs in enumerate(batch["distill_teacher_topk_log_probs"]):
-        assert log_probs.item() == pytest.approx(expected[index + 1].item())
+    torch.testing.assert_close(torch.cat(batch["distill_teacher_topk_log_probs"]).flatten(), expected[tokens])
+    torch.testing.assert_close(torch.cat(batch["distill_teacher_sampled_log_probs"]), expected[3].expand(len(tokens)))
 
 
 @pytest.mark.integration
