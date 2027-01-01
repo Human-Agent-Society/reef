@@ -239,6 +239,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 ):
                     # A local annotation shadows an outer name, but does not replace a local import.
                     bind(names, node.target.id)
+                elif not isinstance(node.target, ast.Name):
+                    yield from scan([node.target], names, local_imports)
                 yield from scan([node.annotation], names, local_imports)
             elif isinstance(node, (ast.For, ast.AsyncFor)):
                 yield from scan([node.iter], names, local_imports)

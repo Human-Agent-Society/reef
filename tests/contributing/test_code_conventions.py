@@ -37,6 +37,8 @@ def policy() -> ModuleType:
         ("from contextlib import suppress as ignore\nfor ignore in [ignore(Exception)]: pass", "broad-except"),
         ("from contextlib import suppress as ignore\nif (ignore := ignore(Exception)): pass", "broad-except"),
         ("from contextlib import suppress as ignore\ndef ignore(x=ignore(Exception)): pass", "broad-except"),
+        ("from contextlib import suppress as ignore\nignore(Exception).value: object", "broad-except"),
+        ("from contextlib import suppress as ignore\nholder[ignore(Exception)]: object", "broad-except"),
         ("with contextlib.suppress(OSError, BaseException): pass", "broad-except"),
         ("with contextlib.suppress(*(OSError, Exception)): pass", "broad-except"),
         ("from contextlib import suppress as f\ndef run(f=f(Exception)): pass", "broad-except"),
@@ -213,3 +215,17 @@ def test_branch_aliases_are_independent_until_the_branches_join(policy, left, ri
     findings = policy.inspect_source(source, "reef/example.py")
     expected = [line for line, rebound in [(4, left), (6, right), (7, left and right)] if not rebound]
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@given(
+    alias=st.sampled_from(["ignore", "quiet", "handle"]),
+    target=st.sampled_from(["{call}.value", "items[{call}]"]),
+    error=st.sampled_from(["Exception", "BaseException", "KeyError"]),
+)
+def test_bare_annotation_evaluates_the_attribute_or_subscript_target(policy, alias, target, error):
+    call = f"{alias}({error})"
+    source = f"from contextlib import suppress as {alias}\n{target.format(call=call)}: object"
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = [] if error == "KeyError" else [call]
+    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected
