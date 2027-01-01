@@ -484,6 +484,25 @@ def test_replacement_at_any_read_boundary_gives_the_replica_a_consistent_read_on
         assert other.model["w"].tolist() == [4.0] * 3
 
 
+def assert_resume_and_train(
+    path: Path, loaded: int | None, expected: float, *, skipped_rollouts: int = 0, **options: Any
+) -> None:
+    """Replica, writer and retry must agree even if the retry restores progress differently."""
+    for _ in range(2):
+        before = path.read_bytes(), metadata_path(path).read_bytes()
+        for writes, config in ((False, options), (True, options), (True, {} if options else HIGH_ESTIMATE)):
+            actor = restarted_actor(loaded, skipped_rollouts=skipped_rollouts, **config)
+            weights = actor.model["w"].clone()
+            copy = worker.KeptCopy(0.5, path, writes_kept=writes)
+            assert teacher_weight(copy, actor) == expected
+            torch.testing.assert_close(actor.model["w"], weights)
+            if not writes:
+                assert (path.read_bytes(), metadata_path(path).read_bytes()) == before
+        # The next checkpoint changes the actor's weight by one. Only this change moves the teacher.
+        loaded = 0 if loaded is None else loaded + 1
+        expected = (expected + loaded + 2 - skipped_rollouts) / 2
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("options", [{}, LOW_ESTIMATE, MATCHING_ESTIMATE, HIGH_ESTIMATE])
 @pytest.mark.parametrize(
@@ -511,6 +530,7 @@ def test_the_kept_copy_continues_after_a_rollback_to_the_previous_version(
     assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
     # The job of the new worker is also interrupted, and the previous version runs it again.
     assert previous_version_weight(path, restarted_actor(loaded_rollout, **options)) == expected
+    assert_resume_and_train(path, loaded_rollout, expected, **options)
 
 
 def new_worker_weights(path: Path, loaded_rollout: int, **options: Any) -> tuple[float, float]:
@@ -572,6 +592,7 @@ def test_a_rollout_whose_steps_were_all_skipped_moves_the_copy_in_no_worker(
     actor.opt_param_scheduler.num_steps += 8
     actor.training_rollout_id = 4
     assert teacher_weight(copy, actor) == 2.25
+    assert_resume_and_train(path, 3, 2.25, skipped_rollouts=2, **options)
 
 
 @pytest.mark.integration
@@ -598,6 +619,7 @@ def test_a_retry_that_trains_a_skipped_rollout_moves_the_copy_after_it(
 
     # The copy moves half of the way to the weights of rollout 1, 3.0.
     assert new_worker_weights(path, 1, **options) == (2.25, 2.25)
+    assert_resume_and_train(path, 1, 2.25, **options)
 
 
 def save_skipped_rollouts(path: Path, last_rollout: int, **options: Any) -> None:
@@ -652,6 +674,7 @@ def test_a_retry_replaces_the_rollouts_whose_numbers_it_trains_again(
     assert new_worker_weights(path, skipped_retries, **skipped) == (1.5, 1.5)
     # The new checkpoint does not hold the old weights of its number, so the copy moves.
     assert new_worker_weights(path, trained_rollout, **skipped) == (2.25, 2.25)
+    assert_resume_and_train(path, trained_rollout, 2.25, **skipped)
 
 
 @pytest.mark.integration
@@ -672,6 +695,7 @@ def test_a_retry_with_a_new_number_keeps_the_copy_for_the_saved_rollouts(
     # The previous version also trains the retry again, and both versions go on after it.
     assert new_worker_weights(path, loaded_rollout, skipped_rollouts=loaded_rollout, **options) == (1.5, 1.5)
     assert new_worker_weights(path, 4, skipped_rollouts=3, **options) == (2.25, 2.25)
+    assert_resume_and_train(path, 4, 2.25, skipped_rollouts=3, **options)
 
 
 @pytest.mark.property
@@ -1016,7 +1040,9 @@ def test_block_top_k_parity_and_skips_log_prob_recompute(
         torch.testing.assert_close(metrics[name], value, rtol=1e-12, atol=1e-15)
 
 
-def _sharded_block_top_k_worker(rank: int, world: int, rendezvous_file: str) -> None:
+def _sharded_block_top_k_worker(
+    rank: int, world: int, rendezvous_file: str, samples: tuple[tuple[int, ...], ...]
+) -> None:
     import torch.distributed as dist
 
     dist.init_process_group("gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=world)
@@ -1036,49 +1062,46 @@ def _sharded_block_top_k_worker(rank: int, world: int, rendezvous_file: str) -> 
         logits_full = torch.randn(rows_count, vocab, generator=generator, dtype=torch.float64)
         teacher_full = torch.log_softmax(torch.randn(rows_count, vocab, generator=generator, dtype=torch.float64), -1)
         topk_vals, topk_ids = torch.topk(teacher_full, 4, dim=-1)
-        sampled = torch.tensor([1, 4, 9, 12, 15], dtype=torch.long)
-        teacher_sampled = teacher_full.gather(-1, sampled[:, None]).squeeze(-1)
-        gather_ids = torch.cat([topk_ids, sampled[:, None]], dim=-1)
         rows = torch.arange(rows_count, dtype=torch.long)
         row_weights = torch.tensor([1.0, 0.5, 0.25, 0.75, 1.5], dtype=torch.float64)
         shard = slice(rank * vocab // world, (rank + 1) * vocab // world)
 
-        for divergence in ("forward", "reverse", "jsd"):
-            for distribution in ("renormalized", "tail"):
-                ns = Namespace()
-                OpsdAlgorithm().apply_driver_options(
-                    ns, OpsdSettings(divergence=divergence, top_k=4, top_k_distribution=distribution)
-                )
-                settings = worker.settings_from_args(ns)
-                use_ids = (
-                    sampled[:, None] if (divergence == "reverse" and distribution == "renormalized") else gather_ids
-                )
-                dense = logits_full.clone().requires_grad_(True)
-                dense_vals, dense_lp = worker.BlockTopKDivergence.apply(
-                    dense, rows, use_ids, topk_vals, teacher_sampled, 0.8, settings, 1, None, 1, 0
-                )
-                (dense_vals * row_weights).sum().backward()
+        for divergence, distribution, ids in product(("forward", "reverse", "jsd"), ("renormalized", "tail"), samples):
+            sampled = torch.tensor(ids, dtype=torch.long)
+            teacher_sampled = teacher_full.gather(-1, sampled[:, None]).squeeze(-1)
+            gather_ids = torch.cat([topk_ids, sampled[:, None]], dim=-1)
+            ns = Namespace()
+            OpsdAlgorithm().apply_driver_options(
+                ns, OpsdSettings(divergence=divergence, top_k=4, top_k_distribution=distribution)
+            )
+            settings = worker.settings_from_args(ns)
+            use_ids = sampled[:, None] if (divergence == "reverse" and distribution == "renormalized") else gather_ids
+            dense = logits_full.clone().requires_grad_(True)
+            dense_vals, dense_lp = worker.BlockTopKDivergence.apply(
+                dense, rows, use_ids, topk_vals, teacher_sampled, 0.8, settings, 1, None, 1, 0
+            )
+            (dense_vals * row_weights).sum().backward()
 
-                local = logits_full[:, shard].clone().requires_grad_(True)
-                counts["all_reduce"] = 0
-                local_vals, local_lp = worker.BlockTopKDivergence.apply(
-                    local, rows, use_ids, topk_vals, teacher_sampled, 0.8, settings, 1, group, world, rank
-                )
-                assert counts["all_reduce"] == 2, (divergence, distribution, counts)
-                counts["all_reduce"] = 0
-                (local_vals * row_weights).sum().backward()
-                assert counts["all_reduce"] == 0, (divergence, distribution, counts)
-                torch.testing.assert_close(local_vals, dense_vals.detach(), atol=1e-9, rtol=1e-9)
-                torch.testing.assert_close(local_lp, dense_lp.detach(), atol=1e-9, rtol=1e-9)
-                torch.testing.assert_close(local.grad, dense.grad[:, shard], atol=1e-9, rtol=1e-9)
-                expected = (logits_full / 0.8).log_softmax(-1)[rows, sampled]
-                torch.testing.assert_close(local_lp, expected, atol=1e-9, rtol=1e-9)
-                shards = [torch.empty_like(local.grad) for _ in range(world)]
-                dist.all_gather(shards, local.grad)
-                gradient = torch.cat(shards, dim=-1)
-                torch.testing.assert_close(gradient, dense.grad, atol=1e-9, rtol=1e-9)
-                # A shared shift cannot change a row's probabilities.
-                torch.testing.assert_close(gradient.sum(-1), torch.zeros_like(expected), atol=1e-9, rtol=1e-9)
+            local = logits_full[:, shard].clone().requires_grad_(True)
+            counts["all_reduce"] = 0
+            local_vals, local_lp = worker.BlockTopKDivergence.apply(
+                local, rows, use_ids, topk_vals, teacher_sampled, 0.8, settings, 1, group, world, rank
+            )
+            assert counts["all_reduce"] == 2, (divergence, distribution, counts)
+            counts["all_reduce"] = 0
+            (local_vals * row_weights).sum().backward()
+            assert counts["all_reduce"] == 0, (divergence, distribution, counts)
+            torch.testing.assert_close(local_vals, dense_vals.detach(), atol=1e-9, rtol=1e-9)
+            torch.testing.assert_close(local_lp, dense_lp.detach(), atol=1e-9, rtol=1e-9)
+            torch.testing.assert_close(local.grad, dense.grad[:, shard], atol=1e-9, rtol=1e-9)
+            expected = (logits_full / 0.8).log_softmax(-1)[rows, sampled]
+            torch.testing.assert_close(local_lp, expected, atol=1e-9, rtol=1e-9)
+            shards = [torch.empty_like(local.grad) for _ in range(world)]
+            dist.all_gather(shards, local.grad)
+            gradient = torch.cat(shards, dim=-1)
+            torch.testing.assert_close(gradient, dense.grad, atol=1e-9, rtol=1e-9)
+            # A shared shift cannot change a row's probabilities.
+            torch.testing.assert_close(gradient.sum(-1), torch.zeros_like(expected), atol=1e-9, rtol=1e-9)
     finally:
         dist.all_reduce = original_all_reduce
         dist.destroy_process_group()
@@ -1089,7 +1112,9 @@ def test_two_forward_collectives_recover_sampled_probabilities_and_a_zero_sum_sh
     import torch.multiprocessing as multiprocessing
 
     rendezvous_file = str(tmp_path / "opsd-ranks")
-    multiprocessing.spawn(_sharded_block_top_k_worker, args=(2, rendezvous_file), nprocs=2, join=True)
+    # Exercise both sides of the shard boundary and a rank with no sampled token.
+    samples = ((1, 4, 9, 12, 15), (7, 8, 7, 8, 7), (0, 1, 7, 3, 4))
+    multiprocessing.spawn(_sharded_block_top_k_worker, args=(2, rendezvous_file, samples), nprocs=2, join=True)
 
 
 class HalfPrecisionWrapper(Module):

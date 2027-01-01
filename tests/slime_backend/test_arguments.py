@@ -7,6 +7,8 @@ from itertools import product
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 pytest.importorskip("torch")
 
@@ -169,10 +171,22 @@ def component_args(**overrides):
         {"no_save_optim": True},
     ],
 )
-def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> None:
+@settings(max_examples=12)
+@given(count=st.integers(1, 1024), rank=st.integers(1, 256), gpus=st.integers(1, 4))
+@example(count=1, rank=32, gpus=2)
+def test_slime_args_accept_a_run_the_training_component_can_run(overrides, count, rank, gpus) -> None:
     from reef.train.slime_backend.reef_adapters.preflight import validate_slime_args
 
-    validate_slime_args(component_args(**overrides), None)
+    args = component_args(num_rollout=count, **overrides)
+    validate_slime_args(args, None)
+    # Engines and a LoRA adapter work separately. Removing either must be enough to recover.
+    args.rollout_num_gpus, args.megatron_lora_rank = gpus, rank
+    with pytest.raises(ValueError, match="remove --megatron-lora-rank"):
+        validate_slime_args(args, None)
+    args.megatron_lora_rank = 0
+    validate_slime_args(args, None)
+    args.rollout_num_gpus, args.megatron_lora_rank = 0, rank
+    validate_slime_args(args, None)
 
 
 @pytest.mark.integration
@@ -191,12 +205,24 @@ def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> No
         ({"compute_advantages_and_returns": True}, "set disable-compute-advantages-and-returns"),
     ],
 )
-def test_slime_args_refuse_what_the_training_component_cannot_run(overrides, refusal) -> None:
+@settings(max_examples=12)
+@given(count=st.integers(1, 1024), delta=st.booleans())
+@example(count=1, delta=False)
+def test_slime_args_refuse_what_the_training_component_cannot_run(overrides, refusal, count, delta) -> None:
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
     from reef.train.slime_backend.reef_adapters.preflight import validate_slime_args
 
+    spec = resolve_loss_family("sft")
+    defaults: dict[str, object] = {"num_rollout": count}
+    if delta:
+        defaults.update(update_weight_mode="delta", update_weight_transport="disk")
+    args = component_args(**(defaults | overrides))
     with pytest.raises(ValueError, match=re.escape(refusal)):
-        validate_slime_args(component_args(**overrides), resolve_loss_family("sft"))
+        validate_slime_args(args, spec)
+    # Each bad setting must be independently repairable with either weight transport.
+    field = "megatron_lora_rank" if "megatron_lora_rank" in overrides else next(iter(overrides))
+    setattr(args, field, getattr(component_args(**defaults), field))
+    validate_slime_args(args, spec)
 
 
 @pytest.mark.integration

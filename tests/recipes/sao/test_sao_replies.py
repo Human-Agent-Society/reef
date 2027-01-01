@@ -106,6 +106,10 @@ def reef_trains(response: dict) -> bool:
 def test_the_recipe_recognizes_provider_failures_and_response_statuses(response: dict, trains: bool) -> None:
     assert reef_trains(response) == trains
     assert replies.ended_normally(response) == trains
+    restored = json.loads(json.dumps(response))
+    for complete in (False, True):
+        delivered = {**restored, "stream_delivery": {"complete": complete}}
+        assert replies.ended_normally(delivered) == reef_trains(delivered) == (trains and complete)
 
 
 @pytest.mark.property

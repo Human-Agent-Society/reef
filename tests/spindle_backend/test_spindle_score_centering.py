@@ -76,6 +76,28 @@ def test_the_option_is_off_by_default_and_parses_from_training_options(tmp_path)
     )
     assert parsed.score_centering_settings == ScoreCentering(64, 1e-6, 0.0, 2.0)
 
+    # The parsed width cuts off the 65th column in the actual training inputs.
+    ids = list(range(65))
+    scores = [float(-5 - i) for i in ids]
+    items = tuple(
+        trajectory(reward=reward, topk_indices=[ids, ids], topk_log_probs=[scores, scores]) for reward in (0.0, 1.0)
+    )
+    job = prepare_tinker_job(
+        JobData("d", items),
+        "group_mean_baseline",
+        {},
+        StepScheduling(),
+        batch_size=2,
+        kl_coef=0.0,
+        score_centering=parsed.score_centering_settings,
+    )
+    assert isinstance(job.loss, ScoreCenteredLoss)
+    assert job.loss.loss_fn_config["clip_low_threshold"] == 0.0
+    assert job.loss.loss_fn_config["clip_high_threshold"] == 2.0
+    for inputs in job.loss.inputs(job.steps[0], [], kl_coef=0.0):
+        assert inputs["sampler_topk_token_ids"].rows[-2:] == (tuple(ids[:64]),) * 2
+        assert inputs["sampler_topk_logprobs"].rows[-2:] == (tuple(scores[:64]),) * 2
+
 
 @pytest.mark.property
 @pytest.mark.parametrize(
@@ -149,11 +171,24 @@ def test_a_short_sampler_head_is_fatal_exactly_at_a_trained_position():
 
 @pytest.mark.integration
 def test_score_centering_leaves_sft_alone_and_rejects_incompatible_jobs():
-    assert isinstance(prepare("sft", trajectory()).loss, CrossEntropyLoss)
+    rewards = (1.0, 0.5, 0.0)
+    complete = [trajectory(reward=reward, **HEADS) for reward in rewards]
     with pytest.raises(ValueError, match="importance_sampling family only, not 'tttd'"):
-        prepare("tttd", *(trajectory(reward=reward, **HEADS) for reward in (1.0, 0.5, 0.0)))
-    with pytest.raises(ValueError, match="needs the sampler's top-k log probabilities of every response token"):
-        prepare("group_mean_baseline", trajectory(), trajectory(reward=0.0, **HEADS))
+        prepare("tttd", *complete)
+    # Remove each capture in turn. Only the policy loss requires it, regardless of reward.
+    for i, reward in enumerate(rewards):
+        samples = complete.copy()
+        samples[i] = trajectory(reward=reward)
+        job = prepare("sft", *samples)
+        assert isinstance(job.loss, CrossEntropyLoss)
+        assert job.loss.inputs(job.steps[0], [], kl_coef=0.0) == [
+            {"target_tokens": [2, 3, 7, 8], "weights": [0.0, 0.0, 1.0, 1.0]}
+        ] * len(samples)
+        with pytest.raises(ValueError, match="needs the sampler's top-k log probabilities of every response token"):
+            prepare("group_mean_baseline", *samples)
+    restored = prepare("group_mean_baseline", *complete)
+    assert isinstance(restored.loss, ScoreCenteredLoss)
+    assert [row.advantage for row in restored.steps[0]] == [0.5, 0.0, -0.5]
 
 
 class TopkSampler(TinkerSampler):

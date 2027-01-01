@@ -245,21 +245,32 @@ def test_a_read_of_settings_that_no_one_changed_runs_no_statement_and_a_change_i
     database = second.settings_databases[second._scenario_key("math")][1]
     statements: list[str] = []
     event.listen(database._engine, "before_cursor_execute", lambda *call: statements.append(call[2]))
-    assert second.read_settings("math").owner == "acme"
-    assert statements == []
-    # A write of another service, a write of this one, and a write of a connection that is not Reef's.
+
+    def expect_cached(expected: ScenarioSettings) -> None:
+        statements.clear()
+        assert second.read_settings("math") == expected
+        assert statements == []
+
+    expect_cached(ScenarioSettings(owner="acme"))
     updated = ScenarioSettings(owner="beta", serves=False)
     first.write_settings("math", updated)
     assert second.read_settings("math") == updated
-    second.write_settings("math", ScenarioSettings(owner="gamma"))
-    assert second.read_settings("math").owner == "gamma"
-    assert first.read_settings("math").owner == "gamma"
+    expect_cached(updated)
+    current = ScenarioSettings(owner="gamma")
+    second.write_settings("math", current)
+    assert first.read_settings("math") == second.read_settings("math") == current
+    # Neither service can observe a raw SQLite write until commit, and a rollback keeps the cache warm.
     with changed_by_another(second) as connection:
-        connection.execute("UPDATE scenario_setting SET value_json = '\"delta\"' WHERE name = 'owner'")
-    assert [storage.read_settings("math").owner for storage in (first, second)] == ["delta", "delta"]
-    del statements[:]
-    assert second.read_settings("math").owner == "delta"
-    assert statements == []
+        for owner in ("discarded", "delta"):
+            connection.execute("UPDATE scenario_setting SET value_json = ? WHERE name = 'owner'", (json.dumps(owner),))
+            assert first.read_settings("math") == current
+            expect_cached(current)
+            if owner == "discarded":
+                connection.rollback()
+                expect_cached(current)
+    committed = ScenarioSettings(owner="delta")
+    assert first.read_settings("math") == second.read_settings("math") == committed
+    expect_cached(committed)
 
 
 @pytest.mark.unit
@@ -450,23 +461,40 @@ def test_an_open_adds_the_evaluation_indexes_without_a_new_version(tmp_path: Pat
 @pytest.mark.integration
 def test_repeated_read_settings_reuses_cached_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     expected = ScenarioSettings(owner="acme", owner_change_step="reload")
-    with closing(SQLiteScenarioStorage(tmp_path)) as storage:
+    advanced = ScenarioSettings(owner="acme", owner_change_step="copy")
+    final = ScenarioSettings(owner="acme")
+    other = ScenarioSettings(owner="beta", owner_change_step="reload")
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage, monkeypatch.context() as guard:
         storage.write_settings("math", expected)
+        storage.write_settings("writing", other)
         assert storage.read_settings("math") == expected
+        assert storage.read_settings("writing") == other
 
         def refuse_reopen(*args, **kwargs):
             pytest.fail("a warm read must reuse the open database without upgrading it")
 
-        monkeypatch.setattr(sqlite_module, "create_engine", refuse_reopen)
+        guard.setattr(sqlite_module, "create_engine", refuse_reopen)
         with monkeypatch.context() as patch:
             patch.setattr(sqlite_module, "upgrade_schema", refuse_reopen)
             for _ in range(5):
                 assert storage.read_settings("math") == expected
+                assert storage.read_settings("writing") == other
 
-        advanced = ScenarioSettings(owner="acme", owner_change_step="copy")
+        assert storage.advance_owner_change("math", other) is None
         assert storage.advance_owner_change("math", expected) == advanced
-        storage.write_settings("math", ScenarioSettings(owner="acme"))
-        assert storage.read_settings("math") == ScenarioSettings(owner="acme")
+        assert storage.advance_owner_change("math", expected) is None
+        assert storage.read_settings("math") == advanced
+        assert storage.advance_owner_change("math", advanced) == final
+        assert storage.read_settings("math") == final
+        storage.write_settings("math", expected)
+        assert storage.read_settings("math") == expected
+        storage.write_settings("math", final)
+        assert storage.read_settings("math") == final
+        assert storage.read_settings("writing") == other
+
+    with closing(SQLiteScenarioStorage(tmp_path)) as reopened:
+        assert reopened.read_settings("math") == final
+        assert reopened.read_settings("writing") == other
 
 
 @pytest.mark.unit
