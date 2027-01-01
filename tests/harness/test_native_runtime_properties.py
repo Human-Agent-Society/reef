@@ -27,7 +27,7 @@ from reef.harness.tree.checks import graph_stage
 @given(st.integers(1, 80), st.sampled_from(["a", "é", "本"]))
 @example(80, "本")
 def test_tree_and_native_socket_paths_connect_to_the_same_private_listener(length, letter):
-    with TemporaryDirectory() as tmp, patch.object(serve_types, "SHORT_SOCKET_ROOT", Path(tmp)):
+    with TemporaryDirectory(dir="/tmp") as tmp, patch.object(serve_types, "SHORT_SOCKET_ROOT", Path(tmp)):
         tree = Path(tmp).resolve() / (length * letter)
         native = tree / "native"
         native.mkdir(parents=True)
