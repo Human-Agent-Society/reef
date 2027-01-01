@@ -277,6 +277,11 @@ def assemble_dispatcher(
     else:
         job_directory_store = memory_data_store()
 
+    # The data service can run separately from control. Keep the recorded task versions for as
+    # long as the control sweep protects an ended evaluation's rollouts.
+    if job_directory_store.evaluation_task_pins is not None:
+        job_directory_store.evaluation_task_pins.work_retention_seconds = work_retention_seconds
+
     # Training. Every job component's jobs go through the jobs queue: the weight trainer's and a harness's
     # alike. The training service runs one worker for each of them.
     # The components that the process built. Its training workers run their jobs and close them; a process

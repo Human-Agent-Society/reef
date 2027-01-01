@@ -430,9 +430,11 @@ class SQLiteScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
         self.data.evaluation_task_pins = self
 
     def pinned_task_digests(self) -> set[str]:
-        """Include unloaded scenarios. Only the current generation can start deferred rollouts."""
+        """Include unloaded scenarios. The current generation can start deferred rollouts and retries."""
         pins: set[str] = set()
-        query = active_task_digests(EVALUATION_TABLE.table, EVALUATION_DIGEST_TABLE)
+        query = active_task_digests(
+            EVALUATION_TABLE.table, EVALUATION_DIGEST_TABLE, finished_since=time.time() - self.work_retention_seconds
+        )
         with self._lock:
             self._ensure_open()
             if self._directory is None:
