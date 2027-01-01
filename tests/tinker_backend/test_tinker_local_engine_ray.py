@@ -31,9 +31,6 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import pytest
-from tests.support.config_helpers import connect_training_objects
-from tests.support.request_training import request_body, scenario_samples
-from tests.support.stub_engine import adapter_weights_id
 
 from reef.config.parsing import service_config_from_mapping
 from reef.control.assembly import assemble_dispatcher
@@ -50,6 +47,9 @@ from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
 from reef.inference.types import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 from reef.storage.data.items import NewItem
+from tests.support.config_helpers import connect_training_objects
+from tests.support.request_training import request_body, scenario_samples
+from tests.support.stub_engine import adapter_weights_id
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL = "Qwen/Qwen3-8B"

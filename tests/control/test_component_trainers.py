@@ -12,30 +12,6 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.component_trainers import (
-    HARNESS,
-    WEIGHTS,
-    ComponentJobs,
-    Dispatchers,
-    WeightsJobComponent,
-    _RecordingTracker,
-    _repository,
-    _scenario,
-    checked_commit,
-    commit_submission,
-    component_files,
-    component_id,
-    finish_job,
-    stop_workers,
-    submit_request,
-    train,
-    wait_for_job_check,
-)
-from tests.support.polling import became_true
-from tests.support.records import memory_records
-from tests.support.request_training import file_request, queue_request, trained_sessions
-from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, harness_live_objects
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
@@ -66,6 +42,30 @@ from reef.storage.scenario.commits import (
 from reef.storage.scenario.samples import consumed_sample_id
 from reef.train.component import SnapshotStart
 from reef.train.service.job_queue import JobQueueComponent
+from tests.support.component_trainers import (
+    HARNESS,
+    WEIGHTS,
+    ComponentJobs,
+    Dispatchers,
+    WeightsJobComponent,
+    _RecordingTracker,
+    _repository,
+    _scenario,
+    checked_commit,
+    commit_submission,
+    component_files,
+    component_id,
+    finish_job,
+    stop_workers,
+    submit_request,
+    train,
+    wait_for_job_check,
+)
+from tests.support.polling import became_true
+from tests.support.records import memory_records
+from tests.support.request_training import file_request, queue_request, trained_sessions
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, harness_live_objects
+from tests.support.serving import wait_for_serving
 
 
 class HeldCycle:

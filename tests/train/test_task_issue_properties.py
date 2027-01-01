@@ -7,11 +7,11 @@ import pytest
 import yaml
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.preparation import prepare_tinker_job
+from tests.support.trajectories import policy_trajectory
 
 RECIPES = Path(__file__).resolve().parents[2] / "recipes/beta"
 
@@ -62,11 +62,10 @@ def test_tinker_candidate_routes_survive_interleaved_evaluations_without_activat
     import asyncio
     from tempfile import TemporaryDirectory
 
-    from tests.support.tinker_client import MODEL, UNTRAINED, RemoteClient, SameSampler
-
     from reef.artifact.artifact import Artifact
     from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
     from reef.inference.tinker import TinkerInferenceRuntime, tinker_route_name
+    from tests.support.tinker_client import MODEL, UNTRAINED, RemoteClient, SameSampler
 
     client = RemoteClient()
     runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL)

@@ -18,22 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import (
-    COMPONENT,
-    PI_SEED,
-    TASKS,
-    TEST_METHOD,
-    UNCHANGED,
-    IdleMethod,
-    changed_rules,
-    harness_deployment,
-    harness_jobs,
-    harness_live,
-)
-from tests.support.job_data import job_data_ref
-from tests.support.polling import wait_for_value
-from tests.support.trajectories import recorded_trajectory
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.components import ScenarioComponents
@@ -71,6 +55,22 @@ from reef.train.harness_backend.state import HarnessState
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE
 from reef.train.service.job_queue import cancel_scenario_job
 from reef.train.service.worker import TrainingJobWorker
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import (
+    COMPONENT,
+    PI_SEED,
+    TASKS,
+    TEST_METHOD,
+    UNCHANGED,
+    IdleMethod,
+    changed_rules,
+    harness_deployment,
+    harness_jobs,
+    harness_live,
+)
+from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_for_value
+from tests.support.trajectories import recorded_trajectory
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 

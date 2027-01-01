@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.artifact_versions import dispatcher as artifact_dispatcher
 
 from reef.control.api.app import create_app
+from tests.support.artifact_versions import dispatcher as artifact_dispatcher
 
 
 @pytest.mark.unit

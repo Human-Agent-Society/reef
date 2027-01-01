@@ -5,11 +5,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+
+from reef.control.scenario.live_objects import LiveObjects
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
-
-from reef.control.scenario.live_objects import LiveObjects
 
 
 @pytest.fixture

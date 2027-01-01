@@ -7,12 +7,6 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import select
-from tests.support.component_trainers import advance_job
-from tests.support.harbor_tasks import task_for
-from tests.support.records import memory_records
-from tests.support.request_training import queue_trainer_request, request_trainer
-from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
-from tests.support.samples import open_sample_store
 
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.trainers.builder import TrainerSpec, build_trainers
@@ -29,6 +23,12 @@ from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import ScenarioRoot
 from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import TrainingCommit
+from tests.support.component_trainers import advance_job
+from tests.support.harbor_tasks import task_for
+from tests.support.records import memory_records
+from tests.support.request_training import queue_trainer_request, request_trainer
+from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
+from tests.support.samples import open_sample_store
 
 
 @pytest.mark.property

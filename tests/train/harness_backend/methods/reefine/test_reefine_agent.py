@@ -18,13 +18,11 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
 from unittest.mock import create_autospec
+
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.harness_jobs import job_services
-from tests.train.harness_backend.methods.reefine.support import TREE, Served, designed, reefine_step, step_workspace
 
 from reef.core.training_request import TrainingRequest
 from reef.execution.sandbox.e2b.executor import E2BSession
@@ -51,6 +49,8 @@ from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.methods.reefine.trial import trial_script
 from reef.train.harness_backend.multimodal import PRESETS, MultimodalProvider, MultimodalSettings
 from reef.train.harness_backend.workspace import Workspace
+from tests.support.harness_jobs import job_services
+from tests.train.harness_backend.methods.reefine.support import TREE, Served, designed, reefine_step, step_workspace
 
 REVIEW = {"result": "complete", "covered": ["reads answers aloud"], "uncovered": [], "delivers": True}
 SPEAK = "export default function (pi) { if (process.env.PI_OFFLINE) return; }"

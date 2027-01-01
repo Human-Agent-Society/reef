@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from tests.support.recipe_sources import tar_gz
 
 from reef.control.recipe.sources import (
     MAX_SOURCE_BYTES,
@@ -15,6 +14,7 @@ from reef.control.recipe.sources import (
     source_digest,
     unpack_source,
 )
+from tests.support.recipe_sources import tar_gz
 
 SOURCE = tar_gz({"src/run.py": b"print()"})
 DIGEST = source_digest(SOURCE)

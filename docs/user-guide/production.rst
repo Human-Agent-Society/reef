@@ -404,6 +404,16 @@ record schema or SQLite scenario database that is newer than this version fails,
 refuses to start, and changes nothing, when a scenario stores a recipe: remove the recipe with the older Reef first.
 To roll back, restore the backup.
 
+The upgrade covers harness item kinds, sample set source keys and scenario settings. Keep
+the segment store with the database. A payload can carry its own artifact ID in a segment
+or an exported trajectory. The database upgrade leaves these copies alone. Older benchmark
+metadata can describe different revisions for each scenario. Replacing it with a hold on
+the entire benchmark could add training tasks. Keep those task memberships intact.
+
+Before retiring older queue readers, drain the queues or wait for earlier work to finish and
+its retention period to elapse. Update deployment files that still name ``inference.remote.url``
+or ``slot-urls`` during the warning release. Use ``inference.remote.components`` in the same order.
+
 This version reads only ``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For
 older formats, use a new deployment directory or schema, and create the scenarios again. Reef leaves the old data.
 

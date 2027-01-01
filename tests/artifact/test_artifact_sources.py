@@ -25,7 +25,6 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.hugging_face_hub import COMMIT, MemoryHub
 
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.files import DirectoryFiles, directory_checksum
@@ -42,6 +41,7 @@ from reef.artifact.sources import (
     model_directory,
     read_reference,
 )
+from tests.support.hugging_face_hub import COMMIT, MemoryHub
 
 
 class MemoryFiles(SourceFiles):

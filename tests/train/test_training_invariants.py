@@ -6,7 +6,6 @@ from itertools import accumulate, batched, groupby, product
 from math import ceil
 
 import pytest
-from tests.support.trajectories import policy_trajectory
 
 from reef.core.trajectory.rendering import render_job_data, render_trajectory
 from reef.protocol.samples import TrajectorySample
@@ -21,6 +20,7 @@ from reef.train.slime_backend.preparation import (
 from reef.train.slime_backend.schedule import schedule_job_data as slime_schedule
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.schedule import schedule_job_data as tinker_schedule
+from tests.support.trajectories import policy_trajectory
 
 pytestmark = pytest.mark.property
 

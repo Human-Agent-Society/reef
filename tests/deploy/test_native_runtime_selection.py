@@ -5,14 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from tests.support.config_helpers import connect_training_objects
-from tests.support.runtime_stubs import StubTrainingComponent
 
 from reef.config.settings import ServiceSettings
 from reef.core.errors import RuntimeConfigError
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.registry import BUILTIN_FACTORIES, RuntimeFactory
 from reef.train.slime_backend.settings import SlimeSettings
+from tests.support.config_helpers import connect_training_objects
+from tests.support.runtime_stubs import StubTrainingComponent
 
 # The Slime component module imports Ray; the base installation has none.
 slime_component = pytest.importorskip("reef.train.slime_backend.component", exc_type=ImportError)

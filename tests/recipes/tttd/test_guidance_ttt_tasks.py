@@ -65,7 +65,7 @@ def test_fixed_program_evaluation_cli(task, judge_endpoint):
     assert all(record["result"]["score"] == 1.5 for record in records)
     assert all(record["result"]["artifacts"]["score_unbounded"] == 1000 for record in records)
     contract = json.loads((EXAMPLE_DIR / "harbor" / task / "contract.json").read_text())
-    assert all(f'\r\n\r\n{contract["judge_problem_id"]}\r\n' in submission for submission in submissions)
+    assert all(f"\r\n\r\n{contract['judge_problem_id']}\r\n" in submission for submission in submissions)
     manifest = json.loads((EXAMPLE_DIR / "solutions/manifest.json").read_text())
     source = (EXAMPLE_DIR / "solutions" / manifest["solutions"][task]["file"]).read_text()
     assert len(submissions) == 2

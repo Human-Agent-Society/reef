@@ -8,8 +8,6 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.artifact_backend_plugin import MemoryArtifactBackend
-from tests.support.inference import wait_for_inference
 
 from reef.artifact import git_lfs
 from reef.artifact.backend import RepositoryBackendContext
@@ -24,6 +22,8 @@ from reef.deploy.server.services import build_app
 from reef.inference.contracts import InferenceHandler
 from reef.storage.scenario.observer import RecordObserver
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.artifact_backend_plugin import MemoryArtifactBackend
+from tests.support.inference import wait_for_inference
 
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 UNREACHABLE_BACKEND = "tests.support.artifact_backend_plugin:UnreachableArtifactBackend"

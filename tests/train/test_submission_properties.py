@@ -6,12 +6,6 @@ from unittest.mock import Mock
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.job_data import submit_data
-from tests.support.request_training import atif
-from tests.support.samples import open_sample_store
-from tests.support.training_deployment import LocalFacts
-from tests.support.trajectories import recorded_trajectory
 
 from reef.control.trainers import request_job_data
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
@@ -24,6 +18,12 @@ from reef.storage.data.items import NewItem
 from reef.storage.data.job_data import job_data_key
 from reef.storage.scenario.samples import consumed_sample_id
 from reef.train.service.job_queue import JobQueueComponent
+from tests.support.coordination import memory_coordination
+from tests.support.job_data import submit_data
+from tests.support.request_training import atif
+from tests.support.samples import open_sample_store
+from tests.support.training_deployment import LocalFacts
+from tests.support.trajectories import recorded_trajectory
 
 pytestmark = pytest.mark.property
 
