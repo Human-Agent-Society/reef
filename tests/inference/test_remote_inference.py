@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from aiohttp import ClientSession, web
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
 from tests.support.polling import wait_until
@@ -3573,3 +3573,38 @@ def test_repeated_caller_ids_cannot_abort_another_pinned_generation(engine, call
             assert generation.abort_body == {"request_ids": [f"generate-tokens-{request_id}"]}
     assert len(ids) == 2
     assert payload[field] == caller_id
+
+
+@settings(deadline=None)
+@given(st.integers(1, 5), st.booleans())
+def test_router_abort_reaches_each_worker_with_the_same_generated_id(count, late):
+    async def run():
+        generation = PinnedGeneration("sglang", {})
+        targets = [f"http://worker-{index}" for index in range(count)]
+        calls = []
+
+        async def registry():
+            return {"workers": [{"url": url} for url in targets]}
+
+        @asynccontextmanager
+        async def get(url):
+            assert url == "http://router/workers"
+            yield SimpleNamespace(status=200, json=registry, raise_for_status=lambda: None)
+
+        @asynccontextmanager
+        async def post(url, json):
+            calls.append((url, json))
+            yield SimpleNamespace(raise_for_status=lambda: None)
+
+        session = SimpleNamespace(get=get, post=post)
+        if late:
+            asyncio.get_running_loop().call_later(0.01, generation.response_started.set)
+        else:
+            generation.response_started.set()
+        await generation.disconnect(session, "http://router")
+        return targets, generation.abort_body, calls
+
+    targets, body, calls = asyncio.run(run())
+    for url in targets:
+        assert calls.count((url + "/abort_request", body)) == (2 if late else 1)
+    assert len(calls) == count * (2 if late else 1)
