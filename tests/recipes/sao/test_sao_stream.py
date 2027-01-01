@@ -80,20 +80,24 @@ def run_driver(stream: ModuleType, monkeypatch: pytest.MonkeyPatch, progress: Pr
 
     monkeypatch.setattr(stream, "ReefClient", Client)
     monkeypatch.setattr(stream, "TrainingProgress", lambda *_, **__: progress)
-    monkeypatch.setattr(stream, "serving_artifact", lambda: None)
+    monkeypatch.setattr(stream, "read_scenario", lambda _: None)
     stream.main()
     return reports
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_driver_waits_only_for_the_batches_of_rollouts_that_train(stream, monkeypatch) -> None:
-    progress = Progress(5)
-    reports = run_driver(stream, monkeypatch, progress, ["stop", "length", "stop", "length", "stop", "stop"])
-    assert len(reports) == 6
-    assert progress.waited == [2]
+    from itertools import product
+
+    assert stream.BUDGET == 6 and stream.BATCH == 2
+    for endings in product(("stop", "length"), repeat=6):
+        progress = Progress(5)
+        reports = run_driver(stream, monkeypatch, progress, list(endings))
+        assert reports == [{"score": 1.0, "references": ["receipt"]}] * len(endings)
+        assert progress.waited == [endings.count("stop") // 2]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_job_ends_the_driver_before_its_budget_is_spent(stream, monkeypatch) -> None:
     reasons = ["stop"] * 6
     with pytest.raises(RuntimeError, match="out of memory"):
@@ -101,7 +105,7 @@ def test_a_failed_job_ends_the_driver_before_its_budget_is_spent(stream, monkeyp
     assert len(reasons) >= 4
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_pacer_counts_the_served_steps_itself_and_releases_a_batch_when_none_comes(stream, monkeypatch) -> None:
     clock = [0.0]
     monkeypatch.setattr(stream, "time", SimpleNamespace(time=lambda: clock[0]))
@@ -174,7 +178,7 @@ class Driver:
         self.expected = expected
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_rollouts_in_flight_count_against_the_pace_until_they_settle(stream, monkeypatch) -> None:
     monkeypatch.setattr(stream, "IN_FLIGHT", 4)
     monkeypatch.setattr(stream, "BUDGET", 3)
@@ -185,7 +189,7 @@ def test_rollouts_in_flight_count_against_the_pace_until_they_settle(stream, mon
     assert driver.expected == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_rollout_gives_its_place_back_after_the_pause(stream, monkeypatch) -> None:
     monkeypatch.setattr(stream, "IN_FLIGHT", 4)
     monkeypatch.setattr(stream, "BUDGET", 2)
@@ -195,7 +199,7 @@ def test_a_failed_rollout_gives_its_place_back_after_the_pause(stream, monkeypat
     assert 65 <= driver.starts[2] <= 65 + stream.PROGRESS_POLL_S
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_training_is_checked_during_the_pause_after_a_failure(stream, monkeypatch) -> None:
     driver = Driver(stream, monkeypatch, [(5, ConnectionResetError())])
     driver.fails_at = 20
@@ -205,10 +209,14 @@ def test_training_is_checked_during_the_pause_after_a_failure(stream, monkeypatc
     assert driver.starts == [0]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_rollout_goes_on_when_the_read_of_the_serving_version_fails(stream, monkeypatch) -> None:
-    monkeypatch.setattr(stream, "read_scenario", lambda _: None)
-    assert stream.serving_artifact() is None
+    reports = run_driver(stream, monkeypatch, Progress(5), ["stop"] * stream.BUDGET)
+    rows = [json.loads(line) for line in stream.RECORDS_PATH.read_text().splitlines()]
+    assert len(rows) == len(reports) == stream.BUDGET
+    for row, report in zip(rows, reports, strict=True):
+        assert row["serving_artifact_id"] is None and row["trains"]
+        assert report == {"score": row["score"], "references": [row["agent_record_id"]]}
     # Nothing listens on Reef's port: the rollout failed, and the driver tries it again.
     assert issubclass(ConnectionRefusedError, stream.ROLLOUT_FAILURES)
 

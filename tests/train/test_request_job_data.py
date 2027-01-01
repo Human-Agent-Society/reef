@@ -53,7 +53,7 @@ def training_request(*samples: str) -> TrainingRequest:
     return TrainingRequest.from_json({**payload, **({"samples": list(samples)} if samples else {})}, request_id="t")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train(tmp_path: Path) -> None:
     job_data = request_job_data(inputs=RequestInputs(imported_tasks=True))
     samples = job_data.samples.store
@@ -81,7 +81,7 @@ def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train(t
     assert job_data.write(training_request("upload", "gone")).sample_ids == ("upload",)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_that_reads_its_request_needs_no_sample_and_gets_the_request_in_its_parameters() -> None:
     job_data = request_job_data(inputs=RequestInputs(request_text=True))
     request = training_request()
@@ -91,7 +91,7 @@ def test_a_job_that_reads_its_request_needs_no_sample_and_gets_the_request_in_it
     assert job_data.job_parameters(request) == {"seed": 3, "request": request_parameter(request)}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_check_of_a_request_reads_its_samples_in_pages_and_the_queue_reads_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -123,7 +123,7 @@ def test_the_check_of_a_request_reads_its_samples_in_pages_and_the_queue_reads_n
     assert held == [], "a check reads no sample content"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_is_written_in_batches_and_the_trainer_holds_no_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -151,7 +151,7 @@ def test_a_request_is_written_in_batches_and_the_trainer_holds_no_row(
     assert directory.key == job_data_key(JobData(job_data.data_id(request), rows))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_writing_a_request_again_reuses_its_directory_until_a_sample_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -189,7 +189,7 @@ def test_writing_a_request_again_reuses_its_directory_until_a_sample_changes(
     assert job_data.next_request() is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_cache_holds_the_state_that_was_checked_and_no_state_around_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """A sample has a group for the time of one listing and loses it after. The rows of that directory have the group,
     so the trainer writes the request again; and a state that comes back gives its directory again."""
@@ -222,7 +222,7 @@ def test_the_cache_holds_the_state_that_was_checked_and_no_state_around_it(monke
     assert row.group_id is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_cached_directory_passes_the_check_of_the_samples_again(tmp_path: Path) -> None:
     job_data = request_job_data(tmp_path / "records", RequestInputs(imported_tasks=True))
     samples = job_data.samples.store
@@ -237,7 +237,7 @@ def test_a_cached_directory_passes_the_check_of_the_samples_again(tmp_path: Path
     assert job_data.write(request) is first
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_trains_an_imported_train_task_and_no_eval_task(tmp_path: Path) -> None:
     job_data = request_job_data(tmp_path / "records", RequestInputs(imported_tasks=True))
     samples = job_data.samples.store

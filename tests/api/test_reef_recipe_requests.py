@@ -27,7 +27,7 @@ class StubInferenceHandler(InferenceHandler):
         return {"ok": True}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_inference_answers_a_created_scenario_and_never_creates_one(tmp_path) -> None:
     async def run() -> None:
         dispatcher = assemble_dispatcher(
@@ -105,7 +105,7 @@ def test_request_recovers_durable_scenario_without_resubmission(
     assert restarted_dispatcher.lifecycle.registry.get("durable").repository.require_current_artifact() == root
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_different_scenarios_do_not_share_a_creation_lock(dispatcher_stack, monkeypatch) -> None:
     dispatcher = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()

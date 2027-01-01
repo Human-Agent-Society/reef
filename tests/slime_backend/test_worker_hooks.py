@@ -32,17 +32,19 @@ def _stub_module(monkeypatch: pytest.MonkeyPatch, name: str, **attributes):
     return module
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_node_address_honors_deployment_override(monkeypatch: pytest.MonkeyPatch) -> None:
     http_utils = importlib.import_module("slime.utils.http_utils")
     misc = importlib.import_module("slime.utils.misc")
-    monkeypatch.setattr(misc, "get_free_port", lambda *, start_port, consecutive: start_port + consecutive)
-    monkeypatch.setattr(http_utils, "get_host_info", lambda: ("worker", "[2001:db8::1]"))
-
+    # The first two ports are free, but the first three-port block starts after the occupied port.
+    monkeypatch.setattr(misc, "is_port_available", lambda port: port != 12002)
+    monkeypatch.setenv(http_utils.SLIME_HOST_IP_ENV, "[2001:db8::1]")
     assert worker_hooks.reef_node_ip_and_free_port(12000, 3) == ("2001:db8::1", 12003)
+    monkeypatch.setenv(http_utils.SLIME_HOST_IP_ENV, "192.0.2.1")
+    assert worker_hooks.reef_node_ip_and_free_port(12000, 2) == ("192.0.2.1", 12000)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[object] = []
 
@@ -88,7 +90,7 @@ def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.M
     assert model.loss_function is wrapped_loss
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_metric_and_rollout_logging_hooks_keep_reef_fields_local(monkeypatch: pytest.MonkeyPatch) -> None:
     logged: list[object] = []
     logging_utils = _stub_module(
@@ -150,7 +152,7 @@ def test_metric_and_rollout_logging_hooks_keep_reef_fields_local(monkeypatch: py
     assert captured[1]["action_masks"][0].dtype == torch.float32
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_critic_metric_hook_reports_masked_explained_variance(monkeypatch: pytest.MonkeyPatch) -> None:
     loss = _stub_module(
         monkeypatch,
@@ -159,67 +161,47 @@ def test_critic_metric_hook_reports_masked_explained_variance(monkeypatch: pytes
     )
     worker_hooks._install_critic_metrics(family_args("sao"))
 
-    value, metrics = loss.value_loss_function(
-        None,
-        {
-            "returns": [torch.tensor([1.0, 3.0, 5.0])],
-            "values": [torch.tensor([1.0, 2.0, 1.0])],
-            "action_masks": [torch.tensor([1, 1, 0])],
-        },
-        None,
-        None,
-    )
+    def moments(returns, values):
+        value, metrics = loss.value_loss_function(
+            None,
+            {
+                # A masked outlier must affect neither counts nor variance.
+                "returns": [torch.tensor([*returns, 500.0])],
+                "values": [torch.tensor([*values, -500.0])],
+                "action_masks": [torch.tensor([1, 1, 0])],
+            },
+            None,
+            None,
+        )
+        assert value.item() == 2.0
+        return {key: value.item() for key, value in metrics.items()}
 
-    assert value.item() == 2.0
-    reduced = worker_hooks.finalize_critic_metrics({key: value.item() for key, value in metrics.items()})
+    reduced = worker_hooks.finalize_critic_metrics(moments([1.0, 3.0], [1.0, 2.0]))
     assert reduced["explained_variance"] == pytest.approx(0.75)
 
+    # Each microbatch has zero variance, but together Var(return)=.25 and Var(error)=.02.
+    left = moments([0.0, 0.0], [0.0, -0.2])
+    right = moments([1.0, 1.0], [1.2, 1.0])
+    prefix = "train/critic-"
+    for factor in (1.0, 0.5, 0.125):
+        totals = {prefix + key: (left[key] + right[key]) * factor for key in left}
+        result = worker_hooks.finalize_critic_metrics(totals)
+        assert result["train/critic-explained_variance"] == pytest.approx(0.92)
+        assert result["train/critic-explained_variance_valid"] == 1
+        assert not any("ev_" in key for key in result)
 
-@pytest.mark.unit
-@pytest.mark.parametrize("factor", [1.0, 0.5, 0.125])
-def test_global_ev_from_constant_return_microbatches(factor: float) -> None:
-    # Returns [0, 0] and [1, 1] each have zero local variance. Together,
-    # errors [0, .2, -.2, 0] have variance .02 and returns have variance .25.
-    moments = {
-        "count": 4,
-        "return_sum": 2,
-        "return_square_sum": 2,
-        "error_sum": 0,
-        "error_square_sum": 0.08,
-    }
-    metrics = {f"train/critic-ev_{key}": value * factor for key, value in moments.items()}
-    result = worker_hooks.finalize_critic_metrics(metrics)
-    assert result["train/critic-explained_variance"] == pytest.approx(0.92)
-    assert result["train/critic-explained_variance_valid"] == 1
-    assert not any("ev_" in key for key in result)
-
-
-@pytest.mark.unit
-def test_constant_returns_are_explicitly_undefined() -> None:
-    result = worker_hooks.finalize_critic_metrics(
-        {
-            "ev_count": 2,
-            "ev_return_sum": 2,
-            "ev_return_square_sum": 2,
-            "ev_error_sum": 1,
-            "ev_error_square_sum": 1,
-        }
-    )
-    assert result["explained_variance_valid"] == 0
-    assert "explained_variance" not in result
-
-
-@pytest.mark.unit
-def test_undefined_ev_does_not_reuse_the_previous_step_value() -> None:
+    # A later undefined result must clear the last valid value before the driver drains the worker.
     worker_hooks.drain_worker_metrics()
-    worker_hooks.record_worker_metrics({"train/critic-explained_variance": 0.8})
-    worker_hooks.record_worker_metrics({"train/critic-explained_variance_valid": 0.0})
+    worker_hooks.record_worker_metrics(result)
+    undefined = worker_hooks.finalize_critic_metrics({prefix + key: value for key, value in right.items()})
+    assert "train/critic-explained_variance" not in undefined
+    worker_hooks.record_worker_metrics(undefined)
     metrics = worker_hooks.drain_worker_metrics()
     assert "train/critic-explained_variance" not in metrics
     assert metrics["train/critic-explained_variance_valid"] == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_critic_hf_bootstrap_keeps_the_new_value_head_bias_local(monkeypatch: pytest.MonkeyPatch) -> None:
     loaded: list[torch.Tensor] = []
 
@@ -253,7 +235,7 @@ def test_critic_hf_bootstrap_keeps_the_new_value_head_bias_local(monkeypatch: py
     assert plain.load_model_hf_weights is load_model_hf_weights
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_lora_hf_bootstrap_loads_wrapped_base_and_skips_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
     parameter = torch.nn.Parameter(torch.zeros(1))
     named = [
@@ -291,7 +273,7 @@ def test_lora_hf_bootstrap_loads_wrapped_base_and_skips_adapters(monkeypatch: py
     assert update_common.named_params_and_buffers is original_named
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_policy_gradient_hook_replaces_only_worker_globals(monkeypatch: pytest.MonkeyPatch) -> None:
     loaded: list[str] = []
     misc = importlib.import_module("slime.utils.misc")
@@ -321,7 +303,7 @@ def test_policy_gradient_hook_replaces_only_worker_globals(monkeypatch: pytest.M
     assert loss.compute_cispo_loss("kl", "logp", "adv", 0.1, 0.2) == ("slime", 0.1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatch: pytest.MonkeyPatch) -> None:
     from reef.train.slime_backend.objectives.score_centering import term
 
@@ -373,7 +355,7 @@ def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatc
         worker_hooks._install_score_centering(SimpleNamespace(score_centering=True, loss_type="sft_loss"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[object] = []
     misc = importlib.import_module("slime.utils.misc")
@@ -413,7 +395,7 @@ def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch
     assert calls[-2:] == ["custom.critic", ("sao", critic)]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_learning_rate_schedule_sets_each_optimizer_step_and_chains_the_user_hook(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -458,7 +440,7 @@ def test_learning_rate_schedule_sets_each_optimizer_step_and_chains_the_user_hoo
     assert worker_hooks.APPLIED_LEARNING_RATE.value is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_logged_step_rates_follow_the_recipe_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     logged: list[dict[str, object]] = []
     _stub_module(

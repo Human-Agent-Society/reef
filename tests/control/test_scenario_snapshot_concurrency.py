@@ -127,7 +127,7 @@ def _model_text(artifact: Artifact) -> str:
     return local_path.joinpath("model.txt").read_text(encoding="utf-8")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_snapshot_reads_remain_live_during_local_training(local_scenario, submission_hold) -> None:
     scenario, _ = local_scenario
     initial_ref = scenario.repository.require_current_artifact()
@@ -175,7 +175,7 @@ def test_snapshot_reads_remain_live_during_local_training(local_scenario, submis
         assert scenario.commit_number == 3
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("operation", ["commit", "activate"])
 def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatch, operation) -> None:
     scenario, _ = local_scenario
@@ -440,7 +440,7 @@ def test_committed_record_retry_reports_pointer_failure_without_repeating_step(l
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_local_flush_oserror_is_reported_settled_and_retried(local_scenario, monkeypatch) -> None:
     scenario, _ = local_scenario
     backend = scenario.repository.backend
@@ -509,7 +509,7 @@ def test_local_flush_oserror_is_reported_settled_and_retried(local_scenario, mon
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_discard_oserror_after_stored_artifact_commit_logs_warning_and_completes(
     local_scenario, monkeypatch, caplog
 ) -> None:

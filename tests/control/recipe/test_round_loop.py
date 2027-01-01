@@ -264,14 +264,15 @@ def test_a_run_ends_at_its_deadline_and_its_open_round_closes(tmp_path: Path, mo
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_earlier_deadline_of_the_start_and_the_manifest_ends_a_run() -> None:
-    soon, late = time.time() + 60, time.time() + 600
-    assert run_deadline(None, None) is None
-    assert run_deadline(late, None) == late
-    assert run_deadline(None, datetime.fromtimestamp(late, UTC)) == pytest.approx(late, rel=0, abs=1e-3)
-    assert run_deadline(soon, datetime.fromtimestamp(late, UTC)) == soon
-    assert run_deadline(late, datetime.fromtimestamp(soon, UTC)) == pytest.approx(soon, rel=0, abs=1e-3)
+    from itertools import product
+
+    now = int(time.time())
+    deadlines = (None, now + 60, now + 600, now + 86400)
+    for start, manifest in product(deadlines, repeat=2):
+        value = run_deadline(start, datetime.fromtimestamp(manifest, UTC) if manifest else None)
+        assert value == min((d for d in (start, manifest) if d is not None), default=None)
     for value in (time.time() - 1, float("nan"), float("inf"), False, "soon"):
         with pytest.raises(ValueError, match="still to come"):
             run_deadline(value, None)
@@ -337,7 +338,7 @@ def test_a_round_of_a_release_that_kept_no_attempts_loads_and_goes_on(tmp_path: 
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_stored_run_or_round_without_the_new_keys_loads_and_a_wrong_value_is_refused() -> None:
     kept = {"name": "demo", "version": "1", "started_at": 1.5, "deadline": 9.5, "labels": {"started_by": "u"}}
     run = RecipeRun("a" * 32, "0" * 64, "weights", {}, **kept)
@@ -393,7 +394,7 @@ def test_the_tests_serve_only_a_candidate_that_src_proposed(tmp_path: Path) -> N
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_carried_files_outside_the_carry_paths_are_refused(tmp_path: Path) -> None:
     other = tmp_path / "other"
     other.write_text("x")
@@ -747,7 +748,7 @@ def test_a_start_stopped_between_its_writes_leaves_no_run_that_the_open_index_mi
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_each_read_of_the_rounds_and_runs_is_one_query_of_the_keys_that_it_needs(tmp_path: Path) -> None:
     with closing(SQLiteScenarioStorage(tmp_path)) as storage, closing(storage.open("s")) as session:
         runs = ScenarioRecipeRuns(session.states.open(RUNS_STORE_NAME), RunReports(), scenario="s")
@@ -777,7 +778,7 @@ def test_each_read_of_the_rounds_and_runs_is_one_query_of_the_keys_that_it_needs
         assert len(queries) == 4 and all("document_key >= ?" in query for query in queries)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_many_threads_check_a_round_in_the_store_and_open_no_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

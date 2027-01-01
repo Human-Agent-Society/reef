@@ -41,7 +41,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hi"}]}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_served_artifact_answers_at_its_url_while_the_default_url_answers_from_the_active_artifact(
     tmp_path,
 ) -> None:
@@ -93,7 +93,7 @@ def test_a_served_artifact_answers_at_its_url_while_the_default_url_answers_from
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_id(tmp_path) -> None:
     """A harness scenario loads no weights, so one endpoint model answers every route. The route of an artifact that
     serves beside the active one still names that artifact, at its own URL and in a traffic split."""
@@ -176,7 +176,7 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_mapping_serves_exactly_its_artifacts_and_the_commit_history_records_each_change(tmp_path) -> None:
     value, _, _, newest, older = two_artifacts(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")
@@ -215,22 +215,25 @@ def test_a_mapping_serves_exactly_its_artifacts_and_the_commit_history_records_e
     value.close()
 
 
-@pytest.mark.unit
-def test_the_largest_weight_is_active_and_the_first_in_sorted_order_among_equals(tmp_path) -> None:
+@pytest.mark.integration
+def test_the_active_artifact_depends_on_weights_and_id_order_only(tmp_path) -> None:
     value, _, _, newest, older = two_artifacts(tmp_path)
-    scenario = value.lifecycle.registry.get_or_create("math")
-    first, last = sorted([newest["artifact_id"], older["artifact_id"]])
-    value.serving.set_served("math", {first: 50, last: 50})
-    assert scenario.serving_artifact_id() == first
-    assert value.settings.scenario_settings("math")["served"] == {"weights": {first: 50, last: 50}}
-    value.serving.set_served("math", {first: 40, last: 60})
-    assert scenario.serving_artifact_id() == last
-    assert set(scenario.artifact_catalog.served_beside()) == {first}
-    assert value.settings.scenario_settings("math")["served"] == {"weights": {first: 40, last: 60}}
-    value.close()
+    with closing(value):
+        scenario = value.lifecycle.registry.get_or_create("math")
+        first, last = sorted([newest["artifact_id"], older["artifact_id"]])
+        for weight in (40, 49, 50, 51, 100, 0, 50):
+            weights = {last: 100 - weight, first: weight}
+            value.serving.set_served("math", weights)
+            active = first if weight >= 50 else last
+            assert scenario.serving_artifact_id() == active
+            assert set(scenario.artifact_catalog.served_beside()) == set(weights) - {active}
+            assert value.settings.scenario_settings("math")["served"] == {"weights": weights}
+            steps = len(scenario.store.history())
+            value.serving.set_served("math", dict(reversed(weights.items())))
+            assert len(scenario.store.history()) == steps
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_mapping_that_names_an_unknown_artifact_changes_nothing(tmp_path) -> None:
     value, _, _, newest, older = two_artifacts(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")
@@ -248,7 +251,7 @@ def test_a_mapping_that_names_an_unknown_artifact_changes_nothing(tmp_path) -> N
     value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_empty_mapping_makes_the_scenario_serve_nothing_until_a_mapping_names_an_artifact(tmp_path) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
@@ -303,20 +306,7 @@ def restarted_dispatcher(tmp_path, backend_factory, component: ImportingComponen
     )
 
 
-@pytest.mark.unit
-def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path) -> None:
-    value, _, backend_factory, _, _ = two_artifacts(tmp_path)
-    value.serving.set_served("math", {})
-    value.close()
-
-    component = NamedComponent(tmp_path / "restarted-export")
-    with restarted_dispatcher(tmp_path, backend_factory, component) as restarted:
-        assert not restarted.lifecycle.registry.get_or_create("math").serves
-        assert restarted.lifecycle.publisher.desired("math") == WITHDRAWAL
-        assert restarted.settings.scenario_settings("math")["served"] == {"weights": {}}
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_scenario_created_with_serves_false_serves_nothing_until_an_update_names_an_artifact(tmp_path) -> None:
     async def run() -> None:
         value, _, _ = serving_dispatcher(tmp_path)
@@ -349,25 +339,31 @@ def test_a_scenario_created_with_serves_false_serves_nothing_until_an_update_nam
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_the_served_artifacts_survive_a_restart(tmp_path) -> None:
+@pytest.mark.integration
+def test_served_artifacts_then_their_withdrawal_survive_restarts(tmp_path) -> None:
     value, _, backend_factory, newest, older = two_artifacts(tmp_path)
-    value.serving.set_served("math", {newest["artifact_id"]: 100, older["artifact_id"]: 0})
-    value.close()
+    active, beside = newest["artifact_id"], older["artifact_id"]
+    with closing(value):
+        value.serving.set_served("math", {active: 100, beside: 0})
 
-    component = ImportingComponent(tmp_path / "restarted-export")
+    component = NamedComponent(tmp_path / "restarted-export")
     answering_each_artifact(component)
     with restarted_dispatcher(tmp_path, backend_factory, component) as restarted:
         scenario = restarted.lifecycle.registry.get_or_create("math")
-        assert scenario.artifact_catalog.served_beside()[older["artifact_id"]].selection.components == {
-            "weights": older["artifact_id"]
-        }
-        assert [row["artifact_id"] for row in restarted.artifacts.list_artifacts("math") if row["served"]] == [
-            older["artifact_id"]
-        ]
+        assert scenario.serving_artifact_id() == active
+        assert scenario.artifact_catalog.served_beside()[beside].selection.components == {"weights": beside}
+        assert [row["artifact_id"] for row in restarted.artifacts.list_artifacts("math") if row["served"]] == [beside]
+        restarted.serving.set_served("math", {})
+
+    with restarted_dispatcher(tmp_path, backend_factory, NamedComponent(tmp_path / "last-export")) as stopped:
+        scenario = stopped.lifecycle.registry.get_or_create("math")
+        assert not scenario.serves and not scenario.artifact_catalog.served_beside()
+        assert scenario.serving_artifact_id() == active
+        assert stopped.lifecycle.publisher.desired("math") == WITHDRAWAL
+        assert stopped.settings.scenario_settings("math")["served"] == {"weights": {}}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_runtime_that_answers_only_from_its_loaded_artifact_refuses_a_second_served_artifact(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
     train(value, 1)
@@ -389,7 +385,7 @@ def test_a_runtime_that_answers_only_from_its_loaded_artifact_refuses_a_second_s
     value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_runtime_with_two_checkpoint_slots_serves_two_artifacts_and_refuses_a_third_over_http(tmp_path) -> None:
     async def run() -> None:
         trained = two_artifacts(tmp_path, checkpoint_slots=True)
@@ -487,7 +483,7 @@ def test_a_runtime_with_two_checkpoint_slots_serves_two_artifacts_and_refuses_a_
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_mapping_that_replaces_one_of_two_loaded_artifacts_counts_only_the_artifacts_that_it_names(tmp_path) -> None:
     trained = two_artifacts(tmp_path, checkpoint_slots=True)
     value, newest, older = trained[0], trained[3], trained[4]
@@ -510,7 +506,7 @@ def test_a_mapping_that_replaces_one_of_two_loaded_artifacts_counts_only_the_art
     value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_served_http_api(tmp_path, monkeypatch) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)

@@ -40,8 +40,16 @@ def test_repeated_cleanup_requests_store_one_result_on_the_queue(result: Scenari
         assert contract.result_of(finished) == result
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_malformed_cleanup_result_is_refused() -> None:
+    for deleted in (True, False):
+        for items in (None, (), ("archive://a",), ("archive://a", "archive://b")):
+            if deleted == (items is not None):
+                result = ScenarioCleanupResult(deleted, items)
+                assert ScenarioCleanupResult.from_json(result.to_json()) == result
+            else:
+                with pytest.raises(MessageError):
+                    ScenarioCleanupResult(deleted, items)
     with pytest.raises(MessageError, match="deleted must be true or false"):
         ScenarioCleanupResult.from_json({})
     with pytest.raises(MessageError, match="archived must be a list of non-empty strings"):

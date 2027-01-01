@@ -58,7 +58,7 @@ def prepare(objective: str, *items: TrajectorySample):
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_option_is_off_by_default_and_parses_from_training_options(tmp_path):
     assert settings(tmp_path).score_centering_settings is None
     parsed = service_settings(
@@ -77,7 +77,7 @@ def test_the_option_is_off_by_default_and_parses_from_training_options(tmp_path)
     assert parsed.score_centering_settings == ScoreCentering(64, 1e-6, 0.0, 2.0)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("options", "message"),
     [
@@ -89,8 +89,9 @@ def test_the_option_is_off_by_default_and_parses_from_training_options(tmp_path)
 )
 def test_invalid_score_centering_values_are_refused_even_when_it_is_off(tmp_path, options, message):
     values = {"state-dir": str(tmp_path / "state"), "base-url": SPINDLE, "base": BASE, "release-repo": RELEASES}
-    with pytest.raises(DeployConfigError, match=message):
-        service_settings({**values, **options}, SpindleFullSettings)
+    for enabled in ("true", "false"):
+        with pytest.raises(DeployConfigError, match=message):
+            service_settings({**values, **options, "score-centering": enabled}, SpindleFullSettings)
 
 
 @pytest.mark.integration
@@ -125,14 +126,14 @@ def test_score_centering_keeps_sampler_heads_aligned_with_the_trained_tokens():
     assert other["sampler_topk_token_ids"].rows[-2:] == ((7, 3), (8, 1))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_trained_token_with_a_narrower_head_is_refused():
     row = TokenRow((1, 7), (1,), (-0.1,), 1.0, ((7,),), ((-0.1,),))
     with pytest.raises(ValueError, match="reads 2 sampler log probabilities per trained token"):
         ScoreCenteredLoss(CENTERING).inputs([row], [], kl_coef=0.0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_score_centering_leaves_sft_alone_and_rejects_incompatible_jobs():
     assert isinstance(prepare("sft", trajectory()).loss, CrossEntropyLoss)
     with pytest.raises(ValueError, match="importance_sampling family only, not 'tttd'"):
@@ -168,7 +169,7 @@ def chat(endpoint, **sampling: object):
         return json.loads(response.read())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_rollout_chat_records_the_sampler_head_at_temperature_one_only():
     sampler = TopkSampler()
     with ChatEndpoint(
@@ -187,10 +188,16 @@ def test_the_rollout_chat_records_the_sampler_head_at_temperature_one_only():
     assert refused.value.code == 400
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_sample_needs_one_head_row_of_one_width_per_token():
-    with pytest.raises(ValueError, match="one width for every sampled token"):
-        SampleResult((7, 8), (-0.1, -0.2), "stop", (((7, -0.1),),))
+    for count in range(1, 5):
+        for rows in range(1, 5):
+            arguments = ((7,) * count, (-0.1,) * count, "stop", (((7, -0.1),),) * rows)
+            if rows == count:
+                SampleResult(*arguments)
+            else:
+                with pytest.raises(ValueError, match="one width for every sampled token"):
+                    SampleResult(*arguments)
     with pytest.raises(ValueError, match="distinct and non-negative"):
         SampleResult((7,), (-0.1,), "stop", (((7, -0.1), (7, -2.0)),))
 

@@ -19,7 +19,7 @@ from tests.support.slime_image_patches import (
     image_patches,
 )
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture

@@ -111,7 +111,7 @@ OBSERVATION_IDS = TurnTokenizer.text_ids({"content": "100"})
 ANSWER_IDS = TurnTokenizer.text_ids({"content": "100 C"})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_uploaded_trajectory_trains_every_agent_turn_and_masks_the_rest(tokenizer: TurnTokenizer) -> None:
     uploaded = upload_of(ASK, CALL, ANSWER, THANKS)
 
@@ -136,7 +136,7 @@ def test_an_uploaded_trajectory_trains_every_agent_turn_and_masks_the_rest(token
     assert "rollout_log_probs" not in training
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_copied_context_agent_steps_render_and_train_nothing(tokenizer: TurnTokenizer) -> None:
     template = TokenizerChatTemplate(tokenizer)
 
@@ -160,7 +160,7 @@ def test_copied_context_agent_steps_render_and_train_nothing(tokenizer: TurnToke
     assert rendered.loss_mask == [1] * (len(LOOK_IDS) + 1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("steps", "reason"),
     [
@@ -179,7 +179,7 @@ def test_an_uploaded_trajectory_that_cannot_train_is_refused(steps, reason) -> N
         trained_turns(upload_of(*steps).trajectory, keep_images=True)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_trains_in_segments(
     tokenizer: TurnTokenizer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -200,7 +200,7 @@ def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_tra
     assert left_out_positions(sample, tokenizer) == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_requested_job_trains_the_uploaded_trajectory_that_it_names(tokenizer: TurnTokenizer) -> None:
     samples = memory_samples("science", memory_data_store())
     job_data = RequestJobData(samples.for_trainer(""), RequestInputs())

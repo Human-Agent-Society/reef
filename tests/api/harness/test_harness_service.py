@@ -61,7 +61,7 @@ def open_service(
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dispatcher_stack, tmp_path: Path) -> None:
     repository = harness_repository(tmp_path)
     _, control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
@@ -125,7 +125,7 @@ def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dis
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(
     dispatcher_stack, tmp_path: Path, monkeypatch
 ) -> None:
@@ -150,7 +150,7 @@ def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(
     assert item.state == "queued" and item.scenario == "demo"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_waits_for_a_free_load_slot_and_then_commits(tmp_path: Path, monkeypatch) -> None:
     """``reef.max-loaded-scenarios`` is 1, and a training job of another scenario holds the slot. The harness service
     answers a retryable 503, as control's own route does, and the same body gets the commit once the slot is free."""
@@ -209,7 +209,7 @@ def test_an_import_waits_for_a_free_load_slot_and_then_commits(tmp_path: Path, m
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_harness_app_runs_the_harness_service_without_control(tmp_path: Path) -> None:
     _, control = open_service(tmp_path, harness_repository(tmp_path), frozenset(SERVICE_NAMES))
     try:

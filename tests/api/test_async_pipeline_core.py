@@ -197,7 +197,7 @@ def _hold_job_submission(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event]
     return started, release
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_request_returns_and_inference_resolves_while_training_job_is_blocked(start_dispatcher) -> None:
     component, dispatcher = start_dispatcher(block=True)
     scenario = dispatcher.lifecycle.registry.get_or_create("math")
@@ -227,7 +227,7 @@ def _fail_commits(monkeypatch: pytest.MonkeyPatch, count: int | None = None) -> 
     return failures
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_lost_submission_commit_records_the_job_that_the_queue_took(start_dispatcher, monkeypatch) -> None:
     component, dispatcher = start_dispatcher()
     submit = JobQueueComponent.submit
@@ -251,7 +251,7 @@ def test_a_lost_submission_commit_records_the_job_that_the_queue_took(start_disp
     assert {row.training_job_id for row in history} == set(submissions)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_backend_failure_reaches_reef_status(start_dispatcher, monkeypatch) -> None:
     component, dispatcher = start_dispatcher()
 
@@ -270,7 +270,7 @@ def test_backend_failure_reaches_reef_status(start_dispatcher, monkeypatch) -> N
     assert status["metrics"]["training_job"]["error"] == "RuntimeError: backend submission failed"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_lost_ack_publication_commits_the_checkpoint_once(start_dispatcher) -> None:
     BlockingLostAckBackend.started = Event()
     BlockingLostAckBackend.release = Event()
@@ -288,7 +288,7 @@ def test_lost_ack_publication_commits_the_checkpoint_once(start_dispatcher) -> N
     assert component.inference.served == "w1"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_weight_inference_does_not_materialize_its_checkpoint(start_dispatcher, monkeypatch) -> None:
     _, dispatcher = start_dispatcher()
     scenario = dispatcher.lifecycle.registry.get_or_create("math")
@@ -312,7 +312,7 @@ def test_weight_inference_does_not_materialize_its_checkpoint(start_dispatcher, 
     assert asyncio.run(run())["metadata"]["runtime_load_id"] == "w0"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_two_jobs_form_one_deterministic_snapshot_chain(start_dispatcher) -> None:
     component, dispatcher = start_dispatcher()
     file_request(dispatcher, "math", "t1")
@@ -331,7 +331,7 @@ def test_two_jobs_form_one_deterministic_snapshot_chain(start_dispatcher) -> Non
         file_request(dispatcher, "other")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_training_result_metrics_reach_the_durable_commit(start_dispatcher) -> None:
     metrics = {"train/loss": 0.25, "train/grad_norm": 1.5}
     _, dispatcher = start_dispatcher(complete_metrics=metrics)
@@ -362,7 +362,7 @@ def test_training_result_metrics_reach_the_durable_commit(start_dispatcher) -> N
     assert refreshed["metrics"]["training_job"]["event"] == "finished"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatcher) -> None:
     tracker = RecordingExperimentTracker()
     _, dispatcher = start_dispatcher(

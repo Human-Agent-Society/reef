@@ -20,7 +20,7 @@ from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, Sd
 SDPO = "sdpo"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_algorithm_trains_every_step_and_refuses_a_job_without_samples() -> None:
     algorithm = resolve_objective(SDPO)
     call = {
@@ -37,7 +37,7 @@ def test_algorithm_trains_every_step_and_refuses_a_job_without_samples() -> None
         algorithm.prepare_job(JobData("science:data:2"), {"steps": 3})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sdpo_settings_roundtrip_and_training_requirements() -> None:
     family = SdpoAlgorithm()
     settings, remaining = family.parse_driver_options(["--sdpo-top-k=20", "--lr=1e-5"])

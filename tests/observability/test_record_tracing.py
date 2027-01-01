@@ -35,10 +35,18 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 # -- configuration -----------------------------------------------------------
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_tracing_settings_defaults_to_disabled_and_rejects_unknown_settings() -> None:
     assert TracingSettings.from_mapping(None) == TracingSettings()
     assert TracingSettings.from_mapping({}).enabled is False
+    for enabled in (False, True):
+        for key in ("service-name", "service_name"):
+            service = service_config_from_mapping(
+                {"reef": {}, "observability": {"tracing": {key: "reef", "enabled": enabled}}}
+            )
+            settings = TracingSettings.from_mapping(service.tracing_config)
+            assert settings.enabled is enabled
+            assert settings.service_name == "reef"
     with pytest.raises(ValueError, match=r"observability\.tracing does not take exporter; it takes"):
         TracingSettings.from_mapping({"enabled": True, "exporter": "jaeger"})
     with pytest.raises(ValueError, match="headers must map header names to strings"):
@@ -54,7 +62,7 @@ def test_tracing_settings_defaults_to_disabled_and_rejects_unknown_settings() ->
         TracingSettings(service_name=" ")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_tracing_settings_take_both_spellings_and_keep_the_header_names() -> None:
     tracing = {
         "enabled": True,
@@ -70,7 +78,7 @@ def test_tracing_settings_take_both_spellings_and_keep_the_header_names() -> Non
         TracingSettings.from_mapping({"service-name": "a", "service_name": "b"})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_tracing_credential_comes_from_config_or_environment_and_stays_out_of_repr() -> None:
     configured = TracingSettings.from_mapping(
         {"authorization": " Basic abc "}, environ={"REEF_TRACING_AUTHORIZATION": "Basic env"}
@@ -90,7 +98,7 @@ def test_tracing_credential_comes_from_config_or_environment_and_stays_out_of_re
     assert TracingSettings.from_mapping({"authorization": ""}).authorization is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_disabled_tracing_builds_no_observer_and_needs_no_sdk() -> None:
     assert build_record_observer(None) is None
     for config in ({}, {"observability": {"tracing": {"enabled": False, "endpoint": "http://c:4318"}}}):
@@ -168,7 +176,7 @@ def test_service_tracing_settings_reach_the_otlp_collector(monkeypatch) -> None:
     assert {a.key: a.value.string_value for a in span.attributes}["reef.agent_record_id"] == "i1"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     observer, exporter = observer_and_exporter()
     item = AgentRecord.create(
@@ -220,7 +228,7 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "body",
     [
@@ -261,7 +269,7 @@ def test_streaming_records_export_provider_token_usage(body: str) -> None:
     assert "usage" not in response  # Export must not rewrite the persisted provider response.
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "body",
     [
@@ -277,7 +285,7 @@ def test_streaming_records_without_usage_do_not_invent_token_counts(body: str) -
     assert "gen_ai.usage.output_tokens" not in attributes
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_captured_usage_takes_precedence_over_stream_body() -> None:
     observer, exporter = observer_and_exporter()
     observer.record_accepted(
@@ -296,7 +304,7 @@ def test_captured_usage_takes_precedence_over_stream_body() -> None:
     assert attributes["gen_ai.usage.output_tokens"] == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
     observer, exporter = observer_and_exporter()
     from reef.observability.open_telemetry import record_span_context
@@ -326,7 +334,7 @@ def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
     assert json.loads(unreferenced.attributes["reef.feedback"]) == {"note": "good"}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_commit_adds_a_child_span_below_every_consumed_record() -> None:
     observer, exporter = observer_and_exporter()
     from reef.observability.open_telemetry import commit_span_context, record_span_context
@@ -406,7 +414,7 @@ class _FailingObserver(_CapturingObserver):
         raise RuntimeError("collector down")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("observer_type", [_CapturingObserver, _FailingObserver])
 def test_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(tmp_path, observer_type) -> None:
     observer = observer_type()
@@ -444,7 +452,7 @@ def test_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(
     assert second.closed
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -> None:
     observer = _CapturingObserver()
     component = ImportingComponent(tmp_path / "checkpoints")
@@ -474,7 +482,7 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
     assert observer.closed
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_large_commit_emits_spans_off_the_callers_thread_without_drops() -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -518,7 +526,7 @@ def test_large_commit_emits_spans_off_the_callers_thread_without_drops() -> None
     assert workers == [observer.thread]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "text",
     ["x" * 984, "é" * 492, ("x" * 84,) * 10, ("",) * 62],
@@ -557,7 +565,7 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
     assert result is SpanExportResult.FAILURE
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "name, attributes, link_attributes",
     [
@@ -589,7 +597,7 @@ def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(
     assert span_bytes(span) >= encode_spans([span]).ByteSize()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_each_request_counts_the_resource_of_its_spans() -> None:
     # The service name and OTEL_RESOURCE_ATTRIBUTES have no length limit, and each request holds the resource once.
     pytest.importorskip("opentelemetry.sdk")
@@ -619,7 +627,7 @@ def test_each_request_counts_the_resource_of_its_spans() -> None:
     assert max(encode_spans(request).ByteSize() for request in requests) <= max_request_bytes
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_batch_waits_for_a_backend_that_is_down_only_once(monkeypatch, caplog) -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace import ReadableSpan
@@ -649,7 +657,7 @@ def test_a_batch_waits_for_a_backend_that_is_down_only_once(monkeypatch, caplog)
     assert "4 OpenTelemetry spans of a batch were not delivered" in caplog.text
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_no_request_of_a_batch_starts_after_the_exporter_is_shut_down(caplog) -> None:
     # The batch processor shuts the exporter down when its shutdown timeout ends, while a batch can still be sent.
     pytest.importorskip("opentelemetry.sdk")
@@ -685,7 +693,7 @@ def test_no_request_of_a_batch_starts_after_the_exporter_is_shut_down(caplog) ->
         SizeLimitedSpanExporter(exporter, max_request_bytes=0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_traces_of_long_prompts_are_exported_in_several_requests() -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
@@ -722,7 +730,7 @@ def test_the_traces_of_long_prompts_are_exported_in_several_requests() -> None:
     assert max(exporter.request_bytes) <= MAX_EXPORT_REQUEST_BYTES
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -> None:
     pytest.importorskip("opentelemetry.sdk")
     from reef.observability import open_telemetry
@@ -731,12 +739,14 @@ def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -
     chunks = [f'data: {{"choices":[{{"delta":{{"content":"t{index}"}}}}],"usage":null}}\n\n' for index in range(500)]
     chunks.append('data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":17}}\n\n')
     chunks.append("data: [DONE]\n\n")
-    usage = open_telemetry.stream_token_usage("".join(chunks))
-    assert usage == {"input_tokens": 42, "output_tokens": 17}
-    assert len(read) <= 2
+    for count in (0, 1, 10, 100, 500):
+        before = len(read)
+        usage = open_telemetry.stream_token_usage("".join(chunks[:count] + chunks[-2:]))
+        assert usage == {"input_tokens": 42, "output_tokens": 17}
+        assert len(read) - before <= 2, count
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_event_queued_while_the_observer_closes_never_holds_up_a_flush() -> None:
     observer, _ = observer_and_exporter()
     commit = CommitRecord(

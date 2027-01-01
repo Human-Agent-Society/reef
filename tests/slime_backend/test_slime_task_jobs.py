@@ -168,7 +168,7 @@ def task_job(
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_job_leaves_the_actors_update_count_out_of_its_metrics(tmp_path, task_stack) -> None:
     from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
 
@@ -181,7 +181,7 @@ def test_a_task_job_leaves_the_actors_update_count_out_of_its_metrics(tmp_path, 
     assert all(OPTIMIZER_UPDATES_METRIC not in checkpoint.metrics for checkpoint in status.checkpoints)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tmp_path, task_stack) -> None:
     stack, events, group = task_stack
     job = task_job(stack, tmp_path, count=3)
@@ -203,7 +203,7 @@ def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tm
     assert status.metrics["trained_steps"] == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_next_task_job_on_the_same_workers_runs_only_its_own_tasks(tmp_path, task_stack) -> None:
     stack, events, group = task_stack
     stack.component.submit(task_job(stack, tmp_path / "first", count=2))
@@ -225,7 +225,7 @@ def test_the_next_task_job_on_the_same_workers_runs_only_its_own_tasks(tmp_path,
     assert events == ["sync", "generate:0", "release", "sync", "generate:1", "release"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_reached_through_a_link_keeps_the_path_of_its_link(tmp_path, task_stack) -> None:
     # A launcher links copied task files into the directory of the job's mounts, and gives the job that path
     # (LocalJobData). Prepared task images name each task by it (TaskImages.for_task), not by the copy's real path.
@@ -243,7 +243,7 @@ def test_a_task_reached_through_a_link_keeps_the_path_of_its_link(tmp_path, task
     assert group.records[0]["tasks"] == [["task-0", str(linked)]]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_group_left_with_two_samples_trains_with_the_others_removed(tmp_path, task_stack) -> None:
     stack, _, group = task_stack
     group.queue_outcomes([(0, 1.0), (0, 1.0), (1, None), (1, 1.0)])
@@ -253,7 +253,7 @@ def test_a_group_left_with_two_samples_trains_with_the_others_removed(tmp_path, 
     assert (status.metrics["rollout_samples"], status.metrics["removed_rollouts"]) == (3, 1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "scores, expected",
     [
@@ -274,7 +274,7 @@ def test_finite_checkpoint_reward_does_not_depend_on_trial_order(tmp_path, task_
     assert read_json(stack.storage._record_path(0))["reward"] == expected
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_checkpoint_rewards_compare_scored_trials_and_keep_scored_zeros(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     group.queue_outcomes(
@@ -300,7 +300,7 @@ def test_checkpoint_rewards_compare_scored_trials_and_keep_scored_zeros(tmp_path
     assert stack.storage.validate_capacity()["delete"] == [0]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "outcome",
     [
@@ -322,7 +322,7 @@ def test_a_rollout_with_no_group_to_train_fails_the_job_before_the_workers_train
     assert events == ["sync", "generate:0", "release"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_rollout_over_max_failed_fraction_fails_before_training_with_metrics(tmp_path, task_stack) -> None:
     stack, events, group = task_stack
     # Group 0 still has 2 assembled samples, so check_rollout_can_train would allow it.
@@ -346,7 +346,7 @@ def test_a_rollout_over_max_failed_fraction_fails_before_training_with_metrics(t
     assert not (metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_max_failed_fraction_uses_cumulative_rollouts_across_batches(tmp_path, task_stack) -> None:
     stack, _, group = task_stack
     # Batch 1: 4 scored. Batch 2: 2 scored + 2 failed (50% of batch 2, 25% of all 8 rollouts <= 0.30).
@@ -360,7 +360,7 @@ def test_max_failed_fraction_uses_cumulative_rollouts_across_batches(tmp_path, t
     assert metrics["failed_rollouts"] == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_max_failed_fraction_refuses_later_batch_with_trained_steps_and_cumulative_metrics(
     tmp_path, task_stack
 ) -> None:
@@ -383,7 +383,7 @@ def test_max_failed_fraction_refuses_later_batch_with_trained_steps_and_cumulati
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_later_rollout_with_no_group_to_train_reports_the_steps_trained_before(tmp_path, task_stack) -> None:
     stack, _, group = task_stack
     # Batch 1 trains and saves step 1. No rollout of batch 2 gives a sample.
@@ -404,7 +404,7 @@ def test_a_later_rollout_with_no_group_to_train_reports_the_steps_trained_before
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_ordinary_loop_failure_after_a_step_records_trained_steps(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     original_generate = group.generate
@@ -424,7 +424,7 @@ def test_an_ordinary_loop_failure_after_a_step_records_trained_steps(tmp_path, t
     assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_metrics_collection_failure_after_async_train_records_trained_steps(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, _ = task_stack
 
@@ -441,7 +441,7 @@ def test_metrics_collection_failure_after_async_train_records_trained_steps(tmp_
     assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("is_generated", [True, False])
 def test_a_resumed_job_is_refused_first_only_for_a_rollout_that_was_generated(
     tmp_path, task_stack, monkeypatch, is_generated
@@ -490,7 +490,7 @@ def die_after_first_read(die):
     return read
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_resumed_job_trains_after_a_driver_that_died_during_a_row(tmp_path, task_stack) -> None:
     stack, _, _ = task_stack
     job = task_job(stack, tmp_path, count=2)
@@ -501,7 +501,7 @@ def test_a_resumed_job_trains_after_a_driver_that_died_during_a_row(tmp_path, ta
     assert len(read_task_rollout_results(directory)) == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_max_failed_fraction_includes_rollouts_from_earlier_resumed_driver(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     job = task_job(stack, tmp_path, count=4, save_interval=1, harbor_overrides={"max_failed_fraction": 0.4})
@@ -522,7 +522,7 @@ def test_max_failed_fraction_includes_rollouts_from_earlier_resumed_driver(tmp_p
     assert caught.value.metrics["failed_by_cause"] == {"harness_error": 3}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_slime_job_reports_zero_trained_steps_when_stopped_before_training(
     tmp_path, task_stack, monkeypatch
 ) -> None:
@@ -536,7 +536,7 @@ def test_a_slime_job_reports_zero_trained_steps_when_stopped_before_training(
     assert events == [] and stack.group.train_calls == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", [RuntimeError, SystemExit])
 def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_path, task_stack, monkeypatch, failure):
     stack, events, group = task_stack
@@ -558,7 +558,7 @@ def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_pat
     assert not stack.group.train_calls
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_recovery_reports_the_step_that_the_workers_hold(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, _ = task_stack
     job = task_job(stack, tmp_path, count=4, save_interval=1)
@@ -578,7 +578,7 @@ def test_a_failed_recovery_reports_the_step_that_the_workers_hold(tmp_path, task
     assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_resumed_task_job_skips_the_rollouts_it_saved(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     job = task_job(stack, tmp_path, count=4, save_interval=1)
@@ -605,7 +605,7 @@ def test_a_resumed_task_job_skips_the_rollouts_it_saved(tmp_path, task_stack, mo
     assert metrics["trained_steps"] == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_checkpoint_keeps_its_score_after_an_interrupted_save(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     group.queue_outcomes([(0, -0.8), (0, -0.6), (1, None), (1, None)])
@@ -634,7 +634,7 @@ def test_a_task_checkpoint_keeps_its_score_after_an_interrupted_save(tmp_path, t
         restarted.component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_job_is_checked_at_submit(tmp_path, task_stack) -> None:
     stack, events, _ = task_stack
     add = task(tmp_path / "a", "add")
@@ -670,7 +670,7 @@ def test_a_task_job_is_checked_at_submit(tmp_path, task_stack) -> None:
     assert events == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_slimes_options_that_cannot_work_refuse_a_task_job_at_submit(tmp_path, task_stack) -> None:
     stack, events, _ = task_stack
     stack.args.group_rm = True
@@ -702,7 +702,7 @@ class ElsewhereObjective(SlimeAlgorithm):
         raise AssertionError("a refused job prepares nothing")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_names_an_objective_whose_loss_family_slime_trains(tmp_path) -> None:
     stack = Stack(tmp_path, loss_family="importance_sampling")
     try:
@@ -760,7 +760,7 @@ class ActorGroup:
         self.events.append("update_weights")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("colocated", "synced", "released"),
     [
@@ -788,7 +788,7 @@ def session_actor(error: Exception | None = None) -> SimpleNamespace:
     return SimpleNamespace(__ray_ready__=SimpleNamespace(remote=lambda: error))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("manager", "owner", "refusal"),
     [
@@ -817,7 +817,7 @@ def test_the_session_passes_its_check_while_the_manager_and_the_owner_of_its_sta
         group.check_health(30.0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_closing_the_rollout_group_detaches_the_driver_and_keeps_the_session() -> None:
     closes: list[bool] = []
     startup = SimpleNamespace(

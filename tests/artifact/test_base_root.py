@@ -23,7 +23,7 @@ def base_root(directory: Path, inputs: dict[str, str]) -> Path:
     return directory
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("inputs", "message"),
     [
@@ -33,12 +33,17 @@ def base_root(directory: Path, inputs: dict[str, str]) -> Path:
         (["model"], "a mapping"),
     ],
 )
-def test_a_base_root_names_its_model_and_holds_only_text_inputs(inputs, message):
+def test_a_base_root_names_its_model_and_holds_only_text_inputs(tmp_path, inputs, message):
     with pytest.raises(ValueError, match=message):
         BaseRoot(inputs)
+    (tmp_path / BASE_FILE).write_text(json.dumps({"format": BASE_FORMAT, "inputs": inputs}))
+    with pytest.raises(ValueError):
+        read_base_root(tmp_path)
+    with pytest.raises(ValueError):
+        base_root_of(DirectoryFiles(tmp_path))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_missing_or_invalid_base_file_is_not_a_base_root(tmp_path):
     directory = tmp_path / "root"
     directory.mkdir()
@@ -60,7 +65,7 @@ def test_a_missing_or_invalid_base_file_is_not_a_base_root(tmp_path):
             base_root_of(DirectoryFiles(directory))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_base_root_holds_no_other_file_but_the_repositorys_own(tmp_path):
     directory = base_root(tmp_path / "root", LORA_INPUTS)
     (directory / "reef-artifact.json").write_text("{}")

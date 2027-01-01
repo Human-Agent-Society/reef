@@ -1,6 +1,8 @@
 """Messages read the keys of stored JSON objects with one set of checks."""
 
+import json
 from dataclasses import dataclass
+from itertools import product
 from typing import Self
 
 import pytest
@@ -37,14 +39,17 @@ class Ask(Message):
         return cls(read_text(value, "name"), read_int(value, "count", default=1))
 
 
-@pytest.mark.unit
-def test_a_message_round_trips_and_reads_a_legacy_default() -> None:
-    assert Ask.from_json(Ask("a", 3).to_json()) == Ask("a", 3)
-    assert Ask.from_json({"name": "a"}) == Ask("a", 1)
-    assert EmptyMessage.from_json({"old": 1}).to_json() == {}
+@pytest.mark.property
+def test_stored_messages_preserve_explicit_counts_and_default_only_when_missing():
+    for name, count in product(("a", "☀", "two words"), (0, 1, 3, 2**54)):
+        wire = json.loads(json.dumps(Ask(name, count).to_json()))
+        assert Ask.from_json(wire) == Ask(name, count)
+        del wire["count"]
+        assert Ask.from_json(wire) == Ask(name, 1)
+        assert EmptyMessage.from_json(wire).to_json() == {}
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("read", "value"),
     [
@@ -65,19 +70,24 @@ def test_a_reader_names_the_key_that_is_wrong(read, value) -> None:
         read(value)
     assert error.value.key == "k"
     assert "k" in str(error.value)
+    with pytest.raises(MessageError) as extra:
+        read({**value, "unrelated": {"k": 1}})
+    assert extra.value.key == error.value.key
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_error_of_a_whole_object_names_no_key() -> None:
-    with pytest.raises(MessageError) as error:
-        stored_object([], "payload")
-    assert error.value.key is None
+    for value in (None, 0, False, "x", [], [1]):
+        with pytest.raises(MessageError) as error:
+            stored_object(value, "payload")
+        assert error.value.key is None
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_optional_readers_take_a_missing_or_null_key_as_none() -> None:
-    assert read_optional_text({}, "k") is None
-    assert read_optional_text({"k": None}, "k") is None
-    assert read_object({}, "k", default={}) == {}
-    assert read_string({}, "k", default="") == ""
+    for key in ("k", "field-name", "☀"):
+        assert read_optional_text({}, key) is None
+        assert read_optional_text({key: None}, key) is None
+        assert read_object({}, key, default={}) == {}
+        assert read_string({}, key, default="") == ""
     assert isinstance(MessageError("x"), ValueError)

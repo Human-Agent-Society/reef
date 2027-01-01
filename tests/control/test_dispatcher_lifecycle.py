@@ -41,7 +41,7 @@ def make_dispatcher(tmp_path: Path, *, work_retention_seconds: float = 3600.0) -
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("hold_local_cycles", [False, True])
 @pytest.mark.parametrize("fail_launch", [False, True])
 def test_preloaded_training_waits_for_control_start(
@@ -99,14 +99,17 @@ def test_preloaded_training_waits_for_control_start(
             assert not dispatcher.lifecycle.publisher.held
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
 def test_dispatcher_rejects_invalid_idle_intervals_before_start(idle_dispatcher: Dispatcher, timeout: float) -> None:
-    with pytest.raises(ValueError, match="scenario_idle_unload_seconds"):
-        replace(idle_dispatcher, scenario_idle_unload_seconds=timeout)
+    for scale in (0.001, 1, 3600):
+        with pytest.raises(ValueError, match="scenario_idle_unload_seconds"):
+            replace(idle_dispatcher, scenario_idle_unload_seconds=timeout * scale)
+        configured = replace(idle_dispatcher, scenario_idle_unload_seconds=scale)
+        assert configured.scenario_idle_unload_seconds == scale
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_scenario_work_rejects_workers_for_another_registry(tmp_path: Path) -> None:
     with (
         make_dispatcher(tmp_path / "first") as first,
@@ -118,7 +121,7 @@ def test_scenario_work_rejects_workers_for_another_registry(tmp_path: Path) -> N
         )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_activation_rejects_serving_from_another_registry(tmp_path: Path) -> None:
     with (
         make_dispatcher(tmp_path / "first") as first,
@@ -128,7 +131,7 @@ def test_activation_rejects_serving_from_another_registry(tmp_path: Path) -> Non
         EvaluationActivations(first.lifecycle.access, second.serving, Lock())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_assembly_starts_no_threads_or_workers(tmp_path: Path) -> None:
     dispatcher = make_dispatcher(tmp_path)
     try:
@@ -165,7 +168,7 @@ def test_dispatcher_assembly_starts_no_threads_or_workers(tmp_path: Path) -> Non
         dispatcher.start()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_context_manager_closes_without_starting(tmp_path: Path) -> None:
     with make_dispatcher(tmp_path) as dispatcher:
         assert dispatcher.started is False
@@ -177,7 +180,7 @@ def test_dispatcher_context_manager_closes_without_starting(tmp_path: Path) -> N
     assert dispatcher.lifecycle.publisher.held is False
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_closes_a_deployment_data_store_apart_from_the_scenario_storage(tmp_path: Path) -> None:
     storage = SQLiteScenarioStorage(tmp_path / "records")
     data = SQLiteDataStore(tmp_path / "data", storage.task_files)
@@ -195,7 +198,7 @@ def test_dispatcher_closes_a_deployment_data_store_apart_from_the_scenario_stora
     assert storage.data.connection is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_leaves_a_caller_owned_scenario_data_store_open_without_live_data_store(tmp_path: Path) -> None:
     task_files = LocalTaskFileStore(tmp_path / "files")
     data = SQLiteDataStore(tmp_path / "data", task_files)
@@ -215,7 +218,7 @@ def test_dispatcher_leaves_a_caller_owned_scenario_data_store_open_without_live_
         task_files.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_start_failure_closes_and_is_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dispatcher = make_dispatcher(tmp_path)
     assert dispatcher.lifecycle.publisher is not None
@@ -241,7 +244,7 @@ def test_dispatcher_start_failure_closes_and_is_terminal(tmp_path: Path, monkeyp
         dispatcher.start()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_start_failure_after_preload_stops_started_threads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -267,7 +270,7 @@ def test_dispatcher_start_failure_after_preload_stops_started_threads(
         dispatcher.start()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_thread_start_failure_cleans_up_without_joining_unstarted_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -288,7 +291,7 @@ def test_dispatcher_thread_start_failure_cleans_up_without_joining_unstarted_thr
     assert dispatcher.lifecycle.publisher.held is False
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_close_runs_the_later_steps_after_the_experiment_reports_fail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -312,7 +315,7 @@ def test_dispatcher_close_runs_the_later_steps_after_the_experiment_reports_fail
     assert closed == ["coordination"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_close_skips_unstarted_background_thread(tmp_path: Path) -> None:
     dispatcher = make_dispatcher(tmp_path)
     assert dispatcher.lifecycle.publisher is not None
@@ -323,7 +326,7 @@ def test_dispatcher_close_skips_unstarted_background_thread(tmp_path: Path) -> N
     assert dispatcher.lifecycle.publisher.held is False
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_close_skips_unstarted_local_worker_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from threading import Event
 
@@ -339,7 +342,7 @@ def test_dispatcher_close_skips_unstarted_local_worker_thread(tmp_path: Path, mo
     assert dispatcher.lifecycle.publisher.held is False
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_scenario_serving_publishes_once_on_activate_and_set_served(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -405,7 +408,7 @@ class MarkReads:
         return self.has_mark(scenario)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_deletes_queue_answers_for_a_loaded_scenario_until_it_holds_an_item_or_the_mark_read_is_old(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -452,7 +455,7 @@ def test_the_deletes_queue_answers_for_a_loaded_scenario_until_it_holds_an_item_
         assert registry.was_deleted("math")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("step_seconds", [60.0, -1.0])
 def test_the_deletes_queue_does_not_answer_after_a_step_of_its_own_clock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step_seconds: float
@@ -471,7 +474,7 @@ def test_the_deletes_queue_does_not_answer_after_a_step_of_its_own_clock(
         assert reads.scenarios == ["math", "math"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_follower_drops_a_scenario_whose_mark_the_cached_answer_does_not_show_yet(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -486,7 +489,7 @@ def test_a_follower_drops_a_scenario_whose_mark_the_cached_answer_does_not_show_
         assert registry.drop_deleted("math") and registry.get_optional("math") is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("leave", [ScenarioRegistry.unload, ScenarioRegistry.remove])
 def test_the_artifact_store_answers_for_a_scenario_that_is_not_loaded_any_more(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leave: Callable[[ScenarioRegistry, str], Scenario | None]
@@ -505,22 +508,25 @@ def test_the_artifact_store_answers_for_a_scenario_that_is_not_loaded_any_more(
         assert reads.scenarios == ["math"]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("work_retention_seconds", [0.0, -1.0, float("nan")])
 def test_the_registry_refuses_a_work_retention_that_is_not_positive(
     idle_dispatcher: Dispatcher, work_retention_seconds: float
 ) -> None:
     registry = idle_dispatcher.lifecycle.registry
-    with pytest.raises(ValueError, match="work_retention_seconds is positive"):
-        ScenarioRegistry(
-            registry.factory,
-            lifecycle=registry.lifecycle,
-            queue=registry.queue,
-            work_retention_seconds=work_retention_seconds,
+
+    def with_retention(seconds):
+        return ScenarioRegistry(
+            registry.factory, lifecycle=registry.lifecycle, queue=registry.queue, work_retention_seconds=seconds
         )
 
+    for scale in (0.001, 1, 3600):
+        with pytest.raises(ValueError, match="work_retention_seconds is positive"):
+            with_retention(work_retention_seconds * scale)
+        assert 0 < with_retention(scale).queue_answer_seconds <= scale / 2
 
-@pytest.mark.unit
+
+@pytest.mark.integration
 @pytest.mark.parametrize("asleep_in", ["no read", "queue read", "mark read"])
 @pytest.mark.parametrize("work_retention_seconds", [10.0, 3600.0])
 def test_a_deleted_scenario_is_found_after_its_cleanup_item_left_the_queue(

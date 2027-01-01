@@ -54,8 +54,6 @@ from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.scenario.evaluations import EvaluationRecipeCall
 
-pytestmark = pytest.mark.integration
-
 ROUND = "/reef/scenarios/s/rounds/v1"
 AGENT = {"harness": {"name": "terminus-2"}}
 
@@ -176,6 +174,7 @@ class AnyTaskLab(JudgingLab):
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
 
+@pytest.mark.integration
 def test_a_script_reads_the_rewards_and_texts_of_its_evaluation_and_src_nothing_of_the_tests(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
         activated: list[str | None] = []
@@ -281,6 +280,7 @@ class TerminusLab(TaskLab):
         return ""
 
 
+@pytest.mark.integration
 def test_a_run_with_a_full_context_is_scored_only_when_the_script_asks_for_it(tmp_path: Path, monkeypatch) -> None:
     runtime = ArtifactRuntime()
     runtime.handler = handler = FullContextHandler()
@@ -310,6 +310,7 @@ def test_a_run_with_a_full_context_is_scored_only_when_the_script_asks_for_it(tm
     with_round(tmp_path, check, lab=TerminusLab(tmp_path / "logs"), runtime=runtime)
 
 
+@pytest.mark.integration
 def test_a_script_evaluates_the_served_model_with_the_options_of_the_agent(tmp_path: Path) -> None:
     # The runtime serves no artifact on request: the calls go to the model that the scenario serves.
     runtime, lab = ArtifactRuntime(any_artifact=False), AnyTaskLab(tmp_path / "trials")
@@ -407,6 +408,7 @@ class ConversingLab(ModelCallingLab):
 TOOLS = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
 
 
+@pytest.mark.integration
 def test_a_script_reads_the_newest_messages_of_the_agent_when_it_asks(tmp_path: Path, monkeypatch) -> None:
     ls = {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"command": "ls"}'}}
     first = [{"role": "user", "content": [{"type": "text", "text": "Fix the test."}]}]
@@ -468,9 +470,13 @@ def test_a_script_reads_the_newest_messages_of_the_agent_when_it_asks(tmp_path: 
     with_round(tmp_path, check, lab=lab)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_messages_of_an_answer_stay_within_their_limit() -> None:
     limit = recipe_evaluations.MAX_MESSAGE_TEXT_CHARACTERS
+    for size in (0, 1, limit - 1, limit, limit + 1, 2 * limit):
+        text = "x" * size + "end"
+        [message] = recipe_evaluations.newest_messages([{"role": "tool", "content": text}])
+        assert message["content"] == text[-limit:]
     # A character outside ASCII takes up to twelve characters of the answer.
     wide = [{"role": "tool", "content": "\U0001f600" * 20_000}] * 100
     newest = recipe_evaluations.newest_messages(wide)
@@ -490,12 +496,14 @@ def test_the_messages_of_an_answer_stay_within_their_limit() -> None:
     assert len(asked["reasoning_content"]) == 50_000
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_script_reads_no_part_of_a_key_that_the_cut_opens() -> None:
     # The last characters alone would start inside the key.
     key = "-----BEGIN PRIVATE " + "KEY-----\n" + "A1b/" * 16 + "\n-----END PRIVATE KEY-----"
     text = f"The key: {key} and " + "x" * 50
-    assert recipe_evaluations.shown_end(text, 100) == "The key: [redacted credential] and " + "x" * 50
+    redacted = "The key: [redacted credential] and " + "x" * 50
+    for length in range(1, len(text) + 1):
+        assert recipe_evaluations.shown_end(text, length) == redacted[-length:]
     arguments = {"[redacted credential] (2)": 0, key: {"text": key}, "sk-" + "a" * 20: 1}
     call = {"id": "c", "function": {"name": "write", "arguments": arguments}}
     [shown] = recipe_evaluations.newest_messages([{"role": "assistant", "content": key, "tool_calls": [call]}])
@@ -507,6 +515,7 @@ def test_a_script_reads_no_part_of_a_key_that_the_cut_opens() -> None:
     }
 
 
+@pytest.mark.integration
 def test_a_script_waits_with_its_key_until_the_active_version_serves(tmp_path: Path) -> None:
     runtime = LoadingRuntime()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
@@ -545,6 +554,7 @@ def test_a_script_waits_with_its_key_until_the_active_version_serves(tmp_path: P
         runtime.loads.set()
 
 
+@pytest.mark.integration
 def test_src_evaluates_only_benchmarks_whose_tasks_it_reaches(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
         mixed, tasks = await opened.tasks("mixed", "a")
@@ -593,6 +603,7 @@ def test_src_evaluates_only_benchmarks_whose_tasks_it_reaches(tmp_path: Path) ->
     with_round(tmp_path, check)
 
 
+@pytest.mark.integration
 def test_a_key_keeps_its_evaluation_and_a_read_outlives_the_rollouts(tmp_path: Path, monkeypatch) -> None:
     async def check(opened: Round) -> None:
         benchmark, tasks = await opened.tasks("made", "a", "b")
@@ -659,6 +670,7 @@ def test_a_key_keeps_its_evaluation_and_a_read_outlives_the_rollouts(tmp_path: P
     with_round(tmp_path, check)
 
 
+@pytest.mark.integration
 def test_the_next_round_waits_for_an_evaluation_and_a_stopped_run_leaves_it_running(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
         dispatcher = opened.dispatcher
@@ -702,6 +714,7 @@ def test_the_next_round_waits_for_an_evaluation_and_a_stopped_run_leaves_it_runn
     with_round(tmp_path, check)
 
 
+@pytest.mark.integration
 def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path, monkeypatch) -> None:
     async def check(opened: Round) -> None:
         benchmark, tasks = await opened.tasks("made", "a", "b")
@@ -719,6 +732,7 @@ def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path, monk
     with_round(tmp_path, check)
 
 
+@pytest.mark.integration
 def test_a_client_cannot_take_the_start_id_of_a_round(tmp_path: Path, monkeypatch) -> None:
     async def check(opened: Round) -> None:
         benchmark, tasks = await opened.tasks("made", "a")

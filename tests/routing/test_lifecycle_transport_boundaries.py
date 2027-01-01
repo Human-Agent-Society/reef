@@ -31,7 +31,7 @@ from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
 from reef.routing.lifecycle import LifecycleSettings
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 CHAT_PATH = "/v1/chat/completions"
 LARGE_PROMPT = "transport-large-response"
 CONTROL_HEADERS = {"Authorization": "Bearer control"}

@@ -177,11 +177,28 @@ def test_a_round_trains_the_train_tasks_of_a_benchmark_and_reads_their_rewards(t
     served(dispatcher, check, token=TOKEN)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_training_has_metrics_exactly_when_its_job_ended() -> None:
-    assert TrainingProgress("r", "failed", error="refused").document()["metrics"] is None
-    assert TrainingProgress("r", "finished", "job", metrics={}).document()["metrics"] == {}
-    with pytest.raises(ValueError, match="metrics"):
-        TrainingProgress("r", "finished", "job")
-    with pytest.raises(ValueError, match="metrics"):
-        TrainingProgress("r", "running", "job", metrics={})
+    from itertools import product
+
+    for state, job, error, metrics in product(
+        ("queued", "running", "finished", "failed"), (None, "job"), (None, "refused"), (None, {})
+    ):
+        ended = state in ("finished", "failed")
+        if (error is not None) != (state == "failed"):
+            with pytest.raises(ValueError, match="error"):
+                TrainingProgress("r", state, job, error=error, metrics=metrics)
+        elif (metrics is not None) != (ended and job is not None):
+            with pytest.raises(ValueError, match="metrics"):
+                TrainingProgress("r", state, job, error=error, metrics=metrics)
+        else:
+            progress = TrainingProgress("r", state, job, error=error, metrics=metrics)
+            assert progress.ended == ended
+            assert progress.document() == {
+                "request_id": "r",
+                "state": state,
+                "job_id": job,
+                "artifact_id": None,
+                "error": error,
+                "metrics": metrics,
+            }

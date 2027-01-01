@@ -15,7 +15,7 @@ from reef.core.recipe_rounds.round_task import RoundContext
 SCRIPT = Path(__file__).with_name("min_eval_score.py")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "candidates, score, activate",
     [(["old", "new"], 0.5, "new"), (["new"], 0.49, None), (["new"], None, None), ([], None, None)],

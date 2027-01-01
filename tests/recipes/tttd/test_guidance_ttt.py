@@ -484,7 +484,7 @@ def test_training_wait_fails_on_a_wrong_rollout_a_failed_job_and_a_training_erro
         progress.wait_for_step(after=after_first, expected_rollout_id=1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_position_asks_again_when_the_status_does_not_come_in_time() -> None:
     """Reef may hold the status back while an engine starts: only the progress's own timeout ends the wait."""
     with socket.create_server(("127.0.0.1", 0)) as silent:

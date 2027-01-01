@@ -113,7 +113,7 @@ def refusal_of(files: Mapping[str, str]) -> str:
     return ""
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_dockerfile_reads_as_in_the_recipe_directory_of_spade(spade: ModuleType) -> None:
     for name, dockerfile in DOCKERFILES.items():
         assert reading(admission, dockerfile) == reading(spade, dockerfile), name
@@ -126,7 +126,7 @@ def test_the_dockerfile_reads_as_in_the_recipe_directory_of_spade(spade: ModuleT
     assert seen == {"lines", "errors", "sources", "missing", "escape"}
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_random_dockerfile_is_a_task_or_a_refusal() -> None:
     refusals = [
         refusal_of({"Dockerfile": dockerfile, "a.conf": "x"}) for dockerfile in random_dockerfiles(5000, seed=2)
@@ -134,7 +134,7 @@ def test_a_random_dockerfile_is_a_task_or_a_refusal() -> None:
     assert 0 < refusals.count("") < len(refusals)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("name", "missing"),
     [
@@ -151,11 +151,12 @@ def test_a_random_dockerfile_is_a_task_or_a_refusal() -> None:
         ("a comment in a continued line", []),
     ],
 )
-def test_a_copy_is_refused_for_the_sources_that_docker_does_not_find(name: str, missing: list[str]) -> None:
-    assert admission.missing_copy_sources(DOCKERFILES[name], CONTEXT) == missing
+def test_a_copy_is_refused_for_the_sources_that_docker_does_not_find(name: str, missing: list[str], spade) -> None:
+    for reader in (admission, spade):
+        assert reader.missing_copy_sources(DOCKERFILES[name], CONTEXT) == missing
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("name", "refusal"),
     [
@@ -169,11 +170,13 @@ def test_a_copy_is_refused_for_the_sources_that_docker_does_not_find(name: str, 
     ],
 )
 def test_a_dockerfile_is_a_task_or_is_refused_with_the_reason(name: str, refusal: str) -> None:
-    found = refusal_of({"Dockerfile": DOCKERFILES[name], "a.conf": "x", "conf/b.txt": "x"})
-    assert refusal in found and bool(refusal) == bool(found)
+    files = {"Dockerfile": DOCKERFILES[name], "a.conf": "x", "conf/b.txt": "x"}
+    for context in (files, dict(reversed(files.items())), {**files, "docs/README": "notes"}):
+        found = refusal_of(context)
+        assert refusal in found and bool(refusal) == bool(found)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "files",
     [
@@ -191,7 +194,7 @@ def test_the_reading_of_a_long_dockerfile_takes_little_time(files: dict[str, str
     assert time.process_time() - began < 20
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("section", "path"),
     [
@@ -203,18 +206,22 @@ def test_the_reading_of_a_long_dockerfile_takes_little_time(files: dict[str, str
 )
 def test_a_compose_file_is_refused(section: str, path: str) -> None:
     document = {**DOCUMENT, "environment": dict(DOCUMENT["environment"]), "tests": dict(DOCUMENT["tests"])}
-    document[section][path] = "services:\n  main:\n    platform: linux/amd64\n"
-    with pytest.raises(admission.AdmissionError, match=r"must not hold a docker-compose\.yaml"):
-        admission.task_files(document)
+    for case in (path, path.lower(), path.upper(), path.swapcase()):
+        for content in ("", "services:\n  main:\n    platform: linux/amd64\n"):
+            document[section][case] = content
+            with pytest.raises(admission.AdmissionError, match=r"must not hold a docker-compose\.yaml"):
+                admission.task_files(document)
+            del document[section][case]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_compose_file_below_a_directory_is_kept() -> None:
     # Only the file Harbor gives to Docker Compose, directly under environment/ or tests/, is refused.
-    assert refusal_of({"Dockerfile": TMUX, "conf/docker-compose.yaml": "services: {}\n"}) == ""
+    for prefix in ("conf", "a/b", "nested/environment"):
+        assert refusal_of({"Dockerfile": TMUX, f"{prefix}/docker-compose.yaml": "services: {}\n"}) == ""
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_readers_have_the_same_limits(spade: ModuleType) -> None:
     for name in ("MAX_WILDCARD_SOURCES", "MAX_WILDCARD_CHARS", "COPY_FLAGS", "ESCAPE_DIRECTIVE", "HEREDOC_PATTERN"):
         assert getattr(admission, name) == getattr(spade, name), name

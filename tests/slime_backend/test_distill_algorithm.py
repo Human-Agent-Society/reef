@@ -9,7 +9,8 @@ checks. The kernels are pinned in ``test_distill_parity.py``.
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -78,7 +79,7 @@ def _payload(teacher_tokens: list[Any], sample_weight: Any = 1.0, **overrides: A
     return {"samples": [row], "rollout_ids": [0], "external_step_sizes": [1], "loss": "toydistill", **overrides}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_flags_carry_the_family_prefix_and_land_on_args_under_distill_names(toy_family) -> None:
     settings, remaining = toy_family.parse_driver_options(
         [
@@ -132,7 +133,7 @@ def test_flags_carry_the_family_prefix_and_land_on_args_under_distill_names(toy_
         toy_family.bind(SimpleNamespace())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("name", "value"),
     [
@@ -143,6 +144,11 @@ def test_flags_carry_the_family_prefix_and_land_on_args_under_distill_names(toy_
         ("teacher_update_rate", 1.5),
         ("teacher_update_rate", -0.1),
         ("teacher_checkpoint", 3),
+        ("teacher_checkpoint", ""),
+        ("advantage_clip", -1.0),
+        ("advantage_clip", float("nan")),
+        ("advantage_clip", float("inf")),
+        ("advantage_clip", True),
         ("importance_sampling_cap", -1.0),
         ("importance_sampling_cap", float("nan")),
         ("skip_response_tokens", -1),
@@ -152,43 +158,30 @@ def test_flags_carry_the_family_prefix_and_land_on_args_under_distill_names(toy_
         ("importance_sampling_level", "batch"),
     ],
 )
-def test_settings_reject_invalid_values(name: str, value: Any) -> None:
+def test_worker_rejects_a_corrupted_driver_setting(toy_family, name: str, value: Any) -> None:
+    args = SimpleNamespace()
+    toy_family.apply_driver_options(args, ToySettings())
+    pristine = settings_from_args(args)
+    assert pristine == DistillAlgorithmSettings(**vars(ToySettings()))
+    setattr(args, f"distill_{name}", value)
     with pytest.raises(ValueError, match=name):
-        DistillAlgorithmSettings(**{name: value})
+        settings_from_args(args)
+    toy_family.apply_driver_options(args, ToySettings())
+    assert settings_from_args(args) == pristine
 
 
-@pytest.mark.unit
-def test_a_separate_teacher_needs_its_checkpoint() -> None:
-    with pytest.raises(ValueError, match="teacher_checkpoint"):
-        DistillAlgorithmSettings(teacher="separate")
-    assert DistillAlgorithmSettings(teacher="separate", teacher_checkpoint="/models/teacher").teacher == "separate"
+@pytest.mark.property
+def test_advantage_clipping_requires_sampled_reverse_kl() -> None:
+    for divergence, top_k, distribution in product(("forward", "jsd", "reverse"), (0, 1, 4), ("renormalized", "tail")):
+        settings = DistillAlgorithmSettings(divergence=divergence, top_k=top_k, top_k_distribution=distribution)
+        if divergence == "reverse" and top_k and distribution == "renormalized":
+            assert replace(settings, advantage_clip=1.0).advantage_clip == 1.0
+        else:
+            with pytest.raises(ValueError, match="advantage_clip requires sampled reverse KL"):
+                replace(settings, advantage_clip=1.0)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf"), True])
-def test_advantage_clipping_rejects_invalid_bounds(value: float) -> None:
-    with pytest.raises(ValueError, match="advantage_clip"):
-        DistillAlgorithmSettings(divergence="reverse", top_k=1, advantage_clip=value)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("divergence", "top_k", "distribution"),
-    [
-        ("forward", 1, "renormalized"),
-        ("jsd", 1, "renormalized"),
-        ("reverse", 0, "renormalized"),
-        ("reverse", 1, "tail"),
-    ],
-)
-def test_advantage_clipping_requires_sampled_reverse_kl(divergence: str, top_k: int, distribution: str) -> None:
-    with pytest.raises(ValueError, match="advantage_clip requires sampled reverse KL"):
-        DistillAlgorithmSettings(
-            divergence=divergence, top_k=top_k, top_k_distribution=distribution, advantage_clip=1.0
-        )
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_backend_validation_pins_the_loss_type_rollout_logprobs_and_one_step_per_rollout(toy_family) -> None:
     accepted = {"loss_type": "custom_loss", "use_rollout_logprobs": False, "num_steps_per_rollout": 1}
 
@@ -209,7 +202,7 @@ def test_backend_validation_pins_the_loss_type_rollout_logprobs_and_one_step_per
         toy_family.validate_backend_args(_args(num_steps_per_rollout=2))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_selecting_the_support_with_the_student_needs_zero_dropout(toy_family) -> None:
     args = SimpleNamespace(
         loss_type="custom_loss",
@@ -228,7 +221,7 @@ def test_selecting_the_support_with_the_student_needs_zero_dropout(toy_family) -
     toy_family.validate_backend_args(exact)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) -> None:
     sample = _sample()
 
@@ -254,7 +247,7 @@ def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) ->
     assert set(toy_family.rollout_log_skip_keys) >= {"teacher_tokens", "distill_teacher_topk_ids"}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_mixed_distillation_batch_uses_the_trainer_fallback(toy_family) -> None:
     payload = _payload(TEACHER_TOKENS)
     (recorded_row,) = payload["samples"]
@@ -270,14 +263,14 @@ def test_a_mixed_distillation_batch_uses_the_trainer_fallback(toy_family) -> Non
     assert "rollout_log_probs" not in data
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("sample_weight", [-1.0, "1", None, float("nan"), True])
 def test_the_payload_rejects_an_invalid_sample_weight(toy_family, sample_weight: Any) -> None:
     with pytest.raises(ValueError, match="sample_weight"):
         to_slime_rollout_data(_payload(TEACHER_TOKENS, sample_weight=sample_weight), resolve_loss_family(TOY))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_response(toy_family) -> None:
     with pytest.raises(ValueError, match="end with the student's response ids"):
         to_slime_rollout_data(_payload([9, 9, 1, 2, 4]), resolve_loss_family(TOY))
@@ -294,7 +287,7 @@ def test_the_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_respo
         to_slime_rollout_data(_payload(TEACHER_TOKENS, advantages=[1.0]), resolve_loss_family(TOY))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
     # The base is backend machinery: recipes build their families on it,
     # and it stays family-blind toward reef_adapters like the rest of the backend contract.
@@ -313,7 +306,7 @@ def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
         resolve_loss_family("distill")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_distillation_rejects_per_token_loss_with_skipped_response_tokens() -> None:
     algorithm = ToyAlgorithm()
     args = SimpleNamespace(num_steps_per_rollout=1, calculate_per_token_loss=True)

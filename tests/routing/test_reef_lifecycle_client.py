@@ -8,7 +8,9 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler
+from itertools import product
 from pathlib import Path
 from socketserver import ThreadingUnixStreamServer
 from types import SimpleNamespace
@@ -25,8 +27,6 @@ from reef.routing.managed.reef_lifecycle_client import (
     UnixHTTPConnection,
     lifecycle_status,
 )
-
-pytestmark = pytest.mark.unit
 
 
 def status_json(revision: int = -1, **changes: object) -> dict[str, object]:
@@ -172,6 +172,7 @@ def client_for(path: Path, *, timeout_seconds: float = 0.2, open_timeout_seconds
     return RecordingClient(path, timeout_seconds=timeout_seconds, open_timeout_seconds=open_timeout_seconds)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("action", [None, "close"])
 def test_a_reply_that_times_out_is_requested_again_with_the_same_bytes_and_applied_once(action: str | None) -> None:
     child = SlowChild([5.0])
@@ -186,6 +187,7 @@ def test_a_reply_that_times_out_is_requested_again_with_the_same_bytes_and_appli
     assert child.applied == ([] if action is None else [1])
 
 
+@pytest.mark.integration
 def test_persistent_timeouts_end_after_three_attempts_of_the_ordinary_allowance() -> None:
     child = SlowChild([1.0, 1.0, 1.0])
     with serving(child) as path:
@@ -201,6 +203,7 @@ def test_persistent_timeouts_end_after_three_attempts_of_the_ordinary_allowance(
     assert elapsed >= 0.6
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("reply", "failure", "retryable"),
     [({"reply": False}, "request failed", True), ({"reply_body": b"not json"}, "not a lifecycle status", False)],
@@ -217,6 +220,7 @@ def test_only_a_timeout_is_requested_again(reply: dict[str, bool | bytes], failu
     assert len(child.bodies) == 1
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "reply",
     [
@@ -238,6 +242,7 @@ def test_a_reply_that_is_not_a_lifecycle_status_is_refused_once_and_not_retryabl
     assert len(child.bodies) == 1
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("protocol", ["HTTP/1.0", "HTTP/1.1"])
 def test_each_attempt_whose_body_times_out_closes_its_reply_and_the_retries_end_at_the_callers_deadline(
     protocol: str,
@@ -260,6 +265,7 @@ def test_each_attempt_whose_body_times_out_closes_its_reply_and_the_retries_end_
     assert max(client.attempt_ends) <= deadline <= ended
 
 
+@pytest.mark.integration
 def test_each_blocking_step_gets_only_the_time_left_before_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     now = 100.0
     monkeypatch.setattr(client_module, "time", SimpleNamespace(monotonic=lambda: now))
@@ -277,6 +283,7 @@ def test_each_blocking_step_gets_only_the_time_left_before_the_deadline(monkeypa
                 connection.limit_next_step()
 
 
+@pytest.mark.integration
 def test_a_callers_deadline_ends_the_attempts_and_is_the_opens_deadline() -> None:
     child = SlowChild([1.0, 1.0, 1.0])
     with serving(child) as path:
@@ -295,12 +302,14 @@ def test_a_callers_deadline_ends_the_attempts_and_is_the_opens_deadline() -> Non
     assert json.loads(body)["open_deadline_monotonic"] == deadline
 
 
+@pytest.mark.integration
 def test_a_reply_within_the_callers_deadline_is_accepted() -> None:
     child = SlowChild([0.05])
     with serving(child) as path:
         assert client_for(path).request("close", deadline=time.monotonic() + 1).control_revision == 1
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("action", ["open", "abort_policy"])
 def test_an_open_carries_the_end_of_its_first_attempt_and_every_retry_reuses_it(action: str) -> None:
     child = SlowChild([5.0])
@@ -317,6 +326,7 @@ def test_an_open_carries_the_end_of_its_first_attempt_and_every_retry_reuses_it(
     assert child.applied == [1]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(("status", "retryable"), [(200, None), (302, False), (409, True), (503, True)])
 def test_control_uses_its_socket_ignores_proxies_and_never_follows_redirects(
     monkeypatch: pytest.MonkeyPatch, status: int, retryable: bool | None
@@ -367,6 +377,7 @@ def test_control_uses_its_socket_ignores_proxies_and_never_follows_redirects(
             worker.join()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("late_step", ["on_time", "exchange", "decode"])
 def test_a_candidate_check_confirmed_after_its_deadline_rejects_the_update(
     monkeypatch: pytest.MonkeyPatch, late_step: str
@@ -405,6 +416,7 @@ def test_a_candidate_check_confirmed_after_its_deadline_rejects_the_update(
     assert "control_revision" not in json.loads(child.bodies[0])
 
 
+@pytest.mark.integration
 def test_a_missing_socket_is_a_retryable_control_failure(tmp_path: Path) -> None:
     client = ReefLifecycleClient(tmp_path / "absent.sock", "test", "generation", "private-test-token")
     with pytest.raises(RoutingControlError, match="request failed") as error:
@@ -412,6 +424,7 @@ def test_a_missing_socket_is_a_retryable_control_failure(tmp_path: Path) -> None
     assert error.value.retryable
 
 
+@pytest.mark.integration
 def test_the_client_never_connects_over_tcp(tmp_path: Path) -> None:
     """A socket path that names a TCP listener's address is never dialed as TCP."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -429,13 +442,16 @@ def test_the_client_never_connects_over_tcp(tmp_path: Path) -> None:
         listener.close()
 
 
+@pytest.mark.property
 @pytest.mark.parametrize("body", [b"invalid", b"\xff", b"[]", b"null"])
 def test_invalid_control_json_is_a_typed_error(body: bytes) -> None:
-    with pytest.raises(RoutingControlError) as error:
-        lifecycle_status(body)
-    assert error.value.retryable is False
+    for left, right in product((b"", b" ", b"\n", b"\t", b"\r"), repeat=2):
+        with pytest.raises(RoutingControlError) as error:
+            lifecycle_status(left + body + right)
+        assert error.value.retryable is False
 
 
+@pytest.mark.property
 @pytest.mark.parametrize(
     "changes",
     [
@@ -455,51 +471,91 @@ def test_invalid_control_json_is_a_typed_error(body: bytes) -> None:
     ],
 )
 def test_a_lifecycle_status_refuses_values_outside_its_domains(changes: dict[str, object]) -> None:
-    with pytest.raises(ValueError):
-        LifecycleStatus.from_json(status_json(**changes))
+    assert_invalid_status(status_json(**changes))
 
 
-def test_a_lifecycle_status_keeps_the_initial_and_published_values_of_a_child() -> None:
-    initial = LifecycleStatus.from_json(status_json(snapshot_version=""))
-    assert (initial.control_revision, initial.snapshot_version, initial.router_config_hash) == (-1, "", "")
-    assert initial.idle
-    published = LifecycleStatus.from_json(
-        status_json(4, router_config_hash="a" * 64, accepting=True, pending_writes=2, drain_pending_writes=1)
-    )
-    assert published.accepting and not published.idle
-    assert LifecycleStatus.from_json(json.loads(json.dumps(published.to_json()))) == published
-
-
-def test_a_missing_selection_count_is_not_an_empty_selection_set() -> None:
-    body = status_json(2, active_requests=1, policy_closed=True, pending_selections=1)
-    body.pop("pending_selections")
+def assert_invalid_status(body: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         LifecycleStatus.from_json(body)
+    with pytest.raises(RoutingControlError) as error:
+        lifecycle_status(json.dumps(body).encode())
+    assert error.value.retryable is False
 
 
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: ReefLifecycleClient(Path("control.sock"), "", "generation", "token"),
-        lambda: ReefLifecycleClient(Path("control.sock"), "test", "generation", "token", revision=-1),
-        lambda: ReefLifecycleClient(Path("control.sock"), "test", "generation", "token", timeout_seconds=math.nan),
-        lambda: ReefLifecycleClient(Path("control.sock"), "test", "generation", "token", open_timeout_seconds=0),
-        lambda: RoutingControlError("no status", status_code=42),
-        lambda: RoutingControlError("no flag", retryable="yes"),
-        lambda: UnixHTTPConnection(Path("control.sock"), math.inf),
-    ],
-)
-def test_control_values_refuse_what_their_definitions_exclude(make: Callable[[], object]) -> None:
+@pytest.mark.property
+def test_published_status_counts_round_trip_and_determine_idle() -> None:
+    for active, selecting, pending, draining in product(range(3), repeat=4):
+        body = status_json(
+            4,
+            router_config_hash="a" * 64,
+            accepting=True,
+            active_requests=active,
+            pending_selections=selecting,
+            pending_writes=pending,
+            drain_pending_writes=draining,
+        )
+        if selecting > active or draining > pending:
+            assert_invalid_status(body)
+            continue
+        status = lifecycle_status(json.dumps(body).encode())
+        assert status.to_json() == body
+        assert status.idle == (active == draining == 0)
+
+
+@pytest.mark.property
+def test_no_lifecycle_status_field_can_be_omitted() -> None:
+    status = status_json(2, active_requests=1, policy_closed=True, pending_selections=1)
+    assert lifecycle_status(json.dumps(status).encode()).to_json() == status
+    for name in status:
+        assert_invalid_status({k: v for k, v in status.items() if k != name})
+
+
+@pytest.mark.property
+def test_control_deadlines_and_identifiers_reject_malformed_fields() -> None:
+    client = ReefLifecycleClient(Path("control.sock"), "test", "generation", "token")
+    for field_name in ("generation", "token", "deployment_id"):
+        with pytest.raises(ValueError):
+            replace(client, **{field_name: ""})
+    for invalid in (-1, True, 1.5):
+        with pytest.raises(ValueError):
+            replace(client, revision=invalid)
+    for seconds in (math.inf, -math.inf, math.nan, 0, -1):
+        for field_name in ("timeout_seconds", "open_timeout_seconds"):
+            with pytest.raises(ValueError):
+                replace(client, **{field_name: seconds})
+        if not math.isfinite(seconds):
+            with pytest.raises(ValueError):
+                UnixHTTPConnection(client.socket_path, seconds)
+
+
+@pytest.mark.property
+@pytest.mark.parametrize("retryable", [False, True])
+def test_control_error_accepts_exactly_http_status_codes(retryable: bool) -> None:
+    for status in range(700):
+        if status // 100 in (1, 2, 3, 4, 5):
+            error = RoutingControlError("failed", status_code=status, retryable=retryable)
+            assert error.status_code == status and error.retryable is retryable
+        else:
+            with pytest.raises(ValueError):
+                RoutingControlError("failed", status_code=status, retryable=retryable)
     with pytest.raises(ValueError):
-        make()
+        RoutingControlError("failed", retryable="yes")
 
 
-def test_a_deadline_that_already_passed_is_a_timeout_not_an_invalid_connection(tmp_path: Path) -> None:
-    connection = UnixHTTPConnection(tmp_path / "control.sock", time.monotonic() - 1)
-    with pytest.raises(TimeoutError):
-        connection.connect()
+@pytest.mark.property
+def test_a_deadline_that_already_passed_is_a_timeout_not_an_invalid_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client_module, "time", SimpleNamespace(monotonic=lambda: now))
+    for now in (0.0, 1.0, 1_000_000.0):
+        for deadline in (now - 1, math.nextafter(now, -math.inf), now):
+            connection = UnixHTTPConnection(tmp_path / "control.sock", deadline)
+            with pytest.raises(TimeoutError, match="deadline passed"):
+                connection.connect()
+            assert connection.connected_socket is None
 
 
+@pytest.mark.integration
 def test_lifecycle_client_reuses_keep_alive_reconnects_once_on_stale_get_and_closes() -> None:
     connections_opened = 0
     requests_served = 0

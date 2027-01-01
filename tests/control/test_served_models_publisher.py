@@ -128,7 +128,7 @@ def fail_current_request(store: Coordination, *, now: float) -> str:
     return item.id
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_control_queues_the_selected_artifact_without_publishing_a_ready_route() -> None:
     runtime = Runtime()
     store = coordination()
@@ -163,7 +163,7 @@ def test_control_queues_the_selected_artifact_without_publishing_a_ready_route()
     assert runtime.stopped == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_control_queues_beside_artifacts_as_references_and_withdraws_the_current_request() -> None:
     runtime = Runtime()
     registry = Registry(runtime)
@@ -188,7 +188,7 @@ def test_control_queues_beside_artifacts_as_references_and_withdraws_the_current
     assert store.work_queue.read(request.queue, request.id).state == "failed"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_standby_takes_over_when_the_lease_expires_and_the_old_instance_stops_its_work() -> None:
     store = coordination()
     registry = Registry(Runtime())
@@ -211,7 +211,7 @@ def test_a_standby_takes_over_when_the_lease_expires_and_the_old_instance_stops_
     assert (first.lost, second.lost) == (1, 0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_stopped_instance_releases_the_lease_so_the_next_one_starts_at_once() -> None:
     store = coordination()
     active = ServedModelsPublisher(
@@ -224,7 +224,7 @@ def test_a_stopped_instance_releases_the_lease_so_the_next_one_starts_at_once() 
     assert (state.instance_id, state.number) == ("control-2", 2)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_expired_owner_cannot_renew_a_loaded_trainer_into_a_new_epoch() -> None:
     store = coordination()
     instance = Instance()
@@ -238,7 +238,7 @@ def test_an_expired_owner_cannot_renew_a_loaded_trainer_into_a_new_epoch() -> No
     assert store.control_lease.acquire("next", now=131.0).number == first_number + 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_control_leaves_scheduled_engine_stops_to_inference() -> None:
     runtime = Runtime()
     store = coordination()
@@ -258,7 +258,7 @@ def test_control_leaves_scheduled_engine_stops_to_inference() -> None:
     assert store.served_models.due_stops(131.0) == (ScheduledStop(old, 110.0),)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_hour() -> None:
     runtime = Runtime()
     store = coordination(lease_seconds=4000)
@@ -303,7 +303,7 @@ class ManyRegistry(Registry):
         return self.scenarios.get(scenario)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_round_of_idle_scenarios_reads_the_store_as_often_for_many_as_for_one() -> None:
     counts = []
     for count in (1, 12):
@@ -330,7 +330,7 @@ def test_a_round_of_idle_scenarios_reads_the_store_as_often_for_many_as_for_one(
     assert counts[0] == counts[1]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_round_whose_read_of_all_requests_fails_publishes_each_scenario_alone(monkeypatch) -> None:
     runtime, store = Runtime(), coordination()
     publisher = ServedModelsPublisher(
@@ -352,7 +352,7 @@ def test_a_round_whose_read_of_all_requests_fails_publishes_each_scenario_alone(
     assert [None if each is None else each.payload["artifact_id"] for each in requests] == ["artifact-2"] * 3
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("list_size", [5, 500])
 def test_a_store_gives_the_current_request_of_each_scenario_that_has_one(monkeypatch, list_size: int) -> None:
     # With a list size of 5, each statement looks up one scenario.
@@ -370,7 +370,7 @@ def test_a_store_gives_the_current_request_of_each_scenario_that_has_one(monkeyp
     assert store.serving_requests.current_requests([]) == {}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_that_does_not_read_leaves_only_its_scenario_out(monkeypatch) -> None:
     store = coordination(lease_seconds=4000)
     publisher = ServedModelsPublisher(
@@ -389,7 +389,7 @@ def test_a_request_that_does_not_read_leaves_only_its_scenario_out(monkeypatch) 
     assert sorted(store.serving_requests.current_requests(["s0", "s1", "s2"])) == ["s0", "s2"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     store = coordination(lease_seconds=4000)
     registry = Registry(Runtime())
@@ -412,7 +412,7 @@ def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     assert store.serving_requests.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> None:
     class UnloadingRegistry(Registry):
         def __init__(self, runtime: Runtime) -> None:
@@ -442,7 +442,7 @@ def renewed_after(store: Coordination, expires_at: float):
     return lambda: store.control_lease.current().expires_at > expires_at
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_start_again() -> None:
     # The publisher renews once in each third of the lease; a slow machine still renews within the other two.
     store = coordination(lease_seconds=3.0)
@@ -504,7 +504,7 @@ def held() -> Iterator[HeldRegistry]:
     registry.release.set()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_scenario_whose_store_read_waits_does_not_stop_the_renewal_of_the_lease(held: HeldRegistry) -> None:
     store = coordination()
     instance = Instance()
@@ -534,7 +534,7 @@ def test_a_scenario_whose_store_read_waits_does_not_stop_the_renewal_of_the_leas
     assert instance.lost == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_scenario_whose_store_read_waits_holds_up_no_publish_or_withdrawal_of_another(held: HeldRegistry) -> None:
     store = coordination()
     publisher = ServedModelsPublisher(held, store, Instance(), instance_id="control-1", stop_delay_seconds=60)
@@ -557,7 +557,7 @@ def test_a_scenario_whose_store_read_waits_holds_up_no_publish_or_withdrawal_of_
     assert store.serving_requests.current_request("math").payload == {}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_publish_that_outlives_the_lease_writes_nothing(held: HeldRegistry) -> None:
     store = coordination()
     instance = Instance()
@@ -578,7 +578,7 @@ def test_a_publish_that_outlives_the_lease_writes_nothing(held: HeldRegistry) ->
     assert not publisher.run_once(now=132.0) and instance.lost == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_failed_renewal_thread_start_releases_control_immediately(monkeypatch):
     store = coordination()
     publisher = ServedModelsPublisher(
@@ -599,7 +599,7 @@ def test_failed_renewal_thread_start_releases_control_immediately(monkeypatch):
         store.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_publisher_renews_its_lease_once_in_each_third_of_the_lease(monkeypatch) -> None:
     store = coordination(lease_seconds=30.0)
     publisher = ServedModelsPublisher(
@@ -667,7 +667,7 @@ def test_publish_under_registry_lock_matches_lock_order_without_deadlock() -> No
     assert store.serving_requests.current_request("math") is not None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_steady_state_round_skips_serving_writes(monkeypatch: pytest.MonkeyPatch) -> None:
     runtime = Runtime()
     store = coordination(lease_seconds=300.0)

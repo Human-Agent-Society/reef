@@ -118,7 +118,7 @@ def make_group():
         group.release()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_custom_executor_starts_the_workers_once_and_reads_their_parallel_layout(make_group) -> None:
     group = make_group()
 
@@ -144,7 +144,7 @@ def test_custom_executor_starts_the_workers_once_and_reads_their_parallel_layout
     assert len(group.args.launches) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_async_train_preserves_rank_critic_values_and_dispatches_all_before_waiting(make_group) -> None:
     group = make_group(train_barrier=Barrier(2))
     group.create()
@@ -163,7 +163,7 @@ def test_async_train_preserves_rank_critic_values_and_dispatches_all_before_wait
         assert worker.train_calls[0][2] is critic_values[rank]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_invalid_critic_rank_count_is_rejected_before_any_worker_is_called(make_group) -> None:
     group = make_group()
     group.create()
@@ -177,7 +177,7 @@ def test_invalid_critic_rank_count_is_rejected_before_any_worker_is_called(make_
     assert all(worker.train_calls[0][2] is broadcast for worker in group.executor.workers)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_save_leaves_the_checkpoint_load_arguments_as_they_are(make_group) -> None:
     group = make_group(fail_save_rank=1)
     group.create()
@@ -202,7 +202,7 @@ def test_a_save_leaves_the_checkpoint_load_arguments_as_they_are(make_group) -> 
     assert all(worker.save_calls == [(6, True)] for worker in group.executor.workers)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("overrides", [{"fail_init_rank": 1}, {"start_ids": [4, 5]}])
 def test_failed_or_inconsistent_initialization_releases_the_entire_group(make_group, overrides) -> None:
     group = make_group(**overrides)
@@ -215,7 +215,7 @@ def test_failed_or_inconsistent_initialization_releases_the_entire_group(make_gr
         _ = group.executor
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", ["critic_config", "critic_init"])
 def test_create_train_groups_releases_actor_when_critic_setup_fails(
     make_group,

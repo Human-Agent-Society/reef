@@ -25,7 +25,7 @@ from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import TrainingCommit
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_one_trainer_spec_is_bound_to_the_component_it_trains_or_to_the_records() -> None:
     spec = TrainerSpec()
 
@@ -57,27 +57,19 @@ def finish(trainer: Trainer) -> None:
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("prepared_state", "prepared_job_id"),
-    [({"steps": 2}, "job-1"), ({"steps": 1}, "job-2"), ({"steps": 1}, None)],
-)
-def test_prepared_snapshot_must_match_its_training_result(
-    prepared_state: dict[str, int], prepared_job_id: str | None
-) -> None:
+@pytest.mark.property
+def test_pending_result_requires_matching_snapshot_state_and_job() -> None:
     result = TrainingCommit({"steps": 1}, training_job_id="job-1")
-    prepared = PreparedCommit(prepared_state, 0, 0, training_job_id=prepared_job_id)
-    with pytest.raises(ValueError, match=r"prepared.*match.*result"):
-        PendingTrainingResult(result, prepared_commit=prepared)
-
-
-@pytest.mark.unit
-def test_prepared_training_result_requires_a_state_mapping() -> None:
+    for steps in (0, 1, 2):
+        for job_id in (None, "job-1", "job-2"):
+            prepared = PreparedCommit({"steps": steps}, 0, 0, training_job_id=job_id)
+            if steps == 1 and job_id == "job-1":
+                PendingTrainingResult(result, prepared_commit=prepared)
+            else:
+                with pytest.raises(ValueError, match=r"prepared.*match.*result"):
+                    PendingTrainingResult(result, prepared_commit=prepared)
     with pytest.raises(TypeError, match=r"state.*mapping"):
-        PendingTrainingResult(
-            TrainingCommit(None),
-            prepared_commit=PreparedCommit({}, 0, 0),
-        )
+        PendingTrainingResult(TrainingCommit(None), prepared_commit=PreparedCommit({}, 0, 0))
 
 
 class _RefusingRoots(RecordingComponent):
@@ -87,7 +79,7 @@ class _RefusingRoots(RecordingComponent):
         raise ValueError("the root holds other weights")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_new_trainer_starts_from_its_root_and_a_refused_root_refuses_the_trainer() -> None:
     """A trainer without committed state starts at the component's start of its scenario's root; it needs the root,
     and a root that the component cannot start from is a ``TrainingStartRefusedError`` that names the root."""
@@ -110,7 +102,7 @@ def test_a_new_trainer_starts_from_its_root_and_a_refused_root_refuses_the_train
     assert restored.state == committed
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_restored_trainer_trains_the_next_request_from_its_committed_state() -> None:
     """The committed state is all that a new trainer needs: it reads no root, and it counts on from the finished
     jobs."""
@@ -162,7 +154,7 @@ def test_a_trainer_that_trains_needs_the_samples_and_a_lone_job_loop_gets_them_i
     idle.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_data_store(tmp_path) -> None:
     _session, samples = open_sample_store(tmp_path / "records", "math")
     job_store = SQLiteDataStore(
@@ -201,7 +193,7 @@ def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_dat
         job_store.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_batched_task_request_copies_task_files_to_a_separate_job_store(tmp_path) -> None:
     _session, samples = open_sample_store(tmp_path / "records", "math")
     job_tasks = LocalTaskFileStore(tmp_path / "job-tasks")

@@ -24,10 +24,11 @@ from reef.train.component import (
     TrainingComponentFactory,
     training_backend_facts,
 )
+from reef.train.local_jobs import CHECKPOINTS_FILE, saved_checkpoints, submitted_job
 from reef.train.slime_backend.preparation import PreparedJob
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("changes", "error", "message"),
     [
@@ -44,9 +45,24 @@ def test_a_training_job_checks_its_values_at_construction(changes, error, messag
     job = TrainingJob("job", "tinker", "/base", job_data_ref(JobData("b")), scenario="s")
     with pytest.raises(error, match=message):
         replace(job, **changes)
+    # Restart reconstructs the data reference from its own representation.
+    data = {
+        **job.data.to_dict(),
+        "path": str(job.data.path),
+        "task_paths": [str(path) for path in job.data.task_paths],
+    }
+    submitted = {"data": data, "scenario": job.scenario, "start": job.start, "parameters": {}}
+    if "data" in changes:
+        restored = submitted_job(job.job_id, job.backend, submitted)
+        assert restored.data.to_dict() == job.data.to_dict()
+    else:
+        with pytest.raises(error, match=message):
+            submitted_job(
+                changes.get("job_id", job.job_id), changes.get("backend", job.backend), {**submitted, **changes}
+            )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_job_status_requires_an_error_exactly_for_failures_and_strictly_increasing_steps():
     for state in ("running", "finished", "failed"):
         error = "boom" if state == "failed" else None
@@ -61,7 +77,7 @@ def test_job_status_requires_an_error_exactly_for_failures_and_strictly_increasi
                     JobStatus("job", state, checkpoints, error=error)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("values", "message"),
     [
@@ -72,11 +88,12 @@ def test_job_status_requires_an_error_exactly_for_failures_and_strictly_increasi
     ],
 )
 def test_invalid_job_status_values_are_refused(values, message):
-    with pytest.raises(ValueError, match=message):
-        JobStatus(**{"job_id": "job", **values})
+    for checkpoints in ((), (SavedCheckpoint(0, "/a", "/a"),)):
+        with pytest.raises(ValueError, match=message):
+            JobStatus(**{"job_id": "job", "checkpoints": checkpoints, **values})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
@@ -89,12 +106,20 @@ def test_invalid_job_status_values_are_refused(values, message):
         ({"metrics": {"loss": float("inf")}}, "Out of range float"),
     ],
 )
-def test_invalid_saved_checkpoints_are_refused(changes, message):
+def test_invalid_saved_checkpoints_are_refused(tmp_path, changes, message):
     with pytest.raises(ValueError, match=message):
         replace(SavedCheckpoint(0, "/a", "/a"), **changes)
+    # Local checkpoints store a path. Only the queue knows the published content name.
+    entry = {"step": 0, "path": "/a", "artifact_path": "/a", "metrics": {}, **changes}
+    (tmp_path / CHECKPOINTS_FILE).write_text(json.dumps({"checkpoints": [entry]}), encoding="utf-8")
+    if "content" in changes:
+        assert saved_checkpoints(tmp_path) == (SavedCheckpoint(0, "/a", "/a"),)
+    else:
+        with pytest.raises(ValueError, match=message):
+            saved_checkpoints(tmp_path)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("values", "error", "message"),
     [
@@ -105,13 +130,18 @@ def test_invalid_saved_checkpoints_are_refused(changes, message):
     ],
 )
 def test_a_prepared_training_step_is_a_train_step_with_a_payload_or_a_skip(values, error, message):
+    for action, payload in product(("train", "skip"), (None, {"rows": []})):
+        if (action == "train") == (payload is not None):
+            assert PreparedJob(action, {}, {}, payload).action == action
+        else:
+            with pytest.raises(ValueError, match="only a train job"):
+                PreparedJob(action, {}, {}, payload)
     train = PreparedJob("train", {}, {}, {"rows": []})
-    PreparedJob("skip", {}, {})
     with pytest.raises(error, match=message):
         replace(train, **values)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("values", "message"),
     [
@@ -129,9 +159,14 @@ def test_a_prepared_training_step_is_a_train_step_with_a_payload_or_a_skip(value
 def test_an_artifact_format_sets_the_adapter_rank_and_modules_exactly_for_adapters(values, message):
     with pytest.raises(ValueError, match=message):
         ArtifactFormat(*values)
+    # The wire representation explicitly uses a list, even though the constructor takes a tuple.
+    if len(values) < 3 or not isinstance(values[2], list):
+        encoded = dict(zip(("layout", "adapter_rank", "adapter_target_modules"), values, strict=False))
+        with pytest.raises(ValueError, match=message):
+            ArtifactFormat.from_dict(json.loads(json.dumps(encoded)))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("value", "message"),
     [
@@ -144,9 +179,12 @@ def test_an_artifact_format_sets_the_adapter_rank_and_modules_exactly_for_adapte
 def test_an_artifact_format_refuses_another_shape(value, message):
     with pytest.raises(ValueError, match=message):
         ArtifactFormat.from_dict(value)
+    for rank, modules in product((1, 8), (("q_proj",), ("q_proj", "v_proj"))):
+        layout = ArtifactFormat("adapter", rank, modules)
+        assert ArtifactFormat.from_dict(layout.to_dict()) == layout
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("max_rank", [8, 16])
 def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(tmp_path, max_rank):
     full, adapter = tmp_path / "full", tmp_path / "adapter"
@@ -192,7 +230,7 @@ def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(t
         StubTrainingComponent(artifact_format=None).facts.check_artifact(DirectoryFiles(full))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_layout_asks_the_component_for_what_the_facts_leave_to_the_service(tmp_path):
     class NamingFacts(StubFacts):
         def check_artifact(self, files):
@@ -228,7 +266,7 @@ def test_the_layout_asks_the_component_for_what_the_facts_leave_to_the_service(t
         StubTrainingComponent().check_remote_artifact({})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("artifact_format", [ArtifactFormat("full"), ArtifactFormat("adapter", 8, ("q_proj",))])
 def test_a_base_root_is_admitted_exactly_for_the_default_start_that_it_names(tmp_path, artifact_format):
     component = StubTrainingComponent(artifact_format=artifact_format)
@@ -250,7 +288,7 @@ def test_a_base_root_is_admitted_exactly_for_the_default_start_that_it_names(tmp
 LOCAL_FACTORY = "tests.support.training_deployment:component_factory"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_every_factory_states_its_facts_and_stating_them_builds_no_component(tmp_path, monkeypatch):
     """``TrainingComponentFactory.facts`` is required: the facts are the one source of a default start."""
 
@@ -302,7 +340,7 @@ class DataFacts(TrainingBackendFacts):
         return None
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("member", "value", "message"),
     [
@@ -321,7 +359,7 @@ def test_facts_whose_data_member_is_outside_its_domain_are_refused_where_they_en
         TrainingArtifactLayout(broken())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "member", ["name", "artifact_format", "shares_scenarios", "concurrent_jobs", "builtin_algorithms", "start_files"]
 )
@@ -331,11 +369,16 @@ def test_facts_must_declare_every_required_member(monkeypatch, member):
         TrainingArtifactLayout(DataFacts())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "metrics",
     [{1: 0.5, "loss": 0.5}, {"rollout_rewards": {1: [1.0], "add": [0.0]}}, {"loss": float("nan")}],
 )
 def test_a_failed_job_refuses_metrics_that_its_result_file_cannot_hold(metrics):
     with pytest.raises((TypeError, ValueError)):
+        json.dumps(metrics, allow_nan=False, sort_keys=True)
+    with pytest.raises((TypeError, ValueError)):
         JobFailedWithMetricsError("refused", metrics)
+    normalized = {"loss": 0.5, "rollout_rewards": {"add": [1.0]}}
+    failure = JobFailedWithMetricsError("refused", normalized)
+    assert JobStatus("job", "failed", error=str(failure), metrics=failure.metrics).metrics == normalized

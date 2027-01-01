@@ -278,7 +278,7 @@ def test_a_call_is_recorded_when_the_agent_has_its_answer(provider):
         gateway.stop()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "header_lines",
     [b"Content-Length: abc\r\n", b"Content-Length: -1\r\n"],
@@ -306,9 +306,10 @@ def test_agent_gateway_rejects_invalid_content_length_with_400(provider, header_
     status_line = response.split(b"\r\n", 1)[0]
     assert b" 400 " in status_line, f"unexpected response: {response!r}"
     assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]
+    assert not calls.entries and not turns.turns
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_replys_tool_calls_read_the_same_in_every_dialect() -> None:
     chat_stream = "\n".join(
         "data: " + json.dumps(event)
@@ -342,6 +343,19 @@ def test_a_replys_tool_calls_read_the_same_in_every_dialect() -> None:
         )
     )
     assert reply_tool_calls(anthropic) == [("bash", '{"command": "ls"}')]
+    arguments = json.dumps({"command": "echo héllo"}, ensure_ascii=False)
+    for cut in range(len(arguments) + 1):
+        events = [{"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "bash"}}]
+        for part in (arguments[:cut], arguments[cut:]):
+            events.append(
+                {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "input_json_delta", "partial_json": part},
+                }
+            )
+        wire = "\n".join("data: " + json.dumps(event) for event in events)
+        assert reply_tool_calls(wire) == [("bash", arguments)]
     done = {
         "type": "response.output_item.done",
         "item": {"type": "function_call", "call_id": "c1", "name": "harness_trial", "arguments": '{"task": "speak"}'},

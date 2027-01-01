@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.json_reads import count_json_reads
 
 from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
@@ -21,10 +22,15 @@ from reef.inference.chat_streaming import (
 from reef.inference.dialects import event_bytes
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_anthropic_stream_writer_refuses_a_negative_input_count() -> None:
-    with pytest.raises(ValueError, match="input token count"):
-        _AnthropicEventWriter("message", model="model", input_tokens=-1)
+    for exponent in range(16):
+        count = 2**exponent
+        with pytest.raises(ValueError, match="input token count"):
+            _AnthropicEventWriter("message", model="model", input_tokens=-count)
+        writer = _AnthropicEventWriter("message", model="model", input_tokens=count - 1)
+        payload = json.loads(writer.start()[0].split(b"data: ")[1])
+        assert payload["message"]["usage"]["input_tokens"] == count - 1
 
 
 @pytest.mark.parametrize(
@@ -35,7 +41,7 @@ def test_a_streamed_tool_delta_requires_a_valid_position_name_and_string_fragmen
         StreamedToolCall(index, name, arguments)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_relay_rejects_reasoning_that_disagrees_with_the_completed_parse() -> None:
     relay = ChatStreamRelay(_AnthropicEventWriter("message", model="model", input_tokens=1), None)
     assert relay.piece("thinking", "first")
@@ -43,7 +49,7 @@ def test_the_relay_rejects_reasoning_that_disagrees_with_the_completed_parse() -
         relay.reconcile({"reasoning_content": "second"})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("streamed", "completed", "call_count", "suffix"),
     [
@@ -80,7 +86,7 @@ def test_only_tool_calls_allow_outer_whitespace_to_differ_from_the_completed_tex
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("path", "event_type", "error_type"),
     [
@@ -100,9 +106,14 @@ def test_stream_error_frame_is_detected_by_sse_failure(path: str, event_type: st
         payload = json.loads(lines[1].removeprefix("data: "))
         assert payload == {"type": "error", "error": {"type": error_type, "message": "engine failed"}}
     assert sse_failure(frame) == "the provider reported a stream error"
+    for cut in range(len(frame) + 1):
+        decoder = SSEFrameDecoder()
+        (event,) = (*decoder.feed(frame[:cut]), *decoder.feed(frame[cut:]))
+        assert json.loads(frame_data(event)) == payload
+        assert sse_failure(event) == "the provider reported a stream error"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_frame_that_json_cannot_read_ends_a_stream_only_with_an_event_of_its_own() -> None:
     number = "1" * 5000
     terminal = '{"type": "response.completed"}'
@@ -121,7 +132,7 @@ def test_a_frame_that_json_cannot_read_ends_a_stream_only_with_an_event_of_its_o
     assert sse_failure(deep) is None and sse_failure(f'data: {{"n": {number}}}\n\n'.encode()) is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
     import asyncio
 
@@ -148,7 +159,7 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
     assert len(read) == 2
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("event", "compact", "expected"),
     [
@@ -161,10 +172,17 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
 def test_sse_frame_writes_one_data_line_in_the_form_that_its_caller_asks_for(
     event: str | None, compact: bool, expected: bytes
 ) -> None:
-    assert sse_frame({"a": [1, "\u00e9"], "b": None}, event=event, compact=compact) == expected
+    payload = {"a": [1, "é"], "b": None}
+    frame = sse_frame(payload, event=event, compact=compact)
+    assert frame == expected
+    for cut in range(len(frame) + 1):
+        decoder = SSEFrameDecoder()
+        (decoded,) = (*decoder.feed(frame[:cut]), *decoder.feed(frame[cut:]))
+        assert json.loads(frame_data(decoded)) == payload
+        assert decoder.finish() == b""
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("writer", "expected"),
     [
@@ -175,6 +193,10 @@ def test_sse_frame_writes_one_data_line_in_the_form_that_its_caller_asks_for(
 def test_a_frame_named_by_its_type_keeps_its_event_line_when_the_type_is_null(writer, expected: bytes) -> None:
     # Both writers format the type as text, as they did before ``sse_frame``: no frame loses its event line.
     assert writer({"type": None}) == expected
+    for kind in (None, "", "delta", "message_stop"):
+        frame = writer({"type": kind})
+        assert frame.splitlines()[0] == f"event: {kind}".encode()
+        assert json.loads(frame.split(b"data: ")[1]) == {"type": kind}
 
 
 class FixedToolParser:
@@ -201,7 +223,7 @@ def tool_deltas(frames: list[bytes]) -> list[dict]:
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("finish_reason", ["length", "abort", "stop", "tool_calls"])
 @pytest.mark.parametrize("valid", [False, True], ids=["broken-json", "valid-json"])
 def test_only_a_cut_reply_may_omit_a_streamed_call_with_valid_json(finish_reason: str, valid: bool) -> None:
@@ -218,7 +240,7 @@ def test_only_a_cut_reply_may_omit_a_streamed_call_with_valid_json(finish_reason
             relay.reconcile(message, finish_reason=finish_reason)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("streamed", [0, 1, 2])
 def test_calls_after_a_broken_one_keep_distinct_wire_ids_and_indices(streamed: int) -> None:
     # SGLang can skip broken JSON in the completed parse after streaming it.
@@ -235,7 +257,7 @@ def test_calls_after_a_broken_one_keep_distinct_wire_ids_and_indices(streamed: i
     assert sent[1:] == [{"index": i, **call} for i, call in enumerate(calls, 1)]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_two_calls_of_one_tool_match_in_order_for_every_prefix_of_the_first() -> None:
     first, second = json.dumps({"path": 'a file "é"'}, ensure_ascii=False), '{"path": "b"}'
     for cut in range(len(first) + 1):
@@ -253,7 +275,7 @@ def test_two_calls_of_one_tool_match_in_order_for_every_prefix_of_the_first() ->
         assert "".join(delta["function"]["arguments"] for delta in [sent[0], *rest]) == first
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("after", ["text", "tool_use", "finish"])
 def test_an_anthropic_stream_writer_emits_signature_delta_before_closing_thinking(after: str) -> None:
     writer = _AnthropicEventWriter("msg-1", model="model", input_tokens=1)

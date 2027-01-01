@@ -83,7 +83,7 @@ def rounds(*failed: int) -> dict:
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_only_new_served_versions_count_once_the_engines_load_the_active_one(monkeypatch, capsys) -> None:
     # Start with a previously trained version. The newest training result still awaits activation.
     listed = [artifacts("trained", "created"), artifacts("waits", "trained", "trained", "created")]
@@ -96,14 +96,17 @@ def test_only_new_served_versions_count_once_the_engines_load_the_active_one(mon
     assert "trained: 1/1 steps served" in capsys.readouterr().out
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_step_that_does_not_serve_ends_the_wait_with_an_error(monkeypatch) -> None:
-    waited = progress(monkeypatch, {"artifacts": [artifacts("created")]})
-    with pytest.raises(TimeoutError, match="0/1"):
-        waited.wait(1)
+    for expected in range(1, 5):
+        for trained in range(expected):
+            listed = [artifacts("created"), artifacts(*(["trained"] * trained), "created")]
+            waited = progress(monkeypatch, {"artifacts": listed})
+            with pytest.raises(TimeoutError, match=f"{trained}/{expected}"):
+                waited.wait(expected)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_job_ends_the_wait_but_not_one_of_an_earlier_start(monkeypatch) -> None:
     waited = progress(
         monkeypatch, {"artifacts": [artifacts("created")], "recipe-runs/r1": [rounds(3), rounds(3), rounds(3, 4)]}
@@ -112,38 +115,59 @@ def test_a_failed_job_ends_the_wait_but_not_one_of_an_earlier_start(monkeypatch)
         waited.wait(1)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_old_failure_is_known_also_when_reef_is_busy_at_the_start(monkeypatch) -> None:
-    listed = [artifacts("created"), artifacts("created"), artifacts("trained", "created")]
-    waited = progress(monkeypatch, {"artifacts": listed, "recipe-runs/r1": [None, rounds(3)]})
-    waited.wait(1)
-
-
-@pytest.mark.unit
-def test_a_read_that_fails_for_a_moment_does_not_end_the_wait(monkeypatch) -> None:
-    refused = ConnectionRefusedError()
-    listed = [artifacts("created"), None, refused, refused, artifacts("trained", "created")]
-    progress(monkeypatch, {"artifacts": listed}).wait(1)
-
-
-@pytest.mark.unit
-def test_a_reef_that_is_gone_ends_the_wait(monkeypatch) -> None:
-    listed = [artifacts("created"), ConnectionRefusedError()]
-    waited = progress(monkeypatch, {"artifacts": listed}, timeout_s=1000)
-    with pytest.raises(RuntimeError, match="not reachable"):
+    for skipped in range(1, 6):
+        listed = [artifacts("created")] * (skipped + 1) + [artifacts("trained", "created")]
+        start = [None] * skipped + [rounds(3)]
+        waited = progress(monkeypatch, {"artifacts": listed, "recipe-runs/r1": start})
         waited.wait(1)
+        assert waited.trained == 1
 
 
-@pytest.mark.unit
+@pytest.mark.property
+def test_a_read_that_fails_for_a_moment_does_not_end_the_wait(monkeypatch) -> None:
+    from itertools import product
+
+    for failures in product((None, ConnectionRefusedError()), repeat=3):
+        listed = [artifacts("created"), *failures, artifacts("trained", "created")]
+        waited = progress(monkeypatch, {"artifacts": listed})
+        waited.wait(1)
+        assert waited.trained == 1
+
+
+@pytest.mark.property
+def test_a_reef_that_is_gone_ends_the_wait(monkeypatch) -> None:
+    for initial in (0.0, 3600.0):
+        clock = [initial]
+        listed = [artifacts("created"), ConnectionRefusedError()]
+        waited = progress(monkeypatch, {"artifacts": listed}, timeout_s=1000, clock=clock)
+        start = clock[0]
+        with pytest.raises(RuntimeError, match="not reachable"):
+            waited.wait(1)
+        assert clock[0] - start == 60
+
+
+@pytest.mark.property
 @pytest.mark.parametrize("route", ["artifacts", "inference/status", "recipe-runs"])
 def test_a_reef_that_gives_no_full_answer_for_long_ends_the_wait(monkeypatch, route: str) -> None:
     good = {"artifacts": artifacts("created"), "inference/status": ready("a0"), "recipe-runs": RUNNING}[route]
-    waited = progress(monkeypatch, {"artifacts": [artifacts("created")], route: [good, None]}, timeout_s=5000)
+    clock = [0.0]
+    waited = progress(
+        monkeypatch, {"artifacts": [artifacts("created")], route: [good, None]}, timeout_s=5000, clock=clock
+    )
+    start = clock[0]
+    for elapsed in range(0, 1200, 60):
+        clock[0] = start + elapsed
+        assert waited.check() == 0
+    clock[0] = start + 1199
+    assert waited.check() == 0
+    clock[0] = start + 1200
     with pytest.raises(RuntimeError, match="no full answer"):
         waited.wait(1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_long_load_of_a_version_and_short_silences_do_not_end_the_wait(monkeypatch) -> None:
     loads = [ready("a0"), *[ready("a0", "starting")] * 1500, *[None] * 1000, ready("a0"), *[None] * 1000]
     waited = progress(
@@ -157,7 +181,7 @@ def test_a_long_load_of_a_version_and_short_silences_do_not_end_the_wait(monkeyp
     waited.wait(1)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("gap", [180, 181])
 def test_a_gap_longer_than_three_minutes_resets_the_silence(monkeypatch, gap: int) -> None:
     clock = [0.0]
@@ -178,7 +202,7 @@ def test_a_gap_longer_than_three_minutes_resets_the_silence(monkeypatch, gap: in
         waited.wait(1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("failure", "raised"),
     [
@@ -206,15 +230,16 @@ def test_only_a_refusal_ends_a_read_of_reef(monkeypatch, failure: Exception, rai
             state.read_scenario("artifacts")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_ended_recipe_run_ends_the_wait(monkeypatch) -> None:
-    ended = {"runs": [{"run_id": "r1", "state": "failed", "reason": "a round failed three times"}]}
-    waited = progress(monkeypatch, {"artifacts": [artifacts("created")], "recipe-runs": [RUNNING, ended]})
-    with pytest.raises(RuntimeError, match="a round failed three times"):
-        waited.wait(1)
+    for state in ("failed", "stopped", "completed"):
+        ended = {"runs": [{"run_id": "r1", "state": state, "reason": "a round failed three times"}]}
+        waited = progress(monkeypatch, {"artifacts": [artifacts("created")], "recipe-runs": [RUNNING, ended]})
+        with pytest.raises(RuntimeError, match=f"run r1 {state}: a round failed three times"):
+            waited.wait(1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("batch", [None, "16"])
 def test_the_config_of_the_run_takes_the_batch_of_the_shell(tmp_path, monkeypatch, capsys, batch) -> None:
     monkeypatch.delenv("SAO_BATCH", raising=False)

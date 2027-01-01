@@ -14,7 +14,7 @@ def status(state: str, artifact_id: str, error: str | None = None) -> dict[str, 
     return {"state": state, "artifact_id": artifact_id, "error": error}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("script", ["client.py", "agent.py"])
 @pytest.mark.parametrize("starts", [True, False])
 def test_a_client_waits_until_the_new_version_serves(monkeypatch, capsys, script: str, starts: bool) -> None:
@@ -56,7 +56,7 @@ def test_a_client_waits_until_the_new_version_serves(monkeypatch, capsys, script
     assert ("a new version serves: a2" in capsys.readouterr().out) == starts
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("script", ["client.py", "agent.py"])
 def test_a_client_disables_thinking_so_qwen3_finishes(monkeypatch, capsys, script: str) -> None:
     from reef.core.reasoning import ClosingTagWarning

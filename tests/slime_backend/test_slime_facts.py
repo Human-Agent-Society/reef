@@ -77,7 +77,7 @@ def roots(tmp_path: Path, facts: SlimeFacts) -> list[ScenarioRoot]:
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("options", "parsed_values", "artifact_format"),
     [
@@ -123,7 +123,7 @@ def test_the_facts_of_a_config_answer_as_the_component_of_the_same_config(
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_component_refuses_options_whose_written_facts_differ_from_the_parsed_arguments(tmp_path, parsed) -> None:
     """A service that reads the facts without the component would describe other snapshots than the workers save."""
     parsed(**LORA_PARSED)
@@ -131,7 +131,7 @@ def test_the_component_refuses_options_whose_written_facts_differ_from_the_parse
         component_factory(component_config(tmp_path, FULL), MODEL, {})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_facts_read_each_option_as_the_deployment_writes_it() -> None:
     assert SlimeFacts.from_arguments(["--hf-checkpoint=/m", "--lr=1e-06"]) == SlimeFacts("/m")
     # A list option is a flag with its values after it; the last flag of a name counts, and the alpha defaults.
@@ -158,7 +158,7 @@ def test_the_facts_read_each_option_as_the_deployment_writes_it() -> None:
         SlimeFacts("/m", -1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_options_without_a_model_start_each_scenario_from_the_model_that_it_names(tmp_path) -> None:
     config = {"type": SlimeDeployment.component_type, "settings": {"training_backend_options": {"lr": 1e-6}}}
     facts = training_backend_facts(config, model_path="", environ={})
@@ -174,7 +174,7 @@ def test_options_without_a_model_start_each_scenario_from_the_model_that_it_name
     assert dict(lora.model_start("org/coder").inputs)["lora_rank"] == "8"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_startup_parse_of_options_without_a_model_gets_a_layout_that_every_parallel_size_divides() -> None:
     assert startup_architecture_arguments(["--hf-checkpoint=/m", "--tensor-model-parallel-size=8"]) == ()
     flags = dict(

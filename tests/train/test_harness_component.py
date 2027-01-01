@@ -130,7 +130,7 @@ def ended(component: HarnessTrainingComponent, job_id: str, seconds: float = 30.
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_kept_tree_is_the_jobs_checkpoint_and_names_the_parts_it_changed(
     tmp_path: Path,
 ) -> None:
@@ -163,7 +163,7 @@ def test_a_kept_tree_is_the_jobs_checkpoint_and_names_the_parts_it_changed(
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_resumed_job_commits_its_settled_step_and_runs_no_second_step(tmp_path: Path) -> None:
     calls = []
 
@@ -188,7 +188,7 @@ def test_a_resumed_job_commits_its_settled_step_and_runs_no_second_step(tmp_path
         restarted.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_step_ends_its_job_with_its_error_and_keeps_the_state(tmp_path: Path) -> None:
     def method(workspace, services):
         raise RuntimeError("the method failed")
@@ -210,7 +210,7 @@ def test_a_failed_step_ends_its_job_with_its_error_and_keeps_the_state(tmp_path:
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     component = component_of(tmp_path, lambda workspace, services: None)
     assert component.facts.artifact_format is None and component.facts.shares_scenarios
@@ -255,7 +255,7 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_with_train_tasks_and_no_scorer_is_refused_at_its_check(tmp_path: Path) -> None:
     component = component_of(tmp_path, lambda workspace, services: None)
     task = tmp_path / "train-one"
@@ -275,7 +275,7 @@ def test_a_job_with_train_tasks_and_no_scorer_is_refused_at_its_check(tmp_path: 
     component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_component_reports_the_running_jobs_progress_and_the_ended_jobs_records(tmp_path: Path) -> None:
     """No other process reads the component's directories: the training worker copies ``job_progress`` into the
     job's item and stores ``job_records`` in the artifact store."""
@@ -325,7 +325,7 @@ class KillsOneWorkerScorer(TaskScorer):
         os._exit(9)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_after_a_dead_run_worker_runs_on_new_workers(tmp_path: Path) -> None:
     """A run worker that died retires the pool that lost it; the next job of the scenario builds a new one."""
     scorer = KillsOneWorkerScorer(tmp_path / "first-worker-was-here")
@@ -353,7 +353,7 @@ def test_a_job_after_a_dead_run_worker_runs_on_new_workers(tmp_path: Path) -> No
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_after_a_run_pool_that_failed_to_start_runs_on_new_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -446,7 +446,7 @@ def kill_pids(pids: list[int]) -> None:
             os.kill(pid, signal.SIGKILL)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_cancelling_a_running_harness_job_stops_its_agent_and_unblocks_the_next_job(tmp_path: Path) -> None:
     binary, fast = make_sleeping_agent(tmp_path)
     settings = HarnessJobSettings("reefine", EvaluationSettings(tasks=TASKS, policy="none"))
@@ -492,7 +492,7 @@ def test_cancelling_a_running_harness_job_stops_its_agent_and_unblocks_the_next_
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_cancelling_a_running_harness_job_through_training_worker(tmp_path: Path) -> None:
     binary, fast = make_sleeping_agent(tmp_path)
     base = tmp_path / "base"
@@ -557,7 +557,7 @@ def test_cancelling_a_running_harness_job_through_training_worker(tmp_path: Path
         worker.stop()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_closing_the_component_stops_a_running_harness_agent(tmp_path: Path) -> None:
     binary, _ = make_sleeping_agent(tmp_path)
     settings = HarnessJobSettings("reefine", EvaluationSettings(tasks=TASKS, policy="none"))
@@ -611,7 +611,7 @@ class BlockingOnceScorer(TaskScorer):
         return 1.0 if "marker" in result.trajectory[-1]["rules"] else 0.0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_cancelling_a_harness_job_blocked_in_evaluation_unblocks_the_next_job(tmp_path: Path) -> None:
     entered = threading.Event()
     release = threading.Event()
@@ -644,7 +644,7 @@ def test_cancelling_a_harness_job_blocked_in_evaluation_unblocks_the_next_job(tm
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_cancelling_a_harness_job_running_an_evaluation_agent_stops_it_before_next_job(tmp_path: Path) -> None:
     agent_dir = tmp_path / "eval-agent"
     agent_dir.mkdir()
@@ -720,7 +720,7 @@ for _ in range(300):
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_cancel_retires_backend_while_holding_jobs_lock(tmp_path: Path) -> None:
     component = component_of(tmp_path, lambda workspace, services: MARKER)
     events: list[tuple[str, bool]] = []
@@ -761,7 +761,7 @@ def test_cancel_retires_backend_while_holding_jobs_lock(tmp_path: Path) -> None:
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_reefine_agent_trial_on_another_thread_stops_with_its_process_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

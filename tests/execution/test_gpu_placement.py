@@ -8,7 +8,7 @@ import pytest
 from reef.execution.executor.placement import GpuBundles, ModelGpuLayout, ModelGpuReservation, reserve_model_gpus
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("total", [1, 2, 3, 4, 8])
 def test_every_layout_partitions_the_ordered_bundles_without_reassigning_devices(total: int) -> None:
     # Placement indices need not follow GPU order; different nodes can repeat device IDs.
@@ -26,30 +26,35 @@ def test_every_layout_partitions_the_ordered_bundles_without_reassigning_devices
         assert train.gpu_ids + serve.gpu_ids == devices
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_layout_rejects_impossible_shapes():
-    with pytest.raises(ValueError, match="training_gpus must be a non-negative int"):
-        ModelGpuLayout(-1, 2)
-    with pytest.raises(ValueError, match="inference_gpus must be a non-negative int"):
-        ModelGpuLayout(2, True)
+    for invalid in (-1, True, False, 1.0, None):
+        with pytest.raises(ValueError, match="training_gpus must be a non-negative int"):
+            ModelGpuLayout(invalid, 2)
+        with pytest.raises(ValueError, match="inference_gpus must be a non-negative int"):
+            ModelGpuLayout(2, invalid)
     with pytest.raises(ValueError, match="at least one GPU"):
         ModelGpuLayout(0, 0)
     with pytest.raises(ValueError, match="do not match"):
         ModelGpuReservation(GpuBundles(None, [0], [0]), ModelGpuLayout(2, 2))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_release_returns_the_group_once(monkeypatch):
     released = []
     # Release imports the module lazily; a stand-in keeps this test free of Ray.
     placement_module = ModuleType("ray.util.placement_group")
     placement_module.remove_placement_group = released.append  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "ray.util.placement_group", placement_module)
-    group = SimpleNamespace(id="pg")
-    reservation = ModelGpuReservation(GpuBundles(group, [0, 1], [0, 1]), ModelGpuLayout(1, 1))
-    reservation.release()
-    reservation.release()
-    assert released == [group]
+    groups = [SimpleNamespace(id=f"pg-{i}") for i in range(3)]
+    reservations = [
+        ModelGpuReservation(GpuBundles(group, [0, 1], [0, 1]), ModelGpuLayout(i, 2 - i))
+        for i, group in enumerate(groups)
+    ]
+    for times, reservation in enumerate(reservations, 1):
+        for _ in range(times):
+            reservation.release()
+        assert released == groups[:times]
 
 
 def test_real_ray_reservation_orders_bundles_by_node_and_device(monkeypatch):

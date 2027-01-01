@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
 from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
@@ -49,7 +50,7 @@ def recipe_directory(root: Path) -> Path:
     return directory
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_packed_directory_has_the_same_bytes_every_time_and_leaves_out_caches(tmp_path: Path) -> None:
     directory = recipe_directory(tmp_path)
     packed = pack_recipe_directory(directory)
@@ -182,7 +183,7 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_run_refuses_a_directory_without_a_readable_recipe(tmp_path: Path) -> None:
     with pytest.raises(DeployConfigError, match=r"holds no recipe\.yml"):
         run_recipe(ReefServer("http://127.0.0.1:9", TOKEN), "s", tmp_path)
@@ -199,7 +200,7 @@ def test_run_refuses_a_directory_without_a_readable_recipe(tmp_path: Path) -> No
         run_recipe(ReefServer("http://127.0.0.1:9", TOKEN), "s", directory)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_path_that_is_no_recipe_directory_names_what_to_give(tmp_path: Path) -> None:
     server = ReefServer("http://127.0.0.1:9", TOKEN)
     directory = recipe_directory(tmp_path)
@@ -212,7 +213,7 @@ def test_a_path_that_is_no_recipe_directory_names_what_to_give(tmp_path: Path) -
         run_recipe(server, "s", tmp_path / "absent")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_binary_file_in_place_of_a_recipe_is_an_error(tmp_path: Path, capsys) -> None:
     archive = tmp_path / "recipe.tar.gz"
     directory = recipe_directory(tmp_path)
@@ -231,7 +232,7 @@ def test_a_binary_file_in_place_of_a_recipe_is_an_error(tmp_path: Path, capsys) 
         assert message in capsys.readouterr().err
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("command", ["status", "output", "stop"])
 def test_the_help_of_each_command_says_what_it_does_and_takes(command: str, capsys) -> None:
     with pytest.raises(SystemExit):
@@ -250,7 +251,7 @@ def test_the_help_of_each_command_says_what_it_does_and_takes(command: str, caps
     }[command] in text
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_unusable_address_or_token_is_an_error_that_names_the_variable_and_no_token(monkeypatch, capsys) -> None:
     # The shell gives an empty --url for "$REEF_URL" when the variable is not set.
     monkeypatch.delenv("REEF_URL", raising=False)
@@ -266,7 +267,7 @@ def test_an_unusable_address_or_token_is_an_error_that_names_the_variable_and_no
     assert "correct --token or REEF_TOKEN" in text and "secret-value" not in text
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("answer", "message"),
     [
@@ -299,26 +300,32 @@ def test_a_server_that_does_not_answer_in_time_is_an_error(answer: bytes | None,
             thread.join()
 
 
-@pytest.mark.unit
-def test_recipe_commands_percent_encode_scenario_and_run_id(monkeypatch) -> None:
+@pytest.mark.integration
+def test_recipe_commands_percent_encode_scenario_and_run_id() -> None:
     calls: list[tuple[str, str]] = []
 
-    def record_call(self, method: str, path: str, body: bytes | None = None, content_type: str = "application/json"):
-        calls.append((method, path))
-        if path.endswith("/output"):
-            return {"round": 0, "attempt": 1, "src": None, "tests": None}
-        return {}
+    async def respond(request: web.Request) -> web.Response:
+        calls.append((request.method, request.raw_path))
+        if request.path.endswith("/output"):
+            return web.json_response({"round": 0, "attempt": 1, "src": None, "tests": None})
+        return web.json_response({})
 
-    monkeypatch.setattr(ReefServer, "call", record_call)
     scenario = "org/team#1?a=b%20c d"
     run_id = "run/1#x?y=z%20w v"
     quoted_scenario = "org%2Fteam%231%3Fa%3Db%2520c%20d"
     quoted_run = "run%2F1%23x%3Fy%3Dz%2520w%20v"
-    base = ["--url", "http://127.0.0.1:9"]
-    cli_main(["recipe", "status", scenario, *base])
-    cli_main(["recipe", "status", scenario, run_id, *base])
-    cli_main(["recipe", "output", scenario, run_id, "0", *base])
-    cli_main(["recipe", "stop", scenario, run_id, *base])
+
+    async def run() -> None:
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", respond)
+        async with TestServer(app) as server:
+            base = ["--url", str(server.make_url("")).rstrip("/"), "--token", TOKEN]
+            await asyncio.to_thread(cli_main, ["recipe", "status", scenario, *base])
+            await asyncio.to_thread(cli_main, ["recipe", "status", scenario, run_id, *base])
+            await asyncio.to_thread(cli_main, ["recipe", "output", scenario, run_id, "0", *base])
+            await asyncio.to_thread(cli_main, ["recipe", "stop", scenario, run_id, *base])
+
+    asyncio.run(run())
     assert calls == [
         ("GET", f"/reef/scenarios/{quoted_scenario}/recipe-runs"),
         ("GET", f"/reef/scenarios/{quoted_scenario}/recipe-runs/{quoted_run}"),

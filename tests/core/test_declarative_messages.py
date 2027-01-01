@@ -36,7 +36,7 @@ class SampleDeclarative(DeclarativeMessage):
     labels: dict[str, str] = message_field("labels", kind="text_map", default_factory=dict)  # noqa: RUF009
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_declarative_message_round_trip_and_omission_flags() -> None:
     minimal = SampleDeclarative.from_json({"name": "job-1", "labels": {"env": "test"}})
     assert minimal.to_json() == {
@@ -78,7 +78,7 @@ def test_declarative_message_round_trip_and_omission_flags() -> None:
         assert SampleDeclarative.from_json(encoded) == message
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_declarative_message_refuses_a_value_or_a_default_that_does_not_fit() -> None:
     with pytest.raises(MessageError) as exc_info:
         SampleDeclarative.from_json({"name": "", "labels": {}})
@@ -105,7 +105,7 @@ def test_a_declarative_message_refuses_a_value_or_a_default_that_does_not_fit() 
     assert exc_info.value.key == "config"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_message_field_spec_invariants_checked_at_construction() -> None:
     with pytest.raises(ValueError, match="non-empty string"):
         MessageFieldSpec(attr="x", json_key="", kind="text")
@@ -186,7 +186,7 @@ def test_message_field_spec_invariants_checked_at_construction() -> None:
         message_field_specs(ChildDuplicate)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_declared_defaults_apply_only_for_missing_keys() -> None:
     def default_labels() -> dict[str, str]:
         return {"env": "test"}
@@ -218,7 +218,7 @@ def test_declared_defaults_apply_only_for_missing_keys() -> None:
         assert exc_info.value.key == key
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_default_factory_runs_per_decoded_instance() -> None:
     counter = itertools.count(1)
 
@@ -226,14 +226,18 @@ def test_default_factory_runs_per_decoded_instance() -> None:
     class SequenceMessage(DeclarativeMessage):
         seq: int = message_field("seq", kind="int", minimum=1, default_factory=lambda: next(counter))
 
-    assert SequenceMessage().seq == 1
-    assert SequenceMessage.from_json({}).seq == 2
-    assert SequenceMessage.from_json({}).seq == 3
-    assert SequenceMessage.from_json({"seq": 99}).seq == 99
-    assert SequenceMessage.from_json({}).seq == 4
+    expected = 1
+    for supplied in itertools.product((True, False), repeat=3):
+        for explicit in supplied:
+            instance = SequenceMessage.from_json({"seq": 99} if explicit else {})
+            assert instance.seq == (99 if explicit else expected)
+            expected += not explicit
+            assert SequenceMessage.from_json(instance.to_json()) == instance
+        assert SequenceMessage().seq == expected
+        expected += 1
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_static_mapping_default_is_isolated_per_instance() -> None:
     class HashableDict(dict[str, Any]):
         def __hash__(self) -> int:  # type: ignore[override]
@@ -246,8 +250,9 @@ def test_static_mapping_default_is_isolated_per_instance() -> None:
         config: dict[str, Any] = message_field("config", kind="object", default=original)  # noqa: RUF009
 
     original["k"] = 2
-    first = MappingDefaultMessage()
-    first.config["k"] = 3
-    second = MappingDefaultMessage()
-    assert second.config == {"k": 1}
-    assert MappingDefaultMessage.from_json({}).config == {"k": 1}
+    for value in (None, False, 3, {"x": []}):
+        first = MappingDefaultMessage()
+        first.config["k"] = value
+        assert MappingDefaultMessage.from_json(first.to_json()).config == {"k": value}
+        assert MappingDefaultMessage().config == {"k": 1}
+        assert MappingDefaultMessage.from_json({}).config == {"k": 1}

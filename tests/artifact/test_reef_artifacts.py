@@ -24,7 +24,7 @@ def root_tree(directory: Path, text: str = "base") -> Artifact:
     return Artifact.local(directory)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_in_memory_repository_registers_materializes_and_publishes(tmp_path: Path) -> None:
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     math_backend = backend_factory("math")
@@ -66,7 +66,7 @@ def test_in_memory_repository_registers_materializes_and_publishes(tmp_path: Pat
     assert math_backend is not code_backend
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_repository_factory_caches_registration_misses() -> None:
     class RegistrationProbeFactory(TestArtifactBackend):
         def __init__(self) -> None:
@@ -130,7 +130,7 @@ def pool() -> Iterator[ThreadPoolExecutor]:
         yield threads
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_build_of_one_scenario_holds_up_no_call_for_another(pool: ThreadPoolExecutor) -> None:
     factory = HeldBuilds("held")
     waiting = pool.submit(factory, "held")
@@ -152,7 +152,7 @@ def test_a_build_of_one_scenario_holds_up_no_call_for_another(pool: ThreadPoolEx
     assert factory.local_scenarios() == ("other",)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_calls_at_once_for_one_scenario_share_one_build(pool: ThreadPoolExecutor) -> None:
     factory = HeldBuilds("held")
     calls = [pool.submit(factory, "held")]
@@ -163,7 +163,7 @@ def test_calls_at_once_for_one_scenario_share_one_build(pool: ThreadPoolExecutor
     assert factory("held") is calls[0].result() and factory.builds["held"] == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_build_that_fails_leaves_the_next_call_to_build_again(pool: ThreadPoolExecutor) -> None:
     factory = HeldBuilds("held")
     factory.failures = 1
@@ -206,7 +206,7 @@ class LocalState(HeldBuilds):
         self.state.clear()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("fails", [False, True])
 def test_a_build_that_a_delete_did_not_wait_for_removes_its_local_state(pool: ThreadPoolExecutor, fails: bool) -> None:
     factory = LocalState()
@@ -233,7 +233,7 @@ def test_a_build_that_a_delete_did_not_wait_for_removes_its_local_state(pool: Th
     assert later.result(60) is factory("demo") and factory.state == {1}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("first", ["the build", "the cleanup"])
 def test_a_build_leaves_the_local_state_of_the_cleanup_that_opened_the_deleted_scenario(
     pool: ThreadPoolExecutor, first: str
@@ -255,7 +255,7 @@ def test_a_build_leaves_the_local_state_of_the_cleanup_that_opened_the_deleted_s
     assert factory.state == set() and factory.local_scenarios() == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_build_that_fails_for_the_cleanup_leaves_no_local_state(pool: ThreadPoolExecutor) -> None:
     factory = LocalState()
     factory.failing.add(1)
@@ -273,7 +273,7 @@ def test_a_build_that_fails_for_the_cleanup_leaves_no_local_state(pool: ThreadPo
     assert factory.state == set() and factory.local_scenarios() == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("fails", [True, False])
 def test_a_list_of_the_registrations_holds_up_no_call_for_a_scenario(pool: ThreadPoolExecutor, fails: bool) -> None:
     started, release = threading.Event(), threading.Event()
@@ -313,7 +313,7 @@ def test_a_list_of_the_registrations_holds_up_no_call_for_a_scenario(pool: Threa
         assert factory.list_registrations() == ("slow",)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_artifact_stages_serving_versions_and_publishes_checkpoints(tmp_path: Path) -> None:
     backend = InMemoryRepositoryBackend("math", directory=tmp_path / "repository")
     checkpoint = backend.register(root_tree(tmp_path / "root"), metadata={})
@@ -353,7 +353,7 @@ def test_artifact_stages_serving_versions_and_publishes_checkpoints(tmp_path: Pa
     assert not any(repository.local_root.iterdir())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_backend_head_is_read_again_only_when_another_process_or_a_failure_can_have_moved_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -412,7 +412,7 @@ def test_the_backend_head_is_read_again_only_when_another_process_or_a_failure_c
     assert read_head(backend) == foreign
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_repository_keeps_older_local_versions_addressable(tmp_path: Path) -> None:
     backend = InMemoryRepositoryBackend("skills", directory=tmp_path / "repository")
     checkpoint = backend.register(root_tree(tmp_path / "root"), metadata={})
@@ -438,14 +438,15 @@ def test_repository_keeps_older_local_versions_addressable(tmp_path: Path) -> No
     assert repository.materialize(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(("value", "message"), [("hf://model", "org/model syntax"), ("hf://org/model@", "non-empty")])
 def test_parse_huggingface_source_refuses_another_form(value, message) -> None:
-    with pytest.raises(ValueError, match=message):
-        parse_huggingface_source(value)
+    for source in (value, value.removeprefix("hf://"), " " + value + " "):
+        with pytest.raises(ValueError, match=message):
+            parse_huggingface_source(source)
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_no_deployment_can_name_the_in_memory_artifact_backend(tmp_path) -> None:
     """A restart loses the registrations of the in-memory store, so ``storage.artifact_backend`` cannot name it."""
     backend_class = type(InMemoryRepositoryBackend.factory())

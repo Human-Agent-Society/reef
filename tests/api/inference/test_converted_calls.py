@@ -46,7 +46,7 @@ def endpoint_for(backend: ChatBackend) -> ArtifactEndpoint:
     return ArtifactEndpoint(runtime, artifact, ServedArtifact("artifact:r7", "https://engine.invalid", "engine-model"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @BOTH
 @pytest.mark.parametrize("streams", [False, True])
 def test_the_inference_service_answers_and_records_in_the_callers_dialect(
@@ -76,7 +76,7 @@ def test_the_inference_service_answers_and_records_in_the_callers_dialect(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @BOTH
 def test_a_stream_that_the_backend_cuts_is_cut_for_the_client_too(tmp_path: Path, path: str) -> None:
     backend = ChatBackend(frames=answer_chunks()[:5])
@@ -121,7 +121,7 @@ def cut_tool_call(finish_reason: str, streamed: bool) -> ChatBackend:
     return backend
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("streams", [False, True])
 def test_a_messages_call_cut_inside_a_tool_call_answers_its_reply(tmp_path: Path, streams: bool) -> None:
     """The token limit cut the arguments of the tool call: the client still gets its text, usage and stop reason.
@@ -154,7 +154,7 @@ def test_a_messages_call_cut_inside_a_tool_call_answers_its_reply(tmp_path: Path
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_messages_call_that_ended_with_arguments_that_are_not_json_still_answers_502(tmp_path: Path) -> None:
     """A reply that ended normally keeps its calls, so arguments that are not JSON stay an unusable answer."""
     backend = cut_tool_call("tool_calls", streamed=False)
@@ -169,7 +169,7 @@ def test_a_messages_call_that_ended_with_arguments_that_are_not_json_still_answe
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @BOTH
 def test_a_request_that_cannot_be_converted_answers_400_without_a_record(tmp_path: Path, path: str) -> None:
     backend = ChatBackend()
@@ -187,7 +187,7 @@ def test_a_request_that_cannot_be_converted_answers_400_without_a_record(tmp_pat
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @BOTH
 def test_an_evaluation_endpoint_answers_in_the_agents_dialect(path: str) -> None:
     backend = ChatBackend()
@@ -199,7 +199,7 @@ def test_an_evaluation_endpoint_answers_in_the_agents_dialect(path: str) -> None
     assert [body["model"] for body in backend.bodies] == ["engine-model"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @BOTH
 def test_an_evaluation_endpoint_sends_a_converted_call_again(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
@@ -215,7 +215,7 @@ def test_an_evaluation_endpoint_sends_a_converted_call_again(path: str, monkeypa
     assert len(backend.bodies) == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_service_loads_the_converter_when_it_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     loaded = threading.Event()
     monkeypatch.setattr(app_module, "load_litellm", loaded.set)
@@ -234,7 +234,7 @@ def test_the_service_loads_the_converter_when_it_starts(tmp_path: Path, monkeypa
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("handler_type", "limit_key", "sends_null"),
     [

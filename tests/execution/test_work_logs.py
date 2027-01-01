@@ -49,11 +49,13 @@ def queue():
         yield queue
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_worker_keeps_the_lines_that_its_work_logs_in_each_attempt(queue, caplog):
     with caplog.at_level(logging.INFO, logger="reef"):
         assert LoggingWorker(queue, error=RuntimeError("judge down")).run_once()
         assert LoggingWorker(queue).run_once()
+    finished = queue.read("jobs", "a")
+    assert finished is not None and finished.state == "finished" and finished.attempt_count == 2
     first = queue.logs.read("jobs", "a", 1)
     assert [line.message for line in first[:2]] == ["line 0", "line 1"]
     assert first[-1].level == "ERROR" and "RuntimeError: judge down" in first[-1].message
@@ -63,7 +65,7 @@ def test_a_worker_keeps_the_lines_that_its_work_logs_in_each_attempt(queue, capl
     assert [line.message for line in second] == ["line 0", "line 1"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_attempt_keeps_at_most_the_line_limit_and_says_that_it_cut_the_log(queue, caplog, monkeypatch):
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 5)
     with caplog.at_level(logging.INFO, logger="reef"):
@@ -73,7 +75,7 @@ def test_an_attempt_keeps_at_most_the_line_limit_and_says_that_it_cut_the_log(qu
     assert lines[-1].message == "the log was cut after 5 lines"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_worker_without_a_log_keeps_nothing(queue, caplog):
     class Quiet(LoggingWorker):
         keeps_log = False
@@ -115,7 +117,7 @@ def make_log_record(message: str) -> logging.LogRecord:
     return logging.LogRecord("reef.test.work_logs", logging.INFO, __file__, 1, message, (), None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "error",
     [
@@ -152,7 +154,7 @@ def test_attempt_log_drops_permanent_failure_after_one_log(queue, item, flusher,
     assert "dropped 1 log lines" in caplog.records[0].message
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "error",
     [
@@ -205,7 +207,7 @@ def test_attempt_log_retries_transient_errors_with_exponential_backoff_then_drop
     assert f"after {work_logs.MAX_FLUSH_RETRIES} retries" in caplog.records[-1].message
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_attempt_log_recovers_after_transient_error_and_resets_backoff(queue, item, flusher, caplog, monkeypatch):
     clock = [50.0]
     monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
@@ -225,7 +227,7 @@ def test_attempt_log_recovers_after_transient_error_and_resets_backoff(queue, it
     assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["first"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_capture_log_final_flush_bypasses_backoff(queue, item, flusher, caplog, monkeypatch):
     clock = [200.0]
     monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
@@ -243,7 +245,7 @@ def test_capture_log_final_flush_bypasses_backoff(queue, item, flusher, caplog, 
     assert messages[0] == "final line"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_concurrent_flush_waits_for_in_flight_upload_without_resetting_retry_count(queue, item, flusher, monkeypatch):
     entered = threading.Event()
     release = threading.Event()
@@ -281,7 +283,7 @@ def test_concurrent_flush_waits_for_in_flight_upload_without_resetting_retry_cou
     assert log.count == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_continuity_is_preserved_after_drop_when_batch_missing_or_already_stored(
     queue, item, flusher, caplog, monkeypatch
 ):
@@ -377,7 +379,7 @@ def test_continuity_is_preserved_after_drop_when_batch_missing_or_already_stored
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, item, flusher, monkeypatch):
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 4)
     log = work_logs.AttemptLog(queue, item)
@@ -400,7 +402,7 @@ def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, ite
     assert log.pending[-1].message == "the log was cut after 4 lines"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("via_conflict", [False, True])
 def test_rebase_at_max_log_lines_writes_cut_marker(queue, item, flusher, monkeypatch, via_conflict):
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 2)
@@ -430,7 +432,7 @@ def test_rebase_at_max_log_lines_writes_cut_marker(queue, item, flusher, monkeyp
     assert log.count == 3
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_attempt_log_sanitizes_messages_and_keeps_length_bound(queue, item, flusher):
     log = work_logs.AttemptLog(queue, item)
     messages = [

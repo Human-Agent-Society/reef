@@ -9,7 +9,6 @@ answers.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import contextlib
 import importlib.util
@@ -48,7 +47,6 @@ from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
 from reef.routing.manifest import PREVIEW_BODY_LIMIT_BYTES, RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import EXPECTED_HASH_HEADER
 
-pytestmark = pytest.mark.unit
 NEW_ROUTER_HASH = "2" * 64
 CONTROL_HEADERS = {"Authorization": "Bearer control"}
 PROVIDER_MODELS = {"student": "student-v1", "teacher": "teacher-v2", "math-student": "math-v1", "retired": "old-v0"}
@@ -259,6 +257,7 @@ REQUEST: dict[str, object] = {
 }
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("model", "text", "target", "reason", "rule", "previews"),
     [
@@ -303,6 +302,7 @@ def test_auto_previews_once_and_a_pin_never_asks_the_router(
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_a_stream_shares_the_selection_and_its_receipt_links_feedback(tmp_path: Path) -> None:
     async def run() -> None:
         async with routed_service(tmp_path) as service:
@@ -332,6 +332,7 @@ def test_a_stream_shares_the_selection_and_its_receipt_links_feedback(tmp_path: 
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_domain_rule_selections_are_served_and_recorded_per_scenario_like_keyword_rules(tmp_path: Path) -> None:
     def receipt_of(text: str, headers: Mapping[str, str], stream: bool) -> str:
         if not stream:
@@ -390,6 +391,7 @@ def test_domain_rule_selections_are_served_and_recorded_per_scenario_like_keywor
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("managed", [False, True])
 @pytest.mark.parametrize("rollout", ["1", "TrUe"])
 def test_routed_rollout_calls_are_refused_before_selection(tmp_path: Path, managed: bool, rollout: str) -> None:
@@ -404,6 +406,7 @@ def test_routed_rollout_calls_are_refused_before_selection(tmp_path: Path, manag
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_forged_conflicting_or_cross_scenario_requests_never_reach_a_model(tmp_path: Path) -> None:
     refused_requests = [
         ([("x-reef-routing-version", "forged")], None, 400, "reserved_header"),
@@ -444,6 +447,7 @@ def test_forged_conflicting_or_cross_scenario_requests_never_reach_a_model(tmp_p
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path) -> None:
     refused_routes = [
         ("POST", "/v1/responses"),
@@ -491,6 +495,7 @@ def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path)
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("failure", "changes", "status", "code"),
     [
@@ -513,6 +518,7 @@ def test_router_failures_have_reef_statuses_and_create_no_record(
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_an_oversized_preview_is_refused_locally_while_the_same_body_can_pin(tmp_path: Path) -> None:
     async def run() -> None:
         async with routed_service(tmp_path) as service:
@@ -528,6 +534,7 @@ def test_an_oversized_preview_is_refused_locally_while_the_same_body_can_pin(tmp
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_a_cancelled_request_closes_its_preview_and_never_dispatches(tmp_path: Path) -> None:
     async def run() -> None:
         async with routed_service(tmp_path, managed=True) as service:
@@ -548,6 +555,7 @@ def test_a_cancelled_request_closes_its_preview_and_never_dispatches(tmp_path: P
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_a_failed_selection_releases_the_policy_before_its_error_response_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -607,6 +615,7 @@ async def start_slow_chat(service: RoutedService, body: bytes) -> tuple[asyncio.
     return request, finish
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("action", ["close", "close_policy"])
 def test_an_admitted_upload_keeps_its_policy_and_holds_activation(tmp_path: Path, action: str) -> None:
     async def run() -> None:
@@ -687,6 +696,7 @@ async def switch_policy_during_generation(service: RoutedService, manifest: Path
     return service.router.snapshot.version
 
 
+@pytest.mark.integration
 def test_a_new_student_receipt_precedes_the_old_teacher_streams_last_token(tmp_path: Path) -> None:
     async def run() -> None:
         finish = asyncio.Event()
@@ -741,6 +751,7 @@ def test_a_new_student_receipt_precedes_the_old_teacher_streams_last_token(tmp_p
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_an_old_json_request_retries_the_old_endpoint_after_policy_activation(tmp_path: Path) -> None:
     async def run() -> None:
         started, abort = asyncio.Event(), asyncio.Event()
@@ -802,6 +813,7 @@ def test_an_old_json_request_retries_the_old_endpoint_after_policy_activation(tm
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_a_managed_child_starts_closed_and_opens_only_after_a_verified_publication(tmp_path: Path) -> None:
     async def run() -> None:
         provider = Provider()
@@ -863,6 +875,7 @@ def test_a_managed_child_starts_closed_and_opens_only_after_a_verified_publicati
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_a_policy_published_during_upload_does_not_reach_the_admitted_request(tmp_path: Path) -> None:
     async def run() -> None:
         async with routed_service(tmp_path, managed=True) as service:
@@ -889,6 +902,7 @@ def test_a_policy_published_during_upload_does_not_reach_the_admitted_request(tm
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("keyword", ["reef_teacher_required", "readiness"])
 def test_startup_accepts_any_valid_readiness_selection(tmp_path: Path, keyword: str) -> None:
     """The readiness message may match a rule; any selection valid for the Scenario passes."""
@@ -902,6 +916,7 @@ def test_startup_accepts_any_valid_readiness_selection(tmp_path: Path, keyword: 
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_startup_fails_when_a_readiness_preview_is_unusable(tmp_path: Path) -> None:
     async def run() -> None:
         with pytest.raises(RoutingRequestError, match="recipe"):
@@ -911,6 +926,7 @@ def test_startup_fails_when_a_readiness_preview_is_unusable(tmp_path: Path) -> N
     asyncio.run(run())
 
 
+@pytest.mark.property
 @pytest.mark.parametrize("status", [400, 403, 409, 413, 429, 502, 503, 504])
 def test_every_routing_failure_status_has_an_http_answer(status: int) -> None:
     error = RoutingRequestError("message", code="routing_code", status=status)
@@ -932,6 +948,7 @@ def control_file(tmp_path: Path, **fields: object) -> Path:
     return path
 
 
+@pytest.mark.integration
 def test_the_control_file_carries_the_selection_credential_and_router_runtime(tmp_path: Path) -> None:
     settings = LifecycleSettings.load(
         control_file(tmp_path, selection_token="selection-secret", router_config_hash=ROUTER_HASH)
@@ -944,6 +961,7 @@ def test_the_control_file_carries_the_selection_credential_and_router_runtime(tm
             LifecycleSettings.load(control_file(tmp_path, **fields))
 
 
+@pytest.mark.integration
 def test_routing_runs_only_as_a_managed_deployment(tmp_path: Path) -> None:
     path = write_manifest(tmp_path / "routing.json", "http://127.0.0.1:9")
     settings = ServiceSettings(routing_manifest=str(path), tokens=("service",))
@@ -975,12 +993,36 @@ def domain_smoke() -> ModuleType:
     return module
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("pid", [-1, 0, 1])
-def test_domain_smoke_rejects_group_or_system_pids_before_doing_work(domain_smoke: ModuleType, pid: int) -> None:
+def test_domain_smoke_rejects_group_or_system_pids_before_doing_work(
+    domain_smoke: ModuleType,
+    pid: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "manifest.yaml"
+    source.write_text("initial")
+    monkeypatch.delenv("REEF_TOKEN", raising=False)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "domain_smoke",
+            "check",
+            "--manifest",
+            str(source),
+            "--updated-manifest",
+            str(tmp_path / "missing"),
+            "--reef-pid",
+            str(pid),
+        ],
+    )
     with pytest.raises(ValueError, match="greater than 1"):
-        domain_smoke.check(argparse.Namespace(reef_pid=pid))
+        domain_smoke.main()
+    assert source.read_text() == "initial"
 
 
+@pytest.mark.integration
 def test_domain_smoke_does_not_forward_credentials_on_redirect(domain_smoke: ModuleType) -> None:
     async def run() -> None:
         forwarded: list[str] = []
@@ -1006,6 +1048,7 @@ def test_domain_smoke_does_not_forward_credentials_on_redirect(domain_smoke: Mod
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_the_tutorial_domain_smoke_writes_manifests_that_differ_only_in_a_reloadable_rule(
     tmp_path: Path, domain_smoke: ModuleType
 ) -> None:
@@ -1027,6 +1070,7 @@ def test_the_tutorial_domain_smoke_writes_manifests_that_differ_only_in_a_reload
     assert initial.scenarios["math-opd"].target_for_rule("math_request") == "math-teacher"
 
 
+@pytest.mark.integration
 def test_the_tutorial_fake_provider_serves_auto_pin_json_sse_and_feedback(tmp_path: Path) -> None:
     """The provider the tutorial starts passes Reef's provider check and answers both response modes."""
     script = Path(__file__).resolve().parents[2] / "tutorials/semantic-router/fake_provider.py"

@@ -55,7 +55,7 @@ def registered_operations(routes: Iterable[web.AbstractRoute]) -> set[str]:
     return operations
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_every_route_of_every_service_is_a_public_route_and_every_public_route_is_served(dispatcher_stack) -> None:
     def dispatcher(*services: str):
         # Without services, the dispatcher runs every service in one process.
@@ -88,7 +88,7 @@ def test_every_route_of_every_service_is_a_public_route_and_every_public_route_i
     assert set(ROUTES) - served == {"inference.get_readiness"}
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_model_routes_are_the_routes_of_a_clients_model_calls_and_the_token_count() -> None:
     assert (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens") == INFERENCE_PATHS
     assert all(ROUTES[name].scenario_header for name, route in ROUTES.items() if route.path in INFERENCE_PATHS)
@@ -103,7 +103,7 @@ def opened(pattern: re.Pattern[str]) -> set[str]:
     }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_routes_that_a_scoped_credential_opens_come_from_the_table() -> None:
     assert opened(PAGE_ROUTES) == {"system.get_artifact_page", "system.get_request_page"}
     assert opened(EVALUATION_ROUTES) == {
@@ -121,7 +121,7 @@ def test_the_routes_that_a_scoped_credential_opens_come_from_the_table() -> None
     assert not PAGE_ROUTES.match("/reef/harness/artifacts/1234567890/page")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_route_that_a_download_signature_opens_is_added_as_a_signed_download(dispatcher_stack) -> None:
     data = dispatcher_stack.enter_context(
         assemble_dispatcher(
@@ -144,7 +144,7 @@ def test_a_route_that_a_download_signature_opens_is_added_as_a_signed_download(d
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_target_comes_from_the_path_or_the_scenario_header() -> None:
     hold = ROUTES["data.put_hold"]
     path = {"owner": "team", "scenario": "math", "sets": "benchmarks", "name": "b"}
@@ -179,7 +179,7 @@ def test_the_target_comes_from_the_path_or_the_scenario_header() -> None:
         hold.target({"owner": "team"}, {}, {})
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("method", "path", "fields", "message"),
     [
@@ -201,16 +201,28 @@ def test_a_public_route_refuses_access_values_that_do_not_hold_together(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         PublicRoute(method, path, **fields)
+    # The same bad combination must fail when a route also carries a path matcher.
+    patterned = path.replace("{scenario}", "{scenario:[a-z]+}") + "/{id:[0-9]+}"
+    with pytest.raises(ValueError, match=message):
+        PublicRoute(method, patterned, **fields)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("fields", [{"scenario": ""}, {"owner": ""}, {"scenario": 1}])
-def test_a_route_target_names_a_scenario_and_an_owner_or_none(fields: dict) -> None:
-    with pytest.raises(ValueError):
-        RouteTarget(**{"scenario": None, "owner": None, **fields})
+@pytest.mark.property
+def test_a_route_target_names_a_scenario_and_an_owner_or_none() -> None:
+    from itertools import product
+
+    valid = (None, "a", "team")
+    values = (*valid, "", False, 1)
+    for scenario, owner in product(values, repeat=2):
+        if scenario in valid and owner in valid:
+            target = RouteTarget(scenario, owner)
+            assert (target.scenario, target.owner) == (scenario, owner)
+        else:
+            with pytest.raises(ValueError):
+                RouteTarget(scenario, owner)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_add_public_route_registers_head_only_when_enabled() -> None:
     app = web.Application()
 
@@ -230,7 +242,7 @@ def test_add_public_route_registers_head_only_when_enabled() -> None:
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_app_builders_forward_custom_authorizer(dispatcher_stack) -> None:
     import asyncio
 

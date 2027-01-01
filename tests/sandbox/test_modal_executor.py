@@ -89,12 +89,14 @@ class Sandbox:
         self.terminated = True
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_settings_take_the_modal_options_and_refuse_the_local_sandboxs() -> None:
-    executor = ModalExecutor.from_config(
+    executor = remote_executor(
+        "modal",
         {"modal_app": "reef-x", "modal_cpu": 2, "modal_memory_mb": 4096, "forward_ports": [8900, 8900, 8901]},
         {},
     )
+    assert isinstance(executor, ModalExecutor)
     assert (executor.app_name, executor.cpu, executor.memory_mb) == ("reef-x", 2.0, 4096)
     assert executor.forward_ports == (8900, 8901)
     for section, message in [
@@ -106,10 +108,10 @@ def test_the_settings_take_the_modal_options_and_refuse_the_local_sandboxs() -> 
         ({"env_from": ["MISSING"]}, "requires environment variable 'MISSING'"),
     ]:
         with pytest.raises(SandboxUnavailableError, match=message):
-            ModalExecutor.from_config(section, {})
+            build_executor({"provider": "modal", **section}, environ={})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_factory_builds_each_provider_from_its_own_options(monkeypatch) -> None:
     monkeypatch.setattr(ModalExecutor, "preflight", lambda self: None)
     built = build_executor({"provider": "modal", "modal_app": "reef-y"})
@@ -126,16 +128,25 @@ def test_the_factory_builds_each_provider_from_its_own_options(monkeypatch) -> N
         build_executor({"provider": "docker"})
 
 
-@pytest.mark.unit
-def test_a_program_runs_from_the_named_image_or_one_built_from_its_npm_package() -> None:
-    bound, binary = ModalExecutor().for_program(Program())
+@pytest.mark.integration
+def test_a_program_runs_from_the_named_image_or_one_built_from_its_npm_package(monkeypatch) -> None:
+    built, registry = Sandbox(), Sandbox()
+    created = fake_modal(monkeypatch, [built, registry])
+    bound, binary = remote_executor("modal", {}, {}).for_program(Program())
     assert isinstance(bound, ModalExecutor) and (bound.npm_package, bound.binary, binary) == ("pi@1.0.0", "pi", "pi")
-    named, _ = ModalExecutor(image="registry/pi:1").for_program(Program(npm_package=""))
+    named, _ = remote_executor("modal", {"modal_image": "registry/pi:1"}, {}).for_program(Program(npm_package=""))
     assert isinstance(named, ModalExecutor) and (named.image, named.npm_package) == ("registry/pi:1", "")
     with pytest.raises(SandboxUnavailableError, match="requires an explicit modal_image"):
         ModalExecutor().for_program(Program(npm_package=""))
     with pytest.raises(SandboxUnavailableError, match="manages its own containers"):
         ModalExecutor().for_program(Program(self_isolating=True))
+    assert not created
+    bound.open().close()
+    named.open().close()
+    package, named_image = created
+    assert "npm install -g pi@1.0.0" in package["image"].steps
+    assert named_image["image"].steps == ("registry/pi:1",)
+    assert built.terminated and registry.terminated
 
 
 def fake_modal(monkeypatch, sandboxes: list[Any]) -> list[dict[str, Any]]:
@@ -179,7 +190,7 @@ def fake_modal(monkeypatch, sandboxes: list[Any]) -> list[dict[str, Any]]:
     return created
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_session_starts_a_tagged_sandbox_with_a_tunnel_for_each_forwarded_port(monkeypatch) -> None:
     sandbox = Sandbox()
     created = fake_modal(monkeypatch, [sandbox])
@@ -236,7 +247,7 @@ class TaggedSandbox(Sandbox):
         return self.tags
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_restart_stops_only_the_sandboxes_its_deployment_left(monkeypatch) -> None:
     # Each call for a sandbox waits for the others: Reef sends them at the same time.
     answering = threading.Barrier(4)
@@ -256,22 +267,25 @@ def test_a_restart_stops_only_the_sandboxes_its_deployment_left(monkeypatch) -> 
     assert ModalExecutor().reap() == 0
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_listing_that_fails_later_still_stops_the_leftovers_it_gave(monkeypatch) -> None:
-    left = TaggedSandbox("team", threading.Barrier(1))
-
     def listing(*, app_id: str, tags: dict[str, str]) -> Iterator[TaggedSandbox]:
-        yield left
+        yield from sandboxes[:limit]
         raise OSError("the listing failed")
 
     fake_modal(monkeypatch, [])
     monkeypatch.setattr(sys.modules["modal"].Sandbox, "list", staticmethod(listing))
-    with pytest.raises(OSError, match="the listing failed"):
-        ModalExecutor(owner="team").reap()
-    assert left.terminated
+    owners = ("team", "other", "team")
+    for limit in range(len(owners) + 1):
+        sandboxes = [TaggedSandbox(owner, threading.Barrier(1)) for owner in owners]
+        with pytest.raises(OSError, match="the listing failed"):
+            ModalExecutor(owner="team").reap()
+        assert [box.terminated for box in sandboxes] == [
+            i < limit and owner == "team" for i, owner in enumerate(owners)
+        ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_process_runs_in_the_jail_under_its_limit_with_the_deployments_environment(tmp_path, monkeypatch) -> None:
     root = tmp_path / "run"
     (root / "workspace").mkdir(parents=True)
@@ -298,7 +312,7 @@ def test_a_process_runs_in_the_jail_under_its_limit_with_the_deployments_environ
     assert options["env"] == {"CALLER": "1", "DEPLOYMENT": "yes"}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_process_past_its_limit_is_a_timeout_and_a_failed_command_is_a_launch_error(tmp_path, monkeypatch) -> None:
     root = tmp_path / "run"
     (root / "workspace").mkdir(parents=True)
@@ -315,7 +329,7 @@ def test_a_process_past_its_limit_is_a_timeout_and_a_failed_command_is_a_launch_
         ModalSession(Sandbox(Process(2, stderr="no such file"))).run("false")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_root_is_copied_in_and_back_through_the_sandboxs_files(tmp_path) -> None:
     class LocalSandbox(Sandbox):
         """Runs each shell command on this host with the sandbox's paths under ``base``."""
@@ -351,7 +365,7 @@ def test_a_root_is_copied_in_and_back_through_the_sandboxs_files(tmp_path) -> No
     assert (root / "workspace" / "answer.md").read_text() == "42"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_long_modal_session_propagates_answer_seconds_to_relay_and_pump(monkeypatch) -> None:
     sandbox = Sandbox()
     fake_modal(monkeypatch, [sandbox])

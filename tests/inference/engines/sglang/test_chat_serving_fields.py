@@ -13,14 +13,26 @@ def handler() -> SGLangInferenceHandler:
     )
 
 
-@pytest.mark.unit
-def test_the_fields_take_the_scenario_value_else_the_sampling_default():
-    assert handler().serving_config({}) == {"temperature": 0.7}
-    assert handler().serving_config({"top_p": 0.9, "top_k": -1}) == {"temperature": 0.7, "top_p": 0.9, "top_k": -1}
-    assert handler().serving_config({"temperature": 0}) == {"temperature": 0}
+@pytest.mark.property
+def test_the_client_then_the_scenario_then_the_handler_set_each_sampling_field():
+    from itertools import product
+
+    backend = handler()
+    overrides = {"temperature": 0, "top_p": 0.9, "top_k": -1}
+    explicit = {"temperature": 1.0, "top_p": 0.6, "top_k": 5}
+    for enabled in product((True, False), repeat=len(overrides)):
+        scenario = {field: overrides[field] for field, active in zip(overrides, enabled, strict=True) if active}
+        config = backend.serving_config(scenario)
+        assert config == {"temperature": 0.7, **scenario}
+        for field, value in explicit.items():
+            body = {"model": "m", "messages": [], **dict.fromkeys(overrides), field: value}
+            before = dict(body)
+            sent = backend.request_payload(body, serving_config={**config, "min_replicas": 1})
+            assert sent == {**before, **config, field: value}
+            assert body == before
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "override",
     [
@@ -35,13 +47,9 @@ def test_the_fields_take_the_scenario_value_else_the_sampling_default():
     ],
 )
 def test_another_field_or_value_is_refused(override):
-    with pytest.raises(ValueError):
-        handler().serving_config(override)
-
-
-@pytest.mark.unit
-def test_a_scenario_value_applies_only_where_the_client_sets_none():
-    body = {"model": "m", "messages": [], "temperature": 1.0, "top_p": None}
-    sent = handler().request_payload(body, serving_config={"temperature": 0.3, "top_p": 0.9, "min_replicas": 1})
-    assert sent == {"model": "m", "messages": [], "temperature": 1.0, "top_p": 0.9}
-    assert body["top_p"] is None
+    backend = handler()
+    for baseline in ({}, {"temperature": 1.0, "top_p": 1.0, "top_k": 1}):
+        valid = backend.serving_config(baseline)
+        with pytest.raises(ValueError, match=next(iter(override))):
+            backend.serving_config({**baseline, **override})
+        assert backend.serving_config(baseline) == valid

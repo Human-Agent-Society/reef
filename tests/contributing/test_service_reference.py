@@ -37,23 +37,23 @@ def reference(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return importlib.import_module("check_service_reference")
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_the_page_is_the_generator_output(reference: ModuleType) -> None:
     assert reference.HTTP_ROUTES.read_text(encoding="utf-8") == reference.http_routes(), f"run: {reference.COMMAND}"
     assert reference.PAGE.read_text(encoding="utf-8") == reference.render(), f"run: {reference.COMMAND}"
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_every_message_lists_its_json_keys(reference: ModuleType) -> None:
     assert reference.undocumented() == []
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_there_is_one_contract_for_each_service_in_the_order_of_the_service_names() -> None:
     assert tuple(service.name for service in SERVICES) == SERVICE_NAMES
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_every_queue_contract_in_the_code_is_registered() -> None:
     assert tuple(catalog.CONTRACTS) == tuple(queue.name for queue in QUEUES)
     assert all(catalog.CONTRACTS[queue.name] is queue for queue in QUEUES)
@@ -81,7 +81,7 @@ def test_every_queue_contract_in_the_code_is_registered() -> None:
     assert sorted(declared) == sorted(catalog.CONTRACTS)
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_data_operations_cover_exactly_the_registered_kinds() -> None:
     for queue in QUEUES:
         for kind in queue.kinds:
@@ -97,14 +97,14 @@ def test_data_operations_cover_exactly_the_registered_kinds() -> None:
             assert sorted(resource.operations.values()) == sorted(kind.kind for kind in queue.kinds)
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_each_queue_names_real_roles() -> None:
     for queue in QUEUES:
         assert set(queue.producers) <= set(SERVICE_NAMES), queue.name
         assert set(queue.consumers) <= set(SERVICE_NAMES), queue.name
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_the_services_diagram_names_every_queue_and_every_service() -> None:
     """The page shows docs/assets/services-light.svg; a new queue or service is drawn there too
     (docs/assets/render_service_architecture.py)."""
@@ -114,7 +114,7 @@ def test_the_services_diagram_names_every_queue_and_every_service() -> None:
     assert missing == [], f"the services diagram does not name {missing}"
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_runtime_openapi_covers_the_exact_authenticated_domain_routes() -> None:
     """Every publicized verb and path has one handler and every internal route has one contract."""
     operations = [
@@ -152,7 +152,7 @@ def schema_keys(name: str, schemas: dict[str, dict]) -> set[str]:
     return keys
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_message_schemas_declare_the_documented_json_keys(reference: ModuleType) -> None:
     schemas = message_schemas()
     for message in {
@@ -163,7 +163,7 @@ def test_message_schemas_declare_the_documented_json_keys(reference: ModuleType)
         assert schema_keys(message.__name__, schemas) == documented, message.__name__
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_runtime_openapi_submits_and_returns_every_payload_key() -> None:
     schemas = message_schemas()
     specs = [yaml.safe_load(path.read_text(encoding="utf-8")) for path in (DATA_API / "runtime").glob("*.yaml")]

@@ -74,7 +74,7 @@ def rollout_data(payload: dict) -> dict:
     return to_slime_rollout_data(payload, family(payload["loss"]))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_rollout_groups_count_only_trained_tokens_but_expand_advantages_over_each_response() -> None:
     # Try every grouping of three rows, including non-adjacent matches and sparse rollout IDs.
     rows = [
@@ -107,7 +107,7 @@ def test_rollout_groups_count_only_trained_tokens_but_expand_advantages_over_eac
         ], ids
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_to_slime_rollout_data_rejects_non_empty_log_prob_shape_mismatch() -> None:
     with pytest.raises(ValueError, match="log_prob"):
         rollout_data(
@@ -118,14 +118,14 @@ def test_to_slime_rollout_data_rejects_non_empty_log_prob_shape_mismatch() -> No
         )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_batch_with_rows_without_log_probs_ships_none() -> None:
     # The actor computes the old-policy log-probabilities, so a rendered row next to recorded ones is no error.
     data = rollout_data(wire_payload(log_probs=[[], [0.3, 0.4], [0.5, 0.6]], loss="sft"))
     assert "rollout_log_probs" not in data
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "payload, message",
     [
@@ -169,7 +169,7 @@ def slime_payload(
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_assembled_multi_turn_sample_uses_existing_slime_payload_path() -> None:
     sample = policy_trajectory(
         "harbor-report",
@@ -205,7 +205,7 @@ def grouped_batch(groups: int, size: int, data_id: str = "batch") -> JobData:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_slime_preparation_epochs_repeat_rollouts_with_distinct_ids() -> None:
     batch = grouped_batch(groups=2, size=2)
 
@@ -217,7 +217,7 @@ def test_slime_preparation_epochs_repeat_rollouts_with_distinct_ids() -> None:
     assert payload["external_step_sizes"] == [1] * 6
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_slime_preparation_shuffle_is_deterministic_per_batch_and_keeps_groups_contiguous() -> None:
     scheduling = StepScheduling(epochs=2, shuffle=True)
     first = slime_payload(grouped_batch(8, 2, "b-1"), "pg", tuple(range(16)), scheduling, step_size=2)
@@ -247,7 +247,7 @@ def test_slime_preparation_shuffle_is_deterministic_per_batch_and_keeps_groups_c
         assert advantage == g * 2 + s
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_to_slime_rollout_data_validates_step_layout() -> None:
     sample = ["a", [1, 2], [1], [-0.1], 0.5]
     payload = {

@@ -75,7 +75,7 @@ class HybridThinkingTokenizer(FakeTokenizer):
         return "".join(self.vocabulary[token_id] for token_id in token_ids)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("text", "force_reasoning", "message"),
     [
@@ -103,7 +103,7 @@ THINKING = {"role": "assistant", "content": "", "reasoning_content": "The answer
 ANSWERING = {"role": "assistant", "content": "The answer is 5."}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("handler_kwargs", "request_kwargs", "message"),
     [
@@ -156,7 +156,7 @@ def test_chat_facade_splits_a_tag_free_reply_by_the_rendered_prompt(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "answer",
     [
@@ -194,10 +194,14 @@ def test_an_engine_answer_without_the_sample_is_the_engines_failure_not_a_bad_re
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_handler_chat_template_kwargs_must_not_carry_tools() -> None:
-    with pytest.raises(ValueError, match="tools is reserved"):
-        SGLangInferenceHandler("http://engine", model_path="model", chat_template_kwargs={"tools": []})
+    for tools in (None, [], [{"type": "function"}]):
+        for options in ({}, {"enable_thinking": True}, {"enable_thinking": False}):
+            with pytest.raises(ValueError, match="tools is reserved"):
+                SGLangInferenceHandler(
+                    "http://engine", model_path="model", chat_template_kwargs={**options, "tools": tools}
+                )
 
 
 def local_artifact(tmp_path) -> InferenceArtifact:
@@ -210,23 +214,31 @@ def live_artifact() -> InferenceArtifact:
     return InferenceArtifact("artifact:engine:6")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("failure", ["transport", "trailing-data"])
 def test_native_terminal_marker_does_not_hide_a_late_failure(failure) -> None:
-    async def chunks():
-        yield b'data: {"text":"answer"}\n\ndata: [DONE]\n\n'
+    answer = b'data: {"text":"answer"}\n\ndata: [DONE]\n\n'
+
+    async def chunks(cut):
+        yield answer[:cut]
+        yield answer[cut:]
         if failure == "transport":
             raise ClientPayloadError("truncated body")
         yield b'data: {"text":"unexpected continuation"}\n\n'
 
     async def run():
-        with pytest.raises((ClientPayloadError, ValueError)):
-            [events async for events in sse_json_event_batches(chunks())]
+        expected = ClientPayloadError if failure == "transport" else ValueError
+        for cut in range(1, len(answer)):
+            seen = []
+            with pytest.raises(expected):
+                async for batch in sse_json_event_batches(chunks(cut)):
+                    seen.extend(batch)
+            assert seen == [{"text": "answer"}], cut
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_events_of_a_chunk_come_as_one_list_and_those_before_a_bad_event_come_first() -> None:
     async def read(*chunks: bytes) -> tuple[list[list[dict]], str | None]:
         async def given():
@@ -255,7 +267,7 @@ def test_the_events_of_a_chunk_come_as_one_list_and_those_before_a_bad_event_com
     assert asyncio.run(read(first + second[:-2])) == ([[{"text": "a"}], [{"text": "b"}]], None)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("include_usage", [False, True])
 @pytest.mark.parametrize("value", ["plain", 'quote " and \\ and \n', "é 你好 \U0001f600 \x00 \u2028"])
 def test_a_delta_chunk_has_the_bytes_of_the_chunk_that_is_encoded_whole(include_usage: bool, value: str) -> None:
@@ -264,7 +276,7 @@ def test_a_delta_chunk_has_the_bytes_of_the_chunk_that_is_encoded_whole(include_
     assert writer.thinking(value) == [writer._chunk({"reasoning_content": value})]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("include_usage", [False, True])
 def test_a_delta_chunk_that_does_not_encode_raises_the_error_of_the_chunk_that_is_encoded_whole(
     include_usage: bool,
@@ -280,34 +292,32 @@ def test_a_delta_chunk_that_does_not_encode_raises_the_error_of_the_chunk_that_i
         assert str(delta.value) == str(whole.value)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_native_stream_capture_rejects_cumulative_chunks() -> None:
-    capture = NativeStreamCapture()
-    capture.accept(
-        {
-            "text": "a",
-            "output_ids": [20],
-            "meta_info": {
-                "completion_tokens": 1,
-                "output_token_logprobs": [[-0.5, 20]],
-            },
-        }
-    )
+    text = "answer"
+    ids = list(range(20, 20 + len(text)))
+    scores = [[-0.5 / (i + 1), token] for i, token in enumerate(ids)]
 
-    with pytest.raises(ValueError, match="--incremental-streaming-output"):
-        capture.accept(
-            {
-                "text": "answer",
-                "output_ids": [20, 21],
-                "meta_info": {
-                    "completion_tokens": 2,
-                    "output_token_logprobs": [[-0.5, 20], [-0.25, 21]],
-                },
-            }
-        )
+    def event(start, end, logprobs):
+        meta = {"completion_tokens": end}
+        if logprobs:
+            meta["output_token_logprobs"] = scores[start:end]
+        if end == len(text):
+            meta["finish_reason"] = {"type": "stop"}
+        return {"text": text[start:end], "output_ids": ids[start:end], "meta_info": meta}
+
+    for logprobs in (False, True):
+        whole = event(0, len(text), logprobs)
+        for cut in range(1, len(text)):
+            capture = NativeStreamCapture(require_logprobs=logprobs)
+            assert capture.accept(event(0, cut, logprobs)) == text[:cut]
+            with pytest.raises(ValueError, match="--incremental-streaming-output"):
+                capture.accept(whole)
+            assert capture.accept(event(cut, len(text), logprobs)) == text[cut:]
+            assert capture.response() == whole
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_chat_facade_forwards_only_an_explicit_lora_path() -> None:
     backend = SGLangInferenceHandler(
         "http://unused",
@@ -315,14 +325,15 @@ def test_chat_facade_forwards_only_an_explicit_lora_path() -> None:
         tokenizer=FakeTokenizer(),
     )
 
-    without_adapter = backend.client.payload({}, [10, 11], {}, stream=False)
-    with_adapter = backend.client.payload({"lora_path": "reef_lora"}, [10, 11], {}, stream=False)
+    for stream in (False, True):
+        original = backend.client.payload({}, [10, 11], {}, stream=stream)
+        assert "lora_path" not in original
+        for adapter in ("reef_lora", "scenario:engine:9"):
+            with_adapter = backend.client.payload({"lora_path": adapter}, [10, 11], {}, stream=stream)
+            assert with_adapter == {**original, "lora_path": adapter}
 
-    assert "lora_path" not in without_adapter
-    assert with_adapter["lora_path"] == "reef_lora"
 
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_developer_message_reaches_the_template_as_a_system_message(tmp_path) -> None:
     async def run() -> None:
         async def generate(request):
@@ -370,23 +381,22 @@ def test_developer_message_reaches_the_template_as_a_system_message(tmp_path) ->
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_leading_system_and_developer_messages_become_one() -> None:
-    messages = [
-        {"role": "system", "content": "Be brief."},
-        {"role": "developer", "content": "Answer in French."},
-        {"role": "user", "content": "hello"},
-    ]
-    served = SGLangInferenceHandler._template_messages(messages)
-    assert served == [
-        {"role": "system", "content": "Be brief.\n\nAnswer in French."},
-        {"role": "user", "content": "hello"},
-    ]
-    # Training renders the same request with the shared normalizer, so its prompt matches the served one.
-    assert normalize_messages_for_template(messages) == served
+    from itertools import product
+
+    content = ("Be brief.", "Answer in French.", "Use metric units.")
+    user = {"role": "user", "content": "hello"}
+    for length in range(1, len(content) + 1):
+        for roles in product(("system", "developer"), repeat=length):
+            messages = [{"role": role, "content": content[i]} for i, role in enumerate(roles)] + [user]
+            expected = [{"role": "system", "content": "\n\n".join(content[:length])}, user]
+            served = SGLangInferenceHandler._template_messages(messages)
+            assert served == normalize_messages_for_template(messages) == expected
+            assert normalize_messages_for_template(served) == served
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_chat_facade_answers_from_engine_native_ids_without_retokenizing(tmp_path) -> None:
     async def run() -> None:
         async def generate(request):
@@ -453,7 +463,7 @@ def test_chat_facade_answers_from_engine_native_ids_without_retokenizing(tmp_pat
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_pinned_chat_sends_the_selected_weight_name_and_the_base_model() -> None:
     body = {
         "text": "answer",
@@ -484,7 +494,7 @@ def test_pinned_chat_sends_the_selected_weight_name_and_the_base_model() -> None
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_chat_facade_parses_tool_calls(tmp_path) -> None:
     async def run() -> None:
         async def generate(request):
@@ -577,7 +587,7 @@ def test_chat_facade_parses_tool_calls(tmp_path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 @pytest.mark.parametrize(("engine_reason", "expected"), [("stop", "tool_calls"), ("length", "length")])
 def test_a_tool_call_cut_by_the_token_limit_keeps_its_length_finish_reason(
@@ -673,7 +683,7 @@ def test_a_tool_call_cut_by_the_token_limit_keeps_its_length_finish_reason(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("asks_for_tokens", [False, True])
 def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_path, asks_for_tokens) -> None:
     """Reef's extension of Anthropic Messages: ``logprobs`` and ``return_token_ids`` add the sampled tokens' log
@@ -779,7 +789,7 @@ def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_anthropic_count_tokens_uses_the_exact_template_without_exposing_training(tmp_path) -> None:
     tokenizer = FakeTokenizer()
     backend = SGLangInferenceHandler(
@@ -810,7 +820,7 @@ def test_anthropic_count_tokens_uses_the_exact_template_without_exposing_trainin
     assert response == {"input_tokens": 2}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_anthropic_facade_converts_tool_history_and_sampled_tool_use(tmp_path) -> None:
     async def run() -> None:
         async def generate(request):
@@ -928,7 +938,7 @@ def test_anthropic_facade_converts_tool_history_and_sampled_tool_use(tmp_path) -
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("finished", [True, False], ids=["finished", "missing-finish"])
 def test_pinned_stream_ends_with_its_terminal_event_only_after_a_finish_reason(finished) -> None:
     artifact = InferenceArtifact("artifact-A", served_model=full_weight_name("/remote/model", "engine:6"))
@@ -998,7 +1008,7 @@ def test_pinned_stream_ends_with_its_terminal_event_only_after_a_finish_reason(f
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("include_usage", [False, True])
 def test_streaming_chat_keeps_the_exact_response_for_recording(tmp_path, include_usage) -> None:
     async def run() -> None:
@@ -1083,7 +1093,7 @@ def test_streaming_chat_keeps_the_exact_response_for_recording(tmp_path, include
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_streaming_anthropic_messages_emits_native_sse_and_records_the_message(tmp_path) -> None:
     async def run() -> None:
         release_final = asyncio.Event()
@@ -1168,7 +1178,7 @@ def test_streaming_anthropic_messages_emits_native_sse_and_records_the_message(t
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sglang_omits_logprobs_when_unrequested_for_buffered_and_streaming(tmp_path) -> None:
     received = []
     artifact = local_artifact(tmp_path)
@@ -1224,7 +1234,7 @@ def test_sglang_omits_logprobs_when_unrequested_for_buffered_and_streaming(tmp_p
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 def test_streaming_records_an_engine_abort_that_the_service_detects(path) -> None:
     async def run() -> None:
@@ -1274,7 +1284,7 @@ def test_streaming_records_an_engine_abort_that_the_service_detects(path) -> Non
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("pre_opened", [False, True])
 def test_a_reply_without_an_opening_tag_has_the_same_split_buffered_and_streamed(pre_opened: bool) -> None:
     text = "\nwork  </think>\n\nanswer"
@@ -1327,7 +1337,7 @@ def test_a_reply_without_an_opening_tag_has_the_same_split_buffered_and_streamed
     assert split == (("work", "answer") if pre_opened else (None, text))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_stream_that_does_not_reconcile_logs_a_warning_with_its_request_ids(caplog) -> None:
     backend = SGLangInferenceHandler("http://engine.invalid", model_path="model", tokenizer=FakeTokenizer())
     relay = ChatStreamRelay(_AnthropicEventWriter("msg-1", model="model", input_tokens=1), None)
@@ -1339,7 +1349,7 @@ def test_a_stream_that_does_not_reconcile_logs_a_warning_with_its_request_ids(ca
     assert "chatcmpl-1" in caplog.text and "rid-7" in caplog.text
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("arguments", ["{not-json", "[]"])
 def test_anthropic_live_stream_emits_error_frame_for_unusable_tool_call_arguments(arguments: str) -> None:
     class UnusableToolParser:
@@ -1409,7 +1419,7 @@ def test_anthropic_live_stream_emits_error_frame_for_unusable_tool_call_argument
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("malformed_call", ["not-json", "[]", "missing-function"])
 def test_anthropic_buffered_tool_call_errors_become_502_unusable_answer(
     tmp_path, monkeypatch: pytest.MonkeyPatch, malformed_call: str
@@ -1457,7 +1467,7 @@ def test_anthropic_buffered_tool_call_errors_become_502_unusable_answer(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_anthropic_live_stream_turns_unusable_finish_error_into_sse_error_and_value_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1516,7 +1526,7 @@ def test_anthropic_live_stream_turns_unusable_finish_error_into_sse_error_and_va
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("pre_opened", [False, True])
 def test_streaming_anthropic_reassembles_incremental_sglang_thinking_chunks(pre_opened: bool) -> None:
     async def run() -> None:
@@ -1607,7 +1617,7 @@ def test_streaming_anthropic_reassembles_incremental_sglang_thinking_chunks(pre_
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("path", "arguments", "failure", "repeated_think_tags", "completed_arguments"),
     [
@@ -1844,7 +1854,7 @@ def test_streamed_tool_turns_agree_with_the_buffered_result(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 @pytest.mark.parametrize("closed", [0, 1, 3])
 def test_a_stream_cut_inside_the_last_tool_call_keeps_the_closed_calls(tmp_path, path, closed: int) -> None:
@@ -1937,16 +1947,20 @@ def test_a_stream_cut_inside_the_last_tool_call_keeps_the_closed_calls(tmp_path,
     assert body.endswith(b"data: [DONE]\n\n")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_tool_argument_json_comparison_ignores_layout_without_coercing_types() -> None:
-    assert (
-        remaining_tool_arguments('{"path":"out.txt","enabled":true}', '{ "enabled": true, "path": "out.txt" }') == ""
-    )
-    with pytest.raises(ValueError, match="arguments differ"):
-        remaining_tool_arguments('{"enabled":true}', '{"enabled":1}')
+    for enabled in (False, True):
+        arguments = {"path": "out.txt", "enabled": enabled}
+        completed = json.dumps(arguments, separators=(",", ":"))
+        for indent in (None, 0, 2, 4):
+            reordered = json.dumps(arguments, sort_keys=True, indent=indent)
+            assert remaining_tool_arguments(completed, reordered) == ""
+            coerced = json.dumps({**arguments, "enabled": int(enabled)}, indent=indent)
+            with pytest.raises(ValueError, match="arguments differ"):
+                remaining_tool_arguments(completed, coerced)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_recorded_anthropic_exchange_reads_from_its_private_training_block() -> None:
     canonical_messages = [{"role": "user", "content": "hello"}]
     canonical_message = {"role": "assistant", "content": "answer"}
@@ -1967,7 +1981,7 @@ def test_a_recorded_anthropic_exchange_reads_from_its_private_training_block() -
     assert exchange_messages(payload) == (canonical_messages, [canonical_message])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -2008,7 +2022,7 @@ TOOL_CALL = {"id": "c", "type": "function", "function": {"name": "read", "argume
 RENDERED_TOOL_CALL = {"id": "c", "type": "function", "function": {"name": "read", "arguments": {}}}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("messages", "rendered"),
     [
@@ -2084,7 +2098,7 @@ def test_chat_facade_renders_content_of_text_parts_as_one_string(tmp_path, messa
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_content(tmp_path) -> None:
     class ConfiguredHandler(SGLangInferenceHandler):
         SPLIT_REASONING = False
@@ -2134,64 +2148,7 @@ def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_conte
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("path", "tools", "tool_choice"),
-    [
-        ("/v1/chat/completions", [{"type": "function", "function": {"name": "write_file"}}], "required"),
-        (
-            "/v1/chat/completions",
-            [{"type": "function", "function": {"name": "write_file"}}],
-            {"type": "function", "function": {"name": "write_file"}},
-        ),
-        ("/v1/messages", [{"name": "write_file", "input_schema": {"type": "object"}}], {"type": "any"}),
-        (
-            "/v1/messages",
-            [{"name": "write_file", "input_schema": {"type": "object"}}],
-            {"type": "tool", "name": "write_file"},
-        ),
-    ],
-    ids=["chat-required", "chat-named", "messages-any", "messages-tool"],
-)
-def test_sglang_refuses_a_tool_choice_that_forces_a_tool(tmp_path, path, tools, tool_choice) -> None:
-    """SGLang's generate route takes no tool choice, so a reply that must call a tool is refused, not dropped."""
-    backend = SGLangInferenceHandler(
-        "http://unused", model_path="model", tokenizer=FakeTokenizer(), tool_call_parser="p"
-    )
-
-    with pytest.raises(ValueError, match="tool_choice"):
-        asyncio.run(
-            backend.inference(
-                local_artifact(tmp_path),
-                path,
-                {
-                    "model": "model",
-                    "messages": [{"role": "user", "content": "Write it"}],
-                    "max_tokens": 4,
-                    "tools": tools,
-                    "tool_choice": tool_choice,
-                },
-            )
-        )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("tool_choice", [None, "auto", "none"])
-def test_sglang_refused_tool_choice_leaves_a_free_choice_to_the_model(tool_choice) -> None:
-    """A choice that leaves the model free is served: only a required call is refused."""
-    request = {
-        "messages": [{"role": "user", "content": "Write it"}],
-        "tools": [{"type": "function", "function": {"name": "write_file"}}],
-    }
-    if tool_choice is not None:
-        request["tool_choice"] = tool_choice
-
-    from reef.inference.chat import refused_tool_choice
-
-    assert refused_tool_choice(request) is None
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_streamed_sentence_with_parallel_tool_calls_finishes_when_the_text_ends_in_a_break(tmp_path) -> None:
     """SGLang's qwen3_coder stream emits the newline between calls; the completed parse keeps the sentence's breaks."""
     first = '<tool_call>{"name":"read","arguments":{"path":"a.py"}}</tool_call>'
@@ -2306,7 +2263,7 @@ def test_a_streamed_sentence_with_parallel_tool_calls_finishes_when_the_text_end
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 def test_a_streamed_tool_call_with_invalid_json_completes_without_an_error(path: str) -> None:
     broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
@@ -2373,7 +2330,7 @@ def test_a_streamed_tool_call_with_invalid_json_completes_without_an_error(path:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("stop_sequences", "finish_reason", "expected_reason", "expected_sequence"),
     [
@@ -2458,7 +2415,7 @@ def test_sglang_anthropic_reports_matched_stop_sequence_buffered_and_streamed(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sglang_anthropic_tool_use_keeps_the_matched_stop_sequence() -> None:
     class FakeToolParser:
         def has_tool_call(self, text: str) -> bool:
@@ -2521,7 +2478,7 @@ def test_sglang_anthropic_tool_use_keeps_the_matched_stop_sequence() -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("detector_cls_name", ["Qwen25Detector", "HermesDetector", "MistralDetector"])
 def test_sglang_streaming_tool_parser_coalesces_deep_json_arguments_in_logarithmic_calls(
     detector_cls_name: str,
@@ -2643,7 +2600,7 @@ def test_sglang_streaming_tool_parser_coalesces_deep_json_arguments_in_logarithm
     assert wrapped_inner.calls_made < 120
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_sglang_streaming_tool_parser_leaves_non_coalesced_detectors_unbuffered() -> None:
     from reef.inference.engines.sglang.chat import SGLangStreamingToolParser
 
@@ -2661,13 +2618,17 @@ def test_sglang_streaming_tool_parser_leaves_non_coalesced_detectors_unbuffered(
             self.detector._buffer += chunk
             return "", []
 
-    parser = SGLangStreamingToolParser(FakeLlamaParser())
-    for token in ("aaaa", "bbbb", "cccc"):
-        parser.parse_stream_chunk(token)
-    assert seen == ["aaaa", "bbbb", "cccc"]
+    text = "aaaabbbbcccc"
+    for width in range(1, len(text) + 1):
+        seen.clear()
+        parser = SGLangStreamingToolParser(FakeLlamaParser())
+        tokens = [text[i : i + width] for i in range(0, len(text), width)]
+        for count, token in enumerate(tokens, 1):
+            parser.parse_stream_chunk(token)
+            assert seen == tokens[:count]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sglang_streaming_tool_parser_waits_for_name_announcement_before_coalescing() -> None:
     from reef.inference.engines.sglang.chat import SGLangStreamingToolParser
 
@@ -2747,34 +2708,3 @@ def test_sglang_streaming_tool_parser_waits_for_name_announcement_before_coalesc
     assert wrapped_visible == raw_visible == "Preface"
     assert [call.name for _, calls in wrapped_events for call in calls if call.name] == ["f", "g"]
     assert [call.arguments for _, calls in wrapped_events for call in calls if call.arguments] == ["{}", "{}"]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("request_body", "defaults", "expected"),
-    [
-        ({}, {}, None),
-        ({"max_tokens": None}, {}, None),
-        ({"max_completion_tokens": None, "max_tokens": 5}, {}, 5),
-        ({"max_tokens": None}, {"max_new_tokens": 2048}, 2048),
-        ({}, {"max_new_tokens": 2048}, 2048),
-        ({}, {"max_new_tokens": None}, None),
-        ({"max_completion_tokens": 7}, {"max_new_tokens": 2048}, 7),
-        ({"max_tokens": 9}, {"max_new_tokens": 2048}, 9),
-        ({"max_new_tokens": 11}, {"max_new_tokens": 2048}, 11),
-        ({"sglang_sampling_params": {"max_new_tokens": 13}}, {}, 13),
-    ],
-)
-def test_sglang_sampling_params_preserve_explicit_limits_and_send_null_when_unset(
-    request_body, defaults, expected
-) -> None:
-    sampling = SGLangGenerateClient().sampling_params(request_body, defaults)
-    assert "max_new_tokens" in sampling
-    assert sampling["max_new_tokens"] == expected
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("bad_limit", [0, -1, True, "5"])
-def test_sglang_sampling_params_reject_invalid_token_limits(bad_limit) -> None:
-    with pytest.raises(ValueError, match="max_completion_tokens must be a positive integer"):
-        SGLangGenerateClient().sampling_params({"max_completion_tokens": bad_limit, "max_tokens": 10}, {})

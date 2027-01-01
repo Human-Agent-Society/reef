@@ -7,6 +7,7 @@ import hashlib
 import json
 import threading
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -132,7 +133,7 @@ async def ask(
             return response.status, dict(response.headers), await response.text(), store.records
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_goes_to_the_served_artifact_and_its_record_joins_the_record_store(tmp_path: Path) -> None:
     status, headers, _, records = asyncio.run(ask(tmp_path, engine_app(), session="private-key"))
     assert status == 200
@@ -146,7 +147,7 @@ def test_a_request_goes_to_the_served_artifact_and_its_record_joins_the_record_s
     assert "private-key" not in str(item.payload)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_reads_the_served_models_table_off_the_event_loop(tmp_path: Path) -> None:
     async def run() -> set[int]:
         storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -176,7 +177,7 @@ def test_a_request_reads_the_served_models_table_off_the_event_loop(tmp_path: Pa
     assert asyncio.run(run()) == set()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_scenario_without_a_served_model_is_not_found(tmp_path: Path) -> None:
     status, _, _, records = asyncio.run(ask(tmp_path, engine_app(), write=False))
     assert status == 404
@@ -190,7 +191,7 @@ class BrokenStorage(SQLiteScenarioStorage):
         raise OSError("the disk is full")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_answer_without_its_record_is_never_returned_and_a_dead_engine_is_a_bad_gateway(tmp_path: Path) -> None:
     assert asyncio.run(ask(tmp_path / "records", engine_app(), storage_type=BrokenStorage))[0] == 503
     assert asyncio.run(ask(tmp_path / "engine", engine_app(), engine_url="http://127.0.0.1:9"))[0] == 502
@@ -214,7 +215,7 @@ def refusing_engine_app(status: int, message: str) -> web.Application:
     return app
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True])
 def test_an_engine_that_refuses_a_request_answers_with_its_own_status_and_one_that_fails_is_a_bad_gateway(
     tmp_path: Path, stream: bool
@@ -228,7 +229,7 @@ def test_an_engine_that_refuses_a_request_answers_with_its_own_status_and_one_th
     assert status == 502 and "the engine ran out of memory" in body
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     ("failure", "status"),
@@ -242,7 +243,7 @@ def test_an_engine_whose_connection_times_out_is_a_gateway_timeout_and_a_lost_on
     assert asyncio.run(ask(tmp_path, engine_app(), stream=stream, engines=engines))[0] == status
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_call_that_the_call_policy_refuses_answers_429_with_the_wait(tmp_path: Path, stream: bool) -> None:
     status, headers, body, records = asyncio.run(
@@ -252,7 +253,7 @@ def test_a_call_that_the_call_policy_refuses_answers_429_with_the_wait(tmp_path:
     assert inference_records(records) == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_startup_status_follows_work_and_a_retry_remains_starting(tmp_path: Path) -> None:
     async def check() -> None:
         coordination = memory_coordination()
@@ -341,7 +342,7 @@ def test_startup_status_follows_work_and_a_retry_remains_starting(tmp_path: Path
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_startup_failure_is_safe_and_withdrawal_is_not_starting(tmp_path: Path) -> None:
     async def check() -> None:
         coordination = memory_coordination()
@@ -400,7 +401,7 @@ def test_startup_failure_is_safe_and_withdrawal_is_not_starting(tmp_path: Path) 
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_artifact_that_serves_already_stays_ready_while_another_one_starts_or_fails(tmp_path: Path) -> None:
     """One request serves the active artifact and each beside one: the start of a beside artifact, and its failure,
     do not change the state of the active artifact that a route serves already."""
@@ -441,7 +442,7 @@ def test_an_artifact_that_serves_already_stays_ready_while_another_one_starts_or
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_startup_status_does_not_guess_readiness_when_the_store_fails(tmp_path: Path, monkeypatch) -> None:
     async def check() -> None:
         coordination = memory_coordination()
@@ -471,7 +472,7 @@ class KnownMath(KnownScenarios):
         return scenario == "math"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_unknown_scenario_is_not_found_and_a_known_one_without_a_request_is_not_serving(tmp_path: Path) -> None:
     async def check() -> None:
         coordination = memory_coordination()
@@ -506,7 +507,7 @@ def test_an_unknown_scenario_is_not_found_and_a_known_one_without_a_request_is_n
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_ready_old_route_does_not_make_its_replacement_ready(tmp_path: Path) -> None:
     async def check() -> None:
         coordination = memory_coordination()
@@ -551,25 +552,42 @@ def test_a_ready_old_route_does_not_make_its_replacement_ready(tmp_path: Path) -
     asyncio.run(check())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: EngineReplicas(1, 0, (EngineReplica("a", "starting"),)),
-        lambda: EngineReplica("", "serving"),
-        lambda: EngineReplica("a", "idle"),  # type: ignore[arg-type]
-        lambda: EngineReplica("a", "serving", started_at=-1.0),
-        lambda: EngineReplicas(-1, 0),
-        lambda: EngineReplicaLoad(-1, 0, 0.0, 1.0),
-        lambda: EngineReplicaLoad(True, 0, 0.0, 1.0),
-        lambda: EngineReplicaLoad(1, 0, -1.0, 1.0),
-        lambda: EngineReplicaLoad(1, 0, float("nan"), 1.0),
-        lambda: EngineReplica("a", "starting", load=EngineReplicaLoad(1, 0, 10.0, 1.0)),
-    ],
-)
-def test_engine_replicas_refuse_names_that_do_not_match_their_counts_and_bad_values(make) -> None:
-    with pytest.raises(ValueError):
-        make()
+@pytest.mark.property
+def test_named_replicas_must_agree_with_each_state_count() -> None:
+    from itertools import product
+
+    for size in range(1, 5):
+        for states in product(("starting", "serving"), repeat=size):
+            replicas = tuple(EngineReplica(str(i), state) for i, state in enumerate(states))
+            serving, starting = states.count("serving"), states.count("starting")
+            assert EngineReplicas(serving, starting, replicas).to_json() == {
+                "serving": serving,
+                "starting": starting,
+                "replicas": [r.to_json() for r in replicas],
+            }
+            for count in range(size + 1):
+                if count != serving:
+                    with pytest.raises(ValueError, match="match"):
+                        EngineReplicas(count, size - count, replicas)
+
+
+@pytest.mark.property
+def test_replica_load_is_finite_non_negative_and_only_for_serving_replicas() -> None:
+    load = EngineReplicaLoad(1, 0, 10.0, 1.0)
+    replica = EngineReplica("a", "serving", started_at=0, load=load)
+    assert replica.to_json()["load"] == load.to_json()
+    for field in load.to_json():
+        for value in (-1, True, float("inf"), float("nan")):
+            with pytest.raises(ValueError):
+                EngineReplicaLoad(**{**load.to_json(), field: value})
+    for count in (-1, True, 0.5):
+        with pytest.raises(ValueError):
+            EngineReplicas(count, 0)
+        with pytest.raises(ValueError):
+            EngineReplicas(0, count)
+    for change in ({"id": ""}, {"state": "idle"}, {"started_at": -1.0}, {"state": "starting"}):
+        with pytest.raises(ValueError):
+            replace(replica, **change)
 
 
 class ColdHandler(HttpInferenceHandler):
@@ -601,7 +619,7 @@ class ColdHandler(HttpInferenceHandler):
         return StartupSteps((StartupStep("start", 100.0, 108.0), StartupStep("load", 108.0, detail="5 of 6")), 60.0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_ready_status_names_the_engine_state_that_its_handler_reports(tmp_path: Path) -> None:
     """RFC #1269: a ready artifact's status names its engine's state, and the read asks the handler only."""
 
@@ -675,7 +693,7 @@ def test_a_ready_status_names_the_engine_state_that_its_handler_reports(tmp_path
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("tracked", [False, True])
 def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
     tmp_path: Path, monkeypatch, tracked
@@ -739,7 +757,7 @@ def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -843,7 +861,7 @@ def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_handler_that_wraps_an_http_handler_reuses_the_provider_connections(tmp_path: Path) -> None:
     """The wrapper keeps the default ``use_connections``, which does nothing."""
 
@@ -903,7 +921,7 @@ def test_a_handler_that_wraps_an_http_handler_reuses_the_provider_connections(tm
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "change",
     [
@@ -1050,7 +1068,7 @@ def test_bound_chat_checks_target_before_execution(
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", ["mismatch", "abort"])
 def test_bound_chat_does_not_retry_engine_execution(tmp_path: Path, failure: str) -> None:
     async def check() -> None:
@@ -1092,7 +1110,7 @@ def test_bound_chat_does_not_retry_engine_execution(tmp_path: Path, failure: str
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_bound_attempt_asks_every_handler_of_its_call_to_send_it_once(tmp_path: Path) -> None:
     """A wrapped HTTP handler shares the service's connections, so it must also keep the attempt's at-most-once rule
     after a lost idle connection (``REQUEST_SENDS_ONCE``)."""
@@ -1139,7 +1157,7 @@ def test_a_bound_attempt_asks_every_handler_of_its_call_to_send_it_once(tmp_path
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_bound_request_keeps_its_target_during_activation(tmp_path: Path) -> None:
     async def check() -> None:
         started, finish = asyncio.Event(), asyncio.Event()
@@ -1185,7 +1203,7 @@ def test_bound_request_keeps_its_target_during_activation(tmp_path: Path) -> Non
     asyncio.run(check())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_deployment_replica_waits_the_runtimes_timeout_and_its_proxies_send_the_upstream_key(tmp_path):
     from reef.inference.api.app import deployment_replica
     from reef.inference.engine_clients import DeploymentEngineClients
@@ -1212,7 +1230,7 @@ def test_a_deployment_replica_waits_the_runtimes_timeout_and_its_proxies_send_th
         storage.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_service_answers_502_for_an_engine_answer_without_the_sample_and_400_for_a_bad_request(tmp_path) -> None:
     """Through the inference service, the engine's unusable answer is 502 and the caller's bad request is 400."""
 
@@ -1250,7 +1268,7 @@ def test_the_service_answers_502_for_an_engine_answer_without_the_sample_and_400
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_inference_answer_normalizes_repeated_scenario_headers_and_path_override(tmp_path: Path) -> None:
     from multidict import CIMultiDict
 
@@ -1296,7 +1314,7 @@ def test_inference_answer_normalizes_repeated_scenario_headers_and_path_override
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_startup_status_fresh_registration_sanitized_error_and_side_artifact_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1368,7 +1386,7 @@ def test_startup_status_fresh_registration_sanitized_error_and_side_artifact_rou
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("arguments", ["{not-json", "[]"])
 def test_the_service_answers_502_for_malformed_anthropic_tool_calls_and_400_for_bad_requests(
     tmp_path, arguments: str
@@ -1433,7 +1451,7 @@ def test_the_service_answers_502_for_malformed_anthropic_tool_calls_and_400_for_
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_served_models_cache_singleflights_concurrent_refreshes(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1474,7 +1492,7 @@ def test_served_models_cache_singleflights_concurrent_refreshes(tmp_path: Path) 
     assert all(result.rows["active"].artifact_id == "artifact-1" for result in results)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_answer_reads_served_models_config_once_per_request(tmp_path: Path) -> None:
     async def run() -> int:
         storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -1509,7 +1527,7 @@ def test_answer_reads_served_models_config_once_per_request(tmp_path: Path) -> N
     assert asyncio.run(run()) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_complete_stream_that_no_relay_reads_keeps_its_text_in_the_record(tmp_path: Path) -> None:
     async def plain_sse(request: web.Request) -> web.StreamResponse:
         # SSE data under another content type: the service forwards it, and no SSE relay reads it.
@@ -1528,7 +1546,7 @@ def test_a_complete_stream_that_no_relay_reads_keeps_its_text_in_the_record(tmp_
     assert item.payload["metadata"]["session_key_sha256"] == hashlib.sha256(b"stream-key").hexdigest()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
 def test_answered_calls_are_recorded_for_every_malformed_or_unencodable_body(tmp_path: Path, stream: bool) -> None:
     from sqlalchemy.exc import OperationalError
@@ -1905,7 +1923,7 @@ def test_answered_calls_are_recorded_for_every_malformed_or_unencodable_body(tmp
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
 def test_latin1_scenario_tag_and_parent_headers_decode_cleanly(tmp_path: Path, stream: bool) -> None:
     async def engine(request: web.Request) -> web.StreamResponse:
@@ -1981,7 +1999,7 @@ def test_latin1_scenario_tag_and_parent_headers_decode_cleanly(tmp_path: Path, s
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_answered_call_with_huge_integer_logprob_stores_fallback_record(tmp_path: Path) -> None:
     huge = -(10**400)
 

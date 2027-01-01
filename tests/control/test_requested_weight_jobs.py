@@ -197,7 +197,7 @@ def root_artifact(scenario: Scenario) -> str:
     return scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_restarted_training_worker_runs_again_the_job_that_the_stopped_one_gave_back(
     tmp_path: Path, deployment: Deployment
 ) -> None:
@@ -219,7 +219,7 @@ def test_a_restarted_training_worker_runs_again_the_job_that_the_stopped_one_gav
     assert [running.job_id for running in loop_state(scenario).jobs] == [job.job_id]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_restart_before_the_trainers_next_commit_imports_its_start_again(
     tmp_path: Path, deployment: Deployment
 ) -> None:
@@ -253,7 +253,7 @@ class RefusedImports(HeldJobs):
         raise ValueError("cannot train from these weights")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_activation_and_a_new_start_wait_for_a_prepared_job_commit(tmp_path: Path, deployment: Deployment) -> None:
     """A job's checkpoint decision is prepared without reserved job data; both operations still wait for its commit."""
     training = HeldJobs(tmp_path / "checkpoints")
@@ -280,7 +280,7 @@ def test_an_activation_and_a_new_start_wait_for_a_prepared_job_commit(tmp_path: 
     assert scenario.repository.require_current_artifact().revision == scenario.repository.start_artifact.revision
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_deleting_a_scenario_cancels_its_running_training_job(tmp_path: Path, deployment: Deployment) -> None:
     """Nothing would read the job's checkpoints once its scenario is gone, so the delete cancels the job."""
     training = HeldJobs(tmp_path / "checkpoints")
@@ -294,7 +294,7 @@ def test_deleting_a_scenario_cancels_its_running_training_job(tmp_path: Path, de
     assert not dispatcher.scenarios.has("math")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("deleted", ["after the cycle", "inside the cycle"])
 def test_a_job_that_was_submitted_and_not_committed_is_cancelled_when_its_scenario_is_deleted(
     tmp_path: Path, deployment: Deployment, deleted: str
@@ -342,7 +342,7 @@ def test_a_job_that_was_submitted_and_not_committed_is_cancelled_when_its_scenar
     assert training.submitted == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_queued_after_the_delete_does_not_run_when_the_cycle_stops_before_its_cancel(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -394,7 +394,7 @@ def test_a_job_queued_after_the_delete_does_not_run_when_the_cycle_stops_before_
         checks.stop()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_that_waits_for_its_check_holds_nothing_of_the_scenario(tmp_path: Path, deployment: Deployment) -> None:
     """No training service answers. The job's data is not reserved between two polls, so the scenario's other
     operations run, and nothing is consumed. Once the check is answered, the next poll submits the job."""
@@ -436,7 +436,7 @@ def test_a_job_that_waits_for_its_check_holds_nothing_of_the_scenario(tmp_path: 
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_pass_without_news_does_not_read_the_commit_history(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -474,7 +474,7 @@ def test_a_pass_without_news_does_not_read_the_commit_history(
     passes(recovered)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("step", ["requests", "samples", "directory"])
 def test_a_pass_that_fails_changes_nothing_and_the_next_one_submits_the_job(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, step: str
@@ -513,7 +513,7 @@ def test_a_pass_that_fails_changes_nothing_and_the_next_one_submits_the_job(
     assert [job.request_id for job in submitted_jobs(training, 2)] == ["r1", "r2"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_check_that_could_not_run_consumes_no_request(tmp_path: Path, deployment: Deployment) -> None:
     """The training service cannot run the check. The error is no refusal and no commit is made, and the request
     trains once the check runs."""
@@ -537,7 +537,7 @@ def test_a_check_that_could_not_run_consumes_no_request(tmp_path: Path, deployme
     assert trained_sessions(submitted_jobs(training, 1)[0]) == ["t1"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_submission_whose_record_fails_leaves_the_request_to_the_reloaded_trainer(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -580,7 +580,7 @@ def lose_submission_answers(dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPa
     return lost
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_submission_whose_answer_is_lost_is_repeated_and_records_the_same_job(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -606,7 +606,7 @@ def test_a_submission_whose_answer_is_lost_is_repeated_and_records_the_same_job(
     assert [job.job_id for job in training.submitted] == lost == [history()[0].training_job_id]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_restart_after_a_lost_answer_records_the_job_that_the_queue_took(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -629,7 +629,7 @@ def test_a_restart_after_a_lost_answer_records_the_job_that_the_queue_took(
     assert [(job.job_id, job.request_id) for job in training.submitted] == [(lost[0], request)]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("first_job", ["queued", "ended"])
 def test_a_job_whose_answer_was_lost_is_cancelled_when_the_start_changed(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, first_job: str
@@ -669,7 +669,7 @@ def test_a_job_whose_answer_was_lost_is_cancelled_when_the_start_changed(
     assert len(queue.items(JOBS_QUEUE)) == len(training.submitted) == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_whose_answer_was_lost_consumes_the_samples_that_it_trains(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -694,7 +694,7 @@ def test_a_job_whose_answer_was_lost_consumes_the_samples_that_it_trains(
     assert trained_sessions(job) == ["t1", "t2"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_fails_when_the_samples_of_its_accepted_job_are_unknown(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -797,7 +797,7 @@ def run_until_submitted(dispatcher: Dispatcher, workers: LocalTrainingWorkers) -
     assert became_true(submitted)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("restart", ["none", "before-the-look", "after-the-look", "after-the-failure"])
 @pytest.mark.parametrize("case", sorted(UNUSABLE))
 def test_a_request_that_gives_no_job_data_fails_once_and_the_next_one_runs(
@@ -841,7 +841,7 @@ def test_a_request_that_gives_no_job_data_fails_once_and_the_next_one_runs(
     assert (job.request_id, trained_sessions(job)) == ("next", ["next"])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("case", ["eval-task", "repeats-of-a-group"])
 def test_a_sample_that_changes_for_the_time_of_its_read_trains_no_job(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, case: str
@@ -876,7 +876,7 @@ def test_a_sample_that_changes_for_the_time_of_its_read_trains_no_job(
     assert job.request_id == "r1"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("error", [OSError, TaskStoreError])
 def test_an_error_of_a_store_that_ends_does_not_end_a_request(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
@@ -905,7 +905,7 @@ def test_an_error_of_a_store_that_ends_does_not_end_a_request(
     assert (job.request_id, job.data.sample_count) == ("r1", 1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_error_of_a_store_that_lasts_fails_the_request_and_the_next_one_runs(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -935,7 +935,7 @@ def test_an_error_of_a_store_that_lasts_fails_the_request_and_the_next_one_runs(
     assert job.request_id == "r2"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_submission_that_reaches_its_check_starts_the_retry_time_again(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -962,7 +962,7 @@ def test_a_submission_that_reaches_its_check_starts_the_retry_time_again(
     fail_once()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_restart_records_the_accepted_job_without_the_stores_of_its_data(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -988,7 +988,7 @@ def test_a_restart_records_the_accepted_job_without_the_stores_of_its_data(
     assert submitted.training_job_id == lost[0]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_slow_write_blocks_no_status_and_no_request(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1027,7 +1027,7 @@ def test_a_slow_write_blocks_no_status_and_no_request(
     assert job.request_id == "r1"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_scenario_that_is_deleted_during_the_write_leaves_no_job(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1064,7 +1064,7 @@ def test_a_scenario_that_is_deleted_during_the_write_leaves_no_job(
     assert dispatcher.lifecycle.registry.get_optional("math") is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_whose_samples_are_all_gone_keeps_the_job_that_the_queue_took(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1086,7 +1086,7 @@ def test_a_request_whose_samples_are_all_gone_keeps_the_job_that_the_queue_took(
     assert trained_sessions(job) == ["t1", "t2"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_whose_start_the_component_refuses_fails_at_once(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1108,7 +1108,7 @@ def test_a_request_whose_start_the_component_refuses_fails_at_once(
     assert skipped.consumed_ids == {request} and "this artifact has no adapter" in skipped.metrics["error"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_sweep_keeps_an_ended_job_until_the_trainer_commits_its_end(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1149,7 +1149,7 @@ def test_the_sweep_keeps_an_ended_job_until_the_trainer_commits_its_end(
     assert queue.items(JOBS_QUEUE) == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_sweep_keeps_no_job_of_a_deleted_scenario(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1170,7 +1170,7 @@ def test_the_sweep_keeps_no_job_of_a_deleted_scenario(
     assert queue.items(JOBS_QUEUE) == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_deleting_a_scenario_ends_its_queued_requests_and_no_other(tmp_path: Path, deployment: Deployment) -> None:
     """No service takes the requests of a deleted scenario, so without the delete they stay queued for good."""
     dispatcher = deployment.open(StubTrainingComponent(tmp_path / "checkpoints"))
@@ -1190,7 +1190,7 @@ def test_deleting_a_scenario_ends_its_queued_requests_and_no_other(tmp_path: Pat
     assert queue.read(TRAINING_REQUESTS_QUEUE, kept.id) == kept
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_successful_submission_starts_the_time_of_failed_submissions_again(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1229,7 +1229,7 @@ def test_a_successful_submission_starts_the_time_of_failed_submissions_again(
     assert (submitted.training_job_id, submitted.metrics["training_job"]["event"]) == (lost[0], "submitted")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_whose_submissions_keep_failing_fails_and_leaves_no_job(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1258,7 +1258,7 @@ def test_a_request_whose_submissions_keep_failing_fails_and_leaves_no_job(
     assert (first.id, first.state) == (lost[0], "failed") and second.state == "queued"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_stays_queued_while_its_submission_is_repeated(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1302,7 +1302,7 @@ def test_a_request_stays_queued_while_its_submission_is_repeated(
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_held_local_cycles_train_no_request_until_the_service_answers(tmp_path: Path, deployment: Deployment) -> None:
     training = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
@@ -1315,7 +1315,7 @@ def test_held_local_cycles_train_no_request_until_the_service_answers(tmp_path: 
     submitted_jobs(training, 1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_app_opens_held_local_cycles_once_it_listens(tmp_path: Path, deployment: Deployment) -> None:
     training = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
@@ -1338,7 +1338,7 @@ def test_the_app_opens_held_local_cycles_once_it_listens(tmp_path: Path, deploym
     asyncio.run(serve())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_opened_cycle_after_the_workers_stopped_trains_nothing(tmp_path: Path, deployment: Deployment) -> None:
     training = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
@@ -1353,7 +1353,7 @@ def test_an_opened_cycle_after_the_workers_stopped_trains_nothing(tmp_path: Path
     assert all(key[0] != "late" for key in dispatcher.lifecycle.local_workers.workers)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("cycle_fails", [False, True])
 def test_an_instance_parked_while_its_cycle_lock_is_held_closes_when_the_holder_lets_go(
     tmp_path: Path, deployment: Deployment, cycle_fails: bool
@@ -1384,7 +1384,7 @@ def test_an_instance_parked_while_its_cycle_lock_is_held_closes_when_the_holder_
         assert dispatcher.lifecycle.local_workers.scenarios["math"].replaced == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_request_of_a_scenario_that_is_gone_starts_no_worker(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:

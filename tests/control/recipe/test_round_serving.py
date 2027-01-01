@@ -436,7 +436,7 @@ def test_an_evaluation_activates_no_artifact_of_a_round(tmp_path: Path) -> None:
         run.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_first_commit_that_bound_an_artifact_made_it() -> None:
     def checkpoint(number: int, *, isolated: bool = False, **artifact_ids: str) -> SimpleNamespace:
         return SimpleNamespace(

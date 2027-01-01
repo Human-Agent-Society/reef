@@ -27,7 +27,7 @@ from tokenizers import (
     trainers,
 )
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 #: The word pattern of Llama 3 and GLM.
 SPLIT_PATTERN = (
@@ -293,7 +293,10 @@ def test_the_cache_stays_below_its_byte_bound_and_drops_the_text_that_was_used_l
     assert backend.encoded == [f"text {number}" for number in range(20)], "the text in use stays"
     held = list(encoder.cached_ids)
     long_text = "the prompt " * 100
-    assert encoder.encode(long_text) == encoder.encode(long_text)
+    expected = PIPELINES["qwen"]().encode(long_text, add_special_tokens=False).ids
+    for _ in range(2):
+        assert encoder.encode(long_text) == expected
+    assert backend.encoded[-2:] == [long_text, long_text]
     assert list(encoder.cached_ids) == held, "a text above the entry bound removes no other"
 
 

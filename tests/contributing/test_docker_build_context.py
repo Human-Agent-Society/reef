@@ -83,7 +83,7 @@ def in_context(patterns: Sequence[Pattern], path: str) -> bool:
 CONTEXT = compile_dockerignore((REPO_ROOT / ".dockerignore").read_text(encoding="utf-8"))
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 @pytest.mark.parametrize(
     "path",
     [
@@ -101,7 +101,7 @@ def test_run_state_and_credentials_stay_out_of_the_context(path: str) -> None:
     assert not in_context(CONTEXT, path)
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 @pytest.mark.parametrize(
     "path",
     [
@@ -120,19 +120,25 @@ def test_the_source_stays_in_the_context(path: str) -> None:
     assert in_context(CONTEXT, path)
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_the_repository_copies_its_whole_context() -> None:
     assert "COPY . ." in (REPO_ROOT / "docker/Dockerfile.reef").read_text(encoding="utf-8")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_pattern_reaches_other_directories_only_with_two_stars() -> None:
-    assert not in_context(compile_dockerignore(".env"), ".env")
-    assert in_context(compile_dockerignore(".env"), "tutorials/first-run/.env")
-    assert not in_context(compile_dockerignore("**/.env"), "tutorials/first-run/.env")
+    for name in (".env", "run.log"):
+        anchored = compile_dockerignore(name)
+        recursive = compile_dockerignore(f"**/{name}")
+        for depth in range(5):
+            path = "level/" * depth + name
+            assert in_context(anchored, path) == (depth > 0)
+            if depth:
+                assert not in_context(recursive, path)
+            assert in_context(recursive, path + ".sample")
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_the_context_leaves_out_only_these_tracked_paths() -> None:
     git = shutil.which("git")
     if git is None:

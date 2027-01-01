@@ -279,7 +279,7 @@ def weights_dispatcher(tmp_path, backend_factory, model: str) -> Dispatcher:
     ).start()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_two_scenarios_own_distinct_root_snapshots(tmp_path) -> None:
     dispatcher = weights_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(), "base-model")
     try:
@@ -305,7 +305,7 @@ def test_two_scenarios_own_distinct_root_snapshots(tmp_path) -> None:
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_changed_default_start_neither_blocks_nor_changes_an_existing_scenario(tmp_path) -> None:
     """The old scenario keeps serving and training its own root; a new scenario gets the new default start."""
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
@@ -336,7 +336,7 @@ def test_a_changed_default_start_neither_blocks_nor_changes_an_existing_scenario
         second.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_concurrent_creations_of_one_name_register_one_root(tmp_path) -> None:
     dispatcher = weights_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(), "base-model")
     try:
@@ -357,7 +357,7 @@ class _NoArtifactStarts(_RootImportingComponent):
         return self.base_start
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("component", ["weights", "harness"])
 @pytest.mark.parametrize("accepts_item", [False, True])
 def test_composite_item_roots_are_checked_before_registration(
@@ -409,7 +409,7 @@ def test_composite_item_roots_are_checked_before_registration(
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_item_root_is_checked_by_the_layout_before_it_is_registered(tmp_path) -> None:
     """A creation from an item writes the item as the root snapshot; an item that the layout refuses
     registers nothing."""

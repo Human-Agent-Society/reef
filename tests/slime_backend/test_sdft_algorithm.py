@@ -50,7 +50,7 @@ def demonstrated_batch() -> JobData:
     return JobData("science:data:1", (make_trajectory((call,), 0.0).with_metadata(teacher=teacher.as_json()),))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> None:
     batch = demonstrated_batch()
     teacher = TeacherRequest.of_sample(batch.samples[0])
@@ -82,7 +82,7 @@ def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> N
     assert data["distill_sample_weights"] == [1.0]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sdft_driver_options_travel_from_argv_onto_args() -> None:
     family = resolve_loss_family(SDFT)
     settings, remaining = family.parse_driver_options(

@@ -1,7 +1,7 @@
 """The parts of a job's schedule that the Slime and Tinker backends share (``reef.train.step_scheduling``)."""
 
 from dataclasses import replace
-from itertools import batched, chain
+from itertools import batched, chain, product
 
 import pytest
 from tests.support.trajectories import policy_trajectory
@@ -12,7 +12,7 @@ from reef.train.step_scheduling import StepScheduling, pack_rollouts, plan_rollo
 from reef.train.tinker_backend.schedule import schedule_job_data as tinker_schedule
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "kwargs, message",
     [
@@ -24,15 +24,22 @@ from reef.train.tinker_backend.schedule import schedule_job_data as tinker_sched
     ],
 )
 def test_step_scheduling_validates_fields(kwargs, message) -> None:
-    with pytest.raises(ValueError, match=message):
-        StepScheduling(**kwargs)
+    for defaults in (StepScheduling(), StepScheduling(epochs=3, shuffle=True, packing_length=8)):
+        with pytest.raises(ValueError, match=message):
+            replace(defaults, **kwargs)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_pack_rollouts_fills_each_pack_best_fit_decreasing_and_keeps_source_order() -> None:
     # 12 exceeds the limit and is a pack of its own; 9 takes 1, 7 takes 2, and 6 takes 4.
     assert pack_rollouts([6, 9, 2, 7, 4, 1, 12], 10) == [[0, 4], [1, 5], [2, 3], [6]]
     assert pack_rollouts([], 10) == []
+    for lengths in product(range(1, 6), repeat=4):
+        packs = pack_rollouts(lengths, 4)
+        assert sorted(chain.from_iterable(packs)) == list(range(len(lengths))), lengths
+        assert all(pack == sorted(pack) for pack in packs)
+        assert all(len(pack) == 1 or sum(lengths[i] for i in pack) <= 4 for pack in packs)
+        assert pack_rollouts([2 * length for length in lengths], 8) == packs
 
 
 def job_data(groups, counts, prefix="r") -> JobData:
@@ -45,7 +52,7 @@ def job_data(groups, counts, prefix="r") -> JobData:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("schedule", [slime_schedule, tinker_schedule], ids=["slime", "tinker"])
 def test_backends_reject_empty_data_and_invalid_step_sizes(schedule) -> None:
     with pytest.raises(ValueError, match="empty job data"):
@@ -56,7 +63,7 @@ def test_backends_reject_empty_data_and_invalid_step_sizes(schedule) -> None:
             schedule(data, "sample", StepScheduling(), step_size=size)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("unit", "packing", "packs"),
     [
@@ -109,7 +116,7 @@ def test_both_backends_keep_whole_packs_at_every_step_boundary(unit, packing, pa
         )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_shuffle_is_replayable_across_backends_and_job_renumbering() -> None:
     data = job_data((None,) * 32, (2,) * 32)
     policy = StepScheduling(epochs=2, shuffle=True)

@@ -21,7 +21,7 @@ EVALUATION = PolicyEvaluation(
 )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_scenario_activation_answers_each_artifact_event_as_its_rule_decides():
     made = ArtifactMade("s:commit:3", MadeArtifact("weights"))
     assert ScenarioActivation(AlwaysActivate()).handle(made) == Activate("s:commit:3")
@@ -29,13 +29,13 @@ def test_the_scenario_activation_answers_each_artifact_event_as_its_rule_decides
     evaluated = ScenarioActivation(EvaluatedActivation(0.6))
     assert evaluated.reads_scores() and evaluated.handle(made) == KeepInactive("s:commit:3")
     # The evaluated activation reads the mean by the request's weighting, not the plain mean of the rollouts (1.0).
-    assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, 0.5)) == KeepInactive("a1")
-    assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, 0.7)) == Activate("a1")
-    assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, None)) == KeepInactive("a1")
-    # One of the two rollouts of EVALUATION has a score: a required share of 0.5 activates, and a higher one does not.
+    # Exactly half the rollouts have scores. Check both sides of both inclusive thresholds.
+    for required in (0.0, 0.49, 0.5, 0.51, 0.75, 1.0):
+        rule = ScenarioActivation(EvaluatedActivation(0.6, required))
+        for mean in (None, 0.5, 0.59, 0.6, 0.61, 0.7):
+            expected = Activate if required <= 0.5 and mean is not None and mean >= 0.6 else KeepInactive
+            assert rule.handle(ArtifactEvaluated("a1", EVALUATION, mean)) == expected("a1")
     event = ArtifactEvaluated("a1", EVALUATION, 0.7)
-    assert ScenarioActivation(EvaluatedActivation(0.6, 0.5)).handle(event) == Activate("a1")
-    assert ScenarioActivation(EvaluatedActivation(0.6, 0.75)).handle(event) == KeepInactive("a1")
     # The rule has no say in what a recipe round trained; it decides on the artifact of any other request.
     for request_id, decision in ((round_request_id("0" * 32, "job"), KeepInactive), ("request-1", Activate)):
         assert ScenarioActivation(AlwaysActivate()).handle(replace(made, request_id=request_id)) == decision(

@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -74,7 +74,6 @@ from reef.routing.manifest import RoutingSnapshot
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 
-pytestmark = pytest.mark.unit
 
 SERVICE_HEADERS = {"Authorization": "Bearer service"}
 CONTROL_HEADERS = {"Authorization": "Bearer control"}
@@ -138,6 +137,7 @@ def command(action: str, revision: int = 0, **overrides: object) -> dict[str, ob
     }
 
 
+@pytest.mark.integration
 def test_every_child_status_is_a_lifecycle_status_the_owner_reads_back_unchanged() -> None:
     # An in-process child may not name a manifest yet, so its first status has an empty snapshot and hash.
     acceptance = RequestAcceptance(LifecycleSettings("deployment", "generation", "control"), PendingWrites())
@@ -152,6 +152,7 @@ def test_every_child_status_is_a_lifecycle_status_the_owner_reads_back_unchanged
     assert stopped.stopping and not stopped.accepting
 
 
+@pytest.mark.integration
 def test_control_is_exclusive_and_terminal_with_monotonic_revisions() -> None:
     async def run() -> None:
         acceptance = RequestAcceptance(settings(), PendingWrites())
@@ -202,6 +203,7 @@ def test_control_is_exclusive_and_terminal_with_monotonic_revisions() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("action", ["close", "stop"])
 def test_an_admitted_upload_counts_toward_the_drain(action: str) -> None:
     """Admission happens when the headers arrive; closing drains the upload, stopping refuses it at its end."""
@@ -242,6 +244,7 @@ def test_an_admitted_upload_counts_toward_the_drain(action: str) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_encoded_evaluation_path_uses_resolved_route_admission() -> None:
     async def run() -> None:
         acceptance = RequestAcceptance(settings(), PendingWrites())
@@ -267,6 +270,7 @@ def test_encoded_evaluation_path_uses_resolved_route_admission() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_unexpected_handler_error_returns_500_instead_of_connection_reset() -> None:
     async def run() -> None:
         acceptance = RequestAcceptance(settings(), PendingWrites())
@@ -289,6 +293,7 @@ def test_unexpected_handler_error_returns_500_instead_of_connection_reset() -> N
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_unexpected_stream_error_does_not_send_a_successful_terminal_response() -> None:
     async def run() -> None:
         acceptance = RequestAcceptance(settings(), PendingWrites())
@@ -312,6 +317,7 @@ def test_unexpected_stream_error_does_not_send_a_successful_terminal_response() 
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", [ValueError, RecordConflictError, RuntimeError])
 def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
@@ -392,6 +398,7 @@ def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_drain_tracks_preclose_writes_and_late_inference_finalization_but_not_new_reports() -> None:
     async def run() -> None:
         writes = PendingWrites()
@@ -437,6 +444,7 @@ def test_drain_tracks_preclose_writes_and_late_inference_finalization_but_not_ne
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_a_new_child_drains_earlier_writes_but_not_reports_that_start_while_it_waits() -> None:
     async def run() -> None:
         writes = PendingWrites()
@@ -475,6 +483,7 @@ def test_a_new_child_drains_earlier_writes_but_not_reports_that_start_while_it_w
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_cancelled_record_write_is_retained_and_submitted_once() -> None:
     async def run() -> None:
         writes = PendingWrites()
@@ -507,6 +516,7 @@ def test_cancelled_record_write_is_retained_and_submitted_once() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_cancelled_scenario_initialization_remains_in_finalization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -549,6 +559,7 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
         dispatcher.close()
 
 
+@pytest.mark.integration
 def test_forced_close_cancels_active_roots_but_not_finalization() -> None:
     async def run() -> None:
         acceptance = RequestAcceptance(settings(), PendingWrites())
@@ -591,6 +602,7 @@ def test_forced_close_cancels_active_roots_but_not_finalization() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_private_control_settings(tmp_path: Path) -> None:
     path = tmp_path / "control.json"
     raw = {
@@ -608,24 +620,33 @@ def test_private_control_settings(tmp_path: Path) -> None:
         LifecycleSettings.load(path)
 
 
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: LifecycleSettings(1, "generation", "control"),
-        lambda: LifecycleSettings("deployment", "generation", "control", None),
-        lambda: LifecycleSettings("deployment", "generation", "control", body_timeout_seconds=True),
-        lambda: LifecycleSettings("deployment", "generation", "control", finalization_timeout_seconds=math.inf),
-        lambda: WriteAdmission(0, False),
-        lambda: WriteAdmission(1, "no"),
-    ],
-)
-def test_lifecycle_values_refuse_what_their_definitions_exclude(make: Callable[[], object]) -> None:
-    with pytest.raises(ValueError):
-        make()
-    # Before a manifest is named, the snapshot version is not yet known.
-    assert LifecycleSettings("deployment", "generation", "control").snapshot_version == ""
+@pytest.mark.property
+def test_lifecycle_configuration_checks_both_timeout_domains_before_acceptance() -> None:
+    initial = LifecycleSettings("deployment", "generation", "control")
+    assert initial.snapshot_version == ""
+    for field_name in ("deployment_id", "generation", "control_token", "snapshot_version"):
+        for invalid in (None, 1):
+            with pytest.raises(ValueError):
+                replace(initial, **{field_name: invalid})
+    for field_name in ("body_timeout_seconds", "finalization_timeout_seconds"):
+        for invalid in (False, True, 0, -1, math.inf, math.nan):
+            with pytest.raises(ValueError):
+                replace(initial, **{field_name: invalid})
 
 
+@pytest.mark.property
+@pytest.mark.parametrize("inference", [False, True])
+def test_only_positive_integer_sequences_admit_a_write(inference: bool) -> None:
+    for sequence in (-1, 0, False, True, 1.5):
+        with pytest.raises(ValueError):
+            WriteAdmission(sequence, inference)
+    for sequence in (1, 2, 2**32):
+        assert WriteAdmission(sequence, inference).inference is inference
+        with pytest.raises(ValueError):
+            WriteAdmission(sequence, "no")
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True])
 def test_managed_requests_keep_routing_records_and_refuse_record_imports(tmp_path: Path, stream: bool) -> None:
     async def run() -> None:
@@ -697,6 +718,7 @@ def test_managed_requests_keep_routing_records_and_refuse_record_imports(tmp_pat
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("cancel_on_disconnect", [False, True])
 def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path, cancel_on_disconnect: bool) -> None:
     async def run() -> None:
@@ -781,6 +803,7 @@ def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path,
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_gone_client(
     dispatcher_stack, tmp_path: Path
 ) -> None:
@@ -899,6 +922,7 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("cleanup_mode", ["normal", "blocked", "closed_loop"])
 def test_owner_pipe_eof_bounds_child_exit(cleanup_mode: str) -> None:
     owner_read, owner_write = os.pipe()
@@ -951,6 +975,7 @@ if sys.argv[2] == 'closed_loop':
             os.close(owner_write)
 
 
+@pytest.mark.property
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -973,12 +998,15 @@ if sys.argv[2] == 'closed_loop':
 )
 def test_invalid_control_commands_do_not_change_acceptance(overrides: dict[str, object]) -> None:
     acceptance = RequestAcceptance(settings(), PendingWrites())
+    before = acceptance.status()
     with pytest.raises(web.HTTPError):
         acceptance.control({**command("open"), **overrides})
-    assert acceptance.control_revision == -1
-    assert not acceptance.accepting
+    assert acceptance.status() == before
+    opened = acceptance.control(command("open"))
+    assert opened["control_revision"] == 0 and opened["accepting"] is True
 
 
+@pytest.mark.integration
 def test_an_open_past_its_deadline_never_opens_but_an_applied_open_still_answers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1041,6 +1069,7 @@ def routed_acceptance(readiness: ScriptedReadiness) -> RequestAcceptance:
     )
 
 
+@pytest.mark.integration
 def test_only_an_unchanged_policy_abort_can_open_with_a_pending_selection() -> None:
     async def run() -> None:
         readiness = ScriptedReadiness(0)
@@ -1067,6 +1096,7 @@ def test_only_an_unchanged_policy_abort_can_open_with_a_pending_selection() -> N
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_policy_activation_waits_for_selection_but_reopens_with_an_old_record_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1108,6 +1138,7 @@ def test_policy_activation_waits_for_selection_but_reopens_with_an_old_record_wr
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("escalation", ["close", "stop"])
 def test_a_full_close_supersedes_the_policy_close_and_starts_its_own_write_cutoff(escalation: str) -> None:
     async def run() -> None:
@@ -1139,6 +1170,7 @@ def test_a_full_close_supersedes_the_policy_close_and_starts_its_own_write_cutof
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_readiness_that_holds_the_event_loop_past_the_deadline_cannot_open() -> None:
     async def run() -> None:
         readiness = ScriptedReadiness(1.0, blocking=True)
@@ -1153,6 +1185,7 @@ def test_readiness_that_holds_the_event_loop_past_the_deadline_cannot_open() -> 
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("interruption", ["stop", "owner_lost"])
 def test_a_stop_waits_for_a_running_open_and_owner_loss_refuses_it(interruption: str) -> None:
     async def run() -> None:
@@ -1275,6 +1308,7 @@ async def child_on_socket(
             yield SocketChild(socket_path, app[REQUEST_ACCEPTANCE], router, checks, posts, authorizations)
 
 
+@pytest.mark.integration
 def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1318,6 +1352,7 @@ def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("phase", ["provider_check", "preview"])
 def test_an_open_whose_deadline_passes_during_readiness_stays_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
@@ -1426,6 +1461,7 @@ async def post_check(child: SocketChild, body: object, headers: dict[str, str] =
         return response.status, await response.text()
 
 
+@pytest.mark.integration
 def test_a_candidate_check_probes_the_candidates_providers_with_the_childs_credentials_and_changes_nothing(
     tmp_path: Path,
 ) -> None:
@@ -1458,6 +1494,7 @@ def test_a_candidate_check_probes_the_candidates_providers_with_the_childs_crede
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("change", "overrides", "status", "reason"),
     [
@@ -1510,6 +1547,7 @@ def test_a_refused_candidate_check_answers_a_bounded_reason_and_changes_nothing(
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_a_candidate_check_needs_the_control_token_and_a_json_object(tmp_path: Path) -> None:
     async def run() -> None:
         async with child_on_socket(tmp_path, delay_seconds=0, timeout_s=2) as child:
@@ -1524,6 +1562,7 @@ def test_a_candidate_check_needs_the_control_token_and_a_json_object(tmp_path: P
     asyncio.run(run())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("interruption", ["stop", "publication", "deadline"])
 def test_a_candidate_check_never_holds_a_command_and_fails_once_it_is_overtaken(
     tmp_path: Path, interruption: str

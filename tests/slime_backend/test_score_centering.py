@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
+from itertools import product
 
 import pytest
 from tests.support.objectives import SLIME_ALGORITHMS
@@ -29,32 +30,40 @@ def log_probs_fixture(*probabilities: float) -> list[float]:
     return [math.log(value) for value in probabilities]
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("values", "message"),
-    [
-        ({"kind": "ppo"}, "kind must be one of"),
-        ({"kind": "truncated"}, "finite cap"),
-        ({"kind": "truncated", "upper": 0.0}, "finite cap"),
-        ({"kind": "masked", "lower": 2.0, "upper": 1.0}, "0 <= lower < upper"),
-        ({"kind": "masked", "lower": 0.5, "upper": math.nan}, "0 <= lower < upper"),
-    ],
-)
-def test_policy_gradient_weight_rejects_invalid_values(values: dict, message: str) -> None:
-    with pytest.raises(ValueError, match=message):
-        PolicyGradientWeight(**values)
+@pytest.mark.property
+def test_policy_gradient_weight_validates_finite_truncation_and_mask_intervals() -> None:
+    with pytest.raises(ValueError, match="kind must be one of"):
+        PolicyGradientWeight("ppo")
+    bounds = (-1.0, 0.0, 0.5, 1.0, 2.0, math.inf, math.nan)
+    for upper in bounds:
+        if 0 < upper < math.inf:
+            assert PolicyGradientWeight("truncated", upper=upper).upper == upper
+        else:
+            with pytest.raises(ValueError, match="finite cap"):
+                PolicyGradientWeight("truncated", upper=upper)
+    for lower, upper in product(bounds, repeat=2):
+        if 0 <= lower < upper < math.inf:
+            weight = PolicyGradientWeight("masked", lower, upper)
+            assert (weight.lower, weight.upper) == (lower, upper)
+        else:
+            with pytest.raises(ValueError, match="0 <= lower < upper"):
+                PolicyGradientWeight("masked", lower, upper)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("field", "value"), [("top_k", 0), ("top_k", True), ("min_tail_mass", 0.0), ("min_tail_mass", 1.0)]
 )
 def test_settings_reject_invalid_values(field: str, value: object) -> None:
+    args = argparse.Namespace(score_centering=False, score_centering_top_k=32, score_centering_min_tail_mass=1e-6)
+    setattr(args, f"score_centering_{field}", value)
+    assert settings_from_args(args) is None
+    args.score_centering = True
     with pytest.raises(ValueError, match="score centering"):
-        ScoreCentering(**{field: value})
+        settings_from_args(args)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_flags_are_off_by_default_and_travel_onto_args() -> None:
     # slime_arguments imports the Megatron LoRA adapter, which needs torch.
     pytest.importorskip("torch")
@@ -69,7 +78,7 @@ def test_flags_are_off_by_default_and_travel_onto_args() -> None:
     assert settings_from_args(args) == ScoreCentering(top_k=32, min_tail_mass=1e-6)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_driver_adds_the_rollout_keys_for_a_family_that_declares_its_weight() -> None:
     pytest.importorskip("torch")
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
@@ -91,7 +100,7 @@ def test_driver_adds_the_rollout_keys_for_a_family_that_declares_its_weight() ->
     assert off.custom_rollout_data_keys == ("action_masks",)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -111,7 +120,7 @@ def test_driver_refuses_what_the_term_cannot_correct(overrides: dict, message: s
         configure_reef_loss_args(sao_args(**overrides))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("family", ["sdft", "sdpo"])
 @pytest.mark.parametrize("cap", [0.0, 1.2])
 def test_driver_accepts_sampled_opd_and_ships_sampler_heads(family: str, cap: float) -> None:
@@ -139,7 +148,7 @@ def test_driver_accepts_sampled_opd_and_ships_sampler_heads(family: str, cap: fl
     assert spec.advantages == "forbidden"  # The teacher signal is computed inside the loss.
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "changes",
     [
@@ -172,13 +181,22 @@ def test_driver_refuses_other_distillation_losses(changes: dict[str, object]) ->
     configure_reef_loss_args(args)  # Existing configurations remain valid when centering is off.
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_disabled_importance_sampling_does_not_require_token_level() -> None:
-    settings = DistillAlgorithmSettings(divergence="reverse", top_k=32, importance_sampling_cap=0)
-    assert settings.score_centering_weight == PolicyGradientWeight("none")
+    for level, cap in product(("sequence", "token"), (0.0, 0.25, 2.0)):
+        settings = DistillAlgorithmSettings(
+            divergence="reverse", top_k=32, importance_sampling_cap=cap, importance_sampling_level=level
+        )
+        if cap == 0:
+            assert settings.score_centering_weight == PolicyGradientWeight("none")
+        elif level == "token":
+            assert settings.score_centering_weight == PolicyGradientWeight("truncated", upper=cap)
+        else:
+            with pytest.raises(RuntimeError, match="importance-sampling-level=token"):
+                _ = settings.score_centering_weight
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_payload_carries_each_wire_rows_top_k_in_schedule_order() -> None:
     samples = [
         policy_trajectory(
@@ -234,7 +252,7 @@ def attached(top_k: int, data: dict, payload: dict) -> dict:
     return data
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_bridge_keeps_the_first_top_k_entries_and_pads_untrained_positions() -> None:
     pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.score_centering.heads import PADDING_LOG_PROB
@@ -246,7 +264,7 @@ def test_bridge_keeps_the_first_top_k_entries_and_pads_untrained_positions() -> 
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("row", "top_k", "message"),
     [
@@ -282,7 +300,7 @@ def test_bridge_refuses_incomplete_or_misaligned_top_k(row: tuple[dict, dict], t
         attached(top_k, *row)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_bridge_checks_alignment_only_against_recorded_rollout_log_probs() -> None:
     misaligned = [log_probs_fixture(0.5, 0.2, 0.1), log_probs_fixture(0.4, 0.2, 0.3)]
     data = attached(3, *wire_data(log_probs=misaligned, rollout_log_probs=False))
@@ -293,7 +311,7 @@ def test_bridge_checks_alignment_only_against_recorded_rollout_log_probs() -> No
         attached(3, data, payload)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_term_is_added_to_the_family_loss_and_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     torch = pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.score_centering import term

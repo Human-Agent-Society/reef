@@ -1,4 +1,4 @@
-"""Unit tests for the student persona preference checks."""
+"""Student persona preferences when shown work and presentation vary independently."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ So the answer is 6 apples.
 """
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_student_needs_two_steps_even_with_currency_units_or_inline_math() -> None:
     # Missing work and style are independent. A single calculation is still insufficient.
     for first in ("3 * 4", "$900 divided by 20", "150 meters times $194", "15 minus 6"):
@@ -29,7 +29,7 @@ def test_student_needs_two_steps_even_with_currency_units_or_inline_math() -> No
             assert student_violations(reply) == []
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "reply",
     [
@@ -44,9 +44,11 @@ def test_student_flags_contentless_replies_as_no_shown_work(reply: str) -> None:
     assert student_style_violations(reply) == []
     assert student_violations(reply) == ["no-shown-work"]
     assert not STUDENT.prefers(reply)
+    for complete in (f"{reply}\n{CLEAN_REPLY}", f"{CLEAN_REPLY}\n{reply}"):
+        assert STUDENT.prefers(complete)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "reply",
     [
@@ -62,7 +64,7 @@ def test_student_flags_contentless_replies_as_no_shown_work(reply: str) -> None:
 def test_student_rejects_style_markers_even_after_complete_work(reply: str) -> None:
     assert STUDENT.prefers(CLEAN_REPLY)
     assert student_style_violations(CLEAN_REPLY) == []
-    marked = f"{CLEAN_REPLY}\n{reply}"
-    assert student_style_violations(marked)
-    assert "no-shown-work" not in student_violations(marked)
-    assert not STUDENT.prefers(marked)
+    for marked in (f"{CLEAN_REPLY}\n{reply}", f"{reply}\n{CLEAN_REPLY}"):
+        assert student_style_violations(marked)
+        assert "no-shown-work" not in student_violations(marked)
+        assert not STUDENT.prefers(marked)

@@ -51,15 +51,21 @@ def test_a_worker_reads_the_payload_and_a_producer_reads_its_progress_and_result
         assert kind.result_of(item) == Job("end")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_family_of_kinds_matches_each_kind_with_its_prefix() -> None:
-    assert JOB.matches("job:slime") and not JOB.matches("job:") and not JOB.matches("check:slime")
-    assert QUEUE.work_kind("job:tinker") is JOB
-    with pytest.raises(MessageError, match="queue jobs has no kind"):
-        QUEUE.work_kind("check:slime")
+    for prefix in ("job:", "check:", "job", ""):
+        for suffix in ("", "slime", "tinker", "remote:slime"):
+            key = prefix + suffix
+            expected = prefix == "job:" and bool(suffix)
+            assert JOB.matches(key) == expected, key
+            if expected:
+                assert QUEUE.work_kind(key) is JOB
+            else:
+                with pytest.raises(MessageError, match="queue jobs has no kind"):
+                    QUEUE.work_kind(key)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_contract_refuses_a_wrong_kind_a_wrong_payload_type_and_a_malformed_payload() -> None:
     with pytest.raises(ValueError, match="is not a kind of"):
         JOB.new_work("jobs", "j1", "s", "check:slime", Job("slime"))
@@ -71,7 +77,7 @@ def test_a_contract_refuses_a_wrong_kind_a_wrong_payload_type_and_a_malformed_pa
         JOB.payload_of(WorkItem("jobs", "j1", "s", "check:slime", {"backend": "slime"}))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_catalog_refuses_duplicate_queues_and_ambiguous_kinds() -> None:
     with pytest.raises(ValueError, match="duplicate queue"):
         catalog.queue_index((QUEUE, QUEUE))

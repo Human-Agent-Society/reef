@@ -235,7 +235,7 @@ def job_events(scenario: Scenario) -> list[str | None]:
     return [job_event(record) for record in scenario.store.history() if component_of(record) == WEIGHTS]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
@@ -292,7 +292,7 @@ def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
     train(reloaded, HARNESS)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_weights_job_waits_for_the_harness_cycle_of_its_scenario(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatchers: Dispatchers, held_cycle: HeldCycle
 ) -> None:
@@ -330,7 +330,7 @@ def test_a_weights_job_waits_for_the_harness_cycle_of_its_scenario(
     assert len(training.submitted) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_reload_leaves_the_harness_cycle_in_flight_its_instance(
     monkeypatch: Any, dispatchers: Dispatchers, held_cycle: HeldCycle
 ) -> None:
@@ -383,7 +383,7 @@ def test_a_reload_leaves_the_harness_cycle_in_flight_its_instance(
     assert training_components(rebuilt) == [HARNESS]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_harness_backlog_is_kept_for_the_next_start_when_the_service_stops(
     tmp_path: Path, dispatchers: Dispatchers, held_cycle: HeldCycle
 ) -> None:
@@ -416,7 +416,7 @@ def test_a_harness_backlog_is_kept_for_the_next_start_when_the_service_stops(
     assert stopped[HARNESS].prepared + backends[HARNESS].prepared == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failing_local_cycle_shows_its_error_and_fails_its_request(
     dispatchers: Dispatchers, held_cycle: HeldCycle
 ) -> None:
@@ -435,7 +435,7 @@ def test_a_failing_local_cycle_shows_its_error_and_fails_its_request(
     assert held_cycle.attempts == 1 and backends[HARNESS].prepared == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_sibling_waiting_at_the_cycle_lock_looks_again_after_a_reload_under_it(
     tmp_path: Path, monkeypatch: Any, dispatchers: Dispatchers, held_cycle: HeldCycle
 ) -> None:
@@ -503,7 +503,7 @@ def declared_live(*, harness: bool) -> LiveObjects:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_records_only_deployment_can_reopen_a_flat_scenario_without_weights(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
@@ -520,7 +520,7 @@ def test_a_records_only_deployment_can_reopen_a_flat_scenario_without_weights(
     assert not reopened.missing_weights()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_deployment_serving_fewer_components_than_registered_is_refused(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
@@ -535,7 +535,7 @@ def test_a_deployment_serving_fewer_components_than_registered_is_refused(
         second.lifecycle.registry.get_or_create("agent")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_weights_job_commits_while_the_harness_cycle_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatchers: Dispatchers, held_cycle: HeldCycle
 ) -> None:
@@ -577,7 +577,7 @@ def fail_first_record_of(monkeypatch: pytest.MonkeyPatch, scenario: Scenario, co
     monkeypatch.setattr(scenario.store, "append_commit", append)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(("failing", "sibling"), [(HARNESS, WEIGHTS), (WEIGHTS, HARNESS)])
 def test_a_commit_that_fails_leaves_its_request_to_the_trainer_after_a_commit_of_the_other(
     monkeypatch: pytest.MonkeyPatch, dispatchers: Dispatchers, failing: str, sibling: str
@@ -604,7 +604,7 @@ def test_a_commit_that_fails_leaves_its_request_to_the_trainer_after_a_commit_of
     assert training_components(current) == [failing, sibling] and backends[failing].prepared == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_activation_of_the_creation_after_a_rejected_first_step(dispatchers: Dispatchers) -> None:
     """A rejected step records the creation without a checkpoint; the creation still has its own bytes."""
     dispatcher, backends = dispatchers.open(hold_local_cycles=True)
@@ -628,7 +628,7 @@ def test_an_activation_of_the_creation_after_a_rejected_first_step(dispatchers: 
     assert component_files(scenario, scenario.repository.require_current_artifact())[HARNESS] == "harness seed"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_submitted_on_an_instance_reloaded_under_it_is_the_same_job_on_the_new_instance(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
@@ -648,7 +648,7 @@ def test_a_job_submitted_on_an_instance_reloaded_under_it_is_the_same_job_on_the
     assert new.store.history()[-1].training_job_id == job.job_id
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_empty_weights_start_keeps_the_harness_seed(
     tmp_path: Path, dispatchers: Dispatchers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -692,7 +692,7 @@ def test_an_empty_weights_start_keeps_the_harness_seed(
     assert scenario.artifact_changes.restore(scenario.commit_number) == {HARNESS: updated, WEIGHTS: model}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_registration_starts_an_unseeded_component_empty(tmp_path: Path, dispatchers: Dispatchers) -> None:
     """A default start that seeds only the harness starts the weights component empty; it fills at its first step."""
     unseeded = ComponentJobs(WEIGHTS, tmp_path / "candidates", seeded=False)
@@ -708,7 +708,7 @@ def test_a_registration_starts_an_unseeded_component_empty(tmp_path: Path, dispa
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_recovery_refuses_a_registration_without_a_component_manifest(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
@@ -726,7 +726,7 @@ def test_recovery_refuses_a_registration_without_a_component_manifest(
         dispatcher.lifecycle.registry.get_or_create("agent")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_each_components_step_reaches_the_tracker_under_its_name(dispatchers: Dispatchers) -> None:
     """The event the dispatcher records for a step names the trainer that made it."""
     tracker = _RecordingTracker()
@@ -745,7 +745,7 @@ def test_each_components_step_reaches_the_tracker_under_its_name(dispatchers: Di
     ] * 3 + [HARNESS] * 3 + [None]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_harness_catalog_is_one_lineage_of_trees(dispatchers: Dispatchers) -> None:
     """A rejected step, an unlisted weights step and an activation never break the chain or list a new row."""
     dispatcher, backends = dispatchers.open(hold_local_cycles=True)
@@ -824,7 +824,7 @@ def test_the_harness_catalog_is_one_lineage_of_trees(dispatchers: Dispatchers) -
     assert required_by(catalog, component_id(scenario, h3, HARNESS)) == [{"name": "TOKEN", "kind": "env"}]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_training_step_carries_the_active_artifact_and_keeps_an_activated_component(
     dispatchers: Dispatchers,
 ) -> None:
@@ -849,7 +849,7 @@ def test_a_training_step_carries_the_active_artifact_and_keeps_an_activated_comp
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_harness_catalog_marks_one_active_row_and_a_client_activates_a_row(
     dispatchers: Dispatchers,
 ) -> None:
@@ -892,7 +892,7 @@ def test_the_harness_catalog_marks_one_active_row_and_a_client_activates_a_row(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_creation_manifest_read_that_failed_is_asked_again(monkeypatch: Any, dispatchers: Dispatchers) -> None:
     """One failed read of the creation artifact must not hide the creation's manifest for the process lifetime."""
     dispatcher, _ = dispatchers.open()
@@ -924,7 +924,7 @@ def test_a_creation_manifest_read_that_failed_is_asked_again(monkeypatch: Any, d
     assert scenario.snapshot_queries.creation_components(0) is not None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_activation_of_weights_held_at_step_one_is_no_harness_artifact(dispatchers: Dispatchers) -> None:
     """The creation artifact has no record; its manifest still says the activated tree did not change."""
     dispatcher, _ = dispatchers.open(hold_local_cycles=True)
@@ -942,7 +942,7 @@ def test_an_activation_of_weights_held_at_step_one_is_no_harness_artifact(dispat
     assert listed_revisions(scenario) == [creation]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_activation_under_the_same_tree_is_no_new_harness_head(dispatchers: Dispatchers) -> None:
     """An activation that changes only the weights names the same harness artifact; none adds a row."""
     dispatcher, _ = dispatchers.open(hold_local_cycles=True)
@@ -969,7 +969,7 @@ def test_an_activation_under_the_same_tree_is_no_new_harness_head(dispatchers: D
     assert listed_revisions(scenario) == [base, harness_snapshot]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_adopted_checkpoint_is_attributed_to_the_trainer_that_made_it(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
@@ -1002,7 +1002,7 @@ def test_adopted_checkpoint_is_attributed_to_the_trainer_that_made_it(
     assert all(record.component != WEIGHTS for record in training)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_lone_trainer_names_no_component_on_record(tmp_path: Path, dispatchers: Dispatchers) -> None:
     """A scenario of one trainer writes what it wrote before components: its commit record and the checkpoint's
     scenario metadata name no component."""
@@ -1019,7 +1019,7 @@ def test_a_lone_trainer_names_no_component_on_record(tmp_path: Path, dispatchers
     assert "component" not in checkpoint
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_commit_record_carries_its_component() -> None:
     record = CommitRecord(
         scenario="agent",
@@ -1051,7 +1051,7 @@ def test_commit_record_carries_its_component() -> None:
         replace(start, operation="activate")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_component_trainers_must_match_the_components() -> None:
     def trainer() -> Trainer:
         return Trainer.build("agent", memory_records("agent"))
@@ -1077,7 +1077,7 @@ def test_component_trainers_must_match_the_components() -> None:
         )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_runs_the_weights_jobs_and_the_harness_on_their_own_workers(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
@@ -1105,7 +1105,7 @@ def test_dispatcher_runs_the_weights_jobs_and_the_harness_on_their_own_workers(
     assert dispatcher.training_status.build()["error"] is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_restart_polls_the_running_weights_job_and_commits_its_checkpoint(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
@@ -1136,7 +1136,7 @@ def test_a_restart_polls_the_running_weights_job_and_commits_its_checkpoint(
     assert second.start == str(tmp_path / "checkpoints" / "1")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_weights_start_cancels_the_running_job_and_moves_the_next_jobs_start(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:

@@ -426,7 +426,7 @@ def test_a_request_that_is_a_link_refuses_the_variant(start: Callable[..., Round
     assert rounds.progress()["results"] == {"variant_refused": 1} and rounds.progress()["parents"] == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_does_not_link_out_of_the_workspace(tmp_path: Path) -> None:
     task = write_workspace_task(tmp_path / "workspace" / "task", 9500)
     (tmp_path / "workspace" / "notes.txt").write_text("shared")
@@ -456,7 +456,7 @@ def test_a_finished_task_that_no_code_expects_refuses_its_variant_alone(start: C
     assert rounds.job() == ["b"] and rounds.progress()["results"] == {"variant_refused": 1}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_any_error_of_an_agents_text_is_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.syspath_prepend(str(SRC))
     import variants
@@ -476,11 +476,13 @@ def test_any_error_of_an_agents_text_is_a_refusal(monkeypatch: pytest.MonkeyPatc
         variants.Variants.admitted(reader, slot, dict(DOCUMENT))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_text_that_no_output_can_hold_is_printed_with_marks() -> None:
     designer = claude.Designer(token=CLAUDE_TOKEN, api_key="k", model="opus", max_turns=1, agent_seconds=1)
     # The name of a file with a byte that is no UTF-8.
-    assert designer.redacted(f"tests/\udcff {CLAUDE_TOKEN}") == "tests/? [redacted]"
+    for byte in range(128, 256):
+        path = (b"tests/" + bytes([byte])).decode("utf-8", "surrogateescape")
+        assert designer.redacted(f"{path} {CLAUDE_TOKEN}") == "tests/? [redacted]"
 
 
 @pytest.mark.integration
@@ -747,7 +749,7 @@ NOT_READY = ReefClientError(
 )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Callable[..., Any]) -> None:
     reef, slot, step = calibrating(NOT_READY, NOT_READY, [1.0, 0.0, 1.0, 0.0])
     assert (step(), step()) == ("calibrates", "calibrates")
@@ -772,7 +774,7 @@ def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Ca
     assert step() == "calibrates" and slot["calibration"]["waits"] == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_calibration_starts_again_when_another_version_serves(calibrating: Callable[..., Any]) -> None:
     reef, slot, step = calibrating([1.0, None, None, 1.0], None, None, [1.0, 0.0, 0.0, 0.0], [1.0] * 4)
     assert step() == "calibrates" and slot["calibration"]["rewards"] == [1.0, 1.0]
@@ -785,7 +787,7 @@ def test_a_calibration_starts_again_when_another_version_serves(calibrating: Cal
     assert first.endswith("-0") and retry == f"{first[:-1]}1" and extra == f"{started[:-1]}1"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_calibration_starts_again_when_its_rollouts_ran_on_another_version(calibrating: Callable[..., Any]) -> None:
     # A person activates v2 after the round opened with v1.
     reef, slot, step = calibrating([1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 1.0, 0.0])
@@ -806,7 +808,7 @@ def test_a_calibration_starts_again_when_its_rollouts_ran_on_another_version(cal
     assert slot["calibration"]["artifact"] == "v2" and slot["calibration"]["until"] >= until
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("is_seen", [True, False], ids=("round", "answer"))
 def test_a_calibration_that_starts_again_keeps_its_end(calibrating: Callable[..., Any], is_seen: bool) -> None:
     # Each round opens with one version, and a person activates the next one: before the round, or right after it opened.
@@ -823,7 +825,7 @@ def test_a_calibration_that_starts_again_keeps_its_end(calibrating: Callable[...
     assert step() == "ended" and "did not end in time" in slot["reason"] and len(reef.keys) == 4
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_attempt_after_a_stop_takes_no_rewards_of_another_version(calibrating: Callable[..., Any]) -> None:
     reef, slot, step = calibrating(None, None, None)
     saved = json.dumps(slot)
@@ -841,7 +843,7 @@ def test_an_attempt_after_a_stop_takes_no_rewards_of_another_version(calibrating
     assert reef.keys[2] != reef.keys[0]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("answer", [None, NOT_READY], ids=("rollouts", "model"))
 def test_a_calibration_without_an_end_ends_at_its_time(calibrating: Callable[..., Any], answer: Any) -> None:
     # The artifact of a job would wait for it.
@@ -851,7 +853,7 @@ def test_a_calibration_without_an_end_ends_at_its_time(calibrating: Callable[...
     assert step() == "ended" and slot["result"] == "variant_refused" and "did not end in time" in slot["reason"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_rollouts_that_end_late_count_and_no_more_start(calibrating: Callable[..., Any]) -> None:
     _, slot, step = calibrating(None, [1.0, 1.0, 0.0, 0.0])
     assert step() == "calibrates"
@@ -864,7 +866,7 @@ def test_rollouts_that_end_late_count_and_no_more_start(calibrating: Callable[..
     assert step() == "ended" and "did not end in time" in slot["reason"] and len(set(reef.keys)) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("answers", "found"),
     [
@@ -885,7 +887,7 @@ def test_a_calibration_that_only_measures_refuses_no_variant(
     assert found in capsys.readouterr().out
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_evaluation_that_ran_nothing_says_why(calibrating: Callable[..., Any]) -> None:
     _, slot, step = calibrating("the service has no sandboxes", "the same again")
     assert step() == "ended" and slot["result"] == "variant_refused"
@@ -896,7 +898,7 @@ def test_an_evaluation_that_ran_nothing_says_why(calibrating: Callable[..., Any]
 NO_SCORE = [None] * 4
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("band", "policy", "counts", "rewards", "defect"),
     [
@@ -1165,7 +1167,7 @@ def test_a_run_whose_clock_died_ends_at_its_time(start: Callable[..., Rounds]) -
     assert rounds.progress()["results"] == {"variant_outage": 1} and designers.events()[-1] == "kill"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_check_command_says_when_to_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1249,7 +1251,7 @@ def changed(document: Mapping[str, Any], part: str, name: str | None, text: str 
 FROM = "FROM python:3.12-slim\nRUN apt-get install -y tmux\n"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("part", "name", "text", "reasons"),
     [
@@ -1309,7 +1311,7 @@ def test_a_task_is_refused_with_its_reasons(part: str, name: str | None, text: s
         assert reason in defect
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "limits",
     [
@@ -1348,7 +1350,7 @@ def test_an_admitted_task_has_its_files_and_the_limits_of_its_parent(
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("stdout", "is_timeout", "expected"),
     [
@@ -1381,7 +1383,7 @@ def test_the_end_of_a_run_is_a_task_a_refusal_or_an_outage(stdout: str, is_timeo
         designer.check_end(end)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_that_is_too_large_is_refused_in_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     write_workspace_task(tmp_path, 9500)
     monkeypatch.setattr(task_check, "TASK_BYTES", 2000)

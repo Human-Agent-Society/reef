@@ -43,7 +43,7 @@ def field_names(text: str) -> list[str]:
     return re.findall(r"^   ``(\w+)`` : ", text, re.MULTILINE)
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_each_method_has_an_entry_with_its_signature_and_parameters() -> None:
     page = entries()
     public = {name for name in vars(script_api.Reef) if not name.startswith("_")} - ROUTE_METHODS
@@ -64,7 +64,7 @@ def test_each_method_has_an_entry_with_its_signature_and_parameters() -> None:
         assert listed[: len(parameters)] == [parameter.name for parameter in parameters], name
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 @pytest.mark.parametrize("value", VALUES, ids=lambda value: value.__name__)
 def test_each_value_lists_its_fields(value: type) -> None:
     fields = {field.name for field in dataclasses.fields(value) if field.repr}
@@ -166,7 +166,7 @@ class RunOfRounds(ExampleRound):
         return {"set": f"demo-{body['key']}", "records": 1, "trajectory_count": 1, "skipped": []}
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_the_whole_round_at_the_top_runs_in_each_round_of_a_run(monkeypatch, tmp_path: Path) -> None:
     example = code_blocks(PAGE.read_text(encoding="utf-8"), "python")[0]
     for name, empty in {"keys": {}, "proposed": [], "resumed": [], "kept": {}, "passed": []}.items():
@@ -186,7 +186,7 @@ def test_the_whole_round_at_the_top_runs_in_each_round_of_a_run(monkeypatch, tmp
     assert RunOfRounds.proposed == ["artifact:job-1", "artifact:job-1", "artifact:job-2"]
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_the_examples_print_what_the_page_shows(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "work" / "add-numbers").mkdir(parents=True)

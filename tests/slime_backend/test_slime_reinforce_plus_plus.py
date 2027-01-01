@@ -10,7 +10,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 
 def test_reinforce_plus_plus_ignores_a_fully_masked_response(patched_slime, monkeypatch):

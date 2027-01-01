@@ -11,7 +11,7 @@ import pytest
 from reef.core.plain_files import copy_plain_tree, open_plain, read_plain_text, write_new_text
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_only_regular_files_can_be_read_as_descriptors_or_text(tmp_path: Path) -> None:
     regular = tmp_path / "note.txt"
     regular.write_text("海\n", encoding="utf-8")
@@ -29,7 +29,7 @@ def test_only_regular_files_can_be_read_as_descriptors_or_text(tmp_path: Path) -
         assert file.read() == read_plain_text(regular) == "海\n"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_writing_new_text_replaces_the_entry_and_preserves_earlier_files(tmp_path: Path) -> None:
     original = tmp_path / "original"
     original.write_text("keep me", encoding="utf-8")
@@ -46,7 +46,7 @@ def test_writing_new_text_replaces_the_entry_and_preserves_earlier_files(tmp_pat
         assert read_plain_text(path) == "new"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_copy_plain_tree_copies_regular_files_and_leaves_out_links(tmp_path: Path) -> None:
     source = tmp_path / "source"
     (source / "sub").mkdir(parents=True)
@@ -72,7 +72,7 @@ def test_copy_plain_tree_copies_regular_files_and_leaves_out_links(tmp_path: Pat
     assert outside.read_text(encoding="utf-8") == "not for the copy"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_copy_plain_tree_creates_a_target_only_for_a_directory(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()

@@ -95,7 +95,7 @@ def _completed_storage(tmp_path: Path, rewards, **options) -> CheckpointStorage:
     return storage
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_complete_requires_the_critic_asset_only_on_its_save_commits(tmp_path: Path) -> None:
     # A critic checkpointed every second commit leaves nothing under its root
     # on the commits in between; completing those must not demand a critic
@@ -123,7 +123,7 @@ def test_complete_requires_the_critic_asset_only_on_its_save_commits(tmp_path: P
     assert storage.required_assets(1) == (*storage.pair_paths(1), critic_root / "iter_0000001")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("saves_optimizer", [True, False])
 def test_a_record_says_whether_its_checkpoint_holds_the_optimizer_state(tmp_path: Path, saves_optimizer: bool) -> None:
     storage = _storage(tmp_path, saves_optimizer=saves_optimizer)
@@ -145,10 +145,18 @@ def test_a_record_says_whether_its_checkpoint_holds_the_optimizer_state(tmp_path
     assert "invalid checkpoint catalog record" in " ".join(storage.validate_capacity()["reasons"])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_critic_checkpoint_cadence_counts_from_the_first_commit(tmp_path: Path) -> None:
-    assert all(critic_checkpoint_due(rollout_id, 1) for rollout_id in range(4))
-    assert [rollout_id for rollout_id in range(17) if critic_checkpoint_due(rollout_id, 8)] == [7, 15]
+    for interval in (1, 3, 8):
+        storage = _storage(tmp_path, critic=True, critic_save_interval=interval)
+        assert storage.critic_root is not None
+        for rollout_id in range(17):
+            due = (rollout_id + 1) % interval == 0
+            assert critic_checkpoint_due(rollout_id, interval) is due
+            expected = storage.pair_paths(rollout_id)
+            if due:
+                expected = (*expected, storage.critic_root / f"iter_{rollout_id:07d}")
+            assert storage.required_assets(rollout_id) == expected
     with pytest.raises(ValueError, match="critic_save_interval"):
         _storage(tmp_path, critic=True, critic_save_interval=0)
 
@@ -166,7 +174,7 @@ def complete_with_critic(storage, rollout_id: int, *, critic_bytes: int | None =
         storage.complete(f"job-{rollout_id}", rollout_id, reward=None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_storage_retention_deletes_the_critic_asset_with_its_pair(tmp_path) -> None:
     # cap 1000 with a 110-byte reservation and 110-byte groups: admitting
     # rollout 2 must reclaim rollout 0 — HF, Megatron, and critic assets alike
@@ -183,7 +191,7 @@ def test_storage_retention_deletes_the_critic_asset_with_its_pair(tmp_path) -> N
         assert path.is_dir(), path
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_storage_records_from_before_the_critic_root_stay_valid(tmp_path) -> None:
     # Upgrade path: pairs recorded by an actor-only deployment have no critic
     # asset. They must stay valid (the recovery-pair invariant is about the HF
@@ -204,7 +212,7 @@ def test_storage_records_from_before_the_critic_root_stay_valid(tmp_path) -> Non
         assert path.is_dir(), path
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_storage_flags_unknown_assets_in_the_critic_root(tmp_path) -> None:
     storage = _storage(tmp_path, critic=True)
     complete_with_critic(storage, 0)
@@ -216,14 +224,19 @@ def test_storage_flags_unknown_assets_in_the_critic_root(tmp_path) -> None:
     assert any("unowned" in reason for reason in plan["reasons"])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 class TestCheckpointStorage:
     def test_retention_settings_validates_fraction_budget(self) -> None:
-        assert RetentionSettings().capacity_bytes(1000) == 800
-        assert RetentionSettings().free_floor_bytes(1000) == 100
-        assert RetentionSettings(max_storage_bytes=950).capacity_bytes(1000) == 900
+        settings, unused = checkpoint_storage.retention_options(["--lr=0.1"])
+        assert unused == ["--lr=0.1"]
+        assert settings.capacity_bytes(1000) == 800
+        assert settings.free_floor_bytes(1000) == 100
+        capped, _ = checkpoint_storage.retention_options(["--reef-checkpoint-max-storage=950B"])
+        assert capped.capacity_bytes(1000) == 900
         with pytest.raises(ValueError, match="must not exceed"):
-            RetentionSettings(max_storage_fraction=0.9, min_free_space_fraction=0.2)
+            checkpoint_storage.retention_options(
+                ["--reef-checkpoint-max-storage-fraction=0.9", "--reef-checkpoint-min-free-space-fraction=0.2"]
+            )
 
     def test_admission_blocks_when_one_estimated_pair_cannot_fit(self, tmp_path: Path) -> None:
         assert _storage(tmp_path, cap=99).validate_capacity()["blocked"]
@@ -555,7 +568,7 @@ def slime_args(tmp_path: Path, **values) -> SlimeArguments:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("free_bytes", [1 << 30, 0])
 def test_preflight_checks_free_space_and_pins_actor_and_critic_paths(
     tmp_path: Path, monkeypatch, free_bytes: int
@@ -586,7 +599,7 @@ def test_preflight_checks_free_space_and_pins_actor_and_critic_paths(
     assert args.critic_save == str(storage.critic_root) == f"{args.save}-critic"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_deployment_that_names_no_model_pins_its_paths_without_a_capacity_check(tmp_path: Path) -> None:
     """Nothing estimates its checkpoint: each job's driver checks the storage with its scenario's model."""
     args = slime_args(tmp_path)
@@ -596,7 +609,7 @@ def test_a_deployment_that_names_no_model_pins_its_paths_without_a_capacity_chec
     assert args.save == str(storage.megatron_root) == str(tmp_path / "checkpoints" / "megatron")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("no_save_optim", [False, True])
 def test_the_storage_of_a_run_records_whether_it_saves_the_optimizer_state(
     tmp_path: Path, monkeypatch, no_save_optim: bool
@@ -611,7 +624,7 @@ def test_the_storage_of_a_run_records_whether_it_saves_the_optimizer_state(
     assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is (not no_save_optim)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_preflight_refuses_a_storage_that_cannot_hold_the_next_checkpoint(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     _complete(storage, 0)
@@ -622,7 +635,7 @@ def test_preflight_refuses_a_storage_that_cannot_hold_the_next_checkpoint(tmp_pa
         prepare_checkpoint_storage(args, RetentionSettings())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("corruption", ["missing", "other count", "other critic"])
 def test_a_published_schedule_cannot_fall_back_to_a_rollout_estimate(tmp_path, corruption):
     from types import SimpleNamespace
@@ -661,7 +674,7 @@ def test_a_published_schedule_cannot_fall_back_to_a_rollout_estimate(tmp_path, c
         storage.complete("job", 3, reward=None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("retry_samples", [None, 0])
 def test_staging_scheduler_progress_leaves_a_failed_native_save_retryable(tmp_path, retry_samples):
     from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
@@ -692,7 +705,7 @@ def test_staging_scheduler_progress_leaves_a_failed_native_save_retryable(tmp_pa
     assert not storage.validate_capacity()["blocked"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("failure", "actor_samples", "critic_samples"),
     [
@@ -763,7 +776,7 @@ def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(
             checkpoint_storage.saved_progress(missing.parent, 1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("published", [False, True])
 @pytest.mark.parametrize(
     ("before", "after"),
@@ -809,7 +822,7 @@ def test_a_new_driver_finishes_an_interrupted_save_with_the_settings_that_wrote_
     assert record["bytes"] == sum(_logical_bytes(path) for path in (hf, *iterations))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("name", ["other/iter_0000002", "../iter_0000001", "iter_0000001"])
 def test_a_save_receipt_cannot_name_an_asset_outside_the_rollout(tmp_path, name):
     storage = _storage(tmp_path)
@@ -832,7 +845,7 @@ def test_a_save_receipt_cannot_name_an_asset_outside_the_rollout(tmp_path, name)
     assert not storage.check_rollout_owner("job", 1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("with_critic", [False, True])
 def test_intent_case1_cleans_partial_save_before_megatron_tracker_updates(tmp_path: Path, with_critic: bool) -> None:
     from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
@@ -865,7 +878,7 @@ def test_intent_case1_cleans_partial_save_before_megatron_tracker_updates(tmp_pa
         assert not retry_plan["blocked"], retry_plan
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_intent_case1_finishes_cleanup_when_tombstone_survived_crash(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     with storage.admit(rollout_id=0):
@@ -883,7 +896,7 @@ def test_intent_case1_finishes_cleanup_when_tombstone_survived_crash(tmp_path: P
     assert not actor.exists()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("saves_optimizer", [True, False])
 @pytest.mark.parametrize("with_critic", [False, True])
 def test_intent_case2_promotes_complete_save_before_saved_receipt(
@@ -923,7 +936,7 @@ def test_intent_case2_promotes_complete_save_before_saved_receipt(
     assert record["scheduler_samples"] == {path.parent.name: 12 for path in iterations}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("hf_state", ["missing", "unmarked", "corrupt_marker"])
 @pytest.mark.parametrize("saves_optimizer", [True, False])
 def test_intent_case3_keeps_committed_actor_and_cleans_incomplete_hf(
@@ -974,7 +987,7 @@ def test_intent_case3_keeps_committed_actor_and_cleans_incomplete_hf(
     assert checkpoint_storage.saved_progress(actor.parent, 0)[0] == 16
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_intent_case2_omits_uncommitted_critic_without_blocking(tmp_path: Path) -> None:
     from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
 
@@ -1001,7 +1014,7 @@ def test_intent_case2_omits_uncommitted_critic_without_blocking(tmp_path: Path) 
     assert record["scheduler_samples"] == {actor.parent.name: 10}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_record_saved_refuses_unmarked_hf_when_intent_is_active(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     with storage.admit(rollout_id=0):
@@ -1014,7 +1027,7 @@ def test_record_saved_refuses_unmarked_hf_when_intent_is_active(tmp_path: Path) 
             storage.record_saved("job-0", 0, reward=None, schedule_state=None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_receipt_replay_also_clears_stale_save_intent(tmp_path: Path, monkeypatch) -> None:
     storage = _storage(tmp_path)
     with storage.admit(rollout_id=0):
@@ -1036,7 +1049,7 @@ def test_receipt_replay_also_clears_stale_save_intent(tmp_path: Path, monkeypatc
     assert restarted.check_rollout_owner("job-0", 0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("bad_asset", ["../iter_0000000", "other/iter_0000001", "megatron/iter_0000000"])
 def test_save_intent_rejects_unsafe_or_duplicate_assets(tmp_path: Path, bad_asset: str) -> None:
     storage = _storage(tmp_path)
@@ -1056,7 +1069,7 @@ def test_save_intent_rejects_unsafe_or_duplicate_assets(tmp_path: Path, bad_asse
         storage.validate_capacity()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_legacy_complete_record_without_hf_marker_remains_valid(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     _complete(storage, 0)
@@ -1064,7 +1077,7 @@ def test_legacy_complete_record_without_hf_marker_remains_valid(tmp_path: Path) 
     assert not storage.validate_capacity()["blocked"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_symlinked_save_intent_and_hf_marker_fail_closed(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     durable_io.mkdir_durable(storage.meta_root)
@@ -1084,7 +1097,7 @@ def test_symlinked_save_intent_and_hf_marker_fail_closed(tmp_path: Path) -> None
         storage.validate_capacity()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_hf_export_complete_rejects_marker_copied_from_another_directory(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     # Keep the marker in a separate directory so _source_estimate stays unchanged.
@@ -1117,7 +1130,7 @@ def test_hf_export_complete_rejects_marker_copied_from_another_directory(tmp_pat
     assert not checkpoint_storage.hf_export_complete(hf, 0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_intent_case3_credits_committed_pending_assets_in_free_space(tmp_path: Path) -> None:
     root = tmp_path / "checkpoints"
     source_hf = tmp_path / "source-hf"
@@ -1207,7 +1220,7 @@ def test_intent_case3_credits_committed_pending_assets_in_free_space(tmp_path: P
     assert budget_ok["delete"] == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_write_hf_export_marker_fsyncs_files_and_dirs_before_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1262,7 +1275,7 @@ def test_write_hf_export_marker_fsyncs_files_and_dirs_before_marker(
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_intent_case3_charges_measured_pending_bytes_against_managed_cap(tmp_path: Path) -> None:
     root = tmp_path / "checkpoints"
     source_hf = tmp_path / "source-hf"
@@ -1297,7 +1310,7 @@ def test_intent_case3_charges_measured_pending_bytes_against_managed_cap(tmp_pat
     assert not at_cap["blocked"], at_cap
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("with_prior_complete", [True, False])
 def test_intent_case3_terminal_owner_discards_assets_and_restores_trackers(
     tmp_path: Path, with_prior_complete: bool
@@ -1408,7 +1421,7 @@ def test_intent_case3_terminal_owner_discards_assets_and_restores_trackers(
         assert not admit_plan["blocked"], admit_plan
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_intent_case2_terminal_owner_discards_assets_and_allows_base_start(tmp_path: Path) -> None:
     from reef.train.local_jobs import RESULT_FILE
     from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
@@ -1462,7 +1475,7 @@ def test_intent_case2_terminal_owner_discards_assets_and_allows_base_start(tmp_p
     assert check_start_in_save_root(actor.parent, None, None) is False
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("state", ["unpublished_case2", "unpublished_case3", "published_complete", "deleting_record"])
 def test_terminal_intent_clears_tracker_rejects_published_tracked_rollout(tmp_path: Path, state: str) -> None:
     from reef.train.local_jobs import RESULT_FILE
@@ -1498,7 +1511,7 @@ def test_terminal_intent_clears_tracker_rejects_published_tracked_rollout(tmp_pa
         assert checkpoint_storage.latest_megatron_iteration(actor.parent) == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_validate_capacity_without_reconcile_preserves_pending_and_defers_pending_space(tmp_path: Path) -> None:
     import shutil
 

@@ -60,7 +60,7 @@ def no_git_lfs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(git_lfs, "check_tools", refuse)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_build_app_serves_through_an_injected_handler_and_exposes_its_dispatcher(tmp_path, no_git_lfs) -> None:
     handler = EchoHandler()
     # The upstream gives the recipe a runtime with an HTTP engine, and the scenario names the model that it serves; the
@@ -98,7 +98,7 @@ def test_build_app_serves_through_an_injected_handler_and_exposes_its_dispatcher
     assert dispatcher.lifecycle.local_workers.closed.is_set()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_plugin_artifact_backend_gets_its_config_and_the_deployment_context(tmp_path, no_git_lfs) -> None:
     dispatcher = assembly.build_dispatcher(_settings(tmp_path), environ={})
     try:
@@ -113,7 +113,7 @@ def test_a_plugin_artifact_backend_gets_its_config_and_the_deployment_context(tm
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_service_config_reads_the_artifact_backend_from_the_storage_section() -> None:
     backend = {"module": MEMORY_BACKEND, "config": {"label": "memory"}}
     layout = translate_layout({"storage": {"artifact_backend": backend}})
@@ -122,7 +122,7 @@ def test_service_config_reads_the_artifact_backend_from_the_storage_section() ->
     assert service_config_from_mapping({"reef": {}}).artifact_backend == "git_lfs"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -136,10 +136,10 @@ def test_service_config_reads_the_artifact_backend_from_the_storage_section() ->
 )
 def test_service_config_refuses_an_unusable_artifact_backend(overrides, message) -> None:
     with pytest.raises(ValueError, match=message):
-        ServiceSettings(**overrides)
+        service_config_from_mapping({"reef": overrides})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_artifact_backend_names_itself_and_releases_the_storage(tmp_path, monkeypatch, no_git_lfs) -> None:
     closed = []
 
@@ -157,7 +157,7 @@ def test_a_failed_artifact_backend_names_itself_and_releases_the_storage(tmp_pat
     assert closed == [True]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_app_closes_the_dispatcher_and_keeps_the_original_error(tmp_path, monkeypatch, no_git_lfs) -> None:
     dispatcher = assembly.build_dispatcher(_settings(tmp_path), environ={})
     closed = []
@@ -180,7 +180,7 @@ def test_a_failed_app_closes_the_dispatcher_and_keeps_the_original_error(tmp_pat
     assert closed == [True]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("service", [None, "control", "data"])
 @pytest.mark.parametrize("failure", [None, "context", "startup"])
 def test_embedded_service_owns_its_dispatcher_until_extensions_stop(tmp_path, service, failure, monkeypatch):
@@ -232,7 +232,7 @@ def test_embedded_service_owns_its_dispatcher_until_extensions_stop(tmp_path, se
             close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_split_app_rejects_combined_options_before_opening_storage(tmp_path):
     settings = _settings(tmp_path)
     with pytest.raises(ValueError, match="combined app"):
@@ -243,7 +243,7 @@ def test_split_app_rejects_combined_options_before_opening_storage(tmp_path):
         build_app(settings, service="unknown")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_scenario_storage_closes_its_observers_when_it_cannot_open(tmp_path, monkeypatch):
     closed = []
 
@@ -262,7 +262,7 @@ def test_scenario_storage_closes_its_observers_when_it_cannot_open(tmp_path, mon
     assert closed == [observer]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", ["routes", "startup"])
 def test_inference_releases_stores_when_an_extension_fails(tmp_path, monkeypatch, failure):
     from reef.deploy.server import services

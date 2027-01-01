@@ -77,7 +77,7 @@ def training_record(commit_number: int = 1) -> CommitRecord:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("lost_acknowledgment", [False, True])
 def test_only_successful_storage_notifications_report_and_retries_preserve_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost_acknowledgment: bool
@@ -141,7 +141,7 @@ def test_only_successful_storage_notifications_report_and_retries_preserve_conte
     assert tracker.close_count == 0  # The process owns the tracker, not individual scenario sessions.
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failing", [False, True])
 def test_train_from_retries_rotate_once_and_tracker_errors_do_not_fail_storage(tmp_path: Path, failing: bool) -> None:
     tracker = RecordingTracker(failing=failing)
@@ -207,7 +207,7 @@ def test_train_from_retries_rotate_once_and_tracker_errors_do_not_fail_storage(t
         storage.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_inactive_artifact_moves_the_training_start_and_a_rejected_step_keeps_it(tmp_path: Path) -> None:
     """Training goes on from its own output, active or not; a step that made nothing leaves the start alone."""
     storage = SQLiteScenarioStorage(tmp_path)
@@ -272,7 +272,7 @@ def training_event(commit_number: int) -> TrainingExperimentEvent:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_close_sends_the_queued_events_in_order_after_a_failure_and_a_later_event_goes_at_once(monkeypatch):
     tracker = RecordingTracker()
     entered, release = Event(), Event()

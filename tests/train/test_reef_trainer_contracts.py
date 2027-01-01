@@ -37,9 +37,11 @@ def requested_trainer():
         session.close()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_prepared_step_enforces_its_single_outcome() -> None:
     candidate = UpdateCandidate("candidate-1")
+    assert PreparedHarnessJob("candidate", {}, candidate=candidate).candidate == candidate
+    assert PreparedHarnessJob("skip", {}).candidate is None
 
     with pytest.raises(ValueError, match="only a candidate job, carries a candidate"):
         PreparedHarnessJob("candidate", {})
@@ -49,7 +51,7 @@ def test_prepared_step_enforces_its_single_outcome() -> None:
         PreparedHarnessJob("unknown", {})  # type: ignore[arg-type]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_trainer_waits_for_commit_before_acknowledging_batch(requested_trainer) -> None:
     trainer, component = requested_trainer
     result = advance_job(trainer.jobs)
@@ -66,7 +68,7 @@ def test_trainer_waits_for_commit_before_acknowledging_batch(requested_trainer) 
     assert trainer.consumed_record_ids == prepared.consumed_ids
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_without_a_checkpoint_ends_without_an_artifact(requested_trainer) -> None:
     trainer, _ = requested_trainer
     submitted = advance_job(trainer.jobs)
@@ -81,7 +83,7 @@ def test_a_job_without_a_checkpoint_ends_without_an_artifact(requested_trainer) 
     assert JobLoopState.from_dict(trainer.state).finished_jobs == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_retry_before_settlement_reuses_the_prepared_result_without_resubmitting(requested_trainer) -> None:
     trainer, component = requested_trainer
     result = advance_job(trainer.jobs)
@@ -94,7 +96,7 @@ def test_retry_before_settlement_reuses_the_prepared_result_without_resubmitting
     assert len(component.submitted) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_consumed_request_that_is_given_again_trains_nothing(requested_trainer) -> None:
     """The queue can list a request until the commit that consumed it is durable. The trainer leaves it out until then,
     and names it as consumed afterwards, so that the scenario leaves it out (``Scenario.refresh_requests``)."""

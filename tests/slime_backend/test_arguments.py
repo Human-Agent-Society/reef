@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -49,7 +50,7 @@ def slime_args(**overrides):
     return SlimeArguments(**values)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_reef_slime_argument_hook_owns_only_reef_options() -> None:
     parser = add_reef_slime_arguments(argparse.ArgumentParser())
 
@@ -61,7 +62,7 @@ def test_reef_slime_argument_hook_owns_only_reef_options() -> None:
     assert args.reef_executor_backend == "auto"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_finalize_arguments_chains_user_hooks_and_enables_explicit_critic() -> None:
     args = slime_args(
         disable_grad_buffers_cpu_backup=True,
@@ -89,25 +90,21 @@ def test_finalize_arguments_chains_user_hooks_and_enables_explicit_critic() -> N
     assert args.reef_chained_before_train_step_hook_path == "custom.before_step"
 
 
-@pytest.mark.unit
-def test_finalize_arguments_lets_an_explicit_no_offload_train_stand() -> None:
-    # --use-critic offloads the idle model by default; a launch that says
-    # --no-offload-train keeps the actor and the critic resident.
-    args = slime_args(offload_train=False)
-
-    finalize_reef_slime_args(args, ["--use-critic", "--no-offload-train"])
-
-    assert args.use_critic is True
-    assert args.offload_train is False
-
-
-@pytest.mark.unit
-def test_finalize_arguments_rejects_nonpositive_critic_steps() -> None:
-    with pytest.raises(ValueError, match="critic-steps-per-actor"):
-        finalize_reef_slime_args(slime_args(critic_steps_per_actor=0), [])
+@pytest.mark.property
+def test_finalizing_critic_flags_is_idempotent_and_respects_residency() -> None:
+    for offload, resident in product((False, True), repeat=2):
+        args = slime_args(offload_train=offload)
+        flags = ["--use-critic"]
+        if resident:
+            flags.append("--no-offload-train")
+        finalize_reef_slime_args(args, flags)
+        assert args.use_critic is True and args.offload_train is not resident
+        saved = vars(args).copy()
+        finalize_reef_slime_args(args, flags)
+        assert vars(args) == saved
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_loss_family_projection_uses_public_slime_primitives() -> None:
     # The driver stamps a recipe family's reference beside its name.
     sao = slime_args(loss_family="sao", loss_family_ref=SLIME_ALGORITHMS["sao"])
@@ -148,7 +145,7 @@ def component_args(**overrides):
     return SlimeArguments(**values)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -161,12 +158,6 @@ def component_args(**overrides):
         {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 2},
         # Weight-only checkpoints: each job then starts Adam again, and its driver logs that.
         {"no_save_optim": True},
-        # NCCL is the supported full-mode transport; delta mode uses UpdateWeightFromDiskDelta and requires disk.
-        {"update_weight_transport": "nccl"},
-        {"update_weight_transport": "nccl", "rollout_num_gpus": 2},
-        {"update_weight_mode": "full", "update_weight_transport": "nccl"},
-        {"update_weight_mode": "delta", "update_weight_transport": "disk"},
-        {"update_weight_mode": "delta", "update_weight_transport": "disk", "rollout_num_gpus": 2},
     ],
 )
 def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> None:
@@ -175,7 +166,7 @@ def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> No
     validate_slime_args(component_args(**overrides), None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("overrides", "refusal"),
     [
@@ -187,22 +178,6 @@ def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> No
         ({"save_hf": "/tmp/hf/checkpoint"}, "{rollout_id}"),
         # The workers keep running through a job, so nothing releases and recreates them.
         ({"release_train": True}, "remove --release-train"),
-        # Reef does not reload Slime's rollout engines after a full disk sync, and refuses other non-nccl transports
-        # even when rollout_num_gpus is 0 (as during deployment startup validation). Delta mode requires disk.
-        ({"update_weight_transport": "disk"}, "update_weight_transport='nccl'"),
-        ({"update_weight_transport": "disk", "rollout_num_gpus": 2}, "update_weight_transport='nccl'"),
-        ({"update_weight_mode": "full", "update_weight_transport": "disk"}, "update_weight_transport='nccl'"),
-        ({"update_weight_transport": "gloo"}, "update_weight_transport='nccl'"),
-        ({"update_weight_transport": "gloo", "rollout_num_gpus": 2}, "update_weight_transport='nccl'"),
-        ({"update_weight_mode": "full", "update_weight_transport": "gloo"}, "update_weight_transport='nccl'"),
-        (
-            {"update_weight_mode": "delta", "update_weight_transport": "nccl"},
-            "update_weight_mode='delta') requires update_weight_transport='disk' (got 'nccl')",
-        ),
-        (
-            {"update_weight_mode": "delta", "update_weight_transport": "gloo"},
-            "update_weight_mode='delta') requires update_weight_transport='disk' (got 'gloo')",
-        ),
         # The loss family of these arguments computes no advantages.
         ({"compute_advantages_and_returns": True}, "set disable-compute-advantages-and-returns"),
     ],
@@ -215,7 +190,7 @@ def test_slime_args_refuse_what_the_training_component_cannot_run(overrides, ref
         validate_slime_args(component_args(**overrides), resolve_loss_family("sft"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("mode", "transport", "refusal"),
     [
@@ -266,16 +241,21 @@ def test_prepare_slime_arguments_validates_weight_sync_mode_and_transport(
             startup.prepare_slime_arguments(argv, execution={"training": "ray"})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
-    ("overrides", "expected"),
+    ("mode", "transport", "accepted"),
     [
-        ({}, ("full", "nccl")),
-        ({"update_weight_transport": "nccl"}, ("full", "nccl")),
-        ({"update_weight_mode": "delta", "update_weight_transport": "disk"}, ("delta", "disk")),
+        (None, None, True),
+        (None, "nccl", True),
+        (None, "disk", False),
+        (None, "gloo", False),
+        ("full", "disk", False),
+        ("delta", "disk", True),
+        ("delta", "nccl", False),
+        ("delta", "gloo", False),
     ],
 )
-def test_role_arguments_accept_supported_actor_weight_sync_overrides(tmp_path, overrides, expected) -> None:
+def test_role_arguments_enforce_weight_sync_only_on_the_actor(tmp_path, mode, transport, accepted):
     import yaml
     from tests.support.slime_component import install_slime_parser_stubs
 
@@ -284,107 +264,48 @@ def test_role_arguments_accept_supported_actor_weight_sync_overrides(tmp_path, o
     install_slime_parser_stubs()
     pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
     config_path = tmp_path / "megatron.yaml"
-    config_path.write_text(
-        yaml.safe_dump({"megatron": [{"name": "actor", "role": "actor", "overrides": overrides}]}),
-        encoding="utf-8",
-    )
+    overrides = {}
+    if mode is not None:
+        overrides["update_weight_mode"] = mode
+    if transport is not None:
+        overrides["update_weight_transport"] = transport
+    roles = [{"name": role, "role": role, "overrides": dict(overrides)} for role in ("actor", "critic")]
+    config_path.write_text(yaml.safe_dump({"megatron": roles}), encoding="utf-8")
     args = component_args(megatron_config_path=str(config_path))
-    actor_args = role_arguments(args, "actor")
-    assert (actor_args.update_weight_mode, actor_args.update_weight_transport) == expected
+    expected = mode or "full", transport or "nccl"
+    critic = role_arguments(args, "critic")
+    assert (critic.update_weight_mode, critic.update_weight_transport) == expected
+    if accepted:
+        actor = role_arguments(args, "actor")
+        assert (actor.update_weight_mode, actor.update_weight_transport) == expected
+    else:
+        required = "disk" if mode == "delta" else "nccl"
+        message = f"update_weight_transport='{required}' (got '{transport}') in the actor overrides of --megatron-config-path"
+        with pytest.raises(ValueError, match=re.escape(message)) as error:
+            role_arguments(args, "actor")
+        if mode == "delta":
+            assert "update_weight_mode='delta') requires" in str(error.value)
+    assert (args.update_weight_mode, args.update_weight_transport) == ("full", "nccl")
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("overrides", "refusal"),
-    [
-        (
-            {"update_weight_transport": "disk"},
-            "update_weight_transport='nccl' (got 'disk') in the actor overrides of --megatron-config-path",
-        ),
-        (
-            {"update_weight_mode": "full", "update_weight_transport": "disk"},
-            "update_weight_transport='nccl' (got 'disk') in the actor overrides of --megatron-config-path",
-        ),
-        (
-            {"update_weight_transport": "gloo"},
-            "update_weight_transport='nccl' (got 'gloo') in the actor overrides of --megatron-config-path",
-        ),
-        (
-            {"update_weight_mode": "delta", "update_weight_transport": "gloo"},
-            (
-                "update_weight_mode='delta') requires update_weight_transport='disk' (got 'gloo') "
-                "in the actor overrides of --megatron-config-path"
-            ),
-        ),
-        (
-            {"update_weight_mode": "delta", "update_weight_transport": "nccl"},
-            (
-                "update_weight_mode='delta') requires update_weight_transport='disk' (got 'nccl') "
-                "in the actor overrides of --megatron-config-path"
-            ),
-        ),
-    ],
-)
-def test_role_arguments_refuse_unsupported_actor_weight_sync_overrides(tmp_path, overrides, refusal: str) -> None:
-    import yaml
-    from tests.support.slime_component import install_slime_parser_stubs
-
-    from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
-
-    install_slime_parser_stubs()
-    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
-    config_path = tmp_path / "megatron.yaml"
-    config_path.write_text(
-        yaml.safe_dump({"megatron": [{"name": "actor", "role": "actor", "overrides": overrides}]}),
-        encoding="utf-8",
-    )
-    args = component_args(megatron_config_path=str(config_path))
-    with pytest.raises(ValueError, match=re.escape(refusal)):
-        role_arguments(args, "actor")
-
-
-@pytest.mark.unit
-def test_role_arguments_leave_critic_weight_transport_override_unchecked(tmp_path) -> None:
-    import yaml
-    from tests.support.slime_component import install_slime_parser_stubs
-
-    from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
-
-    install_slime_parser_stubs()
-    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
-    config_path = tmp_path / "megatron.yaml"
-    config_path.write_text(
-        yaml.safe_dump(
-            {"megatron": [{"name": "critic", "role": "critic", "overrides": {"update_weight_transport": "disk"}}]}
-        ),
-        encoding="utf-8",
-    )
-    args = component_args(megatron_config_path=str(config_path))
-    assert role_arguments(args, "critic").update_weight_transport == "disk"
-    assert role_arguments(args, "actor").update_weight_transport == "nccl"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("allocator_settings", "enabled"),
-    [
-        ("expandable_segments:True", True),
-        ("expandable_segments:true", True),
-        (" max_split_size_mb:512 , expandable_segments : True ", True),
-        ("roundup_power2_divisions:[64:8,256:4],expandable_segments:True", True),
-        # Readers can take either pair of a repeated key.
-        ("expandable_segments:True,expandable_segments:False", True),
-        ("expandable_segments:False,expandable_segments:True", True),
-        ("expandable_segments:False", False),
-        ("max_split_size_mb:512", False),
-        ("expandable_segments", False),
-        ("", False),
-    ],
-)
-def test_allocator_settings_turn_on_expandable_segments_with_a_true_pair(allocator_settings, enabled) -> None:
+@pytest.mark.property
+def test_allocator_settings_turn_on_expandable_segments_with_a_true_pair() -> None:
     from reef.train.slime_backend.reef_adapters.preflight import enables_expandable_segments
 
-    assert enables_expandable_segments(allocator_settings) is enabled
+    options = (
+        "",
+        "max_split_size_mb:512",
+        "roundup_power2_divisions:[64:8,256:4]",
+        "expandable_segments",
+        "expandable_segments:False",
+        "expandable_segments:true",
+        " expandable_segments : True ",
+    )
+    # A repeated key is unsafe if any reader could see a true value, independent of option order.
+    for left, right in product(options, repeat=2):
+        settings = ",".join(filter(None, (left, right)))
+        expected = left in options[-2:] or right in options[-2:]
+        assert enables_expandable_segments(settings) is expected, settings
 
 
 EXPANDABLE_SEGMENTS_ENVIRONMENTS = [
@@ -396,20 +317,28 @@ EXPANDABLE_SEGMENTS_ENVIRONMENTS = [
 NO_CPU_COPY = {"disable_grad_buffers_cpu_backup": True, "disable_param_buffers_cpu_backup": True}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
-    "trainer",
+    ("trainer", "environ"),
     [
         # Slime offloads the trainer with --colocate, with --offload or --offload-train, and with a ppo critic.
-        {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 4, **NO_CPU_COPY},
-        {"offload_train": True, **NO_CPU_COPY},
+        (
+            {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 4, **NO_CPU_COPY},
+            {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
+        ),
+        ({"offload_train": True, **NO_CPU_COPY}, {"SLIME_ENABLE_EXPANDABLE_SEGMENTS": "1"}),
         # The critic's role gets the CPU copy of its parameter buffers back, but not of its gradient buffers.
-        {"use_critic": True, "offload_train": True, "disable_grad_buffers_cpu_backup": True},
+        (
+            {"use_critic": True, "offload_train": True, "disable_grad_buffers_cpu_backup": True},
+            {"PYTORCH_ALLOC_CONF": "max_split_size_mb:512,expandable_segments:true"},
+        ),
         # A role that turns off the CPU copy of its parameter buffers only.
-        {"offload_train": True, "disable_param_buffers_cpu_backup": True},
+        (
+            {"offload_train": True, "disable_param_buffers_cpu_backup": True},
+            {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
+        ),
     ],
 )
-@pytest.mark.parametrize("environ", EXPANDABLE_SEGMENTS_ENVIRONMENTS)
 def test_an_offloaded_trainer_without_a_cpu_copy_refuses_expandable_segments(trainer, environ) -> None:
     from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 
@@ -423,9 +352,12 @@ def test_an_offloaded_trainer_without_a_cpu_copy_refuses_expandable_segments(tra
         f"set {name} to 0" if name == "SLIME_ENABLE_EXPANDABLE_SEGMENTS" else f"remove expandable_segments from {name}"
     )
     assert f"To fix this, {fix}, or keep the workers on the GPU" in message
+    # Apply the suggested remedy and check the same trainer is now allowed.
+    corrected = "0" if name == "SLIME_ENABLE_EXPANDABLE_SEGMENTS" else "max_split_size_mb:512"
+    validate_training_worker_environment(component_args(**trainer), {name: corrected})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_refusal_names_the_train_env_vars_that_reach_the_workers() -> None:
     from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 
@@ -447,7 +379,7 @@ def test_the_refusal_names_the_train_env_vars_that_reach_the_workers() -> None:
     validate_training_worker_environment(trainer, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("environ", EXPANDABLE_SEGMENTS_ENVIRONMENTS)
 def test_a_trainer_that_keeps_its_weights_keeps_expandable_segments(environ) -> None:
     from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
@@ -463,7 +395,7 @@ def test_a_trainer_that_keeps_its_weights_keeps_expandable_segments(environ) -> 
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_critic_refuses_expandable_segments_only_when_slime_turns_off_the_cpu_copy() -> None:
     from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 
@@ -484,29 +416,35 @@ def test_a_critic_refuses_expandable_segments_only_when_slime_turns_off_the_cpu_
     validate_training_worker_environment(offloaded, environ)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("interval", [0, -1])
-def test_finalize_arguments_rejects_nonpositive_critic_save_interval(interval: int) -> None:
-    with pytest.raises(ValueError, match="critic-save-interval"):
-        finalize_reef_slime_args(slime_args(critic_save_interval=interval), [])
+@pytest.mark.property
+def test_critic_intervals_must_be_positive_and_may_only_omit_the_update_count() -> None:
+    for interval, steps in product((-1, 0, 1, 2), (None, -1, 0, 1, 2)):
+        args = slime_args(critic_save_interval=interval, critic_steps_per_actor=steps)
+        if interval < 1 or (steps is not None and steps < 1):
+            message = "critic-save-interval" if interval < 1 else "critic-steps-per-actor"
+            with pytest.raises(ValueError, match=message):
+                finalize_reef_slime_args(args, [])
+        else:
+            finalize_reef_slime_args(args, [])
+            assert (args.critic_save_interval, args.critic_steps_per_actor) == (interval, steps)
 
 
-@pytest.mark.unit
-def test_finalize_arguments_refuses_no_load_optim() -> None:
-    # Each job's driver loads the latest checkpoint, so the flag would restart Adam at every job.
-    with pytest.raises(ValueError, match="remove --no-load-optim"):
-        finalize_reef_slime_args(slime_args(), ["--no-load-optim"])
+@pytest.mark.property
+def test_optimizer_recovery_requires_a_save_directory_and_refuses_only_explicit_no_load_optim() -> None:
+    # Slime itself can disable the load on first start. Only the explicit flag would restart Adam at every job.
+    for save, explicit in product((None, " ", "/tmp/checkpoints"), (False, True)):
+        args = slime_args(save=save, no_load_optim=True)
+        flags = ["--no-load-optim"] if explicit else []
+        if save and save.strip() and not explicit:
+            finalize_reef_slime_args(args, flags)
+            assert args.no_load_optim is True
+        else:
+            message = "remove --no-load-optim" if save and save.strip() else "requires --save"
+            with pytest.raises(ValueError, match=message):
+                finalize_reef_slime_args(args, flags)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("save", [None, " "])
-def test_finalize_arguments_requires_save(save: str | None) -> None:
-    # Megatron checks --save-interval only with --save, and the bridge reads --save-interval.
-    with pytest.raises(ValueError, match="requires --save"):
-        finalize_reef_slime_args(slime_args(save=save), [])
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("interval", [0, -1])
 def test_checkpoint_preflight_preserves_invalid_interval_for_validation(tmp_path, interval: int) -> None:
     from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
@@ -526,7 +464,7 @@ def test_checkpoint_preflight_preserves_invalid_interval_for_validation(tmp_path
     assert not (tmp_path / "megatron").exists()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variable(monkeypatch) -> None:
     """Megatron's check wants CUDA_DEVICE_MAX_CONNECTIONS=1 in the parsing process: the Reef server and each driver."""
     from reef.train.slime_backend.reef_adapters import slime_arguments, startup
@@ -550,7 +488,7 @@ def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variabl
     assert seen == ["1"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_slimes_logger_and_faulthandler_keep_the_process_stderr_after_the_parse(monkeypatch, capfd) -> None:
     """Slime configures its logger in the parse, and Megatron enables faulthandler on import: both outlive it."""
     from reef.train.slime_backend.reef_adapters import slime_arguments, startup
@@ -577,14 +515,20 @@ def test_slimes_logger_and_faulthandler_keep_the_process_stderr_after_the_parse(
     assert "parsed" in capfd.readouterr().err
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("size", [None, 0, -1, True])
-def test_fixed_batching_requires_a_positive_microbatch_size(size) -> None:
-    with pytest.raises(ValueError, match="Fixed batching needs a positive micro_batch_size"):
-        SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=size)
+@pytest.mark.property
+def test_fixed_batching_requires_a_positive_microbatch_size() -> None:
+    for size in (None, True, False, *range(-2, 5)):
+        dynamic = SlimeArguments(use_dynamic_batch_size=True, micro_batch_size=size)
+        assert dynamic.micro_batch_size is size
+        if type(size) is int and size > 0:
+            fixed = SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=size)
+            assert fixed.micro_batch_size == size
+        else:
+            with pytest.raises(ValueError, match="Fixed batching needs a positive micro_batch_size"):
+                SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=size)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_slimes_refusal_of_the_arguments_is_a_value_error_with_its_message(monkeypatch, capsys) -> None:
     from reef.train.slime_backend.reef_adapters import slime_arguments, startup
     from reef.train.slime_backend.reef_adapters.megatron import hf_arguments

@@ -20,7 +20,7 @@ SOURCE = tar_gz({"src/run.py": b"print()"})
 DIGEST = source_digest(SOURCE)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_directory_keeps_a_source_by_its_digest_and_refuses_other_bytes(tmp_path: Path) -> None:
     kept = DirectorySources(tmp_path / "sources")
     assert not kept.contains(DIGEST)
@@ -40,7 +40,7 @@ def test_a_directory_keeps_a_source_by_its_digest_and_refuses_other_bytes(tmp_pa
         kept.put(source_digest(large), large)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("data", "message"),
     [
@@ -53,12 +53,17 @@ def test_a_directory_keeps_a_source_by_its_digest_and_refuses_other_bytes(tmp_pa
 def test_a_source_unpacks_only_files_and_directories_inside_its_directory(
     tmp_path: Path, data: bytes, message: str
 ) -> None:
+    stored = DirectorySources(tmp_path / "sources")
+    digest = source_digest(data)
+    stored.put(digest, data)
     with pytest.raises(RecipeSourceError, match=message):
-        unpack_source(data, tmp_path / "unpacked")
+        unpack_source(stored.get(digest), tmp_path / "unpacked")
     assert not (tmp_path / "escape.py").exists()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_absolute_name_of_a_source_unpacks_inside_its_directory(tmp_path: Path) -> None:
-    unpack_source(tar_gz({"/pkg/abs.py": b"x = 1"}), tmp_path)
-    assert (tmp_path / "pkg" / "abs.py").read_bytes() == b"x = 1"
+    members = {"/" + "pkg/" * depth + "abs.py": str(depth).encode() for depth in range(1, 6)}
+    unpack_source(tar_gz(members), tmp_path)
+    for name, data in members.items():
+        assert (tmp_path / name.lstrip("/")).read_bytes() == data

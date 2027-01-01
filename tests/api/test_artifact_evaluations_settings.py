@@ -415,7 +415,7 @@ def test_a_scenario_activation_overrides_the_default_rule_and_applies_again_afte
     restarted.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_stored_evaluated_rule_without_artifact_evaluation_loads_with_a_warning(
     dispatcher_stack, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -475,7 +475,7 @@ def test_the_evaluated_activation_needs_artifact_evaluation_in_either_order_and_
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("error", "reason"),
     [

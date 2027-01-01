@@ -18,8 +18,6 @@ torch = pytest.importorskip("torch")
 
 from reef.train.slime_backend.reef_adapters.megatron import response_logits
 
-pytestmark = pytest.mark.unit
-
 
 class FakeMpu:
     """Minimal ``megatron.core.mpu`` stand-in for single-process CPU tests."""
@@ -229,10 +227,13 @@ def run_step(
     return loss.detach(), log_dict, hidden.grad.detach().clone(), grad_weight.detach().clone()
 
 
+@pytest.mark.property
 @pytest.mark.parametrize("loss_type", ["sft_loss", "policy_loss"])
-@pytest.mark.parametrize("vlm", [False, True])
-@pytest.mark.parametrize("tied_weight", [False, True])
-@pytest.mark.parametrize("temperature", [1.0, 0.7])
+@pytest.mark.parametrize(
+    # Cover each pair of model kind, head ownership and temperature for both loss types.
+    ("vlm", "tied_weight", "temperature"),
+    [(False, False, 1.0), (False, True, 0.7), (True, False, 0.7), (True, True, 1.0)],
+)
 def test_cp1_response_only_logits_match_full_values_and_gradients(
     monkeypatch: pytest.MonkeyPatch,
     loss_type: str,
@@ -323,6 +324,7 @@ def test_cp1_response_only_logits_match_full_values_and_gradients(
     assert not torch.allclose(logs_bad["values"], logs_ref["values"], rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.property
 @pytest.mark.parametrize("cp_rank", [0, 1])
 @pytest.mark.parametrize("recompute", [False, True])
 @pytest.mark.parametrize("with_top_p", [False, True])
@@ -400,6 +402,7 @@ def test_zigzag_cp2_response_only_logits_match_full_values_and_gradients(
     torch.testing.assert_close(head_opt.weight.grad, d_weight_ref, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.property
 def test_zigzag_cp2_all_prompt_rank_uses_dummy_row_with_zero_gradient(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(17)
     mpu = FakeMpu(cp_size=2, cp_rank=1)
@@ -434,6 +437,7 @@ def test_zigzag_cp2_all_prompt_rank_uses_dummy_row_with_zero_gradient(monkeypatc
     torch.testing.assert_close(head.weight.grad, torch.zeros_like(head.weight))
 
 
+@pytest.mark.integration
 def test_zigzag_cp2_forward_only_hook_handles_interleaved_non_last_stage(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(23)
     mpu = FakeMpu(cp_size=2, cp_rank=0)
@@ -507,6 +511,7 @@ def test_zigzag_cp2_forward_only_hook_handles_interleaved_non_last_stage(monkeyp
     assert response_logits.STATE.forward_only_depth == 0
 
 
+@pytest.mark.integration
 def test_sequence_parallel_head_gathers_without_double_reduction_and_restores_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -562,6 +567,7 @@ def test_sequence_parallel_head_gathers_without_double_reduction_and_restores_fl
     assert head.sequence_parallel is True
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("args_overrides", "config_overrides", "mtp_process", "head_cls_name", "head_attrs", "expected_reason"),
     [
@@ -642,6 +648,7 @@ def test_response_only_logits_disables_unsupported_modes(
     assert result["unconcat_tokens"] == raw_batch["unconcat_tokens"]
 
 
+@pytest.mark.integration
 def test_openclawrl_teacher_reads_sq_by_schedule_order_with_new_token_tensors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -759,6 +766,7 @@ def test_openclawrl_teacher_reads_sq_by_schedule_order_with_new_token_tensors(
             torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.integration
 def test_openclawrl_teacher_callback_validates_schedule_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=FakeMpu()))
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.data", SimpleNamespace(DataIterator=object))

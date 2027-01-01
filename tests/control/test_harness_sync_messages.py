@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import permutations
+
 import pytest
 
 from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactNotFoundError
@@ -37,7 +39,7 @@ def final(result: dict | None) -> WorkItem:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "body",
     [
@@ -57,7 +59,7 @@ def test_a_sync_request_keeps_the_whole_body_so_the_item_id_does_not_change(body
     assert request.base_artifact_id == body.get("base_artifact_id")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("body", "message"),
     [
@@ -71,9 +73,12 @@ def test_a_sync_request_keeps_the_whole_body_so_the_item_id_does_not_change(body
 def test_a_malformed_sync_request_is_refused_with_the_old_error(body: dict, message: str) -> None:
     with pytest.raises(MessageError, match=message):
         HarnessSyncRequest.from_json(body)
+    item = WorkItem("harness_sync", "harness_sync:x", "agent", HARNESS_SYNC_KIND, body)
+    with pytest.raises(MessageError, match=message):
+        HARNESS_SYNC_CONTRACT.work_kind(HARNESS_SYNC_KIND).payload_of(item)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_sync_result_is_an_answer_or_a_refusal_as_the_worker_stored_it() -> None:
     answer = HarnessImportAnswer.from_json(ANSWER)
     assert answer == HarnessImportAnswer("a2", "a1", True, False, ("rules.md",), ("", "notes.txt"))
@@ -81,14 +86,16 @@ def test_a_sync_result_is_an_answer_or_a_refusal_as_the_worker_stored_it() -> No
     refused = {"refused": {"kind": "conflict", "message": "both changed rules.md"}}
     assert HarnessSyncResult(ImportRefusal("conflict", "both changed rules.md")).to_json() == refused
     for stored in ({"answer": ANSWER}, refused):
-        assert HarnessSyncResult.from_json(stored).to_json() == stored
+        result = HarnessSyncResult.from_json(stored)
+        assert result.to_json() == stored
+        assert HARNESS_SYNC_CONTRACT.work_kind(HARNESS_SYNC_KIND).result_of(final(stored)) == result
     with pytest.raises(MessageError, match="kind is one of"):
         HarnessSyncResult.from_json({"refused": {"kind": "busy", "message": ""}})
     with pytest.raises(MessageError, match="answer must be a JSON object"):
         HarnessSyncResult.from_json({})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_import_answer_gives_the_answer_or_raises_the_error_of_the_refusal() -> None:
     assert import_answer(final({"answer": ANSWER})).to_json() == ANSWER
     for kind, error in (
@@ -106,28 +113,36 @@ def test_import_answer_gives_the_answer_or_raises_the_error_of_the_refusal() -> 
         import_answer(final({}))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_harness_sync_preserves_the_sync_id() -> None:
     body = {"files": {"rules.md": "café\n", "agent.py": "hi"}, "base_artifact_id": None, "version": 1}
     request = HarnessSyncRequest.from_json(body)
     assert request.base_id("agent") == "harness_sync:e1ee740c6223d55e027a2da06086a9213a85c55e2247014700512f73173152f9"
+    for keys in permutations(body):
+        reordered = HarnessSyncRequest.from_json({key: body[key] for key in keys})
+        assert reordered.base_id("agent") == request.base_id("agent")
     assert request.base_id("other") != request.base_id("agent")
     assert HarnessSyncRequest(request.files).base_id("agent") != request.base_id("agent")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_stored_refusal_takes_precedence_over_an_answer() -> None:
     refusal = ImportRefusal("invalid", "bad files")
-    assert HarnessSyncResult.from_json({"answer": ANSWER, "refused": refusal.to_json()}).outcome == refusal
+    for answer in (ANSWER, None, {}):
+        stored = {"answer": answer, "refused": refusal.to_json()}
+        assert HarnessSyncResult.from_json(stored).outcome == refusal
+        with pytest.raises(ValueError, match="bad files"):
+            import_answer(final(stored))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_direct_sync_messages_must_be_readable() -> None:
-    with pytest.raises(MessageError, match="files must map"):
-        HarnessSyncRequest({"rules.md": 3})
+    for non_text in (None, False, 3, [], {}):
+        with pytest.raises(MessageError, match="files must map"):
+            HarnessSyncRequest({"rules.md": non_text})
+        with pytest.raises(MessageError, match="message must be a string"):
+            ImportRefusal("invalid", non_text)
+        with pytest.raises(MessageError, match="answer or a refusal"):
+            HarnessSyncResult(non_text)
     with pytest.raises(MessageError, match="artifact_id must be"):
         HarnessImportAnswer("", "a1", True, False, (), ())
-    with pytest.raises(MessageError, match="message must be a string"):
-        ImportRefusal("invalid", None)
-    with pytest.raises(MessageError, match="answer or a refusal"):
-        HarnessSyncResult(None)

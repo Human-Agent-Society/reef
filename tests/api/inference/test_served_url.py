@@ -11,7 +11,7 @@ from aiohttp import web
 from reef.deploy.server.startup import default_served_url
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("host", "expected"),
     [
@@ -26,10 +26,15 @@ from reef.deploy.server.startup import default_served_url
     ],
 )
 def test_the_served_url_names_an_address_the_service_reaches_itself_at(host: str, expected: str) -> None:
-    assert default_served_url(host, 8900) == expected
+    for port in (1, 80, 8900, 65535):
+        url = default_served_url(host, port)
+        assert url == expected.replace(":8900", f":{port}")
+        address = urlsplit(url)
+        assert address.port == port
+        assert address.hostname not in (None, "", "0.0.0.0", "::")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "127.0.0.1", "::1"])
 def test_the_served_url_answers_for_a_real_bind(host: str) -> None:
     """The service binds as aiohttp binds it, and a connection to the served URL reaches it."""
@@ -57,7 +62,7 @@ def test_the_served_url_answers_for_a_real_bind(host: str) -> None:
     asyncio.run(bind_and_connect())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("tokens", [("admin",), ()])
 def test_the_recipe_evaluation_token_is_its_own_and_opens_the_evaluation_routes_alone(
     idle_dispatcher, monkeypatch: pytest.MonkeyPatch, tmp_path, tokens: tuple[str, ...]

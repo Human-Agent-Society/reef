@@ -18,6 +18,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -59,7 +60,6 @@ from reef.routing.managed.renderer import ManagedRoutingRender, generate
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
 
-pytestmark = pytest.mark.unit
 
 MANAGEMENT_TOKEN = "unit-management-token"
 
@@ -409,6 +409,7 @@ def reload(case: PolicyCase) -> None:
     case.controller.tick()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("mode", ["ok", "pending", "lost"])
 def test_policy_update_activates_then_publishes_while_closed(case: PolicyCase, mode: str) -> None:
     committed_etag = case.state()["committed"]["router_etag"]
@@ -438,6 +439,7 @@ def test_policy_update_activates_then_publishes_while_closed(case: PolicyCase, m
         assert stat.S_IMODE(private_file.stat().st_mode) == 0o600
 
 
+@pytest.mark.integration
 def test_reload_waits_for_selection_but_publishes_with_active_requests_and_writes(
     case: PolicyCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -461,6 +463,7 @@ def test_reload_waits_for_selection_but_publishes_with_active_requests_and_write
     assert (case.control.active_requests, case.control.pending_writes, case.control.forced_requests) == (2, 1, 0)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("changed_runtime", [False, True])
 def test_selection_timeout_abandons_before_put_and_only_reopens_the_verified_old_pair(
     case: PolicyCase, changed_runtime: bool
@@ -483,6 +486,7 @@ def test_selection_timeout_abandons_before_put_and_only_reopens_the_verified_old
     assert case.control.pending_selections == 1 and case.control.forced_requests == 0
 
 
+@pytest.mark.integration
 def test_stop_during_selection_wait_leaves_the_policy_closed_before_put(
     case: PolicyCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -499,6 +503,7 @@ def test_stop_during_selection_wait_leaves_the_policy_closed_before_put(
     assert "control:open" not in case.actions and "control:abort_policy" not in case.actions
 
 
+@pytest.mark.integration
 def test_a_lost_policy_open_reply_is_confirmed_without_opening_a_new_cycle(
     case: PolicyCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -517,6 +522,7 @@ def test_a_lost_policy_open_reply_is_confirmed_without_opening_a_new_cycle(
     assert case.control.snapshot_version != case.startup_version and case.controller.state == "ready"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("action", ["open", "abort_policy"])
 @pytest.mark.parametrize("unrelated_open", [False, True])
 def test_late_policy_open_is_recognized_only_if_its_revision_was_attempted(
@@ -554,6 +560,7 @@ def test_late_policy_open_is_recognized_only_if_its_revision_was_attempted(
     assert len(revisions) == 2 and len(case.router.puts) == (1 if action == "open" else 0)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("change", "event"),
     [
@@ -593,6 +600,7 @@ def generated_image(manifest: Path) -> str:
     return str(yaml.safe_load(manifest.read_text(encoding="utf-8"))["deployment"]["semantic_router_image"])
 
 
+@pytest.mark.integration
 def test_an_update_of_a_source_without_an_image_keeps_the_resolved_image(resolved_case: PolicyCase) -> None:
     case = resolved_case
     compose = yaml.safe_load((case.controller.directory / "compose.yaml").read_text(encoding="utf-8"))
@@ -606,6 +614,7 @@ def test_an_update_of_a_source_without_an_image_keeps_the_resolved_image(resolve
     assert "escalate" in case.router.document and "resolve" not in case.actions
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("image", "event"),
     [
@@ -652,6 +661,7 @@ def edit_source(path: Path, change: str) -> None:
     path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("change", ["add", "remove", "disable", "provider_model", "endpoint"])
 def test_catalog_changes_apply_in_place_after_the_child_checks_the_candidate(case: PolicyCase, change: str) -> None:
     first_allowance = case.control.open_timeout_seconds
@@ -676,6 +686,7 @@ def test_catalog_changes_apply_in_place_after_the_child_checks_the_candidate(cas
     assert (case.control.open_timeout_seconds != first_allowance) == (change in ("add", "remove", "disable"))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("mode", ["ok", "lost"])
 def test_an_endpoint_change_republishes_the_child_although_the_router_runs_the_same_document(
     case: PolicyCase, mode: str
@@ -696,6 +707,7 @@ def test_an_endpoint_change_republishes_the_child_although_the_router_runs_the_s
     assert case.events()[-2:] == ["policy_committed", "ready"]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "error",
     [
@@ -723,6 +735,7 @@ def test_a_failed_candidate_check_rejects_the_update_before_anything_closes(
     assert case.events()[-2:] == ["policy_committed", "ready"]
 
 
+@pytest.mark.integration
 def test_a_stop_during_the_candidate_check_ends_the_update_before_anything_closes(
     case: PolicyCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -741,6 +754,7 @@ def test_a_stop_during_the_candidate_check_ends_the_update_before_anything_close
     assert case.control.snapshot_version == case.controller.snapshot_version == case.startup_version
 
 
+@pytest.mark.integration
 def test_removing_a_target_that_a_rule_still_names_is_rejected_before_the_child_is_asked(case: PolicyCase) -> None:
     edit_source(case.source, "remove_referenced")
     reload(case)
@@ -749,6 +763,7 @@ def test_removing_a_target_that_a_rule_still_names_is_rejected_before_the_child_
     assert case.actions == [] and case.router.puts == []
 
 
+@pytest.mark.integration
 def test_a_source_that_is_not_yaml_is_rejected_and_the_next_valid_source_applies(case: PolicyCase) -> None:
     case.source.write_text("scenarios: [\n", encoding="utf-8")
     reload(case)
@@ -767,6 +782,7 @@ def test_a_source_that_is_not_yaml_is_rejected_and_the_next_valid_source_applies
     assert case.control.snapshot_version == case.controller.snapshot_version != case.startup_version
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("mode", ["failed", "hash_mismatch"])
 def test_failed_activation_restores_the_committed_router_document_and_reopens_the_old_policy(
     case: PolicyCase, mode: str
@@ -786,6 +802,7 @@ def test_failed_activation_restores_the_committed_router_document_and_reopens_th
     assert case.control.open_timeout_seconds == allowance
 
 
+@pytest.mark.integration
 def test_normalized_update_commits_the_routers_own_identity(case: PolicyCase) -> None:
     case.router.normalize = True
     write_source(case.source, keyword="escalate", rule="escalated")
@@ -796,6 +813,7 @@ def test_normalized_update_commits_the_routers_own_identity(case: PolicyCase) ->
     assert "pending" not in case.state() and case.actions[-1] == "control:open"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("rollback_reply", ["ok", "lost"])
 def test_normalized_rollback_records_the_restored_identity_for_the_same_snapshot(
     case: PolicyCase, rollback_reply: str
@@ -824,6 +842,7 @@ def test_normalized_rollback_records_the_restored_identity_for_the_same_snapshot
     assert (case.control.accepting, case.control.active_requests, case.control.pending_writes) == (True, 1, 1)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(("lost_replies", "outcome"), [(1, "active"), (10**6, "timeout")])
 def test_a_lost_readiness_reply_is_read_again_and_the_put_is_never_sent_again(
     case: PolicyCase, lost_replies: int, outcome: str
@@ -844,6 +863,7 @@ def test_a_lost_readiness_reply_is_read_again_and_the_put_is_never_sent_again(
     assert time.monotonic() - started < 3
 
 
+@pytest.mark.integration
 def test_an_unknown_writer_is_refused_while_readiness_replies_are_lost(case: PolicyCase) -> None:
     management = case.controller.management
     assert management is not None
@@ -856,6 +876,7 @@ def test_an_unknown_writer_is_refused_while_readiness_replies_are_lost(case: Pol
     assert case.router.puts == [candidate] and case.router.document == "written: elsewhere\n"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("trickle", ["headers", "body"])
 def test_a_trickling_management_reply_ends_at_its_deadline(case: PolicyCase, trickle: str) -> None:
     management = case.controller.management
@@ -874,6 +895,7 @@ def test_a_trickling_management_reply_ends_at_its_deadline(case: PolicyCase, tri
     assert time.monotonic() - started < 30
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("slow_step", ["encode", "decode"])
 def test_time_spent_encoding_or_decoding_counts_against_the_call_deadline(
     case: PolicyCase, monkeypatch: pytest.MonkeyPatch, slow_step: str
@@ -903,6 +925,7 @@ def test_time_spent_encoding_or_decoding_counts_against_the_call_deadline(
     assert case.router.puts == ([] if slow_step == "encode" else [candidate])
 
 
+@pytest.mark.integration
 def test_a_trickling_router_holds_neither_a_reopening_nor_an_update_past_its_phase(case: PolicyCase) -> None:
     assert case.controller.management is not None
     # The whole reply takes two minutes, and the timeout of this client is one: only the phase ends each step here.
@@ -929,6 +952,7 @@ def test_a_trickling_router_holds_neither_a_reopening_nor_an_update_past_its_pha
     assert case.router.puts == [candidate] and case.router.document == candidate
 
 
+@pytest.mark.integration
 def test_a_writer_during_the_rollback_plan_is_never_overwritten(case: PolicyCase) -> None:
     case.router.normalize = True
     write_source(case.source, keyword="escalate")
@@ -941,6 +965,7 @@ def test_a_writer_during_the_rollback_plan_is_never_overwritten(case: PolicyCase
     assert case.state()["pending"]["phase"] == "replacing"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("failing_write", [2, 3])
 def test_rollback_journal_failures_stay_closed_and_keep_recovery(
     case: PolicyCase, monkeypatch: pytest.MonkeyPatch, failing_write: int
@@ -969,6 +994,7 @@ def test_rollback_journal_failures_stay_closed_and_keep_recovery(
     assert state["pending"]["phase"] == ("replacing" if failing_write == 2 else "restoring")
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("mode", ["other_writer", "lost_unknown"])
 def test_another_writer_stops_the_update_closed_without_overwriting_it(case: PolicyCase, mode: str) -> None:
     write_source(case.source, keyword="escalate")
@@ -980,6 +1006,7 @@ def test_another_writer_stops_the_update_closed_without_overwriting_it(case: Pol
     assert case.state()["pending"]["snapshot_version"] != case.startup_version
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", ["before_activation", "after_activation", "final_write"])
 def test_publication_failure_stays_closed_with_the_activated_pair_committed(
     case: PolicyCase, failure: str, monkeypatch: pytest.MonkeyPatch
@@ -1023,6 +1050,7 @@ def test_publication_failure_stays_closed_with_the_activated_pair_committed(
     assert case.controller.snapshot_version == case.control.snapshot_version
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("failing_write", [1, 2, 3])
 def test_journal_write_failures_never_reopen(
     case: PolicyCase, monkeypatch: pytest.MonkeyPatch, failing_write: int
@@ -1058,6 +1086,7 @@ def test_journal_write_failures_never_reopen(
         assert case.control.active_requests == 0 and case.control.forced_requests == 1
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("status", [400, 500, 503])
 def test_http_error_refusal_without_document_change_reopens_immediately(tmp_path: Path, status: int) -> None:
     """When the router refuses PUT without changing the document or runtime, reopen without waiting for timeout."""
@@ -1084,6 +1113,7 @@ def test_http_error_refusal_without_document_change_reopens_immediately(tmp_path
         assert case.events()[-1] == "ready"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "mode",
     ["lost_unchanged", "refuse_pending_500", "refuse_hash_changed_500", "refuse_matching_hash_500"],
@@ -1111,6 +1141,7 @@ def test_replace_keeps_inspecting_when_status_is_unknown_or_runtime_changed(case
     assert case.router.puts == [candidate]
 
 
+@pytest.mark.integration
 def test_stop_during_activation_takes_priority_over_opening(case: PolicyCase) -> None:
     write_source(case.source, keyword="escalate")
     case.router.mode = "stop"
@@ -1120,6 +1151,7 @@ def test_stop_during_activation_takes_priority_over_opening(case: PolicyCase) ->
     assert "control:open" not in case.actions and "control:activate" not in case.actions
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("stop_at", ["expiring_put", "final_ready"])
 def test_stop_during_the_last_activation_call_ends_the_update_without_more_router_calls(
     case: PolicyCase, stop_at: str
@@ -1142,6 +1174,7 @@ def test_stop_during_the_last_activation_call_ends_the_update_without_more_route
     assert "pending" in case.state()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("source", ["candidate", "invalid"])
 def test_owner_restart_after_an_interrupted_update_recovers_the_committed_policy(
     case: PolicyCase, source: str
@@ -1173,6 +1206,7 @@ def test_owner_restart_after_an_interrupted_update_recovers_the_committed_policy
     assert case.events()[-1] == "pending_policy_recovered"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "journal", [{"pending": {"to_etag": '"b"'}}, {"pending": {}}], ids=["partial_pending", "empty_pending"]
 )
@@ -1191,6 +1225,7 @@ def test_interrupted_update_without_a_committed_copy_stays_closed(
         case.controller.startup_source()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("fault", ["pending_runtime", "not_ready", "other_document"])
 def test_reopening_requires_the_committed_runtime_active_and_ready(case: PolicyCase, fault: str) -> None:
     committed = case.controller.committed_policy()
@@ -1211,6 +1246,7 @@ def test_reopening_requires_the_committed_runtime_active_and_ready(case: PolicyC
     assert "control:open" not in case.actions
 
 
+@pytest.mark.integration
 def test_child_publishes_policy_only_closed_and_drained_and_rejects_the_old_digest(tmp_path: Path) -> None:
     """The new policy also moves both targets to another provider endpoint: only new handlers reach it."""
 
@@ -1388,6 +1424,7 @@ def test_child_publishes_policy_only_closed_and_drained_and_rejects_the_old_dige
     asyncio.run(run())
 
 
+@pytest.mark.integration
 def test_a_published_catalog_gets_new_handlers_with_the_startup_credentials_and_full_timeout(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1432,6 +1469,7 @@ def test_a_published_catalog_gets_new_handlers_with_the_startup_credentials_and_
             assert "secret" not in str(error.value) and publication.current() is published
 
 
+@pytest.mark.integration
 def test_an_unchanged_policy_keeps_the_next_reload_live(case: PolicyCase) -> None:
     reload(case)
     write_source(case.source, keyword="after-diagnostic", rule="updated")
@@ -1446,6 +1484,7 @@ def last_event(case: PolicyCase) -> dict[str, object]:
     return json.loads((case.controller.directory / "lifecycle-events.jsonl").read_text().splitlines()[-1])
 
 
+@pytest.mark.integration
 def test_a_domain_rule_reloads_in_place_while_the_classifier_stays(domain_case: PolicyCase) -> None:
     classifier = json.loads(domain_case.source.read_text())["deployment"]["domain_classifier"]
     write_source(domain_case.source, domain_classifier=classifier, domain_target="student")
@@ -1459,6 +1498,7 @@ def test_a_domain_rule_reloads_in_place_while_the_classifier_stays(domain_case: 
     assert recipe["signals"]["domains"] == [{"name": "math_request", "mmlu_categories": ["math"]}]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("change", ["threshold", "changed_file"])
 def test_a_classifier_change_is_rejected_and_the_serving_policy_stays(domain_case: PolicyCase, change: str) -> None:
     classifier = json.loads(domain_case.source.read_text())["deployment"]["domain_classifier"]
@@ -1478,6 +1518,7 @@ def test_a_classifier_change_is_rejected_and_the_serving_policy_stays(domain_cas
     assert "control:close_policy" not in domain_case.actions
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("fault", ["oversized_threshold", "deep_label_json"])
 def test_invalid_classifier_updates_leave_the_active_policy_serving(domain_case: PolicyCase, fault: str) -> None:
     classifier = json.loads(domain_case.source.read_text())["deployment"]["domain_classifier"]
@@ -1518,6 +1559,7 @@ FULL_PENDING = {
 }
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "journal",
     [
@@ -1543,6 +1585,7 @@ def test_the_policy_journal_reads_and_rewrites_its_wire_form_unchanged(
     assert (state.pending is None) is ("pending" not in journal)
 
 
+@pytest.mark.integration
 def test_a_missing_journal_and_null_entries_hold_nothing(tmp_path: Path) -> None:
     store = PolicyStateStore(tmp_path / "policy-state.json")
     assert store.load() == PolicyState()
@@ -1552,6 +1595,7 @@ def test_a_missing_journal_and_null_entries_hold_nothing(tmp_path: Path) -> None
     assert store.load() == PolicyState()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "journal",
     [
@@ -1574,22 +1618,29 @@ def test_a_malformed_policy_journal_is_refused(tmp_path: Path, journal: object) 
         store.load()
 
 
-def test_a_runtime_report_keeps_only_non_empty_string_fields() -> None:
-    reply = {"activation_status": "pending", "generated_runtime_hash": 7, "active_runtime_hash": ""}
-    assert RouterRuntime.from_reply(reply) == RouterRuntime("pending", None, None)
-    # Fields the report lacks stay missing; the controller does not mistake that for any hash.
-    assert RouterRuntime.from_reply({"source_config_hash": '"a"'}) == RouterRuntime(None, None, None)
-    with pytest.raises(ValueError):
-        RouterRuntime("", None, None)
+@pytest.mark.property
+def test_a_runtime_report_keeps_non_empty_strings_independently() -> None:
+    fields = ("activation_status", "generated_runtime_hash", "active_runtime_hash")
+    valid = ("pending", "generated", "active")
+    missing = object()
+    for row in product(*[(value, missing, None, 7, "") for value in valid]):
+        reply = {name: value for name, value in zip(fields, row, strict=True) if value is not missing}
+        reply["source_config_hash"] = '"a"'
+        expected = [value if actual == value else None for value, actual in zip(valid, row, strict=True)]
+        assert RouterRuntime.from_reply(reply) == RouterRuntime(*expected), reply
+    for name in fields:
+        with pytest.raises(ValueError):
+            replace(RouterRuntime(*valid), **{name: ""})
 
 
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("port", "token", "timeout_seconds"),
     [
         (0, MANAGEMENT_TOKEN, 1.0),
         (True, MANAGEMENT_TOKEN, 1.0),
         (8080, "", 1.0),
-        (8080, "two words", 1.0),
+        (65536, MANAGEMENT_TOKEN, 1.0),
         (8080, MANAGEMENT_TOKEN, float("nan")),
         (8080, MANAGEMENT_TOKEN, 0),
     ],
@@ -1599,6 +1650,23 @@ def test_a_management_client_needs_a_port_a_header_safe_token_and_a_bounded_time
 ) -> None:
     with pytest.raises(ValueError):
         RouterManagementClient(port, token, timeout_seconds)
+    # Each field fails on its own, even with the other values at valid boundaries.
+    for valid_port in (1, 65535):
+        valid = RouterManagementClient(valid_port, MANAGEMENT_TOKEN)
+        with pytest.raises(ValueError):
+            replace(valid, port=port if port != 8080 else valid_port, token=token, timeout_seconds=timeout_seconds)
+
+
+@pytest.mark.property
+def test_management_tokens_accept_exactly_the_visible_ascii_alphabet() -> None:
+    for code in range(256):
+        token = f"two{chr(code)}words"
+        if chr(code).isascii() and chr(code).isprintable() and not chr(code).isspace():
+            client = RouterManagementClient(65535, token)
+            assert client.token == token and token not in repr(client)
+        else:
+            with pytest.raises(ValueError):
+                RouterManagementClient(65535, token)
 
 
 @contextlib.contextmanager
@@ -1624,7 +1692,7 @@ def raw_management_reply(reply: bytes, *, body_after_headers: bytes = b"") -> It
         listener.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_management_reply_that_closes_its_connection_still_gives_its_body() -> None:
     # http.client closes a connection that the reply ends right after its headers; its reader still reads the body.
     with raw_management_reply(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n", body_after_headers=b"{}") as port:
@@ -1632,14 +1700,14 @@ def test_a_management_reply_that_closes_its_connection_still_gives_its_body() ->
     assert (status, body) == (200, {})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_management_reply_whose_body_ends_early_is_lost() -> None:
     reply = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{}"
     with raw_management_reply(reply) as port, pytest.raises(RouterPolicyError):
         RouterManagementClient(port, "token").call("GET", "/ready")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_policy_state_store_stat_cache_and_invalidation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = PolicyStateStore(tmp_path / "policy-state.json")
     store.path.write_text(json.dumps({"committed": COMMITTED}))

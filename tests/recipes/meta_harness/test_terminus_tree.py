@@ -38,31 +38,26 @@ def _render(tmp_path: Path, source: dict[str, str], binding: ModelBinding | None
     return files
 
 
-@pytest.mark.unit
-def test_an_empty_tree_is_stock_terminus() -> None:
-    # The equivalence the baseline rests on: no node, no override.
-    assert terminus_kwargs({}) == {}
-    assert instruction_paths("/root", {}) == []
-    assert skill_roots("/root", {}) == []
+@pytest.mark.property
+def test_only_nonblank_rules_change_stock_terminus_instruction_paths(tmp_path) -> None:
+    for content in (None, "", "  \n", "Be brief.\n", "  Read files.  "):
+        tree = {"terminus/AGENTS.md": content} if content is not None else {}
+        assert terminus_kwargs(tree) == {}
+        assert skill_roots(str(tmp_path), tree) == []
+        expected = [tmp_path / "terminus/AGENTS.md"] if content and content.strip() else []
+        assert instruction_paths(str(tmp_path), tree) == expected
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_config_that_is_not_an_object_is_a_tree_defect() -> None:
-    with pytest.raises(TerminusTreeError, match="must be an object"):
-        terminus_kwargs({"terminus/config.json": "[1, 2]"})
+    for value in (None, True, "a", 7, [1, 2]):
+        with pytest.raises(TerminusTreeError, match="must be an object"):
+            terminus_kwargs({"terminus/config.json": json.dumps(value)})
     with pytest.raises(TerminusTreeError, match="not valid JSON"):
         terminus_kwargs({"terminus/config.json": "{"})
 
 
-@pytest.mark.unit
-def test_rules_become_an_extra_instruction_path() -> None:
-    tree = {"terminus/AGENTS.md": "Be brief.\n"}
-    assert instruction_paths("/root", tree) == [Path("/root/terminus/AGENTS.md")]
-    # Whitespace is not a rules node; Harbor would append an empty file.
-    assert instruction_paths("/root", {"terminus/AGENTS.md": "  \n"}) == []
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_agent_spec_names_harbors_own_agent_and_carries_the_tree(tmp_path: Path) -> None:
     files = _render(
         tmp_path,
@@ -81,13 +76,15 @@ def test_the_agent_spec_names_harbors_own_agent_and_carries_the_tree(tmp_path: P
     assert spec["skills"] == [str(tmp_path / "terminus/skills")]
 
 
-@pytest.mark.unit
-def test_a_tree_without_a_model_name_cannot_run() -> None:
-    with pytest.raises(TerminusTreeError, match="carries no model_name"):
-        runner.agent_spec("/root", {})
+@pytest.mark.integration
+def test_a_tree_without_a_model_name_cannot_run(tmp_path) -> None:
+    _render(tmp_path, {"rules.md": "Be brief."})
+    for tree in ({}, load_tree(tmp_path)):
+        with pytest.raises(TerminusTreeError, match="carries no model_name"):
+            runner.agent_spec(str(tmp_path), tree)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_runner_refuses_extension_before_importing_or_executing_it(monkeypatch) -> None:
     from reef.execution.sandbox.process import ISOLATION_ENV
 
@@ -100,16 +97,17 @@ def test_runner_refuses_extension_before_importing_or_executing_it(monkeypatch) 
         runner.agent_spec("/root", tree)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("task", [".", "..", "", ".hidden", "we*ird?"])
-def test_a_task_that_cannot_name_a_trial_file_is_refused(task: str) -> None:
+def test_a_task_that_cannot_name_a_trial_file_is_refused(tmp_path: Path, task: str) -> None:
     # The task arrives in the run prompt, and a collected task can come from
     # recorded traffic, so it never becomes a path component unchecked.
     with pytest.raises(TerminusTreeError):
-        runner.trial_slug(task)
+        runner.write_trial(runner.trial_record(task, {"acc": 1.0}, tmp_path), tmp_path / "sessions")
+    assert not list(tmp_path.rglob("*.json"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("task", "name"),
     [
@@ -125,12 +123,14 @@ def test_the_trial_file_always_lands_inside_the_session_directory(tmp_path: Path
     sessions = tmp_path / "sessions"
     written = runner.write_trial(runner.trial_record(task, {"acc": 1.0}, tmp_path), sessions)
     assert written.resolve() == sessions.resolve() / f"{name}.json"
+    (event,) = TrialReader()(sessions)
+    assert event["task"] == task and event["reward"] == 1.0
 
 
 MISSING_REWARD = "No reward file found at /t/verifier/reward.txt or /t/verifier/reward.json"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("environment", "failure", "output", "names_the_mount"),
     [
@@ -170,7 +170,7 @@ def test_only_a_missing_reward_and_missing_output_on_local_docker_point_to_a_mou
         assert event["error"] == failure
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("names_its_trial", [True, False])
 def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
     tmp_path: Path, monkeypatch, names_its_trial: bool
@@ -217,7 +217,7 @@ def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
     assert [step["message"] for step in events[1:]] == ["first", "second", "last"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_load_tree_reads_both_roots_and_skips_the_run_s_own_output(tmp_path: Path) -> None:
     # terminus-commands is a sibling of terminus, and the run root also
     # holds the task workspace and, once running, sessions and trials.
@@ -232,7 +232,10 @@ def test_load_tree_reads_both_roots_and_skips_the_run_s_own_output(tmp_path: Pat
     assert skill_roots(tmp_path, loaded) == [tmp_path / "terminus-commands"]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_load_tree_refuses_a_root_that_is_not_a_directory(tmp_path: Path) -> None:
-    with pytest.raises(TerminusTreeError, match="is not a directory"):
-        load_tree(tmp_path / "missing")
+    file = tmp_path / "file"
+    file.write_text("{}")
+    for root in (tmp_path / "missing", file, file / "nested"):
+        with pytest.raises(TerminusTreeError, match="is not a directory"):
+            load_tree(root)

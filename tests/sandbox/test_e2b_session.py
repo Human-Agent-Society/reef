@@ -24,7 +24,7 @@ from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, P
 
 e2b = pytest.importorskip("e2b")
 commands = pytest.importorskip("reef.execution.sandbox.e2b.commands")
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 #: ``setsid`` of util-linux, which macOS does not have.
 SETSID = f"""#!{sys.executable}
@@ -341,9 +341,13 @@ def test_a_command_that_cannot_start_raises(session: E2BSession, sandbox: Sandbo
 
 
 def test_the_network_is_limited_to_the_hosts_or_closed(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
+    from pathlib import PurePosixPath
+    from reef.core.recipe_rounds.manifest import SrcLimits
+
     assert E2BExecutor.limits_network
-    session.limit_network(("pypi.org", "10.1.0.0/16"))
-    session.limit_network([])
+    script = SrcLimits(PurePosixPath("src/run.sh"), 60, egress=("pypi.org", "10.1.0.0/16"))
+    session.limit_network(script.egress)
+    session.limit_network(replace(script, egress=()).egress)
     assert sandbox.networks == [
         {"allow_out": ["pypi.org", "10.1.0.0/16"], "deny_out": ["0.0.0.0/0"]},
         {"allow_internet_access": False},

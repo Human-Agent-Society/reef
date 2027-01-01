@@ -149,7 +149,7 @@ def slime_modules(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     return common
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_global_named_backup_is_rekeyed_to_its_own_backup_tensors(slime_modules: types.ModuleType) -> None:
     from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_backup_to_vp_stages
 
@@ -169,7 +169,7 @@ def test_global_named_backup_is_rekeyed_to_its_own_backup_tensors(slime_modules:
     assert all(backup[name] is tensor for name, tensor in backup_before.items())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_vp_stages_keys_pass_through_and_win(slime_modules: types.ModuleType) -> None:
     from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_backup_to_vp_stages
 
@@ -187,7 +187,7 @@ def test_vp_stages_keys_pass_through_and_win(slime_modules: types.ModuleType) ->
     assert rekeyed["vp_stages.0.some.other.entry"] is kept
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_missing_globals_are_skipped_not_fabricated(slime_modules: types.ModuleType) -> None:
     from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_backup_to_vp_stages
 
@@ -201,7 +201,7 @@ def test_missing_globals_are_skipped_not_fabricated(slime_modules: types.ModuleT
     assert rekeyed["vp_stages.1.decoder.layers.0.mlp.router.expert_bias"] is backup[global_name]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("change", ["drops_the_last_weight", "swaps_the_first_two_weights"])
 def test_a_slime_enumeration_that_no_longer_matches_the_model_fails(
     slime_modules: types.ModuleType, monkeypatch: pytest.MonkeyPatch, change: str
@@ -235,7 +235,7 @@ def test_a_slime_enumeration_that_no_longer_matches_the_model_fails(
     assert expected in str(error.value)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_iterator_caches_rekey_table_and_name_resolver_across_exports(
     slime_modules: types.ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:

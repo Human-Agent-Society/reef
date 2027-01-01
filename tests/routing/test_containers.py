@@ -16,8 +16,10 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler
+from itertools import product
 from pathlib import Path
 from socketserver import ThreadingUnixStreamServer
 from urllib.parse import parse_qs, urlparse
@@ -47,8 +49,6 @@ from reef.routing.managed.docker_compose import DockerComposeRuntime
 from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
 from reef.routing.managed.renderer import MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV, ManagedRoutingRender, generate
 from reef.routing.managed.settings import RoutingDeploymentSettings
-
-pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
@@ -107,6 +107,7 @@ class FakeDocker(DockerComposeRuntime):
         return ""
 
 
+@pytest.mark.integration
 def test_registry_lock_is_stable_across_run_directories(tmp_path: Path) -> None:
     first = DeploymentRegistry("shared", root=tmp_path)
     second = DeploymentRegistry("shared", root=tmp_path)
@@ -125,6 +126,7 @@ def test_registry_lock_is_stable_across_run_directories(tmp_path: Path) -> None:
         assert second.load() == resumed
 
 
+@pytest.mark.integration
 def test_registry_rejects_symlink_and_foreign_owner_state(tmp_path: Path) -> None:
     target = tmp_path / "target"
     target.mkdir()
@@ -139,6 +141,7 @@ def test_registry_rejects_symlink_and_foreign_owner_state(tmp_path: Path) -> Non
             registry.load()
 
 
+@pytest.mark.integration
 def test_registry_cannot_mutate_without_lock_or_adopt_new_owner(tmp_path: Path) -> None:
     registry = DeploymentRegistry("safe", root=tmp_path)
     with pytest.raises(RoutingOwnershipError, match="lock"):
@@ -149,12 +152,18 @@ def test_registry_cannot_mutate_without_lock_or_adopt_new_owner(tmp_path: Path) 
             registry.save(DeploymentOwnership("safe", "b" * 32, "two", tmp_path))
 
 
+@pytest.mark.property
 @pytest.mark.parametrize("deployment_id", ["../outside", "", "a/b", "Uppercase", "-bad", "x" * 49])
 def test_registry_rejects_invalid_identity(deployment_id: str, tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         DeploymentRegistry(deployment_id, root=tmp_path)
+    for generation in ("g", "a" * 64):
+        with pytest.raises(ValueError, match="deployment_id"):
+            DeploymentOwnership(deployment_id, "1" * 32, generation, tmp_path)
+    assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.integration
 def test_cleanup_validates_before_any_mutation_and_is_idempotent(ownership: DeploymentOwnership) -> None:
     runtime = FakeDocker(ownership)
     runtime.foreign = True
@@ -171,6 +180,7 @@ def test_cleanup_validates_before_any_mutation_and_is_idempotent(ownership: Depl
     assert all("down" not in command and command[:1] != ["volume"] for command in runtime.commands)
 
 
+@pytest.mark.integration
 def test_a_second_container_in_the_owned_group_is_refused(ownership: DeploymentOwnership) -> None:
     runtime = FakeDocker(ownership)
     runtime.containers["ingress"] = "envoy"
@@ -178,6 +188,7 @@ def test_a_second_container_in_the_owned_group_is_refused(ownership: DeploymentO
         runtime.inspect(ownership)
 
 
+@pytest.mark.integration
 def test_paused_owned_containers_unpause_before_stop(ownership: DeploymentOwnership) -> None:
     runtime = FakeDocker(ownership)
     runtime.paused = True
@@ -186,6 +197,7 @@ def test_paused_owned_containers_unpause_before_stop(ownership: DeploymentOwners
     assert [command[0] for command in mutation_commands] == ["unpause", "stop"]
 
 
+@pytest.mark.integration
 def test_remove_unpauses_container_paused_after_initial_inspect(ownership: DeploymentOwnership) -> None:
     runtime = FakeDocker(ownership)
     inspections = iter(
@@ -207,6 +219,7 @@ def test_remove_unpauses_container_paused_after_initial_inspect(ownership: Deplo
     ]
 
 
+@pytest.mark.integration
 def test_remove_skips_unpause_and_stop_when_reinspected_container_already_stopped(
     ownership: DeploymentOwnership,
 ) -> None:
@@ -226,6 +239,7 @@ def test_remove_skips_unpause_and_stop_when_reinspected_container_already_stoppe
     assert mutations == [["container", "rm", "--force", "--volumes", "student-router"]]
 
 
+@pytest.mark.integration
 def test_start_refuses_unreconciled_existing_resources(ownership: DeploymentOwnership) -> None:
     runtime = FakeDocker(ownership)
     with pytest.raises(ContainerCommandError, match="reconcile"):
@@ -233,6 +247,7 @@ def test_start_refuses_unreconciled_existing_resources(ownership: DeploymentOwne
     assert all(command[0] != "compose" for command in runtime.commands)
 
 
+@pytest.mark.integration
 def test_start_inspects_the_image_from_the_generated_compose(ownership: DeploymentOwnership) -> None:
     manifest_path = ownership.configuration_directory / "input.yaml"
     manifest = routing_manifest("http://127.0.0.1:8101")
@@ -257,6 +272,7 @@ def test_start_inspects_the_image_from_the_generated_compose(ownership: Deployme
     assert any(command[0] == "compose" for command in runtime.commands)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "labels",
     [
@@ -297,6 +313,7 @@ def test_start_checks_the_digest_image_revision_before_creating_resources(
     assert not runtime.mutation_pending(ownership)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", ["missing-image", "malformed-labels", "timeout"])
 def test_image_inspection_failure_never_submits_container_creation(
     ownership: DeploymentOwnership, failure: str
@@ -456,7 +473,8 @@ def wait_until_gone(pid: int) -> None:
     pytest.fail("the image build outlived its command")
 
 
-def test_the_build_recipe_and_cache_tag_name_the_pinned_source_and_every_build_option() -> None:
+@pytest.mark.integration
+def test_the_build_recipe_and_cache_tag_name_the_pinned_source_and_every_build_option(tmp_path: Path) -> None:
     assert SEMANTIC_ROUTER_BUILD_CONTEXT == (
         "https://github.com/vllm-project/semantic-router.git#" + SEMANTIC_ROUTER_REVISION
     )
@@ -467,8 +485,16 @@ def test_the_build_recipe_and_cache_tag_name_the_pinned_source_and_every_build_o
     template = json.dumps(image_build_arguments("{metadata_file}", "{recipe}", "{tag}")).encode()
     recipe = IMAGE_BUILD_RECIPE
     assert recipe == hashlib.sha256(template).hexdigest()[:16]
+    directory = tmp_path / "docker"
+    runtime = LocalImageAnswers(directory)
+    assert runtime.resolve_image(tmp_path / "build.log", 30, never_stop) == CONFIG_ID
+    [call] = docker_calls(directory)
+    arguments = call["arguments"]
+    metadata = arguments[arguments.index("--metadata-file") + 1]
+    assert arguments == image_build_arguments(metadata, recipe, tag)
 
 
+@pytest.mark.integration
 def test_a_cached_image_with_this_recipes_labels_is_used_without_a_build(tmp_path: Path) -> None:
     docker = tmp_path / "docker"
     identity = {"id": CACHED_ID, "labels": {**RECIPE_LABELS, "maintainer": "other labels stay allowed"}}
@@ -483,6 +509,7 @@ def test_a_cached_image_with_this_recipes_labels_is_used_without_a_build(tmp_pat
     assert not log.exists()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("store", "metadata"),
     [
@@ -550,6 +577,7 @@ def test_a_missing_image_is_built_from_the_pinned_commit_and_bound_to_its_own_lo
     assert "load build definition" in log.read_text() and "#1 DONE" in log.read_text()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("state", "message"),
     [
@@ -624,6 +652,7 @@ def test_an_image_without_this_recipes_identity_is_refused_and_never_replaced(
         assert ["image", "inspect", "--format", IMAGE_IDENTITY_FORMAT, IMAGE_CACHE_TAG] not in runtime.commands
 
 
+@pytest.mark.integration
 def test_a_failed_inventory_after_a_build_is_a_daemon_failure_not_a_missing_image(tmp_path: Path) -> None:
     docker = tmp_path / "docker"
     runtime = fake_docker(docker, inventory_fails=True)
@@ -635,6 +664,7 @@ def test_a_failed_inventory_after_a_build_is_a_daemon_failure_not_a_missing_imag
     assert calls == [["image", "ls"], ["buildx", "version"], ["buildx", "build"], ["image", "ls"]]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("state", "message"), [({"listing_fails": True}, "Docker image failed"), ({"buildx_status": 1}, "Buildx")]
 )
@@ -649,6 +679,7 @@ def test_a_failed_listing_is_not_a_missing_image_and_a_build_needs_buildx(
     assert not (tmp_path / "build.log").exists()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("build", "timeout_seconds", "outcome"),
     [("fail", 30, "failed with status 3"), ("hang", 1.5, "did not finish within 1.5 seconds")],
@@ -670,6 +701,7 @@ def test_a_failed_or_timed_out_build_names_its_log_and_never_echoes_its_output(
     assert [call["arguments"][:2] for call in docker_calls(docker)][-1] == ["buildx", "build"]
 
 
+@pytest.mark.integration
 def test_a_stop_request_ends_the_build_and_its_process_group(tmp_path: Path) -> None:
     docker = tmp_path / "docker"
     runtime = fake_docker(docker, build="hang")
@@ -683,13 +715,16 @@ def test_a_stop_request_ends_the_build_and_its_process_group(tmp_path: Path) -> 
     assert [call["arguments"][:2] for call in docker_calls(docker)][-1] == ["buildx", "build"]
 
 
-@pytest.mark.parametrize("output", [-1, True, 1.5])
+@pytest.mark.property
+@pytest.mark.parametrize("output", [-1, -2, True, False, 1.5])
 def test_a_command_output_must_be_an_open_descriptor(monkeypatch: pytest.MonkeyPatch, output: object) -> None:
     monkeypatch.setattr(os, "pipe", lambda: pytest.fail("a malformed output allocated a pipe"))
-    with pytest.raises(ValueError, match="descriptor"):
-        GuardedCommand([sys.executable], 1, output=output)  # type: ignore[arg-type]
+    for discard in (False, True):
+        with pytest.raises(ValueError, match="descriptor"):
+            GuardedCommand([sys.executable], 1, discard_stderr=discard, output=output)  # type: ignore[arg-type]
 
 
+@pytest.mark.integration
 def test_unknown_mutation_never_echoes_command_output() -> None:
     runtime = DockerComposeRuntime(sys.executable)
     with pytest.raises(ContainerCommandError) as caught:
@@ -698,23 +733,38 @@ def test_unknown_mutation_never_echoes_command_output() -> None:
     assert "secret-value" not in str(caught.value)
 
 
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: ContainerState("router-0", "semantic-router", "false", "healthy"),
-        lambda: ContainerState("router-0", "semantic-router", True, 1),
-        lambda: ContainerInventory([ContainerState("router-0", "semantic-router", True, "healthy")]),
-        lambda: ContainerInventory((), ["network-0"]),
-        lambda: ContainerEvent("router-0", None),
-        lambda: ContainerCommandError("failed", outcome_unknown=1),
-        lambda: DockerComposeRuntime(""),
-    ],
-)
-def test_container_values_refuse_what_their_definitions_exclude(make: Callable[[], object]) -> None:
+@pytest.mark.property
+def test_container_inventory_preserves_each_observation_and_rejects_lossy_coercions() -> None:
+    states = tuple(
+        ContainerState("router-0", "semantic-router", running, health, paused)
+        for running, paused, health in product((False, True), (False, True), (None, "healthy", "unknown"))
+    )
+    inventory = ContainerInventory((*states, states[0]), ("network-0",) * 2)
+    assert inventory.containers == (*states, states[0])
+    assert inventory.network_ids == ("network-0",) * 2
+    for field_name in ("containers", "network_ids"):
+        with pytest.raises(ValueError):
+            replace(inventory, **{field_name: list(getattr(inventory, field_name))})
+    for state in states:
+        for bad_field in ({"running": "false"}, {"paused": 1}, {"health": 1}):
+            with pytest.raises(ValueError):
+                replace(state, **bad_field)
+
+
+@pytest.mark.property
+@pytest.mark.parametrize("invalid", [None, 0, 1, []])
+def test_command_and_event_fields_do_not_coerce_non_strings_or_truth_values(invalid: object) -> None:
     with pytest.raises(ValueError):
-        make()
+        ContainerEvent("router-0", invalid)
+    with pytest.raises(ValueError):
+        ContainerEvent(invalid, "stop")
+    with pytest.raises(ValueError):
+        ContainerCommandError("failed", outcome_unknown=invalid)
+    with pytest.raises(ValueError):
+        DockerComposeRuntime(invalid)
 
 
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("command", "timeout_seconds"),
     [
@@ -734,8 +784,15 @@ def test_a_malformed_command_is_refused_before_any_pipe_exists(
     monkeypatch.setattr(os, "pipe", lambda: pytest.fail("a malformed command allocated a pipe"))
     with pytest.raises(ValueError):
         GuardedCommand(command, timeout_seconds)
+    if isinstance(command, list):
+        with pytest.raises(ValueError):
+            GuardedCommand(tuple(command), timeout_seconds)
+        if command and command[0] == "":
+            with pytest.raises(ValueError):
+                DockerComposeRuntime(command[0])
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("command", "environment", "error"),
     [([sys.executable, "embedded\0null"], None, ValueError), ([sys.executable], {"REEF_TEST": 1}, TypeError)],
@@ -761,11 +818,13 @@ def test_a_command_popen_refuses_closes_both_ends_of_its_owner_pipe(
             os.fstat(descriptor)
 
 
+@pytest.mark.integration
 def test_an_empty_argument_after_the_executable_reaches_the_command() -> None:
     output = DockerComposeRuntime(sys.executable).run(["-c", "import sys; print(sys.argv[1:])", ""])
     assert output.strip() == "['']"
 
 
+@pytest.mark.integration
 def test_command_timeout_is_bounded() -> None:
     runtime = DockerComposeRuntime(sys.executable)
     started = time.monotonic()
@@ -775,6 +834,7 @@ def test_command_timeout_is_bounded() -> None:
     assert time.monotonic() - started < 5
 
 
+@pytest.mark.integration
 def test_command_loses_owner_and_reaps_child(tmp_path: Path) -> None:
     pid_path = tmp_path / "child.pid"
     command = GuardedCommand(
@@ -792,6 +852,7 @@ def test_command_loses_owner_and_reaps_child(tmp_path: Path) -> None:
         os.kill(child_pid, 0)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ending", ["timeout", "owner_loss"])
 def test_a_failed_command_retires_a_descendant_that_ignores_sigterm(tmp_path: Path, ending: str) -> None:
     """The CLI exits on SIGTERM, but the descendant it started ignores it and must still be gone afterwards.
@@ -845,6 +906,7 @@ def test_a_failed_command_retires_a_descendant_that_ignores_sigterm(tmp_path: Pa
                 stream.close()
 
 
+@pytest.mark.integration
 def test_owner_sigkill_closes_lease_without_inheriting_lock(tmp_path: Path) -> None:
     command_pid = tmp_path / "command.pid"
     program = f"""
@@ -884,6 +946,7 @@ time.sleep(30)
             controller.wait(timeout=3)
 
 
+@pytest.mark.integration
 def test_events_surface_disconnect_and_keep_container_identity() -> None:
     event = {"Actor": {"ID": "old-container"}, "Action": "die"}
     stream = DockerEventStream([sys.executable, "-c", f"print({json.dumps(event)!r})"])
@@ -896,6 +959,7 @@ def test_events_surface_disconnect_and_keep_container_identity() -> None:
         stream.close()
 
 
+@pytest.mark.integration
 def test_interrupted_mutation_requires_matching_explicit_acknowledgement(ownership: DeploymentOwnership) -> None:
     runtime = FakeDocker(ownership)
     marker = ownership.configuration_directory / "docker-mutation.json"
@@ -916,6 +980,7 @@ def test_interrupted_mutation_requires_matching_explicit_acknowledgement(ownersh
     assert not marker.exists()
 
 
+@pytest.mark.integration
 def test_mutation_marker_precedes_cli_and_survives_failure(ownership: DeploymentOwnership) -> None:
     class FailingDocker(FakeDocker):
         """A Docker whose every mutation fails with an unknown outcome, after checking its marker exists."""
@@ -932,6 +997,7 @@ def test_mutation_marker_precedes_cli_and_survives_failure(ownership: Deployment
     assert runtime.pending_operation_id(ownership) is not None
 
 
+@pytest.mark.integration
 def test_status_can_read_owner_without_acquiring_running_controller_lock(tmp_path: Path) -> None:
     registry = DeploymentRegistry("shared", root=tmp_path)
     with registry:
@@ -942,6 +1008,7 @@ def test_status_can_read_owner_without_acquiring_running_controller_lock(tmp_pat
             observer.prepare("two", tmp_path)
 
 
+@pytest.mark.integration
 def test_sigkill_during_mutation_blocks_immediate_replacement(ownership: DeploymentOwnership, tmp_path: Path) -> None:
     command_pid = tmp_path / "mutation-child.pid"
     program = f"""
@@ -986,6 +1053,7 @@ DockerComposeRuntime(sys.executable).mutate(["-c", "import os,time; open({str(co
             controller.wait(timeout=3)
 
 
+@pytest.mark.integration
 def test_docker_event_filters_prevent_healthcheck_exec_noise_overflow(
     ownership: DeploymentOwnership,
     tmp_path: Path,
@@ -1020,6 +1088,7 @@ for action in ("health_status: unhealthy", "die"):
         stream.close()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("malformation", ["bad-json", "missing-state", "missing-id", "bad-config"])
 def test_invalid_inspect_responses_have_typed_sanitized_errors(
     ownership: DeploymentOwnership,
@@ -1048,6 +1117,7 @@ def test_invalid_inspect_responses_have_typed_sanitized_errors(
     assert "secret-marker" not in str(caught.value)
 
 
+@pytest.mark.integration
 def test_cli_invalid_utf8_is_typed_and_preserves_mutation_uncertainty() -> None:
     runtime = DockerComposeRuntime(sys.executable)
     with pytest.raises(ContainerCommandError, match="UTF-8") as caught:
@@ -1055,6 +1125,7 @@ def test_cli_invalid_utf8_is_typed_and_preserves_mutation_uncertainty() -> None:
     assert caught.value.outcome_unknown
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("encoded", [b"secret-marker invalid JSON", b"\xff"])
 def test_corrupt_private_state_fails_closed_with_ownership_error(tmp_path: Path, encoded: bytes) -> None:
     with DeploymentRegistry("state", root=tmp_path) as registry:
@@ -1071,6 +1142,7 @@ def test_corrupt_private_state_fails_closed_with_ownership_error(tmp_path: Path,
     assert "secret-marker" not in str(caught.value)
 
 
+@pytest.mark.integration
 def test_inspect_reads_docker_unix_socket_and_checks_ownership(
     ownership: DeploymentOwnership, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1157,6 +1229,7 @@ def test_inspect_reads_docker_unix_socket_and_checks_ownership(
             worker.join()
 
 
+@pytest.mark.integration
 def test_inspect_ends_a_slow_docker_socket_response_at_its_deadline(
     ownership: DeploymentOwnership, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1199,6 +1272,7 @@ def test_inspect_ends_a_slow_docker_socket_response_at_its_deadline(
             worker.join()
 
 
+@pytest.mark.integration
 def test_inspect_runs_the_cli_for_a_replaced_run_or_a_selected_docker_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

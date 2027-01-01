@@ -27,7 +27,7 @@ from tests.support.harness_service import backend_step
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxUnavailableError
-from reef.harness.adapters import get_adapter
+from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.runs.vendor_install import (
     DEFAULT_PREFIX_ROOT,
     PIN_FILE,
@@ -75,7 +75,7 @@ def on_path(monkeypatch):
     return apply
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_version_probe_makes_only_the_adapters_directories(tmp_path: Path, monkeypatch) -> None:
     """opencode's config text names the root too; the probe fills it in and makes no directory of it."""
     monkeypatch.chdir(tmp_path)
@@ -94,28 +94,30 @@ def test_a_version_probe_makes_only_the_adapters_directories(tmp_path: Path, mon
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_adapter_without_an_install_section_resolves_to_its_bare_binary_name() -> None:
     """Reef's native loop declares no vendor channel: PATH answers, as before."""
-    descriptor = get_adapter("native")
-    assert descriptor.install is None
-    assert resolve_binary(descriptor) == descriptor.binary
+    assert get_adapter("native").install is None
+    for name in BUILTIN_ADAPTERS:
+        descriptor = get_adapter(name)
+        if descriptor.install is None:
+            assert resolve_binary(descriptor) == descriptor.binary
 
 
-@pytest.mark.unit
-def test_the_prefix_default_is_one_directory_per_adapter_under_the_default_root(monkeypatch) -> None:
-    monkeypatch.delenv(PREFIX_ENV, raising=False)
-    assert install_prefix(get_adapter("pi")) == Path(DEFAULT_PREFIX_ROOT).expanduser() / "pi"
+@pytest.mark.property
+def test_vendor_prefixes_are_distinct_for_every_bundled_adapter_under_either_root(monkeypatch, tmp_path) -> None:
+    for override in (None, tmp_path / "custom root"):
+        if override is None:
+            root = Path(DEFAULT_PREFIX_ROOT).expanduser()
+            monkeypatch.delenv(PREFIX_ENV, raising=False)
+        else:
+            root = override
+            monkeypatch.setenv(PREFIX_ENV, str(root))
+        prefixes = {name: install_prefix(get_adapter(name)) for name in BUILTIN_ADAPTERS}
+        assert prefixes == {name: root / name for name in BUILTIN_ADAPTERS}
 
 
-@pytest.mark.unit
-def test_the_prefix_environment_override_moves_the_root_for_every_adapter(monkeypatch, tmp_path) -> None:
-    monkeypatch.setenv(PREFIX_ENV, str(tmp_path / "elsewhere"))
-    assert install_prefix(get_adapter("pi")) == tmp_path / "elsewhere" / "pi"
-    assert install_prefix(get_adapter("codex")) == tmp_path / "elsewhere" / "codex"
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("installed", [None, "0.1.0", "10.84.2999", "0.84.2-beta", "10.84.2"])
 def test_missing_or_mismatched_pi_installs_the_pin_once_and_reuses_it(tmp_path, on_path, installed) -> None:
     """A version must match the whole pin, including both word boundaries."""
@@ -131,7 +133,7 @@ def test_missing_or_mismatched_pi_installs_the_pin_once_and_reuses_it(tmp_path, 
         assert log.read_text(encoding="utf-8").splitlines() == ["install", "--prefix", str(prefix), PI_PIN]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_git_kind_records_its_ref_and_reinstalls_when_only_the_ref_moved(tmp_path, monkeypatch) -> None:
     """``--version`` reports the package version, which a ref moves independently
     of, so the recorded ``repository@ref`` with its extras gates the git kind too."""
@@ -223,7 +225,7 @@ def _step(backend: HarnessBackend) -> TrainingCommit:
     return backend_step(backend, JobData("demo:1"), HarnessState().to_json())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_unset_binary_resolves_once_at_construction_and_is_reused(monkeypatch, tmp_path) -> None:
     """Startup resolves the agent, and every rollout reuses that result."""
     calls = _counting_resolver(monkeypatch, str(make_pi_binary(tmp_path)))
@@ -248,7 +250,7 @@ def test_e2b_backend_never_installs_the_agent_on_the_host(monkeypatch, tmp_path)
         backend.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("script", "message"),
     [
@@ -274,7 +276,7 @@ def test_backend_construction_surfaces_vendor_failures_once(monkeypatch, tmp_pat
         assert log.read_text().splitlines() == [f"install --prefix {tmp_path / 'install/pi'} {PI_PIN}"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_pinned_binary_is_probed_offline_with_disposable_state(monkeypatch, tmp_path, on_path) -> None:
     monkeypatch.setenv("PI_SKIP_VERSION_CHECK", "0")
     monkeypatch.setenv("PI_OFFLINE", "0")
@@ -295,7 +297,7 @@ def test_pinned_binary_is_probed_offline_with_disposable_state(monkeypatch, tmp_
     assert list(scratch.iterdir()) == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("custom_prefix", [False, True])
 def test_sandboxed_backend_binds_the_vendor_tree_readonly(monkeypatch, tmp_path, custom_prefix) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -338,7 +340,7 @@ def test_sandboxed_backend_binds_the_vendor_tree_readonly(monkeypatch, tmp_path,
         assert "--unshare-net" not in argv
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_explicit_binary_does_not_add_a_vendor_mount(monkeypatch, tmp_path) -> None:
     calls = _counting_resolver(monkeypatch, "/should/not/be/used")
     monkeypatch.setattr(BwrapExecutor, "preflight", lambda self: None)

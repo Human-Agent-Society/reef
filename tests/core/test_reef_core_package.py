@@ -19,13 +19,13 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import RecordStore
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_the_record_types_keep_their_stored_values_and_the_record_store_is_an_interface() -> None:
     assert [request_type.value for request_type in RequestType] == ["inference", "report"]
     assert inspect.isabstract(RecordStore) and issubclass(ItemRecordStore, RecordStore)
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_every_exception_class_derives_from_reef_error_and_ends_in_error() -> None:
     builtin_errors = {
         name for name, value in vars(builtins).items() if isinstance(value, type) and issubclass(value, Exception)
@@ -51,14 +51,14 @@ def test_every_exception_class_derives_from_reef_error_and_ends_in_error() -> No
     assert {name for name in runtime_errors if "InternalError" not in ancestors(name)} == set()
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_every_configuration_error_is_a_config_error_and_a_value_error() -> None:
     assert issubclass(ConfigError, ReefError) and issubclass(ConfigError, ValueError)
     for error_type in (DeployConfigError, RuntimeConfigError, RecipeConfigError, PluginConfigError):
         assert issubclass(error_type, ConfigError)
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_wire_imports_only_stdlib_and_protocol() -> None:
     subprocess.run(
         [
@@ -82,7 +82,7 @@ def test_wire_imports_only_stdlib_and_protocol() -> None:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_protocol_headers_import_alone_and_are_reexported_identically() -> None:
     subprocess.run(
         [

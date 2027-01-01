@@ -20,44 +20,24 @@ from reef.train.step_scheduling import StepScheduling
 TTTD = "tttd"
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        ({"compute_advantages_and_returns": False}, "advantage computation"),
-        ({"kl_coef": 0.0}, "kl-coef"),
-        ({"kl_coef": -0.1}, "kl-coef"),
-        ({"kl_coef": float("nan")}, "kl-coef"),
-        ({"kl_coef": float("inf")}, "kl-coef"),
-        ({"kl_coef": float("-inf")}, "kl-coef"),
-        ({"kl_coef": True}, "kl-coef"),
-        ({"kl_coef": None}, "kl-coef"),
-    ],
-)
-def test_tttd_backend_contract_rejects_objective_drift(overrides, message) -> None:
+@pytest.mark.property
+def test_tttd_requires_advantages_and_a_finite_positive_kl_coefficient() -> None:
     tttd = resolve_loss_family(TTTD)
-    values = {
-        "compute_advantages_and_returns": True,
-        "kl_coef": 0.1,
-    }
-    values.update(overrides)
-
-    with pytest.raises(RuntimeError, match=message):
-        tttd.validate_specific_args(SimpleNamespace(**values), "reef.recipe=tttd")
-
-
-@pytest.mark.unit
-def test_tttd_accepts_any_positive_kl_coef() -> None:
-    # The paper's 0.1 is a default, not an invariant: any positive coefficient
-    # keeps the reference-model group alive and scales the KL correction.
-    tttd = resolve_loss_family(TTTD)
-    tttd.validate_specific_args(
-        SimpleNamespace(compute_advantages_and_returns=True, kl_coef=0.2),
-        "reef.recipe=tttd",
-    )
+    # Include the smallest positive float and large finite coefficients as well as the paper default.
+    coefficients = [None, True, -math.inf, -0.1, 0.0, math.nextafter(0.0, 1.0), 0.1, 0.2, 1e100, math.inf, math.nan]
+    for coefficient in coefficients:
+        args = SimpleNamespace(compute_advantages_and_returns=True, kl_coef=coefficient)
+        if type(coefficient) is float and 0 < coefficient < math.inf:
+            tttd.validate_specific_args(args, "reef.recipe=tttd")
+            args.compute_advantages_and_returns = False
+            with pytest.raises(RuntimeError, match="advantage computation"):
+                tttd.validate_specific_args(args, "reef.recipe=tttd")
+        else:
+            with pytest.raises(RuntimeError, match="kl-coef"):
+                tttd.validate_specific_args(args, "reef.recipe=tttd")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_tttd_custom_loss_uses_rollout_log_probs_without_clipping(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.tttd.worker import tttd_loss
@@ -100,7 +80,7 @@ def test_tttd_custom_loss_uses_rollout_log_probs_without_clipping(monkeypatch) -
     assert (logits.grad / 7).tolist() == pytest.approx([-2.0, 12.0])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_tttd_frozen_base_kl_executes_and_centers_masked_tokens(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.tttd.worker import tttd_advantages
@@ -133,7 +113,7 @@ def test_tttd_frozen_base_kl_executes_and_centers_masked_tokens(monkeypatch) -> 
     assert rollout_data["tttd_base_logp_diff"][0].tolist() == pytest.approx([0.05, 0.05])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_slime_tttd_rejects_malformed_segments_and_mismatched_rewards() -> None:
     seg0 = replace(policy_trajectory("a", (5, 1), (1,), (-0.1,), 1.0), group_id="g").with_training(
         segment={"index": 0, "count": 2}

@@ -292,7 +292,7 @@ class StubEvaluationSource:
         return self.owner
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_exported_rollouts_omits_payloads_and_reads_one_rollout_payload_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

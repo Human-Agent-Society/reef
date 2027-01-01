@@ -66,7 +66,7 @@ def store(tmp_path: Path) -> Path:
     return directory
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_empty_scenario_imports_before_serving_or_training(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(StubFacts, "trains_scenario_models", True)
     monkeypatch.setattr(StubFacts, "default_start_inputs", property(lambda self: {}))
@@ -102,7 +102,7 @@ def test_empty_scenario_imports_before_serving_or_training(tmp_path, monkeypatch
         value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
     """RFC #1263: an artifact that training makes names its training start, then that start's own starts."""
     value, _, _ = dispatcher(tmp_path)
@@ -133,7 +133,7 @@ def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
         assert starts(second) == (first, imported.artifact_id)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_base_root_is_imported_only_into_the_deployment_whose_default_start_it_names(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
     with value:
@@ -155,7 +155,7 @@ def test_a_base_root_is_imported_only_into_the_deployment_whose_default_start_it
         assert len(value.artifacts.list_artifacts("math")) == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path) -> None:
     value, runtime, backend_factory = dispatcher(tmp_path)
     train(value, 1)
@@ -240,7 +240,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
         restarted.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_refused_import_changes_nothing(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     train(value, 1)
@@ -304,7 +304,7 @@ class HeldStore:
         monkeypatch.setattr(InMemoryContents, "store", _store)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_other_calls_of_the_scenario_do_not_wait_while_an_import_stores_its_files(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")
@@ -343,7 +343,7 @@ def test_other_calls_of_the_scenario_do_not_wait_while_an_import_stores_its_file
         value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_imports_of_one_item_at_the_same_time_make_one_artifact(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")
@@ -376,7 +376,7 @@ def test_imports_of_one_item_at_the_same_time_make_one_artifact(tmp_path, monkey
         value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_looks_up_its_item_under_the_scenarios_lock(tmp_path, monkeypatch) -> None:
     # A reload takes the same lock, so it cannot close the records during the lookup.
     value, _, _ = dispatcher(tmp_path)
@@ -414,7 +414,7 @@ def test_an_import_looks_up_its_item_under_the_scenarios_lock(tmp_path, monkeypa
         value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_whose_store_fails_raises_that_error_also_when_a_delete_cannot_be_checked(
     tmp_path, monkeypatch
 ) -> None:
@@ -439,7 +439,7 @@ def test_an_import_whose_store_fails_raises_that_error_also_when_a_delete_cannot
         value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("error", [ArtifactPublicationError, OSError])
 def test_an_import_whose_store_fails_after_it_made_the_content_leaves_no_content(
     tmp_path, monkeypatch, error: type[Exception]
@@ -464,7 +464,7 @@ def test_an_import_whose_store_fails_after_it_made_the_content_leaves_no_content
         value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_whose_cleanup_fails_on_the_file_system_returns_its_artifact(tmp_path, monkeypatch, caplog) -> None:
     value, _, _ = dispatcher(tmp_path)
     value.lifecycle.registry.get_or_create("math")
@@ -484,7 +484,7 @@ def test_an_import_whose_cleanup_fails_on_the_file_system_returns_its_artifact(t
         value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_into_a_scenario_that_is_deleted_meanwhile_leaves_no_content(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")
@@ -512,7 +512,7 @@ def test_an_import_into_a_scenario_that_is_deleted_meanwhile_leaves_no_content(t
         value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_of_an_item_stops_when_the_scenario_changes_its_owner_meanwhile(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")
@@ -544,7 +544,7 @@ def test_an_import_of_an_item_stops_when_the_scenario_changes_its_owner_meanwhil
         value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_of_an_item_that_was_read_before_an_owner_change_stores_nothing(tmp_path, monkeypatch) -> None:
     # The route reads the item of the owner "math" and opens its files before the import starts.
     value, _, _ = dispatcher(tmp_path)
@@ -615,7 +615,7 @@ class CountingReader(ArtifactSourceReader):
         return DirectorySource(self.directory, source_version="v1", link=False)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_the_scenario_cannot_take_reads_nothing(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
     value.lifecycle.registry.get_or_create("math")
@@ -638,7 +638,7 @@ def test_an_import_the_scenario_cannot_take_reads_nothing(tmp_path) -> None:
         value.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_import_http_api_takes_a_uri(tmp_path) -> None:
     async def run() -> None:
         value, _, _ = dispatcher(tmp_path)
@@ -687,7 +687,7 @@ def test_the_import_http_api_takes_a_uri(tmp_path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_of_a_commit_keeps_a_reference_and_downloads_no_weights(tmp_path, monkeypatch) -> None:
     hub = MemoryHub(tmp_path / "cache", "org/model", {"config.json": b"{}", "model.safetensors": b"w9-weights"})
     monkeypatch.setattr("reef.artifact.sources.HfApi", lambda: hub)

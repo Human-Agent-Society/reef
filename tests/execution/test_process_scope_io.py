@@ -33,8 +33,6 @@ from reef.execution.processes import (
     queued_pipe_bytes,
 )
 
-pytestmark = pytest.mark.unit
-
 
 def request(tmp_path: Path, source: str, **changes: object) -> ProcessRequest:
     base = ProcessRequest(
@@ -67,6 +65,7 @@ def pid_gone(pid: int) -> bool:
     return not state or state.startswith("Z")
 
 
+@pytest.mark.integration
 def test_large_stdin_exceeding_pipe_buffer_is_delivered_to_slow_child(tmp_path: Path) -> None:
     payload = "0123456789abcdef" * 16_384  # 256 KiB
     expected_bytes = payload.encode("utf-8")
@@ -84,6 +83,7 @@ def test_large_stdin_exceeding_pipe_buffer_is_delivered_to_slow_child(tmp_path: 
     assert result.stderr == ""
 
 
+@pytest.mark.integration
 def test_empty_stdin_delivers_eof_and_early_exit_ignores_broken_pipe(tmp_path: Path) -> None:
     empty_result = ProcessScope().run(
         request(
@@ -100,6 +100,7 @@ def test_empty_stdin_delivers_eof_and_early_exit_ignores_broken_pipe(tmp_path: P
     assert (early_exit.reason, early_exit.exit_code, early_exit.stdout) == ("exited", 7, "bye\n")
 
 
+@pytest.mark.integration
 def test_exited_child_returns_promptly_when_detached_grandchild_holds_pipes(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     source = (
@@ -119,6 +120,7 @@ def test_exited_child_returns_promptly_when_detached_grandchild_holds_pipes(tmp_
     assert (result.reason, result.exit_code, result.stdout, result.stderr) == ("exited", 0, "done\n", "note\n")
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("redirect", [False, True], ids=["inherit-pipes", "devnull"])
 def test_exited_child_cleans_up_same_group_background_process(tmp_path: Path, redirect: bool) -> None:
     pid_file = tmp_path / "bg.pid"
@@ -141,6 +143,7 @@ print("done", flush=True)
     assert (result.reason, result.exit_code, result.stdout) == ("exited", 0, "done\n")
 
 
+@pytest.mark.integration
 def test_child_exiting_during_empty_selector_sleep_is_not_reported_as_timed_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -175,6 +178,7 @@ def test_child_exiting_during_empty_selector_sleep_is_not_reported_as_timed_out(
     assert (result.reason, result.exit_code, result.stdout, result.stderr) == ("exited", 0, "", "")
 
 
+@pytest.mark.integration
 def test_timed_out_child_does_not_hang_on_detached_grandchild(tmp_path: Path) -> None:
     pid_file = tmp_path / "detached.pid"
     source = (
@@ -193,6 +197,7 @@ def test_timed_out_child_does_not_hang_on_detached_grandchild(tmp_path: Path) ->
     assert result.reason == "timed_out"
 
 
+@pytest.mark.integration
 def test_non_utf8_output_is_decoded_with_replacement_and_normalized_newlines(tmp_path: Path) -> None:
     raw_source = (
         "import sys; "
@@ -223,6 +228,7 @@ class FakeExitWatcher(ExitWatcher):
         return None
 
 
+@pytest.mark.integration
 def test_open_exit_watcher_falls_back_when_darwin_lacks_kqueue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -238,6 +244,7 @@ def test_open_exit_watcher_falls_back_when_darwin_lacks_kqueue(
         process.wait()
 
 
+@pytest.mark.property
 def test_drain_pipes_caps_reads_across_both_pipes_at_byte_budget() -> None:
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
@@ -251,45 +258,29 @@ def test_drain_pipes_caps_reads_across_both_pipes_at_byte_budget() -> None:
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     try:
-        os.write(out_w, b"o" * 8)
-        os.write(err_w, b"e" * 8)
-        _, _, read_total = drain_pipes(
-            selector,
-            stdout_pipe,
-            stderr_pipe,
-            stdout_chunks,
-            stderr_chunks,
-            timeout=0.5,
-            byte_budget=10,
-        )
-        assert read_total == 10
-        assert sum(len(chunk) for chunk in stdout_chunks) + sum(len(chunk) for chunk in stderr_chunks) == 10
+        os.write(out_w, b"o" * 7)
+        os.write(err_w, b"e" * 9)
+        assert queued_pipe_bytes(stdout_pipe, stderr_pipe) == 16
+        assert queued_pipe_bytes(stdout_pipe, None) == 7
+        for budget in (10, 1, 5):
+            before = queued_pipe_bytes(stdout_pipe, stderr_pipe)
+            _, _, read_total = drain_pipes(
+                selector, stdout_pipe, stderr_pipe, stdout_chunks, stderr_chunks, timeout=0.5, byte_budget=budget
+            )
+            assert read_total == budget
+            assert queued_pipe_bytes(stdout_pipe, stderr_pipe) == before - read_total
+        assert b"".join(stdout_chunks) == b"o" * 7
+        assert b"".join(stderr_chunks) == b"e" * 9
     finally:
         os.close(out_w)
         os.close(err_w)
         stdout_pipe.close()
         stderr_pipe.close()
         selector.close()
-
-
-def test_queued_pipe_bytes_sums_open_pipes_and_ignores_unavailable() -> None:
-    out_r, out_w = os.pipe()
-    err_r, err_w = os.pipe()
-    stdout_pipe = os.fdopen(out_r, "rb", buffering=0)
-    stderr_pipe = os.fdopen(err_r, "rb", buffering=0)
-    try:
-        os.write(out_w, b"o" * 7)
-        os.write(err_w, b"e" * 5)
-        assert queued_pipe_bytes(stdout_pipe, stderr_pipe) == 12
-        assert queued_pipe_bytes(stdout_pipe, None) == 7
-    finally:
-        os.close(out_w)
-        os.close(err_w)
-        stdout_pipe.close()
-        stderr_pipe.close()
     assert queued_pipe_bytes(stdout_pipe, stderr_pipe, None) == 0
 
 
+@pytest.mark.integration
 def test_post_exit_drain_preserves_queued_output_above_default_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -319,6 +310,7 @@ def test_post_exit_drain_preserves_queued_output_above_default_cap(
     assert len(capped.stdout) + len(capped.stderr) == 16
 
 
+@pytest.mark.integration
 def test_exit_watcher_check_and_close_are_serialized_with_scope_condition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -367,6 +359,7 @@ def test_exit_watcher_check_and_close_are_serialized_with_scope_condition(
     assert close_held_lock == [True]
 
 
+@pytest.mark.integration
 def test_post_exit_drain_does_not_exceed_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real_drain_pipes = processes.drain_pipes
     drain_calls: list[tuple[int, int]] = []
@@ -430,6 +423,7 @@ def test_post_exit_drain_does_not_exceed_byte_budget(tmp_path: Path, monkeypatch
     assert 0 < total_drained <= EXIT_DRAIN_MAX_BYTES
 
 
+@pytest.mark.integration
 def test_darwin_permission_error_is_suppressed_only_when_exit_is_confirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -459,6 +453,7 @@ def test_darwin_permission_error_is_suppressed_only_when_exit_is_confirmed(
         process.wait()
 
 
+@pytest.mark.integration
 def test_process_scope_run_raises_promptly_on_darwin_eperm_for_live_child(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

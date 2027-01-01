@@ -92,14 +92,14 @@ OLD_AND_NEW: list[tuple[dict, Message]] = [
 ]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(("old", "message"), OLD_AND_NEW)
 def test_each_message_writes_the_json_of_before_and_reads_it_back(old: dict, message: Message) -> None:
     assert message.to_json() == old
     assert type(message).from_json(old) == message
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_payload_gives_back_the_training_job_with_its_data_opened() -> None:
     store = SQLiteDataStore(None, LocalTaskFileStore())
     payload = jobs.JobPayload.from_json(old_job_payload(JOB, SUMMARY))
@@ -111,7 +111,7 @@ def test_a_job_payload_gives_back_the_training_job_with_its_data_opened() -> Non
     assert (payload.sample_count, payload.sample_kind) == (0, None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_items_stored_before_read_with_the_defaults_of_their_readers() -> None:
     # A request summary without parameters, a payload without the optional keys, a result without metrics.
     assert JobRequestSummary.from_json({"id": "r1", "text": ""}) == JobRequestSummary("r1", "", {})
@@ -124,7 +124,7 @@ def test_items_stored_before_read_with_the_defaults_of_their_readers() -> None:
     assert CheckResult.from_json({}) == CheckResult(None)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("message_type", "value", "error"),
     [
@@ -143,7 +143,7 @@ def test_a_malformed_object_raises_a_message_error(message_type: type[Message], 
         message_type.from_json(value)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_contracts_build_and_read_the_items_of_each_queue() -> None:
     assert (JOBS_CONTRACT.name, CHECKS_CONTRACT.name) == (JOBS_QUEUE, CHECKS_QUEUE)
     assert JOBS_CONTRACT.work_kind(job_kind("steps")) is JOB_KIND_CONTRACT
@@ -160,7 +160,7 @@ def test_the_contracts_build_and_read_the_items_of_each_queue() -> None:
     assert listed_checkpoints(item) == [StoredCheckpoint(CHECKPOINT)]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_metadata_of_an_item_reads_with_its_defaults() -> None:
     item = WorkItem(JOBS_QUEUE, "j1", "s", job_kind("steps"), {})
     assert JobMetadata.of(item) == JobMetadata((), None, None, {})
@@ -174,7 +174,7 @@ def test_the_metadata_of_an_item_reads_with_its_defaults() -> None:
         JobMetadata.of(WorkItem(JOBS_QUEUE, "j1", "s", job_kind("steps"), {}, metadata={"stored_content": "j1:1"}))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("backend", ["steps", "slime", "custom-2"])
 def test_backend_selects_a_kind_independently_of_the_scenario_component(backend: str) -> None:
     job = jobs.JobPayload.from_json({**old_job_payload(JOB), "backend": backend})

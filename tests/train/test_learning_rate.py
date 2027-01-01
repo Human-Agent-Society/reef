@@ -17,8 +17,15 @@ SFT = LearningRateSchedule("sft", 2e-5, warmup_steps=4, decay_style="cosine", de
 RL = LearningRateSchedule("rl", 1e-6, warmup_steps=2)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_schedule_warms_up_then_decays_to_its_minimum_counted_in_optimizer_steps() -> None:
+    for schedule in (SFT, RL):
+        for split in range(1, 17):
+            initial = LearningRateScheduleState(schedule, 0)
+            resumed = LearningRateScheduleState.from_dict(initial.advanced(split).to_dict())
+            assert initial.learning_rates(split) + resumed.learning_rates(17 - split) == initial.learning_rates(17)
+            assert resumed.advanced(17 - split) == initial.advanced(17)
+
     # Warmup from the initial rate, inclusive of the peak at the last warmup step.
     assert [SFT.learning_rate(step) for step in range(5)] == pytest.approx([0.0, 5e-6, 1e-5, 1.5e-5, 2e-5])
     # The quarter point of the decay distinguishes cosine from linear decay.
@@ -32,7 +39,7 @@ def test_schedule_warms_up_then_decays_to_its_minimum_counted_in_optimizer_steps
     assert constant.learning_rate(3) == constant.learning_rate(1000) == pytest.approx(3e-6)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("values", "message"),
     [
@@ -51,11 +58,21 @@ def test_schedule_rejects_invalid_values(values: dict[str, Any], message: str) -
     arguments: dict[str, Any] = {"name": "schedule", "peak_learning_rate": 1e-5, **values}
     with pytest.raises(ValueError, match=message):
         LearningRateSchedule(**arguments)
+    with pytest.raises(ValueError, match=message):
+        LearningRateSchedule.from_dict(arguments)
+    with pytest.raises(ValueError, match=message):
+        LearningRateScheduleState.from_dict({"schedule": arguments, "completed_steps": 2})
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_job_continues_the_active_schedule_and_starts_another_at_step_zero() -> None:
     active = LearningRateScheduleState(SFT, completed_steps=6)
+    for steps in range(16):
+        restored = LearningRateScheduleState.from_dict(LearningRateScheduleState(SFT, steps).to_dict())
+        continued = resolve_learning_rate_schedule_state(restored, SFT)
+        assert continued is not None
+        assert continued.learning_rates(1) == (SFT.learning_rate(steps),)
+        assert resolve_learning_rate_schedule_state(restored, RL) == LearningRateScheduleState(RL, 0)
     # No request keeps the active schedule (or the backend's configured rate).
     assert resolve_learning_rate_schedule_state(active, None) is active
     assert resolve_learning_rate_schedule_state(None, None) is None
@@ -73,9 +90,15 @@ def test_a_job_continues_the_active_schedule_and_starts_another_at_step_zero() -
         LearningRateScheduleState(SFT, -1)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_schedule_with_unknown_or_missing_fields_is_refused() -> None:
-    with pytest.raises(ValueError, match="unknown or missing fields"):
-        LearningRateSchedule.from_dict({**SFT.to_dict(), "unknown": 1})
+    for schedule in (SFT, RL):
+        for field in ("name", "peak_learning_rate"):
+            partial = schedule.to_dict()
+            del partial[field]
+            with pytest.raises(ValueError, match="unknown or missing fields"):
+                LearningRateSchedule.from_dict(partial)
+        with pytest.raises(ValueError, match="unknown or missing fields"):
+            LearningRateSchedule.from_dict({**schedule.to_dict(), "unknown": 1})
     with pytest.raises(ValueError, match="unknown or missing fields"):
         LearningRateSchedule.from_dict({"name": "no-peak"})

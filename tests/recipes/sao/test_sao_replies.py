@@ -120,21 +120,6 @@ CASES = {
     "response completed": (answer("completed"), True),
     "response limit": (answer("incomplete", "max_output_tokens"), False),
     "response failed": (answer("failed"), False),
-    "captured stream": ({**chat("stop"), "stream_delivery": {"complete": True}}, True),
-    "captured stream at the limit": ({**chat("length"), "stream_delivery": {"complete": True}}, False),
-    "captured stream that the client left": ({**chat("stop"), "stream_delivery": {"complete": False}}, False),
-    "relayed chat": (relayed(*chat_events("stop")), True),
-    "relayed chat at the limit": (relayed(*chat_events("length")), False),
-    "relayed bytes at the limit": (relayed(*chat_events("length"), binary=True), False),
-    "relayed chat that broke off": (relayed(*chat_events(None), complete=False), False),
-    "relayed message": (relayed(*message_events("end_turn")), True),
-    "relayed message stop sequence": (relayed(*message_events("stop_sequence")), False),
-    "relayed message at the limit": (relayed(*message_events("max_tokens")), False),
-    "relayed response": (relayed({"type": "response.completed", "response": answer("completed")}), True),
-    "relayed response at the limit": (
-        relayed({"type": "response.incomplete", "response": answer("incomplete", "max_output_tokens")}),
-        False,
-    ),
 }
 
 
@@ -147,27 +132,54 @@ def reef_trains(response: dict) -> bool:
     return True
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(("response", "trains"), CASES.values(), ids=CASES.keys())
 def test_the_script_takes_a_reply_exactly_when_reef_trains_it(response: dict, trains: bool) -> None:
     assert reef_trains(response) == trains
     assert replies.ended_normally(response) == trains
 
 
-@pytest.mark.unit
-def test_anthropic_stop_sequence_does_not_override_max_tokens() -> None:
-    reply = {**message("max_tokens"), "stop_sequence": "\nObservation:"}
-    assert replies.finish_reason(reply) == "max_tokens"
-    assert response_finish_reason(reply) == "max_tokens"
-    assert not replies.ended_normally(reply)
+@pytest.mark.property
+@pytest.mark.parametrize(
+    ("events", "trains"),
+    [
+        (chat_events("stop"), True),
+        (chat_events("length"), False),
+        (message_events("end_turn"), True),
+        (message_events("stop_sequence"), False),
+        (message_events("max_tokens"), False),
+        (({"type": "response.completed", "response": answer("completed")},), True),
+        (({"type": "response.incomplete", "response": answer("incomplete", "max_output_tokens")},), False),
+    ],
+)
+def test_text_and_binary_relays_agree_on_trainable_replies(events, trains) -> None:
+    for binary in (False, True):
+        response = relayed(*events, binary=binary)
+        assert replies.ended_normally(response) == reef_trains(response) == trains
 
 
-@pytest.mark.unit
-def test_a_call_without_a_reply_is_not_taken() -> None:
+@pytest.mark.property
+def test_unfinished_delivery_never_trains_even_with_a_normal_stop() -> None:
     assert not replies.ended_normally(None)
+    for reason in ("stop", "length"):
+        for complete in (False, True):
+            response = {**chat(reason), "stream_delivery": {"complete": complete}}
+            assert replies.ended_normally(response) == reef_trains(response) == (complete and reason == "stop")
+    for reason in (None, "stop", "length"):
+        response = relayed(*chat_events(reason), complete=False)
+        assert not replies.ended_normally(response) and not reef_trains(response)
 
 
-@pytest.mark.unit
+@pytest.mark.property
+def test_anthropic_stop_sequence_does_not_override_max_tokens() -> None:
+    for stop in ("", "END", "\nObservation:", "✓"):
+        reply = {**message("max_tokens"), "stop_sequence": stop}
+        assert replies.finish_reason(reply) == response_finish_reason(reply) == "max_tokens"
+        assert not replies.ended_normally(reply)
+        assert not reef_trains(reply)
+
+
+@pytest.mark.property
 def test_the_finish_reasons_are_those_of_reef(monkeypatch: pytest.MonkeyPatch) -> None:
     assert replies.ABNORMAL_FINISH_REASONS == ABNORMAL_FINISH_REASONS
     # The drivers call chat completions, so their harnesses name the reasons that this API has.

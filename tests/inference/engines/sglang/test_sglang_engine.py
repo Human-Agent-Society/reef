@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
+import json
 import pkgutil
 import sys
+import threading
 import types
 from collections.abc import Callable
 from concurrent.futures import Future
 from enum import Enum
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,21 +31,45 @@ from reef.inference.engines.sglang.plugin import (
 
 
 @pytest.fixture
-def engine() -> ReefSGLangEngine:
-    """An engine whose server takes every request. ``engine.requests`` holds the endpoint and body of each one."""
-    engine = ReefSGLangEngine(SGLangSettings("model", 1, 1, 1), rank=0)
-    engine.server_host, engine.server_port = "127.0.0.1", 30000
-    engine.requests = []
+def engine():
+    """Run the actor's HTTP client against a loopback SGLang protocol peer."""
+    actor = ReefSGLangEngine(SGLangSettings("model", 1, 1, 1), rank=0)
+    actor.requests = []
+    actor.accepts_update = True
+    actor.disconnect = False
 
-    def request(endpoint, payload=None, **_kwargs):
-        engine.requests.append((endpoint, payload))
-        return {"success": True}
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, body):
+            payload = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
-    engine._make_request = request
-    return engine
+        def do_GET(self):
+            actor.requests.append((self.path[1:], None))
+            if not actor.disconnect:
+                self.reply({"weight_version": "engine:3"})
+
+        def do_POST(self):
+            actor.requests.append((self.path[1:], json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.reply({"success": actor.accepts_update})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        actor.server_host, actor.server_port = server.server_address
+        actor.http_session.trust_env = False
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield actor
+        finally:
+            server.shutdown()
+            thread.join()
+            actor.http_session.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_engine_extension_preserves_version_and_adapter_unload_requests(engine) -> None:
     assert engine.set_runtime_load_id("deployment:2") == {"success": True}
     assert engine.load_lora_adapter_from_disk("adapter", "/release/adapter") == {"success": True}
@@ -54,81 +81,89 @@ def test_engine_extension_preserves_version_and_adapter_unload_requests(engine) 
     ]
 
 
-@pytest.mark.unit
-@pytest.mark.unit
+@pytest.mark.integration
 def test_check_health_reflects_server_process_liveness(engine) -> None:
     with pytest.raises(RuntimeError, match="not running"):
         engine.check_health()
-    engine.process = SimpleNamespace(is_alive=lambda: True)
-    engine.check_health()
-    engine.process = SimpleNamespace(is_alive=lambda: False)
+    stop = threading.Event()
+    engine.process = threading.Thread(target=stop.wait)
+    engine.process.start()
+    try:
+        engine.check_health()
+    finally:
+        stop.set()
+        engine.process.join()
     with pytest.raises(RuntimeError, match="not running"):
         engine.check_health()
 
 
-@pytest.mark.unit
-def test_the_engine_reads_through_one_session_that_shutdown_closes(engine) -> None:
-    class Session:
-        def __init__(self) -> None:
-            self.reads: list[tuple[str, float]] = []
-            self.closed = False
+@pytest.mark.integration
+def test_the_engine_reads_through_one_session_that_shutdown_closes(engine, monkeypatch) -> None:
+    session = engine.http_session
+    reads = []
+    closed = []
+    get, close = session.get, session.close
 
-        def get(self, url: str, *, timeout: float):
-            self.reads.append((url, timeout))
-            if url.endswith("/flush_cache"):
-                raise engine_module.requests.ConnectionError("refused")
-            return SimpleNamespace(
-                raise_for_status=lambda: None, json=lambda: {"weight_version": "training-incarnation:3"}
-            )
+    def observe_read(url, *, timeout):
+        reads.append((url, timeout))
+        return get(url, timeout=timeout)
 
-        def close(self) -> None:
-            self.closed = True
+    def observe_close():
+        closed.append(session)
+        close()
 
-    session = engine.http_session = Session()
-    assert engine.get_runtime_load_id() == "training-incarnation:3"
-    # A server that refuses the connection is gone: the engine does not wait for it.
-    with pytest.raises(engine_module.requests.ConnectionError, match="refused"):
+    monkeypatch.setattr(session, "get", observe_read)
+    monkeypatch.setattr(session, "close", observe_close)
+    assert engine.get_runtime_load_id() == "engine:3"
+    engine.disconnect = True
+    # A lost server connection is terminal, even though a rejected flush can be retried.
+    with pytest.raises(engine_module.requests.ConnectionError):
         engine.flush_cache()
-    assert session.reads == [("http://127.0.0.1:30000/model_info", 30.0), ("http://127.0.0.1:30000/flush_cache", 5.0)]
-    assert not session.closed
+    base = f"http://127.0.0.1:{engine.server_port}"
+    assert reads == [(base + "/model_info", 30.0), (base + "/flush_cache", 5.0)]
+    assert engine.requests == [("model_info", None), ("flush_cache", None)]
+    assert not closed
     engine.shutdown()
-    assert session.closed
+    assert closed == [session]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_engine_gives_the_scheduler_its_runtime_load_id_before_registration(engine) -> None:
-    engine.get_runtime_load_id = lambda: "engine:3"
+    engine.router_ip, engine.router_port = engine.server_host, engine.server_port
     engine._register_to_router()
-    assert engine.requests == [("update_weight_version", {"new_version": "engine:3", "abort_all_requests": False})]
+    assert engine.requests == [
+        ("model_info", None),
+        ("update_weight_version", {"new_version": "engine:3", "abort_all_requests": False}),
+        ("workers", {"url": f"http://127.0.0.1:{engine.server_port}", "worker_type": "regular"}),
+    ]
+    engine.requests.clear()
     # An engine that does not take the version fails registration.
-    engine._make_request = lambda endpoint, payload, **_kwargs: {"success": False, "message": "refused"}
+    engine.accepts_update = False
     with pytest.raises(RuntimeError, match="did not accept the runtime-load-ID"):
         engine._register_to_router()
+    assert [path for path, _ in engine.requests] == ["model_info", "update_weight_version"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("mode", ["retract", "in_place"])
 def test_only_a_retracting_pause_clears_the_prefix_cache_and_does_so_after_the_pause(engine, mode: str) -> None:
     """Nothing the previous weights built may survive into the next ones; an in-place pause keeps the KV."""
-    engine.flush_cache = lambda: engine.requests.append(("flush_cache", None))
     engine.pause_generation(mode)
+    engine.update_weights_from_disk("/weights/v2", runtime_load_id="engine:2")
     engine.continue_generation()
     flushed = [("flush_cache", None)] if mode == "retract" else []
-    assert engine.requests == [("pause_generation", {"mode": mode}), *flushed, ("continue_generation", None)]
-
-
-@pytest.mark.unit
-def test_disk_weight_update_does_not_implicitly_flush_kv_cache(engine) -> None:
-    engine.update_weights_from_disk("/weights/v2", runtime_load_id="engine:2")
     assert engine.requests == [
+        ("pause_generation", {"mode": mode}),
+        *flushed,
         (
             "update_weights_from_disk",
             {"model_path": "/weights/v2", "flush_cache": False, "weight_version": "engine:2"},
-        )
+        ),
+        ("continue_generation", {}),
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("kind", ["dataclass", "struct"])
 def test_server_options_keep_only_the_fields_of_either_server_args_kind(monkeypatch, kind):
     """SGLang 0.5.21 made ServerArgs a msgspec Struct; earlier versions declare a dataclass. Both name their fields."""
@@ -161,7 +196,7 @@ def test_server_options_keep_only_the_fields_of_either_server_args_kind(monkeypa
     assert (options["mem_fraction_static"], options["tp_size"], options["port"]) == (0.5, 1, 30000)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("broken", [None, "request", "radix", "request_id", "unsupported", "unforeseen"])
 def test_adapter_prefix_check_exercises_actual_key_isolation(
     monkeypatch: pytest.MonkeyPatch, broken: str | None
@@ -198,32 +233,34 @@ def test_adapter_prefix_check_exercises_actual_key_isolation(
     adapter_scoped_prefix_cache_supported.cache_clear()
 
     try:
+        settings = SGLangSettings("model", 1, 1, 1, options={"enable_lora": True}, pause_mode="retract")
         assert adapter_scoped_prefix_cache_supported() is (broken is None)
+        assert settings.options["disable_radix_cache"] is (broken is not None)
+        if broken:
+            with pytest.raises(ValueError, match="does not key prefix-cache entries by adapter"):
+                dataclasses.replace(settings, options={"enable_lora": True, "disable_radix_cache": False})
     finally:
         adapter_scoped_prefix_cache_supported.cache_clear()
 
 
-@pytest.mark.unit
-def test_native_sglang_plugin_is_explicitly_gated(monkeypatch: pytest.MonkeyPatch) -> None:
-    installed = []
-    monkeypatch.setattr(
-        sglang_plugin,
-        "install_runtime_load_id_updates",
-        lambda: installed.append("runtime_load_ids"),
-    )
-    monkeypatch.setattr(
-        sglang_plugin,
-        "install_colocated_retract_offload",
-        lambda: installed.append("colocated"),
-    )
-    monkeypatch.delenv(REEF_SGLANG_PLUGIN_ENV, raising=False)
-
+@pytest.mark.integration
+@pytest.mark.parametrize("flag", [None, "0", "1"])
+def test_native_sglang_plugin_is_explicitly_gated(monkeypatch: pytest.MonkeyPatch, flag: str | None) -> None:
+    sglang = sglang_classes(monkeypatch)
+    if flag is None:
+        monkeypatch.delenv(REEF_SGLANG_PLUGIN_ENV, raising=False)
+    else:
+        monkeypatch.setenv(REEF_SGLANG_PLUGIN_ENV, flag)
     sglang_plugin.install_sglang_plugin()
-    assert installed == []
-
-    monkeypatch.setenv(REEF_SGLANG_PLUGIN_ENV, "1")
-    sglang_plugin.install_sglang_plugin()
-    assert installed == ["runtime_load_ids", "colocated"]
+    sglang.HookRegistry.apply_hooks()
+    scheduler = sglang.Scheduler()
+    # Both hooks must take effect together. Only a hooked scheduler rejects stale
+    # deltas and treats a suspended request as idle while retracting.
+    stale = scheduler.weight_updater.update_weights_from_disk(update("engine:0", load_format="delta"))
+    scheduler.waiting_queue.append(object())
+    scheduler.pause_generation(pause("retract"))
+    assert stale.success is (flag != "1")
+    assert scheduler.is_fully_idle() is (flag == "1")
 
 
 def hook_registry_module() -> types.ModuleType:
@@ -408,7 +445,7 @@ def update(version: str, **fields: object) -> SimpleNamespace:
     return SimpleNamespace(weight_version=version, **fields)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_scheduler_refuses_stale_deltas_and_opens_a_session_for_each_weight_push(scheduler) -> None:
     updater = scheduler.weight_updater
     scheduler.serving.weight_version = "engine:7"
@@ -438,7 +475,7 @@ def test_scheduler_refuses_stale_deltas_and_opens_a_session_for_each_weight_push
     assert scheduler.serving.weight_version == "engine:9"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_paused_weight_update_reuses_one_session_across_all_buckets(scheduler) -> None:
     scheduler.pause_generation(pause("retract"))
     for bucket in range(4):
@@ -454,7 +491,7 @@ def test_paused_weight_update_reuses_one_session_across_all_buckets(scheduler) -
     assert scheduler.weight_updater._session is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_memory_release_closes_the_session_of_a_paused_weight_update_first(scheduler) -> None:
     updater = scheduler.weight_updater
     scheduler.pause_generation(pause("retract"))
@@ -473,7 +510,7 @@ def test_a_memory_release_closes_the_session_of_a_paused_weight_update_first(sch
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("owner", "missing", "install"),
     [
@@ -495,7 +532,7 @@ def test_an_sglang_without_a_hooked_method_gets_none_of_the_hooks_that_work_with
     assert dict(vars(hooked)) == before
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_sglang_without_a_memory_release_gets_the_hooks_of_the_weight_updates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -508,7 +545,7 @@ def test_an_sglang_without_a_memory_release_gets_the_hooks_of_the_weight_updates
     assert updater.calls == [("begin", "all"), ("tensor", "engine:2"), ("end", None)]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_weight_update_session_defers_to_the_caller_and_to_older_sglang(scheduler) -> None:
     updater = scheduler.weight_updater
     # A caller that opened its own session keeps it: SGLang refuses a second
@@ -537,7 +574,7 @@ def test_weight_update_session_defers_to_the_caller_and_to_older_sglang(schedule
     assert updater._session is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_session_that_sglang_refused_to_open_does_not_end_the_callers_next_one(scheduler) -> None:
     updater = scheduler.weight_updater
     # SGLang refuses "all", which the plugin asks for, when the draft model takes no update.
@@ -549,20 +586,22 @@ def test_a_session_that_sglang_refused_to_open_does_not_end_the_callers_next_one
     assert updater._session == "target"
 
 
-@pytest.mark.unit
-def test_a_session_flag_of_an_earlier_sglang_also_marks_the_callers_session() -> None:
-    calls: list[str] = []
-    updater = SimpleNamespace(
-        _weight_update_in_progress=True,
-        begin_weight_update=lambda recv_req: calls.append("begin"),
-        end_weight_update=lambda recv_req: calls.append("end"),
+@pytest.mark.property
+@pytest.mark.parametrize("caller_owns", [False, True])
+def test_a_session_flag_of_an_earlier_sglang_also_marks_the_callers_session(scheduler, caller_owns: bool) -> None:
+    updater = scheduler.weight_updater
+    legacy = SimpleNamespace(
+        _weight_update_in_progress=caller_owns,
+        begin_weight_update=updater.begin_weight_update,
+        end_weight_update=updater.end_weight_update,
     )
-    with sglang_plugin._weight_update_session(updater):
-        pass
-    assert calls == []
+    with sglang_plugin._weight_update_session(legacy):
+        assert updater._session == (None if caller_owns else "all")
+    assert updater.calls == ([] if caller_owns else [("begin", "all"), ("end", None)])
+    assert updater._session is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_colocated_retract_queue_is_idle_only_for_paused_gpu_operations(scheduler) -> None:
     suspended = scheduler.waiting_queue = [object(), object()]
 
@@ -593,7 +632,7 @@ def test_colocated_retract_queue_is_idle_only_for_paused_gpu_operations(schedule
     assert scheduler.waiting_queue is suspended
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_retract_flush_preserves_pending_grammar_and_gpu_guards(scheduler) -> None:
     # An SGLang whose scheduler has no weight updater pauses and flushes in the same way.
     del scheduler.weight_updater

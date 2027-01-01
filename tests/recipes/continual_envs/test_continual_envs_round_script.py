@@ -183,9 +183,10 @@ def test_the_failed_sessions_of_each_window_go_out_in_one_run(start: Callable[..
     }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_two_sessions_never_share_a_folder() -> None:
     names = ["team/a", "team/b", "測試", "a" * 256, "reef-id-literal", "plain", "..", "."]
+    names.extend(f"team/{team}/{session}" for team in range(8) for session in range(20))
     folders = [source_folder(name) for name in names]
     assert len(set(folders)) == len(names) and folders[5] == "plain"
     assert all("/" not in folder and folder not in (".", "..") for folder in folders)
@@ -390,7 +391,7 @@ class LimitedState(ScriptState):
         self.values.pop(key, None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_progress_above_the_limit_of_one_value_is_saved_whole_or_not_at_all() -> None:
     state = LimitedState()
     assert ProgressStore(state).load() == {}
@@ -418,7 +419,7 @@ def test_a_progress_above_the_limit_of_one_value_is_saved_whole_or_not_at_all() 
         assert ProgressStore(state).load() == (small if allowed < needed else large)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_shorter_document_leaves_no_piece_of_a_longer_one() -> None:
     state = LimitedState()
     # A round stopped after it wrote three pieces, before it kept their number.
@@ -745,7 +746,7 @@ def test_the_attempt_after_a_stop_proposes_the_trained_artifact_again(start: Cal
 # ------------------------------------------------------------------------------------------------------- the config
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_names_only_the_sessions_of_its_run(tmp_path: Path) -> None:
     task = replace(
         task_for("one", "folder-a", 9001),
@@ -797,7 +798,7 @@ def trickle_port(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
     server.server_close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_slow_answer_ends_at_the_deadline_of_its_call(trickle_port: int) -> None:
     before = signal.getsignal(signal.SIGALRM)
     url = f"http://127.0.0.1:{trickle_port}"
@@ -809,7 +810,7 @@ def test_a_slow_answer_ends_at_the_deadline_of_its_call(trickle_port: int) -> No
     assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_deadline_of_a_call_covers_every_address_of_its_host(
     trickle_port: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -835,7 +836,7 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(
     assert service.fetch(f"{url}/whole", {})[0] == 200
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_digests_of_a_download_are_those_of_reef(tmp_path: Path) -> None:
     task = write_harbor_task(task_for("one", "a-report", 9001), tmp_path)
     for path in ("a-b", "a/b"):
@@ -863,7 +864,7 @@ def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
     assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_pool_give_back_restores_kept_tasks_and_drops_lost_ones() -> None:
     value = Pool.empty()
     pool = Pool(value, ReviewRule(0, 2, 0.2, 0.8, 0.0))

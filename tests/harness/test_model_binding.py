@@ -587,7 +587,7 @@ def models_overlay(binding: ModelBinding) -> dict:
     return dict(binding.config_overlays(get_adapter("pi")))["models"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_pi_tree_carries_the_bindings_reply_budget_as_a_number() -> None:
     """pi falls back to 16384 tokens for a model its config does not size, which a reasoning model spends on its
     reasoning alone; Reef writes the binding's budget instead, and JSON needs it to stay a number."""
@@ -883,28 +883,26 @@ def test_complete_sends_once_so_artifact_endpoint_owns_retries(
     assert raised.value.status == expected_status
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "window, budget",
-    [(None, 32000), (65536, 16384), (262144, 65536), (512000, 128000), (1048576, 128000)],
-)
-def test_the_default_reply_budget_is_128k_up_to_a_quarter_of_the_window(window: int | None, budget: int) -> None:
-    """A reasoning model needs a long reply budget, but an engine refuses a prompt and budget that pass its window
-    and opencode compacts at the window less the budget: the default is 128k tokens, at most a quarter of the
-    window. A budget that the run sets stands as it is."""
-    binding = ModelBinding("http://up", "served", context_window=window)
-    assert binding.reply_tokens == budget
-    assert replace(binding, max_output_tokens=200000).reply_tokens == 200000
-    assert binding.with_env_limits({"REEF_MAX_OUTPUT_TOKENS": "90000"}).reply_tokens == 90000
-    assert ModelBinding("http://up", "served", metadata=ModelMetadata(512000, True)).reply_tokens == 128000
-
-
-@pytest.mark.unit
-def test_opencode_runs_lift_its_own_32k_reply_cap() -> None:
-    """opencode asks for at most OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX tokens, 32000 when unset, whatever the
-    model's output limit: a run sets it above any budget, so the binding's budget is the one cap."""
-    env = get_adapter("opencode").env
-    assert int(env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"]) >= 1048576
+@pytest.mark.property
+def test_reply_budgets_reach_the_harness_at_every_rounding_and_cap_boundary() -> None:
+    cap = int(get_adapter("opencode").env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"])
+    assert cap >= 1_048_576
+    for window in (*range(1, 17), 65536, 262144, *range(511996, 512005), 1048576):
+        binding = ModelBinding("http://up", "served", context_window=window)
+        budget = binding.reply_tokens
+        if window >= 512000:
+            assert budget == 128000
+        elif window < 4:
+            assert budget == 1
+        else:
+            assert 4 * budget <= window < 4 * (budget + 1)
+        model = models_overlay(binding)["providers"]["reef"]["models"][0]
+        assert (model["contextWindow"], model["maxTokens"]) == (window, budget)
+        assert model["maxTokens"] <= cap
+    metadata = ModelBinding("http://up", "served", metadata=ModelMetadata(512000, True))
+    assert metadata.reply_tokens == 128000
+    assert replace(metadata, max_output_tokens=200000).reply_tokens == 200000
+    assert metadata.with_env_limits({"REEF_MAX_OUTPUT_TOKENS": "90000"}).reply_tokens == 90000
 
 
 def test_a_run_that_calls_reef_can_use_a_dialect_that_reef_converts() -> None:

@@ -52,7 +52,7 @@ from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
 from reef.routing.preview import PreviewSettings
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 
 class SteppingClock:
@@ -242,9 +242,9 @@ def test_pending_record_finalization_blocks_recovery(case: ControllerCase, clock
     assert "control:open" not in case.actions
 
 
-def test_drain_waits_for_admitted_requests_then_forces_them(case: ControllerCase) -> None:
+def test_drain_waits_for_admitted_requests_then_forces_them(case: ControllerCase, clock: SteppingClock) -> None:
     case.control.active_requests = 1
-    started = time.monotonic()
+    started = clock.monotonic()
     case.controller.drain(recovery=False)
     # The admitted request (an upload counts) outlasts the drain window, so a second close cancels it.
     assert case.actions.count("control:close") == 2
@@ -259,15 +259,16 @@ def test_drain_waits_for_admitted_requests_then_forces_them(case: ControllerCase
     [drain_deadline] = {deadline for _, deadline in phases[1:forced]}
     [finalization_deadline] = {deadline for _, deadline in phases[forced:]}
     assert drain_deadline is not None and finalization_deadline is not None
-    assert started + case.controller.policy.drain_timeout_seconds <= drain_deadline < finalization_deadline
+    assert started + case.controller.policy.drain_timeout_seconds == drain_deadline < finalization_deadline
 
 
 @pytest.mark.parametrize("phase_left", [False, True])
 def test_a_drain_read_that_outlasts_the_drain_phase_moves_on_to_the_forced_close(
-    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, phase_left: bool
+    case: ControllerCase, clock: SteppingClock, monkeypatch: pytest.MonkeyPatch, phase_left: bool
 ) -> None:
     case.control.active_requests = 1
-    case.controller.policy = replace(case.controller.policy, drain_timeout_seconds=5 if phase_left else 0.05)
+    case.controller.policy = replace(case.controller.policy, drain_timeout_seconds=5)
+    expected_deadline = clock.now + case.controller.policy.drain_timeout_seconds
     original_request = case.control.request
     timed_out: list[float | None] = []
 
@@ -281,7 +282,7 @@ def test_a_drain_read_that_outlasts_the_drain_phase_moves_on_to_the_forced_close
         if action is None and not timed_out:
             timed_out.append(deadline)
             if not phase_left and deadline is not None:
-                time.sleep(max(0, deadline - time.monotonic()))
+                clock.now = deadline
             raise RoutingControlTimeoutError("REEF lifecycle request timed out")
         return original_request(action, cancel_active=cancel_active, publication=publication, deadline=deadline)
 
@@ -295,15 +296,15 @@ def test_a_drain_read_that_outlasts_the_drain_phase_moves_on_to_the_forced_close
         case.controller.drain(recovery=False)
         assert case.actions.count("control:close") == 2 and case.controller.state == "finalizing"
         assert case.control.active_requests == 0
-    assert len(timed_out) == 1 and timed_out[0] is not None
+    assert timed_out == [expected_deadline]
 
 
 @pytest.mark.parametrize("phase_left", [False, True])
 def test_a_recovery_status_read_cut_short_by_the_readiness_deadline_is_a_readiness_timeout(
-    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, phase_left: bool
+    case: ControllerCase, clock: SteppingClock, monkeypatch: pytest.MonkeyPatch, phase_left: bool
 ) -> None:
     opened(case)
-    case.controller.ready_deadline = time.monotonic() + (5 if phase_left else 0.05)
+    case.controller.ready_deadline = clock.now + 5
     original_request = case.control.request
     deadlines: list[float | None] = []
 
@@ -317,7 +318,7 @@ def test_a_recovery_status_read_cut_short_by_the_readiness_deadline_is_a_readine
         if action is None:
             deadlines.append(deadline)
             if not phase_left and deadline is not None:
-                time.sleep(max(0, deadline - time.monotonic()))
+                clock.now = deadline
             raise RoutingControlTimeoutError("REEF lifecycle request timed out")
         return original_request(action, cancel_active=cancel_active, publication=publication, deadline=deadline)
 
@@ -1061,13 +1062,16 @@ def test_the_open_budget_covers_each_provider_check_and_preview_with_the_childs_
 
 
 def test_routing_requires_a_deployment_identity(tmp_path: Path) -> None:
+    runtime_calls: list[str] = []
     with pytest.raises(ValueError, match="deployment-id"):
         RoutingDeploymentController(
             RoutingDeploymentSettings(),
             ServiceSettings().routed_service(),
-            FakeRuntime([]),
+            FakeRuntime(runtime_calls),
             registry_root=tmp_path,
         )
+    assert runtime_calls == []
+    assert not list(tmp_path.iterdir())
 
 
 def test_a_transient_docker_http_500_on_inspect_keeps_a_healthy_stack_running(

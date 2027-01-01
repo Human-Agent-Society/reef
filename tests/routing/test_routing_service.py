@@ -63,7 +63,7 @@ def provider_server(*routes: tuple[str, str, web.Handler]) -> TestServer:
     return TestServer(app)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_routed_abort_retry_records_each_attempt_without_selecting_again(tmp_path: Path) -> None:
     async def run() -> None:
         received = []
@@ -123,7 +123,7 @@ def test_routed_abort_retry_records_each_attempt_without_selecting_again(tmp_pat
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_client_token_creates_no_routed_scenario(tmp_path: Path, stream: bool) -> None:
     async def run() -> None:
@@ -157,7 +157,7 @@ def test_a_client_token_creates_no_routed_scenario(tmp_path: Path, stream: bool)
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("failure", "status"),
     [
@@ -234,7 +234,7 @@ def test_routed_upstream_failure_is_diagnostic_and_has_no_success_receipt(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
     ("error_type", "status", "outcome"),
@@ -285,7 +285,7 @@ def test_routed_transport_failure_before_any_output_keeps_one_diagnostic_attempt
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_routed_stream_flushes_then_records_before_issuing_receipt(tmp_path: Path) -> None:
     async def run() -> None:
         first_chunk = b'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
@@ -355,11 +355,14 @@ class DelegatingTarget(HttpInferenceHandler):
         return lazy_stream(self.inner.post_stream(path, payload, artifact=artifact))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("target_type", [HttpInferenceHandler, DelegatingTarget])
 def test_routed_calls_share_the_apps_provider_connections_until_it_stops(
-    tmp_path: Path, target_type: type[HttpInferenceHandler]
+    tmp_path: Path, target_type: type[HttpInferenceHandler], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Test pool reuse and shutdown without expiring idle connections between requests on a busy worker.
+    monkeypatch.setattr("reef.inference.connections.PROVIDER_KEEPALIVE_SECONDS", 600.0)
+
     async def run() -> None:
         transports: list[object] = []
 
@@ -414,7 +417,7 @@ def test_routed_calls_share_the_apps_provider_connections_until_it_stops(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_routed_stream_disconnect_keeps_an_incomplete_attempt(tmp_path: Path) -> None:
     async def run() -> None:
         first_chunk = b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
@@ -476,7 +479,7 @@ async def read_cut_stream(response: ClientResponse) -> bytes:
     return bytes(received)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("ending", "outcome", "delivery"),
     [
@@ -543,7 +546,7 @@ def test_a_routed_stream_records_an_explicit_abort_apart_from_its_delivery(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_routed_stream_reads_a_frame_whose_data_is_one_json_value_as_no_event(tmp_path: Path) -> None:
     """A line of a frame's data is no event of its own, also when the whole data is one JSON value that Python
     cannot read: an abort chunk inside it does not make the attempt abort."""
@@ -580,7 +583,7 @@ def test_a_routed_stream_reads_a_frame_whose_data_is_one_json_value_as_no_event(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("streaming", [False, True])
 def test_routed_provider_logprobs_reach_the_client_and_the_record_unchanged(tmp_path: Path, streaming: bool) -> None:
     """A routed external target is no Reef artifact: Reef sends it no artifact identity or model pin, and it keeps
@@ -654,7 +657,7 @@ def publish_direct_model(dispatcher: Dispatcher, scenario: str, url: str, model:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_routing_disabled_preserves_direct_inference(tmp_path: Path) -> None:
     async def run() -> None:
         received = []
@@ -686,7 +689,7 @@ def test_routing_disabled_preserves_direct_inference(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("streaming", [False, True])
 def test_direct_evaluation_keeps_no_record_or_receipt(tmp_path: Path, streaming: bool) -> None:
     async def run() -> None:
@@ -727,7 +730,7 @@ def test_direct_evaluation_keeps_no_record_or_receipt(tmp_path: Path, streaming:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_routed_service_requires_authentication_and_its_preview_settings(tmp_path: Path) -> None:
     adapter = routing_adapter(tmp_path, "http://127.0.0.1:1")
     preview = PreviewSettings("http://127.0.0.1:9", SELECTION_TOKEN)
@@ -745,7 +748,7 @@ def test_routed_service_requires_authentication_and_its_preview_settings(tmp_pat
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("routed", [False, True])
 def test_a_one_pass_token_iterable_keeps_authentication_on(tmp_path: Path, routed: bool) -> None:
     async def run() -> None:
@@ -782,7 +785,7 @@ def test_a_one_pass_token_iterable_keeps_authentication_on(tmp_path: Path, route
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("streaming", [False, True])
 def test_persistence_failure_has_no_receipt_and_releases_the_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
@@ -865,7 +868,7 @@ def test_persistence_failure_has_no_receipt_and_releases_the_attempt(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_routing_refuses_a_deployment_that_trains(tmp_path: Path) -> None:
     dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
@@ -888,7 +891,7 @@ def test_routing_refuses_a_deployment_that_trains(tmp_path: Path) -> None:
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_routed_attempt_requires_its_own_scenario_request_id_and_start(tmp_path: Path) -> None:
     snapshot = routing_adapter(tmp_path, "http://127.0.0.1:1").snapshot
     decision = RoutingDecision(snapshot.targets["student"], snapshot.version, "coding", "student", "explicit_pin")
@@ -907,7 +910,7 @@ def test_a_routed_attempt_requires_its_own_scenario_request_id_and_start(tmp_pat
             replace(attempt, **fields)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_routed_stream_whose_headers_name_another_scenario_never_reaches_the_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -977,7 +980,7 @@ def test_a_routed_stream_whose_headers_name_another_scenario_never_reaches_the_p
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "provider_body",
     [
@@ -1025,7 +1028,7 @@ def test_routed_stream_records_error_frame_without_terminal_or_receipt(tmp_path:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_routed_stream_aborted_records_abort_error_and_writes_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1077,7 +1080,7 @@ def test_routed_stream_aborted_records_abort_error_and_writes_terminal(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
 def test_routed_unencodable_response_and_bad_references_return_answer_with_fallback_record(
     tmp_path: Path, stream: bool

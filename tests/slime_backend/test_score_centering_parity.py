@@ -88,7 +88,7 @@ def reference_gradient(
     return -advantages[:, None] * (sampled_term - expected_term)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("weight", WEIGHTS, ids=lambda w: w.kind)
 def test_full_vocabulary_head_centers_the_weighted_score_exactly(weight: PolicyGradientWeight) -> None:
     trainer_logits, sampler_log_probs = distributions(0)
@@ -104,7 +104,7 @@ def test_full_vocabulary_head_centers_the_weighted_score_exactly(weight: PolicyG
     )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("weight", WEIGHTS, ids=lambda w: w.kind)
 def test_constant_reward_has_zero_expected_update_under_the_exact_sampler(weight: PolicyGradientWeight) -> None:
     # The drift the term removes: E_{y ~ q}[gradient] is zero for any sampler
@@ -125,7 +125,7 @@ def test_constant_reward_has_zero_expected_update_under_the_exact_sampler(weight
     torch.testing.assert_close(expected, torch.zeros_like(expected), atol=1e-12, rtol=0)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("weight", WEIGHTS, ids=lambda w: w.kind)
 def test_matched_distributions_add_nothing(weight: PolicyGradientWeight) -> None:
     trainer_logits, _ = distributions(2)
@@ -156,7 +156,7 @@ def proportional_tail_sampler(trainer_logits: torch.Tensor, head_ids: torch.Tens
     return sampler.scatter(-1, head_ids, head_probabilities).log()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("weight", WEIGHTS, ids=lambda w: w.kind)
 def test_top_k_head_is_exact_when_the_sampler_tail_is_proportional(weight: PolicyGradientWeight) -> None:
     trainer_logits, _ = distributions(3)
@@ -173,7 +173,7 @@ def test_top_k_head_is_exact_when_the_sampler_tail_is_proportional(weight: Polic
     )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_sao_loss_plus_its_declared_weight_centers_its_own_score() -> None:
     # Imported here, because each spawned rank imports this module and the torch.compile decorator loads the compiler.
     from reef.train.slime_backend.objectives.sao.worker import compute_sao_loss
@@ -205,7 +205,7 @@ def test_sao_loss_plus_its_declared_weight_centers_its_own_score() -> None:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_importance_sampling_loss_plus_its_declared_weight_centers_its_own_score() -> None:
     # The importance_sampling family truncates the ratio at --tis-clip; the weight it declares must be that
     # truncation, so its loss plus the term is the paper's TIS + SC gradient with that cap.
@@ -233,42 +233,39 @@ def test_importance_sampling_loss_plus_its_declared_weight_centers_its_own_score
     )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_declared_weights_evaluate_elementwise() -> None:
-    ratios = torch.tensor([0.4, 0.5, 1.0, 2.0, 2.5], dtype=torch.float64)
-    assert importance_weight(ratios, PolicyGradientWeight("none")).tolist() == [1.0] * 5
-    assert importance_weight(ratios, PolicyGradientWeight("truncated", upper=2.0)).tolist() == [
-        0.4,
-        0.5,
-        1.0,
-        2.0,
-        2.0,
-    ]
-    # Masked bounds are strict, as SAO's trust region is.
-    masked = PolicyGradientWeight("masked", lower=0.5, upper=2.0)
-    assert importance_weight(ratios, masked).tolist() == [0.0, 0.0, 1.0, 0.0, 0.0]
+    ratios = torch.arange(0, 3.0, 0.1, dtype=torch.float64)
+    assert importance_weight(ratios, PolicyGradientWeight("none")).tolist() == [1.0] * len(ratios)
+    for cap in (0.5, 1.0, 2.0):
+        truncated = PolicyGradientWeight("truncated", upper=cap)
+        assert importance_weight(ratios, truncated).tolist() == [min(r, cap) for r in ratios.tolist()]
+        # The trust interval excludes both endpoints.
+        masked = PolicyGradientWeight("masked", lower=cap / 2, upper=cap)
+        assert importance_weight(ratios, masked).tolist() == [r if cap / 2 < r < cap else 0.0 for r in ratios.tolist()]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_nearly_empty_tails_are_clipped_and_counted() -> None:
+    tails = torch.logspace(-8, -14, steps=7, dtype=torch.float64)
     trainer_logits = torch.tensor([[8.0, 7.0, -30.0, -30.0]], dtype=torch.float64)
-    trainer_log_probs = torch.log_softmax(trainer_logits, dim=-1)
-    sampler_log_probs = torch.log(torch.tensor([[0.6, 0.4 - 1e-12, 5e-13, 5e-13]], dtype=torch.float64))
+    trainer_log_probs = torch.log_softmax(trainer_logits, dim=-1).expand(len(tails), -1)
+    sampler_log_probs = torch.stack((torch.full_like(tails, 0.6), 0.4 - tails), dim=-1).log()
 
     result = centering_term(
         trainer_log_probs[:, :2].requires_grad_(True),
-        sampler_log_probs[:, :2],
-        torch.ones(1, dtype=torch.float64),
+        sampler_log_probs,
+        torch.ones_like(tails),
         PolicyGradientWeight("truncated", upper=2.0),
         MIN_TAIL_MASS,
     )
 
-    assert result.tail_clipped.tolist() == [1.0]
+    assert result.tail_clipped.tolist() == [1.0] * len(tails)
     assert torch.isfinite(result.term).all()
     assert torch.isfinite(result.tail_ratio).all()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_padded_positions_stay_finite() -> None:
     # The bridge's placeholder head for an untrained position: probability zero everywhere.
     trainer_logits, _ = distributions(6, rows=1)
@@ -322,7 +319,7 @@ def sharded_worker(rank: int, world: int, rendezvous: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_sharded_term_matches_the_dense_computation_across_vocab_shards(tmp_path) -> None:
     import torch.multiprocessing as multiprocessing
 
@@ -367,7 +364,7 @@ def test_float32_inputs_track_the_float64_term_when_the_head_covers_nearly_every
     assert (narrow_gradient - wide_gradient).norm() / wide_gradient.norm() < 1e-6
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("width", [1, 2, 8])
 @pytest.mark.parametrize("weight", WEIGHTS)
 def test_score_centering_preserves_small_tails_above_the_configured_floor(width, weight):

@@ -400,7 +400,7 @@ def test_a_scenarios_records_and_its_trainers_never_read_its_evaluation_calls(it
     assert tuple(data.uses.record_watermarks("acme")) == ("math",)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_trajectory_reads_use_constant_queries_and_skip_content_json(
     item_records, monkeypatch: pytest.MonkeyPatch
 ) -> None:

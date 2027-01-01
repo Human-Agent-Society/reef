@@ -14,7 +14,7 @@ import pytest
 import reef.execution.sandbox.untrusted_archive as untrusted_archive
 from reef.execution.sandbox.untrusted_archive import UntrustedArchiveError, unpack_untrusted
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 
 def member(name: str, data: bytes = b"", **fields: object) -> tuple[tarfile.TarInfo, bytes]:
@@ -186,6 +186,10 @@ def test_an_archive_over_a_limit_leaves_no_copy(
     with pytest.raises(UntrustedArchiveError, match=message):
         unpack(source(), tmp_path / "copy")
     assert list(tmp_path.iterdir()) == []
+    # The same destination must still accept a valid copy at both exact limits.
+    valid = packed(member("ok", b"ok"))
+    assert unpack(valid, tmp_path / "copy", max_files=1, max_bytes=2) == ["ok"]
+    assert (tmp_path / "copy" / "ok").read_bytes() == b"ok"
 
 
 def test_a_compressed_bomb_is_read_no_further_than_its_first_member_over_the_limit(tmp_path: Path) -> None:

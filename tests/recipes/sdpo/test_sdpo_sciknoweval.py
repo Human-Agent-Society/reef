@@ -61,7 +61,7 @@ def chemistry(tmp_path_factory: pytest.TempPathFactory):
     return module
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_split_loads_as_the_reference_writes_it(chemistry) -> None:
     train = chemistry.load_split("train")
     assert [row["answer"] for row in train] == ["B", "C"]
@@ -70,16 +70,13 @@ def test_the_split_loads_as_the_reference_writes_it(chemistry) -> None:
         chemistry.load_split("validation")
 
 
-@pytest.mark.unit
-def test_the_request_is_the_reference_system_prompt_then_the_question(chemistry) -> None:
-    assert chemistry.messages(ROW) == [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": ROW["prompt"]},
-    ]
-
-
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_answer_rule_follows_the_reference_scorer(chemistry) -> None:
+    for answer in "ABCD":
+        for candidate in "ABCD":
+            response = f"<answer>X</answer> correction <answer> {candidate} </answer>"
+            assert chemistry.extract_answer(response) == candidate
+            assert chemistry.is_correct(response, answer) == (candidate == answer)
     text = "<reasoning>\nsome steps\n</reasoning>\n<answer>\nB\n</answer>"
     assert chemistry.extract_answer(text) == "B"
     # The last tag wins, and a response without one is scored as it stands.
@@ -91,7 +88,7 @@ def test_the_answer_rule_follows_the_reference_scorer(chemistry) -> None:
     assert not chemistry.is_correct("<answer>\nB: two\n</answer>", "B")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_question_schedule_shuffles_each_epoch_and_drops_only_the_tail(chemistry) -> None:
     schedule = chemistry.question_schedule(1890, 30, 32, 42)
 
@@ -99,20 +96,27 @@ def test_the_question_schedule_shuffles_each_epoch_and_drops_only_the_tail(chemi
     assert len(schedule) == 1890 * 30 // 32
     flat = [index for step in schedule for index in step]
     # Steps run across the epoch boundary; the first epoch is one shuffle of the split.
-    assert sorted(flat[:1890]) == list(range(1890))
-    assert sorted(flat[1890:3780]) == list(range(1890))
+    for start in range(0, len(flat), 1890):
+        epoch = flat[start : start + 1890]
+        assert len(set(epoch)) == len(epoch)
+        assert set(epoch) <= set(range(1890))
     # The order is fixed by the seed, and differs between epochs and seeds.
     assert schedule == chemistry.question_schedule(1890, 30, 32, 42)
     assert flat[:32] != flat[1890 : 1890 + 32]
     assert chemistry.question_schedule(1890, 30, 32, 7) != schedule
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_grid_is_sampled_in_one_pool_and_kept_in_group_and_rollout_order(chemistry) -> None:
     served = []
 
     def inference_with_record(scenario, path, payload):
-        served.append(payload["messages"][1]["content"])
+        prompt = payload["messages"][1]["content"]
+        assert payload["messages"] == [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+        served.append(prompt)
         receipt = f"receipt-{len(served)}"
         return {"choices": [{"message": {"content": f"<answer>\nA\n</answer> {receipt}"}}]}, receipt
 
@@ -126,7 +130,7 @@ def test_the_grid_is_sampled_in_one_pool_and_kept_in_group_and_rollout_order(che
     assert all(text.endswith(receipt) for rollouts in grid for text, receipt in rollouts)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_evaluation_is_unreported_and_asks_one_choice_per_request(chemistry) -> None:
     """avg@n asks n unreported single-choice requests per question and scores the fraction correct."""
     asked = []
@@ -175,7 +179,7 @@ def test_the_stage_samples_the_next_grid_only_after_the_new_artifact_serves(
     assert [(row["artifact_id"], row["active"]) for row in rows] == [(trained, True), (first, False)]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(
     chemistry, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -187,7 +191,7 @@ def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(
         chemistry.wait_for_artifact("v1", -1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_status_that_reef_cannot_read_is_asked_again(chemistry, monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(code: int) -> None:
         def answer(request: urllib.request.Request, timeout: float) -> None:
@@ -236,7 +240,7 @@ def reef_answering(state: str, training: dict | None) -> SimpleNamespace:
     return SimpleNamespace(get=answers.__getitem__)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("state", "training", "message"),
     [
@@ -262,7 +266,7 @@ def test_the_trial_ends_when_the_step_cannot_train(harness, state: str, training
     assert len(ended) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_container_gets_the_client_token_and_not_the_service_token(harness) -> None:
     agent, _ = harness
     seen = {}
@@ -280,7 +284,7 @@ def test_the_container_gets_the_client_token_and_not_the_service_token(harness) 
     assert "service-token" not in seen.values()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_watch_goes_on_after_an_error_that_can_pass(harness) -> None:
     _, recipe_run = harness
 

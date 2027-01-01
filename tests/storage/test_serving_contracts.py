@@ -56,7 +56,7 @@ def item(kind: str, payload: dict, *, result: dict | None = None, progress: tupl
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_serve_payload_keeps_the_json_of_a_request_a_redeploy_and_a_withdrawal() -> None:
     assert ServePayload(REQUEST).to_json() == OLD_SERVE
     redeploy = ServePayload(replace(REQUEST, redeploy=17))
@@ -71,7 +71,7 @@ def test_a_serve_payload_keeps_the_json_of_a_request_a_redeploy_and_a_withdrawal
     assert ServeRequest.from_json(legacy).serving_config == {}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serve_results_and_startup_reports_keep_their_json() -> None:
     routes = {"active": SERVED.to_json(), "artifact-1": SERVED.to_json()}
     assert ServeResult({"active": SERVED, "artifact-1": SERVED}).to_json() == routes
@@ -83,7 +83,7 @@ def test_serve_results_and_startup_reports_keep_their_json() -> None:
     assert StartupReport("a", "start", None, 4.5, 12.0).to_json() == stored
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_stop_and_a_candidate_keep_their_json() -> None:
     stop = ScheduledStop(SERVED, 30.0)
     old_stop = {"served": dict(SERVED.to_json()), "stop_after": 30.0}
@@ -107,7 +107,7 @@ def test_a_stop_and_a_candidate_keep_their_json() -> None:
     assert ServeArtifactResult.from_json({"served": None}) == ServeArtifactResult(None)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("message", "stored", "error"),
     [
@@ -136,7 +136,7 @@ def test_a_malformed_stored_object_raises_a_message_error(message, stored, error
         message.from_json(stored)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_contracts_name_each_kind_and_real_services() -> None:
     assert SERVING_CONTRACT.name == SERVING_QUEUE and INFERENCE_OWNER_CONTRACT.name == INFERENCE_OWNER_QUEUE
     for kind, contract in (

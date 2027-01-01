@@ -7,20 +7,23 @@ from tests.support.json_reads import count_json_reads
 
 from reef.inference.key_redaction import KeyRedaction
 
-pytestmark = pytest.mark.unit
 
-
+@pytest.mark.property
 def test_a_key_of_digits_that_comes_back_as_a_number_is_hidden() -> None:
     redaction = KeyRedaction("123456789")
     error = {"error": {"code": 123456789, "seen": [-1234567890, 1234567, 4.5, True, None]}}
     assert redaction.value(error) == {"error": {"code": "***", "seen": ["***", 1234567, 4.5, True, None]}}
-    assert "123456789" not in redaction.message(json.dumps(error))
+    plain = KeyRedaction(None)
+    for depth in range(6):
+        assert plain.value(error) == error
+        shown = redaction.value(error)
+        assert redaction.value(shown) == shown
+        assert "123456789" not in redaction.message(json.dumps(error))
+        assert "123456789" not in json.dumps(shown)
+        error = {f"level-{depth}": [error, 7]}
 
 
-def test_without_a_key_an_error_stays_as_it_is() -> None:
-    assert KeyRedaction(None).value({"code": 7}) == {"code": 7}
-
-
+@pytest.mark.integration
 def test_event_parses_json_once_and_visible_events_passes_chunks_through_without_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

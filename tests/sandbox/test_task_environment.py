@@ -35,10 +35,11 @@ from reef.execution.sandbox.task_environment import (
 )
 
 
-@pytest.mark.unit
-def test_only_a_harbor_task_environment_is_accepted() -> None:
+@pytest.mark.integration
+def test_only_a_harbor_task_environment_is_accepted(tmp_path: Path) -> None:
+    (tmp_path / "task.toml").write_text("")
     for name in ("docker", "e2b", "modal"):
-        assert checked_task_environment(name) == name
+        assert environment_config(checked_task_environment(name), tmp_path)["type"] == name
     for value in ("podman", "Docker", "", None, 3):
         with pytest.raises(ValueError, match=r"^the Harbor environment must be docker or e2b or modal, not "):
             checked_task_environment(value)
@@ -66,7 +67,7 @@ MODAL_CONFIG = {
 }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("environment", "has_compose", "gpu_count", "config"),
     [
@@ -92,7 +93,7 @@ def test_only_a_modal_compose_task_with_no_gpu_runs_on_the_vm_runtime(
 AGENT_900 = "[agent]\ntimeout_sec = 900\n"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("task_toml", "agent_limits", "lifetime_seconds"),
     [
@@ -105,17 +106,10 @@ AGENT_900 = "[agent]\ntimeout_sec = 900\n"
         ),
         pytest.param("[agent]\ntimeout_sec = 86400\n", None, 86400, id="one-day-at-most"),
         pytest.param("[verifier]\ntimeout_sec = 1200\n", None, None, id="task-no-agent-limit"),
-        pytest.param(AGENT_900, {"override_timeout_sec": 7200}, 600 + 7200 + 600 + 3600, id="longer"),
         pytest.param("", {"override_timeout_sec": 7200}, 600 + 7200 + 600 + 3600, id="no-task-limit"),
-        pytest.param(AGENT_900, {"override_timeout_sec": 0}, 600 + 900 + 600 + 3600, id="zero"),
-        pytest.param(AGENT_900, {"override_timeout_sec": None}, 600 + 900 + 600 + 3600, id="none"),
         pytest.param(AGENT_900, {"override_setup_timeout_sec": 1800}, 600 + 1800 + 900 + 600 + 3600, id="setup"),
         pytest.param(AGENT_900, {"override_timeout_sec": float("inf")}, 86400, id="infinite"),
-        pytest.param(AGENT_900, {}, 600 + 900 + 600 + 3600, id="no-override"),
         pytest.param("", {"override_setup_timeout_sec": 1800}, None, id="no-agent-limit"),
-        pytest.param("", {"override_timeout_sec": 0}, None, id="no-task-limit-zero"),
-        pytest.param("", {"override_timeout_sec": None}, None, id="no-task-limit-none"),
-        pytest.param(AGENT_900, {"override_timeout_sec": "7200"}, 600 + 7200 + 600 + 3600, id="numeric-string"),
         pytest.param(
             AGENT_900, {"override_setup_timeout_sec": "1800"}, 600 + 1800 + 900 + 600 + 3600, id="setup-numeric-string"
         ),
@@ -135,6 +129,29 @@ def test_a_cloud_sandbox_lives_for_the_time_limits_of_the_task_and_agent(
     assert environment_config("docker", tmp_path, agent_limits) == {"type": "docker"}
 
 
+@pytest.mark.property
+@pytest.mark.parametrize("task_seconds", [None, 900])
+def test_agent_overrides_respect_task_defaults_and_the_one_day_limit(tmp_path: Path, task_seconds: int | None) -> None:
+    (tmp_path / "task.toml").write_text(AGENT_900 if task_seconds else "")
+    # Build, verifier and cleanup consume 4800 seconds before the agent's own allowance.
+    overhead = 600 + 600 + 3600
+    cap = 86400
+    threshold = cap - overhead
+    for seconds in (None, 0, 1, 7200, threshold - 1, threshold, threshold + 1, cap):
+        effective = seconds or task_seconds
+        lifetime = min(cap, overhead + effective) if effective else None
+        for value in (seconds, str(seconds)) if seconds else (seconds,):
+            agent = {"override_timeout_sec": value}
+            modal = environment_config("modal", tmp_path, agent)
+            e2b = environment_config("e2b", tmp_path, agent)
+            assert modal["kwargs"]["sandbox_timeout_secs"] == (lifetime or 7200)
+            assert e2b.get("kwargs", {}).get("sandbox_timeout_secs") == lifetime
+            assert environment_config("docker", tmp_path, agent) == {"type": "docker"}
+        if seconds is None:
+            for kind in ("modal", "e2b"):
+                assert environment_config(kind, tmp_path, {}) == environment_config(kind, tmp_path, agent)
+
+
 def skip_retry_pause(environment: object, monkeypatch: pytest.MonkeyPatch) -> None:
     """Let the retry policy of ``environment._create_sandbox`` try again at once."""
 
@@ -144,7 +161,7 @@ def skip_retry_pause(environment: object, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(environment._create_sandbox.retry, "sleep", no_pause)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits(tmp_path: Path) -> None:
     pytest.importorskip("e2b")
     from harbor.environments.e2b import E2BEnvironment
@@ -181,7 +198,7 @@ def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits
     EnvironmentFactory.validate_resource_policies(config)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("environment", ["e2b", "modal"])
 def test_harbors_job_accepts_each_environment_config_that_reef_makes(environment: str, tmp_path: Path) -> None:
     """A ``harbor run`` child and a Harbor job check the config's kwargs against the class's ``options_model`` before
@@ -211,7 +228,7 @@ def test_harbors_job_accepts_each_environment_config_that_reef_makes(environment
             EnvironmentFactory.validate_options(EnvironmentConfig.model_validate(config))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_saved_e2b_trial_paths_still_load_in_harbor() -> None:
     from harbor.utils.import_path import import_class
 
@@ -224,7 +241,7 @@ def test_saved_e2b_trial_paths_still_load_in_harbor() -> None:
         assert import_class(path) is E2BTrialEnvironment
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -268,7 +285,7 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("refusal", ["busy", "rate", "gateway", "client"])
 def test_reefs_e2b_sandbox_that_the_service_refuses_for_want_of_capacity_raises_sandbox_capacity_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str
@@ -297,7 +314,7 @@ def test_reefs_e2b_sandbox_that_the_service_refuses_for_want_of_capacity_raises_
     assert type(raised.value).__name__ in SANDBOX_CAPACITY_ERRORS
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("status", "raised", "creates"),
     [
@@ -338,7 +355,7 @@ def test_reefs_e2b_create_reads_the_status_of_the_services_answer(
         assert type(created.value).__name__ in SANDBOX_REQUEST_ERRORS
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("session", "refusals", "pauses", "created"),
     [
@@ -399,7 +416,7 @@ def created_on_e2b(environment: object, api: FakeE2BApi, monkeypatch: pytest.Mon
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("run", ["lost-reply", "dropped-reply"])
 def test_a_reefs_e2b_create_whose_reply_is_lost_gets_the_sandbox_of_the_first_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
@@ -414,7 +431,7 @@ def test_a_reefs_e2b_create_whose_reply_is_lost_gets_the_sandbox_of_the_first_ca
     assert len(api.keys) == 2 and api.keys[0] is not None and api.keys[0] == api.keys[1]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "runs",
     [
@@ -450,7 +467,7 @@ def test_a_reefs_e2b_verifier_refused_with_a_retryable_answer_keeps_its_key_and_
     assert api.keys == [reef_e2b.sandbox_create_key("t__verifier__tests")] * 5
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     # The second environment started 80 s ago, so 16 s of its wait for a sandbox remain.
     ("in_progress_calls", "seconds_since_start"),
@@ -484,7 +501,7 @@ def test_a_reefs_e2b_create_whose_first_call_still_runs_waits_and_gets_its_sandb
     assert api.listed == ([] if in_progress_calls < 10 else [{"session_id": "t__env"}])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("run", ["unknown", "unknown-nothing"])
 def test_a_reefs_e2b_create_with_an_unknown_outcome_takes_the_sessions_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
@@ -542,7 +559,7 @@ def harbor_modal_environment(
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_modal_trial_gets_reefs_class_on_harbors_modal_environment(tmp_path: Path) -> None:
     pytest.importorskip("modal")
     from harbor.environments.modal import ModalEnvironment
@@ -557,7 +574,7 @@ def test_a_modal_trial_gets_reefs_class_on_harbors_modal_environment(tmp_path: P
     assert import_class(HARBOR_MODAL_ENVIRONMENT) is ModalTrialEnvironment
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_standalone_acp_agent_can_switch_a_public_modal_sandbox_offline(tmp_path: Path) -> None:
     pytest.importorskip("modal")
     environment = harbor_modal_environment(tmp_path, offline_agent=True)
@@ -565,7 +582,7 @@ def test_a_standalone_acp_agent_can_switch_a_public_modal_sandbox_offline(tmp_pa
     assert not environment.extra_docker_compose_paths
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_modal_services_require_network_namespace_isolation(tmp_path: Path) -> None:
     pytest.importorskip("modal")
     assert harbor_modal_environment(tmp_path / "cpu", services=True).capabilities.docker_compose
@@ -583,7 +600,7 @@ def modal_errors() -> dict[str, Exception]:
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("refusal", "raised", "names"),
     [
@@ -633,7 +650,7 @@ def test_reefs_modal_sandbox_creation_raises_reefs_error_for_modals_refusal(
         assert refused.value.__cause__ is error and str(error) in str(refused.value)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "refusal",
     ["invalid-request", "no-resources"],
@@ -666,7 +683,7 @@ def test_reefs_modal_start_keeps_modals_error_of_a_step_after_the_sandbox_creati
     assert started.value is error
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_upload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -712,7 +729,7 @@ def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_upload(
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("first_process", "systemctl_answers", "questions"),
     [
@@ -749,7 +766,7 @@ def test_the_systemd_tmp_cleanup_wait_waits_only_for_a_systemd_that_answers(
     assert (asked.read_text().split() if asked.exists() else []) == questions
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_dockerfile_for_e2b_sets_the_modes_of_copy_chmod_with_chmod(tmp_path: Path) -> None:
     pytest.importorskip("dockerfile_parse")
     from reef.execution.sandbox.e2b.trial import dockerfile_with_copy_modes
@@ -788,7 +805,7 @@ def test_a_dockerfile_for_e2b_sets_the_modes_of_copy_chmod_with_chmod(tmp_path: 
     assert dockerfile_with_copy_modes(plain, tmp_path) == plain
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_reefs_e2b_template_keeps_task_resources_and_the_modes_of_copy_chmod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -828,7 +845,7 @@ def test_reefs_e2b_template_keeps_task_resources_and_the_modes_of_copy_chmod(
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_template_that_exists_is_not_built_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("e2b")
     from reef.execution.sandbox.e2b import trial as reef_e2b
@@ -852,7 +869,7 @@ class OtherE2BEnvironment:
     """An environment class that a deployment names for its ``e2b`` trials."""
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_template_is_built_with_the_environment_class_of_the_deployment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -871,7 +888,7 @@ def test_a_task_template_is_built_with_the_environment_class_of_the_deployment(
     assert [environment_class.__name__ for environment_class in classes] == ["OtherE2BEnvironment"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_only_an_e2b_trial_can_be_told_to_build_no_template(tmp_path: Path) -> None:
     task_path = tmp_path / "task"
     task_path.mkdir()
@@ -931,7 +948,7 @@ def write_separate_verifier_task(tmp_path: Path) -> None:
     (task_path / "tests" / "Dockerfile").write_text("FROM python:3.12-slim\nCOPY test.sh /tests/test.sh\n")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_trial_that_builds_no_template_starts_only_from_the_prepared_task_and_verifier_templates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -979,7 +996,7 @@ def test_a_trial_that_builds_no_template_starts_only_from_the_prepared_task_and_
     assert built[2:] == [verifier_environment._template_name]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_only_an_e2b_config_carries_prepared_images(tmp_path: Path) -> None:
     pytest.importorskip("e2b")
     from harbor.models.task.task import Task
@@ -1074,7 +1091,7 @@ def create_e2b_trial_environment(task_path: Path, trial_dir: Path, session_id: s
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "change",
     [
@@ -1149,7 +1166,7 @@ def test_an_e2b_trial_rebuilds_and_starts_with_updated_memory_cpus_and_image(
     assert built[started[1]] == updated
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("copy_chmod", [False, True], ids=["plain", "copy-modes"])
 @pytest.mark.parametrize("change", [{"memory_mb": 8192}, {"cpus": 4}], ids=["memory", "cpus"])
 def test_dockerfile_only_e2b_alias_tracks_resources_and_preserves_copy_modes(
@@ -1178,7 +1195,7 @@ def test_dockerfile_only_e2b_alias_tracks_resources_and_preserves_copy_modes(
         assert alias.endswith(COPY_MODES_TEMPLATE_SUFFIX) is copy_chmod
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_equivalent_cpu_specs_and_empty_image_share_one_e2b_template_alias(tmp_path: Path) -> None:
     pytest.importorskip("e2b")
     from reef.execution.sandbox.e2b.trial import template_spec_hash
@@ -1192,7 +1209,7 @@ def test_equivalent_cpu_specs_and_empty_image_share_one_e2b_template_alias(tmp_p
     assert int_env._template_name == float_env._template_name
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_separate_verifier_sharing_environment_dir_with_different_resources_builds_both_templates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

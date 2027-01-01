@@ -119,7 +119,7 @@ def evaluation_scenario(idle_dispatcher, monkeypatch):
     return bind
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_commit_that_publishes_a_checkpoint_reports_a_new_artifact(tmp_path: Path) -> None:
     new_artifacts = NewArtifacts()
     storage = SQLiteScenarioStorage(tmp_path / "records", observers=(new_artifacts,))
@@ -458,7 +458,7 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     assert evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3")) is next_eval
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_supersede_does_not_restore_released_automatic_evaluation(
     evaluation_scenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:

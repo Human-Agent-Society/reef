@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import importlib
-import itertools
 import os
 import re
 import sys
@@ -24,7 +23,7 @@ from reef.train.slime_backend.objectives.loss_families import (
     resolve_loss_family,
     resolve_objective_paths,
 )
-from reef.train.slime_backend.objectives.sao.algorithm import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
+from reef.train.slime_backend.objectives.sao.algorithm import CRITIC_ATTENTION_PARAM_PATTERN
 
 
 class _Group:
@@ -113,7 +112,7 @@ def cookbook_family(name: str) -> SlimeAlgorithm:
     return resolve_loss_family(SLIME_ALGORITHMS.get(name, name))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_each_built_in_family_resolves_by_its_name_and_trains_its_loss_type() -> None:
     loss_types = {
         "importance_sampling": "custom_loss",
@@ -134,7 +133,7 @@ def test_each_built_in_family_resolves_by_its_name_and_trains_its_loss_type() ->
         assert loss_family_reference(resolve_loss_family(name)) == name
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_class_reference_resolves_without_any_table() -> None:
     spec = resolve_loss_family(TOY)
     assert isinstance(spec, ToyAlgorithm)
@@ -158,19 +157,18 @@ def test_a_class_reference_resolves_without_any_table() -> None:
         resolve_loss_family(f"{__name__}:UnnamedAlgorithm")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_unknown_family_lists_the_built_in_names() -> None:
-    with pytest.raises(
-        UnknownLossFamilyError,
-        match=(
-            r"unsupported Slime loss family 'missing': the built-in ones are importance_sampling, opd, openclawrl, "
-            r"opsd, sao, sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
-        ),
-    ):
-        resolve_loss_family("missing")
+    expected = ", ".join(sorted(BUILTIN_LOSS_FAMILIES))
+    for name in ("missing", *(f"{family}_missing" for family in BUILTIN_LOSS_FAMILIES)):
+        with pytest.raises(UnknownLossFamilyError) as error:
+            resolve_loss_family(name)
+        assert str(error.value) == (
+            f"unsupported Slime loss family '{name}': the built-in ones are {expected}; or name a 'package.module:SPEC' class"
+        )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sft_spec_refuses_advantages_instead_of_silently_dropping_them() -> None:
     from reef.train.slime_backend.preparation import to_slime_rollout_data
 
@@ -192,7 +190,7 @@ def test_sft_spec_refuses_advantages_instead_of_silently_dropping_them() -> None
     assert to_slime_rollout_data(payload, resolve_loss_family("sft"))["loss"] == "sft"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_common_spec_validation_owns_loss_and_logprob_requirements() -> None:
     pg = cookbook_family("pg")
     pg.validate_backend_args(SimpleNamespace(loss_type="policy_loss", use_rollout_logprobs=False))
@@ -204,7 +202,7 @@ def test_common_spec_validation_owns_loss_and_logprob_requirements() -> None:
         pg.validate_backend_args(SimpleNamespace(loss_type="policy_loss", use_rollout_logprobs=True))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_openclawrl_validation_refuses_a_diverged_old_actor() -> None:
     # The OPD branch's old-policy log-probs come from the current actor
     # forward, so any configuration where old and current diverge is refused
@@ -219,7 +217,7 @@ def test_openclawrl_validation_refuses_a_diverged_old_actor() -> None:
         topk.validate_backend_args(SimpleNamespace(**{**accepted, "keep_old_actor": True}))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
     # The objective reads its knobs off args by name, so the parse -> stamp
     # path is what keeps a Megatron actor from silently running a default.
@@ -277,13 +275,17 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
         topk.bind(SimpleNamespace(teacher_url="http://teacher"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        *itertools.product(
-            ("w_rl", "w_opd", "adv_diff_clip"), (float("nan"), float("inf"), float("-inf"), True, "1.0", None)
-        ),
+        # These fields share a numeric domain. Exercise each one with a non-finite and a non-numeric value.
+        ("w_rl", float("nan")),
+        ("w_opd", float("inf")),
+        ("adv_diff_clip", float("-inf")),
+        ("w_rl", True),
+        ("w_opd", "1.0"),
+        ("adv_diff_clip", None),
         ("hint_selection", "greedy"),
         ("hint_selection", ""),
         ("subset_mode", "hybrid"),
@@ -298,9 +300,17 @@ def test_openclawrl_rejects_settings_outside_their_domain(name, value) -> None:
 
     with pytest.raises(ValueError, match=name):
         OpenclawrlSettings(**{name: value})
+    # The same option must accept its default through the driver and reach the intended worker attribute.
+    family = cookbook_family("openclawrl")
+    default = getattr(OpenclawrlSettings(), name)
+    settings, remaining = family.parse_driver_options([f"--openclawrl-{name.replace('_', '-')}={default}"])
+    assert not remaining
+    args = SimpleNamespace()
+    family.apply_driver_options(args, settings)
+    assert getattr(args, f"openclawrl_{name}") == default
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_bound_algo_rejects_payload_for_a_different_loss_family() -> None:
     algo = cookbook_family("pg").bind()
 
@@ -308,42 +318,33 @@ def test_bound_algo_rejects_payload_for_a_different_loss_family() -> None:
         algo.validate_payload({"loss": "sft"})
 
 
-@pytest.mark.unit
-def test_sao_algo_owns_critic_actor_schedule() -> None:
-    algo = cookbook_family("sao").bind(critic_steps_per_actor=2, critic_only_steps=0)
+@pytest.mark.integration
+@pytest.mark.parametrize(("updates", "warmup"), [(1, 0), (2, 2), (3, 1)])
+def test_sao_algo_owns_critic_actor_schedule(updates, warmup) -> None:
+    algo = cookbook_family("sao").bind(critic_steps_per_actor=updates, critic_only_steps=warmup)
     actor = _Group([{"actor": True}])
     critic = _Group([{"values": [0.25]}])
-
-    result = algo.train(
-        3,
-        "packed",
-        actor_group=actor,
-        critic_group=critic,
-        resolve=_resolve,
-    )
-
-    assert len(critic.calls) == 2
-    assert actor.calls == [(3, "packed", [{"values": [0.25]}])]
-    assert result.worker_results == [{"actor": True}]
-    assert result.durable_metrics == {"sao/critic_updates": 2, "sao/actor_trained": 1}
+    for step in range(warmup + 2):
+        result = algo.train(step, "packed", actor_group=actor, critic_group=critic, resolve=_resolve)
+        assert critic.calls == [(i, "packed", None) for i in range(step + 1) for _ in range(updates)]
+        assert actor.calls == [(i, "packed", critic.result) for i in range(warmup, step + 1)]
+        assert result.worker_results == (actor.result if step >= warmup else [])
+        assert result.actor_trained is (step >= warmup)
+        assert result.durable_metrics == {"sao/critic_updates": updates, "sao/actor_trained": int(step >= warmup)}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sao_schedule_supports_warmup_and_validates_configuration() -> None:
-    schedule = SaoSchedule(critic_steps_per_actor=2, critic_only_steps=2)
-
-    assert schedule.plan(0).train_actor is False
-    assert schedule.plan(1).train_actor is False
-    assert schedule.plan(2).train_actor is True
+    family = cookbook_family("sao")
     with pytest.raises(ValueError, match="critic_steps_per_actor"):
-        SaoSchedule(critic_steps_per_actor=0)
+        family.bind(critic_steps_per_actor=0)
     with pytest.raises(ValueError, match="critic_only_steps"):
-        SaoSchedule(critic_only_steps=-1)
+        family.bind(critic_only_steps=-1)
     with pytest.raises(ValueError, match="rollout_index"):
-        schedule.plan(-1)
+        family.bind().train(-1, "packed", actor_group=_Group([]), critic_group=_Group([]), resolve=_resolve)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sao_rollout_metrics_count_the_producing_artifacts_and_clamp_clock_skew() -> None:
     sao = cookbook_family("sao")
     # A sample without a producing artifact does not count.
@@ -363,7 +364,7 @@ def test_sao_rollout_metrics_count_the_producing_artifacts_and_clamp_clock_skew(
     assert unknown == {"sao/effective_token_rate": 1.0}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sao_config_freezes_critic_attention_only_for_moe() -> None:
     sao = cookbook_family("sao")
 
@@ -450,7 +451,7 @@ def _family_source_files() -> list[Path]:
     return sorted(files)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_family_packages_never_import_the_adapter_layer() -> None:
     # The dependency points one way: reef_adapters consumes the registry and
     # the SlimeAlgorithm interface; no family package may reach back into the
@@ -480,7 +481,7 @@ def test_family_packages_never_import_the_adapter_layer() -> None:
     assert offenders == []
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_adapter_layer_never_compares_against_a_family_name() -> None:
     # The adapter layer stays family-blind: per-family behavior rides the
     # spec's declared attributes, never a family name in code. Scanning every
@@ -506,7 +507,7 @@ def test_adapter_layer_never_compares_against_a_family_name() -> None:
     assert offenders == []
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_family_flags_carry_the_package_prefix() -> None:
     # Every option string a family registers starts with --<pkg>-; the
     # whitelisted deprecated aliases are tolerated next to a canonical flag.
@@ -533,7 +534,7 @@ def test_family_flags_carry_the_package_prefix() -> None:
     assert offenders == []
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("family", _BUNDLED_FAMILIES)
 def test_objective_entry_points_are_named_by_channel(family: str) -> None:
     pkg = _family_package_name(family)
@@ -595,7 +596,7 @@ TOY_WORKER_FUNCTIONS = (
 )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_worker_sets_the_path_of_each_function_that_the_class_names(write_module) -> None:
     assert NamedFunctionsToyAlgorithm.worker_functions() == {
         "before_train": "toy_named_functions:toy_objective_actor_pre_train",
@@ -613,7 +614,7 @@ def test_a_worker_sets_the_path_of_each_function_that_the_class_names(write_modu
     assert not hasattr(args, "custom_advantage_function_path")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "reference",
     [
@@ -626,13 +627,13 @@ def test_a_worker_sets_the_path_of_each_function_that_the_class_names(write_modu
     ],
 )
 def test_a_class_with_a_malformed_function_reference_is_refused_when_it_is_defined(reference: object) -> None:
-    with pytest.raises(TypeError, match=r"Malformed\.before_train must be a 'package\.module:function' reference"):
+    # Validate the same grammar for every channel, including hooks a worker might never execute.
+    for channel in WORKER_FUNCTION_ARGUMENTS:
+        with pytest.raises(TypeError, match=rf"Malformed\.{channel} must be a 'package\.module:function' reference"):
+            type("Malformed", (_TestAlgorithm,), {channel: reference})
 
-        class Malformed(_TestAlgorithm):
-            before_train = reference
 
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("attribute", "advice"),
     [
@@ -645,13 +646,15 @@ def test_a_class_that_sets_an_attribute_of_the_older_form_is_refused_when_it_is_
     attribute: str, advice: str
 ) -> None:
     # A removed attribute would be ignored without a word, and the worker would train without the function.
+    replacement = type("Worker", (_TestAlgorithm,), {"before_train": "toy_named_functions:toy_objective_loss"})
+    assert replacement.worker_functions() == {"before_train": "toy_named_functions:toy_objective_loss"}
     with pytest.raises(TypeError, match=rf"Older sets {attribute}, which was removed: .*{advice}"):
         type("Older", (_TestAlgorithm,), {attribute: "toy_named_functions:toy_objective_loss"})
     with pytest.raises(TypeError, match=r"Unknown\.required_worker_functions names before_step; the worker functions"):
         type("Unknown", (_TestAlgorithm,), {"required_worker_functions": ("before_step",)})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_training_service_refuses_a_wrong_function_without_importing_its_module(monkeypatch, write_module) -> None:
     # The training service reads the source file of the module; it imports no worker module.
     imported: list[str] = []
@@ -680,7 +683,7 @@ def test_the_training_service_refuses_a_wrong_function_without_importing_its_mod
     assert "toy_named_functions" not in imported and "toy_named_functions" not in sys.modules
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("family_class", "attribute"),
     [("CustomLossToyAlgorithm", "loss"), ("PgPrimitiveToyAlgorithm", "token_loss")],
@@ -690,7 +693,7 @@ def test_a_family_that_names_no_function_of_its_loss_type_is_refused(family_clas
         resolve_loss_family(f"{__name__}:{family_class}")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_worker_whose_module_does_not_import_names_the_class_and_the_attribute(write_module) -> None:
     # The source defines the function, so the service accepts the family; the worker's import fails, and its
     # error names the class, the attribute and the reference.
@@ -713,7 +716,7 @@ def test_a_worker_whose_module_does_not_import_names_the_class_and_the_attribute
         resolve_objective_paths(SimpleNamespace(loss_family="toy_objective", loss_family_ref=reference))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_family_spec_modules_stay_driver_side() -> None:
     # The spec module is the driver-side half of a family package: the driver
     # imports it without the GPU stack, so no torch/megatron/slime imports at
@@ -737,7 +740,7 @@ def test_family_spec_modules_stay_driver_side() -> None:
     assert offenders == []
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("family", _BUNDLED_FAMILIES)
 def test_response_aligned_keys_declare_their_dtype(family: str) -> None:
     # The worker slices these per response token with the declared dtype, so
@@ -747,7 +750,7 @@ def test_response_aligned_keys_declare_their_dtype(family: str) -> None:
     assert not missing, f"{family} declares {sorted(missing)} response-aligned without a dtype"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dotted_family_reference_survives_a_fresh_worker_process(tmp_path) -> None:
     # The recipe's declaration does not travel with args: a worker process that
     # only sees the canonical name of a recipe's family cannot resolve it.

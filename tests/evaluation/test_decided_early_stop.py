@@ -51,7 +51,7 @@ from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("share", [0.0, 0.5, 1.0])
 @pytest.mark.parametrize(("bounds", "threshold"), [((0.0, 1.0), 0.6), ((-2.0, 2.0), -0.6)])
 def test_early_decisions_agree_with_every_possible_completion(bounds, threshold, share):
@@ -71,8 +71,16 @@ def test_early_decisions_agree_with_every_possible_completion(bounds, threshold,
         assert rule.decided_outcome(total, prefix, score_bounds=bounds) == expected, prefix
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_early_decisions_at_floating_point_boundaries() -> None:
+    for total in range(2, 22):
+        for scored in range(1, total):
+            observed = [1.0] * scored + [None] * (total - scored)
+            share = scored / total
+            assert EvaluatedActivation(0.5, share).decided_outcome(total, observed) == "pass"
+            stricter = EvaluatedActivation(0.5, math.nextafter(share, 1.0))
+            assert stricter.decided_outcome(total, observed) == "fail"
+
     # With four zeroes the best possible mean is exactly the threshold.
     assert EvaluatedActivation(0.6).decided_outcome(10, [0.0] * 4) is None
     # Floating-point boundary: 0.14 * 100 in IEEE 754 is 14.000000000000002.
@@ -89,30 +97,36 @@ def test_early_decisions_at_floating_point_boundaries() -> None:
     assert exact_rule.decided_outcome(3, [0.1, 0.8]) is None
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_without_reliable_score_bounds_only_an_unreachable_share_decides() -> None:
     rule = EvaluatedActivation(min_mean_score=0.6, min_scored_share=0.8)
     for bounds in (None, (0.0, 1.0)):
         assert rule.decided_outcome(10, [5.0, None, None, None], score_bounds=bounds) == "fail"
         assert rule.decided_outcome(10, [1.5] * 8, score_bounds=bounds) is None
-    assert rule.decided_outcome(10, [0.0] * 5, score_bounds=None) is None
-    assert rule.decided_outcome(10, [1.0] * 8, score_bounds=None) is None
+    for score in (0.0, 1.0):
+        for failures in range(10):
+            for successes in range(10 - failures):
+                prefix = [score] * successes + [None] * failures
+                expected = "fail" if failures > 2 else None
+                assert rule.decided_outcome(10, prefix, score_bounds=None) == expected
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_early_decisions_reject_invalid_inputs() -> None:
     rule = EvaluatedActivation(min_mean_score=0.6)
     with pytest.raises(ValueError, match="total"):
         rule.decided_outcome(0, [])
-    with pytest.raises(ValueError, match="exceeds total"):
-        rule.decided_outcome(2, [1.0, 1.0, 1.0])
-    with pytest.raises(ValueError, match="score_bounds"):
-        rule.decided_outcome(2, [], score_bounds=(1.0, 0.0))
-    with pytest.raises(ValueError, match="finite"):
-        rule.decided_outcome(2, [math.nan])
+    for total in range(1, 9):
+        with pytest.raises(ValueError, match="exceeds total"):
+            rule.decided_outcome(total, [1.0] * (total + 1))
+        with pytest.raises(ValueError, match="score_bounds"):
+            rule.decided_outcome(total, [], score_bounds=(1.0, 0.0))
+        for invalid in (math.nan, math.inf, -math.inf):
+            with pytest.raises(ValueError, match="finite"):
+                rule.decided_outcome(total, [1.0] * (total - 1) + [invalid])
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("enabled", [False, True])
 def test_stop_when_decided_survives_settings_and_request_json(enabled: bool) -> None:
     settings = ArtifactEvaluationSettings(
@@ -133,12 +147,11 @@ def test_stop_when_decided_survives_settings_and_request_json(enabled: bool) -> 
     if enabled:
         assert payload["stop_when_decided"] is True
     assert ArtifactEvaluationRequest.from_json(payload) == request
-
-
-@pytest.mark.unit
-def test_stop_when_decided_requires_a_boolean() -> None:
-    with pytest.raises(ValueError, match="stop_when_decided"):
-        ArtifactEvaluationSettings(model="m", task_names=("t1",), stop_when_decided="yes")  # type: ignore[arg-type]
+    for invalid in ("yes", 0, 1):
+        with pytest.raises(ValueError, match="stop_when_decided"):
+            ArtifactEvaluationSettings.from_json({**encoded, "stop_when_decided": invalid})
+        with pytest.raises(ValueError, match="stop_when_decided"):
+            ArtifactEvaluationRequest.from_json({**payload, "stop_when_decided": invalid})
 
 
 TASK_NAMES = ("t1", "t2", "t3", "t4")
@@ -231,7 +244,7 @@ def finish_rollouts(queue: WorkQueue, evaluation_id: str, count: int, score: Rol
         queue.finish(EVALUATIONS_QUEUE, claimed.id, "worker-1", RolloutResult(score).to_json())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
     evaluations, queue, store, evaluation_id = make_harness_eval(min_scored_share=0.75)
     # Fail first 2 of 4 rollouts => max scored share is 2/4 = 0.5 < 0.75 regardless of score bounds.
@@ -256,7 +269,7 @@ def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
     assert store.read(evaluation_id).state == "running"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("finished_count", "options"),
     [
@@ -286,7 +299,7 @@ def test_settle_keeps_an_evaluation_running_that_no_scored_share_decides(finishe
     assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 3, 0)).state == "queued"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_resume_bypasses_decided_stop() -> None:
     evaluations, queue, store, evaluation_id = make_harness_eval(min_scored_share=0.75)
     finish_rollouts(queue, evaluation_id, 2, RolloutScore.failed())
@@ -302,7 +315,7 @@ def test_resume_bypasses_decided_stop() -> None:
         assert remaining.state == "queued" and remaining.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> None:
     evaluations, queue, store, evaluation_id = make_harness_eval(
         min_mean_score=0.5, min_scored_share=1.0, queued_count=1, max_concurrent_rollouts=1
@@ -336,7 +349,7 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
     assert queue.read(EVALUATIONS_QUEUE, second_id) is not None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_worker_metadata_rejects_control_decided_stop_keys() -> None:
     _, queue, _, evaluation_id = make_harness_eval(queued_count=1)
     item = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
@@ -348,7 +361,7 @@ def test_worker_metadata_rejects_control_decided_stop_keys() -> None:
         checked_metadata(EVALUATIONS_CONTRACT, item, {DECIDED_STOP_BYPASS_METADATA: "yes"}, allow_control_keys=True)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row(monkeypatch: pytest.MonkeyPatch) -> None:
     evaluations, queue, store, evaluation_id = make_harness_eval(min_scored_share=1.0)
     item_ids = [rollout_item_id(evaluation_id, index, 0) for index in range(4)]
@@ -368,7 +381,7 @@ def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row(monkeypatch: p
     assert store.read(evaluation_id).state == "failed"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_resume_pending_start_appends_valid_newwork_and_sets_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
     def cancelled_before_its_first_work() -> tuple[ArtifactEvaluations, WorkQueue, SQLEvaluationStore, str, str]:
         work = first_rollout_work("eval-decided-1", 0)

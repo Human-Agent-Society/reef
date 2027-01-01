@@ -149,7 +149,7 @@ def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
     return module
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("attempts", "expected_updates"),
     [((), 0), ((True, False), 1), ((True, True), 2), ((False, False), 0), ((None,), None)],
@@ -191,7 +191,7 @@ def test_actor_reports_successful_optimizer_attempts(monkeypatch, attempts, expe
     assert actor.pop_metrics() == {}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("no_save_optim", [False, True])
 # An expert bias that no rollout changes makes no difference.
 @pytest.mark.parametrize("has_expert_bias", [False, True])
@@ -312,7 +312,7 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
     assert self_teacher_weights[4:] == [1.5, 1.5, 2.25]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_full_weight_save_delegates_without_reopening_slimes_timer(monkeypatch: pytest.MonkeyPatch) -> None:
     # Slime times its own save_model. A full-weight save delegates to it, so
     # the adapter must not hold a timer of the same name open across the call:
@@ -337,7 +337,7 @@ def test_full_weight_save_delegates_without_reopening_slimes_timer(monkeypatch: 
     assert _StubTimer.started == ["save_model"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "rank,stateless,save_optim,expected",
     [(0, False, False, True), (0, False, True, True), (1, False, False, False), (0, True, False, False)],
@@ -373,7 +373,7 @@ def test_save_persists_scheduler_samples_before_native_publication(
         actor.save_model(7, force_sync=True)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("role, samples, expected", [("actor", 49, 49), ("actor", 0, 0), ("critic", 49, 0)])
 def test_fresh_export_actor_uses_only_its_explicit_scheduler_progress(monkeypatch, role, samples, expected):
     module = _load_train_actor(monkeypatch)
@@ -394,7 +394,7 @@ def test_fresh_export_actor_uses_only_its_explicit_scheduler_progress(monkeypatc
     assert scheduler.num_steps == expected
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("offload_train", [False, True])
 def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypatch, tmp_path, offload_train):
     module = _load_train_actor(monkeypatch)
@@ -440,7 +440,7 @@ def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypat
     assert events == ([("wake_up",), *saved, ("sleep",)] if offload_train else saved)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_offloaded_worker_checks_its_own_environment_before_it_builds_the_model(monkeypatch) -> None:
     # The variable reaches only the worker, as from the raylet of an external cluster; the service never saw it.
     module = _load_train_actor(monkeypatch)
@@ -461,7 +461,7 @@ def test_an_offloaded_worker_checks_its_own_environment_before_it_builds_the_mod
     assert started == ["critic"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_worker_reports_its_parallel_layout_and_only_its_own_metrics(monkeypatch) -> None:
     module = _load_train_actor(monkeypatch)
     worker = object.__new__(module.ReefMegatronTrainRayActor)
@@ -474,7 +474,7 @@ def test_the_worker_reports_its_parallel_layout_and_only_its_own_metrics(monkeyp
     assert worker.pop_metrics() == {"train/loss": 0.5}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_actor_switches_to_a_jobs_learning_rate_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_train_actor(monkeypatch)
     actor = object.__new__(module.ReefMegatronTrainRayActor)
@@ -489,7 +489,7 @@ def test_an_actor_switches_to_a_jobs_learning_rate_schedule(monkeypatch: pytest.
     assert actor.args.reef_learning_rate_schedule_state is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("tag", ["ref", "distill_teacher", "actor"])
 @pytest.mark.parametrize("enabled", [True, False])
 def test_external_checkpoint_clears_the_adapter_only_for_the_reference(monkeypatch, tag, enabled):
@@ -513,7 +513,7 @@ def test_external_checkpoint_clears_the_adapter_only_for_the_reference(monkeypat
     assert calls == expected
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("enabled", [True, False])
 def test_a_frozen_checkpoint_loads_with_its_own_step_and_without_the_trained_adapters(monkeypatch, enabled):
     module = _load_train_actor(monkeypatch)
@@ -575,7 +575,7 @@ def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: l
     return actor._get_rollout_data("ref")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch) -> None:
     module = _load_train_actor(monkeypatch)
     reduced_groups: list[str] = []
@@ -602,7 +602,7 @@ def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch
     assert reduced_groups == ["dp"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_step_plan_that_drops_converted_samples_trains_with_a_warning(monkeypatch, caplog) -> None:
     # Slime's build_dp_schedule drops the rollouts after the last full step by design, for example when a rollout
     # function returns a rollout count that is not a multiple of the step. The job must not fail for it.
@@ -616,7 +616,7 @@ def test_a_step_plan_that_drops_converted_samples_trains_with_a_warning(monkeypa
     assert loaded[module.DROPPED_SAMPLES_KEY].item() == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
     slime = pytest.importorskip("slime")
     from slime.observability.metric_utils import compute_rollout_step
@@ -667,7 +667,7 @@ def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
     assert logged[0]["rollout/step"] == 7
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_step_plan_that_trains_every_converted_sample_logs_nothing(monkeypatch, caplog) -> None:
     module = _load_train_actor(monkeypatch)
 
@@ -678,7 +678,7 @@ def test_a_step_plan_that_trains_every_converted_sample_logs_nothing(monkeypatch
     assert loaded[module.DROPPED_SAMPLES_KEY].item() == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_compute_log_prob_reuses_precomputed_actor_log_probs_and_clears_after_step(monkeypatch) -> None:
     module = _load_train_actor(monkeypatch)
     base = module.ReefMegatronTrainRayActor.__mro__[1]
@@ -716,7 +716,7 @@ def test_compute_log_prob_reuses_precomputed_actor_log_probs_and_clears_after_st
     assert actor.precomputed_actor_log_probs is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(("with_ref", "with_teacher"), [(True, False), (False, True), (True, True)])
 @pytest.mark.parametrize("offload", [False, True])
 def test_first_worker_hook_sees_the_actor_after_auxiliary_loads(monkeypatch, with_ref, with_teacher, offload):
@@ -770,7 +770,7 @@ def test_first_worker_hook_sees_the_actor_after_auxiliary_loads(monkeypatch, wit
     assert seen == [11]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("role", "rank", "writes_marker"), [("actor", 0, True), ("actor", 1, False), ("critic", 0, False)]
 )
@@ -806,7 +806,7 @@ def test_full_weight_save_writes_completion_marker_only_on_actor_rank_zero(
     assert hf_export_complete(output, 7) is writes_marker
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("offload_train", [False, True])
 def test_export_hf_for_full_weights_uses_slime_saver_and_writes_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offload_train: bool
@@ -843,7 +843,7 @@ def test_export_hf_for_full_weights_uses_slime_saver_and_writes_marker(
     assert _StubTimer.started == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("offload_train", [False, True])
 def test_export_hf_for_lora_exports_adapter_from_actor_backup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offload_train: bool
@@ -883,7 +883,7 @@ def test_export_hf_for_lora_exports_adapter_from_actor_backup(
     assert _StubTimer.started == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "rank,expects_sync,remote_error",
     [(0, False, None), (2, True, None), (1, False, None), (0, False, "OSError: disk")],
@@ -939,7 +939,7 @@ def test_finish_full_hf_export_syncs_node_writer_ranks_before_barrier(
     assert not hf_export_complete(output, 5)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("is_rank_zero", [True, False])
 def test_prepare_full_hf_export_creates_missing_hf_root_durably_on_rank_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_rank_zero: bool
@@ -977,116 +977,59 @@ class StubAttnBackend(Enum):
     auto = 5
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
-    ("backend", "expected", "raises"),
+    ("local_rank", "device", "backend", "fa2", "expected"),
     [
-        ("auto", "unfused", False),
-        ("flash", "flash", True),
-        (StubAttnBackend.auto, StubAttnBackend.unfused, False),
-        (StubAttnBackend.flash, StubAttnBackend.flash, True),
+        # With absent or unusable LOCAL_RANK the current device is SM 8.0.
+        (None, 2, "auto", False, "unfused"),
+        ("invalid", 2, StubAttnBackend.auto, False, StubAttnBackend.unfused),
+        ("-1", 2, "flash", False, None),
+        ("1", 1, StubAttnBackend.flash, False, None),
+        ("1", 1, StubAttnBackend.auto, True, StubAttnBackend.auto),
+        ("0", 0, "flash", False, "flash"),
     ],
 )
-def test_actor_init_resolves_attention_backend_before_super_init(monkeypatch, backend, expected, raises) -> None:
+def test_actor_init_resolves_attention_for_its_rank_before_starting_megatron(
+    monkeypatch, local_rank, device, backend, fa2, expected
+):
     module = _load_train_actor(monkeypatch)
     worker = object.__new__(module.ReefMegatronTrainRayActor)
-    seen_backends: list[str | StubAttnBackend] = []
-    queried_devices: list[int | None] = []
-    base = module.ReefMegatronTrainRayActor.__mro__[1]
-    monkeypatch.setattr(
-        base,
-        "init",
-        lambda self, args, role, **_kwargs: seen_backends.append(args.attention_backend),
-        raising=False,
-    )
-    monkeypatch.delenv("LOCAL_RANK", raising=False)
-    monkeypatch.delenv("NVTE_FLASH_ATTN_V4", raising=False)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_capability",
-        lambda device=None: queried_devices.append(device) or (8, 6),
-    )
-    monkeypatch.setattr(module, "installed_flash_attn_version", lambda: "4.0.0b19")
-    monkeypatch.setattr(module, "installed_flash_attn_4_version", lambda: "4.0.0b19")
-    args = SlimeArguments(offload_train=False, train_env_vars={}, attention_backend=backend)
-
-    if raises:
-        with pytest.raises(RuntimeError, match=r"8\.6"):
-            worker.init(args, "actor")
-        assert seen_backends == []
-        assert args.attention_backend == expected
-    else:
-        worker.init(args, "actor")
-        assert seen_backends == [expected]
-        assert args.attention_backend == expected
-    assert type(args.attention_backend) is type(expected)
-    assert queried_devices == [0]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("local_rank", "expected_device"),
-    [
-        ("1", 1),
-        (None, 2),
-        ("invalid", 2),
-        ("-1", 2),
-    ],
-)
-def test_actor_init_queries_capability_for_local_rank_device(monkeypatch, local_rank, expected_device) -> None:
-    module = _load_train_actor(monkeypatch)
-    worker = object.__new__(module.ReefMegatronTrainRayActor)
-    queried_devices: list[int | None] = []
     capabilities = {0: (9, 0), 1: (8, 6), 2: (8, 0)}
-    base = module.ReefMegatronTrainRayActor.__mro__[1]
-    monkeypatch.setattr(base, "init", lambda self, args, role, **_kwargs: None, raising=False)
+    events = []
+
+    def capability_for(device=None):
+        events.append(("query", device))
+        return capabilities[device]
+
+    def initialize(self, args, role, **_kwargs):
+        events.append(("init", args.attention_backend, os.environ.get("NVTE_FLASH_ATTN_V4")))
+
+    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "init", initialize, raising=False)
     if local_rank is None:
         monkeypatch.delenv("LOCAL_RANK", raising=False)
     else:
         monkeypatch.setenv("LOCAL_RANK", local_rank)
     monkeypatch.delenv("NVTE_FLASH_ATTN_V4", raising=False)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
-
-    def capability_for(device=None):
-        queried_devices.append(device)
-        return capabilities[device]
-
-    monkeypatch.setattr(torch.cuda, "get_device_capability", capability_for)
-    monkeypatch.setattr(module, "installed_flash_attn_version", lambda: "4.0.0b19")
-    monkeypatch.setattr(module, "installed_flash_attn_4_version", lambda: "4.0.0b19")
-    args = SlimeArguments(offload_train=False, train_env_vars={}, attention_backend=StubAttnBackend.auto)
-
-    worker.init(args, "actor")
-
-    assert queried_devices == [expected_device]
-    assert args.attention_backend is StubAttnBackend.unfused
-
-
-@pytest.mark.unit
-def test_actor_init_disables_fa4_when_fa2_is_also_installed_on_sm8x(monkeypatch) -> None:
-    module = _load_train_actor(monkeypatch)
-    worker = object.__new__(module.ReefMegatronTrainRayActor)
-    base = module.ReefMegatronTrainRayActor.__mro__[1]
-    monkeypatch.setattr(base, "init", lambda self, args, role, **_kwargs: None, raising=False)
-    monkeypatch.setenv("LOCAL_RANK", "1")
-    monkeypatch.delenv("NVTE_FLASH_ATTN_V4", raising=False)
     monkeypatch.delenv("NVTE_FLASH_ATTN_V2", raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 6) if device == 1 else (9, 0))
-    monkeypatch.setattr(module, "installed_flash_attn_version", lambda: "2.7.4")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability_for)
+    monkeypatch.setattr(module, "installed_flash_attn_version", lambda: "2.7.4" if fa2 else "4.0.0b19")
     monkeypatch.setattr(module, "installed_flash_attn_4_version", lambda: "4.0.0b19")
-    args = SlimeArguments(offload_train=False, train_env_vars={}, attention_backend=StubAttnBackend.auto)
+    args = SlimeArguments(offload_train=False, train_env_vars={}, attention_backend=backend)
+    if expected is None:
+        with pytest.raises(RuntimeError, match=rf"8\.{capabilities[device][1]}"):
+            worker.init(args, "actor")
+        assert events == [("query", device)]
+        assert args.attention_backend == backend
+    else:
+        worker.init(args, "actor")
+        assert events == [("query", device), ("init", expected, "0" if fa2 else None)]
+        assert args.attention_backend == expected and type(args.attention_backend) is type(backend)
 
-    worker.init(args, "actor")
 
-    assert args.attention_backend is StubAttnBackend.auto
-    assert os.environ.get("NVTE_FLASH_ATTN_V4") == "0"
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_actor_init_installs_response_only_logits_only_for_actor(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_train_actor(monkeypatch)
     seen: list[tuple[object, object]] = []

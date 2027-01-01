@@ -10,9 +10,10 @@ from reef.storage.data.item_kinds import check_artifact_content
 ROW = {"artifact_id": "a1", "component": "weights", "content_id": "c1"}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_item_of_a_scenarios_artifact_names_where_it_came_from_and_where_its_files_are() -> None:
     item = artifact_item("coding", ROW, "model", "s3://bucket/coding/r1/")
+    check_artifact_content(item.content, made_by_scenario=True)
     assert item.item_id == "coding/a1"
     assert item.content == {
         "source_uri": "s3://bucket/coding/r1/",
@@ -27,7 +28,7 @@ def test_the_item_of_a_scenarios_artifact_names_where_it_came_from_and_where_its
     assert artifact_item("coding", ROW, None, None).content["source_uri"] is None
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_artifact_items_content_is_checked() -> None:
     uploaded = {"source_uri": "s3://bucket/u/", "kind": None, "component": None}
     check_artifact_content(uploaded, made_by_scenario=False)

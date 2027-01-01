@@ -57,7 +57,7 @@ async def committed_step(client: TestClient) -> dict:
         await asyncio.sleep(UPDATE_POLL_S)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_status_reports_a_commit_that_published_no_harness(tmp_path) -> None:
     async def run() -> None:
         async with served(channel_dispatcher(tmp_path, ())) as client:
@@ -77,7 +77,7 @@ def test_status_reports_a_commit_that_published_no_harness(tmp_path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_status_reports_a_committed_rejection(tmp_path) -> None:
     async def run() -> None:
         async with served(channel_dispatcher(tmp_path, (TreePatch(changed_rules("no help\n")),))) as client:
@@ -92,7 +92,7 @@ def test_status_reports_a_committed_rejection(tmp_path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_adapters_endpoint_lists_bundled_adapters_with_install_pins(tmp_path) -> None:
     async def run() -> None:
         async with served(channel_dispatcher(tmp_path, ())) as client:
@@ -109,7 +109,7 @@ def test_adapters_endpoint_lists_bundled_adapters_with_install_pins(tmp_path) ->
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_published_step_reaches_the_served_files_and_the_catalog(tmp_path) -> None:
     """One evaluated step: the served files are exactly the evaluated tree rendered for the adapter, the source is
     one query away, and the catalog row repeats the manifest's evaluation. No step translates a line end."""
@@ -149,7 +149,7 @@ def test_a_published_step_reaches_the_served_files_and_the_catalog(tmp_path) -> 
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_version_addressed_pull_returns_the_superseded_tree(tmp_path) -> None:
     async def run() -> None:
         async with served(channel_dispatcher(tmp_path, PATCHES)) as client:
@@ -174,7 +174,7 @@ def test_version_addressed_pull_returns_the_superseded_tree(tmp_path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_artifact_reads_stay_responsive_during_evaluation(tmp_path, monkeypatch) -> None:
     evaluation_started = Event()
     finish_evaluation = Event()
@@ -237,7 +237,7 @@ def test_artifact_reads_stay_responsive_during_evaluation(tmp_path, monkeypatch)
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_scenario_that_starts_from_a_tree_serves_it_before_any_step(tmp_path) -> None:
     """A fresh scenario that starts from a tree answers the manifest at once with the tree rendered for the
     adapter, without a model binding; no step is needed."""
@@ -267,7 +267,7 @@ def descriptor_with(tmp_path: Path, adapter: str, change) -> Path:
     return write_descriptor(tmp_path, data)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("adapter", "field", "value"),
     [
@@ -285,7 +285,7 @@ def test_descriptor_install_fields_constrain_their_charset(tmp_path, adapter: st
         load_descriptor(target)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("path", ["/tmp/state", "../state", "workspace", "workspace/state", "."])
 def test_descriptor_dirs_stay_in_managed_state(tmp_path, path: str) -> None:
     target = descriptor_with(tmp_path, "pi", lambda data: data.__setitem__("dirs", {path: None}))
@@ -293,7 +293,7 @@ def test_descriptor_dirs_stay_in_managed_state(tmp_path, path: str) -> None:
         load_descriptor(target)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("layer", "message"),
     [

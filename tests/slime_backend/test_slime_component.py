@@ -15,6 +15,7 @@ import sys
 import types
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -63,6 +64,7 @@ from reef.train.slime_backend.checkpoints import (
     SlimeStart,
     published_start,
     write_published_start,
+    write_rollout_start,
 )
 from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, ROLLOUT_FILE, continued_rollout_id
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
@@ -85,7 +87,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import SlimeJobRunner, start_slime_runner
-from reef.train.slime_backend.settings import SlimeSettings
+from reef.train.slime_backend.settings import SlimeSettings, settings_from_json, settings_to_json
 
 #: A policy algorithm over the suite's ``pg`` family, named by dotted reference like a cookbook method's.
 REWARD_OBJECTIVE = "tests.slime_backend.test_slime_component:RewardObjective"
@@ -206,7 +208,7 @@ def stacks():
 # -- One job, one rollout, one checkpoint
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_trains_one_rollout_and_saves_it_as_the_start_of_the_next_job(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     assert stack.component.facts.name == "slime"
@@ -246,7 +248,7 @@ def test_a_job_trains_one_rollout_and_saves_it_as_the_start_of_the_next_job(tmp_
     assert [rollout_id for rollout_id, _ in stack.group.train_calls] == [0, 1]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("interval", [1, 2, 4, 7, 20])
 def test_checkpoint_slices_do_not_copy_the_trained_prefix(tmp_path, stacks, monkeypatch, interval) -> None:
     class StepSizes(list):
@@ -289,7 +291,7 @@ def test_checkpoint_slices_do_not_copy_the_trained_prefix(tmp_path, stacks, monk
     assert sizes.copied <= 2 * len(sizes)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpoint(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     job = TrainingJob(
@@ -320,7 +322,7 @@ def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpo
     assert stack.component.loaded_rollout_id == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("failing_stage", "failure", "trained_steps"),
     [
@@ -369,10 +371,11 @@ def test_a_failure_after_a_step_reports_the_steps_that_trained(
         assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": trained_steps}}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("layout", "message"),
     [
+        ({"dp_size": 0}, "positive dp_size"),
         ({"dp_size": 1, "vpp_size": 0}, "positive vpp_size"),
         ({"dp_size": 1, "vpp_size": 2}, "positive microbatch_group_size_per_vp_stage"),
         (
@@ -382,11 +385,17 @@ def test_a_failure_after_a_step_reports_the_steps_that_trained(
     ],
 )
 def test_the_batch_processor_rejects_an_invalid_pipeline_layout(layout, message):
+    args = SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=1, reef_rollout_tensor_dtypes={})
     with pytest.raises(ValueError, match=message):
-        TrainingBatchProcessor(SlimeArguments(), layout)
+        TrainingBatchProcessor(args, layout)
+    # A single row fits after repairing the rank count and collapsing virtual stages.
+    repaired = TrainingBatchProcessor(
+        args, {**layout, "dp_size": 1, "vpp_size": 1, "microbatch_group_size_per_vp_stage": 1}
+    )
+    repaired.check_external_steps({"rollout_ids": [0], "external_step_sizes": [1]}, 0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_fixed_batch_minimum_includes_virtual_pipeline_alignment() -> None:
     processor = TrainingBatchProcessor(
         SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=2, reef_rollout_tensor_dtypes={}),
@@ -400,7 +409,7 @@ def test_the_fixed_batch_minimum_includes_virtual_pipeline_alignment() -> None:
         processor.check_external_steps({"rollout_ids": list(range(9)), "external_step_sizes": [9]}, 0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dynamic_admission_detects_alignment_after_native_packing() -> None:
     pytest.importorskip("slime.utils.dp_schedule")
     processor = TrainingBatchProcessor(
@@ -420,7 +429,7 @@ def test_dynamic_admission_detects_alignment_after_native_packing() -> None:
     processor.check_external_steps(data, 0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("last_reward", [1.0, 2.0])
 def test_admission_checks_the_custom_family_projection_of_each_save_chunk(tmp_path, stacks, last_reward) -> None:
     pytest.importorskip("slime.utils.dp_schedule")
@@ -451,7 +460,7 @@ def test_admission_checks_the_custom_family_projection_of_each_save_chunk(tmp_pa
         assert not status.checkpoints
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("dp_size", "remainder", "step_sizes"), [(8, "partial", []), (1, "partial", [16, 1]), (8, "drop", [16])]
 )
@@ -482,7 +491,7 @@ def test_a_partial_step_must_fit_the_worker_layout(tmp_path, stacks, dp_size, re
         assert not status.checkpoints
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_each_rollout_of_a_job_records_the_schedule_progress_up_to_it(tmp_path, stacks) -> None:
     stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": 1}])
     stack.component.submit(
@@ -501,7 +510,7 @@ def test_each_rollout_of_a_job_records_the_schedule_progress_up_to_it(tmp_path, 
     assert progress == [LearningRateScheduleState(WARMUP, 1), LearningRateScheduleState(WARMUP, 2)]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("saved", [False, True])
 def test_a_finite_reward_mean_survives_an_interrupted_sft_save(tmp_path, stacks, saved) -> None:
     jobs = tmp_path / "reef-jobs" / "job-0"
@@ -525,7 +534,7 @@ def test_a_finite_reward_mean_survives_an_interrupted_sft_save(tmp_path, stacks,
     assert read_json(stack.storage._record_path(0))["reward"] == 1e308
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_restarted_job_continues_after_its_last_saved_rollout(tmp_path, stacks) -> None:
     jobs = tmp_path / "reef-jobs" / "job-0"
     job_parameters = {**parameters("sft"), "save_interval": 1}
@@ -570,7 +579,7 @@ def test_a_restarted_job_continues_after_its_last_saved_rollout(tmp_path, stacks
     assert SlimeStart.read(Path(status.checkpoints[1].path)) == SlimeStart(1, "sft", {"steps": 1}, None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_packed_job_trains_global_batch_size_packs_per_step(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     scheduling = {"packing_length": 2 * len(trajectories(batch_for(0))[0].training["tokens"])}
@@ -590,7 +599,7 @@ def test_a_packed_job_trains_global_batch_size_packs_per_step(tmp_path, stacks) 
     assert stack.processor.calls[0]["external_step_sizes"] == [2]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_starts_only_from_the_weights_the_workers_hold(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     with pytest.raises(ValueError, match="is not a snapshot that a Slime component published"):
@@ -632,7 +641,7 @@ def test_a_job_starts_only_from_the_weights_the_workers_hold(tmp_path, stacks) -
     assert len(stack.group.train_calls) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_published_snapshot_starts_a_job_at_the_rollout_it_came_from(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     status = stack.run("sft", step=0)
@@ -661,7 +670,7 @@ def test_a_published_snapshot_starts_a_job_at_the_rollout_it_came_from(tmp_path,
         stack.component.import_start(artifact)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_that_continues_an_earlier_rollout_saves_after_the_latest_one(tmp_path, stacks) -> None:
     # The workers loaded rollout 2 (they report start rollout 3), but the save root already saved rollout 6.
     (tmp_path / "megatron").mkdir()
@@ -676,7 +685,7 @@ def test_a_job_that_continues_an_earlier_rollout_saves_after_the_latest_one(tmp_
     assert status.checkpoints[0].path == str(tmp_path / "reef-starts" / "rollout_7")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_jobs_driver_continues_its_start_then_its_own_rollouts(tmp_path) -> None:
     megatron = tmp_path / "megatron"
     megatron.mkdir()
@@ -701,7 +710,7 @@ def test_a_jobs_driver_continues_its_start_then_its_own_rollouts(tmp_path) -> No
     assert continued_rollout_id(job, directory, megatron) == 9
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_restarted_workers_continue_from_the_checkpoint_they_loaded_and_refuse_the_startup_weights(
     tmp_path, stacks
 ) -> None:
@@ -724,7 +733,7 @@ def test_restarted_workers_continue_from_the_checkpoint_they_loaded_and_refuse_t
     assert stack.component.loaded_rollout_id == 3
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("start_rollout_id", "no_load_optim", "reported"),
     # Slime sets --no-load-optim also for the startup weights, which have no optimizer state to lose.
@@ -743,7 +752,7 @@ def test_the_first_job_after_a_load_without_the_optimizer_state_reports_that_ada
     assert second.state == "finished" and "optimizer_restarted" not in second.metrics
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("override", ["no_load_optim", "finetune"])
 def test_an_actors_override_that_restarts_adam_is_reported(tmp_path, stacks, override) -> None:
     install_slime_parser_stubs()
@@ -762,7 +771,7 @@ def test_an_actors_override_that_restarts_adam_is_reported(tmp_path, stacks, ove
     assert status.state == "finished" and status.metrics["optimizer_restarted"] == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("error", [RuntimeError("a worker died"), TimeoutError("a worker did not answer")])
 def test_the_next_job_on_the_same_workers_needs_all_of_them_and_a_new_run_of_the_algorithm(
     tmp_path, stacks, error
@@ -785,7 +794,7 @@ def test_the_next_job_on_the_same_workers_needs_all_of_them_and_a_new_run_of_the
         group.check_health = lambda: None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", [None, "bind", "close"])
 def test_the_algorithm_of_each_job_is_closed_once(tmp_path, stacks, monkeypatch, failure) -> None:
     bound: list[SftAlgorithm] = []
@@ -821,7 +830,7 @@ def test_the_algorithm_of_each_job_is_closed_once(tmp_path, stacks, monkeypatch,
     assert [algorithm.closes for algorithm in bound] == ([1] if failure == "bind" else [1, 1])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_algorithm_that_all_jobs_share_stays_open_until_the_runner_closes(tmp_path, stacks, monkeypatch) -> None:
     closed: list[SlimeAlgorithm] = []
 
@@ -840,7 +849,7 @@ def test_an_algorithm_that_all_jobs_share_stays_open_until_the_runner_closes(tmp
     assert closed == [shared]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_next_job_replaces_the_client_of_the_teacher_engine(tmp_path, stacks) -> None:
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3", "vocab_size": 8}))
     stack = stacks(tmp_path, loss_family="opd")
@@ -857,7 +866,7 @@ def test_the_next_job_replaces_the_client_of_the_teacher_engine(tmp_path, stacks
     assert clients[1].is_closed
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_queued_job_whose_start_the_workers_left_fails_when_it_runs(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     # Both jobs named the startup weights when they were submitted; the first one moved the workers on.
@@ -875,7 +884,7 @@ def test_a_queued_job_whose_start_the_workers_left_fails_when_it_runs(tmp_path, 
     assert len(stack.group.train_calls) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_default_start_is_a_base_root_and_the_base_start_names_the_startup_weights(tmp_path, stacks) -> None:
     model = tmp_path / "model"
     model.mkdir()
@@ -906,7 +915,7 @@ def test_the_default_start_is_a_base_root_and_the_base_start_names_the_startup_w
     assert finished(stack.component, "job-0").state == "finished"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_trainer_starts_from_the_startup_weights_only_for_a_root_of_the_configured_inputs(tmp_path, stacks) -> None:
     """Slime's workers load ``hf_checkpoint`` and cannot load a snapshot, so a driver's workers train a scenario only
     when its root came from the default start of their inputs and model; the refusal names both."""
@@ -926,7 +935,7 @@ def test_a_trainer_starts_from_the_startup_weights_only_for_a_root_of_the_config
         stack.component.root_start(item)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_of_another_objective_starts_with_an_empty_objective_state(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     stack.run("sft", step=0)
@@ -938,7 +947,7 @@ def test_a_job_of_another_objective_starts_with_an_empty_objective_state(tmp_pat
     assert (state.objective, state.algorithm_state) == (CRITIC_WARMUP_OBJECTIVE, {"steps": 1})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("job_parameters", "message"),
     [
@@ -972,7 +981,7 @@ def test_a_job_slime_cannot_run_is_refused_and_records_nothing(tmp_path, stacks,
     assert stack.group.train_calls == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_lora_artifact_holds_the_adapter_where_serving_loads_it(tmp_path, stacks) -> None:
     stack = stacks(tmp_path, lora=True)
 
@@ -988,7 +997,7 @@ def test_a_lora_artifact_holds_the_adapter_where_serving_loads_it(tmp_path, stac
     assert published_start(artifact_dir) == checkpoint.path
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_artifact_format_names_full_weights_or_the_lora_adapter_in_the_engines_module_names(
     tmp_path, stacks
 ) -> None:
@@ -1009,7 +1018,7 @@ def test_the_artifact_format_names_full_weights_or_the_lora_adapter_in_the_engin
     assert attention.component.facts.artifact_format == ArtifactFormat("adapter", 4, ("q_proj", "k_proj", "v_proj"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_symlinked_checkpoint_fails_the_job(tmp_path, stacks, monkeypatch) -> None:
     stack = stacks(tmp_path)
     target = tmp_path / "checkpoint-target"
@@ -1027,7 +1036,7 @@ def test_a_symlinked_checkpoint_fails_the_job(tmp_path, stacks, monkeypatch) -> 
     assert status.checkpoints == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failing", [None, "save", "record"])
 def test_an_opsd_job_trains_a_rollout_only_after_the_last_one_is_saved_and_recorded(
     tmp_path, stacks, monkeypatch, failing
@@ -1076,7 +1085,7 @@ def test_an_opsd_job_trains_a_rollout_only_after_the_last_one_is_saved_and_recor
         assert step_sizes == [[1, 1]] and status.checkpoints == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_opsd_has_no_job_whose_rollouts_can_stay_unsaved(tmp_path, stacks) -> None:
     # Only Slime's own loop trains a rollout after one without a checkpoint. It runs dataset jobs and task jobs.
     stack = stacks(tmp_path, loss_family="opsd", rollout_group=SimpleNamespace(close=lambda: None))
@@ -1097,7 +1106,7 @@ def test_opsd_has_no_job_whose_rollouts_can_stay_unsaved(tmp_path, stacks) -> No
             stack.component.check_job(job)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "progress",
     ["before_save", "after_save", "after_start", "recorded", "foreign_owner", "wrong_rollout", "unsafe_start"],
@@ -1188,7 +1197,7 @@ def test_a_restarted_component_resumes_its_unfinished_job_without_training_a_sav
     assert SlimeStart.read(Path(checkpoint.path)).schedule_state == LearningRateScheduleState(WARMUP, expected_steps)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_skipped_job_saves_no_checkpoint_and_the_next_job_continues_the_start(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     for step, data_id in ((0, "plain"), (1, "count-1")):
@@ -1205,7 +1214,7 @@ def test_a_skipped_job_saves_no_checkpoint_and_the_next_job_continues_the_start(
 # -- Loss families and learning-rate schedules
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_workers_of_a_runner_train_only_their_own_loss_family(tmp_path, stacks) -> None:
     supervised = stacks(tmp_path)
     trained = supervised.run("sft", step=0)
@@ -1225,7 +1234,7 @@ def test_the_workers_of_a_runner_train_only_their_own_loss_family(tmp_path, stac
     assert [supervised.worker_switch(0), policy.worker_switch(0)] == [None, None]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_jobs_objective_resolves_by_its_reference_and_accepts_the_jobs_schedule(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     pg = SLIME_ALGORITHMS["pg"]
@@ -1240,7 +1249,7 @@ def test_a_jobs_objective_resolves_by_its_reference_and_accepts_the_jobs_schedul
         stack.component.job_parameters({"objective": "nothing"})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("first_updates", [0, 1, 2])
 def test_a_schedule_advances_by_optimizer_steps_and_continues_after_a_restart(tmp_path, stacks, first_updates) -> None:
     stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": first_updates}])
@@ -1277,7 +1286,7 @@ def test_a_schedule_advances_by_optimizer_steps_and_continues_after_a_restart(tm
     assert restarted.worker_switch(1)["learning_rate_schedule_state"]["completed_steps"] == first_updates + 4
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("rank_counts", "accepted"), [((1, 1), True), ((2, 1), False), ((1, None), False), ((1,), False)]
 )
@@ -1297,7 +1306,7 @@ def test_schedule_progress_requires_one_matching_update_count_per_actor_rank(tmp
         assert stack.group.saved == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_schedule_with_decoupled_lr_fails_the_job_before_training(tmp_path, stacks) -> None:
     stack = stacks(tmp_path, decoupled_lr=1e-5)
     status = stack.run("sft", step=0, schedule=WARMUP)
@@ -1306,7 +1315,7 @@ def test_a_schedule_with_decoupled_lr_fails_the_job_before_training(tmp_path, st
     assert status.checkpoints == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_critic_only_step_leaves_the_actor_schedule_where_it_was(tmp_path, stacks) -> None:
     stack = stacks(tmp_path, loss_family=CRITIC_WARMUP_OBJECTIVE)
     first = stack.run(CRITIC_WARMUP_OBJECTIVE, step=0, schedule=WARMUP)
@@ -1317,7 +1326,7 @@ def test_a_critic_only_step_leaves_the_actor_schedule_where_it_was(tmp_path, sta
     assert stack.worker_switch(1) == stack.worker_switch(0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_jobs_family_brings_its_loss_type_and_options_onto_a_copy_of_the_deployments_arguments(tmp_path) -> None:
     # Slime's parse of the deployment's options, which name no loss family.
     deployment = worker_args(
@@ -1357,7 +1366,7 @@ def test_a_jobs_family_brings_its_loss_type_and_options_onto_a_copy_of_the_deplo
 # -- Worker results, metrics and the rows' versions
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_worker_results_wait_for_the_configured_timeout_and_metrics_come_from_every_rank(
     tmp_path, stacks, monkeypatch
 ) -> None:
@@ -1387,7 +1396,7 @@ def test_worker_results_wait_for_the_configured_timeout_and_metrics_come_from_ev
     assert metrics["perf/step_time"] == 1.5
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_workers_receive_each_rows_producing_artifact(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     unknown = policy_trajectory("unknown", (10, 20, 21, 22), (1, 1, 1), (-0.1, -0.2, -0.3), 1.0)
@@ -1398,7 +1407,7 @@ def test_the_workers_receive_each_rows_producing_artifact(tmp_path, stacks) -> N
     assert data["producing_artifact_ids"] == ["artifact-0", "artifact-1", None]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_recorded_trajectory_renders_with_the_models_chat_template(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     stack.component.template = CharTemplate()
@@ -1412,7 +1421,7 @@ def test_a_recorded_trajectory_renders_with_the_models_chat_template(tmp_path, s
     assert data["tokens"][1] == [2, 213, 9, 197, 198] and data["loss_masks"][1] == [1, 1]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sft_fails_when_every_trajectory_exceeds_its_render_limit(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     stack.component.template = CharTemplate()
@@ -1428,7 +1437,7 @@ def test_sft_fails_when_every_trajectory_exceeds_its_render_limit(tmp_path, stac
     assert not status.checkpoints and not stack.group.train_calls
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sft_trains_a_demonstration_that_records_no_reward(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     stack.component.template = CharTemplate()
@@ -1447,7 +1456,7 @@ def test_sft_trains_a_demonstration_that_records_no_reward(tmp_path, stacks) -> 
 # -- Checkpoint storage
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_checkpoint_storage_records_each_rollout_and_refuses_a_job_it_cannot_hold(tmp_path, stacks) -> None:
     root = tmp_path / "checkpoints"
     megatron_root = root / "megatron"
@@ -1483,7 +1492,7 @@ def test_checkpoint_storage_records_each_rollout_and_refuses_a_job_it_cannot_hol
 # -- Closing
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_critic_group_needs_the_storages_critic_root(tmp_path) -> None:
     for critic, critic_root in ((FakeTrainGroup(None), None), (None, tmp_path / "megatron-critic")):
         with pytest.raises(ValueError, match="critic root: give both or neither"):
@@ -1498,7 +1507,7 @@ def test_a_critic_group_needs_the_storages_critic_root(tmp_path) -> None:
             )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_closing_releases_the_critic_then_the_actor_then_the_resources(tmp_path) -> None:
     events: list[str] = []
 
@@ -1671,7 +1680,7 @@ def settings(*arguments: str, **changes: Any) -> SlimeSettings:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -1682,12 +1691,20 @@ def settings(*arguments: str, **changes: Any) -> SlimeSettings:
     ],
 )
 def test_slime_settings_refuse_values_the_component_cannot_start_from(overrides, message) -> None:
+    record = json.loads(json.dumps(settings_to_json(settings())))
+    assert settings_from_json(record) == settings()
     with pytest.raises(ValueError, match=message):
-        SlimeSettings(**{**vars(settings()), **overrides})
+        settings_from_json({**record, **overrides})
 
 
-@pytest.mark.unit
-def test_a_slime_start_checks_its_values() -> None:
+@pytest.mark.integration
+def test_a_slime_start_checks_its_values(tmp_path) -> None:
+    start = SlimeStart(0, "sft", {"steps": 1}, None)
+    start.write(tmp_path)
+    restored = SlimeStart.read(tmp_path)
+    assert restored == start
+    assert restored.state_for("sft") == {"steps": 1}
+    assert restored.state_for("sao") == {}
     for rollout_id in (-1, True):
         with pytest.raises(ValueError, match="rollout_id must be a non-negative int"):
             SlimeStart(rollout_id, None, {}, None)
@@ -1703,7 +1720,7 @@ def test_a_slime_start_checks_its_values() -> None:
         SlimeStart(0, None, {}, {"completed_steps": 1})  # type: ignore[arg-type]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("values", "error", "message"),
     [
@@ -1714,7 +1731,7 @@ def test_a_slime_start_checks_its_values() -> None:
         ({"objective": None, "algorithm_state": {"steps": 1}}, ValueError, "objective of a non-empty state"),
     ],
 )
-def test_a_slime_rollout_checks_its_values(values, error, message) -> None:
+def test_a_slime_rollout_checks_its_values(tmp_path, values, error, message) -> None:
     rollout = {
         "rollout_id": 0,
         "step": 1,
@@ -1723,19 +1740,18 @@ def test_a_slime_rollout_checks_its_values(values, error, message) -> None:
         "objective": "sft",
         "algorithm_state": {"steps": 1},
     }
-    SlimeRound(**rollout)
+    model = tmp_path / "hf"
+    model.mkdir()
+    starts = tmp_path / "starts"
     with pytest.raises(error, match=message):
-        SlimeRound(**{**rollout, **values})
+        write_rollout_start(starts, model, SlimeRound(**{**rollout, **values}), None, lora=False)
+    assert not starts.exists() and not (model / PUBLISHED_START).exists()
+    start, artifact = write_rollout_start(starts, model, SlimeRound(**rollout), None, lora=False)
+    assert published_start(artifact) == str(start)
+    assert SlimeStart.read(start) == SlimeStart(0, "sft", {"steps": 1}, None)
 
 
-@pytest.mark.unit
-def test_the_batch_processor_refuses_a_layout_without_data_parallel_ranks() -> None:
-    args = SlimeArguments(custom_rollout_data_keys=("a",), reef_rollout_tensor_dtypes={"a": "int"})
-    with pytest.raises(ValueError, match="positive dp_size"):
-        TrainingBatchProcessor(args, {"dp_size": 0})
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_step_counts_find_a_later_step_without_a_token_with_loss() -> None:
     # Two steps of one micro-batch on this rank: samples 0 and 1 train, and step 1's sample 2 was removed.
     counts = rank_step_counts([3, 0, 0], [[0, 1], [2]], [1, 1])
@@ -1745,7 +1761,7 @@ def test_the_step_counts_find_a_later_step_without_a_token_with_loss() -> None:
         check_step_counts(counts, [2, 1])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_component_starts_its_workers_on_the_training_gpus_without_rollout_engines(tmp_path, build_calls) -> None:
     component = start_slime_runner(settings(), *first_job(tmp_path))
     try:
@@ -1773,7 +1789,7 @@ def test_the_component_starts_its_workers_on_the_training_gpus_without_rollout_e
     assert build_calls["events"] == ["start", "close"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
     tmp_path, build_calls, monkeypatch
 ) -> None:
@@ -1830,7 +1846,7 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
     assert "workers failed to start" in str(raised.value.__context__) and events[-1] == "close"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(tmp_path, monkeypatch) -> None:
     running: set[str] = set()
     disposed: list[str] = []
@@ -1850,7 +1866,7 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
     assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:/roots/code/megatron", "lease": other}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("recorded", ["rollout:own", "rollout:other"])
 def test_a_new_session_waits_for_the_processes_of_a_recorded_one_whose_owner_ended(
     tmp_path, monkeypatch, recorded
@@ -1878,7 +1894,7 @@ def test_a_new_session_waits_for_the_processes_of_a_recorded_one_whose_owner_end
     assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:own", "lease": lease}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_without_the_serving_session_places_itself_and_starts_no_engines(
     tmp_path, build_calls, monkeypatch
 ) -> None:
@@ -1892,7 +1908,7 @@ def test_a_job_without_the_serving_session_places_itself_and_starts_no_engines(
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_worker_start_closes_the_resources(tmp_path, build_calls) -> None:
     build_calls["group_error"] = True
     with pytest.raises(RuntimeError, match="workers failed to start"):
@@ -1900,7 +1916,7 @@ def test_a_failed_worker_start_closes_the_resources(tmp_path, build_calls) -> No
     assert build_calls["events"] == ["start", "close"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 # SIGTERM raises SystemExit in the driver.
 @pytest.mark.parametrize("error", [RuntimeError("a node does not answer"), SystemExit(15)])
 def test_a_failed_worker_start_reports_that_its_release_failed(tmp_path, build_calls, monkeypatch, error):
@@ -1923,7 +1939,7 @@ def test_a_failed_worker_start_reports_that_its_release_failed(tmp_path, build_c
     assert not workers.is_released
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("release_error", [None, RuntimeError("the workers did not end")])
 @pytest.mark.parametrize("error", [RuntimeError("the client did not close"), SystemExit(15)])
 def test_the_report_of_a_release_does_not_depend_on_the_algorithms_close(
@@ -1952,7 +1968,7 @@ def test_the_report_of_a_release_does_not_depend_on_the_algorithms_close(
     assert ("the client did not close" in caplog.text) is not is_interrupted
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("interrupted", ["reservation of the GPUs", "start of the workers", "return of the runner"])
 def test_the_workers_release_what_an_interrupted_start_took(tmp_path, build_calls, monkeypatch, interrupted):
     target, name = {
@@ -1978,7 +1994,7 @@ def test_the_workers_release_what_an_interrupted_start_took(tmp_path, build_call
     assert workers.is_released and build_calls["events"] == ["start", "close"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("start", ["serve", "job"])
 @pytest.mark.parametrize(
     ("environ", "train_env_vars", "refused"),
@@ -2011,7 +2027,7 @@ def test_an_offloaded_trainer_with_expandable_segments_is_refused_before_ray_sta
     assert build_calls["events"] == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("offload_train", "cpu_copy", "train_env_vars"),
     [
@@ -2035,14 +2051,14 @@ def test_a_start_keeps_expandable_segments_that_cannot_zero_the_weights(
     assert build_calls["events"] == ["start", "close"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_whose_objective_names_no_algorithm_is_refused_before_slime_parses(tmp_path, build_calls) -> None:
     with pytest.raises(ValueError, match="unknown Slime objective 'nothing'"):
         start_slime_runner(settings(), *first_job(tmp_path, objective="nothing"))
     assert "arguments" not in build_calls
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_consecutive_jobs_of_two_loss_families_each_start_workers_of_their_own_family(tmp_path, build_calls) -> None:
     supervised = start_slime_runner(settings(), *first_job(tmp_path))
     supervised.close()
@@ -2067,7 +2083,7 @@ def test_consecutive_jobs_of_two_loss_families_each_start_workers_of_their_own_f
     assert build_calls["args"].loss_family is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_driver_gives_the_algorithms_options_the_prefix_of_the_jobs_family(tmp_path, build_calls) -> None:
     for name, value in vars(sao_backend_args(loss_type="policy_loss")).items():
         setattr(build_calls["args"], name, value)
@@ -2085,7 +2101,7 @@ def test_a_driver_gives_the_algorithms_options_the_prefix_of_the_jobs_family(tmp
     assert build_calls["arguments"] == ["--seq-length=4096"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_driver_parses_the_jobs_options_after_the_deployments_arguments(tmp_path, build_calls) -> None:
     job, directory = first_job(tmp_path, objective=REWARD_OBJECTIVE)
     job = replace(job, parameters={**job.parameters, "options": {"global-batch-size": 8, "lr": "1e-05"}})
@@ -2096,7 +2112,7 @@ def test_a_driver_parses_the_jobs_options_after_the_deployments_arguments(tmp_pa
         start_slime_runner(settings("--lr=1e-06"), job, directory)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_family(monkeypatch, build_calls) -> None:
     received: list[tuple[str, list[str]]] = []
 
@@ -2139,7 +2155,7 @@ def checked_component(tmp_path: Path, deployment: SlimeSettings) -> slime_compon
     return slime_component.SlimeTrainingComponent(replace(deployment, arguments=(*deployment.arguments, model)))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_whose_family_needs_the_critic_is_refused_when_the_deployment_starts_none(tmp_path, build_calls) -> None:
     for name, value in vars(sao_backend_args(loss_type="policy_loss")).items():
         setattr(build_calls["args"], name, value)
@@ -2168,7 +2184,7 @@ def test_a_job_whose_family_needs_the_critic_is_refused_when_the_deployment_star
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_component_checks_each_job_with_the_jobs_own_options(tmp_path, build_calls) -> None:
     component = checked_component(tmp_path, settings())
     try:
@@ -2198,7 +2214,7 @@ def test_the_component_checks_each_job_with_the_jobs_own_options(tmp_path, build
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_check_of_a_deployment_without_a_model_names_a_stand_in_reference_model(tmp_path, build_calls) -> None:
     """Slime refuses a KL term whose reference model is no directory; each job's driver names the scenario's model."""
     build_calls["args"].hf_checkpoint = None
@@ -2235,7 +2251,7 @@ def test_the_check_of_a_deployment_without_a_model_names_a_stand_in_reference_mo
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_whose_family_flag_both_sections_set_is_refused(tmp_path, build_calls) -> None:
     for name, value in vars(sao_backend_args(loss_type="policy_loss")).items():
         setattr(build_calls["args"], name, value)
@@ -2260,7 +2276,7 @@ def test_a_job_whose_family_flag_both_sections_set_is_refused(tmp_path, build_ca
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_deployment_without_a_model_checks_the_teacher_tokenizer_against_each_job_s_model(
     monkeypatch, tmp_path, build_calls
 ) -> None:
@@ -2312,42 +2328,35 @@ def test_a_deployment_without_a_model_checks_the_teacher_tokenizer_against_each_
         component.close()
 
 
-@pytest.mark.unit
-def test_the_workers_runtime_env_carries_the_cuda_defaults_and_this_processs_pythonpath() -> None:
+@pytest.mark.property
+def test_workers_only_inherit_the_allowed_environment_and_projection_is_idempotent() -> None:
     defaults = {"CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0"}
-    assert startup.job_runtime_env({}) == {"env_vars": defaults}
-    assert startup.job_runtime_env({"PYTHONPATH": "   ", "OTHER": "x"}) == {"env_vars": defaults}
-    # The operator's own values win over the defaults.
     overridden = {"CUDA_DEVICE_MAX_CONNECTIONS": "8", "NCCL_NVLS_ENABLE": "1"}
-    assert startup.job_runtime_env(overridden) == {"env_vars": overridden}
-    # Cookbook loss families resolve inside the workers, which need the service's PYTHONPATH.
-    assert startup.job_runtime_env({"PYTHONPATH": "/repo:/opt/sglang/python"}) == {
-        "env_vars": {**defaults, "PYTHONPATH": "/repo:/opt/sglang/python"}
-    }
-    # A task job's Harbor rollouts run in Slime's rollout manager, an actor that does not inherit this process's values.
-    assert startup.job_runtime_env({"MODAL_TOKEN_ID": "id", "MODAL_TOKEN_SECRET": "secret", "E2B_API_KEY": ""}) == {
-        "env_vars": {**defaults, "MODAL_TOKEN_ID": "id", "MODAL_TOKEN_SECRET": "secret"}
-    }
-
-
-@pytest.mark.unit
-def test_the_workers_runtime_env_carries_the_e2b_services_endpoints_as_this_process_sets_them() -> None:
-    defaults = {"CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0"}
-    # Without its endpoints, a rollout would send a self-hosted service's key to E2B's own API.
-    e2b_settings = {
-        "E2B_API_KEY": "agentenv-key",
+    credentials = {"MODAL_TOKEN_ID": "id", "MODAL_TOKEN_SECRET": "secret", "E2B_API_KEY": "agentenv-key"}
+    endpoints = {
         "E2B_API_URL": "https://api.agentenv.example",
         "E2B_SANDBOX_URL": "https://sandbox.agentenv.example",
         "E2B_DOMAIN": "agentenv.example",
-        # The deployment's file of the job's prepared task images; the rollout manager reads the same file.
         "REEF_TASK_IMAGES": "/run/task-images/images.json",
     }
-    assert startup.job_runtime_env({**e2b_settings, "OTHER": "x"}) == {"env_vars": {**defaults, **e2b_settings}}
-    # An endpoint that is set but empty stays empty, so a worker cannot keep another value of its own.
-    assert startup.job_runtime_env({"E2B_API_URL": ""}) == {"env_vars": {**defaults, "E2B_API_URL": ""}}
+    assert startup.job_runtime_env({}) == {"env_vars": defaults}
+    # Empty credentials disappear, while an explicitly empty endpoint must override a worker's old one.
+    for name, value in {**endpoints, **credentials, "PYTHONPATH": "/repo:/opt/sglang/python"}.items():
+        for replacement, gpu in product(("", value), ({}, overridden)):
+            source = {name: replacement, "OTHER": "x", **gpu}
+            expected = {**defaults, **gpu}
+            if replacement or name in endpoints:
+                expected[name] = replacement
+            runtime = startup.job_runtime_env(source)
+            assert runtime == {"env_vars": expected}
+            assert startup.job_runtime_env(runtime["env_vars"]) == runtime
+    # Self-hosted API credentials must travel together with their routing settings.
+    assert startup.job_runtime_env({**credentials, **endpoints, "PYTHONPATH": "  "}) == {
+        "env_vars": {**defaults, **credentials, **endpoints}
+    }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_retention_options_are_parsed_with_units() -> None:
     retention, remaining = retention_options(["--reef-checkpoint-min-free-space=10GB", "--loss-type", "sft_loss"])
     assert retention == RetentionSettings(min_free_space_bytes=10 * 1000**3)
@@ -2357,16 +2366,19 @@ def test_retention_options_are_parsed_with_units() -> None:
             retention_options([f"--reef-checkpoint-max-storage={size}"])
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_slime_rejects_its_legacy_raw_wandb_flags() -> None:
-    startup.validate_tracking_args(SimpleNamespace(use_wandb=False, wandb_key=None))
-    with pytest.raises(RuntimeError, match=r"observability\.wandb"):
-        startup.validate_tracking_args(SimpleNamespace(use_wandb=True, wandb_key=None))
-    with pytest.raises(RuntimeError, match="WANDB_API_KEY"):
-        startup.validate_tracking_args(SimpleNamespace(use_wandb=False, wandb_key="secret"))
+    for enabled, key in product((False, True), (None, "", "secret")):
+        args = SimpleNamespace(use_wandb=enabled, wandb_key=key)
+        if not (key or enabled):
+            startup.validate_tracking_args(args)
+            continue
+        with pytest.raises(RuntimeError, match="WANDB_API_KEY" if key else r"observability\.wandb") as error:
+            startup.validate_tracking_args(args)
+        assert "secret" not in str(error.value)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> None:
     dotted = SimpleNamespace(loss_family="toy")
     startup.stamp_loss_family_reference(dotted, "toy_pkg.family:ToyAlgorithm")
@@ -2375,6 +2387,7 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
     builtin = SimpleNamespace(loss_family="sft")
     startup.stamp_loss_family_reference(builtin, "sft")
     assert builtin.loss_family_ref == "reef.train.slime_backend.objectives.sft:SftAlgorithm"
+    assert resolve_loss_family(builtin.loss_family_ref) is resolve_loss_family(builtin.loss_family)
 
     # Another name gets no reference: the driver stamps the reference of the job's algorithm class.
     unreferenced = SimpleNamespace(loss_family="toy")
@@ -2382,7 +2395,7 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
     assert vars(unreferenced) == {"loss_family": "toy"}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_bridge_keeps_the_actor_when_slime_recognizes_its_hf_weights(tmp_path: Path) -> None:
     actor = tmp_path / "actor"
     actor.mkdir()
@@ -2395,7 +2408,7 @@ def test_bridge_keeps_the_actor_when_slime_recognizes_its_hf_weights(tmp_path: P
     assert (args.load, args.ref_load, args.start_rollout_id) == (str(actor), reference, 0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("mode", ["bridge", "raw"])
 def test_reject_a_reference_substituted_for_an_explicit_actor_before_workers_start(tmp_path, build_calls, mode):
     job, directory = first_job(tmp_path)
@@ -2413,7 +2426,7 @@ def test_reject_a_reference_substituted_for_an_explicit_actor_before_workers_sta
     assert "start" not in build_calls["events"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("resumable", "ref_load", "expected_load", "expected_rollout_id"),
     [
@@ -2476,7 +2489,7 @@ def saved_rollout(
         write_json(checkpoint_record_path(tmp_path, rollout_id), {**stored, "reward": None, **record})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("record", "load_optimizer_state", "is_loaded"),
     [
@@ -2503,7 +2516,7 @@ def test_a_job_loads_the_checkpoint_it_continues_and_its_optimizer_state_as_it_c
     assert [entry.levelno for entry in caplog.records] == ([] if is_loaded else [logging.WARNING])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("record", "message"),
     [
@@ -2519,14 +2532,14 @@ def test_a_job_that_asks_for_a_missing_optimizer_state_is_refused(
         startup.check_start_checkpoint(start_args(tmp_path), 4, True)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_job_cannot_continue_a_rollout_whose_checkpoint_retention_deleted(tmp_path: Path) -> None:
     saved_rollout(tmp_path, 9, {"has_optimizer_state": True})
     with pytest.raises(ValueError, match="checkpoint retention deleted it"):
         startup.check_start_checkpoint(start_args(tmp_path), 3, None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_startup_weights_load_only_on_a_first_start(tmp_path: Path) -> None:
     # Before any checkpoint, Slime's own parse already chose what the workers load.
     first = start_args(tmp_path, load="/models/test")
@@ -2539,7 +2552,7 @@ def test_the_startup_weights_load_only_on_a_first_start(tmp_path: Path) -> None:
         startup.check_start_checkpoint(start_args(tmp_path), None, None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_next_driver_loads_the_optimizer_state_only_when_its_checkpoint_holds_it(build_calls, tmp_path) -> None:
     # A run saved weights only (--no-save-optim), then dropped the flag: its next driver loads no optimizer state,
     # and the driver after the first checkpoint with one loads it again.
@@ -2554,7 +2567,7 @@ def test_the_next_driver_loads_the_optimizer_state_only_when_its_checkpoint_hold
         assert runner.args.no_load_optim is not saves_optimizer
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("rollout_id", [0, 2])
 def test_a_job_that_continues_a_saved_rollout_trains_on_the_rollout_its_driver_loaded(
     build_calls, tmp_path, rollout_id
@@ -2607,7 +2620,7 @@ def sao_backend_args(**overrides) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sao_options_are_stripped_from_slimes_arguments_and_projected_onto_args() -> None:
     # The --sao-* family is owned by the sao plugin: the component strips the
     # flags before Slime's parser sees them and projects the values back onto
@@ -2630,7 +2643,7 @@ def test_sao_options_are_stripped_from_slimes_arguments_and_projected_onto_args(
     assert (defaults.sao_length_adaptive_lambda, defaults.sao_lambda_alpha) == (False, 1.5)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("updates", [0, 1, 2])
 def test_recover_confirmed_updates_when_the_native_save_precedes_its_record(tmp_path, stacks, monkeypatch, updates):
     stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": updates}])
@@ -2665,7 +2678,7 @@ def test_recover_confirmed_updates_when_the_native_save_precedes_its_record(tmp_
     assert SlimeStart.read(Path(checkpoint.path)).schedule_state == LearningRateScheduleState(WARMUP, updates)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("offset", [0, 1, 2, 3])
 def test_trajectory_input_offset_keeps_the_original_horizon(tmp_path, stacks, offset):
     stack = stacks(tmp_path)
@@ -2693,14 +2706,14 @@ def test_trajectory_input_offset_keeps_the_original_horizon(tmp_path, stacks, of
     assert len(stack.group.saved) == 2 - offset
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("invalid", [True, False, -1, 1.0, "1", None])
 def test_input_offset_requires_a_nonnegative_integer(tmp_path, stacks, invalid):
     with pytest.raises(ValueError, match="resume_step"):
         stacks(tmp_path).component.job_parameters({"objective": "sft", "resume_step": invalid})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_offset_inside_an_interval_keeps_checkpoint_steps_separate_from_native_ids(tmp_path, stacks):
     stack = stacks(tmp_path, start_rollout_id=7)
     SlimeStart(6, None, {}, None).write(Path(stack.start))
@@ -2724,7 +2737,7 @@ def test_offset_inside_an_interval_keeps_checkpoint_steps_separate_from_native_i
     assert stack.group.saved == [(7, True), (8, True)]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_startup_samples_do_not_override_a_later_local_save(tmp_path, build_calls):
     job, directory = first_job(tmp_path)
     SlimeStart(None, None, {}, None, 49).write(Path(job.start))
@@ -2752,7 +2765,7 @@ def test_startup_samples_do_not_override_a_later_local_save(tmp_path, build_call
         resumed.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("updates", [None, 0, 1])
 def test_continuing_an_input_plan_cannot_reset_the_recipe_schedule(tmp_path, stacks, updates):
     stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": 1}])
@@ -2776,7 +2789,7 @@ def test_continuing_an_input_plan_cannot_reset_the_recipe_schedule(tmp_path, sta
     assert SlimeStart.read(Path(saved.path)).schedule_state == state.advanced(1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("skip", [set(), {0, 2}])
 def test_fresh_trajectory_workers_replay_inputs_and_confirmed_schedule(tmp_path, stacks, monkeypatch, skip):
     from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
@@ -2837,7 +2850,7 @@ def test_fresh_trajectory_workers_replay_inputs_and_confirmed_schedule(tmp_path,
     assert actual == expected
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("mode", ["bridge", "raw"])
 @pytest.mark.parametrize("samples", [0, 49])
 def test_startup_schedule_refuses_slime_fallback_to_the_reference(tmp_path, build_calls, mode, samples):
@@ -2854,7 +2867,7 @@ def test_startup_schedule_refuses_slime_fallback_to_the_reference(tmp_path, buil
     assert "start" not in build_calls["events"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("source", ["missing", "tracker", "iter_0000007"])
 def test_startup_schedule_requires_an_hf_actor(tmp_path, source):
     actor = tmp_path / source
@@ -2868,7 +2881,7 @@ def test_startup_schedule_requires_an_hf_actor(tmp_path, source):
         startup.set_startup_schedule(args, 0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "stop",
     [
@@ -3080,7 +3093,7 @@ def test_crash_recovery_across_all_slime_save_points(
         resumed.component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_resume_slime_loop_reexports_hf_for_case3_intent(tmp_path: Path) -> None:
     storage = checkpoint_storage(tmp_path)
     stack = Stack(tmp_path, storage=storage, start_rollout_id=1, rollout_group=SimpleNamespace(close=lambda: None))
@@ -3112,7 +3125,7 @@ def test_resume_slime_loop_reexports_hf_for_case3_intent(tmp_path: Path) -> None
         stack.component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_case3_recovery_holds_storage_lock_against_concurrent_preflight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3202,7 +3215,7 @@ def test_case3_recovery_holds_storage_lock_against_concurrent_preflight(
         stack.component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_case3_recovery_applies_required_evictions_before_export_hf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3281,7 +3294,7 @@ def test_case3_recovery_applies_required_evictions_before_export_hf(
         stack.component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("owner_terminal", [True, False])
 def test_slime_workers_start_handles_terminal_vs_resumable_case3_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_terminal: bool

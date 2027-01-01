@@ -56,7 +56,7 @@ def rendered(sample: TrajectorySample) -> JobData:
     return data
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(("score", "hinted"), [(0.0, True), (1.0, False), (0.0, False)])
 def test_the_row_of_a_sample_without_a_teacher_request_holds_its_own_sequence(score: float, hinted: bool) -> None:
     (sample,) = rendered(attempt(score, hinted=hinted)).samples
@@ -81,7 +81,7 @@ def test_the_row_of_a_sample_without_a_teacher_request_holds_its_own_sequence(sc
     assert (data["teacher_tokens"] == data["tokens"]) == (not hinted)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_opsd_driver_options_travel_from_argv_onto_args() -> None:
     family = resolve_loss_family(OPSD)
     settings, remaining = family.parse_driver_options(
@@ -139,7 +139,7 @@ def test_opsd_driver_options_travel_from_argv_onto_args() -> None:
     assert "distill_sample_weights" in family.external_batch_keys
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("name", "value", "message"),
     [
@@ -151,5 +151,12 @@ def test_opsd_driver_options_travel_from_argv_onto_args() -> None:
     ],
 )
 def test_the_settings_refuse_invalid_values(name: str, value: Any, message: str) -> None:
+    family = resolve_loss_family(OPSD)
+    settings, remaining = family.parse_driver_options(["--opsd-top-k=8", "--opsd-anchor-weight=0.25"])
+    assert not remaining
+    args = SimpleNamespace()
+    family.apply_driver_options(args, settings)
+    stamped = {key.removeprefix("distill_"): value for key, value in vars(args).items() if key.startswith("distill_")}
+    assert OpsdSettings(**stamped) == settings
     with pytest.raises(ValueError, match=message):
-        OpsdSettings(**{name: value})
+        OpsdSettings(**{**stamped, name: value})

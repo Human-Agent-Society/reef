@@ -9,7 +9,7 @@ from tests.support.cancellation import cancel_twice
 
 from reef.core.cancellation import wait_ended
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 
 @pytest.mark.parametrize("error", [None, OSError("the disk is gone")])

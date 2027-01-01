@@ -101,7 +101,7 @@ def work_of(digest: str, carry: str | None = None) -> RoundWork:
     return RoundWork("a" * 32, 1, 2, digest, {"lr": 1e-5}, "M0", "M0", (summary,), carry, 2_000_000_000)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_round_runs_with_its_context_tokens_secrets_and_carried_files(tmp_path: Path, monkeypatch) -> None:
     sources, digest = source(tmp_path)
     notes = tmp_path / "notes"
@@ -151,7 +151,7 @@ def test_a_round_runs_with_its_context_tokens_secrets_and_carried_files(tmp_path
     assert seen["timeout"] == 600 + 300 + round_worker.TRIAL_OVERHEAD_SECONDS
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("serves", "served_url", "expected"),
     [
@@ -184,7 +184,7 @@ def test_src_gets_the_address_of_the_model_that_its_scenario_serves(
     assert "REEF_MODELS_URL" not in seen["verifier"]["env"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_round_that_cannot_run_answers_why(tmp_path: Path, monkeypatch) -> None:
     sources, digest = source(tmp_path)
     assert "reef.recipe-sources" in worker(tmp_path, None).run_round("s", work_of(digest)).error
@@ -208,7 +208,7 @@ def test_a_round_that_cannot_run_answers_why(tmp_path: Path, monkeypatch) -> Non
     assert "Harbor did not start" in worker(tmp_path, sources).run_round("s", work_of(digest)).error
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_trials_get_the_addresses_of_reef_and_give_the_scripts_their_own(tmp_path: Path) -> None:
     """Rounds in a sandbox of their own: the worker writes the task with the network and the image that they name."""
     sources, digest = source(tmp_path)
@@ -234,7 +234,7 @@ def test_the_trials_get_the_addresses_of_reef_and_give_the_scripts_their_own(tmp
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("ending", ["decided", "src failed", "harbor failed"])
 def test_a_round_answers_what_its_scripts_printed_without_tokens_and_secrets(
     tmp_path: Path, monkeypatch, ending
@@ -271,7 +271,7 @@ def test_a_round_answers_what_its_scripts_printed_without_tokens_and_secrets(
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("ending", ["harbor failed", "too long", "copy failed", "stopped"])
 def test_a_failed_harbor_run_in_a_sandbox_of_its_own_answers_what_its_scripts_printed(
     tmp_path: Path, ending: str
@@ -306,7 +306,7 @@ def test_a_failed_harbor_run_in_a_sandbox_of_its_own_answers_what_its_scripts_pr
     assert ("was stopped" if ending == "stopped" else "Harbor run failed") in result.error
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_recipe_with_secrets_does_not_run_in_a_sandbox_of_its_own(tmp_path: Path) -> None:
     sources, digest = source(tmp_path)
     machine = Machine()
@@ -357,7 +357,7 @@ def test_a_round_finishes_on_a_data_service_of_an_earlier_release(
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("error", [WorkLeaseLostError("lost"), ValueError("a local error")])
 def test_another_error_of_the_finish_is_not_a_refusal_of_the_output(tmp_path: Path, monkeypatch, error) -> None:
     rounds = worker(tmp_path, None)

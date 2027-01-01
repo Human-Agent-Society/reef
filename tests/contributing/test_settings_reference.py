@@ -48,14 +48,14 @@ def test_check_and_write_agree_with_the_shipped_settings_page(reference, tmp_pat
     assert set(reference.EXCLUDED) <= reference.declared_settings_classes(), "EXCLUDED names a class without settings"
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 def test_inference_table_lists_prefix_sharing_as_enabled_by_default() -> None:
     page = Path(__file__).resolve().parents[2] / "docs/reference/configuration-inference.rst"
     table = " ".join(page.read_text(encoding="utf-8").split())
     assert "* - ``inference.prefix-sharing`` - boolean - ``true``" in table
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_row_gives_the_key_the_type_the_default_and_the_help(reference: ModuleType) -> None:
     table = reference.Table("example", ExampleSettings, undeclared={"delays": "Seconds before each attempt."})
     assert reference.table_rows(table) == [
@@ -74,7 +74,7 @@ def test_a_row_gives_the_key_the_type_the_default_and_the_help(reference: Module
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_every_subset_of_settings_keeps_its_declaration_order(reference: ModuleType) -> None:
     fields = ("name", "retry_seconds", "workers", "delays")
     for mask in product((False, True), repeat=len(fields)):
@@ -84,7 +84,7 @@ def test_every_subset_of_settings_keeps_its_declaration_order(reference: ModuleT
         assert keys == [f"example.{name.replace('_', '-')}" for name in fields if name not in omitted]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_invalid_field_overrides_are_refused(reference: ModuleType) -> None:
     for kind in ("omitted", "undeclared"):
         table = reference.Table("example", ExampleSettings, **{kind: {"gone": "removed"}})
@@ -95,7 +95,7 @@ def test_invalid_field_overrides_are_refused(reference: ModuleType) -> None:
         reference.table_rows(table)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_omitted_key_of_no_setting_is_refused(reference: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(reference.OMITTED_KEYS, "reef.gone", "removed")
     with pytest.raises(reference.SettingsReferenceError, match=r"OMITTED_KEYS names .*reef\.gone"):

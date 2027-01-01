@@ -30,43 +30,26 @@ def resume_args(**overrides):
     return SimpleNamespace(**values)
 
 
-@pytest.mark.unit
-def test_a_resume_without_optimizer_state_continues_the_schedule() -> None:
-    # gold-run-s: cosine over 60 steps of 128, resumed after 24 of them.
-    uninterrupted = _CosineScheduler(2e-6, 2e-7, 60 * 128)
-    for _ in range(24):
-        uninterrupted.step(128)
-    resumed = _CosineScheduler(2e-6, 2e-7, 60 * 128)
-
-    assert restore_scheduler_progress(resume_args(), 24, resumed) == 24 * 128
-    assert resumed.lr == pytest.approx(uninterrupted.lr)
-    assert resumed.lr < 1.4e-6
-
-
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
-    ("overrides", "start_rollout_id", "loaded_steps"),
-    [
-        # The optimizer, and with it the scheduler, came from the checkpoint.
-        ({"no_load_optim": False}, 24, 0),
-        # Fine-tuning starts a new schedule on purpose.
-        ({"finetune": True}, 24, 0),
-        ({}, 0, 0),
-        # Something already set the scheduler; stepping again would double count.
-        ({}, 24, 128),
-    ],
+    "overrides",
+    [{}, {"no_load_optim": False}, {"finetune": True}],
 )
-def test_the_schedule_is_left_alone_when_there_is_nothing_to_restore(
-    overrides, start_rollout_id, loaded_steps
-) -> None:
-    scheduler = _CosineScheduler(2e-6, 2e-7, 60 * 128)
-    scheduler.num_steps = loaded_steps
+def test_only_a_fresh_weights_only_schedule_replays_rollouts_once(overrides):
+    uninterrupted = _CosineScheduler(2e-6, 2e-7, 60 * 128)
+    # Check every resume point, including the start, end and first step past decay.
+    for step in range(62):
+        resumed = _CosineScheduler(2e-6, 2e-7, 60 * 128)
+        expected = 0 if overrides else uninterrupted.num_steps
+        args = resume_args(**overrides)
+        assert restore_scheduler_progress(args, step, resumed) == expected
+        assert restore_scheduler_progress(args, step + 1 if expected else step, resumed) == 0
+        assert resumed.num_steps == expected
+        assert resumed.lr == pytest.approx(2e-6 if overrides else uninterrupted.lr)
+        uninterrupted.step(128)
 
-    assert restore_scheduler_progress(resume_args(**overrides), start_rollout_id, scheduler) == 0
-    assert scheduler.num_steps == loaded_steps
 
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("samples", [0, 49])
 def test_resume_uses_confirmed_samples_including_partial_batches(tmp_path, samples):
     iteration = tmp_path / "iter_0000003"
@@ -78,7 +61,7 @@ def test_resume_uses_confirmed_samples_including_partial_batches(tmp_path, sampl
     assert scheduler.num_steps == samples
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("value", [b"", b"-1", b"3.5", b"1\n2", b" 4", b"\xff"])
 def test_malformed_counts_do_not_select_the_legacy_estimate(tmp_path, value):
     iteration = tmp_path / "iter_0000003"
@@ -90,7 +73,7 @@ def test_malformed_counts_do_not_select_the_legacy_estimate(tmp_path, value):
     assert scheduler.num_steps == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(("confirmed", "consumed"), [(49, 0), (17, 16), (0, 64)])
 @pytest.mark.parametrize("ckpt_step", [3, None])
 def test_optimizer_override_keeps_runtime_bounds_at_the_confirmed_sample(tmp_path, confirmed, consumed, ckpt_step):
@@ -117,7 +100,7 @@ def test_optimizer_override_keeps_runtime_bounds_at_the_confirmed_sample(tmp_pat
     assert restore_scheduler_progress(args, 4, resumed) == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("source", ["legacy", "critic_init", "finetune", "stateless", "native"])
 def test_optimizer_resume_leaves_other_schedules_untouched(tmp_path, source):
     iteration = tmp_path / "iter_0000003"

@@ -45,7 +45,7 @@ class RefusingTokenizer:
         return [ord(char) for char in text]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("case", "path", "body", "reason"),
     [
@@ -107,7 +107,7 @@ class BrokenTokenizer(RefusingTokenizer):
         return jinja2.Environment().from_string("{% for m in messages %}").render(messages=messages)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_chat_template_that_does_not_compile_is_no_refusal_of_the_messages() -> None:
     """No change of the messages repairs the template, so the service answers with its own error, not a 400."""
     handler = SGLangInferenceHandler("http://127.0.0.1:9", model_path="m", tokenizer=BrokenTokenizer())
@@ -115,7 +115,7 @@ def test_a_chat_template_that_does_not_compile_is_no_refusal_of_the_messages() -
         handler._render_prompt({"messages": [USER]})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_chat_template_that_renders_answers_as_before() -> None:
     """A template that renders is untouched: the render returns its token IDs."""
     handler = SGLangInferenceHandler("http://127.0.0.1:9", model_path="m", tokenizer=RefusingTokenizer())

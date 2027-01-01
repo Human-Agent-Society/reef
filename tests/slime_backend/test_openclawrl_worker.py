@@ -236,6 +236,7 @@ def assert_expected_loss(
     if loss.requires_grad:
         loss.backward()
         torch.testing.assert_close(logits.grad, expected_logits.grad, rtol=1e-4, atol=1e-6)
+        assert not logits.grad[torch.cat(batch["loss_masks"]) == 0].any()
     else:
         assert not expected_logits.grad.any()
     torch.testing.assert_close(metrics["loss"], expected.detach(), rtol=1e-5, atol=1e-5)
@@ -263,11 +264,17 @@ DISTILLATION_METRICS = {
 }
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("subset_mode", SUBSET_MODES)
-@pytest.mark.parametrize("hint_selection", HINT_SELECTIONS)
+@pytest.mark.property
+@pytest.mark.parametrize(
+    ("subset_mode", "hint_selection", "step_spans"),
+    [
+        # Only sequence-level selection over multiple candidates can observe step boundaries.
+        *((mode, selection, False) for mode in SUBSET_MODES for selection in HINT_SELECTIONS),
+        ("student", "sequence_optimal", True),
+        ("overlap", "sequence_optimal", True),
+    ],
+)
 @pytest.mark.parametrize("adv_diff_clip", [1.0, 0.0])
-@pytest.mark.parametrize("step_spans", [False, True])
 def test_the_loss_distils_the_chosen_candidate_on_the_shared_ids(
     worker: ModuleType, subset_mode: str, hint_selection: str, adv_diff_clip: float, step_spans: bool
 ) -> None:
@@ -290,7 +297,7 @@ def test_the_loss_distils_the_chosen_candidate_on_the_shared_ids(
     assert metrics["distill_subset_mode_id"].item() == ("student", "overlap", "teacher").index(subset_mode)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("w_rl", "w_opd", "entropy_coef", "kl_loss_coef", "rollout_log_probs"),
     [
@@ -316,7 +323,7 @@ def test_the_loss_adds_only_the_terms_that_the_options_turn_on(
     assert ("train_rollout_logprob_abs_diff" in metrics) == rollout_log_probs
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("subset_mode", "hint_selection", "missing_key", "message"),
     [
@@ -337,7 +344,7 @@ def test_the_loss_refuses_a_batch_without_the_top_k_tensors(
         worker.openclawrl_loss(args, batch, student_logits(3), torch.sum)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_openclawrl_loss_shares_one_global_lse_without_entropy(
     worker: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -375,9 +382,9 @@ def test_openclawrl_loss_shares_one_global_lse_without_entropy(
     assert equal_calls == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_select_candidate_per_token_avoids_item_syncs(monkeypatch: pytest.MonkeyPatch) -> None:
-    from reef.train.slime_backend.objectives.openclawrl.selection import select_candidate_per_token
+    from reef.train.slime_backend.objectives.openclawrl.selection import gather_candidates, select_candidate_per_token
 
     overlap = torch.tensor([[1, 2, 0, 1], [3, 0, 4, 2]], dtype=torch.long)
     monkeypatch.setattr(torch.Tensor, "item", lambda _self: pytest.fail("unexpected .item() sync"))
@@ -393,9 +400,24 @@ def test_select_candidate_per_token_avoids_item_syncs(monkeypatch: pytest.Monkey
     )
     assert whole.tolist() == [1, 1, 1, 1]
     assert spanned.tolist() == [0, 0, 1, 1]
+    # Every possible two-step split, including a tie in the first segment, must gather the winning rows.
+    for split in range(1, overlap.shape[1]):
+        spans = [[0, split], [split, 4]]
+        selected = select_candidate_per_token(
+            overlap,
+            hint_selection="sequence_optimal",
+            step_token_spans=spans,
+            response_length=4,
+            device=overlap.device,
+        )
+        expected = []
+        for start, end in spans:
+            winner = max(overlap.tolist(), key=lambda row: sum(row[start:end]))
+            expected.extend(winner[start:end])
+        assert gather_candidates(overlap, selected).tolist() == expected
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_openclawrl_teacher_flattens_unique_candidates_into_one_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
@@ -471,11 +493,13 @@ def test_openclawrl_teacher_flattens_unique_candidates_into_one_pass(monkeypatch
         sys.modules.pop(module_name, None)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_tied_rare_tokens_share_the_selected_mass_even_when_their_log_probs_are_large(worker: ModuleType) -> None:
     from reef.train.slime_backend.objectives.openclawrl.distillation import local_softmax
 
     # A likely token lies outside the selected subset. Two selected rare tokens have equal log probability.
-    scores = torch.tensor([[0.0, -(2**28), -(2**28)]] * 2)
-    mask = torch.tensor([[False, True, True], [False, False, False]])
-    torch.testing.assert_close(local_softmax(scores, mask), torch.tensor([[0.0, 0.5, 0.5], [0.0, 0.0, 0.0]]))
+    for count in range(1, 6):
+        scores = torch.tensor([[0.0, *[-float(2**28)] * count]] * 2)
+        mask = torch.tensor([[False, *[True] * count], [False] * (count + 1)])
+        expected = torch.tensor([[0.0, *[1 / count] * count], [0.0] * (count + 1)])
+        torch.testing.assert_close(local_softmax(scores, mask), expected)

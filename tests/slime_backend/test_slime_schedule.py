@@ -13,19 +13,24 @@ from reef.train.slime_backend.schedule import MaterializedSchedule, materialize_
 from reef.train.step_scheduling import StepScheduling
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_remainder_drop_keeps_leading_full_steps() -> None:
-    schedule = materialize_schedule([5, 5, 7, 9, 11, 13], StepScheduling(remainder="drop"), step_size=2)
+    groups = [5, 5, 7, 9, 11, 13]
+    for step_size in range(1, 6):
+        schedule = materialize_schedule(groups, StepScheduling(remainder="drop"), step_size=step_size)
+        steps, dropped = divmod(5, step_size)
+        assert schedule.row_indices == tuple(range(len(groups) - dropped))
+        assert schedule.rollout_ids == (0, 0, 1, 2, 3, 4)[: len(groups) - dropped]
+        assert schedule.dropped_rollouts == dropped
+        assert schedule.step_sizes == (step_size,) * steps
 
-    assert schedule.row_indices == (0, 1, 2, 3, 4)
-    assert schedule.rollout_ids == (0, 0, 1, 2, 3)
-    assert schedule.dropped_rollouts == 1
-    assert schedule.step_sizes == (2, 2)
 
-
-@pytest.mark.unit
+@pytest.mark.property
 def test_packing_needs_one_token_count_per_source_row() -> None:
-    for counts in (None, [6], [6, 2, 4]):
+    valid = materialize_schedule([5, 7], StepScheduling(packing_length=10), step_size=1, token_counts=[6, 2])
+    assert valid.row_indices == (0, 1)
+    assert valid.step_sizes == (2,)  # Both rollouts fit in one pack.
+    for counts in (None, [], [6], [6, 2, 4]):
         with pytest.raises(ValueError, match="packing needs the token count of every row"):
             materialize_schedule([5, 7], StepScheduling(packing_length=10), step_size=1, token_counts=counts)
 
@@ -54,7 +59,7 @@ def test_a_schedule_refuses_values_outside_its_definition(changes, message) -> N
         replace(valid, **changes)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("packing", [None, 7])
 @pytest.mark.parametrize("remainder", ["partial", "drop"])
 def test_cumulative_rollout_offsets_preserve_every_checkpoint_slice(packing, remainder) -> None:
@@ -81,10 +86,13 @@ def test_cumulative_rollout_offsets_preserve_every_checkpoint_slice(packing, rem
             assert sliced["rollout_ids"][-1] + 1 == sum(layout.step_sizes[first:last])
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_next_steps_counts_from_the_state_and_refuses_a_malformed_counter() -> None:
-    assert next_steps({}) == 1
-    assert next_steps({"steps": 4}) == 5
+    state = {}
+    for step in range(1, 20):
+        assert next_steps(state) == step
+        state = {"steps": step}
+    assert next_steps({"steps": 2**32 - 1}) == 2**32
     for steps in (-1, True, "4", 1.0):
         with pytest.raises(ValueError, match="'steps' must be a non-negative integer"):
             next_steps({"steps": steps})

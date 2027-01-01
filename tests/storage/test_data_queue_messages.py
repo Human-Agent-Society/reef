@@ -120,7 +120,7 @@ EXPORT_BODIES: list[tuple[dict[str, Any], str | None]] = [
 ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("kind", "message_type", "body", "expected"),
     [(DATA_IMPORT_KIND, DataImportRequest, *case) for case in IMPORT_BODIES]
@@ -146,34 +146,40 @@ def test_a_transfer_request_checks_the_body_and_stores_the_payload_of_earlier_re
     assert DATA_CONTRACT.work_kind(kind).payload_of(item) == request
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("scenario", [5, ["math"], {"name": "math"}, True])
 def test_an_export_refuses_a_scenario_that_is_not_a_string(scenario: object) -> None:
     # The route stored such a request; the data store then refused the scenario as an owner name when the export ran.
     with pytest.raises(MessageError, match="an export's scenario is a string or null"):
         DataExportRequest.of_body("acme", {"uri": URI, "scenario": scenario})
+    with pytest.raises(MessageError, match="scenario is a string"):
+        DataExportRequest("owner", URI, scenario=scenario)  # type: ignore[arg-type]
+    with pytest.raises(MessageError, match="scenario is a string"):
+        DataExportRequest.from_json({"owner": "acme", "uri": URI, "scenario": scenario})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_stored_transfer_payload_without_an_owner_or_with_another_key_is_refused() -> None:
     with pytest.raises(MessageError, match="owner must be a non-empty string"):
         DataImportRequest.from_json({"uri": URI, "metadata": {"kind": "task"}})
     with pytest.raises(MessageError, match="an export holds 'uri'"):
         DataExportRequest.from_json({"owner": "acme", "uri": URI, "limit": 5})
+    with pytest.raises(MessageError, match="item IDs"):
+        DataExportRequest("owner", URI, ids=(1,))
     with pytest.raises(MessageError, match="the fields of null_keys are None"):
         DataExportRequest("acme", URI, scenario="math", null_keys=("scenario",))
     with pytest.raises(MessageError, match="null_keys are sorted keys"):
         DataExportRequest("acme", URI, null_keys=("owner",))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_sets_of_an_import_are_the_sets_of_its_items() -> None:
     assert {kind: IMPORT_SET_KEYS[item_kind] for kind, item_kind in HOLD_ITEM_KINDS.items()} == {
         kind: (kind, key) for kind, key in SET_KEYS.items()
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_results_and_the_progress_keep_their_json() -> None:
     assert ItemCount(3).to_json() == {"items": 3} and ItemCount.from_json({"items": 3}) == ItemCount(3)
     assert ExportResult(4, 1024).to_json() == {"items": 4, "bytes": 1024}
@@ -201,7 +207,7 @@ def test_the_results_and_the_progress_keep_their_json() -> None:
     assert DATA_CONTRACT.work_kind(ARTIFACT_COPY_KIND).result_of(copy) == ItemCount(0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_data_sync_request_keeps_its_owner() -> None:
     assert DataSyncRequest("acme").to_json() == {"owner": "acme"}
     item = WorkItem("data_sync", "data_sync:math:1", "math", DATA_SYNC_KIND, {"owner": "acme"})
@@ -209,14 +215,6 @@ def test_a_data_sync_request_keeps_its_owner() -> None:
     for malformed in ({}, {"owner": ""}, {"owner": 5}):
         with pytest.raises(MessageError, match="owner must be a non-empty string"):
             DataSyncRequest.from_json(malformed)
-
-
-@pytest.mark.unit
-def test_direct_exports_refuse_values_that_cannot_be_read_back() -> None:
-    with pytest.raises(MessageError, match="item IDs"):
-        DataExportRequest("owner", URI, ids=(1,))
-    with pytest.raises(MessageError, match="scenario is a string"):
-        DataExportRequest("owner", URI, scenario=5)
 
 
 @pytest.mark.parametrize("owner", ["", "a/b", ".", "..", 7])
@@ -227,7 +225,7 @@ def test_an_export_request_refuses_an_owner_that_is_no_owner_name(owner: object)
     assert raised.value.key == "owner"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(("kind", "name"), [("benchmark", "bench-a"), ("trajectory_set", "day/1")])
 def test_an_export_set_and_request_round_trip(kind: str, name: str) -> None:
     export_set = ExportSet.from_json({"kind": kind, "name": name})
@@ -243,7 +241,7 @@ def test_an_export_set_and_request_round_trip(kind: str, name: str) -> None:
     assert DATA_CONTRACT.work_kind(DATA_EXPORT_KIND).payload_of(item) == request
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_export_request_refuses_null_set_and_keeps_backwards_compatibility() -> None:
     without_set = {"owner": "acme", "uri": URI, "kind": "task", "scenario": "math"}
     parsed = DataExportRequest.from_json(without_set)
@@ -264,7 +262,7 @@ def test_an_export_request_refuses_null_set_and_keeps_backwards_compatibility() 
         DataExportRequest("acme", URI, set=ExportSet("benchmark", "math"), null_keys=("kind",))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "raw_set",
     [
@@ -283,23 +281,14 @@ def test_an_export_request_refuses_null_set_and_keeps_backwards_compatibility() 
 def test_an_export_refuses_an_invalid_set(raw_set: object) -> None:
     with pytest.raises(MessageError, match="an export's set is an object"):
         DataExportRequest.of_body("acme", {"uri": URI, "set": raw_set})
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        DataExportRequest.from_json({"owner": "acme", "uri": URI, "set": raw_set})
+    if isinstance(raw_set, dict) and raw_set.keys() == {"kind", "name"}:
+        with pytest.raises(MessageError, match="an export's set is an object"):
+            ExportSet(raw_set["kind"], raw_set["name"])
 
 
-@pytest.mark.unit
-def test_direct_export_set_refuses_invalid_values() -> None:
-    with pytest.raises(MessageError, match="an export's set is an object"):
-        ExportSet("collection", "bench-a")  # type: ignore[arg-type]
-    with pytest.raises(MessageError, match="an export's set is an object"):
-        ExportSet(["benchmark"], "bench-a")  # type: ignore[arg-type]
-    with pytest.raises(MessageError, match="an export's set is an object"):
-        ExportSet("benchmark", "")
-    with pytest.raises(MessageError, match="an export's set is an object"):
-        ExportSet("benchmark", 5)  # type: ignore[arg-type]
-    with pytest.raises(MessageError, match="an export's set is an object"):
-        DataExportRequest("acme", URI, set={"kind": "benchmark", "name": "bench-a"})  # type: ignore[arg-type]
-
-
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("body", "pattern"),
     [
@@ -315,11 +304,15 @@ def test_direct_export_set_refuses_invalid_values() -> None:
 def test_an_export_body_refuses_set_combined_with_other_selectors(body: dict[str, Any], pattern: str) -> None:
     with pytest.raises(MessageError, match=pattern):
         DataExportRequest.of_body("acme", body)
+    with pytest.raises(MessageError, match=pattern):
+        DataExportRequest.from_json({"owner": "acme", **body})
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_direct_export_request_refuses_set_combined_with_other_selectors() -> None:
     export_set = ExportSet("benchmark", "bench-a")
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        DataExportRequest("acme", URI, set={"kind": "benchmark", "name": "bench-a"})  # type: ignore[arg-type]
     with pytest.raises(MessageError, match="without query fields or 'set'"):
         DataExportRequest("acme", URI, ids=("t1",), set=export_set)
     with pytest.raises(MessageError, match="null_keys are sorted keys among ids, kind, scenario"):

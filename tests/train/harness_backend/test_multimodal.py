@@ -9,7 +9,7 @@ from reef.train.harness_backend.multimodal import MultimodalSettings
 OPENROUTER = "https://openrouter.ai/api"
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_settings_read_the_preset_the_address_and_the_key() -> None:
     settings = MultimodalSettings.from_config({"api-key": " sk-or "}, {})
     assert (settings.preset.name, settings.base_url, settings.api_key) == ("openrouter", OPENROUTER, "sk-or")
@@ -23,11 +23,15 @@ def test_the_settings_read_the_preset_the_address_and_the_key() -> None:
     )
     # A literal key goes before the variable, which then needs no value; an empty literal is no key.
     assert MultimodalSettings.from_config({"api-key": "sk-lit", "api-key-env": "MM_KEY"}, {}).api_key == "sk-lit"
-    both = {"api-key": "", "api-key-env": "MM_KEY"}
-    assert MultimodalSettings.from_config(both, {"MM_KEY": "sk-env"}).api_key == "sk-env"
+    for key in ("api_key", "api-key"):
+        for variable in ("api_key_env", "api-key-env"):
+            for literal in ("", "sk-lit"):
+                parsed = MultimodalSettings.from_config({key: literal, variable: "MM_KEY"}, {"MM_KEY": "sk-env"})
+                assert parsed.api_key == (literal or "sk-env")
+                assert "sk-env" not in repr(parsed) and "sk-lit" not in repr(parsed)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_without_a_key_the_served_models_key_applies_at_the_same_address_only() -> None:
     keyless = MultimodalSettings.from_config({"api-key": ""}, {})
     provider = keyless.provider(f"{OPENROUTER}/", "sk-upstream")
@@ -38,7 +42,7 @@ def test_without_a_key_the_served_models_key_applies_at_the_same_address_only() 
     assert own is not None and own.api_key == "sk-own"
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("section", "message"),
     [

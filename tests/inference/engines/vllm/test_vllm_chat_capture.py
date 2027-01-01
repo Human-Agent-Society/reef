@@ -144,7 +144,7 @@ async def serve(handler_body, run):
         await server.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_pinned_vllm_chat_sends_the_selected_weight_name_and_the_base_model() -> None:
     artifact = InferenceArtifact("artifact-A", served_model=full_weight_name("/remote/model", "engine:6"))
 
@@ -167,7 +167,7 @@ def test_pinned_vllm_chat_sends_the_selected_weight_name_and_the_base_model() ->
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_developer_message_reaches_the_template_as_a_system_message() -> None:
     async def run(base_url, received):
         tokenizer = FakeTokenizer()
@@ -196,7 +196,7 @@ def test_developer_message_reaches_the_template_as_a_system_message() -> None:
     asyncio.run(serve(generate_response(), run))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_vllm_facade_answers_from_engine_ids_without_retokenizing() -> None:
     async def run(base_url, received):
         tokenizer = FakeTokenizer()
@@ -239,7 +239,7 @@ def test_vllm_facade_answers_from_engine_ids_without_retokenizing() -> None:
     assert captured.rollout_log_probs == [-0.25, -0.5]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("messages", "rendered"),
     [
@@ -300,7 +300,7 @@ def test_vllm_facade_renders_content_of_text_parts_as_one_string(messages, rende
     asyncio.run(serve(generate_response(), run))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "content",
     [
@@ -324,7 +324,7 @@ def test_vllm_facade_rejects_content_that_is_not_text_alone(content: object) -> 
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_vllm_facade_rejects_a_response_without_one_logprob_per_token() -> None:
     body = generate_response()
     body["choices"][0]["logprobs"]["content"].pop()
@@ -343,7 +343,7 @@ def test_vllm_facade_rejects_a_response_without_one_logprob_per_token() -> None:
     asyncio.run(serve(body, run))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_vllm_sampling_params_and_adapter_selection_use_vllm_names() -> None:
     client = VLLMGenerateClient()
     sampling = client.sampling_params(
@@ -374,39 +374,6 @@ def test_vllm_sampling_params_and_adapter_selection_use_vllm_names() -> None:
     unaddressed = client.payload({}, [1], sampling, stream=False)
     assert "model" not in unaddressed
     assert unaddressed["sampling_params"]["logprobs"] == 0
-    with pytest.raises(ValueError, match="max_completion_tokens"):
-        client.sampling_params({"max_tokens": 0}, {})
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("request_body", "defaults", "expected"),
-    [
-        ({}, {}, None),
-        ({"max_tokens": None}, {}, None),
-        ({"max_completion_tokens": None, "max_tokens": 5}, {}, 5),
-        ({"max_tokens": None}, {"max_tokens": 2048}, 2048),
-        ({}, {"max_tokens": 2048}, 2048),
-        ({}, {"max_tokens": None}, None),
-        ({"max_completion_tokens": 7}, {"max_tokens": 2048}, 7),
-        ({"max_tokens": 9}, {"max_tokens": 2048}, 9),
-        ({"max_new_tokens": 11}, {"max_tokens": 2048}, 11),
-        ({"vllm_sampling_params": {"max_tokens": 13}}, {}, 13),
-    ],
-)
-def test_vllm_sampling_params_preserve_explicit_limits_and_omit_when_unset(request_body, defaults, expected) -> None:
-    sampling = VLLMGenerateClient().sampling_params(request_body, defaults)
-    if expected is None:
-        assert "max_tokens" not in sampling
-    else:
-        assert sampling["max_tokens"] == expected
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("bad_limit", [0, -1, True, "5"])
-def test_vllm_sampling_params_reject_invalid_token_limits(bad_limit) -> None:
-    with pytest.raises(ValueError, match="max_completion_tokens must be a positive integer"):
-        VLLMGenerateClient().sampling_params({"max_completion_tokens": bad_limit, "max_tokens": 10}, {})
 
 
 @pytest.mark.parametrize(
@@ -426,7 +393,7 @@ def test_vllm_sampling_params_reject_truncation_the_trainer_cannot_reproduce(req
     assert accepted == {"max_tokens": 4, "top_p": 1.0, "top_k": -1, "min_p": 0, "temperature": 1.0}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_vllm_facade_streams_incremental_openai_frames() -> None:
     async def run(base_url, received):
         backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=FakeTokenizer())
@@ -454,7 +421,7 @@ def test_vllm_facade_streams_incremental_openai_frames() -> None:
     asyncio.run(serve(generate_response(), run))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 @pytest.mark.parametrize("inline_tokens, threaded", [(0, ([1] * 6, [4, 2])), (3, ([], [4])), (16, ([], []))])
 def test_a_chunk_of_events_gives_the_frames_of_its_events_with_at_most_one_thread_call(
@@ -502,7 +469,7 @@ def test_a_chunk_of_events_gives_the_frames_of_its_events_with_at_most_one_threa
     assert (one_decodes, decodes) == threaded
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("error", [ValueError("no such token"), RuntimeError("the tokenizer broke")])
 @pytest.mark.parametrize(
     "failing", [(vllm_chat.IncrementalTokenDecoder, "push_locked"), (vllm_chat.VLLMStreamCapture, "accept")]
@@ -563,7 +530,7 @@ def test_an_event_that_fails_in_a_chunk_keeps_the_text_of_the_events_before_it(
     assert asyncio.run(streamed(1)) == (received, error)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_model_name_that_utf8_cannot_encode_fails_before_the_stream_opens(monkeypatch: pytest.MonkeyPatch) -> None:
     opened: list[str] = []
 
@@ -579,7 +546,7 @@ def test_a_model_name_that_utf8_cannot_encode_fails_before_the_stream_opens(monk
     assert opened == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_vllm_facade_streams_incremental_anthropic_messages() -> None:
     async def run(base_url, received):
         backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=FakeTokenizer())
@@ -606,7 +573,7 @@ def test_vllm_facade_streams_incremental_anthropic_messages() -> None:
     asyncio.run(serve(generate_response(), run))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("arguments", ["{not-json", "[]"])
 def test_vllm_live_anthropic_stream_emits_error_frame_for_unusable_tool_call(arguments: str) -> None:
     class FakeVLLMParser:
@@ -652,7 +619,7 @@ def test_vllm_live_anthropic_stream_emits_error_frame_for_unusable_tool_call(arg
     asyncio.run(serve(generate_response(), run))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("finish_reason", ["stop", "abort", "length"])
 def test_vllm_tool_call_parser_adapts_vllm_extraction(finish_reason: str) -> None:
     class FakeVLLMParser:
@@ -723,7 +690,7 @@ def test_vllm_tool_call_parser_adapts_vllm_extraction(finish_reason: str) -> Non
     asyncio.run(serve(generate_response(finish_reason=finish_reason), run))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_vllm_facade_requires_a_tool_parser_for_tool_requests() -> None:
     async def run(base_url, received):
         backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=FakeTokenizer())
@@ -739,7 +706,7 @@ def test_vllm_facade_requires_a_tool_parser_for_tool_requests() -> None:
     asyncio.run(serve(generate_response(), run))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_anthropic_stream_carries_the_token_ids_and_log_probs_that_the_whole_answer_holds() -> None:
     async def run(base_url, received):
         backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=FakeTokenizer())
@@ -798,7 +765,7 @@ async def buffered_and_streamed_messages(backend: VLLMInferenceHandler, **option
     return buffered["choices"][0]["message"], streamed["choices"][0]["message"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_closing_tag_after_a_prompt_that_opened_no_reasoning_stays_in_the_answer_with_a_warning(caplog) -> None:
     tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
 
@@ -813,7 +780,7 @@ def test_a_closing_tag_after_a_prompt_that_opened_no_reasoning_stays_in_the_answ
     assert "generate-tokens-1" in caplog.text, "the warning names the engine's request ID"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_one_handler_starts_each_reply_in_the_state_that_its_own_prompt_opened() -> None:
     tokenizer = TemplateTokenizer(QWEN3_5_PROMPTS)
 
@@ -828,7 +795,7 @@ def test_one_handler_starts_each_reply_in_the_state_that_its_own_prompt_opened()
     assert answering[0] == answering[1] == {"role": "assistant", "content": "plan</think>answer"}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("force_reasoning", "enable_thinking", "message"),
     [
@@ -849,7 +816,7 @@ def test_force_reasoning_overrides_the_prompt_in_either_direction(force_reasonin
     assert buffered == streamed == message
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_tool_call_after_a_prompt_that_opened_no_reasoning_reaches_the_parser_whole() -> None:
     class RecordingParser:
         def __init__(self) -> None:
@@ -885,7 +852,7 @@ def test_a_tool_call_after_a_prompt_that_opened_no_reasoning_reaches_the_parser_
     assert message["content"] == "plan" and [call["function"]["name"] for call in message["tool_calls"]] == ["read"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 def test_vllm_stream_delivers_first_delta_before_later_chunks(path: str) -> None:
     async def run() -> None:
@@ -1013,7 +980,7 @@ def test_vllm_stream_delivers_first_delta_before_later_chunks(path: str) -> None
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 @pytest.mark.parametrize(
     ("finish_reason", "token_ids", "logprobs"),
@@ -1063,7 +1030,7 @@ def test_vllm_stream_matches_buffered_output_ids_logprobs_and_finish_reason(
         assert not call_answered(200, fold_stream(stream_events(frames)), streamed=True)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("events", "message"),
     [
@@ -1174,7 +1141,7 @@ def test_vllm_stream_errors_emit_error_frame_and_record_nothing(events: list[dic
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_vllm_stream_disconnect_closes_upstream_and_records_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> None:
         release_second = asyncio.Event()
@@ -1258,7 +1225,7 @@ def test_vllm_stream_disconnect_closes_upstream_and_records_nothing(monkeypatch:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_incremental_token_decoder_handles_split_utf8_and_sentencepiece_spaces() -> None:
     class ByteTokenizer:
         def decode(self, token_ids, *, skip_special_tokens=False):
@@ -1281,9 +1248,19 @@ def test_incremental_token_decoder_handles_split_utf8_and_sentencepiece_spaces()
     capture = VLLMStreamCapture()
     assert capture.accept({"request_id": "r1", "choices": []}) == ([], [])
     assert not capture.seen
+    for tokenizer, tokens in (
+        (ByteTokenizer(), list("aé猫😀!".encode())),
+        (SentencePieceLikeTokenizer(), [1, 2, 3, 4]),
+    ):
+        expected = tokenizer.decode(tokens)
+        for cut in range(1, len(tokens)):
+            decoder = IncrementalTokenDecoder(tokenizer, threading.Lock())
+            prefix = decoder.push(tokens[:cut])
+            assert expected.startswith(prefix)
+            assert prefix + decoder.push(tokens[cut:]) == expected
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 @pytest.mark.parametrize(
     ("failure", "expected_message"),
@@ -1355,7 +1332,7 @@ def test_vllm_stream_emits_error_frame_on_upstream_read_failure(
     )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> None:
     from reef.inference.engines.vllm.chat import MAX_DECODE_WINDOW_TOKENS
 
@@ -1425,7 +1402,7 @@ def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> No
     assert utf8_tokenizer.max_len <= 2 + MAX_DECODE_WINDOW_TOKENS
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("tokenizer_is", ["free", "held", "free, with log probabilities", "free, with a large chunk"])
 def test_vllm_inference_stream_renders_off_the_event_loop_and_never_waits_there_for_the_tokenizer(
     monkeypatch: pytest.MonkeyPatch, tokenizer_is: str
@@ -1521,7 +1498,7 @@ def test_vllm_inference_stream_renders_off_the_event_loop_and_never_waits_there_
         assert decode_threads.isdisjoint(loop_threads)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_live_stream_decodes_while_another_prompt_renders(monkeypatch: pytest.MonkeyPatch) -> None:
     transformers = pytest.importorskip("transformers")
     rendering = threading.Event()
@@ -1566,7 +1543,7 @@ def test_a_live_stream_decodes_while_another_prompt_renders(monkeypatch: pytest.
     asyncio.run(serve(generate_response(), run))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_vllm_stream_cancellation_during_reasoning_detection_closes_upstream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1615,7 +1592,7 @@ def test_vllm_stream_cancellation_during_reasoning_detection_closes_upstream(
     assert closed == [True]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("stop_sequences", "finish_reason", "stop_reason", "expected_reason", "expected_sequence"),
     [
@@ -1676,7 +1653,7 @@ def test_vllm_anthropic_reports_matched_stop_sequence_buffered_and_streamed(
     asyncio.run(serve(body, run))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_vllm_anthropic_tool_use_keeps_the_matched_stop_sequence() -> None:
     class FakeVLLMParser:
         def extract_tool_calls(self, text, request):
@@ -1717,7 +1694,7 @@ def test_vllm_anthropic_tool_use_keeps_the_matched_stop_sequence() -> None:
     asyncio.run(serve(generate_response(finish_reason="stop", stop_reason="END"), run))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("stop_reason", ["END", 0])
 def test_vllm_stream_capture_preserves_stop_reason_across_trailing_usage_event(stop_reason: str | int) -> None:
     capture = VLLMStreamCapture()

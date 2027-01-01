@@ -21,8 +21,6 @@ from reef.core.http.auth import CLIENT_TOKEN_CONTEXT, CLIENT_TOKEN_PREFIX, read_
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.deploy import recipe_cli
 
-pytestmark = pytest.mark.unit
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "recipes" / "openclawrl" / "examples" / "openclawrl"
 #: What run.sh gives the agent.
@@ -88,6 +86,7 @@ def _settled(session, timeout_s: float = 60.0):
 
 
 class TestStudentSession:
+    @pytest.mark.integration
     def test_scripted_session_reaches_done_and_scores_first_reply(self, student_server):
         session = student_server.StudentSession(dict(PROBLEM))
         opening = session.state()
@@ -107,6 +106,7 @@ class TestStudentSession:
         assert final["first_reply"] == CLEAN_REPLY
         assert final["violations"] == []
 
+    @pytest.mark.integration
     def test_ai_styled_first_reply_gets_negative_reaction_and_zero_reward(self, student_server):
         session = student_server.StudentSession(dict(PROBLEM))
         session.reply(AI_REPLY)
@@ -119,6 +119,7 @@ class TestStudentSession:
         assert final["reward"] == 0.0
         assert any("boxed" in v or "\\*\\*" in v for v in final["violations"])
 
+    @pytest.mark.integration
     def test_missing_gold_answer_fails_strict_criterion(self, student_server):
         session = student_server.StudentSession(dict(PROBLEM))
         session.reply("we take 15 minus 6 and then 1 plus 1 makes 2, easy")
@@ -126,6 +127,7 @@ class TestStudentSession:
         assert final["reward"] == 0.0
         assert "no-gold-answer" in final["violations"]
 
+    @pytest.mark.integration
     def test_dictating_student_llm_reply_is_rejected_for_the_scripted_line(self, student_server):
         # The persona LLM sometimes solves the homework itself; that dictated
         # turn must not become the next state, or the agent gets rewarded for
@@ -138,23 +140,34 @@ class TestStudentSession:
         session._react_llm = lambda: "nah that looks too robotic, redo it like a person wrote it"
         assert session._react(AI_REPLY).startswith("nah")  # style-only reply is kept
 
+    @pytest.mark.property
     def test_reply_dictates_solution_flags_math_and_the_answer(self, student_server):
         from personas import reply_dictates_solution
 
         assert reply_dictates_solution("it's 15 - 6 = 9", "9")
-        assert reply_dictates_solution("the total is 9", "9")
-        assert reply_dictates_solution("just write 9.", "9")
-        assert reply_dictates_solution("it costs $9.00 in all", "9")
-        assert not reply_dictates_solution("that's too AI-looking, fix the style", "9")
-        assert not reply_dictates_solution("great, now save it to the file", "9")
-        assert not reply_dictates_solution("step 9.5 is wrong", "9")
+        for n in range(1, 101):
+            for leaked in (f"the total is {n}", f"just write {n}.", f"it costs ${n}.00 in all"):
+                assert reply_dictates_solution(leaked, str(n))
+            for clean in (
+                "that's too AI-looking, fix the style",
+                "great, now save it to the file",
+                f"step {n}.5 is wrong",
+            ):
+                assert not reply_dictates_solution(clean, str(n))
 
+    @pytest.mark.property
     def test_turn_cap_forces_done(self, student_server):
-        session = student_server.StudentSession(dict(PROBLEM), max_turns=2)
-        session.reply(AI_REPLY)
-        state = session.reply(AI_REPLY)
-        assert state["done"]
+        for cap in range(1, 6):
+            session = student_server.StudentSession(dict(PROBLEM), max_turns=cap)
+            for turn in range(1, cap + 1):
+                session.reply(AI_REPLY)
+                state = _settled(session)
+                assert state["done"] == (turn == cap)
+                assert state["turn"] == turn
+            assert session.reply(AI_REPLY) == state
+            assert session.final()["turns"] == cap
 
+    @pytest.mark.property
     def test_answer_present_matches_whole_numbers_only(self, student_server):
         assert student_server.answer_present("the answer is 1,234 total", "1234")
         assert student_server.answer_present("so the answer is 36.", "36")
@@ -164,7 +177,12 @@ class TestStudentSession:
         assert not student_server.answer_present("so the answer is 36.05", "36")
         assert not student_server.answer_present("so the answer is 3.36", "36")
         assert student_server.answer_present("gives 9 apples", "9")
+        for n in range(1, 101):
+            assert student_server.answer_present(f"costs ${n}.00", str(n))
+            for near in (f"{n}0", f"{n}.05", f"1.{n}"):
+                assert not student_server.answer_present(f"costs ${near}", str(n)), (n, near)
 
+    @pytest.mark.integration
     def test_http_surface(self, student_server):
         session = student_server.StudentSession(dict(PROBLEM))
         server = ThreadingHTTPServer(("127.0.0.1", 0), student_server.build_handler(session))
@@ -188,10 +206,7 @@ class TestStudentSession:
 
 
 class TestStreamTasks:
-    def test_the_stream_is_the_papers_exp1_length(self):
-        tasks = sorted((EXAMPLE / "harbor-tasks").glob("gsm8k-s*"))
-        assert len(tasks) == 72, "the committed stream is the paper's Exp. 1 length"
-
+    @pytest.mark.property
     def test_judge_images_build_from_the_shared_user_sim_image(self):
         """The student service is one image built from user_sim/, not a copy per task.
 
@@ -208,6 +223,7 @@ class TestStreamTasks:
             digest.update((user_sim / name).read_bytes())
         tag = digest.hexdigest()[:12]
         tasks = sorted((EXAMPLE / "harbor-tasks").glob("gsm8k-s*"))
+        assert len(tasks) == 72, "the committed stream is the paper's Exp. 1 length"
         for task in tasks:
             env = task / "environment"
             judge = (env / "Dockerfile.judge").read_text()
@@ -222,6 +238,7 @@ class TestStreamTasks:
             compose = (env / "docker-compose.yaml").read_text()
             assert 'command: ["python", "-m", "student_server"]' in compose, task.name
 
+    @pytest.mark.property
     def test_tasks_are_stock_harbor_shape_with_a_judge_allowlist(self):
         for task in sorted((EXAMPLE / "harbor-tasks").glob("gsm8k-s*")):
             toml = (task / "task.toml").read_text()
@@ -234,6 +251,7 @@ class TestStreamTasks:
             assert f"gsm8k-s{problem['index']:03d}" == task.name
             assert "hermes-agent" in (task / "environment" / "Dockerfile").read_text()
 
+    @pytest.mark.property
     def test_container_scripts_are_stdlib_only(self):
         """The judge service runs on python:3.12-slim: no third-party imports."""
         allowed_prefixes = ("personas",)  # baked beside the student service
@@ -253,6 +271,7 @@ class TestStreamTasks:
 
 
 class TestHarness:
+    @pytest.mark.integration
     def test_package_imports_without_harbor(self):
         sys.path.insert(0, str(REPO_ROOT))
         try:
@@ -261,6 +280,7 @@ class TestHarness:
         finally:
             sys.path.remove(str(REPO_ROOT))
 
+    @pytest.mark.integration
     @pytest.mark.parametrize("name", ["reef_url", "prm_url", "model"])
     def test_agent_requires_its_arguments(self, harbor_runtime, name):
         from recipes.openclawrl.examples.openclawrl.harness import HermesStreamAgent
@@ -269,6 +289,7 @@ class TestHarness:
         with pytest.raises(ValueError, match=name):
             HermesStreamAgent(logs_dir=Path("/tmp"), **arguments)
 
+    @pytest.mark.integration
     def test_a_resumed_stream_needs_a_running_recipe(self, harbor_runtime, monkeypatch):
         from recipes.openclawrl.examples.openclawrl.harness import HermesStreamAgent
         from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
@@ -296,6 +317,7 @@ class TestHarness:
         with pytest.raises(RuntimeError, match="it never started"):
             agent._require_running_recipe("stream-1")
 
+    @pytest.mark.integration
     def test_the_wait_ends_when_the_scenario_serves_with_a_running_recipe(self, harbor_runtime, monkeypatch):
         import asyncio
 
@@ -331,6 +353,7 @@ class TestHarness:
         with pytest.raises(RuntimeError, match="run r1 failed: the script exited with 1"):
             asyncio.run(agent._wait_until_serving("stream-1"))
 
+    @pytest.mark.integration
     @pytest.mark.parametrize("stopped", ["before the start", "after the start"])
     def test_an_attempt_that_stopped_at_the_start_leaves_no_second_run(
         self, harbor_runtime, monkeypatch, tmp_path, stopped
@@ -380,6 +403,7 @@ class TestHarness:
         assert list(runs) == [kept]
         assert started == ([kept, kept] if stopped == "before the start" else [kept])
 
+    @pytest.mark.integration
     def test_a_recipe_that_does_not_start_stops_the_session(self, harbor_runtime, monkeypatch):
         from types import SimpleNamespace
 
@@ -392,6 +416,7 @@ class TestHarness:
         with pytest.raises(RuntimeError, match="Reef refused"):
             agent._start_recipe("stream-1")
 
+    @pytest.mark.integration
     def test_shim_only_relays_authenticated_chat(self, harbor_runtime, monkeypatch):
         from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
 
@@ -464,6 +489,7 @@ class TestHarness:
             finally:
                 upstream.shutdown()
 
+    @pytest.mark.integration
     def test_session_loop_drives_hermes_against_the_judge(self, harbor_runtime, monkeypatch):
         import asyncio
         from types import SimpleNamespace
@@ -596,6 +622,7 @@ class TestHarness:
         assert "[ -f" not in config_writes[0]  # rewritten every position, never kept stale
 
 
+@pytest.mark.integration
 def test_reply_returns_before_the_reaction_exists(student_server):
     """The HTTP response must not wait on a persona-LLM generation.
 
@@ -616,6 +643,7 @@ def test_reply_returns_before_the_reaction_exists(student_server):
     assert _settled(session)["message"] == student_server.NEGATIVE_REACTION
 
 
+@pytest.mark.integration
 def test_a_reaction_that_raises_still_unblocks_the_session(student_server):
     session = student_server.StudentSession(dict(PROBLEM))
     session._react = lambda text: (_ for _ in ()).throw(RuntimeError("judge down"))

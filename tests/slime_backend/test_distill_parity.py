@@ -15,6 +15,8 @@ Megatron only where the pass runs.
 
 from __future__ import annotations
 
+from itertools import product
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -63,7 +65,7 @@ def _reference_gradient(student: torch.Tensor, teacher: torch.Tensor, divergence
     return dense.grad
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
 @pytest.mark.parametrize("seed", [0, 1])
 def test_token_divergence_matches_reference(divergence: str, seed: int) -> None:
@@ -76,7 +78,7 @@ def test_token_divergence_matches_reference(divergence: str, seed: int) -> None:
     assert all(entry >= 0 for entry in value.tolist())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
 def test_explicit_gradients_match_autograd_of_the_dense_form(divergence: str) -> None:
     student, teacher = _rows(5)
@@ -87,7 +89,7 @@ def test_explicit_gradients_match_autograd_of_the_dense_form(divergence: str) ->
     assert torch.allclose(student.grad, _reference_gradient(student, teacher, divergence), atol=1e-9)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_jsd_beta_weights_the_teacher_in_the_mixture() -> None:
     student, teacher = _rows(9)
 
@@ -99,7 +101,7 @@ def test_jsd_beta_weights_the_teacher_in_the_mixture() -> None:
         token_divergence(student, teacher, divergence="hellinger", tp_group=None, tp_world=1)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
 def test_float16_teacher_rows_with_the_storage_floor_keep_the_divergence_finite(divergence: str) -> None:
     # The teacher pass stores float16 rows clamped at -1e4; exp of the floor
@@ -123,7 +125,7 @@ def test_float16_teacher_rows_with_the_storage_floor_keep_the_divergence_finite(
 # --- the top-K representation ------------------------------------------------------
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
 def test_restricted_divergence_renormalizes_both_distributions_over_the_ids(divergence: str) -> None:
     student, teacher = _rows(10)
@@ -142,7 +144,7 @@ def test_restricted_divergence_renormalizes_both_distributions_over_the_ids(dive
     assert torch.allclose(student_at, torch.gather(torch.log_softmax(student, -1), -1, ids))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_sampled_reverse_kl_is_the_gap_with_the_score_function_gradient() -> None:
     student, teacher = _rows(11)
     sampled = torch.tensor([0, 3, 5, 7, 10])
@@ -161,18 +163,18 @@ def test_sampled_reverse_kl_is_the_gap_with_the_score_function_gradient() -> Non
     assert torch.allclose(logits.grad, gap[:, None] * (onehot - probs), atol=1e-9)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_sampled_reverse_kl_clips_gradient_but_preserves_reported_gap() -> None:
-    logits = torch.tensor([[-6.0, 0.0]] * 3, dtype=torch.float64, requires_grad=True)
+    gap = torch.arange(-4.0, 4.25, 0.25, dtype=torch.float64)
+    logits = torch.tensor([[-6.0, 0.0]] * len(gap), dtype=torch.float64, requires_grad=True)
     student_log_probs = logits.log_softmax(-1)[:, 0]
-    gap = torch.tensor([-4.0, 0.25, 4.0], dtype=torch.float64)
     teacher_log_probs = (student_log_probs.detach() - gap).requires_grad_()
 
     loss = sampled_reverse_kl(student_log_probs, teacher_log_probs, advantage_clip=1.0)
     loss.sum().backward()
 
-    scores = torch.tensor([[1.0, 0.0]] * 3, dtype=torch.float64) - logits.detach().softmax(-1)
-    expected_gradient = torch.tensor([-1.0, 0.25, 1.0], dtype=torch.float64)[:, None] * scores
+    scores = torch.tensor([1.0, 0.0], dtype=torch.float64) - logits.detach().softmax(-1)
+    expected_gradient = gap.clamp(-1.0, 1.0)[:, None] * scores
     torch.testing.assert_close(logits.grad, expected_gradient)
     torch.testing.assert_close(loss.detach(), gap)
     assert teacher_log_probs.grad is None
@@ -181,37 +183,32 @@ def test_sampled_reverse_kl_clips_gradient_but_preserves_reported_gap() -> None:
 # --- the importance weight and the teacher copy -------------------------------------
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("cap", [2.0, 0.5])
 def test_sequence_importance_weight_matches_reference(cap: float) -> None:
     student = torch.tensor([-0.5, -1.0, -0.2, -2.0], dtype=torch.float64)
     rollout = torch.tensor([-0.4, -2.0, -0.3, -0.1], dtype=torch.float64)
-    mask = torch.tensor([1, 1, 0, 1])
-
-    weight = sequence_importance_weight(student, rollout, mask, cap)
-
-    expected = distill.sequence_importance_weight(student.tolist(), rollout.tolist(), mask.tolist(), cap)
-    assert weight.item() == pytest.approx(expected, abs=1e-12)
-
-
-@pytest.mark.unit
-def test_sequence_importance_weight_of_an_untrained_sample_is_zero() -> None:
-    zeros = torch.zeros(3, dtype=torch.float64)
-    assert sequence_importance_weight(zeros, zeros, torch.zeros(3, dtype=torch.int64), 2.0).item() == 0.0
+    # Every subset of trained positions, including the all-masked sample.
+    for mask in product((0, 1), repeat=student.numel()):
+        weight = sequence_importance_weight(student, rollout, torch.tensor(mask), cap)
+        expected = distill.sequence_importance_weight(student.tolist(), rollout.tolist(), mask, cap)
+        assert weight.item() == pytest.approx(expected, abs=1e-12)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_teacher_weights_move_toward_the_actor_in_float32() -> None:
     # The reference's ref = 0.99 * ref + 0.01 * policy, accumulated where a
     # 1% step of a small change survives (bfloat16 would round it away).
     teacher = {"w": torch.full((4,), 1.0, dtype=torch.float32), "steps": torch.tensor([3])}
     actor = {"w": torch.full((4,), 1.0 + 2**-7, dtype=torch.bfloat16), "steps": torch.tensor([9])}
 
-    mix_teacher_weights(teacher, actor, 0.01)
-
-    assert torch.allclose(teacher["w"], torch.full((4,), 1.0 + 0.01 * 2**-7), rtol=0, atol=1e-6)
-    assert teacher["w"].dtype == torch.float32
-    assert teacher["steps"].tolist() == [3]
+    for rate in (0.0, 0.01, 0.5, 1.0):
+        teacher["w"].fill_(1.0)
+        for step in range(1, 5):
+            mix_teacher_weights(teacher, actor, rate)
+            expected = 1.0 + (1 - (1 - rate) ** step) * 2**-7
+            torch.testing.assert_close(teacher["w"], torch.full((4,), expected), rtol=0, atol=1e-6)
+            assert teacher["steps"].tolist() == [3]
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
         mix_teacher_weights(teacher, actor, 1.5)
 
@@ -385,7 +382,7 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> N
         dist.destroy_process_group()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(tmp_path) -> None:
     # Every rank sees one vocab shard and the all-reduced totals, the way
     # tensor-parallel Megatron hands the loss its logits; the gradient on a
@@ -402,10 +399,10 @@ def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(tmp
 # --- the teacher's weights -----------------------------------------------------------
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_moving_copy_is_seeded_from_the_actor_then_moves_toward_it_in_float32() -> None:
     actor = FakeActor()
-    teacher = MovingCopy(0.001)
+    teacher = teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.001))
 
     teacher.switch_in(actor)
     assert actor.active == TEACHER_TAG
@@ -428,10 +425,10 @@ def test_the_moving_copy_is_seeded_from_the_actor_then_moves_toward_it_in_float3
     assert actor.model["steps"].tolist() == [1]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_frozen_copy_keeps_the_seed() -> None:
     actor = FakeActor()
-    teacher = MovingCopy(0.0)
+    teacher = teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.0))
     teacher.switch_in(actor)
     teacher.switch_out(actor)
     actor.train_step(5.0)
@@ -444,10 +441,10 @@ def test_a_frozen_copy_keeps_the_seed() -> None:
         MovingCopy(1.0)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_separate_checkpoint_is_loaded_once_beside_the_actor() -> None:
     actor = FakeActor()
-    teacher = SeparateCheckpoint("/models/teacher")
+    teacher = teacher_weights(DistillAlgorithmSettings(teacher="separate", teacher_checkpoint="/models/teacher"))
 
     teacher.switch_in(actor)
     assert actor.loaded == [(TEACHER_TAG, "/models/teacher")]
@@ -467,17 +464,21 @@ def test_a_separate_checkpoint_is_loaded_once_beside_the_actor() -> None:
         SeparateCheckpoint(" ")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_current_weights_need_no_switch() -> None:
     actor = FakeActor()
-    teacher = CurrentWeights()
-    teacher.switch_in(actor)
-    teacher.switch_out(actor)
+    teacher = teacher_weights(DistillAlgorithmSettings(teacher_update_rate=1.0))
+    for step in range(1, 4):
+        actor.train_step(1.0)
+        teacher.switch_in(actor)
+        assert actor.model["w"].tolist() == [1.0 + step] * 3
+        teacher.switch_out(actor)
+        assert actor.model["steps"].tolist() == [step]
     assert actor.weights_backuper.backup_tags == set()
     assert actor.active == ACTOR_TAG
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_settings_pick_the_teacher_weights() -> None:
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=1.0)), CurrentWeights)
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.02)), MovingCopy)
@@ -486,7 +487,7 @@ def test_the_settings_pick_the_teacher_weights() -> None:
     assert isinstance(separate, SeparateCheckpoint)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
 def test_shard_normalization_keeps_the_log_denominator_under_large_offsets(divergence: str) -> None:
     from reef.train.slime_backend.objectives.distill.objective import ChunkedTokenDivergence
@@ -504,7 +505,7 @@ def test_shard_normalization_keeps_the_log_denominator_under_large_offsets(diver
     torch.testing.assert_close(student.grad, _reference_gradient(centered, teacher, divergence))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
 def test_a_divergence_keeps_its_precision_in_float32_when_the_logits_have_a_large_offset(divergence: str) -> None:
     """A model's logits can all be far from zero. The divergence does not depend on the offset, and near the end of a
@@ -517,7 +518,7 @@ def test_a_divergence_keeps_its_precision_in_float32_when_the_logits_have_a_larg
     assert torch.allclose(value.double(), exact, rtol=0, atol=2e-6)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_batched_full_vocab_and_topk_divergences_use_constant_collectives(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from types import SimpleNamespace
@@ -573,7 +574,7 @@ def test_batched_full_vocab_and_topk_divergences_use_constant_collectives(monkey
     assert ops == [dist.ReduceOp.MAX, dist.ReduceOp.SUM, dist.ReduceOp.SUM]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("chunk_size", [0, 1, 2, 3, 7])
 def test_full_vocabulary_divergences_cut_rows_across_samples_and_keep_values_and_gradients(
     monkeypatch: pytest.MonkeyPatch, chunk_size: int
@@ -611,7 +612,7 @@ def test_full_vocabulary_divergences_cut_rows_across_samples_and_keep_values_and
     torch.testing.assert_close(batched_student.grad, expected_student.grad)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_unlimited_chunk_size_reads_at_most_the_longest_sample_rows_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from types import SimpleNamespace
@@ -657,7 +658,7 @@ def test_unlimited_chunk_size_reads_at_most_the_longest_sample_rows_at_once(monk
     assert chunk_rows and max(chunk_rows) == 3
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("chunk_size", [0, 1, 2, 3, 7])
 def test_full_vocabulary_divergences_with_sampled_matches_values_and_gradients(
     monkeypatch: pytest.MonkeyPatch, chunk_size: int
@@ -699,7 +700,7 @@ def test_full_vocabulary_divergences_with_sampled_matches_values_and_gradients(
     torch.testing.assert_close(batched_student.grad, expected_student.grad)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_chunked_token_divergence_zero_rows_keeps_gradient_path(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from types import SimpleNamespace
@@ -740,7 +741,7 @@ def test_chunked_token_divergence_zero_rows_keeps_gradient_path(monkeypatch: pyt
     assert zero_student.grad is not None
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_full_vocabulary_chunking_never_concatenates_past_chunk_size(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from types import SimpleNamespace
@@ -792,7 +793,7 @@ def test_full_vocabulary_chunking_never_concatenates_past_chunk_size(monkeypatch
     assert max_vocab_cat_rows <= 2
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("sample_count", [1, 2, 8, 16])
 @pytest.mark.parametrize("temperature", [1.0, 0.7])
 @pytest.mark.parametrize("extra_padding", [0, 5])
@@ -984,7 +985,7 @@ def test_split_response_rows_matches_per_sample_slicing_and_allocates_one_logits
         assert torch.autograd.gradcheck(scalar_fn, (double_logits,))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
 @pytest.mark.parametrize("chunk_size", [0, 1, 3])
 def test_common_offsets_preserve_full_vocabulary_divergence_and_gradients(divergence: str, chunk_size: int) -> None:
@@ -1006,7 +1007,7 @@ def test_common_offsets_preserve_full_vocabulary_divergence_and_gradients(diverg
     torch.testing.assert_close(shifted_grad, grad)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("mode", ["full", "native", "selected"])
 @pytest.mark.parametrize("chunk", [0, 1])
 def test_teacher_and_old_policy_preserve_shifted_probabilities(monkeypatch, mode, chunk):

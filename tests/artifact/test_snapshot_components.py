@@ -57,7 +57,7 @@ class _RecordingValidator(ArtifactValidator):
         self.seen.append(artifact.local_path)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_component_ids_and_layout_survive_manifest_storage_and_a_new_revision() -> None:
     ids = {WEIGHTS: "w1", HARNESS: "h1", "tools": "t1"}
     for size in range(1, len(ids) + 1):
@@ -76,7 +76,7 @@ def test_component_ids_and_layout_survive_manifest_storage_and_a_new_revision() 
                 assert carried.relative_path(name) == (Path(".") if size == 1 else Path(name))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_absent_and_invalid_component_manifests() -> None:
     assert snapshot_components(None) is None
     assert snapshot_components({"runtime_load_id": "inc:1"}) is None
@@ -91,7 +91,7 @@ def test_absent_and_invalid_component_manifests() -> None:
         SnapshotComponents({})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_component_views_of_a_composed_snapshot(tmp_path: Path) -> None:
     weights = Artifact.local(
         tree(tmp_path / "w", {"adapter_config.json": "{}"}), metadata={"runtime_load_id": "inc:3"}
@@ -118,7 +118,7 @@ def test_component_views_of_a_composed_snapshot(tmp_path: Path) -> None:
         compose_snapshot({HARNESS: harness}, directory=tmp_path / "single")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_materialized_snapshots_keep_their_manifest_and_composed_staging_carries_components(tmp_path: Path) -> None:
     root = tmp_path / "root"
     tree(root / WEIGHTS, {"adapter_config.json": "{}"})
@@ -153,7 +153,7 @@ def test_materialized_snapshots_keep_their_manifest_and_composed_staging_carries
     assert TextFileTree().read_files(again.component(WEIGHTS)) == {"adapter_config.json": "{}"}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_view_of_a_selection_has_no_file_until_it_is_read_and_a_discard_removes_what_a_reader_made(
     tmp_path: Path,
 ) -> None:
@@ -196,7 +196,7 @@ def test_a_view_of_a_selection_has_no_file_until_it_is_read_and_a_discard_remove
     assert view.ref.revision not in repository.selections
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_components_route_each_capability_to_its_component(tmp_path: Path) -> None:
     runtime = StubInferenceRuntime()
     validator = _RecordingValidator()
@@ -227,10 +227,13 @@ def test_components_route_each_capability_to_its_component(tmp_path: Path) -> No
     assert runtime.activated_ids == [weights.artifact_id]
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_components_reject_ambiguous_component_sets() -> None:
-    with pytest.raises(ValueError, match="at most one component loads"):
-        ScenarioComponents(components={"a": ComponentSpec(kind="model"), "b": ComponentSpec(kind="model_adapter")})
+    for left in ("model", "model_adapter"):
+        for right in ("model", "model_adapter"):
+            for first, second in permutations(("a", "b")):
+                with pytest.raises(ValueError, match="at most one component loads"):
+                    ScenarioComponents(components={first: ComponentSpec(kind=left), second: ComponentSpec(kind=right)})
     with pytest.raises(ValueError, match="file tree"):
         ScenarioComponents(
             components={"a": ComponentSpec(files=TextFileTree()), "b": ComponentSpec(files=TextFileTree())}
@@ -283,7 +286,7 @@ def two_component_live(
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp_path: Path) -> None:
     runtime = StubInferenceRuntime()
     dispatcher = assemble_dispatcher(
@@ -439,7 +442,7 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: Path, monkeypatch: Any) -> None:
     repositories = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     with closing(SQLiteScenarioStorage(tmp_path / "store")) as storage:
@@ -529,7 +532,7 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
                 assert recovered.artifact_changes.restore(0) == initial
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_concurrent_first_readers_share_one_selection_view(tmp_path: Path, monkeypatch: Any) -> None:
     root = compose_snapshot(
         {
@@ -576,7 +579,7 @@ def test_concurrent_first_readers_share_one_selection_view(tmp_path: Path, monke
     assert first_view.component(HARNESS).local_path.joinpath("AGENTS.md").read_text() == "seed"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_restoring_a_selection_does_not_readmit_unchanged_component_artifacts(tmp_path: Path) -> None:
     class TrainedWeights(ArtifactValidator):
         """A training admission check that refuses the scenario's default seed."""
@@ -608,7 +611,7 @@ def test_restoring_a_selection_does_not_readmit_unchanged_component_artifacts(tm
             assert selected[WEIGHTS] == scenario.artifact_status()[WEIGHTS]["active"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_selection_recovers_after_record_append_before_head_movement(tmp_path: Path, monkeypatch: Any) -> None:
     repositories = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     with closing(SQLiteScenarioStorage(tmp_path / "store")) as storage:
@@ -644,7 +647,7 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
             )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: Path) -> None:
     """An activation reads the active selection and the artifact's snapshot only: the creation's bytes may be gone."""
     dispatcher = assemble_dispatcher(
@@ -679,7 +682,7 @@ def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: 
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tmp_path: Path) -> None:
     """The tree a rejected step served is the last one named; activating the served artifact changes nothing."""
     dispatcher = assemble_dispatcher(
@@ -722,7 +725,7 @@ def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tm
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_activation_and_a_restore_run_no_check(tmp_path: Path, monkeypatch: Any) -> None:
     """A stored artifact was admitted when it was stored and does not change, so selecting it checks nothing: no
     process fetches files to check them again."""
@@ -750,7 +753,7 @@ def test_an_activation_and_a_restore_run_no_check(tmp_path: Path, monkeypatch: A
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_two_readers_of_a_seedless_component_both_get_its_directory(tmp_path: Path, monkeypatch: Any) -> None:
     """Two inference threads read one snapshot after a harness commit: both find the weights leaf missing and
     the second must not fail on the directory the first made."""

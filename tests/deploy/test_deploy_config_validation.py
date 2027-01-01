@@ -27,7 +27,7 @@ def _write(tmp_path: Path, text: str) -> Path:
     return path
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_relative_config_uses_working_directory_not_installation(tmp_path: Path, monkeypatch) -> None:
     installed = tmp_path / "installed"
     installed.mkdir()
@@ -43,7 +43,7 @@ def test_relative_config_uses_working_directory_not_installation(tmp_path: Path,
     assert str(tmp_path / "stack.yaml") in str(caught.value)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_relative_cli_config_passes_a_temporary_resolved_config_to_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, captured_stack: dict[str, Any]
 ) -> None:
@@ -66,27 +66,33 @@ def test_relative_cli_config_passes_a_temporary_resolved_config_to_children(
     assert path.read_text() == source
 
 
-@pytest.mark.unit
-def test_malformed_yaml_is_a_config_error_naming_the_path(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_malformed_yaml_is_a_config_error_naming_the_path(tmp_path: Path, capsys) -> None:
     path = _write(tmp_path, "processes: [unclosed\n")
     with pytest.raises(DeployConfigError, match="not valid YAML") as caught:
         load_config(path)
     assert str(path) in str(caught.value)
+    with pytest.raises(SystemExit) as exited:
+        cli_main(["serve", "-c", str(path)])
+    assert exited.value.code == 2
+    assert str(caught.value) in capsys.readouterr().err
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_non_object_root_is_a_config_error(tmp_path: Path) -> None:
-    path = _write(tmp_path, "- not\n- an\n- object\n")
-    with pytest.raises(DeployConfigError, match="must be a YAML object at the root, not list"):
-        load_config(path)
+    for text, kind in (("- not\n- an\n- object\n", "list"), ("1", "int"), ("true", "bool"), ("word", "str")):
+        path = _write(tmp_path, text)
+        with pytest.raises(DeployConfigError, match=f"must be a YAML object at the root, not {kind}"):
+            load_config(path)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_empty_file_loads_as_an_empty_config(tmp_path: Path) -> None:
-    assert load_config(_write(tmp_path, "")) == {}
+    for empty in ("", "  ", "\n", "# comment\n", "---\n", "{}"):
+        assert load_config(_write(tmp_path, empty)) == {}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_directory_is_reported_as_an_unreadable_config(tmp_path: Path, capsys) -> None:
     with pytest.raises(SystemExit) as caught:
         cli_main(["serve", "-c", str(tmp_path)])
@@ -96,7 +102,7 @@ def test_directory_is_reported_as_an_unreadable_config(tmp_path: Path, capsys) -
     assert "Traceback" not in message
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("value", [None, "", " \t "])
 def test_required_environment_variables_report_all_missing_fields(tmp_path: Path, monkeypatch, value) -> None:
     for name in ("REEF_TEST_URL", "REEF_TEST_MODEL"):
@@ -124,7 +130,7 @@ def test_required_environment_variables_report_all_missing_fields(tmp_path: Path
     assert "secret-value-must-not-appear" not in message
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_required_environment_values_resolve_and_optional_values_can_be_empty(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("REEF_TEST_MODEL", "provider/model")
     monkeypatch.delenv("REEF_TEST_KEY", raising=False)
@@ -144,7 +150,7 @@ def test_required_environment_values_resolve_and_optional_values_can_be_empty(tm
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("example", ["recipes/beta/reefine/examples"])
 def test_example_missing_environment_fails_before_launch_without_traceback(example, monkeypatch, capsys) -> None:
     for name in ("REEF_UPSTREAM_URL", "REEF_UPSTREAM_API_KEY"):
@@ -206,40 +212,31 @@ def test_the_worker_receives_the_same_arguments_from_a_list_or_a_quoted_command(
         worker.shutdown()
 
 
-@pytest.mark.unit
-def test_processes_must_be_a_non_empty_list_of_named_objects() -> None:
-    with pytest.raises(DeployConfigError, match="non-empty 'processes' list"):
-        validate_processes({}, "stack.yaml")
-    with pytest.raises(DeployConfigError, match="non-empty 'processes' list"):
-        validate_processes({"processes": []}, "stack.yaml")
-    with pytest.raises(DeployConfigError, match=r"processes\[0\] must be an object, not str"):
-        validate_processes({"processes": ["not-an-object"]}, "stack.yaml")
-    with pytest.raises(DeployConfigError, match=r"processes\[1\] must have a non-empty 'name'"):
-        validate_processes({"processes": [{"name": "a", "command": "a"}, {"command": "x"}]}, "stack.yaml")
+@pytest.mark.property
+def test_process_lists_reject_bad_entries_at_every_position() -> None:
+    for config in ({}, {"processes": []}):
+        with pytest.raises(DeployConfigError, match="non-empty 'processes' list"):
+            validate_processes(config, "stack.yaml")
+    services = [{"name": name, "command": name} for name in ("worker", "api", "proxy")]
+    assert validate_processes({"processes": services}, "stack.yaml") == services
+
+    def validate(index, entry):
+        validate_processes({"processes": [*services[:index], entry, *services[index:]]}, "stack.yaml")
+
+    for index in range(len(services) + 1):
+        with pytest.raises(DeployConfigError, match=rf"processes\[{index}\] must be an object, not str"):
+            validate(index, "not-an-object")
+        with pytest.raises(DeployConfigError, match=rf"processes\[{index}\] must have a non-empty 'name'"):
+            validate(index, {"command": "x"})
+        for command in (None, "", [], [""], ["python", 3]):
+            with pytest.raises(DeployConfigError, match="non-empty 'command' string or list of strings"):
+                validate(index, {"name": "extra", "command": command})
+    for repeated in (services[:2], services[:2][::-1]):
+        with pytest.raises(DeployConfigError, match="process names must be unique; duplicated: api, worker"):
+            validate_processes({"processes": [*services, *repeated]}, "stack.yaml")
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("command", [None, "", [], [""], ["python", 3]])
-def test_service_command_must_be_a_string_or_string_list(command) -> None:
-    with pytest.raises(DeployConfigError, match="non-empty 'command' string or list of strings"):
-        validate_processes({"processes": [{"name": "worker", "command": command}]}, "stack.yaml")
-
-
-@pytest.mark.unit
-def test_duplicate_process_names_are_named() -> None:
-    config = {
-        "processes": [
-            {"name": "worker", "command": "worker"},
-            {"name": "api", "command": "api"},
-            {"name": "worker", "command": "worker"},
-            {"name": "api", "command": "api"},
-        ]
-    }
-    with pytest.raises(DeployConfigError, match="process names must be unique; duplicated: api, worker"):
-        validate_processes(config, "stack.yaml")
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_cli_overrides_satisfy_required_environment_references(
     tmp_path: Path, monkeypatch, captured_stack: dict[str, Any]
 ) -> None:

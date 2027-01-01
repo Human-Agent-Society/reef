@@ -38,7 +38,7 @@ def tree_root(directory: Path, files: dict[str, str]) -> ScenarioRoot:
     return ScenarioRoot(Artifact.local(directory), ITEM)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("adapter", ["pi", "codex"])
 def test_the_facts_of_the_settings_answer_as_the_component_of_the_same_settings(tmp_path, adapter) -> None:
     settings = settings_of(tmp_path, adapter)
@@ -63,7 +63,7 @@ def test_the_facts_of_the_settings_answer_as_the_component_of_the_same_settings(
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_settings_that_name_no_adapter_state_no_facts(tmp_path) -> None:
     with pytest.raises(ConfigError, match="no-such-adapter"):
         HarnessFacts.from_settings(settings_of(tmp_path, "no-such-adapter"))

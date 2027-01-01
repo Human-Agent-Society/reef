@@ -69,7 +69,7 @@ def empty_loss(name, logits, monkeypatch):
             sys.modules[module] = previous
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.usefixtures("without_torch_compile")
 @pytest.mark.parametrize("name", ["distill", "importance_sampling", "tttd", "openclawrl"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])

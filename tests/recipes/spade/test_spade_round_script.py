@@ -84,7 +84,7 @@ def designer_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
 # --------------------------------------------------------------------------------------------- the prompts and replies
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("skill", [None, "repair"])
 @pytest.mark.parametrize("grounding", ["", "how a cron table works", "how a cron table works " * 300])
 def test_a_prompt_holds_the_target_the_limits_the_experience_and_the_grounding(
@@ -197,7 +197,7 @@ REFUSED_REPLIES = {
 }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(("text", "holds"), SOUND_REPLIES.values(), ids=SOUND_REPLIES)
 def test_a_sound_reply_becomes_a_harbor_task(
     text: str, holds: dict[str, str], designer_module: ModuleType, tmp_path: Path
@@ -216,23 +216,29 @@ def test_a_sound_reply_becomes_a_harbor_task(
     }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(("text", "refusal"), REFUSED_REPLIES.values(), ids=REFUSED_REPLIES)
 def test_a_reply_without_a_sound_task_is_refused_with_the_reason(
     text: str, refusal: str, designer_module: ModuleType
 ) -> None:
-    with pytest.raises(designer_module.ReplyRefusedError, match=re.escape(refusal)):
-        designer_module.task_files(text)
+    for framing in ("", "\n", "  \n\n"):
+        with pytest.raises(designer_module.ReplyRefusedError, match=re.escape(refusal)):
+            designer_module.task_files(framing + text + framing)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_two_tasks_with_one_content_hash_differ_only_in_the_hint(designer_module: ModuleType) -> None:
-    texts = (reply(1), reply(1, hint=False), reply(2))
-    same, without_hint, other = (designer_module.content_hash(designer_module.task_files(text)) for text in texts)
-    assert same == without_hint != other
+    distinct = set()
+    for port in range(1, 21):
+        files = designer_module.task_files(reply(port))
+        digest = designer_module.content_hash(files)
+        assert digest == designer_module.content_hash(designer_module.task_files(reply(port, hint=False)))
+        assert digest == designer_module.content_hash(dict(reversed(files.items())))
+        assert digest not in distinct
+        distinct.add(digest)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: ModuleType) -> None:
     def errors(dockerfile: str) -> str:
         with pytest.raises(designer_module.ReplyRefusedError) as refused:
@@ -245,7 +251,7 @@ def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: Module
     assert "needs FROM" in errors("RUN apt-get install tmux \\\nFROM ubuntu:24.04\n")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_block_of_a_reply_is_the_one_that_a_single_pattern_finds(designer_module: ModuleType) -> None:
     # One pattern can find the block in one search, but its time grows with the square of the reply.
     block = re.compile(
@@ -288,7 +294,7 @@ HOSTILE_REPLIES = {
 }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("text", HOSTILE_REPLIES.values(), ids=HOSTILE_REPLIES)
 def test_the_parse_of_a_long_reply_takes_little_time(text: str, designer_module: ModuleType) -> None:
     began = time.process_time()
@@ -298,7 +304,7 @@ def test_the_parse_of_a_long_reply_takes_little_time(text: str, designer_module:
     assert time.process_time() - began < 20
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("paths", [("a/b", "A/c"), ("a", "a/b"), ("x.sh", "X.sh"), ("a/b/c", "a/B")])
 def test_paths_that_one_file_system_folds_together_are_refused(
     paths: tuple[str, str], designer_module: ModuleType
@@ -1068,7 +1074,7 @@ def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
     assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_example_trains_and_plays_with_one_agent() -> None:
     config = json.loads((EXAMPLE / "config.json").read_text())
     rollout = config["job_parameters"]["rollout"]

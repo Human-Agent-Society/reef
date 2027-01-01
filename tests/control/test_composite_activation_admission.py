@@ -71,7 +71,7 @@ def _step(scenario: Scenario, component: str) -> str:
     return scenario.repository.require_current_artifact().revision
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_local_cycle_clears_only_the_errors_it_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The weights worker's failure stays in the status while a harness cycle runs after the wake."""
     dispatcher = _dispatcher(tmp_path)
@@ -103,7 +103,7 @@ def test_a_local_cycle_clears_only_the_errors_it_recorded(tmp_path: Path, monkey
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_activating_a_held_harness_artifact_leaves_held_admission_closed(tmp_path: Path) -> None:
     """The activation binds the held harness to the weights that serve now, so it loads nothing."""
     harness = ComponentJobs(HARNESS, tmp_path / "candidates")
@@ -134,7 +134,7 @@ def test_activating_a_held_harness_artifact_leaves_held_admission_closed(tmp_pat
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_activation_record_leaves_the_active_artifact_and_a_retry_completes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -171,7 +171,7 @@ def test_a_failed_activation_record_leaves_the_active_artifact_and_a_retry_compl
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_weights_start_the_training_component_refuses_is_refused_before_anything_changes(tmp_path: Path) -> None:
     """The training component imports the snapshot as the next job's start; one it cannot train from refuses the
     new start before any record lands, and serving stays as it was."""
@@ -227,7 +227,7 @@ class PinnedSource(DirectorySource):
         return {REFERENCE_FILE: json.dumps(HuggingFaceRevision("org/harness", "0" * 40).to_dict()).encode()}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_binds_one_component_on_the_active_selection_and_activates_nothing(tmp_path: Path) -> None:
     dispatcher = _dispatcher(tmp_path, harness_spec=IMPORTING_HARNESS)
     imported_dir = tmp_path / "imported"
@@ -296,7 +296,7 @@ def test_an_import_binds_one_component_on_the_active_selection_and_activates_not
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_served_harness_binds_the_weights_served_now_and_leaves_the_active_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
-from itertools import batched
+from itertools import batched, product
 
 import pytest
 from tests.support.chat_templates import CharTemplate
@@ -24,7 +24,7 @@ from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("rewards", "expected"),
     [
@@ -54,16 +54,20 @@ def test_adaptive_entropic_advantages_match_pinned_reference(rewards, expected) 
     # port uses float64 so values match well within this tolerance.
     assert advantages == pytest.approx(expected, rel=1e-6, abs=1e-7)
     assert math.isfinite(beta)
+    reversed_advantages, reversed_beta = adaptive_entropic_advantages(rewards[::-1])
+    assert reversed_advantages == pytest.approx(advantages[::-1])
+    assert reversed_beta == pytest.approx(beta)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_adaptive_entropic_advantages_refuse_a_group_of_two() -> None:
     # The KL of two rollouts never reaches log(2), so the winner's advantage approaches 1 / epsilon = 1e12.
-    with pytest.raises(ValueError, match="at least three"):
-        adaptive_entropic_advantages([1.0, 0.0])
+    for pair in product((-1.0, 0.0, 1.0), repeat=2):
+        with pytest.raises(ValueError, match="at least three"):
+            adaptive_entropic_advantages(pair)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("rewards", "expected"),
     [
@@ -73,12 +77,12 @@ def test_adaptive_entropic_advantages_refuse_a_group_of_two() -> None:
     ],
 )
 def test_adaptive_entropic_advantages_are_bounded_for_three_rollouts_and_ties(rewards, expected) -> None:
-    advantages, _ = adaptive_entropic_advantages(rewards)
+    for offset in range(len(rewards)):
+        rotated, _ = adaptive_entropic_advantages(rewards[offset:] + rewards[:offset])
+        assert rotated == pytest.approx(expected[offset:] + expected[:offset], rel=1e-9, abs=1e-9)
 
-    assert advantages == pytest.approx(expected, rel=1e-9, abs=1e-9)
 
-
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("power", [0, 48, 60, 66, 256, 1023])
 @pytest.mark.parametrize("scores", [(1, 0, 0), (0, -1, -1), (1, 0, -1), (0, 1, -1, 0, 1)])
 def test_a_change_of_reward_units_preserves_the_kl_and_each_advantage(scores: tuple[int, ...], power: int) -> None:
@@ -107,16 +111,21 @@ def segmented_attempt(
     return tuple(base.with_training(segment={"index": index, "count": count}) for index in range(count))
 
 
-@pytest.mark.unit
-def test_group_attempts_groups_consecutive_segments_and_keeps_unsegmented_samples() -> None:
-    first = segmented_attempt("a", 1.0, 3)
-    second = segmented_attempt("b", 0.0, 1)
-    third = segmented_attempt("c", 0.5, 2)
+@pytest.mark.property
+def test_segments_recover_exact_attempts_and_reject_group_boundaries() -> None:
     assert group_attempts(()) == ()
-    assert group_attempts((*first, *second, *third)) == (first, second, third)
+    for a, b, c in product(range(1, 4), repeat=3):
+        first = segmented_attempt("a", 1.0, a)
+        second = segmented_attempt("b", 0.0, b)
+        third = segmented_attempt("c", 0.5, c)
+        assert group_attempts((*first, *second, *third)) == (first, second, third)
+        for index in range(1, a):
+            changed = replace(first[index], group_id="another")
+            with pytest.raises(ValueError, match="same group_id"):
+                group_attempts((*first[:index], changed, *first[index + 1 :]))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("segments", "message"),
     [
@@ -142,8 +151,15 @@ def test_group_attempts_refuses_malformed_segment_runs(segments, message: str) -
         group_attempts(samples)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_attempt_reward_checks_every_segment() -> None:
+    for count in range(2, 6):
+        attempt = segmented_attempt("a", 1.0, count)
+        other = segmented_attempt("a", 0.0, count)
+        assert attempt_reward(attempt) == 1.0
+        for index in range(count):
+            with pytest.raises(ValueError, match="share the same reward"):
+                attempt_reward((*attempt[:index], other[index], *attempt[index + 1 :]))
     int_seg = recorded_trajectory("a", {}, 1).with_training(segment={"index": 0, "count": 2})
     float_seg = recorded_trajectory("a", {}, 1.0).with_training(segment={"index": 1, "count": 2})
     assert attempt_reward((int_seg, float_seg)) == 1.0
@@ -157,15 +173,7 @@ def test_attempt_reward_checks_every_segment() -> None:
         attempt_reward(())
 
 
-@pytest.mark.unit
-def test_group_attempts_refuses_segments_crossing_group_id() -> None:
-    first = replace(recorded_trajectory("a", {}, 1.0), group_id="g1").with_training(segment={"index": 0, "count": 2})
-    second = replace(recorded_trajectory("a", {}, 1.0), group_id="g2").with_training(segment={"index": 1, "count": 2})
-    with pytest.raises(ValueError, match="same group_id"):
-        group_attempts((first, second))
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_small_groups_count_attempts_even_when_their_segments_could_fill_a_group() -> None:
     pair = (*segmented_attempt("a", 1.0, 3, group="pair"), *segmented_attempt("b", 0.0, 1, group="pair"))
     solo = segmented_attempt("c", 1.0, 3, group="solo")

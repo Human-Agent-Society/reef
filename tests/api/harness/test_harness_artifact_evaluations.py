@@ -357,7 +357,7 @@ def test_a_rollout_starts_only_while_the_scenario_serves_the_model_of_its_evalua
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_route_with_weights_is_the_one_of_its_artifact() -> None:
     runtime = CurrentWeightsRuntime()
     served = ServedArtifact("weights-1", "http://engine.test", "base")
@@ -475,7 +475,7 @@ def test_an_evaluation_waits_until_the_active_version_serves(dispatcher_stack, t
         runtime.loads.set()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_route_stays_while_its_version_and_its_serving_config_are_the_ones_of_the_scenario() -> None:
     status = Mock(current_request=lambda scenario: None)
     admission = EvaluationAdmission.__new__(EvaluationAdmission)
@@ -511,7 +511,7 @@ def test_a_route_stays_while_its_version_and_its_serving_config_are_the_ones_of_
     admission.check_model_stays(refused, served, {"temperature": 0.5})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_automatic_evaluation_waits_for_the_model_of_its_scenario(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

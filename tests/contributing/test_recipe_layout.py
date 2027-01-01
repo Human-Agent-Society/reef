@@ -56,7 +56,7 @@ def absolute_imports(source: str) -> Iterator[str]:
             yield node.module
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 @pytest.mark.parametrize("recipe", sorted(RECIPES), ids=lambda path: path.name)
 def test_a_recipe_has_the_whole_standard_layout(recipe: Path) -> None:
     assert RECIPES[recipe] == {"README.md", "recipe", "examples"}
@@ -74,7 +74,7 @@ def test_a_recipe_has_the_whole_standard_layout(recipe: Path) -> None:
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("is_checkout", [True, False])
 def test_what_a_run_of_an_example_leaves_is_no_part_of_a_recipe(tmp_path: Path, is_checkout: bool) -> None:
     for name in ("recipes/README.md", "recipes/one/README.md", "recipes/beta/two/recipe/recipe.yml"):
@@ -93,7 +93,7 @@ def test_what_a_run_of_an_example_leaves_is_no_part_of_a_recipe(tmp_path: Path, 
     assert recipe_children(tmp_path)[recipes / "one"] == {"README.md", "notes.txt"}
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 @pytest.mark.parametrize("recipe", sorted(RECIPES), ids=lambda path: path.name)
 def test_a_recipe_readme_has_the_standard_headings_in_order(recipe: Path) -> None:
     text = (recipe / "README.md").read_text(encoding="utf-8")
@@ -105,7 +105,7 @@ def test_a_recipe_readme_has_the_standard_headings_in_order(recipe: Path) -> Non
     ), "link each result, or write: No measured results."
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 @pytest.mark.parametrize("recipe", sorted(RECIPES), ids=lambda path: path.name)
 def test_a_round_script_imports_nothing_of_the_repository(recipe: Path) -> None:
     # The script runs in a container of its image, which has reef_client and neither Reef nor the cookbook.
@@ -118,7 +118,7 @@ def test_a_round_script_imports_nothing_of_the_repository(recipe: Path) -> None:
         assert not imported, f"{path.relative_to(REPO_ROOT)}: import from src/, reef_client or the image: {imported}"
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 @pytest.mark.parametrize("harness", HARNESSES, ids=lambda path: path.parent.name)
 def test_an_example_harness_is_a_package_of_its_own_that_loads_harbor_late(harness: Path) -> None:
     example = harness.parent
@@ -141,7 +141,7 @@ def test_an_example_harness_is_a_package_of_its_own_that_loads_harbor_late(harne
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.unit
+@pytest.mark.acceptance
 @pytest.mark.parametrize("recipe", sorted(RECIPES), ids=lambda path: path.name)
 def test_each_catalog_and_the_site_navigation_name_a_recipe(recipe: Path) -> None:
     directory = recipe.relative_to(REPO_ROOT / "recipes")

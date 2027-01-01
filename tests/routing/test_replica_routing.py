@@ -118,7 +118,7 @@ async def wait_for_ready_status(client: TestClient, status: int) -> None:
             await asyncio.sleep(0.01)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_manifest_scenario_is_routed_and_recorded_and_others_keep_the_ordinary_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -160,7 +160,7 @@ def test_a_manifest_scenario_is_routed_and_recorded_and_others_keep_the_ordinary
     assert {entry["router_config_hash"] for entry in routing} == {ROUTER_HASH}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_client_token_calls_a_manifest_scenario_only_when_it_is_registered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
@@ -197,7 +197,7 @@ def test_a_client_token_calls_a_manifest_scenario_only_when_it_is_registered(
     assert len(stored_records(tmp_path)) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_readiness_follows_the_router_and_needs_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> None:
         async with replica(tmp_path, monkeypatch) as (client, router):
@@ -226,7 +226,7 @@ def test_readiness_follows_the_router_and_needs_no_token(tmp_path: Path, monkeyp
     assert stored_records(tmp_path)[0]["metadata"]["routing"]["router_config_hash"] == RUNTIME_HASH  # type: ignore[index]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_stopping_the_replica_stores_the_record_of_an_open_stream(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -243,7 +243,7 @@ def test_stopping_the_replica_stores_the_record_of_an_open_stream(
     assert routing["delivery_outcome"] == "incomplete"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_verified_runtime_hash_calls_hashes_and_ready_concurrently(tmp_path: Path) -> None:
     import threading
 
@@ -268,7 +268,7 @@ def test_verified_runtime_hash_calls_hashes_and_ready_concurrently(tmp_path: Pat
     assert asyncio.run(router.verified_runtime_hash()) == RUNTIME_HASH
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_replica_with_a_manifest_checks_the_named_models_and_serves_none(tmp_path: Path) -> None:
     path = tmp_path / "manifest.yaml"
     path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")
@@ -287,7 +287,7 @@ def test_a_replica_with_a_manifest_checks_the_named_models_and_serves_none(tmp_p
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_replica_refuses_settings_that_cannot_route(tmp_path: Path) -> None:
     path = tmp_path / "manifest.yaml"
     path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")
@@ -298,7 +298,7 @@ def test_a_replica_refuses_settings_that_cannot_route(tmp_path: Path) -> None:
         build_service_app("inference", replace(settings, tokens=()), environ=ENVIRONMENT)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_replica_refuses_a_manifest_without_its_router_image_before_any_routing_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -316,7 +316,7 @@ def test_a_replica_refuses_a_manifest_without_its_router_image_before_any_routin
         build_service_app("inference", external_settings(tmp_path, path), environ=ENVIRONMENT)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_external_routing_is_only_for_the_inference_component(tmp_path: Path) -> None:
     path = tmp_path / "manifest.yaml"
     path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")
@@ -346,7 +346,7 @@ def test_external_routing_is_only_for_the_inference_component(tmp_path: Path) ->
         orchestrator.main(["--config", str(config)])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_render_writes_a_router_config_bound_to_the_replica_loopback(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -399,7 +399,7 @@ async def read_raw_chat_stream(port: int, body: bytes, extra_headers: bytes = b"
     return bytes(sent)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("case", ["latin1-tag", "lone-surrogate"])
 def test_a_routed_stream_with_latin1_tag_or_lone_surrogate_succeeds_and_persists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -438,7 +438,7 @@ def test_a_routed_stream_with_latin1_tag_or_lone_surrogate_succeeds_and_persists
         assert "routing" in metadata
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("case", ["reef-error", "service-unavailable"])
 def test_a_routed_stream_whose_persistence_fails_aborts_without_a_second_response(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str

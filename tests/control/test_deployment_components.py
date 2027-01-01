@@ -141,7 +141,7 @@ class RootFiles(StubTrainingComponent):
         return self.base_start
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_each_component_of_an_item_root_is_checked_by_its_own_backend(tmp_path: Path) -> None:
     def root(name: str, weights_file: str, harness_file: str) -> ScenarioRoot:
         for component, file_name in (("weights", weights_file), ("harness", harness_file)):
@@ -189,7 +189,7 @@ class EchoHandler(InferenceHandler):
         raise NotImplementedError
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: Path) -> None:
     """The harness head of a flat scenario is the served artifact, found on the chain when the log keeps no rows."""
     tree = tmp_path / "seed"
@@ -227,7 +227,7 @@ def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: P
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_evaluation_route_serves_a_loaded_scenario_and_records_nothing(tmp_path: Path) -> None:
     with closing(serve(tmp_path, live=composite_live({"AGENTS.md": "seed"}))) as dispatcher:
         scenario = dispatcher.lifecycle.registry.get_or_create("agent")
@@ -262,7 +262,7 @@ def test_the_evaluation_route_serves_a_loaded_scenario_and_records_nothing(tmp_p
         assert dispatcher.lifecycle.registry.get_or_create("other", allow_implicit_creation=False) is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("composite", [True, False])
 def test_only_a_deployment_of_several_components_evaluates_through_the_service(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, composite: bool
@@ -303,7 +303,7 @@ def test_only_a_deployment_of_several_components_evaluates_through_the_service(
         assert built["hold"] is False and built["live"].served_endpoint is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_deployment_of_weights_and_a_harness_names_its_harness_component_in_its_served_endpoint() -> None:
     live = LiveObjects(
         runtime=StubInferenceRuntime(),
@@ -322,7 +322,7 @@ def test_a_deployment_of_weights_and_a_harness_names_its_harness_component_in_it
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_composed_snapshot_links_carried_files_and_tolerates_an_empty_component(tmp_path: Path) -> None:
     weights = tmp_path / "w"
     weights.mkdir()
@@ -336,7 +336,7 @@ def test_composed_snapshot_links_carried_files_and_tolerates_an_empty_component(
     assert TextFileTree().read_files(composed.component("harness")) is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_scenario_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -386,7 +386,7 @@ class WeightJobs(FileJobs):
         return CONFIG_START
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_trains_the_weights_and_carries_the_harness_tree(tmp_path: Path) -> None:
     """A deployment that trains weights and declares a harness, whose scenario runs no recipe: a request's job makes
     a weights artifact, and the snapshot that publishes it carries the tree."""
@@ -430,7 +430,7 @@ class CountedChecks(ArtifactValidator):
             raise ValueError("validator refused the artifact")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_check_of_a_component_judges_each_tree_of_a_commit_once_and_no_carried_component(tmp_path: Path) -> None:
     """The facts of the harness backend declare the check of the harness component. It admits each commit of that
     component before the commit is stored, and a tree that it refuses is not published. An activation runs no check,

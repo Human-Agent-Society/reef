@@ -118,7 +118,7 @@ def worker_types(tmp_path: Path, components: frozenset[str]) -> set[type]:
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> None:
     control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker, RoundLoop}
     assert worker_types(tmp_path / "all", frozenset(SERVICE_NAMES)) == control | {
@@ -142,7 +142,7 @@ def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> 
         service_names(frozenset())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failing_step", ["with_service_connections", "harness_components"])
 def test_a_refused_service_connection_closes_the_coordination_store_and_the_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_step: str
@@ -506,7 +506,7 @@ class RefusedActivation(RoundActivation):
         raise AssertionError(f"no round of {scenario} was decided")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_control_learns_of_requests_jobs_and_routes_that_other_processes_add() -> None:
     registry = SimpleNamespace(loaded_scenarios=lambda: ())
     queue = memory_coordination().work_queue
@@ -576,7 +576,7 @@ def test_control_learns_of_requests_jobs_and_routes_that_other_processes_add() -
         assert changes.woken == (["math"] if routes else [])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_watcher_reads_the_rounds_that_the_queue_holds_in_small_parts(monkeypatch) -> None:
     # The item of a round holds its carried files, so one read of a long history would fill the memory of control.
     registry = SimpleNamespace(loaded_scenarios=lambda: ())
@@ -605,7 +605,7 @@ def test_the_watcher_reads_the_rounds_that_the_queue_holds_in_small_parts(monkey
     assert read_counts == [ROUNDS_PER_READ, ROUNDS_PER_READ, 1]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failed_queue", [CHECKS_QUEUE, RECIPE_ROUNDS_QUEUE])
 def test_a_failed_read_of_checks_or_rounds_does_not_stop_the_wake_of_a_request_or_a_route(
     monkeypatch: pytest.MonkeyPatch, failed_queue: str
@@ -646,7 +646,7 @@ def test_a_failed_read_of_checks_or_rounds_does_not_stop_the_wake_of_a_request_o
     assert changes.woken == ["math", "code", "check"] and round_loop.woken.is_set()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_inference_component_answers_from_served_models_alone(tmp_path: Path) -> None:
     async def run() -> None:
         app = build_service_app("inference", settings(tmp_path))
@@ -663,7 +663,7 @@ def test_the_inference_component_answers_from_served_models_alone(tmp_path: Path
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_inference_service_without_a_serving_runtime_still_checks_scenario_registration(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -691,7 +691,7 @@ def test_the_inference_service_without_a_serving_runtime_still_checks_scenario_r
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("layout", "model_status", "report_status"),
     [("one process", 400, 400), ("control", 404, 400), ("inference", 400, 404), ("data", 404, 404)],
@@ -733,7 +733,7 @@ def weight_settings(tmp_path: Path, training: dict, inference: dict | None = Non
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("service", sorted(set(SERVICE_NAMES) - {"training", "inference"}))
 def test_only_the_training_service_builds_the_training_component(tmp_path: Path, service: str) -> None:
     # The factory of this deployment raises when it builds a component: only its facts work.
@@ -749,7 +749,7 @@ def test_only_the_training_service_builds_the_training_component(tmp_path: Path,
         assembly.build_dispatcher(deployment, environ={}, components=frozenset({service, "training"}))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_control_of_a_split_deployment_serves_its_routes_without_a_training_component(tmp_path: Path) -> None:
     deployment = weight_settings(tmp_path, {"backend": "tests.support.training_deployment:FactsOnlyDeployment"})
     app = assembly.build_app(deployment, environ={}, components=frozenset({"control"}))
@@ -781,7 +781,7 @@ def test_control_of_a_split_deployment_serves_its_routes_without_a_training_comp
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_inference_service_serves_an_activated_artifact_without_a_training_component(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -829,7 +829,7 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_the_facts(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -860,7 +860,7 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
         live.runtime.shutdown()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its_component() -> None:
     component = StubTrainingComponent()
     with_component = LiveObjects(training=component)
@@ -883,7 +883,7 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
     assert from_component.components["weights"].layout.resolves_references
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_evaluation_service_starts_the_finish_timeout_of_its_rollouts_when_it_shuts_down(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -920,7 +920,7 @@ def test_the_evaluation_service_starts_the_finish_timeout_of_its_rollouts_when_i
     assert dispatcher.workers.snapshot() == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_one_process_app_begins_to_stop_its_workers_in_its_first_shutdown_hook(tmp_path: Path) -> None:
     # A later shutdown hook can wait, such as the finalization of managed requests: the workers' stop starts first.
     app = assembly.build_app(settings(tmp_path), environ={})
@@ -933,22 +933,26 @@ def test_the_one_process_app_begins_to_stop_its_workers_in_its_first_shutdown_ho
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_harness_service_needs_a_deployment_that_evolves_a_harness(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="has no harness section, so it has no harness service"):
         build_service_app("harness", settings(tmp_path))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_reef_serve_names_one_service_with_service() -> None:
+    from reef.execution.workers import SERVICE_NAMES
+
     parser = build_serve_parser()
-    assert parser.parse_args(["--service", "evaluation"]).service == "evaluation"
+    assert "evaluation" in SERVICE_NAMES
+    for name in SERVICE_NAMES:
+        assert parser.parse_args(["--service", name]).service == name
     assert parser.parse_args([]).service is None
     with pytest.raises(SystemExit):
         parser.parse_args(["--service", "router"])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.usefixtures("clean_environment")
 def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monkeypatch) -> None:
     from aiohttp import web
@@ -1008,7 +1012,7 @@ def _import_weights(control: Dispatcher, tmp_path: Path) -> str:
     return imported.artifact_id
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data_service_loaded(
     tmp_path: Path,
 ) -> None:
@@ -1025,7 +1029,7 @@ def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_evaluation_reads_do_not_wait(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1069,7 +1073,7 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Path, monkeypatch) -> None:
     control, data = _control_and_data(tmp_path)
     try:
@@ -1094,7 +1098,7 @@ def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Pa
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serving_read_returns_missing_when_control_deletes_during_reload(tmp_path: Path, monkeypatch) -> None:
     control, data = _control_and_data(tmp_path)
     try:
@@ -1115,7 +1119,7 @@ def test_serving_read_returns_missing_when_control_deletes_during_reload(tmp_pat
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next_read_loads_again(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1148,7 +1152,7 @@ def _listed(dispatcher: Dispatcher) -> tuple[dict[str, object], ...]:
     return dispatcher.artifacts.list_artifacts("math")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_data_service_serves_the_data_routes_and_the_reads_and_control_alone_serves_neither_data_nor_writes(
     tmp_path: Path,
 ) -> None:
@@ -1172,7 +1176,7 @@ def test_the_data_service_serves_the_data_routes_and_the_reads_and_control_alone
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_data_service_maintains_its_data_store_on_one_thread_that_answers_no_route(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1202,7 +1206,7 @@ def test_the_data_service_maintains_its_data_store_on_one_thread_that_answers_no
     assert len(set(maintenance_threads)) == 1 and not route_threads & set(maintenance_threads)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispatcher_stack, tmp_path: Path) -> None:
     coordination = memory_coordination()
     assert coordination.control_lease.acquire("control-other") is not None
@@ -1212,7 +1216,7 @@ def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispat
         )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(monkeypatch) -> None:
     dispatcher = assemble_dispatcher(
         scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
@@ -1233,7 +1237,7 @@ def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_non_serving_inference_app_initializes_artifact_backend_lazily(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -58,7 +58,7 @@ def engine_runtime(tmp_path: Path, script: str = ENGINE) -> tuple[LocalEngineRun
     return runtime, arguments
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_engine_starts_with_the_first_scenarios_model_and_refuses_another(tmp_path: Path) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -78,7 +78,7 @@ def test_the_engine_starts_with_the_first_scenarios_model_and_refuses_another(tm
     assert process is not None and process.poll() is not None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_engine_that_exits_fails_the_start_and_the_next_scenario_starts_it_again(tmp_path: Path) -> None:
     runtime, _ = engine_runtime(tmp_path, "raise SystemExit(3)")
     with pytest.raises(StartupFailedError, match="exited with code 3"):
@@ -96,7 +96,7 @@ def health_ok(runtime: LocalEngineRuntime) -> bool:
         return False
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_dead_local_engine_starts_again_and_redeploy_replaces_it(tmp_path: Path) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -135,7 +135,7 @@ def test_a_dead_local_engine_starts_again_and_redeploy_replaces_it(tmp_path: Pat
         runtime.shutdown()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_redeploy_of_a_dead_local_engine_clears_process_and_raises(tmp_path: Path) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -157,7 +157,7 @@ def test_a_failed_redeploy_of_a_dead_local_engine_clears_process_and_raises(tmp_
         runtime.shutdown()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_failed_startup_stops_orphaned_child_before_raising(tmp_path: Path) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -187,7 +187,7 @@ raise SystemExit(5)
                 child.kill()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("rename", [False, True], ids=["plain", "setproctitle"])
 def test_restart_stops_orphaned_child_before_starting_replacement(tmp_path: Path, rename: bool) -> None:
     if rename:
@@ -272,7 +272,7 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
                 child.kill()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_local_engine_works_without_psutil(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
@@ -312,7 +312,7 @@ def fake_stat_line(pid: int, comm: str, state: str, ppid: int, start_time: int) 
     return f"{pid} ({comm}) {state} {ppid} {middle} {start_time}\n"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_proc_fallback_helpers_parse_stat_and_stop_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     proc_root = tmp_path / "proc"
     token = "tok-1"
@@ -398,7 +398,7 @@ def test_proc_fallback_helpers_parse_stat_and_stop_targets(tmp_path: Path, monke
     assert not shared_process.has_live_processes(dead_launcher, token=token)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_proc_fallback_skips_reused_pid_with_different_start_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -468,7 +468,7 @@ def test_proc_fallback_skips_reused_pid_with_different_start_time(
     assert (106, signal.SIGKILL) in sent
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_stop_process_tree_raises_timeout_error_for_surviving_targets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -554,7 +554,7 @@ def test_stop_process_tree_raises_timeout_error_for_surviving_targets(
     assert direct.signals == ["SIGTERM", "SIGKILL"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("returncode", [None, -9])
 def test_local_engine_retains_process_and_token_when_stop_times_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int | None
@@ -595,7 +595,20 @@ def test_local_engine_retains_process_and_token_when_stop_times_out(
     assert started == []
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_the_settings_need_the_model_fields_of_the_command() -> None:
-    with pytest.raises(ValueError, match="needs the fields"):
-        LocalEngineSettings(command=("sglang", "{model_path}"), base_url="http://127.0.0.1:1")
+    fields = ("{model_path}", "{served_model_name}")
+    for mask in range(4):
+        command = ("sglang", *(field for i, field in enumerate(fields) if mask & (1 << i)))
+        url = "http://127.0.0.1:1"
+        if mask == 3:
+            settings = LocalEngineSettings(command=command, base_url=url)
+            runtime = LocalEngineRuntime(
+                command=settings.command, base_url=url, health_path="/health", ready_timeout_seconds=5
+            )
+            assert runtime.command == command
+        else:
+            with pytest.raises(ValueError, match="needs the fields"):
+                LocalEngineSettings(command=command, base_url=url)
+            with pytest.raises(ValueError, match="needs the fields"):
+                LocalEngineRuntime(command=command, base_url=url, health_path="/health", ready_timeout_seconds=5)

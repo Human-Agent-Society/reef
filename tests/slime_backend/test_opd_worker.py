@@ -34,13 +34,17 @@ TOP_K_KEYS = TEACHER_BATCH_KEYS[1:]
 CHECKPOINT = "/models/teacher"
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("advantage_clip", [0.0, 0.5])
-@pytest.mark.parametrize("top_k", [1, 4])
 @pytest.mark.parametrize(
-    # The steps after the divergence do not depend on each other, so each row changes several of them.
-    ("skip", "cap", "level", "rollout_log_probs"),
-    [(0, 0.0, "token", False), (1, 1.2, "token", True), (0, 2.0, "sequence", True), (1, 2.0, "sequence", False)],
+    # OPD reads only the sampled log probability. The unused head may have one or several entries.
+    ("top_k", "skip", "cap", "level", "rollout_log_probs"),
+    [
+        (1, 0, 0.0, "token", False),
+        (4, 1, 1.2, "token", True),
+        (1, 0, 2.0, "sequence", True),
+        (4, 1, 2.0, "sequence", False),
+    ],
 )
 def test_the_written_out_loss_is_the_library_loss(
     monkeypatch: pytest.MonkeyPatch,
@@ -87,11 +91,14 @@ def test_the_written_out_loss_is_the_library_loss(
     assert not gradient[1].any()
     assert gradient[2].any()
     assert gradient[0].any() == (skip == 0)
+    assert gradient[3].any() == (skip == 0)
+    # The softmax score is invariant to a constant logit offset in each vocabulary row.
+    torch.testing.assert_close(gradient.sum(-1), torch.zeros_like(gradient[:, 0]), atol=1e-12, rtol=0)
     # The skipped tokens leave a copy of the masks, not the batch's own.
     assert torch.equal(batch["loss_masks"][0], torch.tensor([1.0, 0.0, 1.0]))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_option_outside_the_method_trains_with_the_library_loss(monkeypatch: pytest.MonkeyPatch) -> None:
     install_cpu_batch_adapters(monkeypatch)
     calls = []
@@ -113,7 +120,7 @@ def test_an_option_outside_the_method_trains_with_the_library_loss(monkeypatch: 
     assert len(calls) == len(outside_settings) + 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("top_k", [1, 3])
 def test_the_written_out_pass_of_a_teacher_checkpoint_is_the_library_pass(
     monkeypatch: pytest.MonkeyPatch, top_k: int
@@ -154,7 +161,7 @@ def engine_actor() -> SimpleNamespace:
     return SimpleNamespace(args=args)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("hook_name", ["library", "recipe"])
 def test_a_batch_that_a_teacher_engine_scored_needs_no_pass_on_the_workers(
     monkeypatch: pytest.MonkeyPatch, hook_name: str
@@ -188,15 +195,20 @@ def test_a_batch_that_a_teacher_engine_scored_needs_no_pass_on_the_workers(
         hook(engine_actor(), {**scored, "teacher_tokens": []})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_option_outside_the_method_scores_with_the_library_pass(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = []
-    monkeypatch.setattr(worker, "distill_actor_pre_train", lambda *arguments: calls.append(arguments))
-    monkeypatch.setitem(sys.modules, "slime.observability.timer", SimpleNamespace(timer=None))
-    args = Namespace(score_centering=False)
-    OpdAlgorithm().apply_driver_options(args, OpdSettings(teacher_checkpoint=CHECKPOINT, divergence="jsd"))
-    actor, batch = SimpleNamespace(args=args), {"teacher_tokens": [torch.tensor([1, 2])]}
+    # Run the shared implementation and record the actual batches delegated to it.
+    delegated = []
 
-    worker.opd_actor_pre_train(actor, batch)
+    def score(actor, batch):
+        delegated.append(batch)
+        objective.distill_actor_pre_train(actor, batch)
 
-    assert calls == [(actor, batch)]
+    monkeypatch.setattr(worker, "distill_actor_pre_train", score)
+    settings = OpdSettings(teacher_checkpoint=CHECKPOINT, divergence="jsd", top_k=2)
+    run = two_step_teacher_passes(monkeypatch, worker.opd_actor_pre_train, OpdAlgorithm(), settings)
+    assert len(delegated) == 2 and delegated[0] is run.first and delegated[1] is run.second
+    assert len(run.passes) == 2 and run.weights == [2.0, 2.0, 2.0]
+    for batch in delegated:
+        assert [ids.shape for ids in batch["distill_teacher_topk_ids"]] == [(2, 2), (1, 2), (1, 2)]
+        assert torch.isfinite(torch.cat(batch["distill_teacher_sampled_log_probs"])).all()

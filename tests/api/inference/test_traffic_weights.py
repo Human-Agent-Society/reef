@@ -62,26 +62,20 @@ def chat(user: str = "hi", *later: str) -> dict[str, object]:
     return {"model": "active", "messages": turns}
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "value",
-    [
-        {"a": 90},
-        {"a": 60, "b": 60},
-        {"a": 101, "b": -1},
-        {"a": 50.0, "b": 50},
-        {"a": True, "b": 99},
-        {"": 100},
-        [1],
-        "a",
-    ],
-)
-def test_invalid_weights_are_refused(value: object) -> None:
-    with pytest.raises(ValueError, match=r"traffic_weights|traffic weight"):
-        TrafficWeights.from_json(value)
+@pytest.mark.property
+def test_only_whole_bucket_splits_summing_to_one_hundred_are_valid() -> None:
+    assert not TrafficWeights.from_json(None).is_split
+    assert not TrafficWeights.from_json({}).is_split
+    for weight in range(BUCKET_COUNT + 1):
+        for delta in (-1, 1, 20):
+            with pytest.raises(ValueError, match="traffic weight"):
+                TrafficWeights.from_json({"a": weight, "b": BUCKET_COUNT - weight + delta})
+    for value in ({"a": 90}, {"a": 101, "b": -1}, {"a": 50.0, "b": 50}, {"a": True, "b": 99}, {"": 100}, [1], "a"):
+        with pytest.raises(ValueError, match="traffic weight"):
+            TrafficWeights.from_json(value)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_every_two_artifact_split_gives_each_artifact_its_exact_range_in_id_order() -> None:
     # Moving the boundary by one point must change exactly one bucket. The client's key order is immaterial.
     for weight in range(BUCKET_COUNT + 1):
@@ -91,16 +85,19 @@ def test_every_two_artifact_split_gives_each_artifact_its_exact_range_in_id_orde
             assert [split.artifact_for(i) for i in range(BUCKET_COUNT)] == ["a"] * weight + ["b"] * other
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_every_turn_of_a_conversation_gets_one_bucket_whatever_the_protocol() -> None:
     first = conversation_bucket("math", chat("hi"))
     assert first == 95  # A fixed vector: a change moves the conversations of every deployment.
-    assert conversation_bucket("math", chat("hi", "more", "and more")) == first
-    # A client moves its cache marks between turns.
-    marked = {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}
-    assert conversation_bucket("math", {"messages": [marked]}) == first
-    assert conversation_bucket("math", {"input": "hi"}) == first
-    assert conversation_bucket("math", {"input": [{"role": "user", "content": "hi"}]}) == first
+    for prompt in ("hi", "other", "café", "数学"):
+        bucket = conversation_bucket("math", chat(prompt))
+        assert bucket is not None
+        marked = {"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}}
+        assert conversation_bucket("math", {"messages": [{"role": "user", "content": [marked]}]}) == bucket
+        assert conversation_bucket("math", {"input": prompt}) == bucket
+        assert conversation_bucket("math", {"input": [{"role": "user", "content": prompt}]}) == bucket
+        for turns in range(1, 10):
+            assert conversation_bucket("math", chat(prompt, *["more", "and more"] * turns)) == bucket
 
     system = conversation_bucket("math", {"system": "be brief", "messages": [{"role": "user", "content": "hi"}]})
     assert system != first
@@ -110,18 +107,23 @@ def test_every_turn_of_a_conversation_gets_one_bucket_whatever_the_protocol() ->
     assert conversation_bucket("math", {"model": "active"}) is None
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_a_session_key_keeps_a_conversation_on_one_bucket() -> None:
-    keyed = conversation_bucket("math", chat("first"), "session-1")
-    assert conversation_bucket("math", chat("rewritten history"), "session-1") == keyed
-    assert conversation_bucket("math", {"input": "next", "previous_response_id": "r-1"}, "session-1") == keyed
-    assert conversation_bucket("other", chat("first"), "session-1") != keyed
+    for n in range(1, 101):
+        key = f"session-{n}"
+        keyed = conversation_bucket("math", chat("first"), key)
+        assert keyed is not None
+        assert conversation_bucket("math", chat("rewritten history"), key) == keyed
+        assert conversation_bucket("math", {"input": "next", "previous_response_id": f"r-{n}"}, key) == keyed
+    assert conversation_bucket("other", chat("first"), "session-1") != conversation_bucket(
+        "math", chat("first"), "session-1"
+    )
     # Without a key, a later turn holds only its new input, so Reef cannot identify the conversation.
     assert conversation_bucket("math", {"input": "next", "previous_response_id": "r-1"}) is None
     assert conversation_bucket("math", chat("first"), "") == conversation_bucket("math", chat("first"))
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload() -> None:
     first = {
         "system": [
@@ -185,7 +187,7 @@ def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload()
     )
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_conversations_split_near_the_weights() -> None:
     weights = TrafficWeights({"a": 90, "b": 10})
     buckets = [conversation_bucket("math", chat(f"user {n}")) for n in range(5000)]
@@ -194,7 +196,7 @@ def test_conversations_split_near_the_weights() -> None:
     assert 0.08 < counts["b"] / 5000 < 0.12
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_weights_split_requests_and_each_record_names_the_artifact_that_answered(tmp_path) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
@@ -271,7 +273,7 @@ def test_weights_split_requests_and_each_record_names_the_artifact_that_answered
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(tmp_path) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
@@ -310,7 +312,7 @@ def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(t
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_answers_until_then(tmp_path) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
@@ -359,7 +361,7 @@ def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_an
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_artifact_that_stops_serving_sends_its_requests_to_the_active_artifact(tmp_path) -> None:
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
@@ -477,7 +479,7 @@ def retried_request(
     return status, headers, body, calls, records
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("selection", "after"),
     [
@@ -510,7 +512,7 @@ def test_a_retry_reads_the_row_of_its_selection_again(tmp_path, selection, after
     assert stored.payload.get("metadata", {}).get("traffic") == (split if selection == "split" else None)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("selection", ["split", "named", "body_artifact", "body_active"])
 @pytest.mark.parametrize(("cause", "stream"), [("refuse", False), ("refuse", True), ("abort", False)])
 def test_a_retry_whose_artifact_stopped_serving_answers_503_instead_of_moving(
@@ -525,7 +527,7 @@ def test_a_retry_whose_artifact_stopped_serving_answers_503_instead_of_moving(
     assert records == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_second_refusal_answers_503_without_a_record(tmp_path, stream) -> None:
     answer = retried_request(tmp_path, selection="split", stream=stream, cause="refuse", after="refused")
@@ -537,7 +539,7 @@ def test_a_second_refusal_answers_503_without_a_record(tmp_path, stream) -> None
     assert records == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> None:
     value, _, _, newest, older = two_artifacts(tmp_path)
     try:

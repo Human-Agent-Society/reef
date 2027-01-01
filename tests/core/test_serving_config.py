@@ -3,26 +3,39 @@
 from __future__ import annotations
 
 import math
+from itertools import product
 
 import pytest
 
 from reef.core.serving_config import ServingConfig
 
 
-@pytest.mark.unit
-def test_an_update_sets_and_removes_fields_and_keeps_the_rest():
-    config = ServingConfig({"weights": {"temperature": 0.6, "min_replicas": 1}})
-    changed = config.updated({"weights": {"temperature": None, "top_p": 0.9}, "harness": {"turns": 3}})
-    assert changed.to_json() == {"weights": {"min_replicas": 1, "top_p": 0.9}, "harness": {"turns": 3}}
-    # A component left with no field has no override; the original config does not change.
-    assert changed.updated({"harness": {"turns": None}}).to_json() == {"weights": {"min_replicas": 1, "top_p": 0.9}}
-    assert config.to_json() == {"weights": {"temperature": 0.6, "min_replicas": 1}}
-    assert ServingConfig.from_json(changed.to_json()) == changed
-    assert changed.component("weights") == {"min_replicas": 1, "top_p": 0.9}
-    assert changed.component("unknown") == {}
+@pytest.mark.property
+def test_updates_match_applying_individual_overrides_in_any_order():
+    initial = {"weights": {"temperature": 0.6, "min_replicas": 1}, "harness": {"turns": 3}}
+    original = ServingConfig(initial)
+    for temperature, top_p, turns in product((None, 0, 0.8), (None, 0.9), (None, 5)):
+        updates = {"weights": {"temperature": temperature, "top_p": top_p}, "harness": {"turns": turns}}
+        expected = {"weights": {"min_replicas": 1}}
+        for component, values in updates.items():
+            for key, value in values.items():
+                if value is not None:
+                    expected.setdefault(component, {})[key] = value
+        changed = original.updated(updates)
+        assert changed.to_json() == expected
+        assert changed.component("weights") == expected["weights"]
+        assert changed.component("unknown") == {}
+        assert ServingConfig.from_json(expected) == changed
+        assert changed.updated(updates) == changed
+        for order in (updates, reversed(updates)):
+            partial = original
+            for component in order:
+                partial = partial.updated({component: updates[component]})
+            assert partial == changed
+        assert original.to_json() == initial
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -37,9 +50,11 @@ def test_an_update_sets_and_removes_fields_and_keeps_the_rest():
 def test_a_config_holds_only_non_empty_overrides_of_finite_json_values(overrides):
     with pytest.raises(ValueError):
         ServingConfig(overrides)
+    with pytest.raises(ValueError):
+        ServingConfig.from_json(overrides)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "update",
     ["fast", {"weights": "fast"}, {"weights": {"": 1}}, {"weights": {"t": math.nan}}, {"weights": {"t": 10**400}}],
@@ -47,3 +62,7 @@ def test_a_config_holds_only_non_empty_overrides_of_finite_json_values(overrides
 def test_a_malformed_update_is_refused(update):
     with pytest.raises(ValueError):
         ServingConfig().updated(update)
+    config = ServingConfig({"weights": {"top_p": 0.5}})
+    with pytest.raises(ValueError):
+        config.updated(update)
+    assert config.to_json() == {"weights": {"top_p": 0.5}}

@@ -94,7 +94,7 @@ async def _post_through(mw, scope, body: bytes):
     return status, payload
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_full_loop_against_real_reef_service(tmp_path):
     # The runtime's engine has an HTTP address, so the scenario has a served model; the stub answers for it.
     dispatcher = assemble_dispatcher(

@@ -39,7 +39,7 @@ COMPLETION: dict[str, Any] = {
 }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_sse_accumulator_round_trip_with_synthesized_events() -> None:
     original = {
         **COMPLETION,
@@ -56,64 +56,46 @@ def test_sse_accumulator_round_trip_with_synthesized_events() -> None:
         },
     }
     events = synthesize_sse_events(original, include_usage=True, agent_record_id="receipt-1")
-    payload = "".join(events).encode()
-    accumulator = SSEAccumulator()
-    # Feed in awkward 7-byte slices to split multi-byte UTF-8 and SSE lines.
-    for offset in range(0, len(payload), 7):
-        accumulator.feed(payload[offset : offset + 7])
-    accumulator.finish()
-
-    assert accumulator.done
-    completion = accumulator.completion
-    assert completion is not None
-    assert completion["training"] == original["training"]
-    assert completion["choices"][0]["message"] == COMPLETION["choices"][0]["message"]
-    assert completion["choices"][0]["finish_reason"] == "tool_calls"
-    assert completion["usage"] == COMPLETION["usage"]
-    assert accumulator.agent_record_id == "receipt-1"
-
-
-@pytest.mark.unit
-def test_sse_accumulator_ignores_keepalives_and_partial_events() -> None:
-    accumulator = SSEAccumulator()
-    accumulator.feed(b": ping\n\n")
-    accumulator.feed(b'data: {"id": "x", "choices": [{"index": 0, "delta": {"role": "assistant"}}]}\n\n')
-    accumulator.feed(b'data: {"choices": [{"index": 0, "delta": {"content": "hi"}}]}\n\n')
-    accumulator.feed(b"data: [DONE]\n\n")
-    assert accumulator.done
-    completion = accumulator.completion
-    assert completion is not None
-    assert completion["choices"][0]["message"]["content"] == "hi"
+    payload = b": ping\n\n" + "".join(events).encode()
+    for index in range(len(payload) + 1):
+        accumulator = SSEAccumulator()
+        accumulator.feed(payload[:index])
+        accumulator.feed(payload[index:])
+        accumulator.finish()
+        assert accumulator.done
+        completion = accumulator.completion
+        assert completion is not None
+        assert completion["training"] == original["training"]
+        assert completion["choices"][0]["message"] == COMPLETION["choices"][0]["message"]
+        assert completion["choices"][0]["finish_reason"] == "tool_calls"
+        assert completion["usage"] == COMPLETION["usage"]
+        assert accumulator.agent_record_id == "receipt-1"
 
 
-@pytest.mark.unit
-def test_sse_accumulator_accumulates_tool_call_argument_fragments() -> None:
-    events = [
-        {"choices": [{"index": 0, "delta": {"role": "assistant"}}]},
-        {
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [
-                            {"index": 0, "id": "c1", "type": "function", "function": {"name": "rev", "arguments": ""}}
-                        ]
-                    },
-                }
-            ]
-        },
-        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"s"'}}]}}]},
-        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ': "ab"}'}}]}}]},
-        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-    ]
-    accumulator = SSEAccumulator()
-    for event in events:
-        accumulator.feed(f"data: {json.dumps(event)}\n\n".encode())
-    accumulator.feed(b"data: [DONE]\n\n")
-    completion = accumulator.completion
-    assert completion is not None
-    tool_call = completion["choices"][0]["message"]["tool_calls"][0]
-    assert tool_call["function"] == {"name": "rev", "arguments": '{"s": "ab"}'}
+@pytest.mark.property
+def test_sse_arguments_survive_every_fragment_boundary_and_keepalive() -> None:
+    def event(**delta):
+        return ("data: " + json.dumps({"choices": [{"index": 0, "delta": delta}]}) + "\n\n").encode()
+
+    arguments = '{"s": "ab"}'
+    for split in range(len(arguments) + 1):
+        accumulator = SSEAccumulator()
+        accumulator.feed(event(role="assistant"))
+        accumulator.feed(event(content="hi"))
+        accumulator.feed(
+            event(
+                tool_calls=[{"index": 0, "id": "c1", "type": "function", "function": {"name": "rev", "arguments": ""}}]
+            )
+        )
+        for fragment in (arguments[:split], arguments[split:]):
+            accumulator.feed(b": ping\n\n")
+            accumulator.feed(event(tool_calls=[{"index": 0, "function": {"arguments": fragment}}]))
+        accumulator.feed(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        assert accumulator.done
+        message = accumulator.completion["choices"][0]["message"]
+        assert message["content"] == "hi"
+        [tool] = message["tool_calls"]
+        assert tool["id"] == "c1" and tool["function"] == {"name": "rev", "arguments": arguments}
 
 
 class _Upstream:
@@ -197,7 +179,7 @@ def _post(
         return exc.code, exc.read(), dict(exc.headers.items())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serve_stamps_session_and_captures_buffered_turn() -> None:
     upstream = _Upstream()
     proxy = _Proxy(
@@ -265,7 +247,7 @@ def test_the_stream_and_the_capture_agree_for_either_upstream_mode(buffered: boo
         upstream.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serve_force_non_stream_gives_a_streaming_client_the_reasoning() -> None:
     # An agent that never receives the reasoning cannot send it back: the model then reads its own turns as empty.
     message = {**COMPLETION["choices"][0]["message"], "content": "", "reasoning": "think first"}
@@ -290,7 +272,7 @@ def test_serve_force_non_stream_gives_a_streaming_client_the_reasoning() -> None
         upstream.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serve_reports_upstream_error_in_committed_stream() -> None:
     upstream = _Upstream(status=400)
     proxy = _Proxy(upstream.url, force_non_stream=True)
@@ -312,7 +294,7 @@ def test_serve_reports_upstream_error_in_committed_stream() -> None:
         upstream.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serve_reports_502_when_upstream_is_down() -> None:
     proxy = _Proxy("http://127.0.0.1:1")  # nothing listening
     try:
@@ -332,7 +314,7 @@ def _request_json(url: str, method: str = "GET") -> tuple[int, dict[str, Any]]:
         return exc.code, json.loads(exc.read())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serve_addressable_sessions_self_identify_by_path() -> None:
     upstream = _Upstream()
     proxy = _Proxy(
@@ -401,7 +383,7 @@ def test_global_captures_list_and_clear_both_legacy_and_addressable_sessions() -
         upstream.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serve_session_lifecycle_and_validation() -> None:
     upstream = _Upstream()
     proxy = _Proxy(upstream.url)

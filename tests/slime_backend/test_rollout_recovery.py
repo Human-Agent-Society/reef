@@ -128,7 +128,7 @@ class _RemoteMethod:
         return self.result
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_recovery_starts_only_dead_engines(killed) -> None:
     healthy = _ServerGroup([healthy_engine(), healthy_engine()])
     assert _worker(healthy).recover_updatable_engines() == 0
@@ -140,7 +140,7 @@ def test_recovery_starts_only_dead_engines(killed) -> None:
     assert all(engine is not None for engine in group.all_engines)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_reef_external_fields_are_tensorized_without_patching_slime() -> None:
     data = {
         "action_masks": [[1, 0]],
@@ -167,7 +167,7 @@ def test_reef_external_fields_are_tensorized_without_patching_slime() -> None:
     assert data["prm_teacher_topk_log_probs_cand"][0].is_contiguous()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_uncertain_weight_update_synchronously_retires_engine_handles(killed) -> None:
     engines = [
         types.SimpleNamespace(shutdown=_RemoteMethod("shutdown-0")),
@@ -182,7 +182,7 @@ def test_uncertain_weight_update_synchronously_retires_engine_handles(killed) ->
     assert all(kwargs == {"no_restart": True} for _, kwargs in killed)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_recovered_engine_is_paused_before_an_in_place_update_continues(killed) -> None:
     lifecycle: list[str] = []
 
@@ -208,7 +208,7 @@ def test_recovered_engine_is_paused_before_an_in_place_update_continues(killed) 
     assert lifecycle == ["pause:in_place"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("pause_mode", ["retract", "in_place"])
 def test_a_pause_before_a_publication_reaches_each_live_engine_in_the_configured_mode(killed, pause_mode: str) -> None:
     """Each engine actor clears its own cache in a retracting pause (``tests/inference/engines/sglang/test_sglang_engine.py``)."""
@@ -235,7 +235,7 @@ def test_a_pause_before_a_publication_reaches_each_live_engine_in_the_configured
     assert calls == [f"pause:{pause_mode}"] * 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dp_packaging_preserves_producing_artifact_ids_per_partition(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -292,7 +292,7 @@ def _manager_for_schedule(monkeypatch: pytest.MonkeyPatch, *, global_batch_size:
     return batches.TrainingBatchProcessor(args, {"dp_size": 2})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dp_packaging_splices_reef_step_sizes_with_a_partial_tail(monkeypatch: pytest.MonkeyPatch) -> None:
     manager = _manager_for_schedule(monkeypatch, global_batch_size=99)
 
@@ -318,7 +318,7 @@ def test_dp_packaging_splices_reef_step_sizes_with_a_partial_tail(monkeypatch: p
     assert [rank["partition"] for rank in partial] == [[0, 2, 3], [1, 4]]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_packing_many_steps_visits_each_rollout_row_a_bounded_number_of_times(monkeypatch: pytest.MonkeyPatch) -> None:
     class RolloutIds(list[int]):
         """An ordered list of integer rollout IDs, with repeats allowed.

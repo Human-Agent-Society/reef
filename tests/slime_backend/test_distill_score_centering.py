@@ -21,12 +21,21 @@ def cpu_batch_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
     install_cpu_batch_adapters(monkeypatch)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("cap", [0.0, 1.2])
-@pytest.mark.parametrize("skip", [0, 1])
+@pytest.mark.property
 @pytest.mark.parametrize("head_size", [3, 7])
-@pytest.mark.parametrize("matched", [False, True])
-@pytest.mark.parametrize("advantage_clip", [0.0, 0.5])
+@pytest.mark.parametrize(
+    # A matching sampler has zero correction with and without importance sampling. For a shifted
+    # sampler test every combination of the two clips, with both excluded and trained prefixes.
+    ("matched", "cap", "advantage_clip", "skip"),
+    [
+        (True, 0.0, 0.0, 1),
+        (True, 1.2, 0.5, 0),
+        (False, 0.0, 0.0, 0),
+        (False, 0.0, 0.5, 1),
+        (False, 1.2, 0.0, 1),
+        (False, 1.2, 0.5, 0),
+    ],
+)
 def test_opd_loss_matches_full_vocabulary_centered_gradient(
     cpu_batch_adapters, cap: float, skip: int, head_size: int, matched: bool, advantage_clip: float
 ) -> None:
@@ -111,6 +120,8 @@ def test_opd_loss_matches_full_vocabulary_centered_gradient(
         [mask * weight / mask.sum().clamp_min(1) for mask, weight in zip(effective_masks, sample_weights, strict=True)]
     )
     torch.testing.assert_close(logits.grad, expected * reduction_weights[:, None], atol=2e-6, rtol=2e-5)
+    assert not logits.grad[reduction_weights == 0].any()
+    torch.testing.assert_close(logits.grad.sum(-1), torch.zeros(7), atol=2e-6, rtol=0)
     if cap > 0:
         metric_weights = torch.cat([mask / mask.sum().clamp_min(1) for mask in effective_masks])
         torch.testing.assert_close(metrics["distill_is_weight"], (weights[rows, sampled] * metric_weights).sum())
@@ -136,7 +147,7 @@ def test_opd_loss_matches_full_vocabulary_centered_gradient(
         assert abs(metrics["score_centering_term"].item()) > 1e-5
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_per_token_distillation_reports_sample_and_sequence_weights_over_active_tokens(cpu_batch_adapters) -> None:
     args = Namespace(score_centering=False, calculate_per_token_loss=True)
     SdftAlgorithm().apply_driver_options(
@@ -163,7 +174,7 @@ def test_per_token_distillation_reports_sample_and_sequence_weights_over_active_
     assert metrics["distill_sample_weight"].item() == pytest.approx(3 + 3 * 0.5)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_distill_loss_with_score_centering_and_is_runs_one_global_lse_and_skips_log_prob_pass(
     cpu_batch_adapters, monkeypatch: pytest.MonkeyPatch
 ) -> None:

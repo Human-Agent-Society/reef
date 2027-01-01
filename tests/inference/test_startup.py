@@ -129,7 +129,7 @@ class Answer(InferenceHandler):
         return {"choices": [{"message": {"content": "ready"}}]}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_one_lease_opens_once_and_only_its_owner_can_close():
     runtime = PausedRuntime()
     owner = RuntimeLifecycle(runtime)
@@ -192,7 +192,7 @@ def startup(tmp_path):
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("lost_binding", [False, True])
 def test_cached_activation_is_reused_only_while_the_runtime_still_has_its_route(startup, lost_binding):
     control, worker, runtime = startup[:3]
@@ -239,7 +239,7 @@ class HeldOpens(TestArtifactBackend):
         return Backend(scenario)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("step", ["build", "fetch"])
 def test_the_open_of_one_scenarios_repository_holds_up_no_other_scenario(startup, step):
     worker = startup[1]
@@ -264,7 +264,7 @@ def test_the_open_of_one_scenarios_repository_holds_up_no_other_scenario(startup
     assert worker.repository("other") is not other and worker.repository("held") is opened[0]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_activation_that_leaves_no_weight_binding_fails_despite_an_endpoint_model(startup, monkeypatch):
     control, worker, runtime = startup[:3]
     # The activation returns, but the runtime holds no weight binding for the artifact afterwards.
@@ -280,7 +280,7 @@ def test_an_activation_that_leaves_no_weight_binding_fails_despite_an_endpoint_m
     assert routes.read_scenario("math") == {}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("with_harness", [False, True])
 def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeover(tmp_path, with_harness):
     class AttachedEngines(RunningEngines):
@@ -390,7 +390,7 @@ def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeo
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("fails", [False, True])
 def test_slow_start_reports_its_result_without_blocking_control(startup, fails, caplog):
     control, worker, runtime, inference_app = startup
@@ -459,7 +459,7 @@ def test_slow_start_reports_its_result_without_blocking_control(startup, fails, 
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_created_again(startup):
     control, worker, runtime, inference_app = startup
 
@@ -486,7 +486,7 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_ready(startup):
     control, worker, runtime, inference_app = startup
     assert control.serving.published_routes("math") is None
@@ -525,7 +525,7 @@ def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_re
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_standby_recovers_completed_selections_after_the_owner_stops(startup, tmp_path):
     control, worker, runtime, inference_app = startup
     control.lifecycle.create_scenario("math")
@@ -560,7 +560,7 @@ def test_a_standby_recovers_completed_selections_after_the_owner_stops(startup, 
         standby.stop()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_new_owner_removes_the_routes_at_another_url_before_it_opens_its_runtime(startup, tmp_path, monkeypatch):
     control, worker, runtime, _ = startup
     control.lifecycle.create_scenario("math")
@@ -606,7 +606,7 @@ def test_a_new_owner_removes_the_routes_at_another_url_before_it_opens_its_runti
         standby.stop()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("adopts", [True, False])
 def test_a_new_owner_offers_its_runtime_only_the_routes_at_its_url(startup, tmp_path, monkeypatch, adopts):
     control, worker, runtime, _ = startup
@@ -647,7 +647,7 @@ def test_a_new_owner_offers_its_runtime_only_the_routes_at_its_url(startup, tmp_
     assert sum(item.metadata.get("recovery") is True for item in items) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_fresh_owner_opens_the_runtime_before_cleanup(startup, tmp_path):
     control, worker, runtime, _ = startup
     control.lifecycle.create_scenario("math")
@@ -669,7 +669,7 @@ def test_a_fresh_owner_opens_the_runtime_before_cleanup(startup, tmp_path):
         standby.stop()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_due_stop_runs_when_the_queue_time_goes_back_before_its_item_starts(startup, monkeypatch):
     control, worker, runtime, _ = startup
     control.lifecycle.create_scenario("math")
@@ -692,7 +692,7 @@ def test_a_due_stop_runs_when_the_queue_time_goes_back_before_its_item_starts(st
     assert runtime.stops == [served] and routes.due_stops(float("inf")) == ()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_stop_item_whose_stop_after_is_no_number_fails_before_it_stops_an_engine(startup):
     # A stored true once equalled the due stop's 1.0: the worker stopped the engine and then failed the item.
     control, worker, runtime, _ = startup
@@ -710,7 +710,7 @@ def test_a_stop_item_whose_stop_after_is_no_number_fails_before_it_stops_an_engi
     assert runtime.stops == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_owner_lease_loss_stops_the_runtime_and_prevents_reacquisition(startup):
     control, worker, runtime, _ = startup
     # The owner renews its lease every third of it, so it sees the takeover within a second. A shorter lease can
@@ -729,7 +729,7 @@ def test_owner_lease_loss_stops_the_runtime_and_prevents_reacquisition(startup):
     assert not worker.run_once()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_late_slot_cannot_close_the_runtime_while_an_activation_drains(startup):
     control, worker, runtime, _ = startup
     control.lifecycle.create_scenario("math")
@@ -750,7 +750,7 @@ def test_a_late_slot_cannot_close_the_runtime_while_an_activation_drains(startup
     assert runtime.shutdowns == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_stalled_start_cannot_keep_renewing_after_the_worker_drain_deadline(startup, monkeypatch):
     control, worker, runtime, _ = startup
     control.lifecycle.create_scenario("math")
@@ -783,7 +783,7 @@ def test_a_stalled_start_cannot_keep_renewing_after_the_worker_drain_deadline(st
     assert not control.coordination.served_models.read_scenario("math")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_idle_lease_loss_closes_admission_before_the_first_open(startup):
     _, worker, runtime, _ = startup
     worker.queue.lease_seconds = 3.0
@@ -797,7 +797,7 @@ def test_idle_lease_loss_closes_admission_before_the_first_open(startup):
     assert runtime.opens == 0 and runtime.shutdowns == 0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dispatcher_retries_runtime_cleanup_while_renewing_the_claim(startup, monkeypatch):
     control, worker, runtime, _ = startup
     worker.queue.lease_seconds = 3.0
@@ -826,7 +826,7 @@ def test_dispatcher_retries_runtime_cleanup_while_renewing_the_claim(startup, mo
     assert len(shutdowns) == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_failed_cleanup_leaves_the_claim_unfinished_for_a_later_stop(startup, monkeypatch):
     control, worker, runtime, _ = startup
     control.lifecycle.create_scenario("math")
@@ -849,7 +849,7 @@ def test_failed_cleanup_leaves_the_claim_unfinished_for_a_later_stop(startup, mo
     assert worker.queue.read(owner.item.queue, owner.item.id).state == "finished"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_owner_loss_during_open_closes_the_started_runtime_before_any_activation(startup, monkeypatch):
     control, worker, runtime, _ = startup
     control.coordination.work_queue.lease_seconds = 3.0
@@ -872,7 +872,7 @@ def test_owner_loss_during_open_closes_the_started_runtime_before_any_activation
     assert not control.coordination.served_models.read_scenario("math")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_receiver_ownership_loss_preserves_the_selection_even_when_cleanup_is_fenced(startup, monkeypatch):
     control, worker, runtime = startup[:3]
     control.lifecycle.create_scenario("math")
@@ -892,7 +892,7 @@ def test_receiver_ownership_loss_preserves_the_selection_even_when_cleanup_is_fe
     assert worker.owner is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_owner_retries_recovery_before_opening_its_runtime(startup, monkeypatch):
     control, worker, runtime, _ = startup
     control.lifecycle.create_scenario("math")
@@ -914,7 +914,7 @@ def test_an_owner_retries_recovery_before_opening_its_runtime(startup, monkeypat
     assert len(attempts) == 2 and runtime.opens == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_stop_shuts_down_a_runtime_whose_open_failed(startup, monkeypatch):
     control, worker, runtime = startup[:3]
     control.lifecycle.create_scenario("math")
@@ -930,7 +930,7 @@ def test_a_stop_shuts_down_a_runtime_whose_open_failed(startup, monkeypatch):
     assert runtime.shutdowns == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_idle_owner_releases_what_no_route_and_no_scheduled_stop_uses(startup, monkeypatch):
     control, worker, runtime = startup[:3]
     control.lifecycle.create_scenario("math")
@@ -960,7 +960,7 @@ def test_an_idle_owner_releases_what_no_route_and_no_scheduled_stop_uses(startup
     assert len(calls) == 2 and runtime.stops == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stoppable", [2], indirect=True)
 def test_multi_slot_serving_worker_releases_unreferenced_only_when_all_slots_are_idle(stoppable, monkeypatch):
     control, worker, runtime = stoppable
@@ -994,7 +994,7 @@ def test_multi_slot_serving_worker_releases_unreferenced_only_when_all_slots_are
     assert len(calls) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_release_that_the_receiver_fences_stops_the_owner(startup, monkeypatch):
     control, worker, runtime = startup[:3]
     control.lifecycle.create_scenario("math")
@@ -1011,7 +1011,7 @@ def test_a_release_that_the_receiver_fences_stops_the_owner(startup, monkeypatch
     assert not worker.run_once()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_offline_training_runtime_has_no_startup_request(tmp_path):
     runtime = NullInferenceRuntime()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
@@ -1079,7 +1079,7 @@ def chat(app, scenario):
     return asyncio.run(send())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_proxy_routes_each_snapshot_without_weights_to_its_configured_model(tmp_path):
     """A record-only snapshot loads no weights, so it gets no activation: its route names the scenario's own selected
     artifact at the proxy's configured model. The proxy still binds no weights to any artifact."""
@@ -1107,7 +1107,7 @@ def test_a_proxy_routes_each_snapshot_without_weights_to_its_configured_model(tm
         assert (record.agent_record_id, record.artifact_id) == (headers[RECORD_HEADER], selected["math"])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_proxy_answers_a_scenario_with_the_model_that_the_scenario_names(tmp_path):
     runtime = InferenceProxyRuntime(base_url="http://provider.invalid", model_path="configured-model")
     live = LiveObjects(runtime=runtime)
@@ -1121,7 +1121,7 @@ def test_a_proxy_answers_a_scenario_with_the_model_that_the_scenario_names(tmp_p
         assert chat(inference, "math")[0] == 200
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_proxy_refuses_weights_even_with_a_configured_model(tmp_path):
     runtime = InferenceProxyRuntime(base_url="http://provider.invalid", model_path="configured-model")
     live = LiveObjects(runtime=runtime, training=StubTrainingComponent().facts)
@@ -1135,7 +1135,7 @@ def test_a_proxy_refuses_weights_even_with_a_configured_model(tmp_path):
         assert (answer[0], answer[2]["error"]["type"]) == (503, "inference_start_failed")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_weight_runtime_gives_no_route_to_a_snapshot_without_weights(tmp_path):
     runtime = FullWeightServingRuntime(RunningEngines(Engines()), Answer(), model_path="test-model")
     with served_scenarios(tmp_path, LiveObjects(runtime=runtime), "math") as served:
@@ -1210,7 +1210,7 @@ def stoppable(tmp_path, monkeypatch, request):
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_redeploy_stops_the_held_start_and_the_next_control_round_keeps_it(stoppable):
     control, worker, runtime = stoppable
     control.lifecycle.create_scenario("math")
@@ -1238,7 +1238,7 @@ def test_a_redeploy_stops_the_held_start_and_the_next_control_round_keeps_it(sto
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stoppable", [1, 2], indirect=True)
 def test_the_runtime_s_slots_start_that_many_scenarios_at_once(stoppable):
     control, worker, runtime = stoppable
@@ -1264,7 +1264,7 @@ def test_the_runtime_s_slots_start_that_many_scenarios_at_once(stoppable):
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stoppable", [2], indirect=True)
 @pytest.mark.parametrize("standalone", [False, True], ids=["selection", "evaluation"])
 def test_retirement_preserves_an_endpoint_that_another_slot_serves(stoppable, monkeypatch, standalone):
@@ -1330,7 +1330,7 @@ def test_retirement_preserves_an_endpoint_that_another_slot_serves(stoppable, mo
     assert runtime.stops == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("lost_queue", [SERVING_QUEUE, INFERENCE_OWNER_QUEUE])
 def test_lease_loss_stops_the_start_of_a_candidate(tmp_path, monkeypatch, lost_queue):
     # Two slots, so that each item runs on its own thread.
@@ -1387,7 +1387,7 @@ def test_lease_loss_stops_the_start_of_a_candidate(tmp_path, monkeypatch, lost_q
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("cancel_at", ["queued", "starting", "resumed"])
 def test_only_the_current_rollout_attempt_can_start_a_candidate(stoppable, monkeypatch, cancel_at):
     control, worker, runtime = stoppable
@@ -1434,7 +1434,7 @@ def test_only_the_current_rollout_attempt_can_start_a_candidate(stoppable, monke
     assert starts == ["math"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("reason", ["expired", "missing", "other-scenario", "unavailable"])
 def test_candidate_requires_a_live_rollout_lease(stoppable, monkeypatch, reason):
     control, worker, runtime = stoppable
@@ -1480,7 +1480,7 @@ def test_candidate_requires_a_live_rollout_lease(stoppable, monkeypatch, reason)
         assert queue.read(SERVING_QUEUE, candidate).state == "failed"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stoppable", [2], indirect=True)
 def test_one_candidate_start_serves_the_items_made_before_it(stoppable, monkeypatch):
     control, worker, runtime = stoppable
@@ -1523,7 +1523,7 @@ def test_one_candidate_start_serves_the_items_made_before_it(stoppable, monkeypa
     assert starts == ["math", "math"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_status_gives_the_message_of_a_startup_failure(stoppable, tmp_path):
     control, worker, runtime = stoppable
     runtime.fail_start = True
@@ -1559,7 +1559,7 @@ def stop_all_serving(control, worker, runtime):
     return artifact_id, served
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("tracked,enabled", [(True, True), (False, False), (True, False), (False, True)])
 def test_only_an_idle_tracked_endpoint_stops_before_its_deadline(startup, monkeypatch, tracked, enabled):
     control, worker, runtime, _ = startup
@@ -1575,7 +1575,7 @@ def test_only_an_idle_tracked_endpoint_stops_before_its_deadline(startup, monkey
     assert routes.due_stops(float("inf")) == (() if early else (pending,))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_queued_early_stop_rechecks_the_owners_policy(startup, monkeypatch):
     control, worker, runtime, _ = startup
     runtime.handler.tracks_requests = True
@@ -1597,7 +1597,7 @@ def test_a_queued_early_stop_rechecks_the_owners_policy(startup, monkeypatch):
     assert worker.run_once() and runtime.stops == [served]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "attempts,crosses_deadline", [(3, False), (1, True)], ids=["before-deadline", "across-deadline"]
 )
@@ -1638,7 +1638,7 @@ def test_failed_early_stops_leave_the_deadline_stop_its_attempts(startup, monkey
     assert item.state == "finished" and item.attempt_count == 2 * attempts
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_early_stop_first_taken_at_the_deadline_has_one_retry_budget(startup, monkeypatch):
     control, worker, runtime, _ = startup
     runtime.handler.tracks_requests = True
@@ -1665,7 +1665,7 @@ def test_an_early_stop_first_taken_at_the_deadline_has_one_retry_budget(startup,
     assert item.state == "failed" and item.attempt_count == 3
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_round_selects_stops_of_many_endpoints_without_a_lookup_for_each(startup, monkeypatch):
     control, worker, runtime, _ = startup
     routes = control.coordination.served_models
@@ -1690,7 +1690,7 @@ def test_a_round_selects_stops_of_many_endpoints_without_a_lookup_for_each(start
     assert selected == {"due": SERVING_QUEUE, "idle": None, "other-idle": None}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_call_that_begins_after_the_early_selection_defers_the_stop(startup, monkeypatch):
     control, worker, runtime, _ = startup
     runtime.handler.tracks_requests = True
@@ -1725,7 +1725,7 @@ def test_a_call_that_begins_after_the_early_selection_defers_the_stop(startup, m
     assert routes.due_stops(float("inf")) == () and len(calls) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("fails", [True, False])
 def test_tracking_covers_a_call_until_its_answer_or_failure(startup, monkeypatch, fails):
     control, worker, runtime, app = startup
@@ -1759,7 +1759,7 @@ def test_tracking_covers_a_call_until_its_answer_or_failure(startup, monkeypatch
     assert worker.run_once() and runtime.stops == [served]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_withdrawal_waits_for_the_last_stream_across_replicas(startup, monkeypatch):
     control, worker, runtime, app = startup
     monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
@@ -1809,7 +1809,7 @@ def test_withdrawal_waits_for_the_last_stream_across_replicas(startup, monkeypat
     assert worker.run_once() and runtime.stops == [served]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_lost_replica_registration_expires_at_the_existing_stop_deadline(startup, monkeypatch):
     control, worker, runtime, _ = startup
     monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
@@ -1828,7 +1828,7 @@ def test_lost_replica_registration_expires_at_the_existing_stop_deadline(startup
     assert not routes.has_requests(served)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
     control, worker, runtime, _ = startup
     stop_all_serving(control, worker, runtime)
@@ -1867,7 +1867,7 @@ def deployment(tmp_path, runtime, backends=None):
     return control, worker
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
     runtime = PausedRuntime()
     control, worker = deployment(tmp_path, runtime)
@@ -1905,7 +1905,7 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
         restarted.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_scenario_that_stopped_all_serving_activates_the_same_artifact_again(startup):
     control, worker, runtime, _ = startup
     artifact_id, served = stop_all_serving(control, worker, runtime)
@@ -1929,7 +1929,7 @@ def test_a_scenario_that_stopped_all_serving_activates_the_same_artifact_again(s
     assert routes.read_scenario("math")["active"] == served
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_engine_groups_keep_a_withdrawn_checkpoint_until_its_stop_and_then_load_it_again(tmp_path):
     class GroupEngines(RunningEngines):
         """Running engines at ``url``: each engine group has its own base URL."""
@@ -2010,7 +2010,7 @@ def test_engine_groups_keep_a_withdrawn_checkpoint_until_its_stop_and_then_load_
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_standby_serving_worker_throttles_requeue_expired_and_skips_existing_due_stops(startup, monkeypatch):
     control, worker, runtime = startup[:3]
     control.lifecycle.create_scenario("math")
@@ -2064,7 +2064,7 @@ def test_standby_serving_worker_throttles_requeue_expired_and_skips_existing_due
         standby.stop()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_serving_worker_withdraws_dropped_scenario_keeps_healthy_peer_and_acknowledges(tmp_path, monkeypatch):
     class PerScenarioDroppingRuntime(PausedRuntime):
         """A shared adapter runtime whose recovery can drop individual scenarios."""
@@ -2201,7 +2201,7 @@ def test_serving_worker_withdraws_dropped_scenario_keeps_healthy_peer_and_acknow
         control.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_cancel_during_registration_releases_the_late_request(startup, monkeypatch):
     control, worker, runtime, _ = startup
     routes = control.coordination.served_models

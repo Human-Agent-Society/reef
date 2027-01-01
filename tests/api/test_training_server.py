@@ -13,6 +13,7 @@ import textwrap
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -126,7 +127,7 @@ def build(tmp_path: Path, **overrides) -> Dispatcher:
     return build_dispatcher(service_settings(agent_record_dir=str(tmp_path / "agent-record"), **overrides), environ={})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_service_config_preserves_inference_handler_config() -> None:
     args = service_config_from_mapping({"reef": {}})
     assert args.inference_handler_factory is None
@@ -143,7 +144,7 @@ def test_service_config_preserves_inference_handler_config() -> None:
     assert args.inference_handler_config == {"tool_call_parser": "qwen25"}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_service_config_interpolates_settings() -> None:
     args = service_config_from_mapping(
         {
@@ -159,7 +160,7 @@ def test_service_config_interpolates_settings() -> None:
     assert args.inference_url == "http://127.0.0.1:30000"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "config_name",
     [
@@ -194,7 +195,7 @@ def test_cookbook_configs_launch_internal_service_from_reef_settings(
     assert "recipe" not in config["reef"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "relative_path",
     # example-owned stacks (the openclawrl config lives with its example, like recipes/tttd/examples/tttd/serve.yaml)
@@ -217,7 +218,7 @@ def test_training_configs_make_checkpoint_budget_mandatory(relative_path, monkey
     assert "--reef-checkpoint-min-free-space-fraction=0.1" in command
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_build_dispatcher_builds_the_training_component(dispatcher_stack, monkeypatch, tmp_path) -> None:
     backend = {}
 
@@ -249,7 +250,7 @@ def test_build_dispatcher_builds_the_training_component(dispatcher_stack, monkey
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_build_dispatcher_builds_the_harness_component(stub_repository, tmp_path) -> None:
     # A harness deployment trains no weights.
     settings = {"adapter": "pi", "state_dir": str(tmp_path / "state")}
@@ -261,7 +262,7 @@ def test_build_dispatcher_builds_the_harness_component(stub_repository, tmp_path
         assert isinstance(harness, HarnessTrainingComponent)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured_inference_handler() -> None:
     from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
@@ -321,7 +322,7 @@ class AdapterInference(StubInferenceRuntime):
         return super().serve(artifact.materialize())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("per_scenario_adapters", [False, True], ids=["shared-weights", "per-scenario-adapters"])
 def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter(
     tmp_path, monkeypatch, per_scenario_adapters
@@ -413,7 +414,7 @@ def test_a_retired_service_token_is_never_ignored() -> None:
     assert "secret" not in str(error.value)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_stack_service_env_names_the_config_and_interpolates_service_values(tmp_path: Path) -> None:
     from reef.deploy.process import ProcessWorker as _Stack
 
@@ -426,20 +427,22 @@ def test_stack_service_env_names_the_config_and_interpolates_service_values(tmp_
     assert env["REEF_CONFIG"] == str(tmp_path / "serve.yaml")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_stack_graceful_shutdown_ignores_deliberate_child_termination(tmp_path: Path) -> None:
     from reef.deploy.process import ProcessWorker as _Stack
 
     stack = _Stack({}, [{"name": "service"}], tmp_path, 60, tmp_path / "serve.yaml")
-    process = _Process()
-    stack._procs["service"] = process
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as process:
+        stack._procs["service"] = process
+        try:
+            stack.shutdown(grace=5)
+            assert process.returncode == (-signal.SIGTERM if os.name == "posix" else 1)
+        finally:
+            if process.poll() is None:
+                process.kill()
 
-    stack.shutdown(grace=0)
 
-    assert process.returncode == -signal.SIGTERM
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group lifecycle")
 def test_stack_shutdown_terminates_descendants_after_the_service_leader_exits(tmp_path: Path, monkeypatch) -> None:
     from reef.deploy.process import ProcessWorker as _Stack
@@ -493,71 +496,67 @@ subprocess.Popen([sys.executable, "-c", {child_code!r}])
                 os.killpg(group, signal.SIGKILL)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group lifecycle")
 def test_stack_shutdown_escalates_surviving_groups_in_reverse_dependency_order(tmp_path: Path, monkeypatch) -> None:
     from reef.deploy import process as orchestrator
     from reef.deploy.process import ProcessWorker
 
-    stack = ProcessWorker(
-        {},
-        [{"name": "dependency"}, {"name": "dependent"}],
-        tmp_path,
-        60,
-        tmp_path / "serve.yaml",
-    )
-    stack._procs = {
-        "dependency": _Process(pid=101),
-        "dependent": _Process(pid=202),
-    }
-    stack._process_groups = {"dependency": 101, "dependent": 202}
-    alive_groups = {101, 202}
-    signals = []
+    def shutdown(survives):
+        names = ("database", "api", "worker")
+        stack = ProcessWorker({}, [{"name": name} for name in names], tmp_path, 60, tmp_path / "serve.yaml")
+        groups = {name: 100 + i for i, name in enumerate(names)}
+        stack._procs = {name: _Process(pid=pid) for name, pid in groups.items()}
+        stack._process_groups = groups.copy()
+        leaders = {process.pid: process for process in stack._procs.values()}
+        alive = set(groups.values())
+        stubborn = {pid for pid, resists in zip(groups.values(), survives, strict=True) if resists}
+        signals = []
 
-    def killpg(pgid, signum):
-        if signum == 0:
-            if pgid not in alive_groups:
+        def killpg(pgid, signum):
+            if pgid not in alive:
                 raise ProcessLookupError
-            return
-        signals.append((pgid, signum))
-        if signum == signal.SIGKILL:
-            alive_groups.remove(pgid)
+            if signum:
+                signals.append((pgid, signum))
+                if signum == signal.SIGKILL or pgid not in stubborn:
+                    alive.remove(pgid)
+                    leaders[pgid].returncode = -signum
 
-    monkeypatch.setattr(orchestrator.os, "killpg", killpg)
+        monkeypatch.setattr(orchestrator.os, "killpg", killpg)
+        stack.shutdown(grace=0)
+        order = list(reversed(groups.values()))
+        assert signals == [(pid, signal.SIGTERM) for pid in order] + [
+            (pid, signal.SIGKILL) for pid in order if pid in stubborn
+        ]
+        assert not alive
+
     monkeypatch.setattr(orchestrator.os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(orchestrator.os, "getpgrp", lambda: 999)
-
-    stack.shutdown(grace=0)
-
-    assert signals == [
-        (202, signal.SIGTERM),
-        (101, signal.SIGTERM),
-        (202, signal.SIGKILL),
-        (101, signal.SIGKILL),
-    ]
+    for survives in product((False, True), repeat=3):
+        shutdown(survives)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group lifecycle")
 def test_stack_shutdown_refuses_a_reused_process_group_id(tmp_path: Path, monkeypatch) -> None:
     from reef.deploy import process as orchestrator
     from reef.deploy.process import ProcessWorker
 
-    stack = ProcessWorker({}, [{"name": "service"}], tmp_path, 60, tmp_path / "serve.yaml")
-    stack._procs["service"] = _Process(returncode=0, pid=123)
-    stack._process_groups["service"] = 123
     signals = []
-
-    monkeypatch.setattr(orchestrator.os, "getpgid", lambda pid: 123)
+    monkeypatch.setattr(orchestrator.os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(orchestrator.os, "getpgrp", lambda: 999)
     monkeypatch.setattr(orchestrator.os, "killpg", lambda pgid, signum: signals.append((pgid, signum)))
 
-    stack.shutdown(grace=0)
+    for code in (0, 1, -signal.SIGTERM):
+        for pid in (123, 456):
+            stack = ProcessWorker({}, [{"name": "service"}], tmp_path, 60, tmp_path / "serve.yaml")
+            stack._procs["service"] = _Process(returncode=code, pid=pid)
+            stack._process_groups["service"] = pid
+            stack.shutdown(grace=0)
+            assert signals == []
 
-    assert signals == []
 
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("returncode", "signal_during_poll", "exit_code"),
     [
@@ -594,7 +593,7 @@ def test_the_watchdog_fails_on_an_unexpected_child_exit_only(
         stack._executors["service"].shutdown()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_stack_installs_signal_handlers_before_starting_watchdog(tmp_path: Path, monkeypatch) -> None:
     from reef.deploy import stack
 
@@ -611,6 +610,8 @@ def test_stack_installs_signal_handlers_before_starting_watchdog(tmp_path: Path,
         def start(self):
             assert signal.SIGINT in handlers and signal.SIGTERM in handlers
             started.append(True)
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            assert stack_instance.stop_requested and not stack_instance.force_stop_requested
             stack_instance._stopping.set()
 
     monkeypatch.setattr(stack.threading, "Thread", lambda **kwargs: Watcher())
@@ -620,7 +621,7 @@ def test_stack_installs_signal_handlers_before_starting_watchdog(tmp_path: Path,
     assert started == [True]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> None:
     # Isolate the real signal and non-reentrant Event lock: a regression must
     # time out a child process, not leave the pytest runner deadlocked.
@@ -659,7 +660,7 @@ def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> Non
     assert result.stderr.count("received signal, shutting down") == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -> None:
     from reef.deploy import stack as stack_module
     from reef.execution.executor.uniproc import UniProcExecutor
@@ -704,7 +705,7 @@ def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -
     assert stopped == ["requested", 0]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("config_path", [example_owned("recipes/opd/examples/math/serve.yaml")])
 def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, config_path) -> None:
     from tests.support.config_helpers import load_deployment

@@ -8,6 +8,7 @@ import json
 import math
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError, replace
+from itertools import permutations, product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,7 +28,6 @@ from reef.routing.manifest import (
 )
 from reef.routing.preview import checked_selection
 
-pytestmark = pytest.mark.unit
 ROUTER_HASH = "3" * 64
 
 
@@ -119,6 +119,7 @@ def automatic_decision(adapter: RoutingAdapter, scenario: str, rule: str, target
     return checked_selection(adapter, adapter.snapshot.scenarios[scenario], reply, [ROUTER_HASH])
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("scenario", "rule", "target_id", "reason"),
     [
@@ -140,32 +141,42 @@ def test_automatic_selection_maps_each_scenarios_rule_to_its_own_target(
     assert adapter.explicit_decision(adapter.snapshot.scenarios[scenario], {"model": "auto"}) is None
 
 
+@pytest.mark.integration
 def test_a_rule_answered_with_another_scenarios_target_is_refused(adapter: RoutingAdapter) -> None:
     reply = preview_reply("code-opd", "teacher_requested", "math-teacher", ROUTER_HASH)
     with pytest.raises(RoutingRequestError, match="selected_model"):
         checked_selection(adapter, adapter.snapshot.scenarios["code-opd"], reply, [ROUTER_HASH])
 
 
-@pytest.mark.parametrize(("scenario", "model"), [("code-opd", "code-teacher"), ("math-opd", "math-student")])
-def test_a_pin_is_decided_locally_and_leaves_the_payload_unchanged(
-    adapter: RoutingAdapter, scenario: str, model: str
+@pytest.mark.property
+def test_every_pin_respects_scenario_membership_and_leaves_the_payload_unchanged(
+    adapter: RoutingAdapter, manifest: dict[str, object]
 ) -> None:
-    payload = {"model": model, "messages": [{"role": "user", "content": "hello"}], "temperature": 0.2}
-    before = json.dumps(payload)
-    decision = adapter.explicit_decision(adapter.snapshot.scenarios[scenario], payload)
-    assert decision == RoutingDecision(
-        adapter.snapshot.targets[model], adapter.snapshot.version, scenario, model, "explicit_pin"
-    )
-    assert decision.rule_name is None and decision.router_config_hash is None
-    assert adapter.handler_for(decision) is adapter.handlers[model]
-    assert json.dumps(payload) == before
+    for name, config in manifest["scenarios"].items():
+        scenario = adapter.check_request(client_headers(name), CHAT)
+        for model, target in manifest["targets"].items():
+            payload = {"model": model, "messages": [{"role": "user", "content": "hello"}], "temperature": 0.2}
+            before = json.dumps(payload)
+            permitted = model in config["targets"]
+            if permitted and target.get("enabled", True):
+                decision = adapter.explicit_decision(scenario, payload)
+                assert decision == RoutingDecision(
+                    adapter.snapshot.targets[model], adapter.snapshot.version, name, model, "explicit_pin"
+                )
+                assert decision.rule_name is None and decision.router_config_hash is None
+                assert adapter.handler_for(decision) is adapter.handlers[model]
+            else:
+                with pytest.raises(RoutingRequestError) as captured:
+                    adapter.explicit_decision(scenario, payload)
+                expected = ("target_unavailable", 503) if permitted else ("target_not_allowed", 403)
+                assert (captured.value.code, captured.value.status) == expected
+            assert json.dumps(payload) == before
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("scenario", "model", "code", "status"),
     [
-        ("code-opd", "math-teacher", "target_not_allowed", 403),
-        ("math-opd", "retired-teacher", "target_unavailable", 503),
         ("code-opd", "unknown", "unknown_target", 400),
         ("code-opd", "reef-entrypoint/code-opd", "unknown_target", 400),
         ("code-opd", "Reef-Entrypoint/code-opd", "unknown_target", 400),
@@ -173,7 +184,7 @@ def test_a_pin_is_decided_locally_and_leaves_the_payload_unchanged(
         ("code-opd", None, "missing_model", 400),
     ],
 )
-def test_a_pin_outside_the_scenario_disabled_or_unknown_is_refused(
+def test_an_unknown_or_missing_selector_is_refused(
     adapter: RoutingAdapter, scenario: str, model: str | None, code: str, status: int
 ) -> None:
     with pytest.raises(RoutingRequestError) as captured:
@@ -181,24 +192,27 @@ def test_a_pin_outside_the_scenario_disabled_or_unknown_is_refused(
     assert (captured.value.code, captured.value.status) == (code, status)
 
 
-@pytest.mark.parametrize("model", ["code-teacher", "math-teacher", "auto"])
+@pytest.mark.property
 @pytest.mark.parametrize(
-    "change",
+    ("change", "model"),
     [
-        {"name": "other-opd"},
-        {"target_ids": ("code-student", "code-teacher", "math-teacher")},
-        {"default_target": "code-teacher"},
-        {"rules": ()},
+        ({"name": "other-opd"}, "code-teacher"),
+        ({"target_ids": ("code-student", "code-teacher", "math-teacher")}, "math-teacher"),
+        ({"default_target": "code-teacher"}, "auto"),
+        ({"rules": ()}, "auto"),
     ],
 )
 def test_a_scenario_that_is_not_the_snapshots_own_is_refused_before_its_selector(
     adapter: RoutingAdapter, change: dict[str, object], model: str
 ) -> None:
-    foreign = replace(adapter.snapshot.scenarios["code-opd"], **change)
+    scenario = adapter.snapshot.scenarios["code-opd"]
+    foreign = replace(scenario, **change)
     with pytest.raises(ValueError, match="not part of the routing snapshot"):
         adapter.explicit_decision(foreign, {"model": model})
+    assert adapter.check_request(client_headers(), CHAT) == scenario
 
 
+@pytest.mark.integration
 def test_an_equal_copy_of_the_snapshots_scenario_is_accepted(adapter: RoutingAdapter) -> None:
     scenario = adapter.snapshot.scenarios["code-opd"]
     equal_copy = replace(scenario)
@@ -208,11 +222,14 @@ def test_an_equal_copy_of_the_snapshots_scenario_is_accepted(adapter: RoutingAda
     assert adapter.explicit_decision(equal_copy, {"model": "auto"}) is None
 
 
+@pytest.mark.property
 def test_request_headers_name_one_configured_scenario(adapter: RoutingAdapter) -> None:
     headers = client_headers("math-opd", ("x-reef-tag-session", "s1"), ("Accept", "a"), ("Accept", "b"))
-    assert adapter.check_request(headers, CHAT) == adapter.snapshot.scenarios["math-opd"]
+    for order in permutations(headers):
+        assert adapter.check_request(order, CHAT) == adapter.snapshot.scenarios["math-opd"]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("headers", "path", "code", "status"),
     [
@@ -235,6 +252,7 @@ def test_forged_repeated_or_unknown_request_headers_are_refused(
     assert (captured.value.code, captured.value.status) == (code, status)
 
 
+@pytest.mark.integration
 def test_metadata_does_not_claim_engine_identity_or_expose_credentials(adapter: RoutingAdapter) -> None:
     metadata = automatic_decision(adapter, "code-opd", "default", "code-student").metadata()
     assert metadata["identity_source"] == "deployment_manifest"
@@ -251,6 +269,7 @@ def test_metadata_does_not_claim_engine_identity_or_expose_credentials(adapter: 
     assert pinned is not None and pinned.metadata()["router_config_hash"] is None
 
 
+@pytest.mark.property
 def test_snapshot_digest_is_order_independent_but_tracks_manifest_changes(manifest: dict[str, object]) -> None:
     original = RoutingSnapshot.from_mapping(manifest)
     reordered = json.loads(json.dumps(manifest, sort_keys=True))
@@ -263,11 +282,15 @@ def test_snapshot_digest_is_order_independent_but_tracks_manifest_changes(manife
     generated = json.loads(json.dumps(manifest))
     generated["deployment"]["configuration_digest"] = "sha256:" + "c" * 64
     assert RoutingSnapshot.from_mapping(generated).version != original.version
+    for keys in permutations(manifest):
+        permuted = {key: manifest[key] for key in keys}
+        assert RoutingSnapshot.from_mapping(permuted).version == original.version
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("image", ["example/router@sha256:" + "a" * 64, "sha256:" + "a" * 64, None])
 def test_the_router_image_may_be_named_by_digest_or_local_id_or_omitted_and_is_hashed_as_given(
-    manifest: dict[str, object], image: str | None
+    manifest: dict[str, object], manifest_path: Path, image: str | None
 ) -> None:
     deployment = manifest["deployment"]
     assert isinstance(deployment, dict)
@@ -280,8 +303,11 @@ def test_the_router_image_may_be_named_by_digest_or_local_id_or_omitted_and_is_h
     # The version hashes the manifest as given: nothing fills in, rewrites or normalizes the image.
     canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     assert snapshot.version == "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    assert RoutingSnapshot.load(manifest_path) == snapshot
 
 
+@pytest.mark.integration
 def test_snapshot_and_handlers_are_immutable_and_do_not_reload(adapter: RoutingAdapter, manifest_path: Path) -> None:
     decision = automatic_decision(adapter, "code-opd", "default", "code-student")
     with pytest.raises(FrozenInstanceError):
@@ -297,6 +323,7 @@ def test_snapshot_and_handlers_are_immutable_and_do_not_reload(adapter: RoutingA
     assert adapter.handlers["code-student"] is not adapter.handlers["code-teacher"]
 
 
+@pytest.mark.integration
 def test_handler_lookup_rejects_foreign_decision(adapter: RoutingAdapter) -> None:
     decision = automatic_decision(adapter, "code-opd", "default", "code-student")
     with pytest.raises(RoutingRequestError, match="another snapshot"):
@@ -305,6 +332,7 @@ def test_handler_lookup_rejects_foreign_decision(adapter: RoutingAdapter) -> Non
         adapter.handler_for(replace(decision, target=replace(decision.target, url="http://different")))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("keys", "value"),
     [
@@ -348,8 +376,10 @@ def test_handler_lookup_rejects_foreign_decision(adapter: RoutingAdapter) -> Non
     ],
 )
 def test_invalid_manifest_fields_fail_at_load(
-    manifest: dict[str, object], keys: tuple[str, ...], value: object
+    manifest: dict[str, object], manifest_path: Path, keys: tuple[str, ...], value: object
 ) -> None:
+    original = manifest_path.read_text()
+    previous = RoutingSnapshot.load(manifest_path)
     node = manifest
     for key in keys[:-1]:
         child = node[key]
@@ -358,6 +388,14 @@ def test_invalid_manifest_fields_fail_at_load(
     node[keys[-1]] = value
     with pytest.raises(ValueError):
         RoutingSnapshot.from_mapping(manifest)
+    # Tuples are invalid Python inputs but become valid lists when serialized.
+    serialized = json.dumps(manifest)
+    if json.loads(serialized) == manifest:
+        manifest_path.write_text(serialized)
+        with pytest.raises(ValueError):
+            RoutingSnapshot.load(manifest_path)
+        manifest_path.write_text(original)
+        assert RoutingSnapshot.load(manifest_path) == previous
 
 
 def target(target_id: str = "code-student", **changes: object) -> RoutingTarget:
@@ -384,6 +422,7 @@ def replaced_scenario(snapshot: RoutingSnapshot, scenario: RoutingScenario, vers
     )
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "make",
     [
@@ -444,10 +483,13 @@ def replaced_scenario(snapshot: RoutingSnapshot, scenario: RoutingScenario, vers
 def test_routing_values_refuse_what_their_definitions_exclude(
     manifest: dict[str, object], make: Callable[[RoutingSnapshot], object]
 ) -> None:
+    snapshot = RoutingSnapshot.from_mapping(manifest)
     with pytest.raises(ValueError):
-        make(RoutingSnapshot.from_mapping(manifest))
+        make(snapshot)
+    assert snapshot == RoutingSnapshot.from_mapping(manifest)
 
 
+@pytest.mark.integration
 def test_routing_values_keep_their_own_collections(manifest: dict[str, object]) -> None:
     snapshot = RoutingSnapshot.from_mapping(manifest)
     keywords = ["reef_teacher_required"]
@@ -475,6 +517,7 @@ def test_routing_values_keep_their_own_collections(manifest: dict[str, object]) 
     )
 
 
+@pytest.mark.integration
 def test_required_credentials_resolve_only_at_startup(manifest_path: Path) -> None:
     with pytest.raises(ValueError, match="STUDENT_TOKEN"):
         RoutingAdapter.from_manifest(manifest_path, router_config_hash=ROUTER_HASH, environ={})
@@ -488,6 +531,7 @@ def test_required_credentials_resolve_only_at_startup(manifest_path: Path) -> No
     assert "secret-one" not in repr(first)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("media_type", ["application/json", "text/plain; charset=utf-8"])
 def test_readiness_probes_a_shared_endpoint_once_and_requires_every_enabled_model(
     tmp_path: Path, manifest: dict[str, object], media_type: str
@@ -570,6 +614,7 @@ def with_rules(
     return changed
 
 
+@pytest.mark.property
 def test_keyword_rules_default_to_any_keyword_ignoring_case(manifest: dict[str, object]) -> None:
     snapshot = RoutingSnapshot.from_mapping(manifest)
     [rule] = snapshot.scenarios["code-opd"].rules
@@ -577,17 +622,17 @@ def test_keyword_rules_default_to_any_keyword_ignoring_case(manifest: dict[str, 
     assert rule == RoutingRule("teacher_requested", ("reef_teacher_required",), "code-teacher")
     assert (rule.match, rule.case_sensitive, rule.domains) == ("any", False, ())
     assert snapshot.domain_classifier is None
-    both = {
-        "name": "both",
-        "keywords": ["Red", "flag"],
-        "match": "all",
-        "case_sensitive": True,
-        "target": "code-teacher",
-    }
-    [rule] = RoutingSnapshot.from_mapping(with_rules(manifest, [both], None)).scenarios["code-opd"].rules
-    assert (rule.keywords, rule.match, rule.case_sensitive) == (("Red", "flag"), "all", True)
+    for match, sensitive in product((None, "any", "all"), (None, True, False)):
+        options = {"match": match, "case_sensitive": sensitive}
+        both = {"name": "both", "keywords": ["Red", "flag"], "target": "code-teacher"}
+        both.update({key: value for key, value in options.items() if value is not None})
+        [rule] = RoutingSnapshot.from_mapping(with_rules(manifest, [both], None)).scenarios["code-opd"].rules
+        assert rule.keywords == ("Red", "flag")
+        assert rule.match == (match or "any")
+        assert rule.case_sensitive is (sensitive is True)
 
 
+@pytest.mark.integration
 def test_domain_rules_need_a_classifier_and_keep_their_place_among_keyword_rules(manifest: dict[str, object]) -> None:
     keyword = {"name": "teacher_requested", "keywords": ["reef_teacher_required"], "target": "code-teacher"}
     law = {"name": "law_request", "domains": ["law", "economics"], "target": "code-student"}
@@ -614,6 +659,7 @@ def test_domain_rules_need_a_classifier_and_keep_their_place_among_keyword_rules
     assert integral.version != RoutingSnapshot.from_mapping(with_rules(manifest, rules)).version
 
 
+@pytest.mark.property
 @pytest.mark.parametrize(
     "rules",
     [
@@ -626,10 +672,17 @@ def test_a_domain_label_belongs_to_one_rule_of_a_scenario_ignoring_case(
     manifest: dict[str, object], rules: list[object]
 ) -> None:
     # The router keeps one rule per lowercased label, so a later rule would silently replace an earlier one.
-    with pytest.raises(ValueError, match="only one rule per label"):
-        RoutingSnapshot.from_mapping(with_rules(manifest, rules))
+    for letters in product("mM", "aA", "tT", "hH"):
+        label = "".join(letters)
+        if label == "math":
+            continue
+        candidate = with_rules(manifest, json.loads(json.dumps(rules)))
+        candidate["scenarios"]["code-opd"]["rules"][-1]["domains"][-1] = label
+        with pytest.raises(ValueError, match="only one rule per label"):
+            RoutingSnapshot.from_mapping(candidate)
 
 
+@pytest.mark.property
 @pytest.mark.parametrize(
     "rule",
     [
@@ -653,10 +706,17 @@ def test_a_domain_label_belongs_to_one_rule_of_a_scenario_ignoring_case(
     ],
 )
 def test_invalid_keyword_options_and_domain_rules_fail_at_load(manifest: dict[str, object], rule: object) -> None:
+    candidate = with_rules(manifest, [rule])
     with pytest.raises(ValueError):
-        RoutingSnapshot.from_mapping(with_rules(manifest, [rule]))
+        RoutingSnapshot.from_mapping(candidate)
+    # A valid rule before or after the broken one cannot mask its rejection.
+    valid = {"name": "other", "keywords": ["different"], "target": "code-student"}
+    for rules in ([rule, valid], [valid, rule]):
+        with pytest.raises(ValueError):
+            RoutingSnapshot.from_mapping(with_rules(manifest, rules))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("field_name", "value"),
     [
@@ -679,15 +739,22 @@ def test_invalid_keyword_options_and_domain_rules_fail_at_load(manifest: dict[st
     ],
 )
 def test_an_invalid_domain_classifier_fails_at_load(
-    manifest: dict[str, object], field_name: str, value: object
+    manifest: dict[str, object], manifest_path: Path, field_name: str, value: object
 ) -> None:
+    candidate = with_rules(manifest, [MATH_RULE], {**CLASSIFIER, field_name: value})
+    manifest_path.write_text(json.dumps(candidate))
     with pytest.raises(ValueError):
-        RoutingSnapshot.from_mapping(with_rules(manifest, [MATH_RULE], {**CLASSIFIER, field_name: value}))
+        RoutingSnapshot.load(manifest_path)
 
 
+@pytest.mark.property
 def test_a_directly_made_classifier_keeps_its_definition() -> None:
-    assert DomainClassifier("/srv/models/vela-domain", 0, CLASSIFIER_FILES).threshold == 0.0
-    for threshold in (math.nan, math.inf):
+    for step in range(101):
+        threshold = step / 100
+        classifier = DomainClassifier("/srv/models/vela-domain", threshold, CLASSIFIER_FILES)
+        assert classifier.threshold == threshold
+    assert type(DomainClassifier("/srv/models/vela-domain", 0, CLASSIFIER_FILES).threshold) is float
+    for threshold in (math.nan, math.inf, math.nextafter(0, -1), math.nextafter(1, 2)):
         with pytest.raises(ValueError):
             DomainClassifier("/srv/models/vela-domain", threshold, CLASSIFIER_FILES)
     with pytest.raises(ValueError, match="only to keyword rules"):
@@ -696,6 +763,7 @@ def test_a_directly_made_classifier_keeps_its_definition() -> None:
         RoutingRule("math_request", ("x",), "code-teacher", domains=("math",))
 
 
+@pytest.mark.integration
 def test_a_policy_update_may_change_domain_rules_but_not_the_classifier(manifest: dict[str, object]) -> None:
     current = RoutingSnapshot.from_mapping(with_rules(manifest, [MATH_RULE]))
     for rules in (
@@ -766,6 +834,7 @@ def native_domain_reply(scenario: str, rule: str, target: str, label: str) -> di
     }
 
 
+@pytest.mark.integration
 def test_a_native_domain_preview_passes_the_unchanged_selection_check(manifest: dict[str, object]) -> None:
     snapshot = RoutingSnapshot.from_mapping(with_rules(manifest, [MATH_RULE]))
     adapter = RoutingAdapter(snapshot, ROUTER_HASH, {})

@@ -31,21 +31,27 @@ def sao_backend_args(**overrides):
     return SimpleNamespace(**values)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "args",
-    [
-        {},
-        {"eps_clip_high_explicit": True},
-        # The alpha is not used.
-        {"sao_length_adaptive_lambda": False, "sao_lambda_alpha": 0.0},
-    ],
-)
-def test_sao_backend_contract_accepts_the_objective(args) -> None:
-    resolve_loss_family(SAO).validate_backend_args(sao_backend_args(**args))
+@pytest.mark.integration
+def test_sao_backend_contract_accepts_the_objective() -> None:
+    # Slime falls back to the narrow band when eps-clip-high is unset. Check the explicit flag and
+    # the legacy absence of the flag after parsing and projecting both lambda modes.
+    sao = resolve_loss_family(SAO)
+    for adaptive in (False, True):
+        flags = ["--sao-length-adaptive-lambda"] if adaptive else ["--sao-lambda-alpha=0"]
+        options, remaining = sao.parse_specific_options(flags)
+        assert not remaining
+        args = sao_backend_args()
+        sao.apply_driver_options(args, options)
+        assert args.sao_length_adaptive_lambda is adaptive
+        sao.validate_backend_args(args)
+        args.eps_clip_high_explicit = True
+        sao.validate_backend_args(args)
+        args.eps_clip_high_explicit = False
+        with pytest.raises(RuntimeError, match=r"explicit --eps-clip-high.*0\.3/5\.0.*0\.8/3\.0"):
+            sao.validate_backend_args(args)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("args", "message"),
     [
@@ -60,21 +66,17 @@ def test_sao_backend_contract_accepts_the_objective(args) -> None:
     ],
 )
 def test_sao_backend_contract_rejects_objective_drift(args, message) -> None:
+    family = resolve_loss_family(SAO)
+    valid = sao_backend_args()
+    family.validate_backend_args(valid)
     with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family(SAO).validate_backend_args(args)
+        family.validate_backend_args(args)
+    # Rejecting drift cannot poison the same registry instance for the next deployment.
+    assert resolve_loss_family(SAO) is family
+    family.validate_backend_args(valid)
 
 
-@pytest.mark.unit
-def test_sao_backend_contract_rejects_the_eps_clip_high_fallback() -> None:
-    # Slime's parser falls an unset --eps-clip-high back to --eps-clip
-    # (symmetric narrow band); slime_validate_args records the fallback in
-    # eps_clip_high_explicit and the SAO contract refuses to run on it.
-    args = sao_backend_args(eps_clip_high_explicit=False)
-    with pytest.raises(RuntimeError, match=r"explicit --eps-clip-high.*0\.3/5\.0.*0\.8/3\.0"):
-        resolve_loss_family(SAO).validate_backend_args(args)
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_dense_attention_freeze_is_explicit_and_critic_only() -> None:
     import copy
 
@@ -92,12 +94,11 @@ def test_dense_attention_freeze_is_explicit_and_critic_only() -> None:
         sao.configure_critic_args(critic)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_critic_role_args_are_a_no_op_without_the_sao_projection() -> None:
     sao = resolve_loss_family(SAO)
 
-    non_sao = SimpleNamespace(lambd=0.95)
-    sao.configure_critic_args(non_sao)
-
-    assert non_sao.lambd == 0.95
-    assert not hasattr(non_sao, "sao_length_adaptive_lambda")
+    for decay in (0.0, 0.5, 0.95, 1.0):
+        non_sao = SimpleNamespace(lambd=decay)
+        sao.configure_critic_args(non_sao)
+        assert vars(non_sao) == {"lambd": decay}

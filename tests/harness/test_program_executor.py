@@ -451,7 +451,7 @@ for port in ({allowed_port}, {blocked_port}):
     assert outcome.stdout.split() == expected
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_isolated_sandbox_runs_the_jail_under_pasta_with_every_forward_named(tmp_path) -> None:
     executor = BwrapExecutor(network="isolated", forward_ports=(4123,))
     argv = executor.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path / "workspace", env={})

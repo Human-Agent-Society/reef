@@ -90,7 +90,7 @@ TOKENS = RoundTokens(src="src-token", tests="tests-token")
 DECISION = json.dumps({"activate": "art-1", "reason": "first version", "feedback": {"improved": True}})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_round_gives_harbor_the_tokens_and_secrets_and_reads_the_decision(tmp_path, monkeypatch):
     monkeypatch.delenv("REEF_RECIPE_SRC_TOKEN", raising=False)
     monkeypatch.delenv("HARBOR_TELEMETRY", raising=False)
@@ -117,7 +117,7 @@ def test_a_round_gives_harbor_the_tokens_and_secrets_and_reads_the_decision(tmp_
     assert trial.carried == {PurePosixPath("/workspace/notes"): trial.trial_directory / "artifacts/workspace/notes"}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_round_without_tests_runs_with_verification_off_and_has_no_check(tmp_path, monkeypatch):
     monkeypatch.setenv("HARBOR_TELEMETRY", "1")
     task, manifest = round_task(tmp_path, tests=False)
@@ -131,7 +131,7 @@ def test_a_round_without_tests_runs_with_verification_off_and_has_no_check(tmp_p
     assert trial.check is None and trial.src_error is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_src_is_the_round_error(tmp_path):
     task, manifest = round_task(tmp_path)
     timeout = trial_result(error="src ran 60 s")
@@ -148,7 +148,7 @@ def test_a_failed_src_is_the_round_error(tmp_path):
     assert trial.src_error == "src exited 2: KeyError: 'lr'"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_round_refuses_wrong_secrets_before_launch(tmp_path):
     task, manifest = round_task(tmp_path)
     harbor, record = fake_harbor(tmp_path)
@@ -178,7 +178,7 @@ def test_a_failed_harbor_run_reports_the_end_of_both_streams(tmp_path, stdout, s
     assert str(failure.value) == f"the round's Harbor run exited 3: {expected}"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_error_of_harbors_command_line_reads_as_a_plain_traceback():
     """Harbor's command line is a Typer application, which draws an error in a box unless its environment refuses."""
     program = "import typer\ndef run():\n    raise ModuleNotFoundError('no dockerfile_parse')\ntyper.run(run)"
@@ -190,7 +190,7 @@ def test_an_error_of_harbors_command_line_reads_as_a_plain_traceback():
     assert text.endswith("ModuleNotFoundError: no dockerfile_parse") and "│" not in text
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_round_reads_relative_paths_against_the_working_directory(tmp_path, monkeypatch):
     task, manifest = round_task(tmp_path)
     _, record_path = fake_harbor(tmp_path, result=trial_result(rewards={"reward": 1.0}))
@@ -214,7 +214,7 @@ def test_a_round_reads_relative_paths_against_the_working_directory(tmp_path, mo
     assert trial.trial_directory == tmp_path / "jobs" / "job" / "trial"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_harbor_that_cannot_start_is_a_round_trial_error(tmp_path):
     task, manifest = round_task(tmp_path)
     with pytest.raises(RoundTrialError, match="Harbor did not start"):

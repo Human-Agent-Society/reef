@@ -143,27 +143,28 @@ def operation_record(operation: str, commit_number: int, revision: str, **change
     return CommitRecord(**{**values, **changes})
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("operation", ["activate", "train_from", "serve", "stop_serving"])
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"activated": True},
-        {"algorithm_state": {"steps": 1}},
-        {"metrics": {"loss": 1.0}},
-        {"training_job_id": "job-1"},
-        {"high_water_sequence": 3},
-        {"high_water_offset": 3},
-        {"consumed_ids": frozenset({"i1"})},
-    ],
-)
-def test_activations_and_training_starts_carry_no_trainer_state(operation, changes) -> None:
-    assert CommitRecord.from_dict(operation_record(operation, 1, "r1").to_dict()).operation == operation
-    with pytest.raises(CommitHistoryError, match=r"must not carry|made an artifact is activated"):
-        operation_record(operation, 1, "r1", **changes)
+def test_only_training_commits_can_restore_trainer_state(operation) -> None:
+    record = operation_record(operation, 1, "r1")
+    encoded = record.to_dict()
+    assert CommitRecord.from_dict(encoded) == record
+
+    # Copy each field from a valid training step into a non-training row. Recovery must reject
+    # the row even when just one part of the nested record progress was changed.
+    training = replace(sample_record(checkpoint=True, training_job_id="job-1", metrics={"loss": 1.0}), activated=True)
+    step = training.to_dict()
+    assert CommitRecord.from_dict(step) == training
+    for key in ("activated", "algorithm_state", "metrics", "training_job_id"):
+        with pytest.raises(CommitHistoryError, match="made an artifact is activated" if key == "activated" else key):
+            CommitRecord.from_dict({**encoded, key: step[key]})
+    for key, value in step["record_progress"].items():
+        progress = {**encoded["record_progress"], key: value}
+        with pytest.raises(CommitHistoryError, match=key):
+            CommitRecord.from_dict({**encoded, "record_progress": progress})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_import_names_its_source_and_may_name_its_parent() -> None:
     source = {"uri": "recipe-round:r:k", "version": "v"}
     for metrics in ({"source": source}, {"source": source, "parent_artifact_id": "artifact:a"}):
@@ -174,7 +175,7 @@ def test_an_import_names_its_source_and_may_name_its_parent() -> None:
             operation_record("import", 1, "r1", checkpoint=True, metrics=refused)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_each_operation_names_its_artifact_exactly() -> None:
     # A one-component activation names the snapshot that made the artifact; a composed one names the snapshot it
     # published, with the component and the manifest.
@@ -205,7 +206,7 @@ def test_each_operation_names_its_artifact_exactly() -> None:
         replace(sample_record(), activated=True)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_active_artifact_is_the_last_activation_in_the_log() -> None:
     creation = SnapshotRef("base", None)
     made = replace(sample_record(commit_number=1, checkpoint=True), activated=True)
@@ -227,7 +228,7 @@ def test_the_active_artifact_is_the_last_activation_in_the_log() -> None:
     assert active_snapshot((made, held, activation, back, newest), creation) == newest.snapshot
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_commit_history_retry_is_idempotent_but_conflicting_step_is_rejected(open_history) -> None:
     log = open_history()
     original = sample_record(commit_number=1)
@@ -245,7 +246,7 @@ def test_commit_history_retry_is_idempotent_but_conflicting_step_is_rejected(ope
         log.append(sample_record(commit_number=1, snapshot_label="different"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_history_rejects_filling_a_gap_behind_the_last_record(open_history) -> None:
     history = open_history()
     first = sample_record(commit_number=1)
@@ -257,7 +258,7 @@ def test_history_rejects_filling_a_gap_behind_the_last_record(open_history) -> N
     assert open_history().records() == (first, third)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_rolled_back_history_allows_another_writer_to_reuse_the_number(open_history) -> None:
     first, second = open_history(), open_history()
     abandoned = sample_record(commit_number=1)
@@ -274,7 +275,7 @@ def test_rolled_back_history_allows_another_writer_to_reuse_the_number(open_hist
         first.append(abandoned)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_commit_history_reads_the_appends_of_another_writer(open_history) -> None:
     first = open_history()
     second = open_history()
@@ -291,7 +292,7 @@ def test_commit_history_reads_the_appends_of_another_writer(open_history) -> Non
     assert second.records() == first.records()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_commit_record_holds_json_values() -> None:
     record = replace(sample_record(), algorithm_state={"path": ("a",)}, metrics={1: {"set": ()}})
     assert record.algorithm_state == {"path": ["a"]}
@@ -301,12 +302,14 @@ def test_commit_record_holds_json_values() -> None:
         replace(sample_record(), metrics={"ids": {"a"}})
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_commit_record_validates_its_schema() -> None:
-    with pytest.raises(CommitHistoryError, match="commit_number"):
-        replace(sample_record(), commit_number=0)
-    with pytest.raises(CommitHistoryError, match="high_water_sequence"):
-        replace(sample_record(), high_water_sequence=-1)
+    for distance in range(1, 6):
+        with pytest.raises(CommitHistoryError, match="commit_number"):
+            replace(sample_record(), commit_number=1 - distance)
+        for field in ("high_water_sequence", "high_water_offset"):
+            with pytest.raises(CommitHistoryError, match=field):
+                replace(sample_record(), **{field: -distance})
     with pytest.raises(CommitHistoryError, match="record kind"):
         CommitRecord.from_dict({"record": "something-else"})
     encoded = sample_record().to_dict()
@@ -439,7 +442,7 @@ def checkpoint_commit(scenario: Scenario) -> TrainingCommit:
     return results[0]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_log(dispatcher_stack, tmp_path) -> None:
     agent_record_dir = tmp_path / "agent-record"
     backend_factory = repository_factory(tmp_path)
@@ -505,7 +508,7 @@ def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_l
     assert recovered.trainer.state["start"] == str(tmp_path / "exported" / "2")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_recovery_skips_consumption_after_the_trainer_failed_to_release(tmp_path, monkeypatch) -> None:
     """A committed batch cannot train twice even if the trainer fails after the commit."""
     agent_record_dir = tmp_path / "agent-record"
@@ -546,7 +549,7 @@ def test_recovery_skips_consumption_after_the_trainer_failed_to_release(tmp_path
     second.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_recovery_adopts_a_checkpoint_whose_record_was_lost(dispatcher_stack, tmp_path) -> None:
     """Crash window: checkpoint published to the snapshot chain, record never appended.
 
@@ -601,7 +604,7 @@ def test_recovery_adopts_a_checkpoint_whose_record_was_lost(dispatcher_stack, tm
     assert component.trained_data == [["i1"]]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_recovery_rejects_a_gapped_log(dispatcher_stack, tmp_path) -> None:
     agent_record_dir = tmp_path / "agent-record"
     backend_factory = repository_factory(tmp_path)
@@ -626,7 +629,7 @@ def test_recovery_rejects_a_gapped_log(dispatcher_stack, tmp_path) -> None:
         second.lifecycle.registry.get_or_create("math")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_no_commit_log_without_an_agent_record_dir(dispatcher_stack, tmp_path) -> None:
     """In-memory deployments keep pre-log semantics: version-chain-only recovery."""
     backend_factory = repository_factory(tmp_path)
@@ -654,7 +657,7 @@ def test_no_commit_log_without_an_agent_record_dir(dispatcher_stack, tmp_path) -
     assert second.training_status.build()["scenarios"]["math"]["last_training_commit"] is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_checkpoint_status_metrics_survive_without_a_commit_log(tmp_path) -> None:
     backend_factory = repository_factory(tmp_path)
     first = build_training_dispatcher(SourceRecordingComponent(tmp_path / "exported"), tmp_path, backend_factory)
@@ -712,7 +715,7 @@ def train(dispatcher: Dispatcher, jobs: HarnessJobs, request_id: str, *, scenari
     dispatcher.records.accept_request(scenario, train_request(request_id, jobs), request_id=request_id)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_harness_growth_does_not_block_acceptance_or_other_scenarios(tmp_path) -> None:
     started = Event()
     release = Event()
@@ -780,7 +783,7 @@ def test_harness_growth_does_not_block_acceptance_or_other_scenarios(tmp_path) -
     dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_failed_harness_job_ends_with_its_error_and_the_next_request_trains(tmp_path) -> None:
     calls = 0
     should_fail = True
@@ -813,7 +816,7 @@ def test_a_failed_harness_job_ends_with_its_error_and_the_next_request_trains(tm
     dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failure_point", ["stage", "publish", "commit_history"])
 def test_artifact_commit_failure_keeps_the_pending_request_retryable(tmp_path, monkeypatch, failure_point) -> None:
     agent_record_dir = tmp_path / "records" if failure_point == "commit_history" else None
@@ -861,7 +864,7 @@ def test_artifact_commit_failure_keeps_the_pending_request_retryable(tmp_path, m
     dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("event", ["submitted", "checkpoint"])
 def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp_path, monkeypatch, event) -> None:
     dispatcher, backend = build_saved_artifact_dispatcher(tmp_path, agent_record_dir=tmp_path / "records")
@@ -911,7 +914,7 @@ def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp
     dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_durable_local_backend_recovers_after_post_commit_notification_failure(tmp_path) -> None:
     synchronization_timeout_seconds = 10
     agent_record_dir = tmp_path / "agent-record"
@@ -994,7 +997,7 @@ def test_durable_local_backend_recovers_after_post_commit_notification_failure(t
     dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_no_artifact_commit_appends_a_record_and_survives_a_restart(tmp_path) -> None:
     """A step that publishes no artifact must still enter the commit history.
 
@@ -1094,7 +1097,7 @@ def test_a_commit_record_with_another_snapshot_differs_unless_it_has_a_selection
     assert commits.CommitRecord.from_dict(selected.to_dict()) == selected
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_snapshot_catalog_caches_projections_and_reads_history_once_per_commit(tmp_path) -> None:
     storage = SQLiteScenarioStorage(tmp_path / "records")
     dispatcher = assemble_dispatcher(
@@ -1131,7 +1134,7 @@ def test_snapshot_catalog_caches_projections_and_reads_history_once_per_commit(t
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_published_artifacts_follow_each_commit_and_read_no_history_between_commits(tmp_path) -> None:
     from reef.artifact.artifact import Artifact
 
@@ -1183,7 +1186,7 @@ def test_the_published_artifacts_follow_each_commit_and_read_no_history_between_
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_non_control_scenario_access_follows_activate_without_reloading(tmp_path, monkeypatch) -> None:
     from reef.artifact.artifact import Artifact
     from reef.control.scenario.access import ScenarioAccess

@@ -24,7 +24,7 @@ def created(capsys: pytest.CaptureFixture[str], *options: str) -> tuple[str, str
     return captured.out, captured.err
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(("duration", "seconds"), [("45m", 2700), ("12h", 43200), ("30d", 2592000)])
 def test_create_prints_a_token_that_the_service_token_signs(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, duration: str, seconds: int
@@ -40,7 +40,7 @@ def test_create_prints_a_token_that_the_service_token_signs(
     assert "'demo'" in note and "UTC" in note and "reef-client." not in note
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_option_replaces_the_token_of_the_environment(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -50,7 +50,7 @@ def test_the_option_replaces_the_token_of_the_environment(
     assert output.strip() == client_token_for("second", ClientCredential("demo", 1060))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("options", "message"),
     [
@@ -72,7 +72,7 @@ def test_create_refuses_a_missing_service_token_or_duration(
     assert exited.value.code == 2 and captured.out == "" and message in captured.err
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_create_refuses_a_name_that_no_scenario_has(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exited:
         cli_main(["token", "create", " demo", "--expires-in", "1d", "--token", "secret"])

@@ -111,7 +111,7 @@ def trained(dispatcher: Dispatcher, name: str, step: int) -> Scenario:
     return current
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_idle_scenario_unloads_and_loads_again_with_its_history(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
     try:
@@ -135,7 +135,7 @@ def test_idle_scenario_unloads_and_loads_again_with_its_history(tmp_path) -> Non
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_records_that_no_request_trains_do_not_keep_a_scenario_loaded(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
     try:
@@ -151,7 +151,7 @@ def test_records_that_no_request_trains_do_not_keep_a_scenario_loaded(tmp_path) 
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_idle_unload_runs_after_the_configured_idle_time(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, idle_unload_seconds=0.05)
     try:
@@ -162,7 +162,7 @@ def test_idle_unload_runs_after_the_configured_idle_time(tmp_path) -> None:
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_publishing_serving_requests_is_not_a_use_of_the_scenario(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path)
     try:
@@ -176,7 +176,7 @@ def test_publishing_serving_requests_is_not_a_use_of_the_scenario(tmp_path) -> N
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_scenario_with_a_queued_request_stays_loaded(tmp_path, monkeypatch) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
     try:
@@ -197,7 +197,7 @@ def test_scenario_with_a_queued_request_stays_loaded(tmp_path, monkeypatch) -> N
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_scenario_with_a_running_job_stays_loaded(tmp_path) -> None:
     backend = StepJobs(tmp_path / "candidates")
     dispatcher = make_dispatcher(tmp_path, backend=backend)
@@ -213,7 +213,7 @@ def test_scenario_with_a_running_job_stays_loaded(tmp_path) -> None:
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_scenario_stays_loaded_until_the_round_loop_closes_its_recipe_runs(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path)
     try:
@@ -238,7 +238,7 @@ def test_scenario_stays_loaded_until_the_round_loop_closes_its_recipe_runs(tmp_p
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_preload_loads_a_scenario_once_a_load_slot_frees(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(dispatcher_lifecycle, "PRELOAD_RETRY_SECONDS", 0.05)
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_loaded_scenarios=1))
@@ -260,7 +260,7 @@ def test_preload_loads_a_scenario_once_a_load_slot_frees(tmp_path, monkeypatch) 
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_load_limit_unloads_the_least_recently_used_idle_scenario(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_loaded_scenarios=2))
     try:
@@ -276,7 +276,7 @@ def test_load_limit_unloads_the_least_recently_used_idle_scenario(tmp_path) -> N
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_full_service_refuses_a_load_when_no_scenario_is_idle(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_loaded_scenarios=1))
     try:
@@ -297,7 +297,7 @@ def test_full_service_refuses_a_load_when_no_scenario_is_idle(tmp_path) -> None:
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_concurrent_loads_share_the_load_limit(tmp_path) -> None:
     class SlowLoads(ScenarioLimits):
         """The built-in admission, with a delay. The delay lets a second load run at the same time as the first."""
@@ -326,7 +326,7 @@ def test_concurrent_loads_share_the_load_limit(tmp_path) -> None:
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) -> None:
     storage = SQLiteScenarioStorage(tmp_path / "records")
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_scenarios=1), storage=storage)
@@ -348,15 +348,28 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_limits_must_be_positive() -> None:
-    with pytest.raises(ValueError, match=r"reef\.max-loaded-scenarios"):
-        ScenarioLimits(max_loaded_scenarios=0)
-    with pytest.raises(ValueError, match=r"reef\.max-scenarios"):
-        ScenarioLimits(max_scenarios=0)
+@pytest.mark.property
+def test_admission_limits_apply_at_capacity_and_evict_the_oldest_first() -> None:
+    for limit in (-1, 0):
+        with pytest.raises(ValueError, match=r"reef\.max-loaded-scenarios"):
+            ScenarioLimits(max_loaded_scenarios=limit)
+        with pytest.raises(ValueError, match=r"reef\.max-scenarios"):
+            ScenarioLimits(max_scenarios=limit)
+    for limit in range(1, 6):
+        policy = ScenarioLimits(max_loaded_scenarios=limit, max_scenarios=limit)
+        for count in range(7):
+            if count < limit:
+                policy.check_creation("new", registered_count=count)
+            else:
+                with pytest.raises(ScenarioLimitReachedError):
+                    policy.check_creation("new", registered_count=count)
+            loaded = tuple(LoadedScenario(str(i), i) for i in reversed(range(count)))
+            admission = policy.admit_load("new", loaded=loaded)
+            assert admission.unload_count == max(0, count + 1 - limit)
+            assert admission.candidates == (tuple(map(str, range(count))) if count >= limit else ())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("held_lock", ["registry", "cycle"])
 def test_unload_returns_without_waiting_for_scenario_locks(tmp_path, held_lock) -> None:
     dispatcher = make_dispatcher(tmp_path)
@@ -376,7 +389,7 @@ def test_unload_returns_without_waiting_for_scenario_locks(tmp_path, held_lock) 
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_registry_skips_list_registrations_when_admission_ignores_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -443,7 +456,7 @@ def test_registry_skips_list_registrations_when_admission_ignores_count(
         dispatcher.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_get_or_create_existing_unloaded_scenario_skips_duplicate_has_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

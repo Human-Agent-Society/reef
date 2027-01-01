@@ -91,7 +91,7 @@ def _status(finished_jobs, served_artifact_id, *, running_job_id=None, failed_jo
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_two_by_two_smoke_waits_for_each_training_commit(tmp_path) -> None:
     events = []
     harness = _Harness(events)
@@ -126,7 +126,7 @@ def test_two_by_two_smoke_waits_for_each_training_commit(tmp_path) -> None:
     assert store.load()["archive"] == {"steps": [0, 1]}
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_pending_archive_finishes_recovered_training_before_resuming(tmp_path) -> None:
     store = TTTDRunStateStore(tmp_path / "state.json", _identity())
     store.save_pending(next_step=1, previous_served_artifact_id="v0", archive={"steps": [0]})
@@ -142,7 +142,7 @@ def test_pending_archive_finishes_recovered_training_before_resuming(tmp_path) -
     assert store.load()["served_artifact_id"] == "v1"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_commit_waits_until_the_new_checkpoint_serves(tmp_path) -> None:
     events = []
     emitted = []
@@ -179,7 +179,7 @@ def test_commit_waits_until_the_new_checkpoint_serves(tmp_path) -> None:
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_resume_records_the_artifact_that_serves_now(tmp_path) -> None:
     store = TTTDRunStateStore(tmp_path / "state.json", _identity())
     store.save_committed(next_step=1, served_artifact_id="v1", archive={"steps": [0]})
@@ -208,7 +208,7 @@ def test_resume_records_the_artifact_that_serves_now(tmp_path) -> None:
     ]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_state_that_names_an_engine_load_id_is_refused(tmp_path) -> None:
     store = TTTDRunStateStore(tmp_path / "state.json", _identity())
     store.save_committed(next_step=1, served_artifact_id="v1", archive={"steps": [0]})
@@ -221,7 +221,7 @@ def test_a_state_that_names_an_engine_load_id_is_refused(tmp_path) -> None:
         store.load()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_resume_fails_closed_when_reef_and_archive_steps_disagree(tmp_path) -> None:
     store = TTTDRunStateStore(tmp_path / "state.json", _identity())
     store.save_committed(next_step=1, served_artifact_id="v1", archive={"steps": [0]})
@@ -237,7 +237,7 @@ def test_resume_fails_closed_when_reef_and_archive_steps_disagree(tmp_path) -> N
         controller.run(2)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_controller_fails_when_the_steps_training_job_failed(tmp_path) -> None:
     store = TTTDRunStateStore(tmp_path / "state.json", _identity())
     store.save_pending(next_step=1, previous_served_artifact_id="v0", archive={"steps": [0]})
@@ -292,7 +292,7 @@ def test_the_status_client_follows_the_jobs_of_a_scenario(training: ServedTraini
     assert failed.served_artifact_id == finished.served_artifact_id
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_status_that_does_not_come_in_time_is_not_an_error() -> None:
     """Reef may hold the status back while an engine starts: the controller asks again until its own timeout."""
     with socket.create_server(("127.0.0.1", 0)) as silent:
@@ -300,7 +300,7 @@ def test_a_status_that_does_not_come_in_time_is_not_an_error() -> None:
         assert client.scenario_status(SCENARIO) is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_controller_training_deadline_is_not_a_builtin_timeout(tmp_path, monkeypatch) -> None:
     store = TTTDRunStateStore(tmp_path / "state.json", _identity())
     store.save_pending(next_step=1, previous_served_artifact_id="v0", archive={"steps": [0]})

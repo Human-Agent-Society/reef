@@ -26,7 +26,7 @@ ENTRY: dict[str, str | None] = {
 }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "entry",
     [
@@ -60,12 +60,17 @@ ENTRY: dict[str, str | None] = {
         "unknown-field",
     ],
 )
-def test_a_forged_prepared_image_is_refused(entry: dict[str, object]) -> None:
-    with pytest.raises(ValueError, match="prepared image"):
-        prepared_images_from_json([entry])
+def test_a_forged_prepared_image_is_refused(tmp_path: Path, entry: dict[str, object]) -> None:
+    manifest = tmp_path / "task-images.json"
+    manifest.write_text(json.dumps({"/job/valid": [ENTRY], "/job/add": [entry]}))
+    with pytest.raises(ValueError, match="prepared image") as error:
+        task_images_from_environ("e2b", {TASK_IMAGES_VARIABLE: str(manifest)})
+    assert str(error.value).startswith(f"{TASK_IMAGES_VARIABLE}: ")
+    if entry.get("image") == "registry.example/tasks/add:latest":
+        assert "digest" in str(error.value)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("image", "valid"),
     [
@@ -80,28 +85,40 @@ def test_a_forged_prepared_image_is_refused(entry: dict[str, object]) -> None:
         ("sha256:" + "a" * 64, False),
     ],
 )
-def test_a_prepared_image_names_an_external_registry_host(image: str, valid: bool) -> None:
+def test_a_prepared_image_names_an_external_registry_host(tmp_path: Path, image: str, valid: bool) -> None:
     entry = {**ENTRY, "image": image}
+    manifest = tmp_path / "task-images.json"
+    manifest.write_text(json.dumps({str(tmp_path): [entry]}))
+    env = {TASK_IMAGES_VARIABLE: str(manifest)}
     if valid:
-        assert prepared_images_from_json([entry])[0].image == image
+        images = task_images_from_environ("e2b", env)
+        assert images is not None
+        prepared = images.for_task(tmp_path)
+        assert prepared[0].to_json() == entry
+        assert select_prepared_image(prepared, tmp_path, tmp_path / "environment", image) == prepared[0]
         return
     with pytest.raises(ValueError) as refused:
-        prepared_images_from_json([entry])
+        task_images_from_environ("e2b", env)
     assert str(refused.value) == (
-        "a prepared image must be host/repository@sha256:<digest>, whose registry host has a dot or a port or is "
+        f"{TASK_IMAGES_VARIABLE}: a prepared image must be host/repository@sha256:<digest>, whose registry host has a dot or a port or is "
         f"localhost, not {image!r}"
     )
 
 
-@pytest.mark.unit
-def test_a_list_with_one_environment_twice_or_no_list_is_refused() -> None:
-    with pytest.raises(ValueError, match="same directory and source image"):
-        prepared_images_from_json([ENTRY, {**ENTRY, "image": IMAGE.replace("add", "sort")}])
-    with pytest.raises(ValueError, match="JSON list"):
-        prepared_images_from_json({"environment": ENTRY})
+@pytest.mark.integration
+def test_a_list_with_one_environment_twice_or_no_list_is_refused(tmp_path: Path) -> None:
+    manifest = tmp_path / "task-images.json"
+    env = {TASK_IMAGES_VARIABLE: str(manifest)}
+    for entries, reason in (
+        ([ENTRY, {**ENTRY, "image": IMAGE.replace("add", "sort")}], "same directory and source image"),
+        ({"environment": ENTRY}, "JSON list"),
+    ):
+        manifest.write_text(json.dumps({str(tmp_path): entries}))
+        with pytest.raises(ValueError, match=reason):
+            task_images_from_environ("e2b", env)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_environment_selects_the_image_of_its_own_directory_and_source_image(tmp_path: Path) -> None:
     task = tmp_path / "task"
     for directory in ("environment", "tests", "steps/build/tests"):
@@ -134,7 +151,7 @@ def test_an_environment_selects_the_image_of_its_own_directory_and_source_image(
     assert select_prepared_image(shared, task, task / "environment", source) == shared[1]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_training_process_reads_the_images_of_its_tasks_by_their_absolute_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -163,7 +180,7 @@ def test_a_training_process_reads_the_images_of_its_tasks_by_their_absolute_path
         assert task_images_from_environ(environment, {TASK_IMAGES_VARIABLE: str(images_file)}) is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("content", "error", "match"),
     [
@@ -173,9 +190,8 @@ def test_a_training_process_reads_the_images_of_its_tasks_by_their_absolute_path
         ('{"tasks/add": []}', ValueError, "not absolute"),
         ('{"/job/add": [], "/job/./add": []}', ValueError, "twice"),
         ('{"/job/add": [], "/job/add": []}', ValueError, "repeats a key"),
-        (json.dumps({"/job/add": [{**ENTRY, "image": "registry.example/tasks/add:latest"}]}), ValueError, "digest"),
     ],
-    ids=["missing", "not-json", "not-object", "relative", "twice", "duplicate-key", "forged"],
+    ids=["missing", "not-json", "not-object", "relative", "twice", "duplicate-key"],
 )
 def test_a_training_process_fails_closed_on_a_bad_file_of_task_images(
     tmp_path: Path, content: str | None, error: type[Exception], match: str | None
@@ -189,10 +205,15 @@ def test_a_training_process_fails_closed_on_a_bad_file_of_task_images(
     assert error is OSError or str(raised.value).startswith(f"{TASK_IMAGES_VARIABLE}: ")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_of_one_evaluation_has_its_images_under_its_absolute_path(tmp_path: Path) -> None:
     images = prepared_images_from_json([ENTRY])
     task_images = TaskImages.of_task(tmp_path / "tasks" / ".." / "tasks" / "add", images)
     assert task_images.by_task == {os.path.join(str(tmp_path), "tasks", "add"): images}
     with pytest.raises(ValueError, match="absolute normalized path"):
         TaskImages({"tasks/add": images})
+    task = tmp_path / "tasks" / "add"
+    directory = task / "environment"
+    directory.mkdir(parents=True)
+    assert select_prepared_image(task_images.for_task(task), task, directory, IMAGE) == images[0]
+    assert not task_images.has_images(tmp_path / "another" / "add")

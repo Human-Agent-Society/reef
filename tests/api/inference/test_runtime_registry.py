@@ -29,7 +29,7 @@ from reef.inference.types import InferenceArtifact
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_runtime_registry_builds_the_configured_proxy_and_local_engine() -> None:
     repository = RuntimeRegistry()
     proxy = repository.build(
@@ -51,13 +51,7 @@ def test_runtime_registry_builds_the_configured_proxy_and_local_engine() -> None
     assert isinstance(local, LocalEngineRuntime) and local.serving_model is None
 
 
-@pytest.mark.unit
-def test_runtime_registry_rejects_an_unknown_runtime_type() -> None:
-    with pytest.raises(RuntimeConfigError, match="unknown runtime type 'missing'"):
-        RuntimeRegistry().build({"type": "missing"}, model_path="Qwen/Qwen3.5-27B")
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_runtime_registry_calls_an_injected_factory_with_the_config_the_model_and_the_environment() -> None:
     calls = []
 
@@ -81,8 +75,10 @@ def deployment_settings(tmp_path, runtime):
     return service_config_from_mapping(config)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_deployment_rejects_unknown_runtime_before_scenario_is_created(tmp_path) -> None:
+    with pytest.raises(RuntimeConfigError, match="unknown runtime type 'missing'"):
+        RuntimeRegistry().build({"type": "missing"}, model_path="Qwen/Qwen3.5-27B")
     with pytest.raises(DeployConfigError, match="unknown runtime type 'missing'"):
         deployment_settings(tmp_path, {"type": "missing", "base_url": "http://runtime"})
     settings = service_config_from_mapping({"reef": {"runtime": {"type": "missing"}}})
@@ -90,7 +86,7 @@ def test_deployment_rejects_unknown_runtime_before_scenario_is_created(tmp_path)
         deployment_objects(settings, {}, runs_training=False)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> None:
     settings = deployment_settings(
         tmp_path, {"type": "inference_proxy", "base_url": "http://provider", "api_key": "secret"}
@@ -118,7 +114,7 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
         assert live.runtime.model_path == ""
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_app_answers_through_the_handler_of_the_deployments_runtime() -> None:
     async def run() -> None:
         runtime, handler = StubInferenceRuntime(), ArtifactEcho()
@@ -143,7 +139,7 @@ def test_the_app_answers_through_the_handler_of_the_deployments_runtime() -> Non
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_deployment_without_an_inference_engine_serves_no_model() -> None:
     """The ``none`` runtime schedules no inference startup and serves no model."""
 
@@ -174,7 +170,7 @@ def test_a_deployment_without_an_inference_engine_serves_no_model() -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_proxy_runtime_proxies_the_provider_api(tmp_path) -> None:
     async def run() -> None:
         received = {}
@@ -230,7 +226,7 @@ def test_proxy_runtime_proxies_the_provider_api(tmp_path) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_proxy_runtime_proxies_anthropic_auth_and_version() -> None:
     async def run() -> None:
         received = {}
@@ -268,7 +264,7 @@ def test_proxy_runtime_proxies_anthropic_auth_and_version() -> None:
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_an_inference_proxy_runtime_refuses_an_empty_url_and_a_bad_timeout() -> None:
     with pytest.raises(ValueError, match="base_url must be non-empty"):
         InferenceProxyRuntime(
@@ -276,7 +272,13 @@ def test_an_inference_proxy_runtime_refuses_an_empty_url_and_a_bad_timeout() -> 
             base_url="",
             api_key="secret",
         )
-    for timeout in (0, float("nan")):
+    # Registry construction and direct construction must reject the same invalid budgets.
+    for timeout in (0, -1, float("nan"), float("-inf")):
+        with pytest.raises((RuntimeConfigError, ValueError), match="timeout"):
+            RuntimeRegistry().build(
+                {"type": "inference_proxy", "base_url": "http://provider", "timeout_s": timeout},
+                model_path="Qwen/Qwen3.5-27B",
+            )
         with pytest.raises(ValueError, match="inference_timeout_s must be positive"):
             InferenceProxyRuntime(
                 model_path="Qwen/Qwen3.5-27B",
@@ -286,7 +288,7 @@ def test_an_inference_proxy_runtime_refuses_an_empty_url_and_a_bad_timeout() -> 
             )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_an_inference_proxy_binds_no_weights_and_names_its_configured_model(tmp_path) -> None:
     runtime = InferenceProxyRuntime(model_path="mutable-model-alias", base_url="https://provider.invalid")
     # Nothing ties a Reef artifact's weights to what the provider serves under its model name.
@@ -301,7 +303,7 @@ def test_an_inference_proxy_binds_no_weights_and_names_its_configured_model(tmp_
     assert InferenceProxyRuntime(base_url="https://provider.invalid").endpoint_model_name("math") is None
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_inference_proxy_supports_multiple_api_dialects_via_config_and_env() -> None:
     from reef.inference.http import resolve_proxy_runtime
 

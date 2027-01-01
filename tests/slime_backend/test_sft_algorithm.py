@@ -28,7 +28,7 @@ def rendered_job() -> JobData:
     return rendered
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_algorithm_trains_every_batch_without_advantages_and_allows_several_epochs() -> None:
     signal = SftAlgorithm().prepare_job(rendered_job(), {"steps": 2})
 
@@ -39,7 +39,7 @@ def test_algorithm_trains_every_batch_without_advantages_and_allows_several_epoc
     assert type(resolve_objective("sft")) is SftAlgorithm
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_slime_payload_trains_the_target_tokens_without_log_probs() -> None:
     payload = prepare_slime_job(
         rendered_job(),

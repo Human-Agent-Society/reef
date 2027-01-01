@@ -376,7 +376,7 @@ def test_rows_without_log_probabilities_take_those_of_the_starts_weights(client)
     assert first_step[1].loss_fn_inputs["logprobs"] == pytest.approx([-0.25]), "a recorded row keeps its own"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_loss_that_reads_no_log_probabilities_scores_no_row(client):
     base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
     rendered = TokenRow((10, 11, 20, 21), (1, 1), (), 0)
@@ -385,7 +385,7 @@ def test_a_loss_that_reads_no_log_probabilities_scores_no_row(client):
     assert "forward_backward" in kinds and "forward" not in kinds
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_datum_holds_a_matrix_input_as_a_tensor_of_its_shape_and_a_list_as_it_is(client):
     row = TokenRow((10, 20, 21), (1, 1), (-0.25, -0.5), 1)
     heads = MatrixInput(((7, 3, 1), (9, 5, 2)), "int64")
@@ -397,7 +397,7 @@ def test_a_datum_holds_a_matrix_input_as_a_tensor_of_its_shape_and_a_list_as_it_
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_uncertain_optimizer_closes_attempt_and_retry_restores_incumbent(client):
     base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
     row = TokenRow((10, 20), (1,), (-0.25,), 1)
@@ -532,7 +532,7 @@ POISONED = (
 )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_poisoned_sampling_client_is_replaced_and_the_sample_retried_once(client, sampler):
     # Tinker poisons a client that sits idle too long, and refuses every later request on it.
     sampler.base_client.refusal = BadRequestError(POISONED)
@@ -548,7 +548,7 @@ def test_a_poisoned_sampling_client_is_replaced_and_the_sample_retried_once(clie
     assert sampler.clients["tinker://run/sampler"] is client._service.sampler
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_client_poisoned_again_is_the_callers_400_after_one_retry(client, sampler):
     sampler.base_client.refusal = BadRequestError(POISONED)
     client._service.sampler.refusal = BadRequestError(POISONED)
@@ -743,7 +743,7 @@ def chat(sampler, **options):
     )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_request_without_max_tokens_may_use_the_rest_of_the_context_window():
     # An agent such as terminus-2 sends no max_tokens, and a fixed limit would cut its longer replies off.
     sampler = TextSampler([1, 3], [12], window=4096)
@@ -756,21 +756,21 @@ def test_a_request_without_max_tokens_may_use_the_rest_of_the_context_window():
     assert unknown.params["max_tokens"] == DEFAULT_MAX_TOKENS, "the default limit, when the window is unknown"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_prompt_that_fills_the_context_window_is_a_context_length_error():
     with pytest.raises(UpstreamStatusError, match=r"^context_length_exceeded") as refused:
         chat(TextSampler([1, 3, 3, 3], [12], window=4))
     assert refused.value.status == 400
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_sdk_sampler_reads_the_models_context_window_once(sampler):
     assert sampler.context_window() == 40960
     assert sampler.context_window() == 40960
     assert [event for event in sampler._service.events if event[0] == "capabilities"] == [("capabilities",)]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_sdk_client_reads_the_models_context_window_from_its_service_once(client):
     # Each job asks for the window, and the service answers only the first time.
     assert client.context_window() == 40960
@@ -780,7 +780,7 @@ def test_the_sdk_client_reads_the_models_context_window_from_its_service_once(cl
     assert client.context_window() is None, "a model that the service states no window for has none"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_thinking_rides_reasoning_content_and_the_answer_is_the_content():
     thinking = chat(TextSampler([1, 2], [10, 11, 12], window=4096))
     message = thinking["choices"][0]["message"]
@@ -791,7 +791,7 @@ def test_thinking_rides_reasoning_content_and_the_answer_is_the_content():
     assert direct == {"role": "assistant", "content": '\n\n{"commands": []}'}, "thinking off: no reasoning field"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_client_can_send_back_an_answer_with_its_reasoning_content():
     # terminus-2 with interleaved thinking, and an OpenAI client that appends the returned message, both do this.
     sampler = TextSampler([1, 2], [10, 11, 12], window=4096)
@@ -803,7 +803,7 @@ def test_a_client_can_send_back_an_answer_with_its_reasoning_content():
         chat(sampler, messages=[{"role": "user", "content": "go", "reasoning_content": "plan"}])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_sampled_prompt_folds_the_leading_system_messages_as_training_does():
     rendered = []
 
@@ -879,7 +879,7 @@ def buffered_and_streamed(sampler, messages, warning):
     return response, response["choices"][0]["message"], streamed["choices"][0]["message"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("renders", "prefill", "reply", "message"),
     [
@@ -905,7 +905,7 @@ def test_an_assistant_prefill_decides_whether_the_continuation_starts_in_reasoni
     assert training["loss_mask"] == [1] * len(sampler.reply)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_tinker_keeps_a_closing_tag_that_opened_no_reasoning_in_the_answer_with_a_warning(caplog):
     warning = ClosingTagWarning()
     sampler = TemplateSampler(QWEN3_RENDERS, "plan</think>answer")
@@ -916,7 +916,7 @@ def test_tinker_keeps_a_closing_tag_that_opened_no_reasoning_in_the_answer_with_
     assert len(caplog.records) == 1 and response["id"] in caplog.text
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_next_step_is_submitted_while_a_step_runs_and_none_runs_at_a_save(client):
     order: list[str] = []
     client._sdk.trainer = TrackedTrainer(client._sdk.events, order)
@@ -940,7 +940,7 @@ def test_the_next_step_is_submitted_while_a_step_runs_and_none_runs_at_a_save(cl
     checkpoints.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failing", ["forward_backward 2", "optim_step 2"])
 def test_a_failed_step_saves_no_checkpoint_and_stops_the_steps_after_the_next_one(client, failing):
     order: list[str] = []
@@ -955,7 +955,7 @@ def test_a_failed_step_saves_no_checkpoint_and_stops_the_steps_after_the_next_on
     assert client._sdk.events[-1] == ("close", "errored")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sdk_client_submits_futures_before_waiting_and_reuses_lora_session(client):
     order: list[str] = []
     client._sdk.trainer = TrackedTrainer(client._sdk.events, order)
@@ -1032,7 +1032,7 @@ class IdleSampler(Sampler):
         return Future([None, -0.1, -0.5, -0.7])
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("fail_in_future", [False, True])
 def test_kl_jobs_replace_a_poisoned_base_client_and_retry_once(client, fail_in_future):
     class KlLoss(ImportanceSamplingLoss):
@@ -1055,7 +1055,7 @@ def test_kl_jobs_replace_a_poisoned_base_client_and_retry_once(client, fail_in_f
     assert len([event for event in client._sdk.events if event[0] == "base_sampler"]) == 1
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_base_client_poisoned_twice_raises_after_one_retry(client):
     row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
     poisoned = IdleSampler(client._sdk.events)
@@ -1070,7 +1070,7 @@ def test_base_client_poisoned_twice_raises_after_one_retry(client):
     assert len([event for event in client._sdk.events if event[0] == "compute_logprobs"]) == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_train_slices_closes_as_success_when_caller_closes_after_last_yield(client):
     base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
     row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
@@ -1081,7 +1081,7 @@ def test_train_slices_closes_as_success_when_caller_closes_after_last_yield(clie
     assert [event for event in client._sdk.events if event[0] == "close"] == [("close", "success")]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_train_slices_closes_as_errored_on_early_close_or_later_failure(client):
     base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
     row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
@@ -1109,7 +1109,7 @@ def test_train_slices_closes_as_errored_on_early_close_or_later_failure(client):
     assert [event for event in client._sdk.events if event[0] == "close"] == [("close", "errored")]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_close_service_logs_non_404_errors_without_masking_results_or_failures(client, caplog, monkeypatch):
     base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
     row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
@@ -1135,7 +1135,7 @@ def test_close_service_logs_non_404_errors_without_masking_results_or_failures(c
         assert "503 close failed" in caplog.text
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("error", "expected_status", "expected_retry_after"),
     [
@@ -1174,7 +1174,7 @@ def test_sampler_translates_tinker_sdk_errors_to_upstream_status_error(
     assert str(error) in str(exc_info.value)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sampler_creation_tokenizer_and_context_windows_translate_sdk_errors(client, sampler, monkeypatch):
     def fail_create_sampling_client(self, *, model_path=None, base_model=None):
         raise APIStatusError("billing issue", status_code=402)
@@ -1209,7 +1209,7 @@ def test_sampler_creation_tokenizer_and_context_windows_translate_sdk_errors(cli
     assert cap_exc.value.status == 502
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sampler_translates_retryable_exception_from_sample_future(client, sampler, monkeypatch):
     try:
         from tinker.lib.retryable_exception import RetryableException as SDKRetryableError
@@ -1240,7 +1240,7 @@ def test_sampler_translates_retryable_exception_from_sample_future(client, sampl
     assert exc_info.value.__cause__ is error
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sampler_does_not_cache_a_failed_base_client_future(client, sampler, monkeypatch):
     error = APIStatusError("billing issue", status_code=402)
     attempts = 0
@@ -1270,7 +1270,7 @@ def test_sampler_does_not_cache_a_failed_base_client_future(client, sampler, mon
     ] * 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("operation", ["chat_template", "base_logprobs"])
 def test_kl_client_does_not_cache_a_failed_base_client_future(client, monkeypatch, operation):
     class TokenizerSampler(Sampler):
@@ -1316,7 +1316,7 @@ def test_kl_client_does_not_cache_a_failed_base_client_future(client, monkeypatc
     ] * 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("fail_first", [False, True])
 def test_sampler_serializes_concurrent_base_client_initialization(client, sampler, monkeypatch, fail_first):
     entered = threading.Event()
@@ -1398,7 +1398,7 @@ def test_sampler_serializes_concurrent_base_client_initialization(client, sample
     assert sampler.base_client is client._service.sampler
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("operation", ["base", "checkpoint", "kl"])
 def test_late_failure_of_a_poisoned_sampler_keeps_the_concurrent_replacement(client, sampler, operation):
     # Two calls fail on the same sampler. One failure arrives only after the other has already replaced it.
@@ -1448,7 +1448,7 @@ def test_late_failure_of_a_poisoned_sampler_keeps_the_concurrent_replacement(cli
     assert creations == [("sampler", path) if path else ("base_sampler", client._model)]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("fail_first", [False, True])
 def test_kl_client_serializes_concurrent_base_client_initialization(client, monkeypatch, fail_first):
     class TokenizerSampler(Sampler):
@@ -1532,7 +1532,7 @@ def test_kl_client_serializes_concurrent_base_client_initialization(client, monk
     assert client.base_client is replacement
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_kl_client_chat_template_survives_concurrent_poison_clear(client):
     in_tokenizer = threading.Event()
     cleared = threading.Event()
@@ -1583,7 +1583,7 @@ def test_kl_client_chat_template_survives_concurrent_poison_clear(client):
     assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [("base_sampler", client._model)]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sampler_base_client_creation_passes_timeout_and_retries_after_timeout(client, sampler, monkeypatch):
     timeouts: list[float | None] = []
     attempts = 0
@@ -1646,7 +1646,7 @@ def test_sampler_base_client_creation_passes_timeout_and_retries_after_timeout(c
     assert attempts == 3
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", ["api_error", "mismatch"])
 def test_sampler_checkpoint_client_resolves_future_with_timeout_and_reuses_pending(
     client, sampler, monkeypatch, failure
@@ -1735,7 +1735,7 @@ def test_sampler_checkpoint_client_resolves_future_with_timeout_and_reuses_pendi
     assert attempts == 3
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_warm_sampler_retries_base_client_creation_timeout_without_duplicate_sessions(
     tmp_path, client, sampler, monkeypatch
 ):
@@ -1785,7 +1785,7 @@ def test_warm_sampler_retries_base_client_creation_timeout_without_duplicate_ses
     assert [event for event in client._sdk.events if event[0] == "sample"] != []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_sampler_unwraps_tinker_error_cause_from_sample_value_error(client, sampler, monkeypatch):
     cause = APIStatusError("unauthorized", status_code=401)
     wrapped = ValueError("poll failed")
@@ -1822,7 +1822,7 @@ def test_sampler_unwraps_tinker_error_cause_from_sample_value_error(client, samp
     assert other_exc.value is other_wrapped
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("operation", ["chat_template", "base_logprobs"])
 def test_kl_client_base_client_creation_passes_timeout_and_retries_after_timeout(client, monkeypatch, operation):
     class TokenizerSampler(Sampler):

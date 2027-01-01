@@ -41,7 +41,7 @@ def text_call() -> dict[str, Any]:
     }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_exact_student_tokens_and_no_scalar_reward_reach_slime() -> None:
     # The training component renders the student, and the teacher sequence is that same sequence.
     template = CharTemplate()
@@ -60,7 +60,7 @@ def test_exact_student_tokens_and_no_scalar_reward_reach_slime() -> None:
     assert data["distill_sample_weights"] == [1.0]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("content", "finish_reason", "reply_ids"),
     [("Okay", "stop", [151667, 35439, 151645]), ("", "stop", [151645]), ("Okay", "length", [151667, 35439])],
@@ -92,7 +92,7 @@ def test_opd_scores_the_sampled_reply_even_when_text_cannot_reproduce_it(
     assert rendered.samples[0].training["loss_mask"] == [1] * len(reply_ids)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_algorithm_trains_every_job_and_refuses_a_job_without_samples() -> None:
     algorithm = resolve_objective(OPD)
     signal = algorithm.prepare_job(student_job(text_call()), {"steps": 2})
@@ -103,7 +103,7 @@ def test_algorithm_trains_every_job_and_refuses_a_job_without_samples() -> None:
         algorithm.prepare_job(JobData("math:data:2"), {"steps": 3})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_driver_parses_required_checkpoint_before_validating_defaults() -> None:
     family = resolve_loss_family(OPD)
     settings, remaining = family.parse_driver_options(["--opd-teacher-checkpoint=/teacher", "--lr=0.00005"])

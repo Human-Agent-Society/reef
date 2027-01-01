@@ -278,6 +278,7 @@ norecursedirs = [
 markers = [
     "sandbox: requires real nested bubblewrap jails on the GitHub CI runner",
     "unit: marks unit test, i.e. testing a single, well isolated functionality (deselect with '-m \"not unit\"')",
+    "property: checks an invariant over generated inputs or an exhaustive set of cases",
     "integration: marks test checking the elements when integrated into subsystems (deselect with '-m \"not integration\"')",
     "acceptance: marks test checking whether the developed product/model passes the user defined acceptance criteria (deselect with '-m \"not acceptance\"')",
 ]

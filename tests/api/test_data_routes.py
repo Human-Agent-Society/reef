@@ -1492,7 +1492,7 @@ def test_a_data_service_url_over_https_or_loopback_is_kept(url: str, kept: str) 
     assert service_url(url, "the URL") == kept
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_collections_use_aggregate_counts_and_batched_export_and_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

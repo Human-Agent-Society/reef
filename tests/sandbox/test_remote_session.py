@@ -20,7 +20,7 @@ from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.remote import LoopbackPort, RelayDestination, RemoteExecutor, TunnelPump
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 
 class Service:
@@ -317,7 +317,12 @@ def test_a_session_closes_while_its_tunnel_starts_and_keeps_no_tunnel(monkeypatc
 
 
 def test_a_provider_without_the_parts_of_a_container_run_says_so() -> None:
+    from reef.core.plugins import PluginConfigError
+    from reef.execution.sandbox.config import round_executor_class
+
     assert not RemoteExecutor.limits_network and not ModalExecutor.limits_network
+    with pytest.raises(PluginConfigError, match="cannot limit the network"):
+        round_executor_class({"provider": ModalExecutor.provider, "modal_image": "registry/recipe:1"})
     session = ModalSession(None)
     with pytest.raises(ProgramLaunchError, match="a Modal sandbox cannot limit its network"):
         session.limit_network(["example.com"])

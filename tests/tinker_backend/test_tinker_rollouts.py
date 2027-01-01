@@ -98,7 +98,7 @@ def harbor_task(root: Path, name: str) -> TaskSample:
     return TaskSample(path, metadata={"task": {"name": name}})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_rollout_samples_each_task_on_the_start_sampler_and_groups_its_samples(tmp_path):
     tasks = tuple(harbor_task(tmp_path, name) for name in ("add", "sort", "broken", "unscored"))
     sampler = Sampler()
@@ -137,7 +137,7 @@ def test_a_rollout_samples_each_task_on_the_start_sampler_and_groups_its_samples
     assert trajectory_reward(rollouts.samples[0]) == 1.0
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(("limit", "fails"), [(None, False), (0.5, False), (1 / 3, False), (0.25, True)])
 def test_a_task_job_fails_when_more_rollouts_fail_than_its_limit_allows(tmp_path, limit, fails):
     # The sandbox of "broken" does not start, so 2 of the 6 rollouts fail: a third, which a limit of a third allows.
@@ -184,7 +184,7 @@ class StreamingAgentLab(AgentLab):
         return RolloutRow(rewards={"reward": self.rewards[task_path.name]})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_streaming_agent_gets_a_stream_and_its_rollout_trains_the_same_tokens(tmp_path):
     lab = StreamingAgentLab({"add": 1.0})
 
@@ -251,7 +251,7 @@ class TwoCallLab(AgentLab):
         return RolloutRow(rewards={"reward": self.rewards[task_path.name]})
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_rollout_counts_its_response_tokens_and_the_tokens_that_train(tmp_path):
     tasks = (harbor_task(tmp_path, "add"), harbor_task(tmp_path, "half"))
 
@@ -284,7 +284,7 @@ def test_a_rollout_counts_its_response_tokens_and_the_tokens_that_train(tmp_path
     assert (metrics["rollout_samples"], metrics["removed_rollouts"]) == (2, 1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_sample_longer_than_max_tokens_is_left_out_before_its_group_forms(tmp_path):
     rollouts = run_train_tasks(
         (harbor_task(tmp_path, "add"),),
@@ -320,7 +320,7 @@ class EnvironmentAgentLab(AgentLab):
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_rollouts_on_e2b_start_the_prepared_images_of_the_deployments_file(tmp_path, monkeypatch):
     task = harbor_task(tmp_path / "tasks", "add")
     image = {
@@ -353,7 +353,7 @@ def test_rollouts_on_e2b_start_the_prepared_images_of_the_deployments_file(tmp_p
     assert len(lab.environments) == 2
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_sampler_chat_answers_a_bad_request_and_a_sampler_failure_with_their_status():
     class Failing(Sampler):
         def sample(self, sampler_path, prompt, params, *, topk_logprobs):
@@ -378,7 +378,7 @@ def test_the_sampler_chat_answers_a_bad_request_and_a_sampler_failure_with_their
     assert status == 502 and "non-finite" in body
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("error_status", "expected_status", "message"),
     [
@@ -411,7 +411,7 @@ def test_the_sampler_chat_maps_upstream_status_errors_without_closing_the_connec
     assert message in raised.value.read().decode()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("rollout", "message"),
     [
@@ -425,8 +425,12 @@ def test_the_sampler_chat_maps_upstream_status_errors_without_closing_the_connec
     ],
 )
 def test_the_rollout_parameter_is_checked(rollout, message):
-    with pytest.raises(ValueError, match=message):
-        task_rollout_settings({} if rollout is None else {"rollout": rollout}, "rollout", RolloutSettings)
+    for extra in ({}, {"learning_rate": 1e-5}, {"batch_size": 4}):
+        parameters = dict(extra)
+        if rollout is not None:
+            parameters["rollout"] = rollout
+        with pytest.raises(ValueError, match=message):
+            task_rollout_settings(parameters, "rollout", RolloutSettings)
 
 
 class Client(TinkerClient):
@@ -502,7 +506,7 @@ class CountingReader(JobDataReader):
         return self.reader.job_task_paths(directory)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("names", "is_refused"),
     [
@@ -535,7 +539,7 @@ def test_a_task_job_is_checked_for_distinct_names_without_its_task_directories(t
     assert reader.copies == ["job data"]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_job_reads_its_data_once_and_a_resumed_job_not_at_all(tmp_path, monkeypatch):
     monkeypatch.setattr(component_module, "run_train_tasks", lambda *args, **options: grouped())
     client = Client()
@@ -558,7 +562,7 @@ def test_a_task_job_reads_its_data_once_and_a_resumed_job_not_at_all(tmp_path, m
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_job_trains_its_rollouts_and_a_resumed_job_trains_the_same_ones(tmp_path, monkeypatch):
     calls = []
 
@@ -603,7 +607,7 @@ def test_a_task_job_trains_its_rollouts_and_a_resumed_job_trains_the_same_ones(t
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_job_is_checked_at_submit(tmp_path):
     task = harbor_task(tmp_path, "add")
     method = {"objective": TASK_OBJECTIVE}
@@ -667,7 +671,7 @@ class ColdSampler(Sampler):
         return super().sample(sampler_path, prompt, params, topk_logprobs=topk_logprobs)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_job_waits_for_its_start_sampler_before_the_rollouts(tmp_path, monkeypatch):
     sampler = ColdSampler(cold=2)
     rolled_out_after = []
@@ -703,7 +707,7 @@ def test_a_task_job_waits_for_its_start_sampler_before_the_rollouts(tmp_path, mo
     assert rolled_out_after == [3]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_task_job_without_an_objective_is_refused(tmp_path):
     component = TinkerTrainingComponent(
         MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, Client(), Sampler())
@@ -716,7 +720,7 @@ def test_a_task_job_without_an_objective_is_refused(tmp_path):
         component.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_sampler_that_never_answers_fails_the_warm_up_at_its_deadline(tmp_path, monkeypatch):
     monkeypatch.setattr(component_module, "SAMPLER_WARM_TIMEOUT_S", 0.0)
     component = TinkerTrainingComponent(

@@ -10,7 +10,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 
 def test_mismatch_metrics_keep_the_policy_gradient_without_tis(patched_slime):

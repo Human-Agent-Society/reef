@@ -25,14 +25,19 @@ TEMPLATE_TAILS = {
 }
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("model", list(TEMPLATE_TAILS))
 def test_the_end_of_the_prompt_decides_whether_the_reply_starts_in_reasoning(model: str) -> None:
     tail, state = TEMPLATE_TAILS[model]
-    assert is_reasoning_pre_opened(tail) is (state == PRE_OPENED)
+    for prefix in ("", "Some text", "☀</think>"):
+        opened = is_reasoning_pre_opened(prefix + tail)
+        assert opened is (state == PRE_OPENED)
+        assert streamed_split(["plan", " and reply"], pre_opened=opened) == (
+            ("plan and reply", "") if state == PRE_OPENED else ("", "plan and reply")
+        )
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("prefill", "tail", "pre_opened"),
     [
@@ -52,7 +57,10 @@ def test_the_end_of_the_prompt_decides_whether_the_reply_starts_in_reasoning(mod
 def test_an_assistant_prefill_with_a_think_tag_decides_whether_the_reply_starts_in_reasoning(
     prefill, tail, pre_opened
 ) -> None:
-    assert is_reasoning_pre_opened(tail, prefill=prefill) is pre_opened
+    opened = is_reasoning_pre_opened(tail, prefill=prefill)
+    assert opened is pre_opened
+    reply = "next</think>answer" if pre_opened else "answer"
+    assert streamed_split(reply, pre_opened=opened) == (("next", "answer") if pre_opened else ("", "answer"))
 
 
 def streamed_split(deltas: Iterable[str], *, pre_opened: bool) -> tuple[str, str]:
@@ -63,7 +71,7 @@ def streamed_split(deltas: Iterable[str], *, pre_opened: bool) -> tuple[str, str
     return reasoning, "".join(value for kind, value in parts if kind == "text")
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("pre_opened", [False, True])
 @pytest.mark.parametrize(
     ("reply", "split"),
@@ -97,7 +105,7 @@ def test_a_reply_splits_the_same_whole_and_in_any_chunks(reply: str, split: tupl
         assert streamed_split((reply[:offset], reply[offset:]), pre_opened=pre_opened) == expected, offset
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     ("pre_opened", "deltas"),
     [
@@ -122,9 +130,11 @@ def test_a_piece_streams_as_soon_as_its_kind_is_known(
     splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=pre_opened)
     for delta, piece in deltas:
         assert splitter.feed(delta) == ([] if piece is None else [piece]), delta
+    chunks = [delta for delta, _ in deltas]
+    assert streamed_split(chunks, pre_opened=pre_opened) == split_reasoning("".join(chunks), pre_opened=pre_opened)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_a_closing_tag_that_opened_no_reasoning_is_logged_once_with_its_request_id(caplog) -> None:
     warning = ClosingTagWarning()
     with caplog.at_level("WARNING", logger="reef.core.reasoning"):
