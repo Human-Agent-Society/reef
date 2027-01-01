@@ -1,5 +1,6 @@
 """Persistence and cleanup across restarts, interrupted operations and resource failures."""
 
+import json
 import shutil
 from contextlib import closing
 from pathlib import Path
@@ -190,7 +191,9 @@ def test_one_missing_segment_prevents_publication_even_while_the_catalog_entry_s
 @example(3, "🌊é")
 def test_individual_items_wait_for_a_full_utf8_segment_then_move_together(count, message):
     content = {"schema_version": "ATIF-v1.7", "agent": {}, "steps": [{"source": "user", "message": message}]}
-    size = len(canonical_json(content).encode("utf-8"))
+    # Compaction preserves input order because templates render tool arguments in that order.
+    wire = json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    size = len(wire)
     with TemporaryDirectory() as root, closing(LocalTaskFileStore()) as files:
         segments = LocalSegmentStore(Path(root))
         with (
@@ -203,7 +206,7 @@ def test_individual_items_wait_for_a_full_utf8_segment_then_move_together(count,
                 store.create("owner", [NewItem(f"t{i}", content, {"kind": "trajectory"})])
                 store.maintain()
             (segment,) = Path(root).glob("*/*.jsonl")
-            assert segment.read_bytes() == (canonical_json(content).encode() + b"\n") * count
+            assert segment.read_bytes() == (wire + b"\n") * count
             assert all(store.read("owner", f"t{i}").content == content for i in range(count))
 
 
