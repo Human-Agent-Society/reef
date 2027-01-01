@@ -361,6 +361,14 @@ are in three layers. Most algorithms write only the first:
      - Whether ``prepare_job`` gives advantages (``"required"``, ``"forbidden"`` or ``"optional"``); the row of one
        sample and the batch of one step, for an algorithm whose loss reads more than the tokens, the loss mask,
        the rollout log-probabilities and the reward.
+
+       Slime's shared ``rollout_log_probs`` column is present only when every row has recorded values.
+       For mixed batches, distillation algorithms carry ``distill_sampler_present`` for each row and
+       ``distill_sampler_log_probs`` for each response token. Missing rows use zero padding so that
+       context slices stay aligned. Only the row flag selects the recorded values. A recorded row
+       requires one finite value per response token. Score centering with importance sampling still
+       requires a complete shared column. Upgrade the driver and workers together. Neither the submitted
+       rows nor the checkpoints need migration.
    * - Backend plumbing
      - ``policy_gradient_weight(args)``
      - For a policy-gradient loss of the form ``-A * f(p / q) * log p``, where ``q`` is the rollout engine's
