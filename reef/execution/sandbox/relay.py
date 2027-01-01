@@ -25,6 +25,7 @@ import argparse
 import base64
 import io
 import json
+import math
 import queue
 import re
 import struct
@@ -40,7 +41,7 @@ from pathlib import Path
 
 #: How long one ``GET /next`` waits for a request before answering 204.
 POLL_SECONDS = 20.0
-#: How long a process waits for Reef to answer before the relay gives up with 504.
+#: Default seconds a process waits for Reef to answer before the relay gives up with 504.
 ANSWER_SECONDS = 3600.0
 #: How long a request that ``/next`` gave out can go without a reply piece before ``/next`` gives it out again.
 REOFFER_SECONDS = 60.0
@@ -185,6 +186,16 @@ def parse_content_length(headers: Mapping[str, str] | Message) -> int:
     return int(stripped)
 
 
+def validate_answer_seconds(value: float) -> float:
+    """Validate an answer timeout in seconds and return it as a finite positive float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("answer_seconds must be a finite positive number")
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("answer_seconds must be a finite positive number")
+    return seconds
+
+
 class Pending:
     """The ID and ordered answer pieces of one request waiting for Reef."""
 
@@ -206,8 +217,9 @@ class Relay:
     to Reef (``take``) and takes their reply pieces.
     """
 
-    def __init__(self, secret: str) -> None:
+    def __init__(self, secret: str, *, answer_seconds: float | None = None) -> None:
         self.secret = secret
+        self.answer_seconds = None if answer_seconds is None else validate_answer_seconds(answer_seconds)
         self.waiting: OrderedDict[str, dict[str, str | dict[str, str]]] = OrderedDict()
         self.open: dict[str, Pending] = {}
         self.given: dict[str, tuple[float, dict[str, str | dict[str, str]]]] = {}
@@ -271,9 +283,10 @@ class Relay:
                     return
                 headers = {name: value for name, value in self.headers.items() if name.lower() != "host"}
                 pending = relay.enqueue(self.command, self.path, headers, self.rfile.read(length) if length else b"")
+                answer_seconds = ANSWER_SECONDS if relay.answer_seconds is None else relay.answer_seconds
                 first = None
                 try:
-                    first = pending.pieces.get(timeout=ANSWER_SECONDS)
+                    first = pending.pieces.get(timeout=answer_seconds)
                     status = int(first.get("status") or 502)
                     self.send_response(status)
                     for name, value in (first.get("headers") or {}).items():
@@ -297,7 +310,7 @@ class Relay:
                                 self.wfile.write(b"0\r\n\r\n")
                                 self.wfile.flush()
                             return
-                        piece = pending.pieces.get(timeout=ANSWER_SECONDS)
+                        piece = pending.pieces.get(timeout=answer_seconds)
                 except (BrokenPipeError, ConnectionResetError, queue.Empty):
                     self.close_connection = True
                 finally:
@@ -508,8 +521,18 @@ def main() -> None:
     )
     parser.add_argument("--secret-file", required=True)
     parser.add_argument("--tunnel-host", default="0.0.0.0")
+    parser.add_argument(
+        "--answer-seconds",
+        type=float,
+        default=ANSWER_SECONDS,
+        help="seconds a process waits for Reef to answer before 504",
+    )
     args = parser.parse_args()
-    relay = Relay(Path(args.secret_file).read_text(encoding="utf-8").strip())
+    try:
+        answer_seconds = validate_answer_seconds(args.answer_seconds)
+    except ValueError as exc:
+        parser.error(str(exc))
+    relay = Relay(Path(args.secret_file).read_text(encoding="utf-8").strip(), answer_seconds=answer_seconds)
     local = ThreadingHTTPServer((args.address, args.port), relay.local_handler())
     tunnel = ThreadingHTTPServer((args.tunnel_host, args.tunnel_port), relay.tunnel_handler())
     local.daemon_threads = tunnel.daemon_threads = True
