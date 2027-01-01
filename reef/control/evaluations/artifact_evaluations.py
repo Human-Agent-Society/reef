@@ -40,7 +40,7 @@ from typing import Literal, cast
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
 from reef.control.evaluations.admission import EvaluationAdmission
-from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifacts
+from reef.control.evaluations.automatic import AUTOMATIC_START_PREFIX, AutomaticEvaluations, NewArtifacts
 from reef.control.evaluations.retries import RolloutAdmission, plan_rerun
 from reef.control.evaluations.scheduling import apply_admission
 from reef.control.scenario.scenario import Scenario
@@ -104,7 +104,7 @@ class ArtifactEvaluations:
         self.results.open()
         if self.new_artifacts is not None and self.reader is None:
             self.reader = threading.Thread(
-                target=self.automatic.read_new_artifacts,
+                target=self.automatic.recover_and_read,
                 args=(self.new_artifacts,),
                 name="reef-new-artifacts",
                 daemon=True,
@@ -114,7 +114,7 @@ class ArtifactEvaluations:
     def close(self) -> None:
         """Stop the reader and ``results``."""
         if self.new_artifacts is not None and self.reader is not None:
-            self.new_artifacts.queue.put(None)
+            self.new_artifacts.close()
             self.reader.join(timeout=5)
             self.reader = None
         self.results.close()
@@ -196,6 +196,10 @@ class ArtifactEvaluations:
                     raise ValueError("no evaluation matches this recipe call")
                 return previous[0]
             if previous is None:
+                if start_id.startswith(AUTOMATIC_START_PREFIX):
+                    raise ValueError(
+                        f"automatic evaluations reserve start IDs beginning with {AUTOMATIC_START_PREFIX!r}"
+                    )
                 if recipe_call is None and start_id.startswith(RECIPE_CALL_PREFIX):
                     # A client that took the start ID of a recipe's call would block the call. An evaluation that a
                     # client started so before this check still answers its repeat.

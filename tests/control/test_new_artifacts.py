@@ -1,11 +1,15 @@
 """Each commit that publishes a checkpoint reports its new artifacts, which control evaluates automatically."""
 
 import contextlib
+import json
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from reef.control.api.app import assemble_evaluations
 from reef.control.evaluations.automatic import NewArtifact, NewArtifacts
@@ -14,8 +18,10 @@ from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyM
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
 from reef.core.snapshot import SnapshotRef
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.storage.scenario.automatic import PENDING_EVALUATIONS
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationRecipeCall, EvaluationStore, StoredEvaluation
+from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -136,7 +142,7 @@ def test_a_commit_that_publishes_a_checkpoint_reports_a_new_artifact(tmp_path: P
         kept = CommitRecord(commit_number=2, snapshot=SnapshotRef("a1", None), checkpoint=False, **step)
         session.append_commit(expected_commit_number=0, commit=published)
         session.append_commit(expected_commit_number=1, commit=kept)
-        assert new_artifacts.queue.get_nowait() == NewArtifact("s", "a1", None, "a1")
+        assert new_artifacts.queue.get_nowait() == NewArtifact("s", "a1", None, "a1", 1)
         assert new_artifacts.queue.empty(), "a step that publishes nothing reports no artifact"
         # An activation, even one that publishes a composed snapshot, and a new training start make no artifact.
         operation = {"high_water_sequence": 0, "high_water_offset": 0, "scenario": "s", "algorithm_state": None}
@@ -205,7 +211,7 @@ def test_automatic_evaluation_uses_published_artifact_ids(component, selected, e
         selection=ArtifactSelection(selected),
     )
     observer.record_committed(commit)
-    assert [observer.queue.get_nowait() for _ in expected] == expected
+    assert [observer.queue.get_nowait() for _ in expected] == [replace(item, commit_number=1) for item in expected]
     assert observer.queue.empty()
 
 
@@ -489,3 +495,36 @@ def test_supersede_does_not_restore_released_automatic_evaluation(
     evaluations.automatic.supersede_older_automatic("s", newest)
 
     assert evaluations.automatic.automatic_evaluations[key] == {"new", "untracked-failing"}
+
+
+@pytest.mark.integration
+@settings(deadline=None, max_examples=6)
+@given(repeats=st.integers(1, 6), copies=st.integers(1, 3))
+def test_publication_and_the_pending_evaluation_commit_and_roll_back_together(repeats, copies):
+    with TemporaryDirectory() as directory, contextlib.closing(SQLiteScenarioStorage(Path(directory))) as storage:
+        configured = {"harness": {"name": "terminus-2"}, "rollouts_per_task": repeats}
+        storage.write_settings("s", ScenarioSettings(artifact_evaluation=configured))
+        commit = CommitRecord(
+            scenario="s",
+            commit_number=1,
+            snapshot=SnapshotRef("rev", None),
+            selection=ArtifactSelection({"weights": "a1"}),
+            checkpoint=True,
+            algorithm_state={},
+            high_water_sequence=0,
+            high_water_offset=0,
+        )
+        with contextlib.closing(storage.open("s")) as session:
+            with pytest.raises(OSError, match="before commit"), session.commit_history.locked():
+                session.commit_history.append(commit)
+                raise OSError("before commit")
+            assert not session.history()
+            assert not session.states.open(PENDING_EVALUATIONS).state_document_keys()
+            for _ in range(copies):
+                session.append_commit(expected_commit_number=0, commit=commit)
+        storage.write_settings("s", ScenarioSettings())
+        with storage.state_reads("s") as states:
+            journal = states.open(PENDING_EVALUATIONS)
+            [document] = journal.state_documents().values()
+        assert json.loads(document)["settings"] == configured
+        assert NewArtifact(**json.loads(document)["new"]) == NewArtifact("s", "a1", None, "rev", 1)

@@ -2,39 +2,32 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import queue
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import replace
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
 from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
+from reef.core.errors import ServiceUnavailableError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
 from reef.core.work.inference import SERVING_QUEUE
+from reef.protocol.base import ReefError
+from reef.storage.scenario.automatic import PENDING_EVALUATIONS, NewArtifact
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.evaluations import StoredEvaluation
+from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.observer import CommitObserver
 
 logger = logging.getLogger(__name__)
 
 #: The wait before a new artifact whose scenario has not loaded its model yet is tried again, in seconds.
 MODEL_RETRY_SECONDS = 10.0
-
-
-@dataclass(frozen=True)
-class NewArtifact:
-    """An artifact that a training commit published: the scenario, the artifact's ID, the component whose artifact
-    it is (None for a scenario with one component), and ``revision``, the storage revision of the commit's snapshot.
-
-    ``NewArtifacts`` makes it. ``ArtifactEvaluations`` evaluates it with the scenario's settings when the commit
-    made the artifact, and skips a component that the snapshot carried from an earlier commit.
-    """
-
-    scenario: str
-    artifact_id: str
-    component: str | None
-    revision: str
+AUTOMATIC_START_PREFIX = "reef-automatic:"
 
 
 class NewArtifacts(CommitObserver):
@@ -47,23 +40,15 @@ class NewArtifacts(CommitObserver):
     """
 
     def __init__(self) -> None:
+        self.closed = threading.Event()
         self.queue: queue.SimpleQueue[NewArtifact | None] = queue.SimpleQueue()
 
     def record_committed(self, commit: CommitRecord) -> None:
-        # Only training makes the artifacts that Reef evaluates on its own: an activation or a new training start
-        # names one that exists, and a person who imports an artifact decides what to do with it.
-        if not commit.trained_artifact or commit.isolated:
-            return
-        revision = commit.snapshot.revision
-        selected = commit.artifact_ids
-        if selected is None:
-            raise ValueError(f"commit {commit.commit_number} made an artifact and names no artifact ID")
-        names = tuple(selected) if commit.component is None else (commit.component,)
-        for name in names:
-            component = None if len(selected) == 1 and commit.component is None else name
-            self.queue.put(NewArtifact(commit.scenario, selected[name], component, revision))
+        for new in NewArtifact.published(commit):
+            self.queue.put(new)
 
     def close(self) -> None:
+        self.closed.set()
         self.queue.put(None)
 
 
@@ -92,16 +77,44 @@ class AutomaticEvaluations:
         self.pending_cancel_cleanup: dict[tuple[str, str], set[str]] = {}
         self.unresolved_cancels: dict[tuple[str, str], set[str]] = {}
 
-    def read_new_artifacts(self, new_artifacts: NewArtifacts) -> None:
+    def pending(self) -> list[NewArtifact]:
+        """Read only the journal, without loading scenarios or opening inference engines."""
+        registry = self.access.registry
+        events: list[NewArtifact] = []
+        if registry.storage.journals_automatic_evaluations:
+            for name in registry.directory.names():
+                with registry.lock_for(name):
+                    if not registry.directory.has(name):
+                        continue
+                    with registry.storage.state_reads(name) as states:
+                        documents = states.open(PENDING_EVALUATIONS).state_documents()
+                    events.extend(NewArtifact(**json.loads(document)["new"]) for document in documents.values())
+        return events
+
+    def recover_and_read(self, new_artifacts: NewArtifacts) -> None:
+        """Drain older commits before their live notifications, retrying interrupted startup reads."""
+        while True:
+            try:
+                pending = self.pending()
+            except (SQLAlchemyError, ReefError, OSError):
+                logger.exception("could not read pending automatic evaluations")
+                if new_artifacts.closed.wait(MODEL_RETRY_SECONDS):
+                    return
+            else:
+                self.read_new_artifacts(new_artifacts, pending)
+                return
+
+    def read_new_artifacts(self, new_artifacts: NewArtifacts, pending: list[NewArtifact] | None = None) -> None:
         """Queue the evaluation of each new artifact that ``new_artifacts`` reports, until it reports None. An artifact
         whose scenario has not loaded its model yet (``ModelNotReadyError``) waits, and is tried again every
         ``MODEL_RETRY_SECONDS`` and with each new artifact. The later artifacts of the same component wait behind it, so
         that their evaluations start in commit order: ``supersede_older_automatic`` cancels the ones that started first.
         Those that still wait at the end are not evaluated, and the log names each."""
-        waiting: list[NewArtifact] = []
+        waiting = pending or []
+        timeout = 0.0 if waiting else None
         while True:
             try:
-                new = new_artifacts.queue.get(timeout=MODEL_RETRY_SECONDS if waiting else None)
+                new = new_artifacts.queue.get(timeout=timeout)
             except queue.Empty:
                 due = waiting
             else:
@@ -120,24 +133,52 @@ class AutomaticEvaluations:
                     waiting.append(artifact)
                     continue
                 try:
-                    self.evaluate_new(artifact)
+                    self.deliver(artifact)
                 except ModelNotReadyError:
+                    waiting.append(artifact)
+                except (ServiceUnavailableError, SQLAlchemyError, OSError):
+                    logger.warning("will retry automatic evaluation of %s", artifact.artifact_id, exc_info=True)
                     waiting.append(artifact)
                 except Exception:
                     logger.exception(
                         "could not queue the evaluation of artifact %s of %s", artifact.artifact_id, artifact.scenario
                     )
 
-    def evaluate_new(self, new: NewArtifact) -> StoredEvaluation | None:
-        """Queue the evaluation of ``new`` with its scenario's settings.
+            timeout = MODEL_RETRY_SECONDS if waiting else None
 
-        Return None when the scenario has no settings, or when the artifact catalog lists ``new`` at an earlier
-        snapshot: the commit carried that component, and it was evaluated when it was made.
-        """
+    def deliver(self, new: NewArtifact) -> None:
+        """A duplicate wakeup costs a document read and no scenario load."""
         registry = self.access.registry
-        stored = registry.storage.read_settings(new.scenario).artifact_evaluation
+        if new.commit_number is None or not registry.storage.journals_automatic_evaluations:
+            self.evaluate_new(new)
+            return
+        with registry.lock_for(new.scenario):
+            if not registry.directory.has(new.scenario):
+                return
+            with registry.storage.state_reads(new.scenario) as states:
+                document = states.open(PENDING_EVALUATIONS).state_document(new.key)
+        if document is None:
+            return
+        saved = json.loads(document)
+        if new != NewArtifact(**saved["new"]):
+            raise ValueError("the queued publication differs from its durable record")
+        fingerprint = hashlib.sha256(document.encode()).hexdigest()
+        start = (AUTOMATIC_START_PREFIX + fingerprint, fingerprint)
+        self.evaluate_with_settings(new, ArtifactEvaluationSettings.from_json(saved["settings"]), start)
+        with self.access.locked(new.scenario) as current:
+            current.store.states.open(PENDING_EVALUATIONS).delete_state_document(key=new.key)
+
+    def evaluate_new(self, new: NewArtifact) -> StoredEvaluation | None:
+        """Evaluate an in-memory notification with the scenario's settings."""
+        stored = self.access.registry.storage.read_settings(new.scenario).artifact_evaluation
         if stored is None:
             return None
+        return self.evaluate_with_settings(new, ArtifactEvaluationSettings.from_json(stored), None)
+
+    def evaluate_with_settings(
+        self, new: NewArtifact, settings: ArtifactEvaluationSettings, start: tuple[str, str] | None
+    ) -> StoredEvaluation | None:
+        """Evaluate a new artifact once, skipping components carried from an earlier snapshot."""
         with self.access.locked(new.scenario) as current:
             made = any(
                 row["artifact_id"] == new.artifact_id and row["snapshot"].revision == new.revision
@@ -145,13 +186,28 @@ class AutomaticEvaluations:
             )
         if not made:
             return None
-        settings = ArtifactEvaluationSettings.from_json(stored)
         if settings.component is None and new.component is not None:
             settings = replace(settings, component=new.component)
         elif settings.component is not None and new.component not in (None, settings.component):
             # Another component's trainer published the artifact: these settings evaluate their own component.
             return None
-        accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued")
+        if start is None:
+            accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued")
+        else:
+            with self.access.locked(new.scenario) as current:
+                evaluations = current.store.evaluations
+                if not isinstance(evaluations, KeyedEvaluationStore):
+                    raise ValueError("durable automatic evaluations require keyed starts")
+                previous = evaluations.read_started(*start)
+                if previous is not None:
+                    existing, work = previous
+                    if work is not None and existing.state in ("queued", "running"):
+                        existing = self.admission.results.publish_start(evaluations, existing, work)
+            if previous is not None:
+                self.admission.results.settle(new.scenario, existing.evaluation_id)
+                return existing
+            accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued", start=start)
+            self.admission.results.settle(new.scenario, accepted.evaluation_id)
         if accepted is None:
             return None
         _, component = accepted.request.evaluated_artifact()

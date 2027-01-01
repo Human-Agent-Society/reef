@@ -48,6 +48,7 @@ from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.harness.adapters import get_adapter
 from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.scenario.automatic import PENDING_EVALUATIONS
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
@@ -133,8 +134,9 @@ def test_a_started_evaluation_service_fails_the_evaluations_whose_rollouts_the_q
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("restart", [False, True])
 def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_the_queue(
-    dispatcher_stack, tmp_path: Path
+    dispatcher_stack, tmp_path: Path, restart
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     new_artifacts = NewArtifacts()
@@ -172,15 +174,35 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
                 high_water_sequence=0,
                 high_water_offset=0,
             )
-            new_artifacts.record_committed(commit)
-            new_artifacts.record_committed(replace(commit, checkpoint=False))
+            with dispatcher.lifecycle.access.locked("s") as scenario:
+                number = scenario.commit_number
+                commit = replace(commit, commit_number=number + 1)
+                scenario.store.append_commit(expected_commit_number=number, commit=commit)
+                scenario.commits.advance_to(commit)
+                [notification] = NewArtifact.published(commit)
+                document = scenario.store.states.open(PENDING_EVALUATIONS).state_document(notification.key)
+                assert document is not None
+            if restart:
+                # A fresh reader has no process-local notification of this durable commit.
+                evaluations.close()
+                evaluations.new_artifacts = NewArtifacts()
+                evaluations.open()
+            else:
+                new_artifacts.record_committed(commit)
+                new_artifacts.record_committed(replace(commit, checkpoint=False))
             queued = await until(client, lambda listing: len(listing) == 1)
             assert queued[0]["request"]["artifact_id"] == artifact_id
+            answer = await finished(client, queued[0]["evaluation_id"])
             rollouts = evaluations.reads.rollouts(queued[0]["evaluation_id"], "s")
             assert [rollout_of(item).repeat for item in rollouts] == [0, 1]
-            answer = await finished(client, queued[0]["evaluation_id"])
             assert answer["state"] == "finished" and answer["mean_score"] == 1.0
-            assert len(await until(client, lambda listing: True)) == 1, "a step that published nothing is no artifact"
+            # A crash after admission but before acknowledgement repeats the same keyed start.
+            with dispatcher.lifecycle.access.locked("s") as scenario:
+                journal = scenario.store.states.open(PENDING_EVALUATIONS)
+                journal.write_state_document(key=notification.key, document=document)
+            evaluations.automatic.deliver(notification)
+            assert journal.state_document(notification.key) is None
+            assert len(await until(client, lambda listing: True)) == 1, "replay created a second evaluation"
 
             # Without settings, a new artifact is not evaluated.
             off = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"artifact_evaluation": None})
