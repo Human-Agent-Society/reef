@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import yaml
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from reef_client.recipe import Reef
 from tests.support.guide_code_blocks import code_blocks
 
@@ -64,14 +67,21 @@ def example_manifest(root: Path, text: str) -> RecipeManifest:
     return read_recipe_manifest(root)
 
 
-@pytest.mark.unit
-def test_the_page_names_every_key_and_action() -> None:
-    RecipeManifest.parse(EVERY_KEY)
+@pytest.mark.property
+@settings(deadline=None, max_examples=10)
+@given(st.from_regex(r"unused_[a-z]{1,12}", fullmatch=True))
+@example("?")
+def test_a_rejected_key_lists_exactly_the_documented_options_and_leaves_each_section_parseable(extra):
+    original = RecipeManifest.parse(EVERY_KEY)
     for section in (None, *SECTIONS):
         # The parser's own list of the keys of the section: a new key fails here until the page has it.
-        unknown = {**EVERY_KEY, "?": 1} if section is None else {**EVERY_KEY, section: {**EVERY_KEY[section], "?": 1}}
+        unknown = (
+            {**EVERY_KEY, extra: 1} if section is None else {**EVERY_KEY, section: {**EVERY_KEY[section], extra: 1}}
+        )
         with pytest.raises(ValueError, match="unknown keys") as error:
             RecipeManifest.parse(unknown)
+        assert extra in str(error.value)
+        assert RecipeManifest.parse(EVERY_KEY) == original
         accepted = set(re.findall(r"'([a-z_]+)'", str(error.value).split("expected")[1]))
         assert accepted == set(EVERY_KEY if section is None else EVERY_KEY[section])
         for key in accepted - set(SECTIONS):
@@ -79,8 +89,8 @@ def test_the_page_names_every_key_and_action() -> None:
     assert [action for action in sorted(RECIPE_ACTIONS) if f"``{action}``" not in page()] == []
 
 
-@pytest.mark.unit
-def test_the_manifests_of_the_page_are_accepted(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_the_documented_manifests_load_and_enforce_the_shipped_report_schema(tmp_path: Path) -> None:
     smallest, full = code_blocks(page(), "yaml")
     assert example_manifest(tmp_path / "smallest", smallest).tests is None
     manifest = example_manifest(tmp_path / "full", full)
@@ -89,35 +99,37 @@ def test_the_manifests_of_the_page_are_accepted(tmp_path: Path) -> None:
     assert schema is not None
     with pytest.raises(ReportValidationError, match="score is required"):
         check_report_body({}, schema)
-
-
-@pytest.mark.unit
-def test_the_page_names_every_keyword_and_limit_of_a_report_schema() -> None:
+    for invalid in (None, "0.5", True, [0]):
+        with pytest.raises(ReportValidationError):
+            check_report_body({"score": invalid}, schema)
+        check_report_body({"score": 0.5}, schema)
+    assert read_report_schema(tmp_path / "full", manifest) == schema
     for keyword in (*CHECKED_KEYWORDS, *ANNOTATIONS):
         assert f"``{keyword}``" in page()
     limits = f"at most {MAX_SCHEMA_BYTES // 1024} KiB, {MAX_SCHEMA_DEPTH} levels of schemas, and {MAX_ANY_OF_OPTIONS} "
     assert limits in page()
-
-
-@pytest.mark.unit
-def test_the_page_names_what_a_script_finds(tmp_path: Path) -> None:
-    manifest = example_manifest(tmp_path, code_blocks(page(), "yaml")[1])
+    assert manifest.tests is not None
     summary = RoundSummary(0, "kept")
     context = RoundContext(manifest.name, manifest.version, 1, 1, None, None, {}, RecipeBudget(), history=(summary,))
     network = RoundNetwork(
         "https://reef.example/rounds/v1", "https://reef.example/models", "https://reef.example/evaluation"
     )
     task = task_config(manifest, context, network)
-    variables = {*task["solution"]["env"], *task["verifier"]["env"]} - set(manifest.src.secrets)
+    variables: set[str] = set()
+    paths: set[str] = set()
+    for phase in ("solution", "verifier"):
+        config = task[phase]
+        assert isinstance(config, dict)
+        env = config["env"]
+        assert isinstance(env, dict)
+        variables.update(env)
+        paths.update(env[key] for key in ("REEF_RECIPE_DIR", "REEF_ROUND_FILE"))
     document = context.document(for_tests=True)
-    names = variables | set(document) | set(document["history"][0])
-    assert [name for name in sorted(names) if f"``{name}``" not in page(SCRIPTS)] == []
-    paths = {
-        task[phase]["env"][name]
-        for phase in ("solution", "verifier")
-        for name in ("REEF_RECIPE_DIR", "REEF_ROUND_FILE")
-    }
-    assert [path for path in sorted(paths) if f"``{path}``" not in page(SCRIPTS)] == []
+    history = document["history"]
+    assert isinstance(history, list) and len(history) == 1 and isinstance(history[0], dict)
+    names = (variables - set(manifest.src.secrets)) | set(document) | set(history[0])
+    script_page = page(SCRIPTS)
+    assert [item for item in sorted(paths | names) if f"``{item}``" not in script_page] == []
 
 
 class StandInRound:
@@ -135,23 +147,34 @@ class StandInRound:
         return {"evaluation_id": "e", "state": "finished", "error": None, "mean_score": self.score}
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("score, activate", [(0.7, "new"), (0.6, None), (None, None)])
-def test_the_tests_of_the_page_serve_only_a_better_candidate(monkeypatch, tmp_path: Path, score, activate) -> None:
-    script = code_blocks(page(SCRIPTS), "python")[1]
-    past = (
-        RoundSummary(0, "served", ("old",), "old", metrics={"reward": 0.6}),
-        RoundSummary(1, "kept", ("worse",), metrics={"reward": 0.2}),
-    )
-    context = RoundContext("my-recipe", "1", 2, 1, "old", "old", {}, RecipeBudget(), history=past)
-    round_file = tmp_path / "round.json"
-    round_file.write_text(json.dumps(context.document(for_tests=True)))
-    monkeypatch.setenv("REEF_RECIPE_API_URL", "http://127.0.0.1:1")
-    monkeypatch.setenv("REEF_RECIPE_TOKEN", "token")
-    monkeypatch.setenv("REEF_ROUND_FILE", str(round_file))
-    routes = StandInRound(score)
-    monkeypatch.setattr(Reef, "request", lambda self, method, path, body=None: routes.request(method, path, body))
-    monkeypatch.setitem(Reef.decide.__kwdefaults__, "logs_dir", tmp_path / "logs")
-    exec(compile(script, str(SCRIPTS), "exec"), {})
-    assert json.loads((tmp_path / "logs" / "decision.json").read_text())["activate"] == activate
-    assert json.loads((tmp_path / "logs" / "reward.json").read_text()) == {"reward": score or 0.0}
+@pytest.mark.property
+@settings(deadline=None, max_examples=18)
+@given(st.integers(1, 99), st.one_of(st.none(), st.integers(0, 100)), st.integers(0, 100))
+@example(60, 70, 20)
+@example(60, 60, 20)
+@example(60, None, 20)
+@example(60, 61, 100)
+def test_the_documented_decision_compares_with_served_history_only_and_writes_both_logs(best, candidate, held):
+    score = None if candidate is None else candidate / 100
+    activate = "new" if score is not None and score > best / 100 else None
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+        script = code_blocks(page(SCRIPTS), "python")[1]
+        past = (
+            RoundSummary(0, "served", ("old",), "old", metrics={"reward": best / 100}),
+            RoundSummary(1, "kept", ("held",), metrics={"reward": held / 100}),
+        )
+        context = RoundContext("my-recipe", "1", 2, 1, "old", "old", {}, RecipeBudget(), history=past)
+        round_file = tmp_path / "round.json"
+        round_file.write_text(json.dumps(context.document(for_tests=True)))
+        monkeypatch.setenv("REEF_RECIPE_API_URL", "http://127.0.0.1:1")
+        monkeypatch.setenv("REEF_RECIPE_TOKEN", "token")
+        monkeypatch.setenv("REEF_ROUND_FILE", str(round_file))
+        routes = StandInRound(score)
+        monkeypatch.setattr(Reef, "request", lambda self, method, path, body=None: routes.request(method, path, body))
+        monkeypatch.setitem(Reef.decide.__kwdefaults__, "logs_dir", tmp_path / "logs")
+        exec(compile(script, str(SCRIPTS), "exec"), {})
+        assert json.loads((tmp_path / "logs" / "decision.json").read_text())["activate"] == activate
+        assert json.loads((tmp_path / "logs" / "reward.json").read_text()) == {"reward": score or 0.0}
+        decision = json.loads((tmp_path / "logs" / "decision.json").read_text())
+        assert decision["reason"] == f"scored {score or 0.0}, the best before is {best/100}"
