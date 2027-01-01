@@ -103,6 +103,9 @@ def test_lora_checkpoint_records_auditable_metadata(tmp_path) -> None:
 
     # The extra file must not break portability: PEFT ignores files it does not know.
     assert peft.PeftConfig.from_pretrained(output).r == 32
+    from reef.train.slime_backend.reef_adapters.training_job.storage import hf_export_complete
+
+    assert hf_export_complete(output, 4)
 
 
 def test_lora_checkpoint_records_no_dtype_for_a_mixed_export(tmp_path) -> None:

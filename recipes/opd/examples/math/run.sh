@@ -31,7 +31,7 @@ for path in "$OPD_MODEL_PATH" "$OPD_TEACHER_PATH" "$OPD_DATA/deepmath.jsonl" "$O
   [ -e "$path" ] || { echo "run.sh: $path not found; see README" >&2; exit 1; }
 done
 (umask 077; mkdir -p -m 700 -- "$OPD_RUN_DIR")
-run_mode="$(stat -Lc '%a' -- "$OPD_RUN_DIR")"
+run_mode="$(stat -Lc '%a' -- "$OPD_RUN_DIR" 2>/dev/null || stat -Lf '%Lp' -- "$OPD_RUN_DIR")"
 if [[ ! -O "$OPD_RUN_DIR" ]] || (( (8#$run_mode & 022) != 0 )); then
   echo "run.sh: OPD_RUN_DIR must be owned by the launcher user and writable only by that user" >&2
   exit 1
@@ -45,14 +45,14 @@ if [[ ! -e "$token_file" && ! -L "$token_file" ]]; then
     tmp_token="$(mktemp -- "$OPD_RUN_DIR/.token.XXXXXXXX")"
     trap 'rm -f -- "$tmp_token"' EXIT
     openssl rand -hex 16 > "$tmp_token"
-    ln -T -- "$tmp_token" "$token_file"
+    link "$tmp_token" "$token_file"
   )
 fi
 if [[ -L "$token_file" || ! -f "$token_file" || ! -O "$token_file" || ! -s "$token_file" ]]; then
   echo "run.sh: $token_file must be a nonempty regular file owned by the launcher user (no symlinks)" >&2
   exit 1
 fi
-token_mode="$(stat -c '%a' -- "$token_file")"
+token_mode="$(stat -c '%a' -- "$token_file" 2>/dev/null || stat -f '%Lp' -- "$token_file")"
 if (( (8#$token_mode & 077) != 0 )); then
   echo "run.sh: $token_file may have been exposed; stop Reef and remove the token file to rotate it" >&2
   exit 1

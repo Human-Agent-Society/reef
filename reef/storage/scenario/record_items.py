@@ -31,6 +31,7 @@ of the same session of the run, and ``RecordRetentionStore.prune`` keeps it.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, replace
 from itertools import batched
@@ -38,7 +39,13 @@ from typing import Any, cast
 
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
 from reef.core.model_calls import CallSummary
-from reef.core.records_types import RecordLoss
+from reef.core.records_types import (
+    FALLBACK_RECORD_KEY,
+    UNENCODABLE_RECORD_ERRORS,
+    RecordLoss,
+    fallback_record_payload,
+    is_utf8_json,
+)
 from reef.core.trajectory.atif import TrajectoryBuilder
 from reef.core.trajectory.index import RecordLink, RequestValues, TrajectoryIndex, declared_parent, trajectory_calls
 from reef.core.work.data import MAX_QUERY_LIMIT
@@ -61,6 +68,7 @@ from reef.storage.data.store import DataStore
 from reef.storage.scenario.observer import RecordObserver, notify_accepted
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 
+logger = logging.getLogger(__name__)
 #: The most record items that a read by ID reads at once.
 RECORD_PAGE_SIZE = 256
 #: The calls of a run's session whose bodies ``run_session_trajectories`` holds at a time. Each body holds the whole
@@ -410,10 +418,18 @@ class RunCallStore:
         """The ID of the record item of call ``index`` of the session."""
         return f"{self.scenario}/{run_call_id(self.source, self.run_id, self.session, index)}"
 
+    def create_call_item(self, item: NewItem) -> None:
+        """Write ``item`` for ``self.generation``, refreshing the generation once if the scenario was archived."""
+        try:
+            self.data.create(self.owner, [item], generation=self.generation)
+        except ScenarioArchivedError:
+            self.generation = self.data.scenario_generation(self.owner, self.scenario)
+            self.data.create(self.owner, [item], generation=self.generation)
+
     def append(self, summary: CallSummary, payload: Mapping[str, Any]) -> None:
         """Store the call with ``summary`` (``run_call_item``): ``payload`` is the request body with ``response``.
-        ``summary.index`` is an integer from 0 that no other call of the session has. ``ValueError`` for values
-        that the data store refuses.
+        ``summary.index`` is an integer from 0 that no other call of the session has. ``ValueError`` for metadata
+        that the data store refuses; an unencodable or unlinkable request/response body is stored as a fallback record.
 
         A call that comes after the end of the scenario's generation is written for the current one, as an
         evaluation call is (``ScenarioCandidates.add_evaluation_call``)."""
@@ -427,10 +443,36 @@ class RunCallStore:
         )
         item = run_call_item(record, self.source, self.run_id, self.session, asdict(summary))
         try:
-            self.data.create(self.owner, [item], generation=self.generation)
-        except ScenarioArchivedError:
-            self.generation = self.data.scenario_generation(self.owner, self.scenario)
-            self.data.create(self.owner, [item], generation=self.generation)
+            self.create_call_item(item)
+        except UNENCODABLE_RECORD_ERRORS as exc:
+            request_body: object = (
+                {key: value for key, value in payload.items() if key != "response"}
+                if isinstance(payload, Mapping)
+                else payload
+            )
+            response_body: object = payload.get("response") if isinstance(payload, Mapping) else None
+            fallback_payload = fallback_record_payload(request_body, response_body, exc, artifact_id=self.artifact_id)
+            fallback_summary = (
+                replace(summary, finish_reason=None)
+                if summary.finish_reason is not None
+                and ("\0" in summary.finish_reason or not is_utf8_json(summary.finish_reason))
+                else summary
+            )
+            fallback_item = run_call_item(
+                replace(record, payload=fallback_payload),
+                self.source,
+                self.run_id,
+                self.session,
+                asdict(fallback_summary),
+            )
+            self.create_call_item(fallback_item)
+            logger.warning(
+                "stored fallback record %s for run %s in %s: %s",
+                fallback_item.item_id,
+                self.run_id,
+                self.scenario,
+                fallback_payload[FALLBACK_RECORD_KEY]["reason"],
+            )
 
 
 class ItemRecordStore(RecordStore):

@@ -62,9 +62,9 @@ class DataJob(ABC):
 class ArtifactCopy(DataJob):
     """Copy published scenario artifacts into the deployment's data store.
 
-    The access manager locks each scenario while its repository resolves the selected artifacts.
-    Data belongs to the same deployment. The adapter names its harness format, or is None without a harness.
-    A queue item names a subset of artifacts or requests repair of the entire listing.
+    The access manager exposes each scenario's artifacts without loading idle scenarios while its repository
+    resolves the selected artifacts. Data belongs to the same deployment. The adapter names its harness format, or
+    is None without a harness. A queue item names a subset of artifacts or requests repair of the entire listing.
     """
 
     kind = ARTIFACT_COPY_KIND
@@ -91,12 +91,12 @@ class ArtifactCopy(DataJob):
             return 0
         wanted = None if not artifact_ids else frozenset(artifact_ids)
         store = self.data.require_store()
-        with self.access.locked(scenario) as current:
-            components = current.components
+        with self.access.artifacts(scenario) as artifacts:
+            components = artifacts.components
             # An artifact from an item has that item already (RFC #1218).
             rows = [
                 row
-                for row in current.artifact_catalog.artifacts()
+                for row in artifacts.rows()
                 if (wanted is None or row["artifact_id"] in wanted)
                 and not (isinstance(row.get("source"), Mapping) and row["source"].get("item"))
             ]
@@ -109,8 +109,8 @@ class ArtifactCopy(DataJob):
             for row, item_id in zip(rows, item_ids, strict=True):
                 if item_id in stored:
                     continue
-                _, artifact = current.resolve_artifact(row["artifact_id"], row["component"])
-                uri = current.repository.snapshot_uri(artifact.ref)
+                _, artifact = artifacts.resolve_artifact(row["artifact_id"], row["component"])
+                uri = artifacts.repository.snapshot_uri(artifact.ref)
                 if uri is not None and not components.single:
                     # A snapshot of several components keeps each one in a directory named after it.
                     uri = f"{uri}{row['component']}/"
@@ -175,14 +175,15 @@ class DataExport(DataJob):
         self.writers = writers
 
     def run(self, item: WorkItem) -> ExportResult:
-        return run_export(self.data, self.writers, DATA_EXPORT_KIND_CONTRACT.payload_of(item))
+        return run_export(self.data, self.writers, DATA_EXPORT_KIND_CONTRACT.payload_of(item), export_id=item.id)
 
 
 class DataWorker(QueueWorker):
     """One worker of the data service.
 
     Values: as ``QueueWorker``, on the ``data`` queue of ``queue``; ``jobs`` maps each kind that it takes to the
-    job that runs it, one job per kind. A missing item, a conflicting item, a stored set that is not the instance
+    job that runs it, one job per kind; ``slots`` (default 4) is the number of ``data`` items that run concurrently.
+    A missing item, a conflicting item, a stored set that is not the instance
     that an import expects, and a deployment without a data store fail an item for good, as a bad payload does.
 
     Purpose: the process that runs the data service starts one or more.
@@ -197,12 +198,20 @@ class DataWorker(QueueWorker):
     )
 
     def __init__(
-        self, queue: WorkQueue, jobs: Sequence[DataJob], *, worker_id: str, poll_seconds: float = 0.2
+        self,
+        queue: WorkQueue,
+        jobs: Sequence[DataJob],
+        *,
+        worker_id: str,
+        poll_seconds: float = 0.2,
+        slots: int = 4,
     ) -> None:
         self.jobs = {job.kind: job for job in jobs}
         if len(self.jobs) != len(jobs):
             raise ValueError("a data worker takes one job per kind")
-        super().__init__(queue, DATA_QUEUE, list(self.jobs), worker_id=worker_id, poll_seconds=poll_seconds)
+        super().__init__(
+            queue, DATA_QUEUE, list(self.jobs), worker_id=worker_id, poll_seconds=poll_seconds, slots=slots
+        )
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         return self.jobs[item.kind].run(item).to_json()

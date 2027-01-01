@@ -171,7 +171,9 @@ class InferenceApp(ServiceApp):
                 evaluation_tokens=evaluation_token_for(settings.tokens),
                 authorizer=authorizer,
             )
-            configure_browser_access(app, settings.console_origins)
+            configure_browser_access(
+                app, settings.console_origins, allowed_hosts=settings.allowed_hosts, bind_host=settings.host
+            )
             add_inference_routes(
                 app,
                 deployment_replica(
@@ -240,6 +242,8 @@ class DataServer(ServiceApp):
                 tokens=settings.tokens,
                 internal_api=internal_api,
                 console_origins=settings.console_origins,
+                allowed_hosts=settings.allowed_hosts,
+                bind_host=settings.host,
                 max_task_archive_bytes=settings.max_task_archive_bytes,
                 authorizer=authorizer,
             )
@@ -267,6 +271,8 @@ class HarnessApp(ServiceApp):
                 dispatcher,
                 tokens=settings.tokens,
                 console_origins=settings.console_origins,
+                allowed_hosts=settings.allowed_hosts,
+                bind_host=settings.host,
                 inference_url=settings.harness_inference_url,
                 authorizer=authorizer,
             )
@@ -370,7 +376,9 @@ class TrainingApp(ServiceApp):
             for worker in (*workers, *check_workers):
                 worker.start()
             app = service_application(settings.tokens, authorizer=authorizer)
-            configure_browser_access(app, settings.console_origins)
+            configure_browser_access(
+                app, settings.console_origins, allowed_hosts=settings.allowed_hosts, bind_host=settings.host
+            )
         except BaseException:
             close_after_failure(close_training)
             raise
@@ -409,7 +417,9 @@ class QueueServiceApp(ServiceApp):
             return workers_ref[0].health()
 
         app = service_application(settings.tokens, health_check=health_check, authorizer=authorizer)
-        configure_browser_access(app, settings.console_origins)
+        configure_browser_access(
+            app, settings.console_origins, allowed_hosts=settings.allowed_hosts, bind_host=settings.host
+        )
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({self.name}))
         workers_ref.append(dispatcher.workers)
 

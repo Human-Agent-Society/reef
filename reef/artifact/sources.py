@@ -562,8 +562,9 @@ class S3Reader(ArtifactSourceReader):
             error.retryable = False
             raise error from exc
         # Each download thread keeps its connection. By default the client keeps 10 and closes others after use.
+        # A fresh session avoids calling the shared default session concurrently across data worker slots.
         config = Config(max_pool_connections=S3_DOWNLOAD_THREADS)
-        client = boto3.client("s3", endpoint_url=self.endpoint_url, config=config)
+        client = boto3.Session().client("s3", endpoint_url=self.endpoint_url, config=config)
         # download_file raises the last three when the data of an object stops early in each attempt, when an object
         # changes between two of its parts, and when the server answers with another part than the one asked for.
         client_errors = (BotoCoreError, ClientError, RetriesExceededError, S3DownloadFailedError, S3ValidationError)

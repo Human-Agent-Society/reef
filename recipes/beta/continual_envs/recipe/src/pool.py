@@ -2,7 +2,7 @@
 
 import math
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,8 +48,9 @@ class Pool:
     """The tasks that train, in ``value``, the part of the script's state that keeps them.
 
     ``value`` holds ``tasks``, which maps the item ID of each active task to its last rewards, oldest first; ``queue``,
-    the IDs of the tasks that wait for a job, in the order in which jobs take them; ``jobs``, the number of jobs that
-    ended; and ``reviews``, the number of reviews. An active task waits in ``queue`` or trains in the running job.
+    the IDs of the tasks that wait for a job, in the order in which jobs take them; ``benchmarks``, the benchmark name
+    under which each active task was registered when known; ``jobs``, the number of jobs that ended; and ``reviews``,
+    the number of reviews. An active task waits in ``queue`` or trains in the running job.
     """
 
     def __init__(self, value: dict[str, Any], rule: ReviewRule) -> None:
@@ -58,15 +59,17 @@ class Pool:
 
     @staticmethod
     def empty() -> dict[str, Any]:
-        return {"tasks": {}, "queue": [], "jobs": 0, "reviews": 0}
+        return {"tasks": {}, "queue": [], "jobs": 0, "reviews": 0, "benchmarks": {}}
 
     @property
     def active_count(self) -> int:
         return len(self.value["tasks"])
 
-    def add(self, task: str) -> None:
+    def add(self, task: str, benchmark: str | None = None) -> None:
         self.value["tasks"][task] = []
         self.value["queue"].append(task)
+        if benchmark is not None:
+            self.value.setdefault("benchmarks", {})[task] = benchmark
 
     def take(self, count: int) -> list[str]:
         """The next ``count`` tasks, taken out of the queue; none while fewer wait."""
@@ -75,6 +78,16 @@ class Pool:
             return []
         self.value["queue"] = queue[count:]
         return queue[:count]
+
+    def give_back(self, tasks: Sequence[str], lost: Collection[str]) -> None:
+        """Put the ``tasks`` of a job that did not start back at the front of the queue, without the ``lost`` ones, which
+        leave the pool."""
+        self.value["queue"] = [task for task in [*tasks, *self.value["queue"]] if task not in lost]
+        self.value["tasks"] = {task: kept for task, kept in self.value["tasks"].items() if task not in lost}
+        if "benchmarks" in self.value:
+            self.value["benchmarks"] = {
+                task: benchmark for task, benchmark in self.value["benchmarks"].items() if task not in lost
+            }
 
     def job_ended(self, tasks: Sequence[str], rewards: Mapping[str, Any]) -> dict[str, str]:
         """Take the end of a job of ``tasks`` with the ``rewards`` of its rollouts by task: keep the rewards, run the
@@ -92,6 +105,8 @@ class Pool:
             retired = {task: reason for task, reason in reasons.items() if reason is not None}
         for task in retired:
             del self.value["tasks"][task]
+            if "benchmarks" in self.value:
+                self.value["benchmarks"].pop(task, None)
         self.value["queue"] = [task for task in [*self.value["queue"], *tasks] if task not in retired]
         return retired
 

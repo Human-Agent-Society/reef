@@ -384,8 +384,9 @@ def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
             assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"]
             assert b'"content":"first"' in raw
             assert b'"reef"' not in raw and b"[DONE]" not in raw
-            # The stream was recorded once, and that write failed; nothing was stored.
-            assert len(appends) == 1 and acceptance.writes.failed_count == 1
+            # ValueError triggers one fallback-record attempt before aborting; the other two fail immediately.
+            expected_attempts = 2 if failure is ValueError else 1
+            assert len(appends) == expected_attempts and acceptance.writes.failed_count == 1
             assert dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding") == ()
 
     asyncio.run(run())

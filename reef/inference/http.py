@@ -27,7 +27,7 @@ from reef_client.provider_protocol import provider_headers
 from reef.artifact.artifact import Artifact
 from reef.core.config import config_option
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
-from reef.core.http.wire import ARTIFACT_HEADER, SERVED_MODEL_HEADER
+from reef.core.http.wire import ARTIFACT_HEADER, SERVED_MODEL_HEADER, decode_header_value
 from reef.core.serving import ServedArtifact
 from reef.inference.connections import (
     REQUEST_PROVIDER_CONNECTIONS,
@@ -547,7 +547,9 @@ class HttpInferenceHandler(InferenceHandler):
             return InferenceStream(
                 status=response.status,
                 headers={
-                    name: value for name, value in response.headers.items() if name.lower() not in HOP_BY_HOP_HEADERS
+                    decode_header_value(name): decode_header_value(value)
+                    for name, value in response.headers.items()
+                    if decode_header_value(name).lower() not in HOP_BY_HOP_HEADERS
                 },
                 chunks=chunks,
                 close=close,

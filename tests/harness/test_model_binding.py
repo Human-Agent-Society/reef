@@ -727,6 +727,73 @@ def test_recorded_binding_keeps_model_metadata() -> None:
     assert recorded.config_overlays(get_adapter("codex")) == binding.config_overlays(get_adapter("codex"))
 
 
+def test_recorded_binding_stops_new_calls_after_scope_closes() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
+
+    scope = ProcessScope()
+
+    class CancellingBinding(ModelBinding):
+        chat_calls: int = 0
+        complete_calls: int = 0
+
+        def __init__(self, target_scope: ProcessScope) -> None:
+            super().__init__("http://up", "served")
+            object.__setattr__(self, "target_scope", target_scope)
+
+        def chat(self, messages, **kwargs):
+            object.__setattr__(self, "chat_calls", self.chat_calls + 1)
+            self.target_scope.request_stop()
+            return "first-reply"
+
+        def complete(self, body, **kwargs):
+            object.__setattr__(self, "complete_calls", self.complete_calls + 1)
+            self.target_scope.request_stop()
+            return {"ok": True}
+
+    chat_record: list[dict] = []
+    chat_inner = CancellingBinding(scope)
+    chat_calls = JobCalls(chat_record)
+    token = CURRENT_PROCESS_SCOPE.set(scope)
+    try:
+        chat_recorded = RecordedBinding(chat_inner, chat_calls)
+        # An in-flight call finishes normally when the scope stops during it.
+        assert chat_recorded.chat([{"role": "user", "content": "one"}]) == "first-reply"
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            chat_recorded.chat([{"role": "user", "content": "two"}])
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            chat_recorded.complete({"prompt": "two"})
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            pool.submit(chat_recorded.chat, [{"role": "user", "content": "thread"}]).result()
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            pool.submit(chat_recorded.complete, {"prompt": "thread"}).result()
+    assert chat_inner.chat_calls == 1
+    assert chat_inner.complete_calls == 0
+    assert len(chat_record) == 1
+    assert len(chat_calls.activity()) == 2
+
+    complete_scope = ProcessScope()
+    complete_record: list[dict] = []
+    complete_inner = CancellingBinding(complete_scope)
+    token = CURRENT_PROCESS_SCOPE.set(complete_scope)
+    try:
+        complete_recorded = RecordedBinding(complete_inner, JobCalls(complete_record))
+        assert complete_recorded.complete({"prompt": "one"}) == {"ok": True}
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            complete_recorded.complete({"prompt": "two"})
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+    with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(RuntimeError, match="the job was stopped"):
+        pool.submit(complete_recorded.complete, {"prompt": "thread"}).result()
+    assert complete_inner.complete_calls == 1
+    assert len(complete_record) == 1
+
+
 def test_multi_protocol_runtime_selects_matching_dialect_per_adapter() -> None:
     from reef.harness.runs.model_binding import ModelBindingError, select_runtime_api
 

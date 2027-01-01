@@ -114,19 +114,16 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
             ingest.check_use(current, trajectories)
 
     def sync_items(self, owner: str, scenarios: Iterable[str]) -> None:
-        """Sync each loaded scenario of ``owner`` among ``scenarios`` with that owner's items.
+        """Wake the local training workers of each loaded scenario among ``scenarios``.
 
-        A scenario that is not loaded syncs when it opens. A scenario of another owner does not use the items.
+        A scenario that is not loaded syncs when it opens. This takes no scenario lock and checks no owner, so a
+        held lock on one scenario cannot delay data writes of other scenarios; a wake for a scenario of another owner
+        runs a cycle that finds nothing.
         """
         if self.work.data_store is None:
             return
-        registry = self.work.access.registry
         for scenario in sorted(set(scenarios)):
-            with registry.lock_for(scenario):
-                current = registry.get_loaded(scenario)
-                if current is None or registry.storage.read_settings(scenario).owner != owner:
-                    continue
-                self.work.local_workers.wake(current)
+            self.work.wake_training(scenario)
 
     def set_evaluation_and_activation(
         self, scenario: str, changes: Mapping[str, Any]

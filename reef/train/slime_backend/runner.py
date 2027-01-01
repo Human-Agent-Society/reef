@@ -431,7 +431,7 @@ class SlimeJobRunner(SlimeJobs):
                     self.job_trained_steps = last
                     schedule_state = self.recovered_schedule(rollout, owned, started)
                     rewards = to_slime_rollout_data(dict(steps), algorithm)["rewards"]
-                    self.storage.complete(
+                    self.complete_recovered_rollout(
                         job.job_id,
                         rollout.rollout_id,
                         reward=mean(rewards),
@@ -584,6 +584,60 @@ class SlimeJobRunner(SlimeJobs):
             self.save_rollout(job, directory, rollout, saved_schedule, metrics, mean(rewards))
         return saved_schedule
 
+    def complete_recovered_rollout(
+        self,
+        job_id: str,
+        rollout_id: int,
+        *,
+        reward: float | None,
+        schedule_state: Mapping[str, Any] | None,
+    ) -> None:
+        """Finish saving a rollout that an earlier driver committed in Megatron before stopping.
+
+        When a Case-3 pre-save intent remains, hold the storage lock while checking the export,
+        applying any required evictions, re-exporting the missing Hugging Face checkpoint from the
+        already-loaded actor weights, and publishing the storage record so concurrent reconciliation
+        cannot delete the in-progress export.
+        """
+        with self.storage.hold_lock():
+            pending = self.storage.read_pending_intent()
+            if pending is not None:
+                if (pending["job_id"], pending["rollout_id"]) != (job_id, rollout_id):
+                    raise RuntimeError(
+                        f"rollout {pending['rollout_id']} of job {pending['job_id']} has an incomplete save; "
+                        f"cannot finish rollout {rollout_id} of job {job_id}"
+                    )
+                if not self.storage.is_hf_export_complete(rollout_id):
+                    protected = (
+                        {rollout_id} if self.loaded_rollout_id is None else {self.loaded_rollout_id, rollout_id}
+                    )
+                    storage_plan = self.storage.prepare_recovery_space(active_rollouts=protected)
+                    if storage_plan["blocked"]:
+                        raise RuntimeError(f"checkpoint storage is full: {'; '.join(storage_plan['reasons'])}")
+                    if self.storage.read_pending_intent() is None:
+                        raise RuntimeError(
+                            f"pending save intent for rollout {rollout_id} of job {job_id} was discarded before export"
+                        )
+                    self.group.export_hf(rollout_id)
+                self.storage.finish_pending_save(
+                    job_id,
+                    rollout_id,
+                    reward=reward,
+                    schedule_state=schedule_state,
+                )
+                return
+        record = self.storage.completed_record(job_id, rollout_id)
+        if record is not None:
+            if "scheduler_samples" in record and (
+                "schedule_state" not in record or record["schedule_state"] != schedule_state
+            ):
+                raise ValueError("the job or recipe schedule differs from the published checkpoint")
+            return
+        if schedule_state is None:
+            self.storage.complete(job_id, rollout_id, reward=reward)
+        else:
+            self.storage.complete(job_id, rollout_id, reward=reward, schedule_state=schedule_state)
+
     def save_rollout(
         self,
         job: TrainingJob,
@@ -595,6 +649,13 @@ class SlimeJobRunner(SlimeJobs):
     ) -> None:
         """Save the trained ``rollout``'s checkpoint pair, with ``reward`` for retention (None when the rollout
         reported none), and record it."""
+        schedule = None if schedule_state is None else schedule_state.to_dict()
+        self.storage.begin_save(
+            job.job_id,
+            rollout.rollout_id,
+            reward=reward,
+            schedule_state=schedule,
+        )
         self.group.save_model(rollout.rollout_id, force_sync=True)
         if self.critic_group is not None and critic_checkpoint_due(
             rollout.rollout_id, self.storage.critic_save_interval
@@ -606,7 +667,7 @@ class SlimeJobRunner(SlimeJobs):
             job.job_id,
             rollout.rollout_id,
             reward=reward,
-            schedule_state=None if schedule_state is None else schedule_state.to_dict(),
+            schedule_state=schedule,
         )
         self.record_rollout(directory, rollout, schedule_state, metrics)
 
@@ -682,7 +743,7 @@ class SlimeJobRunner(SlimeJobs):
             if reward is not None:
                 metrics["rollout/raw_reward"] = reward
             try:
-                self.storage.complete(job.job_id, rollout.rollout_id, reward=reward)
+                self.complete_recovered_rollout(job.job_id, rollout.rollout_id, reward=reward, schedule_state=None)
                 self.record_rollout(directory, rollout, None, metrics)
             except Exception:
                 # The workers hold the trained rollout, also when the recording of its checkpoint fails.
@@ -894,8 +955,14 @@ class SlimeWorkers:
         parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
         family = objective_loss_family(parameters.objective)
         args, loss_family_config, retention = job_slime_arguments(settings, family, parameters)
-        storage = prepare_checkpoint_storage(args, retention)
+        storage = prepare_checkpoint_storage(args, retention, jobs_root=directory.parent, reconcile=True)
         selected = continued_rollout_id(job, directory, storage.megatron_root)
+        pending = storage.read_pending_intent()
+        if pending is not None and (pending["job_id"], pending["rollout_id"]) != (job.job_id, selected):
+            raise RuntimeError(
+                f"rollout {pending['rollout_id']} of job {pending['job_id']} has an incomplete save; "
+                f"cannot start job {job.job_id} until that job finishes it"
+            )
         load_start_checkpoint(args, selected, parameters.load_optimizer_state)
         if selected is None:
             set_startup_schedule(args, SlimeStart.read(Path(job.start)).scheduler_samples)

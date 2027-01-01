@@ -1603,6 +1603,10 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
             def write(self, uri, source):
                 written.append(Path(source).read_bytes())
 
+            def write_export(self, uri, source):
+                self.write(uri, source)
+                return
+
         export_req = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1"))
         result = run_export(data, FakeWriters(), export_req)
         assert result.items == 2
