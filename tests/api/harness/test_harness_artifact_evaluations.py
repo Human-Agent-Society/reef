@@ -170,6 +170,8 @@ def test_a_harness_artifact_runs_in_the_task_container_on_the_model_that_the_sce
             assert dispatcher.coordination.work_queue.items(SERVING_QUEUE, scenario="s", kind="serve_artifact") == ()
             assert activated == []
             await evaluated({})
+            # The result becomes readable before the worker delivers the activation.
+            await asyncio.to_thread(wait_until, lambda: bool(activated))
             assert activated == [candidate]
             [item, *_] = dispatcher.coordination.work_queue.items(
                 EVALUATIONS_QUEUE, scenario="s", kind=EVALUATION_ROLLOUT_KIND
