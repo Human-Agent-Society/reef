@@ -10,7 +10,8 @@ observer's failures, so an exporter never becomes part of record acceptance or o
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 
 from reef.core.closing import CloseErrors
 from reef.protocol.records import AgentRecord
@@ -30,6 +31,9 @@ class CommitObserver:
     def record_committed(self, commit: CommitRecord) -> None:
         """A training step, activation or new training start committed."""
 
+    def reconcile_commits(self, scenario: str) -> None:
+        """Check durable work after recovery or an uncertain commit. No particular commit is implied."""
+
     def close(self) -> None:
         """Release resources associated with this observer."""
 
@@ -41,13 +45,27 @@ class RecordObserver(CommitObserver):
         """One record the store inserted for the first time."""
 
 
+@contextmanager
+def observer_call(message: str, *args: object) -> Iterator[None]:
+    """An observer's failure cannot undo a durable commit or starve the remaining observers."""
+    try:
+        yield
+    except Exception:
+        logger.exception(message, *args)
+
+
 def notify_committed(observers: Sequence[CommitObserver], commit: CommitRecord) -> None:
     """Give ``commit``, which landed, to each of ``observers`` in order; log an observer's error and go on."""
     for observer in observers:
-        try:
+        with observer_call("record observer failed on commit %s of %s", commit.commit_number, commit.scenario):
             observer.record_committed(commit)
-        except Exception:
-            logger.exception("record observer failed on commit %s of %s", commit.commit_number, commit.scenario)
+
+
+def notify_recovery(observers: Sequence[CommitObserver], scenario: str) -> None:
+    """Ask observers with durable work to reconcile one scenario, without reporting any commit twice."""
+    for observer in observers:
+        with observer_call("commit observer failed to reconcile %s", scenario):
+            observer.reconcile_commits(scenario)
 
 
 def notify_accepted(observers: Sequence[RecordObserver], results: Sequence[AppendResult]) -> None:
@@ -93,4 +111,5 @@ __all__ = [
     "close_observers",
     "notify_accepted",
     "notify_committed",
+    "notify_recovery",
 ]
