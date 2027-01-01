@@ -108,7 +108,8 @@ class LockedScenario:
     def __init__(
         self, evaluations: EvaluationStore | StubEvaluationStore | None = None, artifact_rows: tuple[dict, ...] = ()
     ) -> None:
-        self.store = SimpleNamespace(evaluations=evaluations)
+        states = SimpleNamespace(open=lambda name: SimpleNamespace(state_document=lambda key: None))
+        self.store = SimpleNamespace(evaluations=evaluations, states=states)
         self.artifact_catalog = SimpleNamespace(artifact_rows=lambda: artifact_rows)
 
 

@@ -9,14 +9,20 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import yaml
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+from packaging.requirements import Requirement
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from tests.support.cookbook import cookbook_files
+from tests.support.example_entrypoints import EXAMPLE_DIRS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -63,8 +69,8 @@ def absolute_imports(source: str) -> Iterator[str]:
 def test_a_catalog_recipe_has_a_runnable_manifest_and_documented_examples(recipe: Path) -> None:
     assert RECIPES[recipe] == {"README.md", "recipe", "examples"}
     files = [path for path in cookbook_files(REPO_ROOT) if path.is_relative_to(recipe / "examples")]
-    for path in ("recipe/recipe.yml", "recipe/environment/Dockerfile", "recipe/src/run.py"):
-        assert (recipe / path).is_file(), path
+    for required in ("recipe/recipe.yml", "recipe/environment/Dockerfile", "recipe/src/run.py"):
+        assert (recipe / required).is_file(), required
     manifest = read_recipe_manifest(recipe / "recipe")
     assert manifest.name == recipe.name
     assert manifest.src.entry.as_posix() == "src/run.py"
@@ -109,28 +115,54 @@ def test_a_catalog_recipe_has_a_runnable_manifest_and_documented_examples(recipe
         assert link in (REPO_ROOT / catalog).read_text(encoding="utf-8"), f"add the recipe to {catalog}"
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("is_checkout", [True, False])
-def test_what_a_run_of_an_example_leaves_is_no_part_of_a_recipe(tmp_path: Path, is_checkout: bool) -> None:
-    for name in ("recipes/README.md", "recipes/one/README.md", "recipes/beta/two/recipe/recipe.yml"):
-        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / name).touch()
-    for name in ("recipes/one/work/recipe/recipe.yml", "recipes/one/__pycache__/a.pyc"):
-        (tmp_path / name).parent.mkdir(parents=True)
-        (tmp_path / name).touch()
-    if is_checkout:
-        (tmp_path / ".gitignore").write_text("__pycache__/\nrecipes/*/work/\n")
-        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    recipes = tmp_path / "recipes"
-    assert recipe_children(tmp_path) == {recipes / "one": {"README.md"}, recipes / "beta" / "two": {"recipe"}}
-    # Another file is one that the layout check sees, also before it is added.
-    (recipes / "one" / "notes.txt").touch()
-    assert recipe_children(tmp_path)[recipes / "one"] == {"README.md", "notes.txt"}
+@pytest.mark.property
+@settings(deadline=None, max_examples=8)
+@given(st.sets(st.from_regex(r"[a-z]{1,6} [0-9]", fullmatch=True), min_size=1, max_size=5))
+@example({"notes.txt"})
+def test_catalog_tracks_real_files_through_index_changes_and_ignores_runtime_directories(names):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        for key in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_PREFIX",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        root = Path(directory)
+        recipes = root / "recipes"
+        folder = recipes / "one"
+        beta = recipes / "beta" / "two"
+        for name in (
+            "README.md",
+            "one/README.md",
+            "beta/two/recipe/recipe.yml",
+            "one/work/recipe/recipe.yml",
+            "one/__pycache__/a.pyc",
+        ):
+            (recipes / name).parent.mkdir(parents=True, exist_ok=True)
+            (recipes / name).touch()
+        expected = {folder: {"README.md"}, beta: {"recipe"}}
+        assert recipe_children(root) == expected
+        for name in names:
+            (folder / name).touch()
+        expected[folder].update(names)
+        assert recipe_children(root) == expected
+        (root / ".gitignore").write_text("__pycache__/\nrecipes/*/work/\n")
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        assert recipe_children(root) == expected
+        subprocess.run(["git", "add", "recipes"], cwd=root, check=True)
+        for name in sorted(names):
+            (folder / name).unlink()
+            expected[folder].remove(name)
+            assert recipe_children(root) == expected
+        (folder / "untracked.txt").touch()
+        assert recipe_children(root)[folder] == {"README.md", "untracked.txt"}
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("harness", HARNESSES, ids=lambda path: path.parent.name)
-def test_an_example_harness_is_a_package_of_its_own_that_loads_harbor_late(harness: Path) -> None:
+def check_imports(harness: Path) -> None:
     example = harness.parent
     assert not (example / "__init__.py").exists(), "the example directory is not a package; harness/ is"
     assert (example / "pyproject.toml").is_file()
@@ -144,8 +176,45 @@ def test_an_example_harness_is_a_package_of_its_own_that_loads_harbor_late(harne
         assert not imported, f"{path.relative_to(REPO_ROOT)}: a harness imports reef_client, not {imported}"
     # reef-eval imports the package before it needs the agent, and an environment without Harbor can read it.
     code = (
-        "import sys; sys.modules['harbor'] = None; import harness; "
+        "import sys; sys.modules['harbor'] = None; import harness; assert harness.__file__.endswith('/harness/__init__.py'); "
         "assert harness.__all__, 'list the agent in __all__, and load it in a module __getattr__'"
     )
     result = subprocess.run([sys.executable, "-c", code], cwd=example, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.integration
+def test_the_distributed_packages_import_without_harbor_and_accept_the_launchers_runtime() -> None:
+    examples = {harness.parent for harness in HARNESSES}
+    assert (
+        set(EXAMPLE_DIRS.values())
+        | {
+            REPO_ROOT / "recipes" / recipe / "examples" / name
+            for recipe, name in (("openclawrl", "openclawrl"), ("sdpo", "sciknoweval"))
+        }
+        <= examples
+    )
+    packages = tomllib.loads((REPO_ROOT / "uv.lock").read_text())["package"]
+    harbor_version = next(package["version"] for package in packages if package["name"] == "harbor")
+    projects = set()
+    terminus = REPO_ROOT / "recipes/meta_harness/examples/terminus"
+    for example_dir in sorted(examples | {terminus}):
+        config = tomllib.loads((example_dir / "pyproject.toml").read_text())
+        project = config["project"]
+        assert project["name"] not in projects
+        projects.add(project["name"])
+        package = "reef_terminus" if example_dir == terminus else "harness"
+        assert (example_dir / package / "__init__.py").is_file()
+        assert f"{package}*" in config["tool"]["setuptools"]["packages"]["find"]["include"]
+        if example_dir != terminus:
+            check_imports(example_dir / package)
+        assert project["requires-python"] == ">=3.12"
+        # Some run.sh files make an ephemeral uv environment for the driver with the "harbor" extra of reef-eval. The
+        # other examples install beside Reef, where that extra replaces Reef's Harbor version with the version it pins.
+        launcher = example_dir / "run.sh"
+        ephemeral = launcher.is_file() and "reef-eval[harbor]" in launcher.read_text(encoding="utf-8")
+        requirements = {found.name: found for found in map(Requirement, project["dependencies"])}
+        assert requirements["reef-eval"].extras == ({"harbor"} if ephemeral else set())
+        if not ephemeral:
+            # The harness imports Harbor and must accept the version selected by Reef's lockfile.
+            assert requirements["harbor"].specifier.contains(harbor_version), str(requirements["harbor"])

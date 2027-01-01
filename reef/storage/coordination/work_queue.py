@@ -470,6 +470,7 @@ class WorkQueue(ABC):
         *,
         now: float | None = None,
         keep_deferrals: bool = False,
+        expected_attempt: int | None = None,
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem | None:
         """Make a final item ``queued`` again, for the producer that added it, so that a worker takes it once more.
@@ -481,7 +482,8 @@ class WorkQueue(ABC):
         sets those keys in the same change and cannot contain ``TAKE_RESERVED_METADATA``. It loses its result and its ``ended_at``, keeps the error
         of a failed item as its last error, and is available at ``now``. A worker can take it whatever its ``attempt_count`` is, so the item gets at least one more attempt;
         a retryable failure of that attempt queues it again only while ``has_attempts_left``. Return the item, or
-        None when it does not exist; an item that is not final does not change.
+        None when it does not exist. Leave a nonfinal item unchanged. With ``expected_attempt``, compare the
+        attempt count in the same transaction and leave a different attempt unchanged.
         """
 
     @abstractmethod
