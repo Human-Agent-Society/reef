@@ -545,7 +545,7 @@ def test_a_slime_job_reports_zero_trained_steps_when_stopped_before_training(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("failure", [RuntimeError, SystemExit])
+@pytest.mark.parametrize("failure", [RuntimeError, SystemExit, KeyboardInterrupt])
 def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_path, task_stack, monkeypatch, failure):
     stack, events, group = task_stack
 
@@ -562,7 +562,12 @@ def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_pat
     job = task_job(stack, tmp_path)
     with pytest.raises(failure, match="generation stopped"):
         stack.component.run_slime_loop(job, tmp_path, 0, 1, None)
-    assert events == ["sync", "release"]
+    if issubclass(failure, Exception):
+        assert events == ["sync", "release"]
+        assert not group.generation_interrupted
+    else:
+        assert events == ["sync"]
+        assert group.generation_interrupted
     assert not stack.group.train_calls
 
 
@@ -889,3 +894,81 @@ def test_the_rollout_failure_survives_an_attempt_to_release_colocated_engines(ki
             assert caught.value is failure
             assert events == ["sync", "release"]
             assert not stack.group.train_calls
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("colocated", "record_lease", "expected_dirty"),
+    [(True, "lease-1", True), (True, "lease-other", False), (False, "lease-1", False)],
+    ids=["colocated-matching-lease", "colocated-other-lease", "separate-matching-lease"],
+)
+def test_closing_after_interrupted_generation_kills_manager_and_marks_colocated_session(
+    tmp_path, monkeypatch, colocated, record_lease, expected_dirty
+) -> None:
+    events: list[tuple[Any, ...]] = []
+    serving_file = tmp_path / rollout_group_module.SERVING_FILE
+    record = {"session": "rollout:abc", "lease": record_lease, "config_digest": "d" * 64}
+    write_json(serving_file, record)
+    manager = SimpleNamespace(detach_training=SimpleNamespace(remote=lambda: events.append(("detach_manager",))))
+    startup = SimpleNamespace(
+        manager=manager,
+        args=SimpleNamespace(rollout_cleanup_timeout=120),
+        close=lambda *, failed: events.append(
+            ("close", failed, startup.manager, startup.args.rollout_cleanup_timeout)
+        ),
+    )
+    monkeypatch.setattr(
+        rollout_group_module.ray,
+        "kill",
+        lambda actor, no_restart: events.append(("kill", actor, no_restart)),
+    )
+    group = SlimeRolloutGroup(
+        startup,
+        colocated=colocated,
+        router_url="http://router:3000",
+        serving_file=serving_file,
+        lease="lease-1",
+    )
+    group.mark_generation_interrupted()
+    group.close()
+
+    assert events == [
+        ("kill", manager, True),
+        ("close", True, None, rollout_group_module.INTERRUPTED_DETACH_TIMEOUT_S),
+    ]
+    assert group.manager is None
+    assert read_json(serving_file) == ({**record, "needs_dispose": True} if expected_dirty else record)
+
+
+@pytest.mark.unit
+def test_dispose_serving_still_stops_owner_when_manager_dispose_times_out(monkeypatch) -> None:
+    events: list[tuple[str, str]] = []
+    actors = {"rollout:s": "manager", "rollout:s:serving": "owner"}
+
+    def make_actor(label: str) -> Any:
+        def dispose(timeout_s: float) -> str:
+            events.append(("dispose", label))
+            if label == "manager":
+                raise TimeoutError("manager busy")
+            return "ok"
+
+        return SimpleNamespace(dispose=SimpleNamespace(remote=dispose), label=label)
+
+    handles = {name: make_actor(label) for name, label in actors.items()}
+    monkeypatch.setattr(rollout_group_module.ray, "get_actor", lambda name, namespace: handles[name])
+    monkeypatch.setattr(rollout_group_module.ray, "get", lambda value, timeout=None: value)
+    monkeypatch.setattr(
+        rollout_group_module.ray,
+        "kill",
+        lambda actor, no_restart: events.append(("kill", actor.label)),
+    )
+
+    with pytest.raises(TimeoutError, match="manager busy"):
+        rollout_group_module.dispose_serving("rollout:s", 5.0)
+
+    assert events == [
+        ("dispose", "manager"),
+        ("kill", "manager"),
+        ("dispose", "owner"),
+        ("kill", "owner"),
+    ]
