@@ -25,7 +25,9 @@ from reef.storage.durable_files import fsync_dir, mkdir_durable, read_json, writ
 from reef.train.local_jobs import RESULT_FILE
 from reef.train.slime_backend.checkpoints import (
     PUBLISHED_START,
+    ROOT_ID_FILE,
     STARTS_DIRECTORY,
+    ensure_root_id,
     published_export_directory,
     read_root_id,
 )
@@ -220,6 +222,25 @@ def sync_hf_export_dir(output_dir: Path) -> None:
         fsync_dir(current_path)
 
 
+def hf_export_marker_payload(output_dir: Path, rollout_id: int) -> dict[str, object]:
+    """Build the completion marker bound to ``rollout_id``, ``output_dir``, and its save root ID when present."""
+    directory = output_dir.resolve()
+    root = directory.parent.parent
+    root_id = None
+    if root != directory.parent and directory.is_relative_to(root):
+        root_id_path = root / ROOT_ID_FILE
+        if root_id_path.is_symlink():
+            raise CheckpointStorageError(f"unsafe checkpoint root id: {root_id_path}")
+        # A crash can leave a receipt before the worker has written the start link.
+        root_id = read_root_id(root)
+    return {
+        "version": 1,
+        "rollout_id": rollout_id,
+        "directory": str(directory),
+        **({"root_id": root_id} if root_id is not None else {}),
+    }
+
+
 def write_hf_export_marker(output_dir: Path, rollout_id: int) -> None:
     """Sync ``output_dir``'s contents and parent directory, then write the durable completion marker inside it.
 
@@ -230,18 +251,7 @@ def write_hf_export_marker(output_dir: Path, rollout_id: int) -> None:
     """
     sync_hf_export_dir(output_dir)
     fsync_dir(output_dir.parent)
-    directory = output_dir.resolve()
-    # A crash can leave a receipt before the worker has written the start link.
-    root_id = read_root_id(directory.parent.parent)
-    write_json(
-        output_dir / HF_COMPLETE_MARKER,
-        {
-            "version": 1,
-            "rollout_id": rollout_id,
-            "directory": str(directory),
-            **({"root_id": root_id} if root_id is not None else {}),
-        },
-    )
+    write_json(output_dir / HF_COMPLETE_MARKER, hf_export_marker_payload(output_dir, rollout_id))
 
 
 def hf_export_complete(output_dir: Path, rollout_id: int, *, written_at: Path | None = None) -> bool:
@@ -265,25 +275,40 @@ def hf_export_complete(output_dir: Path, rollout_id: int, *, written_at: Path | 
     ):
         return False
     directory = output_dir.resolve()
+    root = directory.parent.parent
+    root_id_path = root / ROOT_ID_FILE
+    if root_id_path.is_symlink():
+        raise CheckpointStorageError(f"unsafe checkpoint root id: {root_id_path}")
     if "root_id" not in payload:
         # A legacy marker needs the writer's exact path, possibly from a validated start link.
         if written_at is None and payload["directory"] != str(directory):
             link = directory / PUBLISHED_START
-            if link.is_symlink() or not link.is_file():
+            if link.is_symlink():
+                raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {link}")
+            if not link.is_file():
                 return False
-            start = directory.parent.parent / STARTS_DIRECTORY / f"rollout_{rollout_id}"
-            written_at = published_export_directory(directory, start)
+            start = root / STARTS_DIRECTORY / f"rollout_{rollout_id}"
+            try:
+                written_at = published_export_directory(directory, start)
+            except (OSError, ValueError):
+                return False
         return payload["directory"] == str(directory if written_at is None else written_at)
-    root = directory.parent.parent
-    root_id = read_root_id(root)
+    try:
+        root_id = read_root_id(root)
+    except ValueError:
+        return False
     original = Path(payload["directory"])
-    return (
+    if not (
         root_id is not None
         and payload["root_id"] == root_id
         and original.is_absolute()
         and ".." not in original.parts
         and original.parts[-2:] == directory.parts[-2:]
-    )
+    ):
+        return False
+    if written_at is not None and written_at != directory:
+        return payload["directory"] == str(written_at)
+    return True
 
 
 def checkpoint_has_optimizer_state(megatron_root: Path, rollout_id: int) -> bool | None:
@@ -663,6 +688,10 @@ class CheckpointStorage:
                 raise ValueError("checkpoint publication requires full weights")
             publication_step({"publication": publication})
         assets = [str(path.relative_to(self.root)) for path in self.required_assets(rollout_id)]
+        root_id_path = self.root / ROOT_ID_FILE
+        if root_id_path.is_symlink():
+            raise CheckpointStorageError(f"unsafe checkpoint root id: {root_id_path}")
+        ensure_root_id(self.root)
         write_json(
             self.intent_path,
             {
@@ -781,11 +810,16 @@ class CheckpointStorage:
                     expected = expected[:-1]
             if not same_save(intent, receipt) or assets != expected:
                 raise CheckpointStorageError("checkpoint save intent disagrees with the save receipt")
-        if publication is not None and not abandoning and not self.is_hf_export_complete(rollout_id):
+        record = self.completed_record(job_id, rollout_id)
+        if (
+            publication is not None
+            and not abandoning
+            and (record is None or record.get("publication_result") != "abandoned")
+            and not self.is_hf_export_complete(rollout_id)
+        ):
             raise CheckpointStorageError(f"incomplete checkpoint export for rollout {rollout_id}")
         if not same_checkpoint_state(receipt["assets"], self.saved_assets(rollout_id, assets)):
             raise CheckpointStorageError("checkpoint assets disagree with the save receipt")
-        record = self.completed_record(job_id, rollout_id)
         if record is None:
             self.complete(
                 job_id,
@@ -913,6 +947,15 @@ class CheckpointStorage:
         with ExitStack() as locks:
             with self.hold_lock():
                 record = self.completed_record(job_id, rollout_id)
+                handle = None
+                if record is not None and type(step) is int and publication_step(record) == step:
+                    handle = locks.enter_context(path.open("r+b"))
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise CheckpointStorageError(
+                            f"checkpoint publication in progress for rollout {rollout_id}"
+                        ) from exc
                 if type(step) is int and (record is None or publication_step(record) == step):
                     self.recover_publication(
                         job_id, rollout_id, step, cataloged=record is not None, abandoning=publish is None
@@ -926,13 +969,14 @@ class CheckpointStorage:
                     raise CheckpointStorageError(f"checkpoint publication already {record['publication_result']}")
                 if publish is not None:
                     self.check_publication_assets(record)
-                handle = locks.enter_context(path.open("r+b"))
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise CheckpointStorageError(
-                        f"checkpoint publication in progress for rollout {rollout_id}"
-                    ) from exc
+                if handle is None:
+                    handle = locks.enter_context(path.open("r+b"))
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise CheckpointStorageError(
+                            f"checkpoint publication in progress for rollout {rollout_id}"
+                        ) from exc
             if publish is not None:
                 publish(record)
             with self.hold_lock():

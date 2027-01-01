@@ -29,11 +29,12 @@ from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES, OptionValue, slime_arguments
 from reef.train.slime_backend.checkpoints import (
     PUBLISHED_START,
+    ROOT_ID_FILE,
     START_STATE,
     STARTS_DIRECTORY,
     SlimeStart,
+    ensure_root_id,
     published_export_directory,
-    read_root_id,
     write_published_start,
 )
 from reef.train.slime_backend.dataset import save_root
@@ -180,7 +181,9 @@ def check_publication_start(start: Path, export: Path, expected: SlimeStart, *, 
     """Check existing files before recovery writes a start, and require both files around the transfer."""
     state = start / START_STATE
     link = export / PUBLISHED_START
-    if any(path.is_symlink() for path in (start.parent, start, state, export, link)):
+    if any(
+        path.is_symlink() for path in (start.parent, start, state, export, link, start.parent.parent / ROOT_ID_FILE)
+    ):
         raise ValueError("unsafe checkpoint start")
     written_at = published_export_directory(export, start) if not allow_missing or link.exists() else None
     if expected.rollout_id is None or not hf_export_complete(export, expected.rollout_id, written_at=written_at):
@@ -241,7 +244,7 @@ def publish_saved_checkpoint(
                 write_published_start(
                     export,
                     start,
-                    root_id=read_root_id(storage.root),
+                    root_id=ensure_root_id(storage.root),
                     relative_start=start.relative_to(storage.root).as_posix(),
                 )
             if not (start / START_STATE).exists():
