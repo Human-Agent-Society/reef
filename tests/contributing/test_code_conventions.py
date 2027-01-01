@@ -1057,3 +1057,26 @@ ignore(Exception)
     assert sorted(f.line for f in policy.inspect_source(source, "reef/example.py")) == (
         [2, 3] if target == "item" else [3]
     )
+
+
+@pytest.mark.unit
+@given(action=st.sampled_from(["switch.enable", "x = switch.enable", "return switch.enable", "switch[0]"]))
+def test_implicit_calls_can_restore_a_global_alias(policy, action):
+    source = f"""from contextlib import suppress as ignore
+class Switch:
+    @property
+    def enable(self):
+        global ignore
+        from contextlib import suppress as ignore
+    def __getitem__(self, key):
+        return self.enable
+switch = Switch()
+def configure():
+    global ignore
+    ignore = print
+    {action}
+configure()
+with ignore(Exception):
+    raise ValueError
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == [15]

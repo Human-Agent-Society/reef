@@ -234,8 +234,11 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> dict[str, s
     declared = {name for statement in function.body if isinstance(statement, ast.Global) for name in statement.names}
     writes: dict[str, str | None] = {}
     for statement in function.body:
-        # A call in an expression, assignment or return can undo earlier writes.
-        if writes and any(isinstance(part, (ast.Call, ast.NamedExpr)) for part in ast.walk(statement)):
+        # Descriptors, indexing and operators can invoke user code without an explicit call.
+        if writes and any(
+            isinstance(part, ast.expr) and not isinstance(part, (ast.Name, ast.Constant))
+            for part in ast.walk(statement)
+        ):
             writes.clear()
         if isinstance(statement, (ast.Global, ast.Pass, ast.Expr)):
             continue
