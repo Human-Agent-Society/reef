@@ -478,7 +478,7 @@ def test_a_change_during_transfer_keeps_the_export_pending(tmp_path, monkeypatch
 
 @pytest.mark.unit
 @pytest.mark.parametrize("change", ["state", "link", "journal"])
-def test_worker_recovery_cannot_overwrite_evidence_that_failed_a_transfer_retry(tmp_path, monkeypatch, change):
+def test_worker_recovery_preserves_the_start_and_record_after_a_transfer_retry_fails(tmp_path, monkeypatch, change):
     offered = []
 
     def publish(owner, checkpoint):

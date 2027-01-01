@@ -639,7 +639,7 @@ class SlimeJobRunner(SlimeJobs):
                 or not same_checkpoint_state(publication["algorithm_state"], rollout.algorithm_state)
             ):
                 raise ValueError("the recovered rollout disagrees with the checkpoint publication")
-            # A worker must not overwrite evidence that a transfer-only retry would reject.
+            # Keep a conflicting saved start or link intact for a transfer retry.
             check_publication_start(
                 self.starts_root / f"rollout_{rollout.rollout_id}",
                 self.storage.pair_paths(rollout.rollout_id)[0],
