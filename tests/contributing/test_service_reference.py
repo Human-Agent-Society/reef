@@ -4,10 +4,13 @@ import ast
 import importlib
 import json
 import re
+import sys
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import pytest
 import yaml
@@ -37,34 +40,56 @@ def reference(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return importlib.import_module("check_service_reference")
 
 
-@pytest.mark.unit
-def test_the_page_is_the_generator_output(reference: ModuleType) -> None:
-    assert reference.HTTP_ROUTES.read_text(encoding="utf-8") == reference.http_routes(), f"run: {reference.COMMAND}"
-    assert reference.PAGE.read_text(encoding="utf-8") == reference.render(), f"run: {reference.COMMAND}"
+@pytest.mark.integration
+def test_service_docs_regenerate_both_files_and_refuse_a_stale_sibling_without_changes(
+    reference, monkeypatch, tmp_path, capsys
+):
+    expected = {name: getattr(reference, name).read_bytes() for name in ("PAGE", "HTTP_ROUTES")}
+    monkeypatch.setattr(reference, "ROOT", tmp_path)
+    files = {name: tmp_path / getattr(reference, name).name for name in expected}
+    for key, path in files.items():
+        monkeypatch.setattr(reference, key, path)
+    for path in files.values():
+        path.write_text("stale")
+        before = {f: f.read_bytes() for f in tmp_path.iterdir()}
+        monkeypatch.setattr(sys, "argv", ["check_service_reference.py"])
+        assert reference.main() == 1
+        error = capsys.readouterr().err
+        assert path.name in error and reference.COMMAND in error
+        assert {f: f.read_bytes() for f in tmp_path.iterdir()} == before
+        monkeypatch.setattr(sys, "argv", ["check_service_reference.py", "--write"])
+        assert reference.main() == 0
+        assert {k: f.read_bytes() for k, f in files.items()} == expected
+        monkeypatch.setattr(sys, "argv", ["check_service_reference.py"])
+        assert reference.main() == 0
 
 
-@pytest.mark.unit
+@pytest.mark.property
 def test_queue_metadata_precedes_every_item_subsection(reference: ModuleType) -> None:
     for queue in QUEUES:
-        if queue.metadata:
-            lines = reference.queue_section(queue)
-            first_kind = min(lines.index(f"``{kind.kind}`` items") for kind in queue.kinds)
-            for key, text in queue.metadata.items():
-                assert lines.index(f"- ``{key}``: {text}") < first_kind
+        plain = reference.queue_section(replace(queue, metadata={}))
+        assert "Metadata keys:" not in plain
+        headings = [f"``{kind.kind}`` items" for kind in queue.kinds]
+        start = plain.index(headings[0])
+        assert [line for line in plain if line in headings] == headings
+        for metadata in (queue.metadata, {"z_field": "Last key.", "a_field": "First key."}):
+            lines = reference.queue_section(replace(queue, metadata=metadata))
+            if not metadata:
+                assert lines == plain
+                continue
+            assert lines.count("Metadata keys:") == 1
+            assert lines[:start] == plain[:start]
+            assert lines[lines.index(headings[0]) :] == plain[start:]
+            for key, text in metadata.items():
+                entry = f"- ``{key}``: {text}"
+                assert lines.count(entry) == 1
+                assert lines.index("Metadata keys:") < lines.index(entry) < lines.index(headings[0])
 
 
-@pytest.mark.unit
-def test_every_message_lists_its_json_keys(reference: ModuleType) -> None:
-    assert reference.undocumented() == []
-
-
-@pytest.mark.unit
-def test_there_is_one_contract_for_each_service_in_the_order_of_the_service_names() -> None:
+@pytest.mark.integration
+def test_every_declared_queue_has_one_registered_service_contract_and_appears_in_both_diagrams():
     assert tuple(service.name for service in SERVICES) == SERVICE_NAMES
-
-
-@pytest.mark.unit
-def test_every_queue_contract_in_the_code_is_registered() -> None:
+    assert len(SERVICE_NAMES) == len(set(SERVICE_NAMES))
     assert tuple(catalog.CONTRACTS) == tuple(queue.name for queue in QUEUES)
     assert all(catalog.CONTRACTS[queue.name] is queue for queue in QUEUES)
     declared = []
@@ -89,10 +114,18 @@ def test_every_queue_contract_in_the_code_is_registered() -> None:
             assert catalog.CONTRACTS.get(queue.name) is queue, f"{module}.{target.id}"
             declared.append(queue.name)
     assert sorted(declared) == sorted(catalog.CONTRACTS)
+    for queue in QUEUES:
+        assert set(queue.producers) <= set(SERVICE_NAMES), queue.name
+        assert set(queue.consumers) <= set(SERVICE_NAMES), queue.name
+    for theme in ("light", "dark"):
+        diagram = ElementTree.parse(REPO_ROOT / f"docs/assets/services-{theme}.svg")
+        words = " ".join(diagram.getroot().itertext())
+        labels = set(re.findall(r"[A-Za-z_-]+", words))
+        assert set(declared).union(SERVICE_NAMES) <= labels
 
 
-@pytest.mark.unit
-def test_data_operations_cover_exactly_the_registered_kinds() -> None:
+@pytest.mark.integration
+def test_the_runtime_advertises_each_registered_queue_route_once_and_only_for_declared_operations():
     for queue in QUEUES:
         for kind in queue.kinds:
             for message in (kind.payload, kind.result, kind.progress):
@@ -105,28 +138,6 @@ def test_data_operations_cover_exactly_the_registered_kinds() -> None:
             assert [kind.prefix for kind in queue.kinds] == [resource.prefix]
         else:
             assert sorted(resource.operations.values()) == sorted(kind.kind for kind in queue.kinds)
-
-
-@pytest.mark.unit
-def test_each_queue_names_real_roles() -> None:
-    for queue in QUEUES:
-        assert set(queue.producers) <= set(SERVICE_NAMES), queue.name
-        assert set(queue.consumers) <= set(SERVICE_NAMES), queue.name
-
-
-@pytest.mark.unit
-def test_the_services_diagram_names_every_queue_and_every_service() -> None:
-    """The page shows docs/assets/services-light.svg; a new queue or service is drawn there too
-    (docs/assets/render_service_architecture.py)."""
-    words = re.sub(r"<[^>]+>", " ", (REPO_ROOT / "docs/assets/services-light.svg").read_text(encoding="utf-8"))
-    names = set(re.findall(r"[A-Za-z_-]+", words))
-    missing = sorted({queue.name for queue in QUEUES} - names) + sorted(set(SERVICE_NAMES) - names)
-    assert missing == [], f"the services diagram does not name {missing}"
-
-
-@pytest.mark.unit
-def test_runtime_openapi_covers_the_exact_authenticated_domain_routes() -> None:
-    """Every publicized verb and path has one handler and every internal route has one contract."""
     operations = [
         (method.upper(), path)
         for spec in (DATA_API / "runtime").glob("*.yaml")
@@ -142,6 +153,7 @@ def test_runtime_openapi_covers_the_exact_authenticated_domain_routes() -> None:
             app, SQLWorkQueue(database), "example", {"control": "control-secret"}, dispatcher=Mock(spec=Dispatcher)
         )
         registered = {(route.method, route.resource.canonical) for route in app[QUEUE_ROUTES]}
+        assert len(registered) == len(app[QUEUE_ROUTES])
     assert set(operations) == registered
 
 
@@ -162,8 +174,11 @@ def schema_keys(name: str, schemas: dict[str, dict]) -> set[str]:
     return keys
 
 
-@pytest.mark.unit
-def test_message_schemas_declare_the_documented_json_keys(reference: ModuleType) -> None:
+@pytest.mark.integration
+def test_every_queue_message_agrees_across_docstrings_schemas_and_submit_and_return_operations(
+    reference: ModuleType,
+) -> None:
+    assert reference.undocumented() == []
     schemas = message_schemas()
     for message in {
         message for queue in QUEUES for kind in queue.kinds for message in (kind.payload, kind.result, kind.progress)
@@ -171,15 +186,11 @@ def test_message_schemas_declare_the_documented_json_keys(reference: ModuleType)
         # A key in angle brackets stands for any name.
         documented = {key for key, _, _ in reference.json_keys(message) if not key.startswith("<")}
         assert schema_keys(message.__name__, schemas) == documented, message.__name__
-
-
-@pytest.mark.unit
-def test_runtime_openapi_submits_and_returns_every_payload_key() -> None:
-    schemas = message_schemas()
     specs = [yaml.safe_load(path.read_text(encoding="utf-8")) for path in (DATA_API / "runtime").glob("*.yaml")]
     components = {
         spec["x-reef-resource"]: spec["components"]["schemas"] for spec in specs if "x-reef-resource" in spec
     }
+    assert set(components) == {resource.path for resource in RESOURCES.values()}
     for queue in QUEUES:
         resource = RESOURCES[queue.name]
         returned = components[resource.path]["Resource"]["allOf"][1]
