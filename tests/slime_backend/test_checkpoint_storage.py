@@ -963,11 +963,11 @@ def test_intent_case3_keeps_committed_actor_and_cleans_incomplete_hf(
     ):
         pass
     with pytest.raises(CheckpointStorageError, match="incomplete"):
-        restarted.finish_pending_save("job-0", 0, reward=0.25, schedule_state=None)
+        restarted.finish_pending_save("job-0", 0)
 
     _write_bytes(hf, 10)
     checkpoint_storage.write_hf_export_marker(hf, 0)
-    restarted.finish_pending_save("job-0", 0, reward=0.25, schedule_state=None)
+    restarted.finish_pending_save("job-0", 0)
     assert not restarted.intent_path.exists()
     assert restarted.check_rollout_owner("job-0", 0)
     assert checkpoint_storage.checkpoint_has_optimizer_state(restarted.megatron_root, 0) is saves_optimizer
@@ -1015,10 +1015,13 @@ def test_record_saved_refuses_unmarked_hf_when_intent_is_active(tmp_path: Path) 
 
 
 @pytest.mark.unit
-def test_receipt_replay_also_clears_stale_save_intent(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("recover", [False, True])
+def test_receipt_replay_also_clears_stale_save_intent(tmp_path: Path, monkeypatch, recover: bool) -> None:
+    schedule = {"completed_steps": 2}
+    publication = {"step": 2, "metrics": {"loss": 0.5}, "objective": "sft", "algorithm_state": {"steps": 1}}
     storage = _storage(tmp_path)
     with storage.admit(rollout_id=0):
-        storage.begin_save("job-0", 0, reward=1.0, schedule_state=None)
+        storage.begin_save("job-0", 0, reward=1.0, schedule_state=schedule, publication=publication)
         hf, actor = storage.pair_paths(0)
         _write_bytes(hf, 10)
         checkpoint_storage.write_hf_export_marker(hf, 0)
@@ -1026,7 +1029,10 @@ def test_receipt_replay_also_clears_stale_save_intent(tmp_path: Path, monkeypatc
         (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
         monkeypatch.setattr(storage, "complete", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("crash")))
         with pytest.raises(OSError, match="crash"):
-            storage.record_saved("job-0", 0, reward=1.0, schedule_state=None)
+            if recover:
+                storage.finish_pending_save("job-0", 0)
+            else:
+                storage.record_saved("job-0", 0, reward=1.0, schedule_state=schedule)
 
     assert storage.receipt_path.exists() and storage.intent_path.exists()
     restarted = _storage(tmp_path)
@@ -1034,6 +1040,11 @@ def test_receipt_replay_also_clears_stale_save_intent(tmp_path: Path, monkeypatc
     assert not restarted.receipt_path.exists()
     assert not restarted.intent_path.exists()
     assert restarted.check_rollout_owner("job-0", 0)
+    record = restarted.completed_record("job-0", 0)
+    assert record["reward"] == 1.0
+    assert record["schedule_state"] == schedule
+    assert record["publication"] == publication
+    assert "publication_result" not in record
 
 
 @pytest.mark.unit
@@ -1161,7 +1172,7 @@ def test_intent_case3_credits_committed_pending_assets_in_free_space(tmp_path: P
     # Writing the remaining 100B HF export and publishing succeeds.
     _write_bytes(hf, 100)
     checkpoint_storage.write_hf_export_marker(hf, 0)
-    restarted.finish_pending_save("job-0", 0, reward=0.5, schedule_state=None)
+    restarted.finish_pending_save("job-0", 0)
     assert not restarted.intent_path.exists()
     assert restarted.check_rollout_owner("job-0", 0)
 
