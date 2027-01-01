@@ -395,3 +395,22 @@ result = run()
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
         [] if rebind and deferred else [3]
     )
+
+
+@pytest.mark.unit
+@given(
+    pattern=st.sampled_from(["ignore", "_ as ignore", "[ignore]", "_", "[value]"]),
+    guard=st.sampled_from(["enabled", "(ignore := print) and enabled"]),
+    error=st.sampled_from(["Exception", "BaseException", "ValueError"]),
+)
+def test_a_failed_match_guard_keeps_definite_captures_for_later_cases(policy, pattern, guard, error):
+    source = f"""from contextlib import suppress as ignore
+match subject:
+    case {pattern} if {guard}: pass
+    case _: ignore({error})
+ignore({error})
+"""
+    definite = pattern in {"ignore", "_ as ignore"} or (pattern == "_" and "ignore :=" in guard)
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = [] if definite or error == "ValueError" else [4, 5]
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == expected

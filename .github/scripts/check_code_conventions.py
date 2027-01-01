@@ -191,6 +191,13 @@ def broad_argument(argument: ast.expr) -> bool:
     return isinstance(argument, ast.Name) and argument.id in {"Exception", "BaseException"}
 
 
+def irrefutable(pattern: ast.pattern) -> bool:
+    """Return whether matching always reaches the guard, regardless of the subject."""
+    if isinstance(pattern, ast.MatchAs):
+        return pattern.pattern is None or irrefutable(pattern.pattern)
+    return isinstance(pattern, ast.MatchOr) and any(map(irrefutable, pattern.patterns))
+
+
 def yields_in_body(node: ast.AST) -> bool:
     """A nested function's yield belongs to its own generator."""
     if isinstance(node, (ast.Yield, ast.YieldFrom)):
@@ -277,11 +284,26 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     names.difference_update(temporary)
             elif isinstance(node, ast.Match):
                 yield from scan([node.subject], names, local_imports)
-                cases: list[list[ast.AST]] = [[case] for case in node.cases]
-                last = node.cases[-1]
-                if last.guard or not (isinstance(last.pattern, ast.MatchAs) and last.pattern.pattern is None):
-                    cases.append([])
-                yield from alternatives(cases, names, local_imports)
+                remaining = names.copy()
+                names.clear()
+                imported: set[str] = set()
+                for case in node.cases:
+                    matched = remaining.copy()
+                    imports = None if local_imports is None else local_imports.copy()
+                    yield from scan([case.pattern], matched, imports)
+                    if irrefutable(case.pattern):
+                        remaining.clear()
+                    if case.guard:
+                        yield from scan([case.guard], matched, imports)
+                        # A guard failure retains the captures but skips the body.
+                        remaining.update(matched)
+                    yield from scan(case.body, matched, imports)
+                    names.update(matched)
+                    if imports:
+                        imported.update(imports)
+                names.update(remaining)
+                if local_imports is not None:
+                    local_imports.update(imported)
             elif isinstance(node, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
                 yield from scan(ast.iter_child_nodes(node), names, local_imports)
                 captured = node.rest if isinstance(node, ast.MatchMapping) else node.name
