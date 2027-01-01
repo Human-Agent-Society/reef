@@ -448,12 +448,12 @@ class SQLWorkQueue(SQLWorkClaims):
     def select_job_records(self, connection: Connection, item: WorkItem, claim: WorkItem | None) -> None:
         """Select a confirmed upload or explicit absence under the same work lock as the terminal claim.
 
-        Metadata from an earlier attempt, an interrupted store and a legacy worker provide no decision.
+        An interrupted upload selects absence. Attempts without a registration preserve the legacy lookup.
         """
         if item.queue != JOBS_QUEUE:
             return
         state = record_uploads(item).get(str(item.attempt_count))
-        if state not in ("stored", "absent"):
+        if state is None:
             return
         if claim is None:
             raise WorkLeaseLostError("selecting job records requires the current claim")

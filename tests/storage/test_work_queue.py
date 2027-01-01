@@ -1971,7 +1971,45 @@ def test_unconfirmed_job_outcome_selects_no_records(queue, interruption):
         queue.cancel("jobs", "one", "cancelled")
     else:
         queue.fail("jobs", "one", "worker", "failed", retryable=interruption == "retry", claim=claim)
-    assert queue.retained_job_records("s", "one") == job_records_content("one")
+    expected = None if interruption == "upload" else job_records_content("one")
+    assert queue.retained_job_records("s", "one") == expected
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.booleans(), min_size=1, max_size=4))
+@example([False])
+@example([False, True, False])
+def test_a_terminal_retry_selects_only_its_own_confirmed_upload(retries):
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        original = queue.append(job("one"))
+        uploads = {}
+        previous = None
+        expected = job_records_content("one")
+        for attempt, confirmed in enumerate([True, *retries], start=1):
+            if previous is not None:
+                queue.retry("jobs", "one")
+            claim = queue.take("jobs", "worker", [original.kind])
+            uploads[str(attempt)] = "uploading"
+            queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, uploads, lease=claim)
+            if previous is not None:
+                with pytest.raises(WorkLeaseLostError):
+                    queue.fail("jobs", "one", "worker", "late", retryable=False, claim=previous)
+                assert queue.retained_job_records("s", "one") == expected
+            if confirmed:
+                uploads[str(attempt)] = "stored"
+                queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, uploads, lease=claim)
+            failed = queue.fail("jobs", "one", "worker", "failed", retryable=False, claim=claim)
+            assert failed.metadata[RECORD_UPLOADS_KEY] == uploads
+            expected = (
+                job_records_content("one", created_sequence=original.created_sequence, attempt=attempt)
+                if confirmed
+                else None
+            )
+            assert queue.retained_job_records("s", "one") == expected
+            previous = claim
+        assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
+        assert queue.retained_job_records("s", "one") == expected
 
 
 REQUEST_FINGERPRINT = hashlib.sha256(b"request-body").hexdigest()
