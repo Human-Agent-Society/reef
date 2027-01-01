@@ -3,8 +3,9 @@
 Generic — task authors never edit this file. It loads the scoring from the
 files next to it:
 
-- ``score.py``     — ``grade(path) -> {"reward": float, "reason": str}``,
-  run on every submission (the session score the agent sees);
+- ``score.py``     — ``grade(path) -> {"reward": float, "reason": str}``
+  (with optional ``"valid": bool``), run on every submission (the session
+  score the agent sees);
 - ``final.py``     — optional, same signature, run once on the best
   submission when the verifier asks for the final result. This is where
   hidden tests live: the file ships only in the judge image, and querying
@@ -17,7 +18,7 @@ files next to it:
 Endpoints (body in, JSON out):
 
 - ``POST /submit``  — body = the raw solution file. Scores it, appends to
-  the submission log, returns ``{"n", "score", "reason", "best", "remaining"}``.
+  the submission log, returns ``{"n", "score", "reason", "valid", "best", "remaining"}``.
   Over budget or too soon → 429.
 - ``GET /status``   — ``{"used", "remaining", "best"}``.
 - ``GET /final``    — ``{"reward", "reason", "best_n", "submissions"}``: the
@@ -35,6 +36,7 @@ default ``/judge/data``).
 
 import importlib.util
 import json
+import math
 import os
 import threading
 import time
@@ -116,8 +118,12 @@ class Judge:
                 with self.score_slots:
                     result = self.score(payload)
             score, reason = float(result["reward"]), result.get("reason", "")
+            raw_valid = result.get("valid")
+            valid = (
+                math.isfinite(score) and score > 0 if raw_valid is None else raw_valid is True and math.isfinite(score)
+            )
         except Exception as e:  # a broken submission scores 0, loudly
-            score, reason = 0.0, f"scoring failed: {e!r}"
+            score, reason, valid = 0.0, f"scoring failed: {e!r}", False
 
         with self.condition:
             entry["score"] = score
@@ -129,6 +135,7 @@ class Judge:
                 "n": n,
                 "score": score,
                 "reason": reason,
+                "valid": valid,
                 "best": best,
                 "remaining": remaining,
             }
