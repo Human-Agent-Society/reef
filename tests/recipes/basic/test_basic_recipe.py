@@ -14,13 +14,20 @@ from tests.support.round_scripts import ServedReef, accept_reports, current_resu
 RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "basic" / "recipe"
 
 
-@pytest.mark.unit
-def test_the_recipe_runs_on_a_deployment_without_components(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_independent_reopens_of_the_same_recipe_preserve_each_run_configuration(tmp_path: Path) -> None:
     data = pack_recipe_directory(RECIPE)
     sources = DirectorySources(tmp_path)
     sources.put(source_digest(data), data)
     directory = read_recipe_directory(source_digest(data), {"reports": 3}, sources, {})
     assert directory.manifest.target == "none" and directory.manifest.config == {"reports": 3}
+
+    reopened = DirectorySources(tmp_path)
+    for reports in (1, 7, 3):
+        current = read_recipe_directory(source_digest(data), {"reports": reports}, reopened, {})
+        assert current.manifest.target == "none"
+        assert current.manifest.config == {"reports": reports}
+        assert directory.manifest.config == {"reports": 3}
 
 
 @pytest.mark.integration

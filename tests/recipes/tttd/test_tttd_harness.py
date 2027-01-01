@@ -33,15 +33,32 @@ from recipes.tttd.examples.tttd.harness.search import (
 EXAMPLE = REPO_ROOT / "recipes" / "tttd" / "examples" / "tttd"
 
 
-@pytest.mark.unit
-def test_the_run_config_reads_the_grid_and_the_steps_of_both_stacks():
+@pytest.mark.integration
+def test_loading_both_backends_in_either_order_preserves_grid_and_generation_settings():
     slime, tinker = RunConfig.load(EXAMPLE / "serve.yaml"), RunConfig.load(EXAMPLE / "serve-tinker.yaml")
     assert (slime.groups_per_step, slime.rollouts_per_group, slime.steps) == (8, 64, 1)
     assert (tinker.groups_per_step, tinker.rollouts_per_group, tinker.steps) == (2, 3, 1)
     assert slime.max_new_tokens == tinker.max_new_tokens == 26000 and slime.enable_thinking
 
+    for name, original in (("serve-tinker.yaml", tinker), ("serve.yaml", slime)):
+        reread = RunConfig.load(EXAMPLE / name)
+        assert (
+            reread.groups_per_step,
+            reread.rollouts_per_group,
+            reread.steps,
+            reread.max_new_tokens,
+            reread.enable_thinking,
+        ) == (
+            original.groups_per_step,
+            original.rollouts_per_group,
+            original.steps,
+            original.max_new_tokens,
+            original.enable_thinking,
+        )
+        assert reread.groups_per_step * reread.rollouts_per_group * reread.steps == (6 if "tinker" in name else 512)
 
-@pytest.mark.unit
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("stack", "stack_values", "recipe_values", "error"),
     [
@@ -72,7 +89,7 @@ def test_the_run_config_reads_the_grid_and_the_steps_of_both_stacks():
         ),
     ],
 )
-def test_the_run_config_refuses_files_that_disagree_or_that_the_recipe_refuses(
+def test_a_refused_stack_and_recipe_load_after_repair_without_changing_their_paths(
     tmp_path, stack, stack_values, recipe_values, error
 ):
     settings = yaml.safe_load((EXAMPLE / f"{stack}.yaml").read_text())
@@ -83,6 +100,16 @@ def test_the_run_config_refuses_files_that_disagree_or_that_the_recipe_refuses(
     (tmp_path / config_name).write_text(json.dumps({**recipe, **recipe_values}))
     with pytest.raises(ValueError, match=re.escape(error)):
         RunConfig.load(tmp_path / f"{stack}.yaml")
+
+    (tmp_path / config_name).write_text(json.dumps(recipe))
+    (tmp_path / f"{stack}.yaml").write_text((EXAMPLE / f"{stack}.yaml").read_text())
+    recovered = RunConfig.load(tmp_path / f"{stack}.yaml")
+    original = RunConfig.load(EXAMPLE / f"{stack}.yaml")
+    assert (recovered.steps, recovered.rollouts_per_group, recovered.groups_per_step) == (
+        original.steps,
+        original.rollouts_per_group,
+        original.groups_per_step,
+    )
 
 
 @pytest.mark.property

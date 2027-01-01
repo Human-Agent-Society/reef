@@ -289,9 +289,11 @@ def test_an_ended_recipe_run_ends_the_wait(monkeypatch) -> None:
             waited.wait(1)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("batch", [None, "16"])
-def test_the_config_of_the_run_takes_the_batch_of_the_shell(tmp_path, monkeypatch, capsys, batch) -> None:
+def test_rewriting_a_run_switches_the_entire_batch_and_leaves_the_source_unchanged(
+    tmp_path, monkeypatch, capsys, batch
+) -> None:
     monkeypatch.delenv("SAO_BATCH", raising=False)
     if batch is not None:
         monkeypatch.setenv("SAO_BATCH", batch)
@@ -304,6 +306,13 @@ def test_the_config_of_the_run_takes_the_batch_of_the_shell(tmp_path, monkeypatc
         expected["job_parameters"]["options"].update({"rollout-batch-size": "16", "global-batch-size": "16"})
     assert json.loads((tmp_path / "config.json").read_text()) == expected
     assert capsys.readouterr().out == f"{batch or 8}\n"
+
+    monkeypatch.delenv("SAO_BATCH", raising=False)
+    load("run_config").main(str(source), str(tmp_path / "config.json"))
+    restored = json.loads((tmp_path / "config.json").read_text())
+    assert restored == json.loads(source.read_text())
+    assert restored["job_samples"] == 8
+    assert capsys.readouterr().out.strip() == "8"
 
 
 # Fixes: fb4951bc9

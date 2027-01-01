@@ -10,8 +10,8 @@ from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-@pytest.mark.unit
-def test_each_python_block_of_write_an_algorithm_is_code_of_the_repository():
+@pytest.mark.integration
+def test_the_algorithm_guide_is_a_complete_importable_test_whose_examples_run(tmp_path):
     page = (REPO_ROOT / "docs" / "developer-guide" / "write-an-algorithm.rst").read_text(encoding="utf-8")
     modules = [
         stripped_lines(path.read_text(encoding="utf-8"))
@@ -22,3 +22,18 @@ def test_each_python_block_of_write_an_algorithm_is_code_of_the_repository():
     assert blocks
     for block in blocks:
         assert any(holds(lines, stripped_lines(block)) for lines in modules), block
+
+    import subprocess
+    import sys
+
+    module = tmp_path / "test_guide_example.py"
+    module.write_text("\n".join(blocks[:2]))
+    ran = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-n0", str(module)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert "1 passed" in ran.stdout

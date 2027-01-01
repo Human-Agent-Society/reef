@@ -738,14 +738,23 @@ def test_the_time_of_a_call_covers_each_part_of_it(monkeypatch: pytest.MonkeyPat
             model.ask("Be brief.", "Reflect.")
 
 
-@pytest.mark.unit
-def test_the_last_run_of_a_round_ends_before_reef_stops_the_script() -> None:
+@pytest.mark.integration
+def test_the_round_accepts_the_last_two_call_budget_and_refuses_the_next_second(
+    rounds: Callable[..., AceRounds],
+) -> None:
     script = (RECIPE / "src" / "run.py").read_text()
     seconds = dict(re.findall(r"^(ROUND_SECONDS|RUN_SECONDS) = (\d+)$", script, re.MULTILINE))
     limit = read_recipe_manifest(RECIPE).src.timeout_seconds
     assert 2 * int(seconds["ROUND_SECONDS"]) == limit
     # Five minutes remain to import the harness.
     assert int(seconds["ROUND_SECONDS"]) + int(seconds["RUN_SECONDS"]) == limit - 300
+
+    maximum = (limit // 2 - 300) // 2
+    for timeout in (maximum, maximum + 1):
+        ace = rounds(model_timeout_s=timeout)
+        ace.round()
+        assert (ace.output.returncode == 0) == (timeout == maximum)
+        assert (f"model_timeout_s is at most {maximum}" in ace.output.stderr) == (timeout > maximum)
 
 
 #: A module of this name on the path of the script makes its clock run 1000 seconds ahead at each look.

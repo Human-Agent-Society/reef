@@ -51,8 +51,8 @@ def environment(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name, value)
 
 
-@pytest.mark.unit
-def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
+@pytest.mark.property
+def test_guide_blocks_match_their_source_after_parsing_and_contain_nonempty_excerpts() -> None:
     """A Python block is a run of lines of a module, a YAML block a run of lines of a deployment file or manifest, and
     a Dockerfile block a run of lines of the recipe's Dockerfile."""
     modules = [
@@ -71,21 +71,25 @@ def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
             blocks = code_blocks(text, language)
             assert blocks or language == "dockerfile", f"{guide.name} shows no {language} block"
             for block in blocks:
+                assert stripped_lines(block), guide.name
+                assert code_blocks(
+                    ".. code:: " + language + "\n\n" + "".join("   " + line + "\n" for line in block.splitlines()),
+                    language,
+                ) == [block]
                 assert any(holds(lines, stripped_lines(block)) for lines in files), f"{guide.name}:\n{block}"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("example", [EXAMPLE, SLIME_EXAMPLE], ids=["tinker", "slime"])
-def test_the_example_keeps_recipe_directories_and_gives_the_rounds_its_address(environment, example) -> None:
+def test_each_rendered_backend_uses_its_recipe_store_and_the_cli_prints_the_same_settings(
+    environment, example, monkeypatch, tmp_path, capsys
+) -> None:
     settings = service_config_from_mapping(load_deployment(example))
     assert settings.recipe_sources is not None
     # A round's container reaches the Reef of this host under Docker's name for it.
     assert settings.recipe_api_url == "http://host.docker.internal:8900"
     assert settings.training_backend == example.parent.name
 
-
-@pytest.mark.unit
-def test_reef_serve_print_config_reads_the_example(monkeypatch, tmp_path, capsys, environment) -> None:
     def must_not_run(*args: object, **kwargs: object) -> None:
         pytest.fail("--print-config must not download models or start processes")
 
@@ -93,9 +97,9 @@ def test_reef_serve_print_config_reads_the_example(monkeypatch, tmp_path, capsys
     monkeypatch.setattr(orchestrator, "_Stack", must_not_run)
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as result:
-        cli_main(["serve", "-c", str(EXAMPLE), "--print-config"])
+        cli_main(["serve", "-c", str(example), "--print-config"])
     assert result.value.code == 0
     lines = capsys.readouterr().out.splitlines()
     # The deployment file holds no recipe: reef recipe run starts the recipe directory on the client's scenario.
     assert not any(line.startswith("  recipe.") for line in lines)
-    assert "  training.backend = tinker  (file)" in lines
+    assert f"  training.backend = {settings.training_backend}  (file)" in lines
