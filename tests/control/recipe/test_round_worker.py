@@ -9,10 +9,13 @@ import threading
 import tomllib
 from contextlib import closing
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.queue_transport import queue_server, remote
 from tests.support.recipe_sources import tar_gz
@@ -24,7 +27,7 @@ from reef.control.recipe.rounds.loop import TOKEN_GRACE_SECONDS
 from reef.control.recipe.rounds.worker import RoundTrialWorker, pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential, round_token_for
-from reef.core.recipe_rounds.round_task import RoundNetwork
+from reef.core.recipe_rounds.round_task import RoundNetwork, copy_path
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.work.inference import WITHDRAWAL, ServePayload
 from reef.core.work.queue import NewWork, WorkItem
@@ -409,3 +412,26 @@ def test_another_error_of_the_finish_is_not_a_refusal_of_the_output(tmp_path: Pa
     with pytest.raises(type(error), match=str(error)):
         rounds.finish_item(item, PRINTED.to_json())
     assert results == [PRINTED.to_json()]
+
+
+@pytest.mark.unit
+@given(target=st.sampled_from(["/work/notes/value", "missing", "value", "/other/path"]))
+@example(target="/work/notes/value")
+def test_carry_restores_links_without_following_them_on_the_host(target):
+    with TemporaryDirectory() as root:
+        source = Path(root) / "notes"
+        source.mkdir()
+        (source / "value").write_text("previous")
+        (source / "latest").symlink_to(target)
+        path = PurePosixPath("/work/notes")
+        data = pack_carry({path: source})
+        unpacked = unpack_carry(data, [path], Path(root) / "unpacked")
+        destination = Path(root) / "solution"
+        copy_path(unpacked[path], destination)
+        link = destination / "latest"
+        assert (destination / "value").read_text() == "previous"
+        if target == "/other/path":
+            assert not link.is_symlink()
+        else:
+            assert link.is_symlink()
+            assert str(link.readlink()) == ("missing" if target == "missing" else "value")
