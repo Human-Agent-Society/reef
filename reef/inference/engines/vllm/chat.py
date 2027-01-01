@@ -571,17 +571,15 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         )
 
     def reply_tokens(self, call: ChatCall, captured: CapturedGeneration) -> list[int]:
-        """Preserve parser markers. A matched stop token is visible only when the request includes stops."""
+        """Drop terminal EOS for parser input. Inclusion applies only to explicit, non-EOS stop tokens."""
         tokens = captured.output_ids
-        if (
-            call.tool_parser is None
-            or captured.finish_reason != "stop"
-            or not tokens
-            or call.sampling_params.get("include_stop_str_in_output")
-        ):
+        if call.tool_parser is None or captured.finish_reason != "stop" or not tokens:
             return tokens
         eos = getattr(self.decoding_tokenizer, "eos_token_id", None)
-        return tokens[:-1] if tokens[-1] in (eos, captured.public_meta.get("stop_reason")) else tokens
+        stopped = tokens[-1] == captured.public_meta.get("stop_reason")
+        if tokens[-1] == eos or (stopped and not call.sampling_params.get("include_stop_str_in_output")):
+            return tokens[:-1]
+        return tokens
 
     def decoded_reply(self, call: ChatCall, captured: CapturedGeneration) -> tuple[str, dict[str, Any]]:
         """vLLM returns the whole token that completed a stop string, including any characters after the match."""

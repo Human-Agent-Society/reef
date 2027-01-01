@@ -1973,3 +1973,40 @@ def test_stop_boundary_survives_a_batched_incomplete_utf8_character(prefix, char
     response = generate_response(token_ids=ids, stop_reason=stop)
     for message in asyncio.run(serve(response, run, events_for=grouped)):
         assert (message.get("content") or "") == prefix + (stop if include else "")
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=8)
+@given(st.booleans(), st.booleans(), st.booleans())
+@example(True, False, False)
+def test_stop_inclusion_never_exposes_eos_to_the_tool_parser(include, explicit, reported):
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+    eos = tokenizer.eos_token_id = tokenizer.encode("<|im_end|>")[0]
+    text = "<tool_call>{}</tool_call>"
+
+    class Parser:
+        def has_tool_call(self, value):
+            return value == text
+
+        def parse_non_stream(self, value):
+            return "", [ParsedToolCall(name="read", parameters="{}")]
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=tokenizer,
+            force_reasoning=False,
+            tool_call_parser="mistral",
+            client=FixedParserClient(Parser()),
+        )
+        tools = [{"type": "function", "function": {"name": "read", "parameters": {}}}]
+        options = {"stop_token_ids": [eos]} if explicit else {}
+        return await buffered_and_streamed_messages(
+            handler, tools=tools, include_stop_str_in_output=include, **options
+        )
+
+    response = generate_response(token_ids=[*tokenizer.encode(text), eos], stop_reason=eos if reported else None)
+    for message in asyncio.run(serve(response, run)):
+        assert not message.get("content")
+        assert [call["function"]["name"] for call in message["tool_calls"]] == ["read"]
