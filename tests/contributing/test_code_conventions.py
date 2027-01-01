@@ -355,12 +355,13 @@ ignore(Exception)
 def test_optional_assignment_cannot_restore_a_shadowed_outer_import(policy, binding, branch, error):
     alias = "from contextlib import suppress as ignore"
     declaration = {"local": "pass", "import": alias, "global": "global ignore", "nonlocal": "nonlocal ignore"}
+    body = indent(branch, " " * 8)
     source = f"""{alias}
 def outer():
     {alias}
     def run(enabled):
         {declaration[binding]}
-{indent(branch, ' ' * 8)}
+{body}
         ignore({error})
 """
     findings = policy.inspect_source(source, "reef/example.py")
