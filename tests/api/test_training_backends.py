@@ -148,11 +148,15 @@ def test_a_failed_runtime_build_closes_the_training_component(tmp_path, monkeypa
     assert Path(f"{marker}.closed").exists()
 
 
-def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
-    marker = tmp_path / "runtime"
+def link_worker_support(tmp_path: Path) -> None:
     # Supply the cookbook and test support; keep Reef resolved from the installed wheel.
     (tmp_path / "recipes").symlink_to(Path(__file__).resolve().parents[2] / "recipes", target_is_directory=True)
     (tmp_path / "tests").symlink_to(Path(__file__).resolve().parents[1], target_is_directory=True)
+
+
+def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
+    marker = tmp_path / "runtime"
+    link_worker_support(tmp_path)
     distribution = tmp_path / "reef_test_backend-0.0.0.dist-info"
     distribution.mkdir()
     (distribution / "METADATA").write_text("Name: reef-test-backend\nVersion: 0.0.0\n")
@@ -160,13 +164,12 @@ def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
     raw = deployment()
     raw["training"]["backend"] = "test-mlx"
     raw["training"]["options"]["marker"] = str(marker)
-    # reef serve binds a free port for port 0 before it starts any process, so no other process can take it.
-    raw["reef"] = {"port": 0, "ready-timeout": 10}
+    raw["reef"] = {"port": 0}
     config_path = tmp_path / "serve.yaml"
     config_path.write_text(yaml.safe_dump(raw))
     # A training request may name a Slime algorithm class: the service imports at most the modules of the algorithm's base
     # class and of Slime's objectives, which load no torch, and nothing else of the Slime backend.
-    script = """
+    guard = """
 import sys
 SLIME_OBJECTIVE_MODULES = {
     'reef.train.slime_backend.' + name
@@ -181,11 +184,9 @@ class NoGPU:
         ):
             raise RuntimeError('unexpected execution dependency: ' + fullname)
 sys.meta_path.insert(0, NoGPU())
-from reef.cli import main
-main(sys.argv[1:])
 """
-    # The launched HTTP interpreter uses the same dependency guard.
-    (tmp_path / "sitecustomize.py").write_text(script[: script.index("from reef.cli import main")])
+    (tmp_path / "sitecustomize.py").write_text(guard)
+    script = "from sitecustomize import NoGPU; from reef.cli import main; main()"
     env = {key: value for key, value in os.environ.items() if not key.startswith("REEF_")}
     env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), env.get("PYTHONPATH", "")))
     log_path = tmp_path / "serve.log"
@@ -198,7 +199,7 @@ main(sys.argv[1:])
             stderr=log,
         )
         try:
-            base_url = reef_server_url(process, log_path, timeout_seconds=20)
+            base_url = reef_server_url(process, log_path)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f"{base_url}/healthz", timeout=5) as response:
                 assert response.status == 200
@@ -218,9 +219,7 @@ main(sys.argv[1:])
 def test_the_inference_service_of_a_slime_deployment_loads_no_training_framework(tmp_path):
     # Slime states its facts from its options, so the inference service builds its engines' runtime from them and
     # never builds the Slime component: the process imports none of the training stack.
-    # Supply the cookbook and test support; keep Reef resolved from the installed wheel.
-    (tmp_path / "recipes").symlink_to(Path(__file__).resolve().parents[2] / "recipes", target_is_directory=True)
-    (tmp_path / "tests").symlink_to(Path(__file__).resolve().parents[1], target_is_directory=True)
+    link_worker_support(tmp_path)
     script = """
 import asyncio, sys
 from dataclasses import replace
@@ -232,7 +231,7 @@ class NoTrainingStack:
             raise RuntimeError('unexpected training dependency: ' + fullname)
 sys.meta_path.insert(0, NoTrainingStack())
 from reef.deploy.server.services import build_service_app
-from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
+from reef.deploy.orchestrator import resolve_deployment_config
 from reef.config.parsing import service_config_from_mapping
 directory = Path(sys.argv[1])
 raw = {
