@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
@@ -784,8 +785,6 @@ def test_receipts_follow_terminal_semantics_across_arbitrary_transport_boundarie
 @given(order=st.permutations((0, 1, 2)))
 @settings(deadline=None, max_examples=6)
 def test_each_repository_releases_only_its_own_root_in_any_destruction_order(order) -> None:
-    import gc
-
     with TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "root").mkdir()
@@ -793,11 +792,11 @@ def test_each_repository_releases_only_its_own_root_in_any_destruction_order(ord
         artifact = backend.register(Artifact.local(root / "root"), metadata={})
         repositories = {i: Repository(backend, artifact) for i in range(3)}
         paths = {i: repo.local_root for i, repo in repositories.items()}
-        assert len(set(paths.values())) == 3
-        assert all(path.is_dir() for path in paths.values())
+        assert len({path for path in paths.values() if path.is_dir()}) == 3
         for index in order:
             repositories.pop(index)
-            gc.collect()
+            if paths[index].exists():
+                gc.collect()
             assert {i for i, path in paths.items() if path.exists()} == set(repositories)
             assert (root / "root").is_dir()
 
