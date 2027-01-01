@@ -865,7 +865,8 @@ class S3Writer(ArchiveWriter):
             import boto3
         except ImportError as exc:
             raise ValueError("writing s3:// exports needs boto3: uv pip install 'reef-infra[s3]'") from exc
-        boto3.client("s3", endpoint_url=self.endpoint_url).upload_file(str(archive), parts.netloc, key)
+        # A fresh session avoids calling the shared default session concurrently across data worker slots.
+        boto3.Session().client("s3", endpoint_url=self.endpoint_url).upload_file(str(archive), parts.netloc, key)
 
 
 @dataclass(frozen=True)
