@@ -287,4 +287,17 @@ def test_retry_keeps_cancelled_template_positions_for_resume(size, width):
         pending_start=False,
         has_preparation=False,
     )
+    assert {(owner, key) for owner, key, _ in resume.marks} == {(owner, key) for owner, key, _ in plan.marks}
+    assert resume.marks
     assert all(value is False for _, _, value in resume.marks)
+    from reef.control.evaluations.settlement import PendingRollouts
+
+    resumed = [
+        replace(
+            item, metadata={**item.metadata, **{key: value for owner, key, value in resume.marks if owner == item.id}}
+        )
+        for item in rows
+    ]
+    pending = plan_settlement(req, None, None, resumed, templates)
+    assert isinstance(pending, PendingRollouts)
+    assert pending.missing == tuple(range(width, size * width))
