@@ -38,9 +38,11 @@ def tree_root(directory: Path, files: dict[str, str]) -> ScenarioRoot:
     return ScenarioRoot(Artifact.local(directory), ITEM)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("adapter", ["pi", "codex"])
-def test_the_facts_of_the_settings_answer_as_the_component_of_the_same_settings(tmp_path, adapter) -> None:
+def test_adapter_repair_restores_agreement_between_facts_and_materialized_starts(tmp_path, adapter) -> None:
+    with pytest.raises(ConfigError, match="no-such-adapter"):
+        HarnessFacts.from_settings(settings_of(tmp_path, "no-such-adapter"))
     settings = settings_of(tmp_path, adapter)
     facts = HarnessFacts.from_settings(settings)
     assert (facts.name, facts.artifact_format, facts.descriptor.name) == ("harness", None, adapter)
@@ -59,14 +61,12 @@ def test_the_facts_of_the_settings_answer_as_the_component_of_the_same_settings(
         assert all(mine == theirs for mine, theirs in answers)
         # The pi seed is a pi tree; a file outside every part of the layout is no tree of either adapter.
         assert [mine is None for mine, _ in answers] == [adapter == "pi", False]
+        if adapter == "pi":
+            start = Path(component.root_start(roots[0]))
+            assert HarnessTree.read(start) == PI_SEED
+            assert start.name == PI_SEED.checksum()
     finally:
         component.close()
-
-
-@pytest.mark.unit
-def test_settings_that_name_no_adapter_state_no_facts(tmp_path) -> None:
-    with pytest.raises(ConfigError, match="no-such-adapter"):
-        HarnessFacts.from_settings(settings_of(tmp_path, "no-such-adapter"))
 
 
 def test_the_facts_need_no_gpu_dependency(tmp_path) -> None:

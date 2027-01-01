@@ -25,14 +25,14 @@ from reef.storage.data.job_data import job_data_key
 from reef.storage.scenario.samples import consumed_sample_id
 from reef.train.service.job_queue import JobQueueComponent
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 
 # Fixes: f207af6ce
 @settings(deadline=None, max_examples=18)
 @given(st.integers(1, 8), st.integers(1, 4), st.booleans())
 @example(3, 2, True)
-def test_lost_submission_reply_reuses_the_accepted_job_without_rebuilding_its_rows(count, retries, changed):
+def test_lost_replies_freeze_the_accepted_payload_across_restarts(count, retries, changed):
     ids = tuple(f"r{i}" for i in range(count))
     request = TrainingRequest("fit", "session", "artifact", id="request", samples=ids)
     data = JobData("first", tuple(recorded_trajectory(name, {}, 1.0) for name in ids), request=request)
@@ -50,6 +50,8 @@ def test_lost_submission_reply_reuses_the_accepted_job_without_rebuilding_its_ro
             with pytest.raises(TimeoutError, match="reply lost"):
                 submit_data(loop, JobLoopState("base"), data, {"objective": "sft"})
             job_id = loop.job_id(request)
+            [original] = coordination.work_queue.items(JOBS_QUEUE)
+            assert original.payload["parameters"] == {"objective": "sft"}
         for attempt in range(retries):
             with closing(JobLoop(view, scenario="s")) as loop:
                 written = Mock(side_effect=AssertionError("duplicate read"))
@@ -59,7 +61,9 @@ def test_lost_submission_reply_reuses_the_accepted_job_without_rebuilding_its_ro
                 assert commit.consumed_ids == {request.id, *map(consumed_sample_id, ids)}
                 [running] = JobLoopState.from_dict(commit.result.state).jobs
                 assert running.start == "base" and running.cancelled is changed
-                assert [item.id for item in coordination.work_queue.items(JOBS_QUEUE)] == [job_id]
+                [item] = coordination.work_queue.items(JOBS_QUEUE)
+                assert item.id == job_id and item.payload == original.payload
+                written.assert_not_called()
         view.require_checked.assert_called_once()
 
 
@@ -67,12 +71,16 @@ def test_lost_submission_reply_reuses_the_accepted_job_without_rebuilding_its_ro
 @settings(max_examples=12, deadline=None)
 @given(st.integers(9999, 15000), st.integers(0, 9998))
 @example(10001, 0)
-def test_resolved_requests_keep_order_and_uniqueness_beyond_ten_thousand_ids(count, repeat):
+def test_large_request_wire_roundtrips_own_distinct_ordered_samples(count, repeat):
     samples = [f"sample-{index}" for index in range(count)]
     body = {"text": "train", "session": "s", "artifact_id": "a", "samples": samples}
     request = TrainingRequest.from_json(body, request_id="r")
     assert request.to_json()["samples"] == samples
     assert request.trained_count == count
+    wire = request.to_json()
+    assert TrainingRequest.from_json(wire, request_id="r") == request
+    wire["samples"].clear()
+    assert request.to_json()["samples"] == samples
     with pytest.raises(MessageError, match="distinct"):
         TrainingRequest.from_json({**body, "samples": [*samples, samples[repeat]]}, request_id="r")
 
@@ -81,7 +89,8 @@ def test_resolved_requests_keep_order_and_uniqueness_beyond_ten_thousand_ids(cou
 @settings(max_examples=15, deadline=None)
 @given(st.integers(2, 28), st.integers(1, 7))
 @example(17, 3)
-def test_request_checks_only_read_a_listing_and_bounded_writes_keep_the_content_key(count, width):
+@example(3, 3)
+def test_bounded_request_writes_reuse_only_the_listed_content_until_consumption(count, width):
     session, samples = open_sample_store(None, "s")
     with closing(session), pytest.MonkeyPatch.context() as patch:
         patch.setattr(request_job_data, "REQUEST_BATCH_SAMPLES", width)
@@ -94,6 +103,7 @@ def test_request_checks_only_read_a_listing_and_bounded_writes_keep_the_content_
         patch.setattr(type(trainer), "read", read)
         request = TrainingRequest("train", "session", "artifact", id="r", samples=names)
         job.check_request(request)
+        job.requests.refresh([request], None)
         read.assert_not_called()
         written = job.write(request)
         batches = [call.args[0] for call in read.call_args_list]
@@ -103,3 +113,19 @@ def test_request_checks_only_read_a_listing_and_bounded_writes_keep_the_content_
         assert [row.trajectory["session_id"] for row in rows] == list(written.sample_ids)
         assert written.directory.key == job_data_key(JobData("renamed", rows))
         assert written.directory.key != job_data_key(JobData("renamed", rows[:-1]))
+
+        read.reset_mock()
+        assert job.write(request) is written and written.sample_ids == names
+        read.assert_not_called()
+        samples.data.update(samples.owner, [names[0]], {"group_id": "g1"})
+        changed = job.write(request)
+        assert read.called and changed.directory.key != written.directory.key
+        assert changed.directory.read().samples[0].group_id == "g1"
+        assert written.directory.read().samples[0].group_id is None
+
+        # A refresh may omit a reserved request, then return a stale listing.
+        job.requests.refresh([], None)
+        job.consume(request.id)
+        assert job.written is None
+        job.requests.refresh([request], None)
+        assert job.next_request() is None
