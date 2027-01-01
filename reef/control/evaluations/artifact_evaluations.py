@@ -499,7 +499,7 @@ class ArtifactEvaluations:
         if settings.benchmark is not None:
             raise ValueError("an automatic evaluation runs the eval split, so it names no benchmark")
         self.admission.check_policy_inputs(settings)
-        if settings.expected_inputs_digest is not None:
+        if settings.expected_inputs_digest is not None or settings.expected_collection_revision is not None:
             self.admission.evaluated_tasks(
                 current.name, settings.task_names, settings, self.admission.eval_split(current)
             )

@@ -57,7 +57,9 @@ from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import files_digest
+from reef.storage.data.task_collections import TaskCollectionStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, KeyedEvaluationStore
 from reef.storage.scenario.record_items import evaluation_call_item
@@ -1239,6 +1241,174 @@ def test_with_prepared_templates_required_a_retry_that_waits_for_its_template_ho
                 {"task": "add", "scores": [1.0]},
                 {"task": "sort", "scores": [0.5]},
             ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_collection_revision_binds_full_expansion_before_sampling_and_replays_accepted_groups(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    queue = dispatcher.coordination.work_queue
+    start = "/reef/scenarios/s/evaluations"
+    collections = "/reef/namespaces/s/collections"
+    root = f"{collections}/suite"
+    child = f"{collections}/child"
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort", "sum")
+
+            async def put(path, body):
+                response = await client.put(path, headers=AUTH, json=body)
+                assert response.status == 200, await response.text()
+
+            async def read():
+                response = await client.get(root + "?revision=true", headers=AUTH)
+                assert response.status == 200, await response.text()
+                return await response.json()
+
+            async def patch(item_id, names):
+                body = {"ids": [item_id], "patch": {"benchmarks": names}}
+                response = await client.post("/reef/namespaces/s/data/metadata", headers=AUTH, json=body)
+                assert response.status == 200, await response.text()
+
+            await patch("add", ["full", "lite"])
+            await patch("sort", ["full"])
+            await put(child, {"benchmarks": ["full"]})
+            suite = {"benchmarks": ["lite", "empty"], "collections": ["child"]}
+            await put(root, suite)
+            original = await read()
+            revision = original.pop("collection_revision")
+            assert original == await (await client.get(root, headers=AUTH)).json()
+            assert original["task_count"] == 2
+            assert original["benchmark_task_counts"] == [
+                {"benchmark": name, "task_count": count} for name, count in (("lite", 1), ("empty", 0), ("full", 2))
+            ]
+            body = {
+                "start_id": "once",
+                "artifact_id": artifact_id,
+                "harness": {"name": "terminus-2"},
+                "collection": "suite",
+                "expected_collection_revision": revision,
+                "num_samples": 1,
+            }
+            for invalid in (None, 0, "", "ab", "A" * 64):
+                bad = {**body, "expected_collection_revision": invalid}
+                assert (await client.post(start, headers=AUTH, json=bad)).status == 400
+            assert (await client.post(start, headers=AUTH, json={**body, "collection": None})).status == 400
+
+            async def conflict():
+                response = await client.post(start, headers=AUTH, json=body)
+                assert response.status == 409, await response.text()
+                assert (await response.json())["error"]["code"] == "evaluation_collection_changed"
+                assert not queue.items(EVALUATIONS_QUEUE, scenario="s")
+
+            # Change only the order, the averaging policy, then a nested reference.
+            await put(root, {**suite, "benchmarks": ["empty", "lite"]})
+            await conflict()
+            await put(root, {**suite, "average": "benchmark"})
+            await conflict()
+            await put(root, suite)
+            await put(child, {"benchmarks": ["other"]})
+            await conflict()
+            await put(child, {"benchmarks": ["full"]})
+            # Addition, same-size swap, removal. Counts alone cannot detect the swap.
+            await patch("sum", ["full"])
+            await conflict()
+            await patch("sort", [])
+            assert (await read())["task_count"] == 2
+            await conflict()
+            await patch("sum", [])
+            await conflict()
+            await patch("sort", ["full"])
+            assert (await client.delete(root, headers=AUTH)).status == 200
+            await conflict()
+            await put(root, suite)
+            assert (await read())["collection_revision"] == revision
+
+            accepted = await client.post(start, headers=AUTH, json=body)
+            assert accepted.status == 202, await accepted.text()
+            first = await accepted.json()
+            [sampled] = first["request"]["task_names"]
+            assert sampled in ("add", "sort")
+            groups = first["request"]["collection"]["benchmarks"]
+            assert groups == [
+                {"benchmark": key, "task_names": [sampled]}
+                for key in (["lite", "full"] if sampled == "add" else ["full"])
+            ]
+            # A reply lost after acceptance may be replayed even if the nested collection no longer matches.
+            await put(child, {"benchmarks": ["changed"]})
+            changed = (await read())["collection_revision"]
+
+            def unexpected_read(*args):
+                pytest.fail("a keyed replay inspected the current collection")
+
+            monkeypatch.setattr(dispatcher.data.store.task_collections, "read_expanded", unexpected_read)
+            replay = await client.post(start, headers=AUTH, json=body)
+            assert replay.status == 202, await replay.text()
+            second = await replay.json()
+            assert second["evaluation_id"] == first["evaluation_id"]
+            assert second["request"] == first["request"]
+            different = {**body, "expected_collection_revision": changed}
+            assert (await client.post(start, headers=AUTH, json=different)).status == 409
+            assert len(queue.items(EVALUATIONS_QUEUE, scenario="s")) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_collection_revision_rejects_absent_holds_before_sampling_but_keeps_intentional_subsets(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    queue = dispatcher.coordination.work_queue
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            store = dispatcher.data.store
+            store.update("s", ["add"], {"benchmarks": ["a"]})
+            directory = write_harbor_task(task_for("sort", "record-2", 9000), tmp_path / "other")
+            store.create("s", [NewItem("sort", directory, {"kind": "task", "benchmarks": ["b"]})])
+            collection = "/reef/namespaces/s/collections/coding"
+            start = "/reef/scenarios/s/evaluations"
+
+            async def prepare(*benchmarks):
+                saved = await client.put(collection, headers=AUTH, json={"benchmarks": list(benchmarks)})
+                assert saved.status == 200, await saved.text()
+                response = await client.get(collection + "?revision=true", headers=AUTH)
+                return (await response.json())["collection_revision"]
+
+            before = await prepare("a")
+            after = await prepare("a", "b")
+            body = {
+                "artifact_id": artifact_id,
+                "collection": "coding",
+                "harness": {"name": "terminus-2"},
+                "num_samples": 1,
+            }
+            for revision, code in (
+                (before, "evaluation_collection_changed"),
+                (after, "evaluation_collection_not_held"),
+            ):
+                bound = {**body, "expected_collection_revision": revision}
+                response = await client.post(start, headers=AUTH, json=bound)
+                assert response.status == 409, await response.text()
+                assert (await response.json())["error"]["code"] == code
+                assert not queue.items(EVALUATIONS_QUEUE, scenario="s")
+            # A store plugin without snapshot support still handles requests without a revision.
+            monkeypatch.setattr(type(store.task_collections), "read_expanded", TaskCollectionStore.read_expanded)
+            unsupported = await client.get(collection + "?revision=true", headers=AUTH)
+            assert unsupported.status == 501, await unsupported.text()
+            assert (await unsupported.json())["error"]["code"] == "not_implemented"
+            bound = {**body, "expected_collection_revision": after}
+            unsupported = await client.post(start, headers=AUTH, json=bound)
+            assert unsupported.status == 501, await unsupported.text()
+            subset = await client.post(start, headers=AUTH, json=body)
+            assert subset.status == 202, await subset.text()
+            assert (await subset.json())["request"]["task_names"] == ["add"]
 
     asyncio.run(run())
 

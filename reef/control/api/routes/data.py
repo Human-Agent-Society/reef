@@ -524,8 +524,10 @@ def register_collection_routes(app: web.Application, data: DataAccess) -> None:
         if request.method == "PUT":
             body = await read_object(request)
             return web.json_response(await asyncio.to_thread(save_collection, data, owner, name, body))
-        handler = read_collection if request.method == "GET" else delete_collection
-        return web.json_response(await asyncio.to_thread(handler, data, owner, name))
+        if request.method == "GET":
+            revision = request.query.get("revision") == "true"
+            return web.json_response(await asyncio.to_thread(read_collection, data, owner, name, revision=revision))
+        return web.json_response(await asyncio.to_thread(delete_collection, data, owner, name))
 
     async def collection_scenarios(request: web.Request) -> web.Response:
         body = await read_object(request)

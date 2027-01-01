@@ -1254,7 +1254,8 @@ Read a collection
 
 Reads one collection with its task counts.
 
-**Request:** no body.
+**Request:** no body. Add ``?revision=true`` to read the counts and revision in one snapshot. This option reads
+every member ID of each expanded benchmark. Omit it for counts alone.
 
 **Response:** 200 with the fields of `Create or replace a collection`_ and:
 
@@ -1266,12 +1267,20 @@ Reads one collection with its task counts.
    ``benchmark_task_counts`` : list
        ``{benchmark, task_count}`` for each benchmark, with those of nested collections.
 
+   ``collection_revision`` : string
+       With ``revision=true``, an opaque value for the owner, collection name, averaging policy and expanded
+       benchmarks. It covers benchmark order, empty benchmarks and ordered task IDs within each benchmark.
+       Supply it as ``expected_collection_revision`` when starting an evaluation. The revision grants no access.
+
 **Errors:**
 
 .. container:: errors
 
    404
        An unknown collection.
+
+   501
+       ``not_implemented`` if a store plugin cannot read the expansion in one snapshot.
 
 **Example:**
 

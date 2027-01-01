@@ -15,6 +15,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from reef.control.collection_reads import collection_revision, collection_tasks
 from reef.control.data_access import DataAccess
 from reef.control.operations.data import Use, check_uses, sync_touched
 from reef.core.work.data import check_owner
@@ -75,24 +76,31 @@ def list_collections(data: DataAccess, owner: str, *, counts: bool = False) -> d
     return {"owner": owner, "collections": records}
 
 
-def read_collection(data: DataAccess, owner: str, name: str) -> dict[str, Any]:
+def read_collection(data: DataAccess, owner: str, name: str, *, revision: bool = False) -> dict[str, Any]:
     """The collection ``name`` of ``owner`` with its task counts; ``CollectionNotFoundError`` for an unknown name.
 
     ``benchmark_task_counts`` gives ``{benchmark, task_count}`` for each benchmark of the collection and of the
     collections under it. ``task_count`` counts each task once.
     """
     store = data.require_store()
-    stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
-    if name not in stored:
-        raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
-    benchmarks = collection_benchmarks(stored, name)
-    benchmark_counts, total = store.collection_counts(owner, benchmarks)
+    result: dict[str, Any] = {"owner": owner}
+    if revision:
+        collection, tasks = collection_tasks(store, owner, name, require_snapshot=True)
+        benchmark_counts = {key: len(ids) for key, ids in tasks.items()}
+        total = len({item_id for ids in tasks.values() for item_id in ids})
+        result["collection_revision"] = collection_revision(owner, collection, tasks)
+    else:
+        stored = {entry.name: entry for entry in store.task_collections.read_all(owner)}
+        if name not in stored:
+            raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
+        collection = stored[name]
+        benchmarks = collection_benchmarks(stored, name)
+        counts, total = store.collection_counts(owner, benchmarks)
+        benchmark_counts = {key: counts[key] for key in benchmarks}
     return {
-        "owner": owner,
-        **stored[name].to_json(),
-        "benchmark_task_counts": [
-            {"benchmark": benchmark, "task_count": benchmark_counts[benchmark]} for benchmark in benchmarks
-        ],
+        **result,
+        **collection.to_json(),
+        "benchmark_task_counts": [{"benchmark": key, "task_count": count} for key, count in benchmark_counts.items()],
         "task_count": total,
     }
 

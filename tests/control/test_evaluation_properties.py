@@ -8,6 +8,7 @@ import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 
+from reef.control.collection_reads import collection_revision
 from reef.control.evaluation_trajectories import iter_attempt_trajectories
 from reef.control.evaluations.activations import EvaluationActivations
 from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError, inputs_digest
@@ -26,6 +27,7 @@ from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout, rollout_item_id
 from reef.core.work.queue import WorkItem
+from reef.storage.data.task_collections import TaskCollection
 
 EVALUATION = "scenario:evaluation"
 
@@ -281,6 +283,18 @@ def test_the_exported_score_belongs_only_to_the_final_agent_attempt(attempts, sc
 
 
 @pytest.mark.unit
+@given(st.lists(st.text(min_size=1, max_size=8), min_size=2, max_size=6, unique=True))
+def test_collection_revision_scopes_ordered_membership_to_one_owner_and_collection(names):
+    group = TaskCollection("suite", ("benchmark",))
+    tasks = {"benchmark": tuple(names)}
+    expected = collection_revision("team", group, tasks)
+    assert collection_revision("other", group, tasks) != expected
+    assert collection_revision("team", TaskCollection("other", ("benchmark",)), tasks) != expected
+    assert collection_revision("team", group, {"benchmark": tuple(reversed(names))}) != expected
+    assert collection_revision("team", group, {**tasks, "empty": ()}) != expected
+
+
+@pytest.mark.unit
 @given(
     st.dictionaries(
         st.text(min_size=1, max_size=12), st.binary(min_size=1, max_size=16).map(bytes.hex), min_size=2, max_size=8
@@ -301,6 +315,7 @@ def test_the_precondition_covers_every_collection_member_before_sampling(tasks):
         benchmark=None,
         collection="c",
         expected_inputs_digest=expected,
+        expected_collection_revision=None,
         sampled_task_names=lambda eligible, _: eligible[:1],
     )
     selected, _ = EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, tasks)

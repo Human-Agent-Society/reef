@@ -91,6 +91,15 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
        Run the eval tasks of a `collection <http-api-data-items.rst#collections>`__ of the owner. A task in two of its
        benchmarks runs once. Not with ``task_names``.
 
+   ``expected_collection_revision`` : string
+       Pass the ``collection_revision`` from ``GET /reef/namespaces/{owner}/collections/{name}?revision=true``
+       with ``collection``. At admission, Reef checks the complete expansion from the same snapshot it uses
+       for selection. The eval split must contain every member before sampling. Empty benchmarks count toward
+       the revision and have no score. Without this field, Reef can evaluate a held subset.
+
+       A matching ``start_id`` replay returns the accepted sample and groups even if the collection has since
+       changed. To bind file contents as well as membership, also supply ``expected_inputs_digest``.
+
    ``task_names`` : list : all
        Distinct eval tasks, or with ``benchmark``, tasks of that benchmark.
 
@@ -217,8 +226,12 @@ or ``nop``, it takes no ``log_probs`` either.
        with another body: use a new ID. ``evaluation_inputs_changed`` means that the eligible inputs differ from
        ``expected_inputs_digest``. This includes a task that left the eval split and an empty or missing
        collection or benchmark. Review the change before making a new request.
+       ``evaluation_collection_changed`` means the named collection disappeared or its revision changed.
+       Prepare the collection again. For ``evaluation_collection_not_held``, add the missing tasks to the eval
+       split and wait for synchronization.
    501
-       ``start_id`` on a store without keyed starts (`Read evaluation capabilities`_).
+       ``start_id`` on a store without keyed starts (`Read evaluation capabilities`_), or
+       ``not_implemented`` on a store without collection snapshots.
 
 **Example:**
 

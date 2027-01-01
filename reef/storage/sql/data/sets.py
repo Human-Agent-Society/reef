@@ -251,25 +251,31 @@ class ItemSets(ScenarioHolds):
         """The IDs of the task items of each benchmark of ``benchmarks`` that ``owner`` stores, in the order of
         their sequences (``DataStore.benchmark_item_ids``). Reads benchmarks in ``batches`` inside one snapshot."""
         check_owner(owner)
-        found: dict[str, list[str]] = {benchmark: [] for benchmark in benchmarks}
-        if not found:
+        if not benchmarks:
             return {}
-        items, members = self.database.items_table, self.database.item_sets_table
         with self.database.transaction(read_only=True) as connection:
-            for chunk in batches(list(found)):
-                statement = (
-                    select(members.c.name, items.c.item_id)
-                    .join(items, and_(items.c.owner == members.c.owner, items.c.sequence == members.c.sequence))
-                    .where(
-                        members.c.owner == owner,
-                        members.c.kind == "benchmark",
-                        members.c.name.in_(chunk),
-                        items.c.kind == "task",
-                    )
-                    .order_by(members.c.sequence)
+            return self.benchmark_members(connection, owner, benchmarks)
+
+    def benchmark_members(
+        self, connection: Connection, owner: str, benchmarks: Sequence[str]
+    ) -> dict[str, tuple[str, ...]]:
+        """The ordered task IDs of each benchmark in the caller's snapshot."""
+        found: dict[str, list[str]] = {benchmark: [] for benchmark in benchmarks}
+        items, members = self.database.items_table, self.database.item_sets_table
+        for chunk in batches(list(found)):
+            statement = (
+                select(members.c.name, items.c.item_id)
+                .join(items, and_(items.c.owner == members.c.owner, items.c.sequence == members.c.sequence))
+                .where(
+                    members.c.owner == owner,
+                    members.c.kind == "benchmark",
+                    members.c.name.in_(chunk),
+                    items.c.kind == "task",
                 )
-                for benchmark, item_id in connection.execute(statement):
-                    found[benchmark].append(item_id)
+                .order_by(members.c.sequence)
+            )
+            for benchmark, item_id in connection.execute(statement):
+                found[benchmark].append(item_id)
         return {benchmark: tuple(item_ids) for benchmark, item_ids in found.items()}
 
     def benchmark_counts(self, owner: str, benchmarks: Sequence[str]) -> dict[str, int]:
