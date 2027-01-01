@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -902,3 +904,11 @@ def test_a_loop_error_failure_is_observed_at_stage_loop() -> None:
         "main": ("loop", "LOOP_ERROR: RuntimeError: boom"),
         None: ("graph", "LOOP_ERROR: RuntimeError: boom"),
     }
+
+
+def test_native_loop_does_not_load_the_inference_http_stack() -> None:
+    code = (
+        "import sys; from reef.harness.runners.native import main; "
+        "assert not {'aiohttp', 'asyncio'}.intersection(sys.modules)"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)

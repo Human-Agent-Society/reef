@@ -67,7 +67,6 @@ from reef.harness.runners.native.serve_types import (
     EventSink,
     ServeError,
     ServeSession,
-    _last_text,
     _Pending,
     _without_v1,
     read_artifact_info,
@@ -272,6 +271,7 @@ class Server(ServeState, ArtifactUpdateListener):
             self.scenario,
             self.token,
             tags={"artifact_id": artifact_id} if artifact_id else {},
+            keeps_bodies=False,
         )
         try:
             self._proxy.start()
@@ -869,7 +869,7 @@ class Server(ServeState, ArtifactUpdateListener):
                         "exit": exit_code,
                         "session": conversation.id,
                         "turn": run.turn,
-                        "text": _last_text(run.messages),
+                        "text": run.answer,
                     }
                 except Exception as exc:
                     # The host changes under a graph pinned at turn start (a mount that dropped an agent the graph
@@ -949,6 +949,7 @@ class Server(ServeState, ArtifactUpdateListener):
             run.host = self.host
             run.turn += 1
             run.prompt = prompt
+            run.answer = ""
             run.workdir = workdir
             run.messages.append({"role": "user", "content": prompt})
             run.step, run.tool_calls, run.tool_errors, run.step_open, run.last = 0, 0, 0, False, {}

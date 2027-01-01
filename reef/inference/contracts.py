@@ -27,6 +27,7 @@ from reef.inference.types import (
     InferenceAdmissionHandle,
     InferenceArtifact,
     InferenceStream,
+    RuntimeEndpoint,
 )
 from reef.protocol.base import JsonValue, ReefError
 
@@ -162,7 +163,7 @@ class InferenceHandler(Plugin, ABC):
 # -- Runtime contracts --------------------------------------------------------
 
 
-class InferenceRuntime(ABC):
+class InferenceRuntime(RuntimeEndpoint, ABC):
     """Own inference requests, serving weights and admission.
 
     An InferenceHandler executes individual requests. This runtime owns that
@@ -197,12 +198,7 @@ class InferenceRuntime(ABC):
     """
 
     def __init__(self, *, base_url: str, inference_timeout_s: float = 300.0) -> None:
-        if not base_url:
-            raise ValueError("base_url must be non-empty")
-        if not inference_timeout_s > 0:
-            raise ValueError("inference_timeout_s must be positive")
-        self._base_url = base_url.rstrip("/")
-        self.inference_timeout_s = inference_timeout_s
+        super().__init__(base_url=base_url, inference_timeout_s=inference_timeout_s)
         self._inference_admission = InferenceAdmissionController()
 
     # -- Requests
@@ -218,17 +214,6 @@ class InferenceRuntime(ABC):
         more than one, the runtime gets concurrent calls for different scenarios, and for the artifacts of one
         scenario, so it must lock what they share, such as an engine that scenarios share."""
         return 1
-
-    @property
-    def base_url(self) -> str:
-        """The endpoint URL that the constructor got, without a trailing slash. A runtime whose engines move
-        overrides it."""
-        return self._base_url
-
-    @property
-    def model_path(self) -> str:
-        """The served model name, or empty when requests must select a model."""
-        return ""
 
     @property
     @abstractmethod
@@ -433,38 +418,6 @@ class InferenceRuntime(ABC):
         which is the default.
         """
         return "model"
-
-    @property
-    def api(self) -> str:
-        """The primary API dialect in which Reef calls the model itself: ``openai`` (Chat Completions),
-        ``responses`` or ``anthropic``. The default is ``openai``: an engine serves Chat Completions."""
-        return "openai"
-
-    @property
-    def apis(self) -> tuple[str, ...]:
-        """The API dialects that this runtime serves, in preference order, starting with ``api``.
-
-        Values: a non-empty tuple of distinct dialect names from :data:`PROVIDER_APIS` whose first entry equals
-        ``api``. The default is ``(self.api,)``. A runtime behind a multi-protocol endpoint overrides ``apis`` to
-        list every dialect it accepts, so each harness adapter selects the first dialect it supports.
-        """
-        return (self.api,)
-
-    @property
-    def client_apis(self) -> tuple[str, ...]:
-        """The API dialects in which a client can call this runtime through Reef, in preference order.
-
-        Values: a non-empty tuple of distinct names from :data:`PROVIDER_APIS`. The default is ``apis``. A runtime
-        whose handlers all declare ``native_apis`` (``InferenceHandler``) gives ``converted_apis`` of them: Reef's
-        model endpoints convert a call for them. A caller of ``base_url`` itself reads ``apis``.
-        """
-        return self.apis
-
-    @property
-    def provider_key(self) -> str | None:
-        """The key with which the runtime calls a provider; the default is None, for a runtime that calls no
-        provider."""
-        return None
 
     @property
     def serves_any_artifact(self) -> bool:

@@ -204,6 +204,7 @@ class TaggedStore(CaptureStore):
         """The captures since the last drain, with their tags; what one publish carries."""
         with self.guard:
             turns, self.tagged = self.tagged, []
+            super().clear()
             return turns
 
     def clear(self) -> int:

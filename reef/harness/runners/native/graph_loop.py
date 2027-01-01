@@ -17,7 +17,6 @@ from reef.harness.runners.native.graph import (
     TRANSITIONS_PER_STEP,
     Graph,
     Run,
-    _last_assistant_text,
     _Stop,
 )
 from reef.harness.tree.checks import NAME, NATIVE_END_REASONS
@@ -144,7 +143,7 @@ class LoopContext:
         self._run.tools_stage(self._budget, {"kind": "tools", "allow": None if allow is None else list(allow)})
 
     def text(self) -> str:
-        return _last_assistant_text(self._run.messages)
+        return self._run.answer
 
     def say(self, text: str) -> None:
         """A user message from the loop; a transition, so the cap bounds a loop that only talks."""
@@ -157,7 +156,7 @@ class LoopContext:
         run = self._run
         if name not in run.agents:
             raise ValueError(f"agent {name!r} is not in the tree")
-        prompt = text if text is not None else (_last_assistant_text(run.messages) or run.prompt)
+        prompt = text if text is not None else (run.answer or run.prompt)
         try:
             outcome, result, _ = run.run_agent(name, prompt)
         except _Stop as stop:

@@ -726,6 +726,7 @@ def test_the_capture_proxy_tags_calls_live_and_drains_each_capture_with_its_tags
         proxy.tags.pop("trial")
         first = [(capture["receipt"], capture["tags"]) for capture in proxy.drain()]
         assert proxy.drain() == []
+        assert proxy.store.snapshot() == []
         call()
         second = [(capture["receipt"], capture["tags"]) for capture in proxy.drain()]
     finally:
@@ -1543,3 +1544,33 @@ def test_serve_session_and_outputs_replace_lone_surrogates(
         args = argparse.Namespace(tree=tmp_path, socket=None, prompt="hi", session=None, workdir=".", quiet=quiet)
         assert serve.turn_command(args) == 0
         assert capsys.readouterr().out == expected
+
+
+@given(st.lists(st.integers(min_value=0, max_value=5), min_size=1, max_size=8))
+def test_draining_each_batch_releases_its_capture_entries(counts: list[int]) -> None:
+    from reef_client.serve import CapturedTurn
+
+    from reef.harness.capture import TaggedStore
+
+    store = TaggedStore({})
+    for batch, count in enumerate(counts):
+        for i in range(count):
+            store.add(CapturedTurn("", "/v1/chat/completions", 200, {}, {}, f"{batch}-{i}", False, 0.0))
+        assert [row["receipt"] for row in store.drain()] == [f"{batch}-{i}" for i in range(count)]
+        assert store.snapshot() == []
+
+
+def test_a_tool_only_turn_never_returns_the_previous_answer(tmp_path: Path, reef: FakeReef) -> None:
+    graph = native_json(
+        "graphs", {"name": "main", "start": "think", "max_steps": 1, "stages": SEED_STAGES, "edges": SEED_EDGES}
+    )
+    reef.publish("r1", {**graph, **tool_files("look")})
+    reef.replies = [model_reply("one"), model_reply(tool_calls=[tool_call("look", {}, "c1")])]
+    with running(pulled_tree(tmp_path, reef, "r1")) as server:
+        first, _ = run_turn(server, "first")
+        second, events = run_turn(server, "second", session=first["session"])
+        assert typed(events, "turn/end")[0]["reason"]["kind"] == "max-steps"
+        assert second["text"] == ""
+        assert second["receipts"] == ["r-2"]
+        assert server._proxy.store.snapshot() == []
+        assert not server._proxy.store.keeps_bodies
