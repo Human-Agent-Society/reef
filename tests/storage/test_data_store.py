@@ -379,13 +379,62 @@ def test_each_owner_sees_only_its_own_items(store):
     assert store.read("acme", "t1") is not None
 
 
+@settings(max_examples=15, deadline=None)
+@given(st.none() | st.sampled_from(["a", "b"]), st.none() | st.sampled_from(["a", "b"]))
+@example("a", "b")
+@example(None, "b")
+@example("a", None)
+def test_record_creation_requires_one_artifact_identity(origin, content):
+    metadata = {"kind": "record", "origin": {**ORIGIN, "artifact_id": origin}}
+    item = NewItem("coding/id", {**record_content("id"), "artifact_id": content}, metadata)
+    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as store:
+        if origin == content:
+            assert store.create("acme", [item])[0].inserted
+        else:
+            with pytest.raises(ValueError, match="artifact_id"):
+                store.create("acme", [trajectory("first"), item])
+            assert store.count("acme", ItemFilter()) == 0
+
+
+@settings(max_examples=10, deadline=None)
+@given(pair=st.sampled_from([("a", None), (None, "a"), ("a", "b")]), retry_time=st.integers(1, 20))
+@example(pair=("a", None), retry_time=1)
+def test_upgraded_record_retries_return_only_matching_legacy_receipts(pair, retry_time):
+    origin, artifact = pair
+    content = {**record_content("id"), "artifact_id": artifact}
+    metadata = {"kind": "record", "origin": {**ORIGIN, "artifact_id": artifact}}
+    with TemporaryDirectory() as root, closing(LocalTaskFileStore()) as files:
+        with closing(SQLiteDataStore(Path(root), files)) as old:
+            (receipt,) = old.create("acme", [NewItem("coding/id", content, metadata)])
+            # Older releases allowed this mismatched origin. Only content contributes to the digest.
+            legacy = {**metadata, "origin": {**ORIGIN, "artifact_id": origin}}
+            saved = {**receipt.metadata, "origin": legacy["origin"]}
+            with old.transaction() as connection:
+                connection.execute(old.items_table.update().values(metadata_json=canonical_json(saved)))
+
+        with closing(SQLiteDataStore(Path(root), files)) as store:
+            before = store.read("acme", "coding/id")
+            retry = NewItem("coding/id", {**content, "created_at": float(retry_time)}, legacy)
+            (kept,) = store.create("acme", [retry])
+            assert not kept.inserted and kept == replace(receipt, metadata=saved)
+            assert store.read("acme", "coding/id").content == before.content == content
+            changed = {**legacy, "origin": {**ORIGIN, "artifact_id": "other"}}
+            with pytest.raises(ValueError, match="artifact_id"):
+                store.create("acme", [replace(retry, metadata=changed)])
+            with pytest.raises(ValueError, match="artifact_id"):
+                store.create("acme", [replace(retry, content={**content, "payload": {"answer": "different"}})])
+            with pytest.raises(ValueError, match="artifact_id"):
+                store.create("other", [retry])
+            assert store.count("other", ItemFilter()) == 0
+
+
 def test_metadata_says_what_an_item_is_and_which_scenarios_use_it(store):
     (record,) = store.create(
         "acme",
         [
             NewItem(
                 "coding/r1",
-                record_content("r1"),
+                {**record_content("r1"), "artifact_id": "a1"},
                 {"kind": "record", "origin": ORIGIN, "scenarios": {"coding": "train"}},
             )
         ],
@@ -453,7 +502,7 @@ def test_non_finite_content_or_metadata_is_refused(store, number):
 
 
 def test_a_captured_call_with_a_non_finite_number_is_kept(store):
-    content = record_content("r1")
+    content = {**record_content("r1"), "artifact_id": "a1"}
     content["payload"] = {**content["payload"], "logprob": float("-inf")}
     store.create("acme", [NewItem("coding/r1", content, {"kind": "record", "origin": ORIGIN})])
     assert store.read("acme", "coding/r1").content["payload"]["logprob"] == float("-inf")
@@ -2224,6 +2273,54 @@ def test_archiving_a_scenario_never_moves_an_owners_task_files(tmp_path):
         assert (store.task_path(item) / "instruction.md").read_text() == "Fix the bug.\n"
 
 
+def test_a_postgres_delete_between_insert_and_read_retries_only_the_missing_rows(
+    postgres_config, tmp_path, monkeypatch
+):
+    url, schema = postgres_config
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(PostgresDataStore(url, files, schema=schema)) as store,
+        closing(PostgresDataStore(url, files, schema=schema)) as deleter,
+    ):
+        store.create("acme", [trajectory("gone"), trajectory("kept")])
+        insert = store.write_new_items
+        attempts = []
+
+        def delete_conflict(connection, rows):
+            result = insert(connection, rows)
+            attempts.append([row["item_id"] for row in rows])
+            if len(attempts) == 1:
+                assert deleter.delete("acme", "gone")
+            return result
+
+        monkeypatch.setattr(store, "write_new_items", delete_conflict)
+        rows = store.create("acme", [trajectory(name) for name in ("gone", "kept", "new")])
+        assert [row.inserted for row in rows] == [True, False, True]
+        assert attempts == [["gone", "kept", "new"], ["gone"]]
+        assert store.count("acme", ItemFilter()) == 3
+
+
+@settings(max_examples=6, deadline=None)
+@given(st.integers(1, 4))
+@example(1)
+def test_repeated_creates_recover_when_a_conflicting_row_vanishes(times):
+    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as store, pytest.MonkeyPatch.context() as patch:
+        # Simulate READ COMMITTED. A skipped ID can disappear before the next statement's snapshot.
+        insert = store.write_new_items
+
+        def skip_conflict(connection, rows):
+            nonlocal times
+            if times:
+                times -= 1
+                rows = [row for row in rows if row["item_id"] != "gone"]
+            return insert(connection, rows) if rows else {}
+
+        patch.setattr(store, "write_new_items", skip_conflict)
+        rows = store.create("acme", [trajectory("gone"), trajectory("new")])
+        assert len(rows) == 2 and all(row.inserted for row in rows)
+        assert store.count("acme", ItemFilter()) == 2
+
+
 def test_concurrent_creates_of_one_id_end_in_a_no_op_or_a_conflict(open_durable_store):
     stores = [open_durable_store() for _ in range(4)]
     try:
@@ -2351,7 +2448,7 @@ def test_the_store_keeps_one_job_data_directory_for_the_same_samples_until_no_jo
     other = store.job_directories.write(JobData("s:data:2", (sample, sample)))
     assert other.uri != first.uri
     # A directory that no job used since the time goes; a used one stays.
-    store.job_directories.uses.write_use(other.key, 1.0)
+    store.job_directories.uses.write_use(other.directory_key, 1.0)
     assert store.job_directories.delete_unused(100.0) == 1
     with pytest.raises(FileNotFoundError):
         store.job_directories.open(first.to_dict()).read()
@@ -2595,6 +2692,28 @@ def test_a_reader_repairs_the_totals_of_one_rollout(open_durable_store):
         }
         store.call_totals.write("acme", "coding", "e1", (2, 0), {})
         assert store.call_totals.read("acme", "coding", "e1", [(2, 0)]) == {}
+
+
+def test_sqlite_probes_sequences_sets_and_evaluations_before_statistics_exist():
+    with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
+        plans = []
+
+        @sqlalchemy.event.listens_for(store.engine, "before_cursor_execute")
+        def explain(connection, cursor, statement, parameters, context, executemany):
+            if statement.startswith("SELECT") and "data_item" in statement:
+                plan = cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+                plans.append(" ".join(row[-1] for row in plan))
+
+        store.query("acme", ItemFilter(kind="record", group=("evaluation_id", "e1"), origin="coding"), content=False)
+        store.query("acme", ItemFilter(kind="record", id_prefix="coding/"), content=False)
+        store.query("acme", ItemFilter(kind="trajectory", trajectory_set="examples"), content=False)
+        with store.transaction(read_only=True) as connection:
+            store.metadata_of(connection, "acme", list(range(64)))
+        evaluation, prefix, members, sequence = plans
+        assert "data_item_by_evaluation_sequence" in evaluation
+        assert "item_id>?" in prefix and "item_id<?" in prefix
+        assert "name=?" in members and "INTEGER PRIMARY KEY" in members
+        assert "INTEGER PRIMARY KEY" in sequence
 
 
 def test_a_prefix_read_reads_the_index_range_of_the_prefix(postgres_config, tmp_path):
@@ -4765,18 +4884,21 @@ def test_a_job_directory_whose_delete_fails_stays_and_does_not_stop_the_others(s
     delete_directory = store.job_directories.directories.delete_directory
 
     def fail_once_for_stuck(key):
-        if key.endswith(stuck.key):
+        if key.endswith(stuck.directory_key):
             raise PermissionError("cannot move the directory")
         delete_directory(key)
 
     monkeypatch.setattr(store.job_directories.directories, "delete_directory", fail_once_for_stuck)
     assert store.job_directories.delete_unused(100.0) == 1
     held = store.job_directories.directories.read_directory_uri
-    assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is not None and held(f"{JOB_DATA_PREFIX}/{other.key}") is None
+    assert (
+        held(f"{JOB_DATA_PREFIX}/{stuck.directory_key}") is not None
+        and held(f"{JOB_DATA_PREFIX}/{other.directory_key}") is None
+    )
     # The stuck directory keeps its record, so the next cleanup tries again.
     monkeypatch.setattr(store.job_directories.directories, "delete_directory", delete_directory)
     assert store.job_directories.delete_unused(100.0) == 1
-    assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is None
+    assert held(f"{JOB_DATA_PREFIX}/{stuck.directory_key}") is None
 
 
 def test_external_retention_keeps_references_out_of_training(store, monkeypatch):
@@ -6567,7 +6689,7 @@ def test_concurrent_registration_and_reuse_defeat_a_stale_job_expiry_scan(cutoff
 
             def refresh_after_scan(tick):
                 expired = scan(tick)
-                assert expired == (saved.key,)
+                assert expired == (saved.directory_key,)
                 opened.append(second.job_directories.open(saved.to_dict()))
                 return expired
 

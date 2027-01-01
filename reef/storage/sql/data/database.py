@@ -34,6 +34,7 @@ from reef.storage.data.segments import (
 )
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.trajectory_nodes import NodeContent, TrajectoryNodes, row_line
+from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import ScopedTable, batches
 
 #: The ``Connection.info`` flag marking a transaction that deleted or purged rows in ``data_item`` or
@@ -207,10 +208,15 @@ class SQLDataDatabase(ABC):
     @abstractmethod
     @contextmanager
     def transaction(
-        self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
+        self,
+        *,
+        read_only: bool = False,
+        single_read: bool = False,
+        segment_access: Literal["read", "reclaim"] | None = None,
     ) -> Iterator[Connection]:
         """One transaction: commit when the block ends, roll back when it raises.
 
+        A ``single_read`` block issues just one read statement, which needs no explicit transaction on PostgreSQL.
         A ``read_only`` transaction reads one snapshot in all its statements, so a concurrent ``delete`` cannot
         remove a row between two of them. A transaction with ``segment_access="read"`` reads segment files before it
         ends, and no ``reclaim`` transaction runs beside it. SQLite does not promise that for a ``read_only`` one,
@@ -375,6 +381,11 @@ class SQLDataDatabase(ABC):
             texts[sequence] = ItemText(lines.get(sequence, row["content_json"]), node)
         return texts
 
+    def owner_by_sequence(self, owner: str) -> ColumnElement[bool]:
+        """Filter the owner after a primary-key lookup. SQLite can otherwise scan one owner's whole history."""
+        column = self.items_table.c.owner
+        return (sqlite_filter(column) if self.sqlite else column) == owner
+
     def metadata_of(self, connection: Connection, owner: str, sequences: Sequence[int]) -> dict[int, dict[str, Any]]:
         """The metadata of the items of ``owner`` with ``sequences``, by sequence."""
         items = self.items_table
@@ -382,7 +393,7 @@ class SQLDataDatabase(ABC):
         for batch in batches(dict.fromkeys(sequences)):
             for sequence, text in connection.execute(
                 select(items.c.sequence, items.c.metadata_json).where(
-                    items.c.owner == owner, items.c.sequence.in_(batch)
+                    self.owner_by_sequence(owner), items.c.sequence.in_(batch)
                 )
             ):
                 metadata[int(sequence)] = json.loads(text)

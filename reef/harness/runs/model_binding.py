@@ -29,7 +29,7 @@ import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from http.client import IncompleteRead
+from http.client import HTTPException
 from typing import Any
 
 from reef_client.provider_protocol import fold_stream, provider_headers, stream_events, usage_of
@@ -37,9 +37,8 @@ from reef_client.provider_protocol import fold_stream, provider_headers, stream_
 from reef.core.model_metadata import ModelMetadata
 from reef.core.work.harness import token_limits
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.inference.contracts import InferenceRuntime
 from reef.inference.model_entry import ModelEntry
-from reef.inference.types import PROVIDER_APIS
+from reef.inference.types import PROVIDER_APIS, RuntimeEndpoint
 from reef.protocol.base import ReefError
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
@@ -210,7 +209,7 @@ class ModelBinding:
     @classmethod
     def from_runtime(
         cls,
-        runtime: InferenceRuntime,
+        runtime: RuntimeEndpoint,
         *,
         model: str | None = None,
         api: str | None = None,
@@ -283,7 +282,7 @@ class ModelBinding:
         if selected is None:
             try:
                 selected = provider_model_metadata(self.base_url, self.model, self.api_key)
-            except (IncompleteRead, OSError, ValueError):
+            except (HTTPException, OSError, ValueError):
                 logging.getLogger(__name__).warning(
                     "Could not read metadata for model %r; configure harness.model-metadata", self.model
                 )
@@ -436,7 +435,7 @@ class ModelBinding:
                 status=exc.code,
                 detail=detail,
             ) from exc
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (HTTPException, OSError, ValueError) as exc:
             raise ModelBindingError(f"model endpoint unreachable: {exc}") from exc
 
     # -- Run-side rendering ----------------------------------------------

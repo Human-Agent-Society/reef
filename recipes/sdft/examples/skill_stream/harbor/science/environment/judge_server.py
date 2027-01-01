@@ -111,6 +111,7 @@ class Judge:
         self.max_submissions = config.get("max_submissions")
         self.min_interval_sec = float(config.get("min_interval_sec", 0))
         self.t0 = time.monotonic()
+        self.last_scored_at: float | None = None
         self.log: list[dict] = []
         self.scored: dict[bytes, dict] = {}
         self.finalized: dict | None = None
@@ -129,8 +130,9 @@ class Judge:
                     "error": "submission limit reached",
                     "used": len(self.log),
                 }
-            if self.log and now - self.log[-1]["t"] < self.min_interval_sec:
-                wait = self.min_interval_sec - (now - self.log[-1]["t"])
+            # A rounded log timestamp can be in the future even when the interval is zero.
+            if self.last_scored_at is not None and now - self.last_scored_at < self.min_interval_sec:
+                wait = self.min_interval_sec - (now - self.last_scored_at)
                 return 429, {"error": "too soon", "retry_after_sec": round(wait, 1)}
 
             n = len(self.log)
@@ -145,6 +147,7 @@ class Judge:
                 # malformed submissions are handled inside score.py and returned as 0.0.
                 return 503, {"error": f"scoring failed: {e!r}"}
             entry = {"n": n, "t": round(now, 3), "score": score, "reason": reason}
+            self.last_scored_at = now
             self.log.append({**data, **entry})
             best = max(entry["score"] for entry in self.log)
             remaining = None if self.max_submissions is None else int(self.max_submissions) - len(self.log)

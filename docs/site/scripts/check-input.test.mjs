@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { linesOf, obsoleteGuide, repositoryPath } from "./check-input.mjs";
+import { linesOf, obsoleteGuide, repositoryPath, siteRoutes } from "./check-input.mjs";
 import { wordingFailures } from "./check-doc-contracts.mjs";
 
 // Fixes: 3900eba13, 9c4b87623
@@ -32,4 +32,16 @@ test("the obsolete SGLang install page is reported even with trailing slash, que
       }
     }
   }
+});
+
+test("site routes cover links in JSX, cards and news objects", () => {
+  for (const delimiter of ["=", ": ", " :\n "]) {
+    for (const quote of ["'", '"']) {
+      for (const suffix of ["", "#top", "?key=value"]) {
+        const source = "href" + delimiter + quote + "/docs/old/" + suffix + quote;
+        assert.deepEqual(siteRoutes(source), ["/docs/old/"]);
+      }
+    }
+  }
+  assert.deepEqual(siteRoutes('href: "/docs-other"'), []);
 });

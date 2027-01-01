@@ -77,7 +77,7 @@ class RerunSelection:
             elif key == RETRY_STOP_METADATA:
                 valid = value is False or (type(value) is int and value > 0)
             elif key == RETRY_STOP_REASON_METADATA:
-                valid = value is False or value == "decided_stop"
+                valid = value is False or value in ("decided_stop", "cancelled")
             else:
                 valid = False
             if not valid:
@@ -161,14 +161,14 @@ def plan_rerun(
             target_ids = dict.fromkeys(item.id for item in targets)
             marks.extend((item_id, DECIDED_STOP_BYPASS_METADATA, True) for item_id in target_ids)
     elif (
-        stop_reason in ("failure_stop", "decided_stop")
+        stop_reason in ("failure_stop", "decided_stop", "cancelled")
         and len(items) < total
         and not any(rollout_cancelled(item) for item in items)
     ):
         # The prefix reader checks the first item. Keep the stop on each retry in case retention removes it.
         for item_id in dict.fromkeys(item.id for item in (items[0], *again)):
             marks.append((item_id, RETRY_STOP_METADATA, total - len(items)))
-            if stop_reason == "decided_stop":
+            if stop_reason in ("decided_stop", "cancelled"):
                 marks.append((item_id, RETRY_STOP_REASON_METADATA, stop_reason))
     return RerunSelection(tuple(again), tuple(marks), bypass)
 

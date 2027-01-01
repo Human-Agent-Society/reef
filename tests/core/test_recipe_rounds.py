@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 
 import pytest
 from harbor.models.task.config import NetworkMode, VerifierEnvironmentMode
@@ -15,6 +17,8 @@ from harbor.models.trial.config import TaskConfig as TrialTaskConfig
 from harbor.models.trial.config import TrialConfig
 from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.core.recipe_rounds.manifest import RecipeBudget, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.report_schema import check_report_body, read_report_schema
@@ -197,6 +201,7 @@ def test_a_manifest_reads_every_section(tmp_path):
         (("actions: [train, evaluate]", "actions: [train, deploy]"), "unknown actions ['deploy']"),
         (("deadline: 2026-12-31T00:00:00Z", "deadline: 2026-12-31T00:00:00"), "time zone"),
         (("carry: [/workspace/notes]", "carry: [workspace/notes]"), "absolute container path"),
+        (("carry: [/workspace/notes]", "carry: [/work/notes/text, /work]"), "carry paths overlap"),
         (("  timeout_sec: 3600\n", ""), "src.timeout_sec is a number"),
         (("secrets: [E2B_API_KEY]", "secrets: [REEF_RECIPE_TESTS_TOKEN]"), "names that start with REEF_ are Reef's"),
     ],
@@ -481,3 +486,33 @@ def test_the_output_of_a_script_keeps_the_end_that_fits() -> None:
     assert ScriptOutput.from_document({"text": text, "truncated": False}) == output
     with pytest.raises(ValueError, match="at most"):
         ScriptOutput(text)
+
+
+@pytest.mark.unit
+@given(key=st.sampled_from(["agent", "parameters", "lr"]))
+@example(key="lr")
+def test_manifest_refuses_duplicate_nested_settings(key):
+    with TemporaryDirectory() as root:
+        manifest = MANIFEST.replace(
+            "config: {agent: {harness: opencode, model: glm5.3}}", f"config:\n  {key}: 1\n  {key}: 2"
+        )
+        with pytest.raises(RecipeManifestError, match=rf"config.{key} .*lines"):
+            read_recipe_manifest(recipe_directory(Path(root), manifest))
+
+
+@pytest.fixture(scope="module")
+def valid_manifest(tmp_path_factory):
+    return read_recipe_manifest(recipe_directory(tmp_path_factory.mktemp("carry")))
+
+
+@pytest.mark.unit
+@given(child=st.from_regex("[a-z]{1,10}", fullmatch=True), reverse=st.booleans())
+@example(child="a", reverse=True)
+def test_carry_roots_are_disjoint_in_either_order(valid_manifest, child, reverse):
+    root = PurePosixPath("/work")
+    paths = (root, root / child)
+    with pytest.raises(RecipeManifestError, match="overlap"):
+        replace(valid_manifest, carry=paths[::-1] if reverse else paths)
+
+    siblings = (root, PurePosixPath(f"/work{child}"))
+    assert replace(valid_manifest, carry=siblings).carry == siblings

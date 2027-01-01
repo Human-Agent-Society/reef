@@ -51,6 +51,13 @@ class SQLScenarioDatabase(Closeable):
         """Insert one or more rows, ignoring duplicate keys; report any insertion. Adapters must return an accurate
         result without assuming that every driver gives the INSERT rowcount."""
 
+    def evaluation_settings_in(self, connection: Connection) -> str | None:
+        """Read the configured automatic evaluation in the transaction publishing its artifact."""
+        table = self._settings.table
+        return connection.scalar(
+            select(table.c.value_json).where(self._settings.condition(), table.c.name == "artifact_evaluation")
+        )
+
     def read_settings(self) -> ScenarioSettings:
         """The scenario's settings; defaults when none are stored."""
         with self._transaction(write=False) as connection:

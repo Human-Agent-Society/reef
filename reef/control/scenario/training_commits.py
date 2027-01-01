@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import Any
 
 from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactPublicationError
@@ -76,9 +76,8 @@ class TrainingCommits:
             correlation_metrics = (
                 None if retrying else self.prepare_experiment(trainer, next_commit_number, component, result)
             )
-            with self.commits.publication_lock:
-                self.settle(component_trainer, result, correlation_metrics)
-                return result.state
+            self.settle(component_trainer, result, correlation_metrics)
+            return result.state
 
     def settle(
         self,
@@ -88,7 +87,7 @@ class TrainingCommits:
     ) -> None:
         """Settle the pending result of one of this scenario's component trainers.
 
-        TrainingCommits.commit holds the operation and publication locks. It supplies the
+        TrainingCommits.commit holds the operation lock. It supplies the
         component trainer selected from this scenario, that trainer's pending result and the
         tracker's fields for this attempt, or None when absent or retrying a recorded commit.
 
@@ -98,44 +97,46 @@ class TrainingCommits:
         On success the sequence advances to that number and the trainer adopts the committed state.
         """
         trainer, component = component_trainer.trainer, component_trainer.component
-        next_commit_number = self.commits.commit_number + 1
-        prepared = trainer.jobs.prepare_commit(result, correlation_metrics)
-        activated = False
-        if not prepared.isolated and not isinstance(result.publication, NoArtifactPublication):
-            # The scenario's activation decides whether the step's artifact serves. The training record keeps the
-            # result. The artifact has no ID yet, so the event names the commit. The commit of the job's submission
-            # named its training request.
-            job = committed_jobs(self.commits.store.history()).get(result.training_job_id or "")
-            activated = self.activates(
-                ArtifactMade(
-                    f"{self.commits.name}:commit:{next_commit_number}",
-                    MadeArtifact(component),
-                    None if job is None else job.request_id,
+        with self.commits.publication_lock:
+            next_commit_number = self.commits.commit_number + 1
+            prepared = trainer.jobs.prepare_commit(result, correlation_metrics)
+            activated = False
+            if not prepared.isolated and not isinstance(result.publication, NoArtifactPublication):
+                # The scenario's activation decides whether the step's artifact serves. The training record keeps the
+                # result. The artifact has no ID yet, so the event names the commit. The commit of the job's submission
+                # named its training request.
+                job = committed_jobs(self.commits.store.history()).get(result.training_job_id or "")
+                activated = self.activates(
+                    ArtifactMade(
+                        f"{self.commits.name}:commit:{next_commit_number}",
+                        MadeArtifact(component),
+                        None if job is None else job.request_id,
+                    )
                 )
-            )
-        recorded = self.recorded_retry(prepared, next_commit_number, activated=activated, component=component)
-        if recorded is not None:
-            self.finish_recorded_retry(recorded, prepared, trainer)
-            return
+            recorded = self.recorded_retry(prepared, next_commit_number, activated=activated, component=component)
+            if recorded is not None:
+                self.finish_recorded_retry(recorded, prepared, trainer)
+                return
 
         if self.commits.store.durable:
             self.synchronize_checkpoint(read_head=True)
         publication = result.publication
         if isinstance(publication, NoArtifactPublication):
-            record = self.append_training_record(
-                commit_number=next_commit_number,
-                snapshot=self.commits.repository.require_current_artifact(),
-                checkpoint=False,
-                prepared=prepared,
-                component=component,
-            )
-            self.finish_commit(
-                prepared,
-                record,
-                trainer,
-                expected=self.commits.repository.require_current_artifact(),
-                expected_checkpoint=self.commits.repository.require_checkpoint_artifact(),
-            )
+            with self.commits.publication_lock:
+                record = self.append_training_record(
+                    commit_number=next_commit_number,
+                    snapshot=self.commits.repository.require_current_artifact(),
+                    checkpoint=False,
+                    prepared=prepared,
+                    component=component,
+                )
+                self.finish_commit(
+                    prepared,
+                    record,
+                    trainer,
+                    expected=self.commits.repository.require_current_artifact(),
+                    expected_checkpoint=self.commits.repository.require_checkpoint_artifact(),
+                )
         else:
             self.commit_saved_artifact(publication, prepared, trainer, component, activated=activated)
 
@@ -195,42 +196,49 @@ class TrainingCommits:
             publication = SavedArtifactPublication(publication.artifact, component)
         publication = self.artifacts.with_training_starts(publication, prepared.train_from)
         local_artifact = self.artifacts.stage_publication(next_commit_number, publication, checkpoint)
-        try:
-            # The durable snapshot must exist before inference can take the committed selection.
-            published_ref = self.artifacts.published_attempt(publication, checkpoint) if durable else None
-            if published_ref is None:
-                published_ref = repository.publish(
-                    local_artifact,
-                    expected_parent=checkpoint,
-                    metadata=self.artifacts.snapshot_metadata(
+        # Durable publication uploads immutable bytes without advancing either head.
+        # In-memory stores advance on publish itself, so readers must wait there.
+        with nullcontext() if durable else self.commits.publication_lock:
+            record = None
+            try:
+                # The durable snapshot must exist before inference can take the committed selection.
+                published_ref = self.artifacts.published_attempt(publication, checkpoint) if durable else None
+                if published_ref is None:
+                    published_ref = repository.publish(
                         local_artifact,
-                        prepared,
-                        next_commit_number,
+                        expected_parent=checkpoint,
+                        metadata=self.artifacts.snapshot_metadata(
+                            local_artifact,
+                            prepared,
+                            next_commit_number,
+                            component=component,
+                            active_artifact=None if activated else head,
+                        ),
+                        advance_heads=not durable,
+                        activate=False,
+                    )
+                else:
+                    repository.discard(local_artifact)
+                with self.commits.publication_lock:
+                    record = self.append_training_record(
+                        commit_number=next_commit_number,
+                        snapshot=published_ref,
+                        checkpoint=True,
+                        prepared=prepared,
+                        activated=activated,
                         component=component,
-                        active_artifact=None if activated else head,
-                    ),
-                    advance_heads=not durable,
-                    activate=False,
-                )
-            else:
-                repository.discard(local_artifact)
-            record = self.append_training_record(
-                commit_number=next_commit_number,
-                snapshot=published_ref,
-                checkpoint=True,
-                prepared=prepared,
-                activated=activated,
-                component=component,
-                components=self.artifacts.recorded_components(local_artifact, published_ref.revision),
-            )
-        except Exception:
-            # A lost append acknowledgment can leave a committed local snapshot.
-            # Its bytes must survive so retry can settle that exact record.
-            if not any(row.snapshot == local_artifact.ref for row in self.commits.store.history()):
-                repository.discard(local_artifact)
-            raise
+                        components=self.artifacts.recorded_components(local_artifact, published_ref.revision),
+                    )
+                    self.finish_commit(prepared, record, trainer, expected=head, expected_checkpoint=checkpoint)
+            except Exception:
+                # A lost append acknowledgment can leave a committed local snapshot.
+                # Its bytes must survive so retry can settle that exact record.
+                if record is None and not any(
+                    row.snapshot == local_artifact.ref for row in self.commits.store.history()
+                ):
+                    repository.discard(local_artifact)
+                raise
 
-        self.finish_commit(prepared, record, trainer, expected=head, expected_checkpoint=checkpoint)
         content = publication.artifact.content
         if content is not None:
             # The snapshot keeps the files. Content that stays is removed with its job's item

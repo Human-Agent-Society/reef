@@ -40,7 +40,7 @@ from typing import Literal, cast
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
 from reef.control.evaluations.admission import EvaluationAdmission
-from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifacts
+from reef.control.evaluations.automatic import RELEASED_AUTOMATIC, AutomaticEvaluations, NewArtifacts
 from reef.control.evaluations.retries import RolloutAdmission, plan_rerun
 from reef.control.evaluations.scheduling import apply_admission
 from reef.control.scenario.scenario import Scenario
@@ -56,6 +56,7 @@ from reef.core.work.evaluation import DECIDED_STOP_BYPASS_METADATA, EVALUATIONS_
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
 from reef.execution.sandbox.task_environment import package_capabilities
+from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStartConflictError,
@@ -103,8 +104,9 @@ class ArtifactEvaluations:
         """Start ``results`` and the reader of ``new_artifacts``."""
         self.results.open()
         if self.new_artifacts is not None and self.reader is None:
+            self.new_artifacts.reopen()
             self.reader = threading.Thread(
-                target=self.automatic.read_new_artifacts,
+                target=self.automatic.recover_and_read,
                 args=(self.new_artifacts,),
                 name="reef-new-artifacts",
                 daemon=True,
@@ -114,8 +116,10 @@ class ArtifactEvaluations:
     def close(self) -> None:
         """Stop the reader and ``results``."""
         if self.new_artifacts is not None and self.reader is not None:
-            self.new_artifacts.queue.put(None)
-            self.reader.join(timeout=5)
+            self.new_artifacts.close()
+            # An in-flight admission still uses scenario storage and result processing. Do not close
+            # either dependency or lose the reader handle until that delivery has actually returned.
+            self.reader.join()
             self.reader = None
         self.results.close()
 
@@ -196,6 +200,10 @@ class ArtifactEvaluations:
                     raise ValueError("no evaluation matches this recipe call")
                 return previous[0]
             if previous is None:
+                if start_id.startswith(AUTOMATIC_START_PREFIX):
+                    raise ValueError(
+                        f"automatic evaluations reserve start IDs beginning with {AUTOMATIC_START_PREFIX!r}"
+                    )
                 if recipe_call is None and start_id.startswith(RECIPE_CALL_PREFIX):
                     # A client that took the start ID of a recipe's call would block the call. An evaluation that a
                     # client started so before this check still answers its repeat.
@@ -363,6 +371,17 @@ class ArtifactEvaluations:
                     raise EvaluationStateConflictError(lost_error)
                 template_work_items.append(template_work(rollout_of(source)))
 
+            # A replay of the automatic start must never reclaim a run taken over by an operator.
+            # Keep the release across restarts, before making any of the operator's work runnable.
+            if start_store is not None:
+                start_id = start_store.start_ids([evaluation_id]).get(evaluation_id, "")
+                if (
+                    start_id.startswith(AUTOMATIC_START_PREFIX)
+                    and self.access.registry.storage.journals_automatic_evaluations
+                ):
+                    current.store.states.open(RELEASED_AUTOMATIC).write_state_document(
+                        key=evaluation_id, document="true"
+                    )
             # Change the evaluation and its items.
             if request.max_concurrent_rollouts != stored.request.max_concurrent_rollouts:
                 # The settles that follow read the new limit from the store.

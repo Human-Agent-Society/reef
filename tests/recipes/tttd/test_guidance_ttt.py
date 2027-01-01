@@ -11,9 +11,13 @@ import urllib.error
 from collections.abc import Sequence
 from email.message import Message
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -211,7 +215,12 @@ def test_one_step_links_only_guidance_receipts_and_skips_executor_on_bad_format(
         max_workers=4,
     )
 
-    results = harness.run_step(0)
+    with (
+        patch.object(library, "_save", wraps=library._save) as save,
+        patch.object(library, "_load", wraps=library._load) as load,
+    ):
+        results = harness.run_step(0)
+    assert save.call_count == load.call_count == 1
 
     assert len(results) == 4
     assert len(reef.inferences) == 4
@@ -960,9 +969,9 @@ def test_executor_outage_does_not_become_a_zero_reward(tmp_path: Path) -> None:
     )
     with pytest.raises(ExecutorUnavailableError, match="HTTP 402"):
         harness.run_step(0)
-    # The first malformed guidance legitimately gets zero. The failed service
-    # call for the second receipt must not complete the training batch.
-    assert len(client.reports) == 1
+    # Keep the partial step for diagnosis without publishing any training reports.
+    assert library.snapshot()["groups"]["1:0"]["submitted"] == 1
+    assert not client.reports
 
 
 def test_openai_finish_reason_reports_normal_abnormal_and_stop_string_ends() -> None:
@@ -1240,3 +1249,83 @@ def test_harbor_agent_submits_solutions_larger_than_arg_limit(
     written = workspace / f"solution{seed_file.suffix}"
     assert written.read_bytes() == program.strip().encode("utf-8")
     assert (len(commands) > 1) is expect_chunked
+
+
+def test_failed_step_saves_work_so_far_and_releases_the_archive(tmp_path: Path) -> None:
+    path = tmp_path / "library.json"
+    library = prepare_library(seed_path=SEED, run_path=path, groups_per_step=1, rollouts_per_group=2)
+    with pytest.raises(RuntimeError, match="outage"), library.step():
+        parent = library.acquire_group("1:0", visible_timestep_exclusive=1, require_solution=True)
+        library.submit_child("1:0", _entry(parent.id, "one"))
+        with pytest.raises(RuntimeError, match="already running"), library.step():
+            pytest.fail("a nested step would lock twice")
+        raise RuntimeError("outage")
+    resumed = GuidanceLibrary(path)
+    assert resumed.snapshot()["groups"]["1:0"]["submitted"] == 1
+    resumed.submit_child("1:0", _entry(parent.id, "two"))
+    assert library.snapshot()["groups"]["1:0"]["submitted"] == 2
+
+
+@settings(max_examples=24, deadline=None)
+@given(st.lists(st.booleans(), min_size=2, max_size=8))
+def test_guidance_step_saves_every_rollout_in_a_single_write(valid: list[bool]) -> None:
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "library.json"
+        library = prepare_library(seed_path=SEED, run_path=path, groups_per_step=1, rollouts_per_group=len(valid))
+        with (
+            patch.object(library, "_save", wraps=library._save) as save,
+            patch.object(library, "_load", wraps=library._load) as load,
+            library.step(),
+        ):
+            parent = library.acquire_group("1:0", visible_timestep_exclusive=1, require_solution=True)
+            for index, accepted in enumerate(valid):
+                status = "valid" if accepted else "guidance_format_error"
+                library.submit_child("1:0", _entry(parent.id, str(index), status=status))
+            expected = library.snapshot()
+        assert save.call_count == load.call_count == 1
+        persisted = GuidanceLibrary(path).snapshot()
+        assert persisted["groups"]["1:0"]["submitted"] == len(valid)
+        assert persisted["groups"]["1:0"]["finalized"]
+        assert persisted["entries"] == expected["entries"]
+
+
+@settings(max_examples=8, deadline=None)
+@given(groups=st.integers(1, 2), rollouts=st.integers(2, 5))
+def test_no_guidance_reports_escape_a_failed_archive_save(groups: int, rollouts: int) -> None:
+    with TemporaryDirectory() as folder:
+        library = prepare_library(
+            seed_path=SEED, run_path=Path(folder) / "library.json", groups_per_step=groups, rollouts_per_group=rollouts
+        )
+        client = _ReefClient()
+        harness = ReefGuidanceTTTHarness(
+            client,
+            _ExecutionClient(),
+            library,
+            scenario="guidance-smoke",
+            model="test-guidance",
+            contract=_contract(),
+            scorer=_LengthScorer(),
+            groups_per_step=groups,
+            rollouts_per_group=rollouts,
+        )
+        before = library.snapshot()
+        with patch.object(library, "_save", side_effect=OSError("full")), pytest.raises(OSError, match="full"):
+            harness.run_step(0)
+        assert len(client.inferences) == groups * rollouts
+        assert client.reports == []
+        assert library.snapshot() == before
+
+
+def test_a_snapshot_keeps_its_original_rollout_counts_inside_a_step(tmp_path: Path) -> None:
+    library = prepare_library(
+        seed_path=SEED, run_path=tmp_path / "library.json", groups_per_step=1, rollouts_per_group=2
+    )
+    with library.step():
+        parent = library.acquire_group("1:0", visible_timestep_exclusive=1, require_solution=True)
+        snapshot = library.snapshot()
+        original = json.dumps(snapshot, sort_keys=True)
+        library.submit_child("1:0", _entry(parent.id, "one"))
+        assert snapshot["groups"]["1:0"]["submitted"] == 0
+        library.submit_child("1:0", _entry(parent.id, "two"))
+        assert snapshot["puct_n"] == snapshot["puct_m"] == {}
+        assert json.dumps(snapshot, sort_keys=True) == original

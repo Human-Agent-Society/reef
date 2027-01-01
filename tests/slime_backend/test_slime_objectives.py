@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import replace
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.grouped_pg import PgAlgorithm
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
@@ -255,3 +257,17 @@ def test_a_built_in_objective_resolves_in_a_process_without_torch_ray_and_slime(
         capture_output=True,
         text=True,
     )
+
+
+@pytest.mark.unit
+@given(st.sampled_from(["sdft", "sdpo", "opd", "opsd", "openclawrl"]), st.integers(1, 12))
+@example("opsd", 2)
+@example("openclawrl", 1)
+def test_scores_are_refreshed_between_external_optimizer_steps(objective, count):
+    algorithm = resolve_objective(objective)
+    if count == 1:
+        algorithm.validate_rollout_steps(count)
+    else:
+        with pytest.raises(ValueError, match="one optimizer step"):
+            algorithm.validate_rollout_steps(count)
+    resolve_objective("sft").validate_rollout_steps(count)

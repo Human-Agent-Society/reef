@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Awaitable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
@@ -532,23 +532,38 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         """Run one rollout of a task directory and report it when the verifier scored it."""
         return asyncio.run(with_logging_flushed(self.run_async(task_path)))
 
-    def run_rollouts(self, requests: Sequence[RolloutRequest]) -> list[TaskRollout]:
-        """Run one rollout of each request's task directory, ``concurrency`` at a time, in request order."""
+    def run_rollouts(
+        self, requests: Sequence[RolloutRequest], *, group_size: int = 1, admit_next: Callable[[], bool] | None = None
+    ) -> list[TaskRollout]:
+        """Run one rollout of each request's task directory, ``concurrency`` at a time, in request order.
+
+        When supplied, check ``admit_next`` in a free slot before starting each group of ``group_size`` requests
+        after the first. A false result closes admission. All admitted groups finish in full.
+        """
 
         async def run_all() -> list[TaskRollout]:
-            return await self.run_rollouts_async(requests, asyncio.Semaphore(self.concurrency))
+            return await self.run_rollouts_async(
+                requests, asyncio.Semaphore(self.concurrency), group_size=group_size, admit_next=admit_next
+            )
 
         return asyncio.run(with_logging_flushed(run_all()))
 
     async def run_rollouts_async(
-        self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore
+        self,
+        requests: Sequence[RolloutRequest],
+        slots: asyncio.Semaphore,
+        *,
+        group_size: int = 1,
+        admit_next: Callable[[], bool] | None = None,
     ) -> list[TaskRollout]:
         """``run_rollouts`` in a running event loop: each rollout holds one of ``slots`` while it runs.
 
         On a remote environment (``REMOTE_TASK_ENVIRONMENTS``), a task directory that two or more requests name
         gets one ``TaskLab.build_environment`` first, which holds one slot, and the task's rollouts start when it
         ends. So they never build the task's environment at the same time, which E2B refuses: it cancels all but one
-        build of a template. Rollouts of other tasks do not wait for it. A failed build is tried once more, since a
+        build of a template. Without an admission cutoff, other tasks can use slots while copies wait for a build.
+        With a cutoff, admitted requests reserve their slots through the build so later groups cannot jump the queue.
+        A failed build is tried once more, since a
         sandbox create can fail for a moment while the template is fine. When the second build fails too, no rollout
         of the task runs: each comes back as an infrastructure failure with the build's error. Docker needs no build
         first: Harbor builds one Docker image at a time. Two calls that run the same task at once can still build its
@@ -560,6 +575,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         ``task.toml``. When a rollout raises, cancel the other rollouts and builds, wait for their cleanup, and raise
         its error.
         """
+        if group_size <= 0 or len(requests) % group_size:
+            raise ValueError("rollout requests must form whole groups of a positive size")
         for request in requests:
             if request.harness != self.harness:
                 raise ValueError(f"this runner runs the Harbor agent {self.agent_name!r} with no plugin")
@@ -573,15 +590,47 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                 # The lookup raises for a task that the images do not list, before any rollout or build starts.
                 self.task_images.for_task(Path(request.task))
         task_paths = [Path(request.task) for request in requests]
-        build_task_paths = [
-            task_path
+        build_task_paths = {
+            task_path: count
             for task_path, count in Counter(task_paths).items()
             if count > 1 and self.builds_environment_first(task_path)
-        ]
+        }
         builds: dict[Path, asyncio.Task[str]] = {}
 
-        async def run_one(task_path: Path) -> TaskRollout:
-            build_error = await builds[task_path] if task_path in builds else ""
+        pending = iter(enumerate(task_paths))
+        results: list[TaskRollout | None] = [None] * len(task_paths)
+        closed = False
+
+        async def run_one() -> None:
+            nonlocal closed
+            # Take the next request only after acquiring a slot. No await separates the admission check
+            # and the decision to launch. A slow rollout therefore holds just its own slot.
+            async with slots:
+                if closed:
+                    return
+                index, task_path = next(pending)
+                if admit_next is not None and index and index % group_size == 0 and not admit_next():
+                    closed = True
+                    return
+                if task_path not in build_task_paths:
+                    results[index] = await self.run_async(task_path)
+                    return
+                if admit_next is not None:
+                    # Every admitted request keeps its slot until completion, even when another request
+                    # owns the build. The shared build runs in its owner's slot, so it never waits for us.
+                    if task_path not in builds:
+                        builds[task_path] = asyncio.create_task(
+                            self.build_task_environment(task_path, asyncio.Semaphore(1))
+                        )
+                    results[index] = await run_built(task_path, await builds[task_path])
+                    return
+
+            # Eager builds use the shared semaphore themselves, so wait for them outside the pool.
+            build_error = await builds[task_path]
+            async with slots:
+                results[index] = await run_built(task_path, build_error)
+
+        async def run_built(task_path: Path, build_error: str) -> TaskRollout:
             if build_error:
                 return TaskRollout(
                     task_path=task_path,
@@ -595,17 +644,17 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                     report_agent_record_ids=(),
                     trial_uri=None,
                 )
-
-            async with slots:
-                return await self.run_async(task_path)
+            return await self.run_async(task_path)
 
         with contextlib.nullcontext() if self.policy_model is None else self.shared_capture_proxy():
             # The builds start once the capture proxy runs, so a proxy that does not start leaves no build behind.
-            for task_path in build_task_paths:
-                builds[task_path] = asyncio.create_task(self.build_task_environment(task_path, slots))
-            rollouts = [asyncio.create_task(run_one(task_path)) for task_path in task_paths]
+            if admit_next is None:
+                for task_path in build_task_paths:
+                    builds[task_path] = asyncio.create_task(self.build_task_environment(task_path, slots))
+            rollouts = [asyncio.create_task(run_one()) for _ in task_paths]
             try:
-                return list(await asyncio.gather(*rollouts))
+                await asyncio.gather(*rollouts)
+                return [result for result in results if result is not None]
             finally:
                 # When one rollout raises, the batch has no result: the others stop before the caller goes on.
                 await stop_tasks([*rollouts, *builds.values()])

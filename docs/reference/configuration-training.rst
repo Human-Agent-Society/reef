@@ -260,12 +260,18 @@ terminal failure or with no space to start workers, use the same ``SaveRoot.of_o
 
 - Call ``root.retry_publication(job_id, rollout_id, step, publish_checkpoint=publish)`` to retry just the transfer.
   After an interrupted save, first confirm the previous workers have stopped. Reef finishes the matching
-  save record from its journal if the native checkpoint and export are complete. If the job entry is missing,
-  Reef can restore missing start files and metrics. It checks the rollout, objective, algorithm state and
-  schedule against the journal even when the job entry exists. A mismatch stops the transfer and keeps
-  the export pinned. The retry preserves the job's checkpoint list and result.
+  save record if the native checkpoint and export are complete. When both the save intent and receipt
+  remain, they must agree on the save, including its optimizer flag, reward, schedule and publication.
+  If the job entry is missing, Reef can restore missing start files and metrics. It checks the rollout,
+  objective, algorithm state, schedule and native sample counts before and after the transfer. A mismatch
+  keeps the export pinned. Restore the original state before retrying. The retry preserves the job's
+  checkpoint list and result. On a shared save root, the export marker records the root ID so a worker
+  can finish the save on another mount even before the start link exists. Keep the root ID file when
+  moving the save. An older marker without a root ID needs the original path or a matching start link.
 - Only if the export is no longer needed, call ``root.abandon_publication(job_id, rollout_id, step)``. This
-  records abandonment before allowing eviction. Neither operation can interrupt a publisher already running.
+  records abandonment before allowing eviction. If the save receipt remains but the export marker is
+  missing, Reef still checks the owner, step and saved state before accepting abandonment. Neither operation
+  can interrupt a publisher already running.
 
 Without a publisher, new saves use the existing retention policy. Upgrade every runner sharing a root before
 enabling the hook. Resolve all pending transfers before rolling back.
@@ -385,7 +391,9 @@ these:
 
 - ``rollouts_per_task``, at least 2, in place of Slime's option ``n-samples-per-prompt``. It is required.
 - ``max_failed_fraction``, between 0 and 1: the job fails before it trains when a larger share of its rollouts failed.
-- ``step_deadline_seconds``. Slime's ``harbor`` refuses it.
+- ``step_deadline_seconds`` sets the cutoff for starting the next task. The first task always runs.
+  Every task that starts finishes all of its rollouts, which can extend the step past the cutoff.
+  Slime's ``harbor`` refuses this setting.
 
 The objective is then an algorithm of Tinker, such as ``group_mean_baseline``. Tinker trains a task only when at least
 two of its rollouts give a training sample.

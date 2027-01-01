@@ -20,7 +20,7 @@ from harbor.models.task.config import NetworkMode, PhaseNetworkPolicyConfig
 from pydantic import ValidationError
 
 from reef.core.recipe_rounds.round_values import finite_number
-from reef.core.yaml_loading import MarkedSafeLoader
+from reef.core.yaml_loading import load_yaml_document
 from reef.protocol.base import JsonValue, ReefError, object_copy
 
 #: The value of ``schema`` that this module reads.
@@ -219,8 +219,11 @@ class RecipeManifest:
             check_entry(self.tests.entry, "tests")
         if len(set(self.carry)) != len(self.carry):
             raise RecipeManifestError("carry holds distinct paths")
+        roots = set(self.carry)
         for path in self.carry:
-            if not path.is_absolute() or path == PurePosixPath("/") or ".." in path.parts:
+            if roots.intersection(path.parents):
+                raise RecipeManifestError(f"carry paths overlap at {path}")
+            if path.anchor != "/" or path == PurePosixPath("/") or ".." in path.parts:
                 raise RecipeManifestError(f"carry path {str(path)!r} is an absolute container path below /")
         if self.report_schema is not None:
             check_relative(self.report_schema, "report")
@@ -295,7 +298,9 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
     if not manifest_path.is_file():
         raise RecipeManifestError(f"the recipe directory {directory} has no {MANIFEST_FILE}")
     try:
-        document = yaml.load(manifest_path.read_text(encoding="utf-8"), Loader=MarkedSafeLoader)
+        document, repeated = load_yaml_document(manifest_path.read_text(encoding="utf-8"))
+        if repeated:
+            raise RecipeManifestError(f"{MANIFEST_FILE} repeats keys: {'; '.join(repeated)}")
     except yaml.MarkedYAMLError as exc:
         # The position and the problem only: PyYAML's own text quotes the source line, which can hold a secret.
         mark = exc.problem_mark

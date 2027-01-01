@@ -10,14 +10,17 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import asdict
 from threading import RLock
 
 from sqlalchemy import BigInteger, Column, ForeignKey, Integer, MetaData, String, Table, Text, select
 from sqlalchemy.engine import Connection
 
+from reef.storage.scenario.automatic import NewArtifact
 from reef.storage.scenario.commit_history import CommitHistory, commit_at, same_commit
 from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, encode_commit
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
+from reef.storage.sql.scenario.state_documents import SQLStateStore
 from reef.storage.sql.tables import ScopedTable
 
 
@@ -80,11 +83,13 @@ class SQLCommitHistory(CommitHistory):
         database: SQLScenarioDatabase,
         table: ScopedTable,
         *,
+        pending: SQLStateStore,
         label: str,
         durable: bool,
     ) -> None:
         self.database = database
         self.table = table
+        self.pending = pending
         self._label = label
         self._durable = durable
         self._lock = RLock()
@@ -136,6 +141,19 @@ class SQLCommitHistory(CommitHistory):
                     **self.table.scope, commit_number=record.commit_number, commit_json=encoded
                 )
             )
+
+            # The observer is only a wakeup. Commit the setting and publication
+            # together so a stop before notification cannot lose the evaluation.
+            if self.durable and record.trained_artifact and not record.isolated:
+                settings = self.database.evaluation_settings_in(connection)
+                if settings is not None:
+                    for artifact in NewArtifact.published(record):
+                        document = json.dumps({"new": asdict(artifact), "settings": json.loads(settings)})
+                        connection.execute(
+                            self.pending.table.insert().values(
+                                **self.pending.key, document_key=artifact.key, document=document
+                            )
+                        )
 
     @contextmanager
     def _transaction(self, *, write: bool) -> Iterator[Connection]:

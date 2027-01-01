@@ -125,13 +125,15 @@ class ConfigArgument:
                 if raw.strip().lower() in {"false", "no", "off", "0"}:
                     return False
                 raise ValueError("invalid boolean")
-            if self.kind == "plugin":
-                # A class reference stays text; an object carries module and config.
-                plugin = yaml.safe_load(raw) if raw.lstrip().startswith("{") else raw
-                if isinstance(plugin, (str, dict)):
-                    return plugin
-            value = yaml.safe_load(raw)
-            if self.kind == "object" and isinstance(value, dict):
+            if self.kind == "plugin" and not raw.lstrip().startswith("{"):
+                return raw
+            # Structured arguments also carry JSON emitted by the parent
+            # process. YAML 1.1 misreads exponents and UTF-16 escape pairs.
+            try:
+                value = json.loads(raw)
+            except json.JSONDecodeError:
+                value = yaml.safe_load(raw)
+            if self.kind in {"object", "plugin"} and isinstance(value, dict):
                 return value
             if self.kind == "strings" and isinstance(value, list) and all(isinstance(item, str) for item in value):
                 return tuple(value)

@@ -21,6 +21,7 @@ from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
 from reef.train.slime_backend.checkpoints import (
     PUBLISHED_START,
     START_STATE,
+    STARTS_DIRECTORY,
     SlimeStart,
     ensure_root_id,
     resolve_published_start,
@@ -39,7 +40,7 @@ from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.training_job.storage import latest_megatron_iteration
 from reef.train.slime_backend.rollouts import check_task_job_options
-from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY, STARTS_DIRECTORY
+from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import TooManyRolloutsFailedError, task_name
 

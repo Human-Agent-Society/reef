@@ -287,6 +287,7 @@ class DistillAlgorithm(SlimeAlgorithm):
     forbidden_advantages_message = (
         "a distillation family distils its teacher's distribution; the Reef payload must omit advantages"
     )
+    single_step_rollout = True
     rollout_data_keys = ("teacher_tokens", "distill_sample_weights", *ENGINE_TEACHER_BATCH_KEYS)
     rollout_tensor_dtypes: Mapping[str, str] = {
         "teacher_tokens": "long",

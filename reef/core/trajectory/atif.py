@@ -8,12 +8,12 @@ A training component renders the steps into the tokens that it trains (``reef.co
 from __future__ import annotations
 
 import itertools
-import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.core.errors import unfinished_reason
+from reef.core.trajectory import payloads
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, plain_message, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
 from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
@@ -585,7 +585,10 @@ def atif_messages(trajectory: Mapping[str, Any], *, fold_replies: bool = False) 
                 {
                     "id": call["tool_call_id"],
                     "type": "function",
-                    "function": {"name": call["function_name"], "arguments": json.dumps(call["arguments"])},
+                    "function": {
+                        "name": call["function_name"],
+                        "arguments": payloads.chat_arguments(call),
+                    },
                 }
                 for call in step["tool_calls"]
             ]

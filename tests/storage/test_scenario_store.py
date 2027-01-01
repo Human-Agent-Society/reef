@@ -776,6 +776,30 @@ def append_while_a_write_is_held(storage, held: HeldWrites, pool: ThreadPoolExec
     return first, waiting
 
 
+@settings(max_examples=8, deadline=None)
+@given(st.lists(st.integers(1, 3), min_size=2, max_size=5))
+@example([1, 2])
+def test_a_lost_group_reply_still_notifies_once_per_insert(numbers):
+    with closing(SQLiteScenarioStorage()) as storage, pytest.MonkeyPatch.context() as patch:
+        observer = AcceptedRecords()
+        storage.observers = (observer,)
+        storage.write_settings("math", ScenarioSettings(owner="acme"))
+        write = storage.store_new_records
+
+        def lose_reply(scenario, records):
+            write(scenario, records)
+            raise OSError("lost reply after commit")
+
+        patch.setattr(storage, "store_new_records", lose_reply)
+        held = HeldWrites(storage, patch)
+        later = [record(f"i{number}") for number in numbers]
+        with ThreadPoolExecutor(len(later) + 1) as pool:
+            first, waiting = append_while_a_write_is_held(storage, held, pool, later)
+            assert first.result(10).inserted
+            assert not any(future.result(10).inserted for future in waiting)
+        assert sorted(observer.accepted) == ["i0", *(f"i{number}" for number in sorted(set(numbers)))]
+
+
 def test_the_appends_that_wait_for_a_write_are_written_together(storage, monkeypatch: pytest.MonkeyPatch) -> None:
     observer = AcceptedRecords()
     storage.observers = (observer,)

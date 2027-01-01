@@ -3,7 +3,7 @@
 import hashlib
 import itertools
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from threading import Barrier, Event
 from time import monotonic, sleep
@@ -400,3 +400,36 @@ def test_the_coordination_store_scopes_its_namespace(postgres_config, tmp_path):
         assert coordination.database.advisory_lock_namespace == "worker-1_coordination"
     finally:
         coordination.database.close()
+
+
+def test_postgres_pools_reuse_concurrent_readers_without_changing_the_next_transaction(postgres_config):
+    url, schema = postgres_config
+    with (
+        closing(LocalTaskFileStore()) as files,
+        closing(PostgresDataStore(url, files, schema=schema)) as data,
+        closing(PostgresCoordinationDatabase(url, schema=schema)) as coordination,
+        closing(PostgresRecordDatabase(url, schema=schema)) as records,
+    ):
+        for read in (
+            lambda: data.transaction(single_read=True),
+            coordination.read,
+            lambda: records.transaction(single_read=True),
+        ):
+            samples = []
+            for _ in range(2):
+                with ExitStack() as stack:
+                    connections = [stack.enter_context(read()) for _ in range(7)]
+                    assert all(c.connection.driver_connection.autocommit for c in connections)
+                    samples.append({c.scalar(select(func.pg_backend_pid())) for c in connections})
+            assert len(samples[0]) == 7 and samples[0] == samples[1]
+        for snapshot in (
+            data.transaction(read_only=True),
+            coordination.connection(repeatable_read=True),
+            records.transaction(read_only=True),
+        ):
+            with snapshot as connection:
+                assert connection.get_isolation_level() == "REPEATABLE READ"
+                assert not connection.connection.driver_connection.autocommit
+        for write in (data.transaction(), coordination.connection(write=True), records.transaction()):
+            with write as connection:
+                assert not connection.connection.driver_connection.autocommit

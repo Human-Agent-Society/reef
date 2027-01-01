@@ -67,6 +67,8 @@ def service_application(
             translate_errors,
         ],
         client_max_size=MAX_REQUEST_BYTES,
+        # 100 record IDs of 256 percent-encoded, four-byte characters plus the path.
+        handler_args={"max_line_size": 384 * 1024},
     )
     app[APP_AUTH_ENABLED] = authorizer is not None or bool(sorted_tokens)
     app.on_response_prepare.append(log_refusal)

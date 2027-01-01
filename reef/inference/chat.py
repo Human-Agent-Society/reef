@@ -332,8 +332,12 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         session_key = REQUEST_SESSION_KEY.get()
         if session_key:
             headers = dict(arguments["headers"])
-            headers.setdefault("x-session-id", session_key)
-            headers.setdefault("x-reef-session-key", session_key)
+            # SGLang's manual and consistent hashing policies read only X-SMG-Routing-Key.
+            # An explicit routing key from the deployment wins, in any HTTP header case.
+            configured = {name.lower() for name in headers}
+            for name in ("x-session-id", "x-reef-session-key", "x-smg-routing-key"):
+                if name not in configured:
+                    headers[name] = session_key
             arguments["headers"] = headers
         return arguments
 

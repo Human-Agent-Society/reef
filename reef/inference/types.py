@@ -68,6 +68,64 @@ def converted_apis(native_apis: tuple[str, ...]) -> tuple[str, ...]:
     return (*native_apis, *(api for api in PROVIDER_APIS if api not in native_apis))
 
 
+class RuntimeEndpoint:
+    """The part of an inference runtime needed to call its model.
+
+    A harness binds to this endpoint without importing the service's handlers and HTTP connection pool.
+    """
+
+    def __init__(self, *, base_url: str, inference_timeout_s: float = 300.0) -> None:
+        if not base_url:
+            raise ValueError("base_url must be non-empty")
+        if not inference_timeout_s > 0:
+            raise ValueError("inference_timeout_s must be positive")
+        self.endpoint_url = base_url.rstrip("/")
+        self.inference_timeout_s = inference_timeout_s
+
+    @property
+    def base_url(self) -> str:
+        """The endpoint URL that the constructor got, without a trailing slash. A runtime whose engines move
+        overrides it."""
+        return self.endpoint_url
+
+    @property
+    def model_path(self) -> str:
+        """The served model name, or empty when requests must select a model."""
+        return ""
+
+    @property
+    def api(self) -> str:
+        """The primary API dialect in which Reef calls the model itself: ``openai`` (Chat Completions),
+        ``responses`` or ``anthropic``. The default is ``openai``: an engine serves Chat Completions."""
+        return "openai"
+
+    @property
+    def apis(self) -> tuple[str, ...]:
+        """The API dialects that this runtime serves, in preference order, starting with ``api``.
+
+        Values: a non-empty tuple of distinct dialect names from :data:`PROVIDER_APIS` whose first entry equals
+        ``api``. The default is ``(self.api,)``. A runtime behind a multi-protocol endpoint overrides ``apis`` to
+        list every dialect it accepts, so each harness adapter selects the first dialect it supports.
+        """
+        return (self.api,)
+
+    @property
+    def client_apis(self) -> tuple[str, ...]:
+        """The API dialects in which a client can call this runtime through Reef, in preference order.
+
+        Values: a non-empty tuple of distinct names from :data:`PROVIDER_APIS`. The default is ``apis``. A runtime
+        whose handlers all declare ``native_apis`` (``InferenceHandler``) gives ``converted_apis`` of them: Reef's
+        model endpoints convert a call for them. A caller of ``base_url`` itself reads ``apis``.
+        """
+        return self.apis
+
+    @property
+    def provider_key(self) -> str | None:
+        """The key with which the runtime calls a provider; the default is None, for a runtime that calls no
+        provider."""
+        return None
+
+
 def new_runtime_load_id_incarnation() -> str:
     """Return a fresh namespace for Reef's serving-version sequence."""
     return uuid.uuid4().hex

@@ -482,7 +482,7 @@ class DeepseekSessionReader(TrajectoryReader):
 
 @register_trajectory_reader
 class HermesSessionReader(TrajectoryReader):
-    """Read Hermes Agent session snapshots: every ``*.json`` under ``path``, in path order.
+    """Read Hermes Agent session snapshots: every ``session_*.json`` under ``path``, in path order.
 
     With ``sessions.write_json_snapshots`` on, hermes rewrites
     ``HERMES_HOME/sessions/session_<id>.json`` after every persistence point:
@@ -497,7 +497,7 @@ class HermesSessionReader(TrajectoryReader):
 
     def __call__(self, path: Path) -> tuple[dict[str, Any], ...]:
         events: list[dict[str, Any]] = []
-        for file in sorted(Path(path).rglob("*.json")):
+        for file in sorted(Path(path).rglob("session_*.json")):
             try:
                 snapshot = json.loads(file.read_text(encoding="utf-8"))
             except json.JSONDecodeError as exc:
@@ -518,7 +518,7 @@ class HermesSessionReader(TrajectoryReader):
         documents = []
         with tempfile.TemporaryDirectory(prefix="reef-atif-") as logs_dir:
             agent = Hermes(logs_dir=Path(logs_dir))
-            for file in sorted(Path(path).rglob("*.json")):
+            for file in sorted(Path(path).rglob("session_*.json")):
                 snapshot = json.loads(file.read_text(encoding="utf-8"))
                 trajectory = agent._convert_hermes_session_to_atif(json.dumps(snapshot), file.stem)
                 if trajectory is not None:

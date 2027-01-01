@@ -209,7 +209,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         checkpoint = self.facts.checkpoint_in(artifact_dir)
         digest = hashlib.sha256(json.dumps(checkpoint.to_dict(), sort_keys=True).encode()).hexdigest()
         imported = self._root / "imported" / digest
-        if not imported.exists():
+        if not (imported / MANIFEST).is_file():
             # The manifest names the remote state; the exported adapter is not needed to train from it.
             checkpoint.write(imported)
         return str(imported)
