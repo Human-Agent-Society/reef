@@ -14,10 +14,13 @@ import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 
 import pytest
 import yaml
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.config_helpers import load_deployment
 from tests.support.example_entrypoints import install_harbor_protocol
 from tests.support.records import inference
@@ -604,3 +607,28 @@ def test_the_last_try_before_the_stage_is_at_the_deadline(harness, monkeypatch: 
     with pytest.raises(RuntimeError, match="the stage did not start"):
         asyncio.run(recipe_run.jobs_failed_before(None, "math"))
     assert tries[-1] <= recipe_run.FIRST_READ_TIMEOUT_S
+
+
+@pytest.mark.unit
+@settings(max_examples=24, deadline=None)
+@given(first=st.integers(0, 2048), elapsed=st.integers(0, 2048), interval=st.integers(0, 2048))
+@example(first=600, elapsed=0, interval=0)
+@example(first=200, elapsed=100, interval=200)
+def test_skill_stream_admission_uses_monotonic_time_before_log_rounding(first, elapsed, interval):
+    # Binary fractions keep the comparison exact even at the admission boundary.
+    tick = 2**-20
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as changes:
+        changes.setenv("DATA_DIR", folder)
+        changes.setenv("JUDGE_DIR", folder)
+        name = "_skill_stream_clock"
+        changes.setitem(sys.modules, name, None)
+        server = _load(name, EXAMPLE / "harbor" / "science" / "environment" / "judge_server.py")
+        clock = iter([first * tick, (first + elapsed) * tick])
+        server.time = SimpleNamespace(monotonic=lambda: next(clock))
+        judge = server.judge
+        judge.t0 = 0
+        judge.min_interval_sec = interval * tick
+        judge.score = lambda _: {"reward": 1}
+        assert judge.submit(b"first")[0] == 200
+        assert judge.log[0]["t"] == round(first * tick, 3)
+        assert judge.submit(b"second")[0] == (200 if elapsed >= interval else 429)
