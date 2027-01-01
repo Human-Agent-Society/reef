@@ -32,7 +32,7 @@ from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import GitLFSContents
 from reef.artifact.git_lfs_workspace import remove_workspace
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.api.app import maintain_training_data
+from reef.control.data_access import maintain_training_data
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_requests import ScenarioTrainingRequests

@@ -29,7 +29,6 @@ from typing import Any, Literal, Self
 from reef.core.errors import MissingResourceError
 from reef.core.plugins import Plugin
 from reef.protocol.base import ReefError
-from reef.protocol.samples import TaskFiles
 
 SplitName = Literal["train", "eval"]
 SPLIT_NAMES: tuple[SplitName, ...] = ("train", "eval")
@@ -144,10 +143,13 @@ class TaskFileStore(Plugin, ABC):
     def reused(self, partition: str, digest: str) -> None:
         """Start a fresh grace period when a publisher reuses an existing directory."""
 
-    def reclaim_unused(self, referenced: Callable[[set[TaskFiles]], set[TaskFiles]], *, now: float, ttl: float) -> int:
+    def reclaim_unused(
+        self, referenced: Callable[[set[tuple[str, str]]], set[tuple[str, str]]], *, now: float, ttl: float
+    ) -> int:
         """Remove unused data files after ``ttl``, returning the number removed.
 
-        A store opting in must call ``referenced`` while it excludes concurrent publications and must keep
+        The callback takes and returns sets of (partition, digest) pairs. A store opting in must call
+        ``referenced`` while it excludes concurrent publications and must keep
         directories held by readers. Existing plugins retain their files.
         """
         return 0

@@ -79,7 +79,7 @@ from reef.storage.data.sets import (
     check_expected_instances,
     held_sets,
 )
-from reef.storage.data.store import DataStore
+from reef.storage.data.store import DataStore, EvaluationTaskPins
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, TaskCollectionStore
 from reef.storage.data.tasks import (
@@ -115,6 +115,7 @@ __all__ = [
     "Dispatcher",
     "EvaluationCallTotalStore",
     "EvaluationCallTotals",
+    "EvaluationTaskPins",
     "FilesDigest",
     "HoldPreconditionError",
     "ItemConflictError",
