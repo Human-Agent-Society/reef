@@ -2084,8 +2084,10 @@ holds a queue item (RFC #1525). The producer must name the data owner in the wor
    and digest. Page by passing the last group number as ``after``. Work retention deletes the receipts with the
    work item. A new item with the same ID starts with no receipts.
 
-The worker stages content and any segments before taking locks. On one connection it locks the newly staged
-segment rows against reclamation and checks the backing files. It then locks the work row, checks
+The worker stages content and any segments before taking locks. Segmented creates, replacements and
+publications take the segment table lock before the owner and scenario advisory locks. This lets reclamation
+wait for a writer without blocking another writer that holds an advisory lock the first writer needs.
+On one connection the publisher locks the newly staged segment rows against reclamation and checks the backing files. It then locks the work row, checks
 the stored owner, creation sequence, worker, attempt and lease, then takes the ordinary data write locks. It
 rechecks expiry before commit. A lost claim raises ``WorkLeaseLostError`` and rolls back the new rows and
 receipt. An expiry sweep skips a locked row and can retry after publication. Finish, progress and file writes

@@ -264,12 +264,15 @@ class ItemWrites:
                 yield item, len(trajectory_json(item.content).encode("utf-8"))
 
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as staged:
+            has_segments = False
             for batch in trajectory_batches(input_sizes()):
                 pending = self.prepare_create(owner, batch, None)
                 for row in pending.values.values():
+                    has_segments = has_segments or row["segment_id"] is not None
                     staged.write(canonical_json(row) + "\n")
             staged.seek(0)
-            with self.database.transaction() as connection:
+            # Take the table lock before the first batch, even if only a later batch uses segments.
+            with self.database.transaction(segment_access="read" if has_segments else None) as connection:
                 for lines in trajectory_batches((line, len(line.encode("utf-8"))) for line in staged):
                     prepared = []
                     values = {}
@@ -338,7 +341,11 @@ class ItemWrites:
 
         An ID in two creates gets the row of the first; different content in the later one is an ``ItemConflictError``.
         """
-        return self.write_creates(owner, batch, self.database.transaction())
+        # Match publication's lock order. Otherwise an exclusive reclaim waiting behind a publisher
+        # could block check_segments while this create holds the advisory lock the publisher needs.
+        has_segments = any(row["segment_id"] is not None for pending in batch for row in pending.values.values())
+        transaction = self.database.transaction(segment_access="read" if has_segments else None)
+        return self.write_creates(owner, batch, transaction)
 
     def write_creates(
         self,
@@ -692,7 +699,7 @@ class ItemWrites:
         place = None
         if partition is not None and len(text.encode("utf-8")) >= CREATE_SEGMENT_BYTES:
             (place,) = self.database.write_segment(partition, [text])
-        with self.database.transaction() as connection:
+        with self.database.transaction(segment_access="read" if place is not None else None) as connection:
             # The locks order this write with the other writes of the item's scenarios, as an update does.
             self.item_uses.lock_uses(connection, owner, [found.metadata])
             row = self.database.rows(connection, owner, [item_id], lock=True, content=False).get(item_id)

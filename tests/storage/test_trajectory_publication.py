@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.data_access import DataAccess
@@ -252,6 +252,40 @@ def test_retention_forgets_the_old_incarnation_only(publishers):
     with pytest.raises(WorkLeaseLostError):
         first.publish("acme", claim, 0, [trajectory("0")])
     assert other.publish("acme", current, 0, [trajectory("new")]).items[0][0] == "new"
+
+
+@pytest.mark.parametrize("operation", ["create", "replace", "replace_many", "publish"])
+def test_segment_writers_exclude_reclaim_before_waiting_for_set_holds(publishers, monkeypatch, operation):
+    first, other = publishers
+    store = first.store
+    if operation == "replace":
+        store.create("acme", [trajectory("a")])
+    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 0)
+    uses = store.item_writes.item_uses
+    original = uses.lock_uses
+    checked = []
+
+    def check_order(connection, owner, metadata):
+        # A queued EXCLUSIVE lock must not get between the advisory lock and a writer's ROW SHARE.
+        # Probe from a second session before the writer even asks for the advisory lock.
+        table = connection.dialect.identifier_preparer.format_table(store.segment_table)
+        with pytest.raises(OperationalError) as refused, other.store.transaction() as probe:
+            probe.exec_driver_sql(f"LOCK TABLE {table} IN EXCLUSIVE MODE NOWAIT")
+        assert refused.value.orig.sqlstate == "55P03"
+        checked.append(owner)
+        return original(connection, owner, metadata)
+
+    monkeypatch.setattr(uses, "lock_uses", check_order)
+    if operation == "create":
+        store.create("acme", [trajectory("a")])
+    elif operation == "replace":
+        store.replace_trajectory("acme", "a", atif("replaced"))
+    elif operation == "replace_many":
+        store.replace_trajectories("acme", [trajectory("a")], [])
+    else:
+        first.publish("acme", take(first.queue), 0, [trajectory("a")])
+    assert checked == ["acme"]
+    assert other.store.read("acme", "a").content == atif("replaced" if operation == "replace" else "a")
 
 
 @pytest.mark.parametrize("takeover", [False, True])
