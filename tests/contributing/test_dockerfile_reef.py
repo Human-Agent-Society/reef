@@ -72,6 +72,7 @@ def test_a_failed_install_or_probe_stops_the_cpu_build_at_that_command(packages,
     [help_step] = [s for s in steps if s == "reef serve --help > /dev/null"]
     [verify] = [s for s in steps if "ray.dashboard.agent" in s]
     assert steps.index(install) < steps.index(help_step) < steps.index(verify)
+    assert "pip list --format=freeze" in install
     assert "opentelemetry-api==" not in install
     # Only awk needs a real executable. The other commands are shell functions, and PATH is empty.
     harness = r"""

@@ -7,6 +7,7 @@ recipe class or a file named after an internal concept fails here.
 from __future__ import annotations
 
 import ast
+import copy
 import json
 from pathlib import Path
 
@@ -132,7 +133,7 @@ def test_each_shipped_run_accepts_only_declared_keys_and_rejects_unknown_ones_wi
         manifest = read_recipe_manifest(folder)
         values = json.loads(path.read_text())
         assert set(values) <= set(manifest.config), path
-        before = dict(manifest.config)
+        before = copy.deepcopy(manifest.config)
         check_config_keys(manifest, values)
         with pytest.raises(RecipeConfigError, match=extra):
             check_config_keys(manifest, {**values, extra: 1})

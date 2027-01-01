@@ -33,7 +33,19 @@ def instructions(root: Path) -> set[str]:
 
 
 @pytest.mark.integration
-def test_the_instruction_check_follows_real_links_and_finds_staged_and_untracked_files(tmp_path: Path) -> None:
+def test_the_instruction_check_follows_real_links_and_finds_staged_and_untracked_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    for key in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ):
+        monkeypatch.delenv(key, raising=False)
     assert instructions(REPO_ROOT) == INSTRUCTION_FILES
     assert not (REPO_ROOT / "tests/AGENTS.md").exists()
     root = REPO_ROOT / "AGENTS.md"
