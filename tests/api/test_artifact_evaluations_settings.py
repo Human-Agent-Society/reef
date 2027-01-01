@@ -229,9 +229,9 @@ def test_an_interrupted_automatic_start_keeps_supersession_until_an_operator_tak
 
 
 @pytest.mark.integration
-@settings(deadline=None, max_examples=4)
-@given(replay=st.booleans(), resume=st.booleans())
-def test_an_automatic_evaluation_recovered_for_an_operator_survives_supersession(replay, resume):
+@settings(deadline=None, max_examples=8)
+@given(replay=st.booleans(), resume=st.booleans(), started=st.booleans())
+def test_an_automatic_evaluation_recovered_for_an_operator_survives_supersession(replay, resume, started):
     with (
         TemporaryDirectory() as folder,
         dispatcher_for(Path(folder), live=served_weights_live(ArtifactRuntime()), keeps_history=False) as dispatcher,
@@ -276,6 +276,13 @@ def test_an_automatic_evaluation_recovered_for_an_operator_survives_supersession
             patch.setattr(queue, "retry", interrupt)
             with pytest.raises(OSError, match="lost retry reply"):
                 evaluations.run_again("s", evaluation_id, operation, {"operation_id": "once"})
+        if started:
+            assert queue.take(EVALUATIONS_QUEUE, "next", [EVALUATION_ROLLOUT_KIND]).id == item.id
+        retried = queue.read(EVALUATIONS_QUEUE, item.id)
+        # A new publication must leave the operator's pending plan and its current attempt alone.
+        assert evaluations.automatic.evaluate_new(new).evaluation_id != evaluation_id
+        assert store.read(evaluation_id).state == "running"
+        assert queue.read(EVALUATIONS_QUEUE, item.id) == retried
         if replay:
             evaluations.run_again("s", evaluation_id, operation, {"operation_id": "once"})
         else:
@@ -283,7 +290,7 @@ def test_an_automatic_evaluation_recovered_for_an_operator_survives_supersession
         assert store.read(evaluation_id).state == "running"
         assert evaluations.automatic.evaluate_new(new).evaluation_id != evaluation_id
         assert store.read(evaluation_id).state == "running"
-        assert queue.read(EVALUATIONS_QUEUE, item.id).state == "queued"
+        assert queue.read(EVALUATIONS_QUEUE, item.id) == retried
 
 
 @pytest.mark.integration

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.polling import wait_until
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -26,12 +32,17 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.inference import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.core.work.queue import NewWork
-from reef.storage.scenario.evaluations import EvaluationStateConflictError
+from reef.storage.scenario.evaluations import EvaluationStart, EvaluationStateConflictError
 from reef.storage.sql.coordination.store import open_coordination
+from reef.storage.sql.scenario.state_documents import SQLStateStore
 
 
 @pytest.fixture
 def durable_dispatcher(tmp_path, monkeypatch):
+    return restart_factory(tmp_path, monkeypatch)
+
+
+def restart_factory(tmp_path, monkeypatch):
     """Reopen both SQLite databases without retaining any control or queue object."""
 
     def coordination():
@@ -263,3 +274,57 @@ def test_startup_finds_a_plan_even_before_reopen_and_without_a_queue_change(dura
         assert "recovering 1 pending evaluation reruns" in caplog.text
         control.results.settle("s", "e")
         assert [row.state for row in rows(control.queue)] == ["finished", "queued", "failed"]
+
+
+@settings(max_examples=4, deadline=None)
+@given(
+    read=st.sampled_from([SQLStateStore.state_document_keys, SQLStateStore.state_documents]),
+    outages=st.integers(1, 2),
+)
+def test_startup_retries_a_failed_rerun_scan_with_no_queue_rows(read, outages):
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as monkeypatch:
+        reopen = restart_factory(Path(folder), monkeypatch)
+        with reopen() as dispatcher:
+            dispatcher.lifecycle.create_scenario("s")
+            control = assemble_evaluations(dispatcher)
+            request = ArtifactEvaluationRequest(
+                None, None, harness={"name": "nop"}, task_names=("a",), sandbox="docker"
+            )
+            rollout = EvaluationRollout("s", "e", None, None, 0, "a", 0, None, request.harness, request.sandbox, {})
+            start = EvaluationStart("start", "0" * 64, json.dumps(asdict(rollout_work(rollout))))
+
+            def interrupt(*args):
+                raise OSError("before reopen")
+
+            with dispatcher.lifecycle.access.locked("s") as current:
+                evaluations = current.store.evaluations
+                evaluations.create(evaluation_id="e", owner="s", request=request, created_at=time.time(), start=start)
+                monkeypatch.setattr(evaluations, "reopen", interrupt)
+            control.cancel("s", "e")
+            with pytest.raises(OSError, match="before reopen"):
+                control.run_again("s", "e", "resume", {"operation_id": "resume"})
+            assert not rows(control.queue)
+
+        with reopen() as dispatcher:
+            control = assemble_evaluations(dispatcher)
+            attempts = []
+
+            def interrupted(journal, **kwargs):
+                if journal.key["store_name"] == PENDING_RERUNS:
+                    attempts.append(1)
+                    if len(attempts) <= outages:
+                        raise OSError("temporary read failure")
+                return read(journal, **kwargs)
+
+            monkeypatch.setattr(SQLStateStore, read.__name__, interrupted)
+            monkeypatch.setattr("reef.control.evaluations.results.DUE_SETTLE_RETRY_SECONDS", 0.02)
+            control.open()
+            try:
+                wait_until(lambda: len(rows(control.queue)) == 1, timeout_seconds=5)
+            finally:
+                control.close()
+            assert len(attempts) == outages + 1
+            with dispatcher.lifecycle.access.locked("s") as current:
+                assert current.store.states.open(PENDING_RERUNS).state_document("e") is None
+                assert current.store.evaluations.pending_start("e") is None
+                assert current.store.evaluations.read("e").state == "running"

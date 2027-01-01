@@ -448,9 +448,12 @@ class AutomaticEvaluations(AutomaticOwnership):
                         continue
                     if candidate.created_at > accepted.created_at:
                         continue
-                    if self.access.registry.storage.journals_automatic_evaluations and (
-                        current.store.states.open(RELEASED_AUTOMATIC).state_document(evaluation_id) is not None
-                        or current.store.states.open(PENDING_RERUNS).state_document(evaluation_id) is not None
+                    # Even an in-memory store records an operator's plan before reopening a run.
+                    if current.store.states.open(PENDING_RERUNS).state_document(evaluation_id) is not None:
+                        continue
+                    if (
+                        self.access.registry.storage.journals_automatic_evaluations
+                        and current.store.states.open(RELEASED_AUTOMATIC).state_document(evaluation_id) is not None
                     ):
                         continue
                     if candidate.state != "queued" and not still_tracked and evaluation_id not in recovered:

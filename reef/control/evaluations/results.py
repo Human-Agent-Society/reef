@@ -132,6 +132,7 @@ class EvaluationResults:
         rollouts changed, and each one whose due settle time came (``due_settles``), until ``close``. A first read of
         the changes reads every item, so a new thread settles each evaluation, and finds the due times again."""
         reconcile_at: float | None = 0.0
+        retry_scenarios: tuple[str, ...] | None = None
         sequence = 0
         replay_preparations_at: float | None = 0.0
         # The state of each rollout that its evaluation was settled with (``settled_state``). A change that leaves it,
@@ -141,12 +142,12 @@ class EvaluationResults:
         while not self.stopped.is_set():
             if reconcile_at is not None and time.time() >= reconcile_at:
                 try:
-                    self.fail_stopped()
+                    retry_scenarios = self.fail_stopped(retry_scenarios)
                 except (SQLAlchemyError, ReefError, OSError, RuntimeError):
                     logger.exception("could not reconcile stopped evaluations")
                     reconcile_at = time.time() + DUE_SETTLE_RETRY_SECONDS
                 else:
-                    reconcile_at = None
+                    reconcile_at = time.time() + DUE_SETTLE_RETRY_SECONDS if retry_scenarios else None
             self.activations.reconcile_due(self.stopped)
             if self.stopped.is_set():
                 return
@@ -684,37 +685,36 @@ class EvaluationResults:
             return False
         return activates
 
-    def fail_stopped(self) -> None:
+    def fail_stopped(self, scenarios: tuple[str, ...] | None = None) -> tuple[str, ...]:
         """Fail each queued or running evaluation whose rollouts are not in the queue, with ``STOPPED_ERROR``.
 
         Complete each pending keyed start first. An evaluation without initial work after this step lost its queue.
-        Load each known scenario once.
+        Return the scenarios that need another scan. A pending resume can have no queue rows to wake the reader.
         """
         startup_source = (
             StorageEvaluationSource(self.access.registry.storage)
             if isinstance(self.access.registry, ScenarioRegistry)
             else None
         )
-        for scenario in self.access.registry.directory.names():
+        names = self.access.registry.directory.names() if scenarios is None else scenarios
+        failed: list[str] = []
+        for scenario in names:
             if self.stopped.is_set():
-                return
+                return ()
             try:
                 if startup_source is not None:
                     # Inspect storage directly so idle scenarios are not loaded into ScenarioRegistry.
                     # The lock waits for an admission that stored its start and did not yet queue its first item.
-                    try:
-                        with (
-                            self.access.registry.lock_for(scenario),
-                            closing(startup_source.storage.open(scenario)) as session,
-                        ):
+                    with self.access.registry.lock_for(scenario):
+                        if scenarios is not None and not self.access.registry.directory.has(scenario):
+                            continue
+                        with closing(startup_source.storage.open(scenario)) as session:
                             evaluations = session.evaluations
                             has_reruns = bool(session.states.open(PENDING_RERUNS).state_document_keys())
                             has_pending = isinstance(evaluations, KeyedEvaluationStore) and bool(
                                 evaluations.pending_starts()
                             )
                             has_active = bool(evaluations.active())
-                    except ScenarioDeletedError:
-                        continue
                     if not has_pending and not has_active and not has_reruns:
                         continue
                 with self.access.locked(scenario) as current:
@@ -755,9 +755,14 @@ class EvaluationResults:
                                 finished_at=time.time(),
                                 stop_reason="service_stopped",
                             )
+            except (ScenarioDeletedError, ScenarioNotFoundError):
+                continue
             except Exception:
+                failed.append(scenario)
                 logger.exception("could not fail the stopped evaluations of %s", scenario)
-        self.activations.reconcile_pending_activations(source=startup_source, stopped=self.stopped)
+        if scenarios is None:
+            self.activations.reconcile_pending_activations(source=startup_source, stopped=self.stopped)
+        return tuple(failed)
 
     def start_work_expired(self, stored: StoredEvaluation) -> bool:
         """Return whether the queue could already have removed the initial work for this start."""
