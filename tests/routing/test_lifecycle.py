@@ -979,7 +979,7 @@ def test_invalid_control_commands_do_not_change_acceptance(overrides: dict[str, 
 @property_settings(max_examples=12, deadline=None)
 @given(st.integers(1, 1000), st.integers(1, 600))
 @example(1, 60)
-def test_an_open_deadline_gates_fresh_commands_but_never_invalidates_an_applied_replay(revision, window):
+def test_an_open_deadline_limits_fresh_commands_but_never_invalidates_an_applied_replay(revision, window):
     acceptance = RequestAcceptance(settings(), PendingWrites())
     now = 1000.0
     with pytest.MonkeyPatch.context() as patch:
