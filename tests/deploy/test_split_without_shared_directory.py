@@ -24,10 +24,11 @@ import os
 import subprocess
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 
+import psutil
 import pytest
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
@@ -410,28 +411,39 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
     assert not list(control_directory.rglob("checkpoints"))
 
 
-def scenario_files(directory: Path, scenario: str) -> list[str]:
-    """The paths under ``directory``, outside each ``archived`` directory, whose name holds ``scenario``, its
-    encoded form in the artifact store's work directory, or a commit of its archived chain (a cache entry)."""
+def scenario_files(directory: Path, scenario: str, commits: tuple[str, ...] = ()) -> list[Path]:
+    """The scenario's files, including its clone and cached commits, outside archived directories."""
     encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
-    commits = subprocess.run(
-        [
-            "git",
-            "--git-dir",
-            str(directory.parent / "artifacts.git"),
-            "rev-list",
-            f"--glob=refs/reef/archived/{encoded}/*",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.split()
     names = {scenario, encoded, *commits}
     return sorted(
-        str(path.relative_to(directory))
+        path
         for path in directory.rglob("*")
         if "archived" not in path.relative_to(directory).parts and any(name in path.name for name in names)
     )
+
+
+def wait_for_removal(root: Path, scenario: str, services: tuple[str, ...]) -> tuple[str, ...]:
+    # Only the service directories change while polling. The archived history is shared and immutable.
+    encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
+    refs = f"--glob=refs/reef/archived/{encoded}/*"
+    history = subprocess.check_output(["git", "--git-dir", root / "artifacts.git", "rev-list", refs], text=True)
+    commits = tuple(history.split())
+    assert commits, "no archived commits to check for cached copies"
+    remaining: list[Path] = []
+
+    def removed() -> bool:
+        remaining[:] = [path for service in services for path in scenario_files(root / service, scenario, commits)]
+        return not remaining
+
+    if not became_true(removed, timeout_seconds=WAIT_SECONDS, interval_seconds=POLL_SECONDS):
+        error = AssertionError(f"deleted scenario files still present: {remaining}")
+        with suppress(OSError, psutil.Error):
+            opened = [Path(file.path) for file in psutil.Process().open_files()]
+            for path in remaining:
+                if path.parent.name == ".checkouts":
+                    error.add_note(f"{path}: {path.stat().st_size} bytes, {opened.count(path)} local handles")
+        raise error
+    return commits
 
 
 #: The directory of each service of ``split``, and the records of the shared storage.
@@ -517,13 +529,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         ]
         assert cleanup_state == "finished" and cleanup_result["deleted"] is True
         # Each service without control drops the scenario when it reads the cleanup item.
-        if not became_true(
-            lambda: all(not scenario_files(tmp_path / service, "demo") for service in SERVICE_DIRECTORIES),
-            timeout_seconds=WAIT_SECONDS,
-            interval_seconds=POLL_SECONDS,
-        ):
-            found = {service: scenario_files(tmp_path / service, "demo") for service in SERVICE_DIRECTORIES}
-            raise AssertionError(f"a service kept a file of the deleted scenario: {found}")
+        commits = wait_for_removal(tmp_path, "demo", SERVICE_DIRECTORIES)
         assert not services["harness"].scenarios.has("demo")
         assert services["harness"].lifecycle.registry.get_or_create("demo", allow_implicit_creation=False) is None
     # The training service moved its own directory aside, and control wrote nothing where it has no state.
@@ -531,7 +537,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
     assert (sorted(path.name for path in control_state.iterdir()) if control_state.is_dir() else []) == before
     assert stored_content_refs(tmp_path) == []
     for service in SERVICE_DIRECTORIES:
-        assert scenario_files(tmp_path / service, "demo") == [], service
+        assert scenario_files(tmp_path / service, "demo", commits) == [], service
     assert not [path for path in (tmp_path / "records").iterdir() if path.suffix == ".sqlite3" and "demo" in path.name]
 
 
@@ -723,14 +729,7 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
             components=frozenset({"data"}),
         ).start()
         try:
-            if not became_true(
-                lambda: not scenario_files(tmp_path / "data", "demo"),
-                timeout_seconds=WAIT_SECONDS,
-                interval_seconds=POLL_SECONDS,
-            ):
-                raise AssertionError(
-                    f"the service kept its copies of the deleted scenario: {scenario_files(tmp_path / 'data', 'demo')}"
-                )
+            wait_for_removal(tmp_path, "demo", ("data",))
         finally:
             service.close()
     finally:
