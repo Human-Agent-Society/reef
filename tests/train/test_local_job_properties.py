@@ -245,3 +245,26 @@ def test_adopted_job_publication_preserves_submission_order_on_restart(data_ref,
             restarted.start_jobs(resume_existing=True)
             wait_until(lambda: all(restarted.status(job_id).state == "finished" for job_id in job_ids))
             assert restarted.runs == job_ids
+
+
+@pytest.mark.unit
+@settings(max_examples=10, deadline=None)
+@given(count=st.integers(1, 4), repeats=st.integers(1, 4), concurrent=st.booleans())
+@example(count=1, repeats=1, concurrent=False)
+def test_takeover_runs_each_adopted_submission_once(data_ref, count, repeats, concurrent):
+    with TemporaryDirectory() as shared:
+        jobs = [
+            TrainingJob(f"job-{index}", "stub", "base", data_ref, {"fail": False}, scenario="s")
+            for index in range(count)
+        ]
+        with closing(RecordingJobs(Path(shared), concurrent)) as original:
+            for job in jobs:
+                original.submit(job)
+        with closing(RecordingJobs(Path(shared), concurrent)) as adopter:
+            adopter.start_jobs(resume_existing=False)
+            for job in jobs:
+                for _ in range(repeats):
+                    adopter.submit(job)
+            wait_until(lambda: all(adopter.status(job.job_id).state == "finished" for job in jobs))
+            assert sorted(adopter.runs) == [job.job_id for job in jobs]
+            assert all(len(adopter.status(job.job_id).checkpoints) == 1 for job in jobs)
