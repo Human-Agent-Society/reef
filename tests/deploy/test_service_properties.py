@@ -21,6 +21,7 @@ from reef.core.errors import DeployConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy import orchestrator
 from reef.deploy.server.serving import ENGINES, NONE, TRAINER, serving_mode, serving_runtime_config
+from reef.execution.sandbox.task_environment import TRIAL_OWNER_ENV
 from reef.train.slime_backend.launch import SlimeDeployment
 from reef.train.tinker_backend.launch import TinkerDeployment
 
@@ -158,9 +159,9 @@ def test_an_evaluation_service_only_reaps_trials_when_no_peer_is_running(explici
     with TemporaryDirectory() as folder, patch.dict(os.environ), pytest.MonkeyPatch.context() as changes:
         changes.setitem(sys.modules, "e2b", SimpleNamespace(SandboxException=RuntimeError))
         if explicit:
-            changes.setenv(trial.TRIAL_OWNER_ENV, "selected")
+            changes.setenv(TRIAL_OWNER_ENV, "selected")
         else:
-            changes.delenv(trial.TRIAL_OWNER_ENV, raising=False)
+            changes.delenv(TRIAL_OWNER_ENV, raising=False)
         overrides = {
             "inference.upstream-url": "http://127.0.0.1:9",
             "reef.host": "127.0.0.1",
@@ -186,7 +187,7 @@ def test_an_evaluation_service_only_reaps_trials_when_no_peer_is_running(explici
             assert orchestrator.run_one_service(None, overrides, "evaluation") == 0
         assert len(launched) == starts + 1
         assert reaped == [launched[0]] * starts
-        assert os.environ.get(trial.TRIAL_OWNER_ENV) == ("selected" if explicit else None)
+        assert os.environ.get(TRIAL_OWNER_ENV) == ("selected" if explicit else None)
         if explicit:
             assert launched[0] == "selected"
 
@@ -200,12 +201,12 @@ def test_request_overrides_share_the_e2b_trial_lease_across_default_providers(pr
 
     with TemporaryDirectory() as folder, patch.dict(os.environ), pytest.MonkeyPatch.context() as changes:
         changes.setitem(sys.modules, "e2b", SimpleNamespace(SandboxException=RuntimeError))
-        for name in ("E2B_API_KEY", trial.TRIAL_OWNER_ENV, E2B_TRIAL_ENVIRONMENT_VARIABLE):
+        for name in ("E2B_API_KEY", TRIAL_OWNER_ENV, E2B_TRIAL_ENVIRONMENT_VARIABLE):
             changes.delenv(name, raising=False)
         if source == "key":
             changes.setenv("E2B_API_KEY", "test")
         elif source == "owner":
-            changes.setenv(trial.TRIAL_OWNER_ENV, "shared")
+            changes.setenv(TRIAL_OWNER_ENV, "shared")
         elif source == "class":
             changes.setenv(E2B_TRIAL_ENVIRONMENT_VARIABLE, "example:Trial")
         reaped = []

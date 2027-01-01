@@ -713,7 +713,6 @@ def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None
 
 __all__ = [
     "COPY_MODES_TEMPLATE_SUFFIX",
-    "TRIAL_OWNER_ENV",
     "TRIAL_OWNER_METADATA_KEY",
     "E2BTrialEnvironment",
     "TemplateNotPreparedError",
