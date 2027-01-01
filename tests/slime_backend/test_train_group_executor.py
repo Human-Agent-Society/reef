@@ -337,6 +337,8 @@ def test_create_train_groups_validates_actor_weight_sync_override_before_launchi
     [
         ({"use_checkpoint_opt_param_scheduler": True}, {}, (False, True), (True, False)),
         ({}, {"use_checkpoint_opt_param_scheduler": True}, (True, False), (False, True)),
+        ({"override_opt_param_scheduler": False}, {}, (False, False), (True, False)),
+        ({}, {"override_opt_param_scheduler": False}, (True, False), (False, False)),
         ({}, {}, (True, False), (True, False)),
     ],
 )
@@ -413,7 +415,14 @@ def test_create_train_groups_resolves_default_scheduler_override_after_role_over
             critic_group.args.override_opt_param_scheduler,
             critic_group.args.use_checkpoint_opt_param_scheduler,
         ) == expected_critic
+        assert actor_group.args.reef_override_opt_param_scheduler_disabled is (
+            actor_overrides.get("override_opt_param_scheduler") is False
+        )
+        assert critic_group.args.reef_override_opt_param_scheduler_disabled is (
+            critic_overrides.get("override_opt_param_scheduler") is False
+        )
         assert args.override_opt_param_scheduler is False
+        assert args.reef_override_opt_param_scheduler_disabled is False
     finally:
         for group in (critic_group, actor_group):
             if group is not None:

@@ -83,7 +83,7 @@ class SlimeArguments(Namespace):
     use_checkpoint_opt_param_scheduler: bool = False
     # Whether load_start_checkpoint deferred the automatic override_opt_param_scheduler default to role derivation.
     reef_auto_override_opt_param_scheduler: bool = False
-    # Whether job options explicitly set override-opt-param-scheduler to false (omitted by native_arguments).
+    # Whether job options or role overrides explicitly set override_opt_param_scheduler to false.
     reef_override_opt_param_scheduler_disabled: bool = False
     no_load_optim: bool = False
     # Slime's --keep-old-actor: the workers keep a copy of the checkpoint that they loaded when they started.
