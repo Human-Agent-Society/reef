@@ -17,6 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.harness_jobs import job_services
 from tests.train.harness_backend.methods.reefine.support import TREE, Served, designed, reefine_step, step_workspace
 
@@ -966,3 +968,30 @@ def test_a_long_trace_reaches_the_agent_without_using_a_long_argument(tmp_path, 
     )
     answer = answer_with_agent(workspace, services, TREE, ASK, agent_of(binary))
     assert answer.notes["agent"]["exit_code"] == 0
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.text(alphabet='acb"\\\n\t☃', min_size=2, max_size=24))
+def test_trial_observes_literal_argument_values_as_separate_texts(value: str) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    message = {
+        "content": [{"text": "alpha"}, {"text": "beta"}],
+        "tool_calls": [{"function": {"name": "lookup", "arguments": json.dumps({"items": [{"key": value}]})}}],
+    }
+    code = """
+import { messageTexts } from "./trial_messages.mjs";
+import { readFileSync } from "node:fs";
+console.log(JSON.stringify(messageTexts(JSON.parse(readFileSync(0, 'utf8')))));
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", code],
+        cwd=reefine_agent.TRIAL_DRIVER.parent,
+        input=json.dumps(message),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert json.loads(result.stdout) == ["alpha", "beta", "lookup", value]

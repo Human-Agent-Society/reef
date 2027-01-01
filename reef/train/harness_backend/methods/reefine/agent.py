@@ -193,6 +193,7 @@ def launch_pi(
         (home / "trial-script.json").write_text(json.dumps(script), encoding="utf-8")
         driver = home / "trial-driver.mjs"
         shutil.copyfile(TRIAL_DRIVER, driver)
+        shutil.copyfile(TRIAL_DRIVER.with_name("trial_messages.mjs"), home / "trial_messages.mjs")
         argv = ["node", str(driver)]
     outcome = launch_agent(
         descriptor,
