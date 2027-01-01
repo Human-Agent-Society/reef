@@ -2,13 +2,7 @@
 
 from __future__ import annotations
 
-
 import pytest
-from tests.support.component_trainers import advance_job
-from tests.support.coordination import memory_coordination
-from tests.support.request_training import add_trajectories, give_requests, request_trainer
-from tests.support.runtime_stubs import RecordingComponent
-from tests.support.samples import open_sample_store
 
 from reef.control.trainers.trainer_requests import TrainerRequests
 from reef.control.training_requests import ScenarioTrainingRequests, TrainingRequestQueue
@@ -26,6 +20,11 @@ from reef.core.work.training_requests import (
 )
 from reef.protocol.base import MessageError
 from reef.storage.scenario.records import RecordConflictError
+from tests.support.component_trainers import advance_job
+from tests.support.coordination import memory_coordination
+from tests.support.request_training import add_trajectories, give_requests, request_trainer
+from tests.support.runtime_stubs import RecordingComponent
+from tests.support.samples import open_sample_store
 
 
 def request(request_id: str, text: str | None = None) -> TrainingRequest:

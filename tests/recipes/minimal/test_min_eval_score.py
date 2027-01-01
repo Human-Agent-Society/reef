@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from reef_client.recipe import Reef
-from tests.support.served_app import Served
 
 from reef.core.recipe_rounds.manifest import RecipeBudget
 from reef.core.recipe_rounds.round_task import RoundContext
+from tests.support.served_app import Served
 
 SCRIPT = Path(__file__).with_name("min_eval_score.py")
 

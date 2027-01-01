@@ -29,7 +29,6 @@ from reef.core.trajectory.payloads import (
     without_patch,
 )
 
-
 #: The finish reasons of a reply that the token limit cut short: of a chat completion, a response and a message.
 #: A chat completion's ``length`` does not tell a stop at the context window from one at ``max_tokens``, and counts
 #: either way; a message names a stop at the context window, and it counts too. A response that would pass the

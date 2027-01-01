@@ -12,11 +12,6 @@ from threading import Event, Thread
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import TEST_METHOD
-from tests.support.polling import wait_until
-from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects
-from tests.support.serving import publish_loaded
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher_lifecycle
@@ -32,6 +27,11 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import TEST_METHOD
+from tests.support.polling import wait_until
+from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects
+from tests.support.serving import publish_loaded
 
 
 class StepJobs(StubTrainingComponent):

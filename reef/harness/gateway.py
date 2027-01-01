@@ -35,7 +35,6 @@ from reef_client.provider_protocol import (
     response_events,
     usage_of,
 )
-
 from reef_client.serve import CapturedTurn, Exchange, Relay
 from reef_client.upstream import UpstreamPool
 

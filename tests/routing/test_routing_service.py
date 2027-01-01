@@ -18,19 +18,6 @@ from typing import Any
 import pytest
 from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ClientResponse, ServerTimeoutError, web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.routing.routing_fakes import (
-    ROUTER_HASH,
-    SELECTION_TOKEN,
-    SERVICE_TOKEN,
-    provider_models,
-    routing_adapter,
-    routing_dispatcher,
-    routing_headers,
-    running_router,
-)
-from tests.support.coordination import memory_coordination
-from tests.support.delegating_handlers import lazy_stream
-from tests.support.runtime_stubs import DeclaredFacts
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import REQUEST_HANDLING_KEY, create_app
@@ -52,6 +39,19 @@ from reef.routing.preview import PreviewSettings
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.routing.routing_fakes import (
+    ROUTER_HASH,
+    SELECTION_TOKEN,
+    SERVICE_TOKEN,
+    provider_models,
+    routing_adapter,
+    routing_dispatcher,
+    routing_headers,
+    running_router,
+)
+from tests.support.coordination import memory_coordination
+from tests.support.delegating_handlers import lazy_stream
+from tests.support.runtime_stubs import DeclaredFacts
 
 
 def provider_server(*routes: tuple[str, str, web.Handler]) -> TestServer:

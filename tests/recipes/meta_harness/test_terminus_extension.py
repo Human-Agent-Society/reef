@@ -5,9 +5,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from tests.support.harness_jobs import HarnessJobs, deployed_live, rebuilt_live
-from tests.support.harness_service import create_harness_scenario, harness_dispatcher, run_step
-from tests.support.strategies import resolve_task_scorer
 
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.plugins import class_reference
@@ -16,6 +13,9 @@ from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.settings import HarnessJobSettings
+from tests.support.harness_jobs import HarnessJobs, deployed_live, rebuilt_live
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher, run_step
+from tests.support.strategies import resolve_task_scorer
 
 SEED = HarnessTree({"rules.md": "Answer carefully.\n"})
 EXTENSION = """\

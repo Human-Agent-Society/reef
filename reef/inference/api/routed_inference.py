@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from aiohttp import ClientError
+
 from reef.core.errors import ServiceUnavailableError, UpstreamStatusError, inference_aborted
 from reef.core.http.wire import RequestHeaders, parse_request_headers, with_request_tags
 from reef.core.records_types import FALLBACK_RECORD_KEY, UNENCODABLE_RECORD_ERRORS, fallback_record_payload

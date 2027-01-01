@@ -15,7 +15,6 @@ from urllib.parse import quote
 
 import pytest
 from aiohttp import ClientSession
-from tests.support.queue_transport import headers, queue_server
 
 from reef.core.http.data import log_line, parse_log_line, parse_time, task_incarnation, task_response, work_item
 from reef.core.http.resources import RESOURCES
@@ -25,6 +24,7 @@ from reef.core.work.queue import WorkItem, WorkLogLine
 from reef.data.wire import claim_for, verify_claim, verify_log_claim
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkLeaseLostError
+from tests.support.queue_transport import headers, queue_server
 
 ROUND: dict[str, JsonValue] = {
     "run_id": "a" * 32,
@@ -468,9 +468,8 @@ def test_log_logger_names_must_be_strings(logger: object) -> None:
 
 
 def test_data_routes_and_legacy_resources_share_one_definition() -> None:
-    from reef.core.http.resources import DATA_ROUTES
+    from reef.core.http.resources import DATA_ROUTES, check_resources
     from reef.core.http.resources import RESOURCES as HTTP_RESOURCES
-    from reef.core.http.resources import check_resources
     from reef.core.http.routes import Route, check_routes
 
     assert RESOURCES is HTTP_RESOURCES

@@ -5,9 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tests.support.harbor_tasks import DOCUMENT
-
 from reef.core.tasks.harbor import HarborTask
+from tests.support.harbor_tasks import DOCUMENT
 
 
 def write_workspace_task(task_dir: Path, port: int) -> Path:

@@ -16,15 +16,6 @@ import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
-from tests.support.job_data import content_job_id, job_data_ref
-from tests.support.local_rounds import run_rounds
-from tests.support.round_scripts import TOKEN
-from tests.support.served_app import Served
-from tests.support.serving import wait_for_serving
-from tests.support.tinker_client import MODEL, UNTRAINED, ModelClients, ModelSamplers, RemoteClient, SameSampler
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -72,6 +63,15 @@ from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.parameters import TinkerJobParameters
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.settings import TinkerSettings
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.job_data import content_job_id, job_data_ref
+from tests.support.local_rounds import run_rounds
+from tests.support.round_scripts import TOKEN
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
+from tests.support.tinker_client import MODEL, UNTRAINED, ModelClients, ModelSamplers, RemoteClient, SameSampler
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 class SampleObjective(ImportanceSamplingLoss):
@@ -1075,14 +1075,13 @@ def test_tinker_serves_its_snapshots_with_the_training_options_as_cli_text_gives
 
 
 def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(dispatcher_stack, tmp_path, objective):
-    from tests.support.request_training import request_body, scenario_samples
-
     from reef.artifact.memory import InMemoryRepositoryBackend
     from reef.control.assembly import assemble_dispatcher
     from reef.protocol.records import AgentRecord, RequestType
     from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
     from reef.storage.data.items import NewItem
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+    from tests.support.request_training import request_body, scenario_samples
 
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     settings = TinkerSettings(state_dir=str(tmp_path / "runtime"))

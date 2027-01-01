@@ -201,9 +201,10 @@ class TaggedStore(CaptureStore):
             self.observer.call_captured(turn)
 
     def drain(self) -> list[dict[str, Any]]:
-        """The captures since the last drain, with their tags; what one publish carries."""
+        """Return the tagged captures since the last drain and clear the underlying CaptureStore."""
         with self.guard:
             turns, self.tagged = self.tagged, []
+            super().clear()
             return turns
 
     def clear(self) -> int:

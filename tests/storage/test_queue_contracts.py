@@ -6,12 +6,12 @@ from dataclasses import dataclass
 from typing import Self
 
 import pytest
-from tests.support.coordination import memory_coordination
 
 from reef.core.messages import EmptyMessage, Message, read_text
 from reef.core.work import catalog
 from reef.core.work.queue import NewWork, QueueContract, WorkKind
 from reef.protocol.base import JsonValue, MessageError
+from tests.support.coordination import memory_coordination
 
 
 @dataclass(frozen=True)

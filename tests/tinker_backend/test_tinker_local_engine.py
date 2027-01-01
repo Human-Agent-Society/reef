@@ -11,9 +11,6 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import yaml
-from tests.support.config_helpers import connect_training_objects
-from tests.support.job_data import content_job_id, job_data_ref
-from tests.support.runtime_stubs import RunningEngines
 
 from reef.artifact.artifact import Artifact
 from reef.config.parsing import service_config_from_mapping
@@ -38,6 +35,9 @@ from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
+from tests.support.config_helpers import connect_training_objects
+from tests.support.job_data import content_job_id, job_data_ref
+from tests.support.runtime_stubs import RunningEngines
 
 TOKENS = ("REEF_REMOTE_CONTROL_TOKEN", "REEF_REMOTE_INFERENCE_TOKEN")
 #: What the engines load: the adapter at each snapshot's sampler path, at the configs' LoRA rank.

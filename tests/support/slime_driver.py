@@ -13,15 +13,14 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.support.job_data import job_data_ref
-from tests.support.slime_stack import batch_for, parameters, worker_args
-
 from reef.core.training_jobs import JobStatus
 from reef.storage.data.training_job import TrainingJob
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend.component import SlimeTrainingComponent
 from reef.train.slime_backend.settings import SlimeSettings
+from tests.support.job_data import job_data_ref
+from tests.support.slime_stack import batch_for, parameters, worker_args
 
 SETTINGS = SlimeSettings(
     arguments=("--seq-length=4096", "--hf-checkpoint=/models/test"),

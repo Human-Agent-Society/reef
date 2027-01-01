@@ -550,6 +550,9 @@ Says what the deployment supports: ``start_id``, and on request the Harbor packa
 
 .. container:: config
 
+   ``automatic_inputs_digest`` : boolean
+       Whether a scenario's ``artifact_evaluation`` accepts the same ``expected_inputs_digest`` as a direct start.
+
    ``expected_inputs_digest`` : boolean
        Whether `Start an evaluation`_ can require the caller's input digest.
 
@@ -579,7 +582,7 @@ Says what the deployment supports: ``start_id``, and on request the Harbor packa
 
    .. code:: json
 
-      {"evaluation_start_id": true, "expected_inputs_digest": true,
+      {"evaluation_start_id": true, "expected_inputs_digest": true, "automatic_inputs_digest": true,
        "harbor_packages": {"source": "catalog", "standalone": true, "services": true, "task_services": false}}
 
 This read creates no sandbox, and cannot check the version or the capacity of a worker. Each attempt checks its
@@ -661,6 +664,12 @@ Reads the state, the scores and the progress of one evaluation.
 **Response:** 200 with the fields of `Start an evaluation`_ and ``progress`` (the table below). When the evaluation
 pinned its task files, ``request.task_digests`` lists the file digest of each task, in the order of
 ``request.task_names``.
+
+With ``evaluation.require-pinned-inputs``, a new evaluation always saves these versions. Older evaluations without
+them stay readable and cancellable. A retry or resume gets 409. Workers refuse template and trial work with no
+saved version. Start a new evaluation to run the current inputs. Before enabling this setting, finish or cancel
+unversioned work and save policies with verified digests. Upgrade every reader of stored policies before writing
+the new field. Use the same setting on control and all evaluation workers.
 
 ``progress`` is null when Reef keeps no rollouts of the evaluation. It stays after the queue deletes the rollouts:
 

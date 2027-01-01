@@ -10,11 +10,6 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.artifact_versions import ImportingComponent
-from tests.support.coordination import memory_coordination
-from tests.support.polling import async_wait_for_value, wait_until
-from tests.support.runtime_stubs import live_objects
-from tests.support.trajectory_uploads import dispatcher_for, upload_live
 
 from reef.artifact.files import directory_checksum
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -31,6 +26,11 @@ from reef.storage.data.items import StoredItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.polling import async_wait_for_value, wait_until
+from tests.support.runtime_stubs import live_objects
+from tests.support.trajectory_uploads import dispatcher_for, upload_live
 
 DATA = "/reef/namespaces/acme/data"
 

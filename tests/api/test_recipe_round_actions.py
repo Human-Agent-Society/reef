@@ -14,11 +14,6 @@ from pathlib import Path
 import pytest
 import sqlalchemy.event
 from aiohttp.test_utils import TestClient
-from tests.support.polling import became_true
-from tests.support.records import inference, report
-from tests.support.round_scripts import TOKEN, SavingComponent, bearer
-from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
-from tests.support.trajectory_uploads import UploadComponent, dispatcher_for, served
 
 from reef.artifact.backend import DefaultStart
 from reef.control.dispatcher import Dispatcher
@@ -32,6 +27,11 @@ from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.report_context import ReportContext
 from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.record_items import ItemRecordStore
+from tests.support.polling import became_true
+from tests.support.records import inference, report
+from tests.support.round_scripts import TOKEN, SavingComponent, bearer
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
+from tests.support.trajectory_uploads import UploadComponent, dispatcher_for, served
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUND = "/reef/scenarios/s/rounds/v1"

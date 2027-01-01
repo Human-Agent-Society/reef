@@ -11,8 +11,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from tests.support.runtime_stubs import RunningEngines, StubInferenceRuntime
-from tests.support.serving import Engines
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -39,6 +37,8 @@ from reef.inference.residency import (
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, OpenedEngines, ServingEngines
 from reef.inference.types import InferenceOwnerLostError, RuntimeContractError, full_weight_name
 from reef.protocol.base import ReefError
+from tests.support.runtime_stubs import RunningEngines, StubInferenceRuntime
+from tests.support.serving import Engines
 
 
 def full(number: int) -> str:

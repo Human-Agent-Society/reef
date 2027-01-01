@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+
 from tests.support.example_entrypoints import install_harbor_protocol, load_harness
 
 pytestmark = pytest.mark.property

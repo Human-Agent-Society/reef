@@ -13,10 +13,6 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 from sqlalchemy import event
-from tests.support.polling import became_true
-from tests.support.recipe_sources import tar_gz
-from tests.support.records import inference, report
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
 from reef.control.operations.recipe_rounds import run_deadline
@@ -67,6 +63,10 @@ from reef.execution.sandbox.round_machine import HostTrials, RoundTrials
 from reef.execution.sandbox.round_trial import RoundTrial
 from reef.protocol.base import ReefError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.polling import became_true
+from tests.support.recipe_sources import tar_gz
+from tests.support.records import inference, report
+from tests.support.trajectory_uploads import dispatcher_for
 
 SRC_ONLY = b"""\
 schema: reef.recipe/1

@@ -10,8 +10,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import COMPONENT, PI_SEED, HarnessJobs, changed_rules, harness_jobs
-from tests.support.harness_service import create_harness_scenario, harness_dispatcher, run_step
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
@@ -20,6 +18,8 @@ from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.harness.tree.tree import TreePatch
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.job_values import ArtifactTextFiles
+from tests.support.harness_jobs import COMPONENT, PI_SEED, HarnessJobs, changed_rules, harness_jobs
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher, run_step
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 MARKED = PI_SEED.apply(MARKER)

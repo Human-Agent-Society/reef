@@ -10,10 +10,10 @@ import time
 from pathlib import Path
 
 import pytest
-from tests.support.polling import wait_until, written_pid
 
 from reef.execution.executor.base import Executor, ExecutorLaunch, LaunchCancellation, WorkerSpec, resolve
 from reef.execution.executor.failure import ExecutorFailedError
+from tests.support.polling import wait_until, written_pid
 
 
 class Counter:
