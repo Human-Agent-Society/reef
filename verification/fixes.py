@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 
 from verification.history import FIX, check_generated, git
@@ -107,10 +108,16 @@ def baseline_entries(base: str) -> list[tuple[str, str]]:
 
 
 def parse_properties(path: str, source: str | bytes) -> dict[str, str]:
+    """Keep each comparison independent while sharing the parsing of unchanged Git blobs."""
+    return dict(property_entries(path, source))
+
+
+@lru_cache(maxsize=1024)
+def property_entries(path: str, source: str | bytes) -> tuple[tuple[str, str], ...]:
     """Compare executable definitions without function names, comments or docstrings."""
     needle: str | bytes = b"given" if isinstance(source, bytes) else "given"
     if needle not in source:
-        return {}
+        return ()
     tests = {}
     for test in ast.parse(source, filename=path).body:
         if not isinstance(test, ast.FunctionDef) or not test.name.startswith("test_"):
@@ -129,7 +136,7 @@ def parse_properties(path: str, source: str | bytes) -> dict[str, str]:
             test.name = ""
             test.decorator_list = decorators
             tests[node] = ast.dump(test)
-    return tests
+    return tuple(tests.items())
 
 
 def properties(path: str, blob: str) -> dict[str, str]:
