@@ -229,3 +229,65 @@ def test_bare_annotation_evaluates_the_attribute_or_subscript_target(policy, ali
     findings = policy.inspect_source(source, "reef/example.py")
     expected = [] if error == "KeyError" else [call]
     assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@given(
+    definition=st.sampled_from(["from contextlib import suppress as ignore", "ignore = print"]),
+    exception=st.sampled_from(["Exception", "BaseException", "ValueError"]),
+    program=st.sampled_from(
+        [
+            "def run(): CALL\nrun()\nignore = print",
+            "class Holder:\n    ignore = print\n    items = [CALL for item in (1,)]",
+            "class Holder:\n    ignore = print\n    class Child:\n        item = CALL",
+            "try: pass\nexcept OSError: ignore = print\nCALL",
+            "try: raise OSError\nexcept KeyError: ignore = print\nexcept OSError: CALL",
+            "enabled and (ignore := print)\nCALL",
+            "enabled or (ignore := print)\nCALL",
+            "while enabled: ignore = print\nCALL",
+            "match value:\n    case [ignore]: pass\n    case _: CALL",
+        ]
+    ),
+)
+def test_possible_suppression_survives_paths_that_do_not_rebind_it(policy, definition, exception, program):
+    call = f"ignore({exception})"
+    source = definition + "\n" + program.replace("CALL", call)
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = [call] if "contextlib" in definition and exception != "ValueError" else []
+    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "body",
+    [
+        "match value:\n    case ignore: ignore(Exception)",
+        "match value:\n    case [*ignore] if ignore(Exception): pass",
+        "match value:\n    case {**ignore}: ignore(Exception)",
+        "match value:\n    case ignore: pass\nignore(Exception)",
+        "(ignore := print) and enabled\nignore(Exception)",
+        "try: ignore = print\nexcept OSError: ignore = print\nignore(Exception)",
+        "try: pass\nfinally: ignore = print\nignore(Exception)",
+        "def run(): ignore(Exception)\nignore = print\nrun()",
+    ],
+)
+def test_definite_rebinding_hides_the_suppressor(policy, body):
+    findings = policy.inspect_source("from contextlib import suppress as ignore\n" + body, "reef/example.py")
+    assert not [finding for finding in findings if finding.rule == "broad-except"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "body",
+    [
+        "values = [ignore(Exception) for item in (1,)]",
+        "class Inner:\n        value = ignore(Exception)",
+    ],
+)
+def test_nested_bodies_skip_class_imports_but_the_outer_iterable_sees_them(policy, body):
+    source = (
+        "ignore = print\nclass Outer:\n    from contextlib import suppress as ignore\n"
+        f"    {body}\n    more = [item for item in ignore(Exception)]"
+    )
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == [len(source.splitlines())]
