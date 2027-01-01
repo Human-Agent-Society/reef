@@ -284,3 +284,17 @@ def test_moving_an_optional_dependency_to_import_time_runs_the_wheel_suite(defer
         result = selector.wheel_suite([modified(selector, path)], {path: (before, after)}, frozenset(), CHECKOUT)
         assert result.full
         assert f"{path}: imports transformers" in result.reasons
+
+
+@given(st.sampled_from(["def", "async def"]), st.sampled_from(["transformers", "numpy", "torch"]))
+def test_moving_a_dynamic_import_into_a_return_annotation_runs_the_suite(kind, dependency):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[2] / ".github/scripts"))
+        selector = importlib.import_module("select_wheel_suite")
+        path = "reef/core/example.py"
+        prefix = f"from importlib import import_module as load\n{kind} fn()"
+        before = prefix + f":\n    return load('{dependency}')"
+        after = prefix + f" -> load('{dependency}'):\n    pass"
+        result = selector.wheel_suite([modified(selector, path)], {path: (before, after)}, frozenset(), CHECKOUT)
+        assert result.full
+        assert f"{path}: imports {dependency}" in result.reasons

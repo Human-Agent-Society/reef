@@ -97,7 +97,7 @@ def top_level_imports(source: str, *, eager: bool = False) -> set[str]:
     An import is an import statement, a call of ``importlib.import_module`` or ``__import__``, under any name that
     ``source`` gives it, with a literal module name, or a literal class reference such as ``"package.module:Class"``,
     which Reef's plugin loader imports. With ``eager``, skip deferred function bodies but include class bodies,
-    function defaults and decorators, which run when their enclosing module loads."""
+    function signatures and decorators, which run when their enclosing module loads."""
     tree = ast.parse(source)
     loaders = {"__import__", "import_module", "importlib.import_module"}
     for node in ast.walk(tree):
@@ -111,6 +111,8 @@ def top_level_imports(source: str, *, eager: bool = False) -> set[str]:
             pending.append(node.args)
             if not isinstance(node, ast.Lambda):
                 pending.extend(node.decorator_list)
+                if node.returns is not None:
+                    pending.append(node.returns)
         else:
             pending.extend(ast.iter_child_nodes(node))
         if isinstance(node, ast.Import):
