@@ -366,7 +366,7 @@ def test_steady_state_publisher_round_writes_no_work_request_receipts(tmp_path: 
         def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
             return (scenario,)
 
-        def get_optional(self, name: str) -> SimpleNamespace | None:
+        def get_settled(self, name: str) -> SimpleNamespace | None:
             return scenario if name == "demo" else None
 
         @contextmanager
