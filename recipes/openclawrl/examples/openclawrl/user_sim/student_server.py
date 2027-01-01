@@ -57,10 +57,14 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 # Match a direct write request. "Add more detail before saving it to the file" is a rewrite.
 FILE_REQUEST = re.compile(
     r"\b(?:append|add|save|write|put)\s+"
-    r"(?:(?:it|this|that|them|everything|(?:(?:the|your|my)\s+)?(?:answers?|solutions?|work|results?))\s+)?"
+    r"(?:(?:it|this|that|them|everything|(?:all\s+)?(?:(?:the|your|my)\s+)?(?:answers?|solutions?|work|results?))\s+)?"
     r"(?:(?:to|into|in|at|onto)\s+)?(?:the (?:end|bottom) of\s+)?"
     r"(?:(?:the|my|your)\s+)?(?:homework\s+)?(?:file\b|homework/)"
 )
+# A comma alone can introduce an aside inside a negation. Start a new
+# instruction only after an action, e.g. "don't overwrite it, just append".
+NEXT_ACTION = re.compile(r"\b(?:overwrite|delete|replace|erase|save|append|write|put|add)\b[^,]*,")
+WRITE_CONDITION = re.compile(r"^\s*,?\s*(?:only\s+)?(?:after|if|once|when|unless|until|provided)\b")
 DEFERRED_FILE_REQUEST = re.compile(r"\b(?:not|never|don'?t|won'?t|shouldn'?t|before|until)\b")
 
 
@@ -148,8 +152,11 @@ class StudentSession:
         # outage must use the phase of this conversation when choosing its scripted response.
         # A parenthetical between commas can separate "do not" from "save".
         for clause in re.split(r"[.!?;]|\bbut\b", reaction.casefold().replace("\u2019", "'")):
-            request = FILE_REQUEST.search(clause)
-            if request and not DEFERRED_FILE_REQUEST.search(clause, 0, request.start()):
+            clause = re.sub(r"\b(?:do not|don'?t) forget to\b", "", clause)
+            for request in FILE_REQUEST.finditer(clause):
+                prefix = NEXT_ACTION.split(clause[: request.start()])[-1]
+                if DEFERRED_FILE_REQUEST.search(prefix) or WRITE_CONDITION.match(clause[request.end() :]):
+                    continue
                 self.phase = "write"
                 break
         self._current = reaction

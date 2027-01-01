@@ -628,7 +628,16 @@ def test_a_reaction_that_raises_still_unblocks_the_session(student_server):
 
 
 @pytest.mark.parametrize("fallback", [None, "it's 15 - 6 = 9"])
-@pytest.mark.parametrize("line", ["Great, now append it to the homework file", "Save it to homework/3.txt."])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Great, now append it to the homework file",
+        "Save it to homework/3.txt.",
+        "Append all the answers to the homework file.",
+        "Don't overwrite the file, just append the answers to the end of the homework file.",
+        "Don't forget to save it to the file.",
+    ],
+)
 def test_student_remembers_the_request_to_save_across_a_persona_failure(student_server, line, fallback):
     session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
     replies = iter([line, fallback])
@@ -643,6 +652,8 @@ def test_student_remembers_the_request_to_save_across_a_persona_failure(student_
     "line",
     [
         "Don't save it to the file yet. Please rewrite it.",
+        "Save it to the file only after you rewrite it naturally.",
+        "Append all the answers to the file, once you fix the style.",
         "Do not, under any circumstances, save it to the file yet.",
         "Please add more detail before saving it to the file.",
         "Please add more detail before you save it to the file.",
@@ -672,4 +683,18 @@ def test_only_affirmative_file_requests_advance_the_student(student_server, verb
     session._finish(f"{negation}{aside} {request} yet.")
     assert session.phase == "review"
     session._finish(f"Looks good, now {request}, don't overwrite.")
+    assert session.phase == "write"
+
+
+@given(
+    lead=st.sampled_from(["Don't forget to", "Don't overwrite the file, just", "Please"]),
+    answer=st.sampled_from(["all the answers", "all the solutions", "the answers", "everything"]),
+    condition=st.sampled_from(["only after", "provided", "if", "once", "when"]),
+)
+def test_file_requests_wait_for_a_required_rewrite(student_server, lead, answer, condition):
+    request = f"{lead} append {answer} to the homework file"
+    session = student_server.StudentSession(dict(PROBLEM))
+    session._finish(f"{request} {condition} you fix the style.")
+    assert session.phase == "review"
+    session._finish(f"{request}, don't overwrite it.")
     assert session.phase == "write"
