@@ -19,7 +19,7 @@ from aiohttp.typedefs import Handler
 from reef.config.settings import ServiceSettings
 from reef.core.errors import ServiceUnavailableError
 from reef.core.http.web import add_public_route
-from reef.core.http.wire import SCENARIO_HEADER
+from reef.core.http.wire import SCENARIO_HEADER, decode_header_value
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.inference.api.served_models import ServedModelsCache
@@ -197,7 +197,7 @@ def add_replica_routing(
 
     @web.middleware
     async def route_manifest_scenarios(request: web.Request, handler: Handler) -> web.StreamResponse:
-        names = (name.strip() for name in request.headers.getall(SCENARIO_HEADER, ()))
+        names = (decode_header_value(name).strip() for name in request.headers.getall(SCENARIO_HEADER, ()))
         if (
             request.method == "POST"
             and request.path == "/v1/chat/completions"

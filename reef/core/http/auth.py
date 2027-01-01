@@ -23,7 +23,7 @@ from reef.core.errors import RequestStatusError
 from reef.core.http.errors import model_route, translate_error, translate_model_error
 from reef.core.http.public import ROUTES
 from reef.core.http.routes import PublicRoute, RouteTarget, ScopedCredential, routes_pattern
-from reef.core.http.wire import CLIENT_RECORDS_CUT_HEADER, ROLLOUT_HEADER, SCENARIO_HEADER
+from reef.core.http.wire import CLIENT_RECORDS_CUT_HEADER, ROLLOUT_HEADER, SCENARIO_HEADER, decode_header_value
 from reef.protocol.base import canonical_json
 
 #: The most seconds that a signed download URL stays valid.
@@ -495,7 +495,11 @@ def page_key_opens(request: web.Request, accepted: tuple[bytes, ...]) -> bool:
         return False
     # The page renders the header's scenario when present; refuse if any x-reef-scenario header names another
     # scenario, so repeated headers cannot bypass the page key's scenario check.
-    if any(value.strip() != scenario for key, value in request.headers.items() if key.lower() == "x-reef-scenario"):
+    if any(
+        decode_header_value(value).strip() != scenario
+        for key, value in request.headers.items()
+        if key.lower() == "x-reef-scenario"
+    ):
         return False
     expected_keys = (page_key_for_digest(digest, scenario).encode("utf-8") for digest in accepted)
     return constant_time_match(key.encode("utf-8"), expected_keys)
@@ -600,7 +604,7 @@ def client_refusal(request: web.Request, credential: ClientCredential) -> str | 
     method = "GET" if request.method == "HEAD" else request.method
     if (method, path) not in CLIENT_ROUTES:
         return f"a client token does not open {request.method} {request.path}"
-    named = [name.strip() for name in request.headers.getall(SCENARIO_HEADER, ())]
+    named = [decode_header_value(name).strip() for name in request.headers.getall(SCENARIO_HEADER, ())]
     if len(named) > 1:
         return f"a client token takes one {SCENARIO_HEADER} header"
     if "scenario" in request.match_info:

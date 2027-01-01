@@ -71,17 +71,36 @@ class RequestHeaders:
     session_digest: str | None = None
 
 
+def decode_header_value(value: str) -> str:
+    """Decode an HTTP header string read with UTF-8 ``surrogateescape`` into valid Unicode.
+
+    ASCII values return unchanged. Bytes that form valid UTF-8 stay UTF-8; bytes that do not (such as Latin-1 sent by
+    ``http.client``, ``urllib``, or ``ReefClient``) are decoded as Latin-1. Any remaining lone surrogate is replaced
+    with ``?`` so no surrogate enters stored records.
+    """
+    if value.isascii():
+        return value
+    try:
+        raw = value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "replace").decode("utf-8")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
 def scenario_header(headers: Mapping[str, str]) -> str:
     """The scenario that a request's headers name; ``HeaderError`` without a scenario."""
-    normalized = {key.lower(): value for key, value in headers.items()}
-    scenario = normalized.get(SCENARIO_HEADER, "").strip()
+    normalized = {decode_header_value(key).lower(): value for key, value in headers.items()}
+    scenario = decode_header_value(normalized.get(SCENARIO_HEADER, "")).strip()
     if not scenario:
         raise HeaderError(f"missing or empty {SCENARIO_HEADER}")
     return scenario
 
 
 def parse_request_headers(headers: Mapping[str, str], request_type: RequestType) -> RequestHeaders:
-    normalized = {key.lower(): value for key, value in headers.items()}
+    normalized = {decode_header_value(key).lower(): decode_header_value(value) for key, value in headers.items()}
     scenario = scenario_header(headers)
 
     tags = {
@@ -96,7 +115,7 @@ def parse_request_headers(headers: Mapping[str, str], request_type: RequestType)
         request_type=request_type,
         tags=tags,
         parent=normalized.get(PARENT_HEADER, "").strip() or None,
-        session_digest=hashlib.sha256(session.encode()).hexdigest() if session else None,
+        session_digest=hashlib.sha256(session.encode("utf-8")).hexdigest() if session else None,
     )
 
 
@@ -171,7 +190,11 @@ class ReportPayload:
 
 def with_request_tags(payload: Mapping[str, Any], parsed: RequestHeaders) -> Mapping[str, Any]:
     """Copy inference tags, the declared parent and a digest of the session header into record metadata.
-    Only the header can set the digest. A proxy can set the trajectory-scope tag to partition its callers."""
+    Only the header can set the digest. A proxy can set the trajectory-scope tag to partition its callers.
+
+    Non-mapping ``metadata`` or ``metadata.tags`` values from the client body are ignored only when header values
+    must be written, so tagging an answered call never fails record construction.
+    """
     if parsed.request_type is not RequestType.INFERENCE:
         return payload
     supplied = payload.get("metadata")
@@ -179,12 +202,13 @@ def with_request_tags(payload: Mapping[str, Any], parsed: RequestHeaders) -> Map
         isinstance(supplied, Mapping) and "session_key_sha256" in supplied
     ):
         return payload
-    metadata = dict(supplied or {})
+    metadata = dict(supplied) if isinstance(supplied, Mapping) else {}
     metadata.pop("session_key_sha256", None)
     if parsed.session_digest:
         metadata["session_key_sha256"] = parsed.session_digest
     if parsed.tags:
-        metadata["tags"] = {**(metadata.get("tags") or {}), **parsed.tags}
+        existing_tags = metadata.get("tags")
+        metadata["tags"] = {**(existing_tags if isinstance(existing_tags, Mapping) else {}), **parsed.tags}
     if parsed.parent:
         metadata["parent"] = parsed.parent
     return {**payload, "metadata": metadata}

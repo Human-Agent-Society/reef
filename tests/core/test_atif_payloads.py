@@ -10,6 +10,7 @@ import pytest
 from harbor.models.trajectories import Trajectory
 from tests.support.conversations import conversation
 
+from reef.core.records_types import safe_ascii_json
 from reef.core.trajectory import atif
 from reef.core.trajectory.atif import TrajectoryBuilder, make_trajectory
 from reef.core.trajectory.atif_calls import (
@@ -178,6 +179,75 @@ def test_tool_arguments_that_cannot_be_read_or_written_stay_as_their_text(argume
     canonical_json(trajectory).encode()
     assert provider_payload(atif_call(payload)) == payload
     assert normalize_tool_call(tool_call)["function"]["arguments"] == {}
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "assistant", "content": None, "tool_calls": "bad"},
+        {"role": "assistant", "content": None, "tool_calls": 42},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": "bad"}]},
+    ],
+    ids=["tool-calls-str", "tool-calls-int", "function-str"],
+)
+def test_openai_chat_elements_tolerates_malformed_tool_calls_and_function(message: dict) -> None:
+    payload = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "response": {"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]},
+    }
+    record = AgentRecord("r", "s", RequestType.INFERENCE, payload, 1.0, artifact_id="a1")
+    trajectory = make_trajectory([record]).trajectory
+    canonical_json(trajectory).encode()
+    assert provider_payload(atif_call(payload)) == payload
+
+
+def test_fallback_record_is_distinguishable_from_an_empty_reply() -> None:
+    raw = {
+        "encoding": "ascii_json",
+        "reason": "UnicodeEncodeError: surrogates not allowed",
+        "request_json": '{"messages":[{"content":"a\\ud83d","role":"user"}]}',
+        "response_json": '{"choices":[{"message":{"content":"b\\ud83d","role":"assistant"}}]}',
+    }
+    fallback = AgentRecord(
+        "fb", "s", RequestType.INFERENCE, {"raw_record": raw, "response": {}}, 1.0, artifact_id="a1"
+    )
+    trajectory = make_trajectory([fallback]).trajectory
+    assert trajectory["steps"] == [
+        {
+            "step_id": 1,
+            "source": "agent",
+            "message": "",
+            "extra": {"reef": {"patch": {"~": {"text_available": {"=": False}}}}},
+        }
+    ]
+    assert trajectory["extra"]["reef"]["records"][0]["payload"]["raw_record"] == raw
+
+
+def test_safe_ascii_json_encodes_non_finite_floats_and_fallbacks_as_strict_json() -> None:
+    def reject_constant(token: str) -> Any:
+        raise AssertionError(f"non-strict JSON constant: {token}")
+
+    shared = [float("inf"), float("-inf")]
+    encoded = safe_ascii_json(
+        {"score": float("nan"), "limits": shared, "again": shared, "text": "ok\ud83d", "flag": True}
+    )
+    assert encoded.isascii()
+    decoded = json.loads(encoded, parse_constant=reject_constant)
+    assert decoded == {
+        "again": ["Infinity", "-Infinity"],
+        "flag": True,
+        "limits": ["Infinity", "-Infinity"],
+        "score": "NaN",
+        "text": "ok\ud83d",
+    }
+
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    cyclic_decoded = json.loads(safe_ascii_json(cyclic), parse_constant=reject_constant)
+    assert isinstance(cyclic_decoded, str) and "{...}" in cyclic_decoded
+
+    oversized = json.loads(safe_ascii_json({"n": 10**5000, "message": "keep"}), parse_constant=reject_constant)
+    assert oversized == "<unencodable dict>"
 
 
 def test_private_fields_stay_in_extra_and_tools_take_the_function_schema() -> None:
