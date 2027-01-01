@@ -21,7 +21,7 @@ The scenario storage archives the partition of a scenario with the scenario.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -135,6 +135,24 @@ class TaskFileStore(Plugin, ABC):
         The store moves the files out of ``partition`` into an archive. A partition without files gives ``()``. The
         scenario storage calls it with the name of a scenario when it archives that scenario.
         """
+
+    def publication(self) -> AbstractContextManager[None]:
+        """Exclude reclamation while a publisher resolves files and commits their references."""
+        return nullcontext()
+
+    def reused(self, partition: str, digest: str) -> None:
+        """Start a fresh grace period when a publisher reuses an existing directory."""
+
+    def reclaim_unused(
+        self, referenced: Callable[[set[tuple[str, str]]], set[tuple[str, str]]], *, now: float, ttl: float
+    ) -> int:
+        """Remove unused data files after ``ttl``, returning the number removed.
+
+        The callback takes and returns sets of (partition, digest) pairs. A store opting in must call
+        ``referenced`` while it excludes concurrent publications and must keep
+        directories held by readers. Existing plugins retain their files.
+        """
+        return 0
 
     def close(self) -> None:
         """Release the resources of the store. A second call does nothing. The default holds none."""

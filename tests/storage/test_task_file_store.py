@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import tracemalloc
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Self
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.config.settings import ServiceSettings
 from reef.core.config import config_option
@@ -267,6 +271,30 @@ def test_the_local_file_store_contains_a_complete_directory_by_partition_digest_
             files.contains("data/acme", "../" + digest, "tricky-task")
 
 
+def test_the_local_file_store_names_its_partitions_again_after_a_restart(tmp_path):
+    """The store hashes the name of a partition, so it keeps the names it wrote beside the directories, and
+    ``digests`` and ``delete`` work on them in a later process."""
+    source = tmp_path / "source" / "task-a"
+    source.mkdir(parents=True)
+    (source / "instruction.md").write_text("Do the task.\n")
+    with closing(LocalTaskFileStore(tmp_path / "files")) as files:
+        digest = files.write("data/acme", source)
+        assert files.write("data/acme", source) == digest
+        assert files.digests() == (("data/acme", digest),)
+    with closing(LocalTaskFileStore(tmp_path / "files")) as reopened:
+        assert reopened.partitions() == ("data/acme",)
+        # Nothing has been held for a second or more yet.
+        assert reopened.digests(before=0.0) == ()
+        assert reopened.digests() == (("data/acme", digest),)
+        reopened.delete("data/acme", digest)
+        assert reopened.digests() == ()
+        assert not reopened.contains("data/acme", digest, "task-a")
+        # A missing digest is not an error, and a digest that is not one is refused.
+        reopened.delete("data/acme", digest)
+        with pytest.raises(ValueError, match="not a files digest"):
+            reopened.delete("data/acme", "../" + digest)
+
+
 @dataclass(frozen=True)
 class SubdirectorySettings(PluginSettings):
     subdirectory: str = config_option("", help="Subdirectory of the task files.")
@@ -320,3 +348,154 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
 def test_the_deployment_rejects_an_invalid_task_file_backend(backend):
     with pytest.raises(ValueError, match="task-file-backend"):
         ServiceSettings(task_file_backend=backend)
+
+
+def test_task_file_removal_retries_a_failed_read_only_tree_cleanup(tmp_path, monkeypatch):
+    source = tmp_path / "task"
+    source.mkdir()
+    (source / "instruction").write_text("instructions")
+    files = LocalTaskFileStore(tmp_path / "files")
+    digest = files.write("data/acme", source)
+    files.path("data/acme", digest).chmod(0o500)
+
+    def failed(tree):
+        raise OSError("removal interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(local_tasks, "remove_task_tree", failed)
+        assert files.reclaim_unused(lambda candidates: set(), now=100, ttl=0) == 0
+    assert list((files.directory / ".trash").iterdir())
+    # A retry of the same publication cannot see a partially removed directory.
+    assert files.write("data/acme", source) == digest
+    assert files.reclaim_unused(lambda candidates: candidates, now=101, ttl=0) == 0
+    assert list((files.directory / ".trash").iterdir()) == []
+    assert files.path("data/acme", digest).joinpath("instruction").read_text() == "instructions"
+
+
+def test_disappearing_digests_do_not_interrupt_reclamation(tmp_path, monkeypatch):
+    source = tmp_path / "task"
+    source.mkdir()
+    files = LocalTaskFileStore(tmp_path / "files")
+    digest = files.write("data/acme", source)
+    other = files.write("data/other", source)
+    gone = files.partition_directory("data/acme") / digest
+    original = Path.lstat
+
+    def missing(path):
+        if path == gone:
+            raise FileNotFoundError("removed during listing")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", missing)
+    assert files.digests() == (("data/other", other),)
+
+
+@pytest.mark.unit
+@settings(deadline=None)
+@given(damaged=st.sampled_from([b"", b"null", b"{}", b"[]", b"0", b'""', b'"data/other"', b"\xff", b"1e400"]))
+@example(damaged=b"")
+@example(damaged=b"null")
+def test_an_invalid_partition_is_retained_without_stopping_valid_sweeps(damaged):
+    with TemporaryDirectory() as folder, closing(LocalTaskFileStore(Path(folder) / "files")) as files:
+        source = Path(folder) / "task"
+        source.mkdir()
+        digest = files.write("data/acme", source)
+        other = files.write("data/other", source)
+        marker = files.partition_directory("data/acme") / ".partition"
+        marker.write_bytes(damaged)
+        assert files.partitions() == ("data/other",)
+        assert files.reclaim_unused(lambda candidates: set(), now=100, ttl=0) == 1
+        assert files.path("data/acme", digest).is_dir()
+        assert not (files.partition_directory("data/other") / other).exists()
+        assert marker.read_bytes() == damaged
+        assert files.write("data/acme", source) == digest
+        assert set(files.partitions()) == {"data/acme", "data/other"}
+        assert files.digests() == (("data/acme", digest),)
+
+
+@pytest.mark.unit
+@settings(deadline=None)
+@given(replacements=st.integers(1, 3))
+@example(replacements=1)
+def test_a_reader_holds_the_published_directory_even_when_it_changes_before_locking(replacements):
+    with TemporaryDirectory() as folder, closing(LocalTaskFileStore(Path(folder) / "files")) as files:
+        source = Path(folder) / "task"
+        source.mkdir()
+        partition = "data/acme"
+        digest = files.write(partition, source)
+        path = files.path(partition, digest)
+        original_open = os.open
+        remaining = replacements
+
+        def replace_before_lock(directory, flags, *args, **kwargs):
+            nonlocal remaining
+            descriptor = original_open(directory, flags, *args, **kwargs)
+            if directory == path.parent and remaining:
+                remaining -= 1
+                # Retire the open inode before the reader acquires its shared lock.
+                with pytest.MonkeyPatch.context() as restore:
+                    restore.setattr(os, "open", original_open)
+                    assert files.reclaim_unused(lambda _: set(), now=100, ttl=0) == 1
+                    assert files.write(partition, source) == digest
+            return descriptor
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, "open", replace_before_lock)
+            with files.hold(path):
+                assert remaining == 0
+                assert files.reclaim_unused(lambda _: set(), now=101, ttl=0) == 0
+                assert path.is_dir()
+        assert files.reclaim_unused(lambda _: set(), now=102, ttl=0) == 1
+
+
+def test_registering_preexisting_files_flushes_the_marker_and_partition(tmp_path, monkeypatch):
+    source = tmp_path / "task"
+    source.mkdir()
+    with closing(LocalTaskFileStore(tmp_path / "files")) as files:
+        digest = files.write("data/acme", source)
+        root = files.partition_directory("data/acme")
+        marker = root / ".partition"
+        marker.unlink()
+        flushed = []
+        sync = os.fsync
+
+        def observe(descriptor):
+            sync(descriptor)
+            flushed.append(os.fstat(descriptor).st_ino)
+
+        monkeypatch.setattr(os, "fsync", observe)
+        assert files.write("data/acme", source) == digest
+        assert flushed.index(marker.stat().st_ino) < flushed.index(root.stat().st_ino)
+
+
+@pytest.mark.unit
+@settings(deadline=None)
+@given(relative=st.booleans(), depth=st.integers(1, 3))
+@example(relative=True, depth=1)
+def test_only_the_configured_task_file_root_can_be_a_link_when_locking(relative, depth):
+    with TemporaryDirectory() as folder:
+        base = Path(folder)
+        source = base / "outside" / "task"
+        source.mkdir(parents=True)
+        mounted = base / "mounted"
+        mounted.mkdir()
+        root = mounted
+        for index in range(depth):
+            link = base / f"files-{index}"
+            link.symlink_to(root.name if relative else root, target_is_directory=True)
+            root = link
+        with closing(LocalTaskFileStore(root)) as files:
+            partition = "data/acme"
+            digest = files.write(partition, source)
+            path = files.path(partition, digest)
+            assert path.is_relative_to(mounted.resolve())
+            # A digest-shaped link below the configured root is never a task directory.
+            linked = path.parent.parent / ("0" * 64)
+            linked.symlink_to(source.parent, target_is_directory=True)
+            assert files.digests() == ((partition, digest),)
+            with pytest.raises(OSError), files.hold(linked / source.name):
+                pytest.fail("held a linked digest directory")
+            with files.hold(path):
+                assert files.reclaim_unused(lambda _: set(), now=100, ttl=0) == 0
+            assert files.reclaim_unused(lambda _: set(), now=101, ttl=0) == 1
+            assert linked.is_symlink() and source.is_dir()

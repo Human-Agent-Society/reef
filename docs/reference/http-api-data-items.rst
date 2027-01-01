@@ -1124,6 +1124,12 @@ Remove a deleted item for good
 
 Removes a deleted item for good, before its 30 days end. It cannot be restored.
 
+For a task, local storage reclaims the files after maintenance has found no reference for 30 days.
+Live and restorable items, retained training job directories, active evaluations and readers holding
+the files keep them available. The same rule applies to old versions of a replaced task.
+A partition written by an older installation becomes eligible when Reef next writes or reuses files
+in that partition. Other task file plugins may retain files indefinitely.
+
 **Request:** no body.
 
 **Response:** 200 with ``{"owner": string, "id": string, "purged": true}``.

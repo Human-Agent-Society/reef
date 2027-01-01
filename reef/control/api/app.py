@@ -21,6 +21,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes import register_routes
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.api.routes.records import register_record_routes
+from reef.control.data_access import maintain_training_data
 from reef.control.dispatcher import Dispatcher
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.evaluations.admission import EvaluationAdmission
@@ -181,7 +182,9 @@ def maintain_data_store(app: web.Application, dispatcher: Dispatcher) -> None:
         async def run() -> None:
             while not stopped.is_set():
                 try:
-                    await loop.run_in_executor(maintenance_thread, data_store.maintain)
+                    await loop.run_in_executor(
+                        maintenance_thread, maintain_training_data, data_store, dispatcher.coordination.work_queue
+                    )
                 except Exception:
                     logger.exception("data store maintenance failed; will retry on the next run")
                 try:
