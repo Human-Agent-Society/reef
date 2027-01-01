@@ -23,6 +23,8 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from reef_client.provider_protocol import frame_data
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
@@ -475,3 +477,35 @@ def test_stream_relay_aborts_without_second_response_when_record_stream_raises(
             assert calls == 2
 
     asyncio.run(run())
+
+
+@settings(deadline=None)
+@given(st.booleans())
+@example(False)
+@example(True)
+def test_completed_stream_retries_the_same_record_even_if_the_first_commit_lost_its_reply(committed):
+    attempts = []
+
+    async def run():
+        with closing(memory_coordination()) as coordination, closing(SQLiteScenarioStorage()) as storage:
+            original = storage.append_record
+
+            def fail_once(item):
+                attempts.append(item)
+                if len(attempts) == 1:
+                    if committed:
+                        original(item)
+                    raise OSError("store unavailable")
+                return original(item)
+
+            storage.append_record = fail_once
+            async with (
+                relay_client(coordination, storage, ScriptedStreamHandler()) as client,
+                _post_codex_stream(client) as response,
+            ):
+                assert "response.completed" in await response.text()
+            [recorded] = recorded_responses(storage)
+            assert recorded["body"] == OPENROUTER_SSE and recorded["complete"]
+
+    asyncio.run(run())
+    assert len(attempts) == 2 and attempts[0] == attempts[1]

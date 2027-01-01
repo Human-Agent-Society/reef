@@ -99,7 +99,7 @@ from reef.core.http.wire import (
 )
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE
-from reef.inference.api.call_records import CallRecords
+from reef.inference.api.call_records import CallRecords, write_record
 from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import provider_response, read_object
 from reef.inference.api.stream_relay import StreamRelay
@@ -141,7 +141,7 @@ async def answer_while_connected(
     """
     running = asyncio.ensure_future(call)
     try:
-        # A handler is not cancelled when its client disconnects, so the wait looks at the connection.
+        # Embedded servers can disable handler cancellation. Detect their disconnects by polling too.
         while not (await asyncio.wait({running}, timeout=CLIENT_CHECK_SECONDS))[0]:
             if request.transport is None:
                 return None
@@ -368,7 +368,7 @@ class InferenceReplica:
             reply_headers.update({BINDING_HEADER: binding_id, ATTEMPT_HEADER: attempt_id})
         if record:
             try:
-                reply_headers[RECORD_HEADER] = await asyncio.to_thread(
+                reply_headers[RECORD_HEADER] = await write_record(
                     self.records.record, parsed, call.recorded, response, served.artifact_id, traffic
                 )
             except Exception as exc:

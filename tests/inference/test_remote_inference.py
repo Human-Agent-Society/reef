@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from aiohttp import ClientSession, web
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
 from tests.support.polling import wait_until
@@ -45,7 +45,7 @@ from reef.inference.remote.config import RemoteComponent, RemoteInferenceSetting
 from reef.inference.remote.engine_group import EngineGroup
 from reef.inference.remote.pins import RequestPins, StreamCompletionVerifier, generation_stopped, is_vllm_usage_chunk
 from reef.inference.remote.runtime import ComponentEngines
-from reef.inference.remote.server import RemoteInferenceServer
+from reef.inference.remote.server import PinnedGeneration, RemoteInferenceServer
 from reef.inference.remote.server_control import control_call
 from reef.inference.remote.service import (
     ComponentUnreachableError,
@@ -64,10 +64,10 @@ INFERENCE_TOKEN = "inference-secret"
 
 
 @contextmanager
-def serving(app: web.Application):
+def serving(app: web.Application, *, handler_cancellation: bool = False):
     """Run ``app`` on a free loopback port in its own event loop thread and yield its base URL."""
     loop = asyncio.new_event_loop()
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, handler_cancellation=handler_cancellation)
     loop.run_until_complete(runner.setup())
     site = web.TCPSite(runner, "127.0.0.1", 0)
     loop.run_until_complete(site.start())
@@ -101,6 +101,7 @@ def engine_app(services=None) -> web.Application:
             engine = services[-1].engines
             marker = engine.marker_for(payload.get("lora_path"))
             cached = engine.use_cache()
+            engine.request_id = request.headers.get("X-Request-ID") or payload.get("rid", payload.get("request_id"))
             engine.generation_started.set()
             if payload.get("hold") and not await asyncio.to_thread(engine.release_generation.wait, 60):
                 raise RuntimeError("toy generation was not released")
@@ -142,7 +143,20 @@ def engine_app(services=None) -> web.Application:
         await response.write_eof()
         return response
 
+    async def abort(request: web.Request) -> web.StreamResponse:
+        engine = services[-1].engines
+        engine.aborts.append((request.path, await request.json()))
+        engine.abort_received.set()
+        # The engine accepts the abort. The original response still has to prove it stopped.
+        return web.Response()
+
+    async def workers(request: web.Request) -> web.StreamResponse:
+        return web.json_response({"workers": [{"url": str(request.url.origin()) + "/worker"}]})
+
     app = web.Application()
+    app.router.add_get("/workers", workers)
+    app.router.add_post("/worker/abort_request", abort)
+    app.router.add_post("/inference/v1/abort_requests", abort)
     app.router.add_post("/generate", generate)
     app.router.add_post("/inference/v1/generate", generate)
     app.router.add_get("/stream", stream)
@@ -177,6 +191,8 @@ class FakeEngines(InferenceBackend):
         self.entered_load = threading.Event()
         self.marker = "base"
         self.adapter_markers = {}
+        self.aborts = []
+        self.abort_received = threading.Event()
         self.generation_started = threading.Event()
         self.generation_done = threading.Event()
         self.release_generation = threading.Event()
@@ -336,7 +352,7 @@ def component(server, tmp_path, monkeypatch):
 
         monkeypatch.setattr(engine_group_module, "inference_service_for", create_service)
         monkeypatch.setattr(deployment_module, "reserve_model_gpus", lambda layout: FakeReservation(layout, events))
-        with serving(server.application()) as url:
+        with serving(server.application(), handler_cancellation=True) as url:
             yield url, events, tmp_path / "work", services
 
 
@@ -568,6 +584,7 @@ def test_pinned_components_require_a_consistent_pin_and_forward_only_generation(
     assert pinned_request(url, server.engine, name, model="toy")["text"] == "AAA"
 
 
+@pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
 def test_disconnected_client_keeps_its_pin_until_native_generation_finishes(component, server, tmp_path):
     backend = pinned_service(component, server)[1]
     load_marker(backend, tmp_path, "A", "owner:6")
@@ -579,9 +596,15 @@ def test_disconnected_client_keeps_its_pin_until_native_generation_finishes(comp
             async with ClientSession() as client:
                 request = asyncio.create_task(
                     client.post(
-                        group_url(component[0]) + "/generate",
-                        json={"contract": True, "hold": True},
+                        group_url(component[0])
+                        + ("/generate" if server.engine == "sglang" else "/inference/v1/generate"),
+                        json={
+                            "contract": True,
+                            "hold": True,
+                            ("rid" if server.engine == "sglang" else "request_id"): "caller",
+                        },
                         headers={
+                            "X-Request-ID": "caller",
                             "Authorization": f"Bearer {INFERENCE_TOKEN}",
                             "x-reef-served-model": full_weight_name("toy", "owner:6"),
                         },
@@ -591,6 +614,13 @@ def test_disconnected_client_keeps_its_pin_until_native_generation_finishes(comp
                 request.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await request
+            assert await asyncio.to_thread(engine.abort_received.wait, 5)
+            assert engine.request_id and engine.request_id != "caller"
+            if server.engine == "sglang":
+                expected = ("/worker/abort_request", {"rid": engine.request_id, "abort_all": False})
+            else:
+                expected = ("/inference/v1/abort_requests", {"request_ids": ["generate-tokens-" + engine.request_id]})
+            assert engine.aborts and all(entry == expected for entry in engine.aborts)
             pause = asyncio.create_task(asyncio.to_thread(backend.pause))
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(pause), 0.1)
@@ -2942,7 +2972,7 @@ async def forwarded(server: RemoteInferenceServer, *, hold: bool):
                 await session.close()
 
 
-def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component, server, tmp_path):
+def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component, server, tmp_path, monkeypatch):
     backend = pinned_service(component, server)[1]
     load_marker(backend, tmp_path, "A", "owner:6")
     backend.resume()
@@ -2950,11 +2980,24 @@ def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component
     engine = component[3][-1].engines
 
     async def run():
+        entered, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def disconnect(generation, session, upstream_url):
+            entered.set()
+            await release.wait()
+            completed.set()
+
+        monkeypatch.setattr(PinnedGeneration, "abort_until_finished", disconnect)
         async with forwarded(server, hold=True) as task:
             assert await asyncio.to_thread(engine.generation_started.wait, 5)
             assert len(pins.active) == 1
             task.cancel()
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(completed.wait(), 5)
+            assert not task.done()
             assert len(pins.active) == 1 and not pins.uncertain
             engine.release_generation.set()
             with pytest.raises(asyncio.CancelledError):
@@ -3217,7 +3260,7 @@ def test_pinned_server_streams_sse_incrementally_and_quarantines_invalid_sse(
             ),
         )
         monkeypatch.setattr(deployment_module, "reserve_model_gpus", lambda layout: FakeReservation(layout, events))
-        with serving(server.application()) as url:
+        with serving(server.application(), handler_cancellation=True) as url:
             service, backend = pinned_service((url, events, tmp_path / "work", services), server)
             load_marker(backend, tmp_path, "A", "owner:6")
             backend.resume()
@@ -3513,3 +3556,108 @@ def test_vllm_usage_trailer_preserves_completion_across_transport_boundaries(fin
     for offset in range(0, len(body), width):
         verifier.feed(body[offset : offset + width])
     assert verifier.finish() is finished
+
+
+@given(engine=st.sampled_from(["sglang", "vllm"]), caller_id=st.text(), prompt=st.text())
+def test_repeated_caller_ids_cannot_abort_another_pinned_generation(engine, caller_id, prompt):
+    field = "rid" if engine == "sglang" else "request_id"
+    payload = {field: caller_id, "text": prompt}
+    ids = set()
+    for _ in range(2):
+        generation = PinnedGeneration(engine, payload)
+        body = json.loads(generation.body)
+        request_id = body[field]
+        ids.add(request_id)
+        assert body["text"] == prompt
+        if engine == "sglang":
+            assert generation.abort_body == {"rid": request_id, "abort_all": False}
+        else:
+            assert generation.abort_body == {"request_ids": [f"generate-tokens-{request_id}"]}
+    assert len(ids) == 2
+    assert payload[field] == caller_id
+
+
+@settings(deadline=None)
+@given(engine=st.sampled_from(["sglang", "vllm"]), ignored=st.sampled_from([1, 3]))
+def test_early_abort_acknowledgements_do_not_end_disconnect_cleanup(engine, ignored):
+    generation = PinnedGeneration(engine, {"text": "hello"})
+    calls = []
+    stopped = threading.Event()
+
+    async def workers(request):
+        origin = str(request.url.origin())
+        return web.json_response({"workers": [{"url": origin + "/idle"}, {"url": origin + "/busy/"}]})
+
+    async def abort(request):
+        calls.append((request.path, await request.json()))
+        if not request.path.startswith("/idle/") and sum(path == request.path for path, _ in calls) > ignored:
+            stopped.set()
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_get("/workers", workers)
+    app.router.add_post("/busy/abort_request", abort)
+    app.router.add_post("/idle/abort_request", abort)
+    app.router.add_post("/inference/v1/abort_requests", abort)
+
+    async def run(url):
+        async with ClientSession() as session:
+            generation.disconnect(session, url)
+            original = generation.abort_task
+            generation.disconnect(session, url)
+            try:
+                return await asyncio.to_thread(stopped.wait, 4), original
+            finally:
+                await generation.finish()
+                generation.disconnect(session, url)
+
+    with serving(app) as url:
+        aborted, task = asyncio.run(run(url))
+    assert aborted and task is generation.abort_task and task.done()
+    assert all(body == generation.abort_body for _, body in calls)
+    paths = [path for path, _ in calls]
+    if engine == "sglang":
+        assert "/idle/abort_request" in paths
+        assert paths.count("/busy/abort_request") > ignored
+    else:
+        assert paths.count("/inference/v1/abort_requests") > ignored
+
+
+@settings(deadline=None)
+@given(st.integers(1, 5), st.booleans())
+def test_router_abort_reaches_each_worker_with_the_same_generated_id(count, late):
+    async def run():
+        generation = PinnedGeneration("sglang", {})
+        targets = [f"http://worker-{index}" for index in range(count)]
+        calls = []
+        reached = asyncio.Event()
+
+        async def registry():
+            return {"workers": [{"url": url} for url in targets]}
+
+        @asynccontextmanager
+        async def get(url, *, headers, allow_redirects):
+            assert headers == {"Accept-Encoding": "identity"} and not allow_redirects
+            assert url == "http://router/workers"
+            yield SimpleNamespace(status=200, json=registry, raise_for_status=lambda: None)
+
+        @asynccontextmanager
+        async def post(url, json, *, allow_redirects):
+            assert not allow_redirects
+            calls.append((url, json))
+            if len(calls) == count * (2 if late else 1):
+                reached.set()
+            yield SimpleNamespace(raise_for_status=lambda: None)
+
+        session = SimpleNamespace(get=get, post=post)
+        generation.disconnect(session, "http://router")
+        try:
+            await asyncio.wait_for(reached.wait(), 5)
+        finally:
+            await generation.finish()
+        return targets, generation.abort_body, calls
+
+    targets, body, calls = asyncio.run(run())
+    for url in targets:
+        assert calls.count((url + "/abort_request", body)) == (2 if late else 1)
+    assert len(calls) == count * (2 if late else 1)
