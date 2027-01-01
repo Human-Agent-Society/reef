@@ -1,7 +1,10 @@
 """SDK call-order tests without credentials, model downloads, or GPU dependencies."""
 
 import asyncio
+import sys
+import threading
 from dataclasses import replace
+from enum import Enum
 from types import SimpleNamespace
 
 import pytest
@@ -144,6 +147,9 @@ class Sampler:
         self.topk_logprobs: list | None = None
         self.refusal: Exception | None = None
 
+    def result(self, timeout=None):
+        return self
+
     def get_base_model(self):
         return "Qwen/Qwen3-8B"
 
@@ -213,17 +219,60 @@ class ModelInput:
         return tuple(tokens)
 
 
-class BadRequestError(Exception):
+class TinkerError(Exception):
     pass
 
 
-class NotFoundError(Exception):
+class APIError(TinkerError):
     pass
+
+
+class APIConnectionError(APIError):
+    pass
+
+
+class APITimeoutError(APIConnectionError):
+    pass
+
+
+class APIStatusError(APIError):
+    def __init__(self, message: str, *, status_code: int, response: object | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.response = response
+
+
+class BadRequestError(APIStatusError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=400)
+
+
+class NotFoundError(APIStatusError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=404)
+
+
+class RequestFailedError(TinkerError):
+    def __init__(self, message: str, *, request_id: str = "req-1", category: object = "server") -> None:
+        super().__init__(message)
+        self.request_id = request_id
+        self.category = category
+
+
+class ErrorCategory(Enum):
+    USER = "user"
+    SERVER = "server"
 
 
 class SDK:
+    TinkerError = TinkerError
+    APIError = APIError
+    APIConnectionError = APIConnectionError
+    APITimeoutError = APITimeoutError
+    APIStatusError = APIStatusError
     BadRequestError = BadRequestError
     NotFoundError = NotFoundError
+    RequestFailedError = RequestFailedError
     ModelInput = ModelInput
     Datum = SimpleNamespace
     TensorData = SimpleNamespace
@@ -245,6 +294,7 @@ def client(tmp_path, monkeypatch):
     sdk = SDK()
     monkeypatch.setattr("reef.train.tinker_backend.client.tinker_sdk", lambda: sdk)
     monkeypatch.setattr("reef.integration.tinker.sampling.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.service.tinker_sdk", lambda: sdk)
     settings = TinkerSettings(state_dir=str(tmp_path), train_timeout_s=10)
     value = TinkerSDKClient("Qwen/Qwen3-8B", settings, "test-only", lora_rank=32, seed=0)
     value.base_client = Sampler(sdk.events)
@@ -954,3 +1004,947 @@ def test_sdk_client_submits_futures_before_waiting_and_reuses_lora_session(clien
     )
     list(client.train_slices(base, [[[row_a]], [[row_b]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0))
     assert len(full_calls) == 2
+
+
+class FailingCloseFuture(Future):
+    def __init__(self, error: Exception) -> None:
+        super().__init__(None)
+        self.error = error
+
+    def result(self, timeout=None):
+        raise self.error
+
+
+class IdleSampler(Sampler):
+    """A sampling client double that can raise on ``compute_logprobs`` submission or future resolution."""
+
+    def __init__(self, events, *, fail_in_future: bool = False) -> None:
+        super().__init__(events)
+        self.fail_in_future = fail_in_future
+
+    def compute_logprobs(self, prompt):
+        self.events.append(("compute_logprobs", prompt))
+        if self.refusal is not None:
+            if self.fail_in_future:
+                return FailingCloseFuture(self.refusal)
+            raise self.refusal
+        return Future([None, -0.1, -0.5, -0.7])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fail_in_future", [False, True])
+def test_kl_jobs_replace_a_poisoned_base_client_and_retry_once(client, fail_in_future):
+    class KlLoss(ImportanceSamplingLoss):
+        needs_base_logprobs = True
+
+        def check_kl_coef(self, kl_coef: float) -> None:
+            return
+
+    start = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    poisoned = IdleSampler(client._sdk.events, fail_in_future=fail_in_future)
+    client.base_client = poisoned
+    client.train(start, [[row]], KlLoss(), [1e-4], kl_coef=0.1)
+    poisoned.refusal = BadRequestError(POISONED)
+    client.train(start, [[row]], KlLoss(), [1e-4], kl_coef=0.1)
+    assert client.base_client is client._service.sampler
+    assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [("base_sampler", client._model)]
+    # A second consecutive KL job reuses the replacement client without creating another one.
+    client.train(start, [[row]], KlLoss(), [1e-4], kl_coef=0.1)
+    assert len([event for event in client._sdk.events if event[0] == "base_sampler"]) == 1
+
+
+@pytest.mark.unit
+def test_base_client_poisoned_twice_raises_after_one_retry(client):
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    poisoned = IdleSampler(client._sdk.events)
+    poisoned.refusal = BadRequestError(POISONED)
+    replacement = IdleSampler(client._sdk.events)
+    replacement.refusal = BadRequestError(POISONED)
+    client.base_client = poisoned
+    client._service.sampler = replacement
+    with pytest.raises(BadRequestError, match="SamplingClient is poisoned"):
+        client._base_logprobs([row])
+    assert len([event for event in client._sdk.events if event[0] == "base_sampler"]) == 1
+    assert len([event for event in client._sdk.events if event[0] == "compute_logprobs"]) == 2
+
+
+@pytest.mark.unit
+def test_train_slices_closes_as_success_when_caller_closes_after_last_yield(client):
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    gen = client.train_slices(base, [[[row]], [[row]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0)
+    next(gen)
+    next(gen)
+    gen.close()
+    assert [event for event in client._sdk.events if event[0] == "close"] == [("close", "success")]
+
+
+@pytest.mark.unit
+def test_train_slices_closes_as_errored_on_early_close_or_later_failure(client):
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    gen = client.train_slices(base, [[[row]], [[row]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0)
+    next(gen)
+    gen.close()
+    assert [event for event in client._sdk.events if event[0] == "close"] == [("close", "errored")]
+
+    client._sdk.events.clear()
+    calls = 0
+
+    class SecondSliceFailingTrainer(Trainer):
+        def optim_step(self, adam_params):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise TimeoutError("slice 2 failed")
+            return super().optim_step(adam_params)
+
+    client._sdk.trainer = SecondSliceFailingTrainer(client._sdk.events)
+    gen = client.train_slices(base, [[[row]], [[row]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0)
+    next(gen)
+    with pytest.raises(TimeoutError, match="slice 2 failed"):
+        next(gen)
+    assert [event for event in client._sdk.events if event[0] == "close"] == [("close", "errored")]
+
+
+@pytest.mark.unit
+def test_close_service_logs_non_404_errors_without_masking_results_or_failures(client, caplog, monkeypatch):
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    with caplog.at_level("WARNING", logger="reef.integration.tinker.service"):
+        monkeypatch.setattr(Service, "close_refusal", NotFoundError("Error code: 404 - Not Found"))
+        client.train(base, [[row]], ImportanceSamplingLoss(), [1e-4], kl_coef=0.0)
+        assert caplog.records == []
+
+        monkeypatch.setattr(Service, "close_refusal", RuntimeError("503 close failed"))
+        checkpoint, _ = client.train(base, [[row]], ImportanceSamplingLoss(), [1e-4], kl_coef=0.0)
+        assert checkpoint.state_path == "tinker://next/state"
+        assert "503 close failed" in caplog.text
+
+        caplog.clear()
+        initialized = client.initialize()
+        assert initialized.state_path == "tinker://next/state"
+        assert "503 close failed" in caplog.text
+
+        caplog.clear()
+        client._sdk.fail = True
+        with pytest.raises(TimeoutError, match="remote optimizer may have completed"):
+            client.train(base, [[row]], ImportanceSamplingLoss(), [1e-4], kl_coef=0.0)
+        assert "503 close failed" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("error", "expected_status", "expected_retry_after"),
+    [
+        (APIStatusError("unauthorized", status_code=401), 401, None),
+        (APIStatusError("payment required", status_code=402), 402, None),
+        (APIStatusError("forbidden", status_code=403), 403, None),
+        (NotFoundError("not found"), 404, None),
+        (APIStatusError("unprocessable", status_code=422), 422, None),
+        (
+            APIStatusError("rate limited", status_code=429, response=SimpleNamespace(headers={"Retry-After": "12"})),
+            429,
+            12.0,
+        ),
+        (
+            APIStatusError("server down", status_code=503, response=SimpleNamespace(headers={"retry-after": "5"})),
+            502,
+            5.0,
+        ),
+        (APITimeoutError("request timed out"), 504, None),
+        (APIConnectionError("connection reset"), 502, None),
+        (RequestFailedError("bad input", category="user"), 400, None),
+        (RequestFailedError("bad enum input", category=ErrorCategory.USER), 400, None),
+        (RequestFailedError("server boom", category="server"), 502, None),
+        (RequestFailedError("unknown boom", category="unknown"), 502, None),
+        (TinkerError("generic sdk error"), 502, None),
+    ],
+)
+def test_sampler_translates_tinker_sdk_errors_to_upstream_status_error(
+    client, sampler, error, expected_status, expected_retry_after
+):
+    sampler.base_client.refusal = error
+    with pytest.raises(UpstreamStatusError) as exc_info:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert exc_info.value.status == expected_status
+    assert exc_info.value.retry_after_seconds == expected_retry_after
+    assert str(error) in str(exc_info.value)
+
+
+@pytest.mark.unit
+def test_sampler_creation_tokenizer_and_context_windows_translate_sdk_errors(client, sampler, monkeypatch):
+    def fail_create_sampling_client(self, *, model_path=None, base_model=None):
+        raise APIStatusError("billing issue", status_code=402)
+
+    monkeypatch.setattr(Service, "create_sampling_client", fail_create_sampling_client)
+    sampler.base_client = None
+    with pytest.raises(UpstreamStatusError, match="billing issue") as base_exc:
+        sampler.base_sampler()
+    assert base_exc.value.status == 402
+
+    with pytest.raises(UpstreamStatusError, match="billing issue") as path_exc:
+        sampler.sampling_client("tinker://run/sampler")
+    assert path_exc.value.status == 402
+
+    class TokenizerFailure:
+        def get_tokenizer(self):
+            raise APIStatusError("forbidden tokenizer", status_code=403)
+
+    sampler.base_client = TokenizerFailure()
+    sampler.tokenizer = None
+    with pytest.raises(UpstreamStatusError, match="forbidden tokenizer") as tok_exc:
+        sampler.base_tokenizer()
+    assert tok_exc.value.status == 403
+
+    def fail_capabilities(self):
+        raise APIConnectionError("unreachable service")
+
+    monkeypatch.setattr(Service, "get_server_capabilities", fail_capabilities)
+    sampler.context_windows = {}
+    with pytest.raises(UpstreamStatusError, match="unreachable service") as cap_exc:
+        sampler.context_window()
+    assert cap_exc.value.status == 502
+
+
+@pytest.mark.unit
+def test_sampler_translates_retryable_exception_from_sample_future(client, sampler, monkeypatch):
+    try:
+        from tinker.lib.retryable_exception import RetryableException as SDKRetryableError
+    except ImportError:
+
+        class FakeRetryableError(Exception):
+            pass
+
+        SDKRetryableError = FakeRetryableError
+        monkeypatch.setitem(sys.modules, "tinker", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "tinker.lib", SimpleNamespace())
+        monkeypatch.setitem(
+            sys.modules,
+            "tinker.lib.retryable_exception",
+            SimpleNamespace(RetryableException=SDKRetryableError),
+        )
+
+    error = SDKRetryableError("Promise expired/broken")
+
+    def fail_future(*, prompt, num_samples, sampling_params, topk_sample_logprobs):
+        return FailingCloseFuture(error)
+
+    monkeypatch.setattr(sampler.base_client, "sample", fail_future)
+    with pytest.raises(UpstreamStatusError, match="Promise expired/broken") as exc_info:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert exc_info.value.status == 502
+    assert exc_info.value.retry_after_seconds is None
+    assert exc_info.value.__cause__ is error
+
+
+@pytest.mark.unit
+def test_sampler_does_not_cache_a_failed_base_client_future(client, sampler, monkeypatch):
+    error = APIStatusError("billing issue", status_code=402)
+    attempts = 0
+
+    def create_flaky_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        self.events.append(("base_sampler", base_model))
+        if attempts == 1:
+            return FailingCloseFuture(error)
+        return self.sampler
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_flaky_sampling_client)
+    sampler.base_client = None
+    with pytest.raises(UpstreamStatusError, match="billing issue") as exc_info:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert exc_info.value.status == 402
+    assert exc_info.value.__cause__ is error
+    assert sampler.base_client is None
+
+    result = sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert result.tokens == (20, 21)
+    assert sampler.base_client is client._service.sampler
+    assert sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0).tokens == (20, 21)
+    assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [
+        ("base_sampler", client._model)
+    ] * 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("operation", ["chat_template", "base_logprobs"])
+def test_kl_client_does_not_cache_a_failed_base_client_future(client, monkeypatch, operation):
+    class TokenizerSampler(Sampler):
+        def get_tokenizer(self):
+            return TemplateTokenizer({})
+
+    error = APIStatusError("service unavailable", status_code=503)
+    replacement = TokenizerSampler(client._sdk.events)
+    client._service.sampler = replacement
+    attempts = 0
+
+    def create_flaky_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        self.events.append(("base_sampler", base_model))
+        if attempts == 1:
+            return FailingCloseFuture(error)
+        return self.sampler
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_flaky_sampling_client)
+    client.base_client = None
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+
+    def invoke():
+        if operation == "chat_template":
+            return client.chat_template({})
+        return client._base_logprobs([row])
+
+    with pytest.raises(APIStatusError, match="service unavailable") as exc_info:
+        invoke()
+    assert exc_info.value is error
+    assert client.base_client is None
+
+    second = invoke()
+    assert client.base_client is replacement
+    if operation == "base_logprobs":
+        assert second == [[-0.5, -0.7]]
+    else:
+        assert second.tokenizer is not None
+    invoke()
+    assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [
+        ("base_sampler", client._model)
+    ] * 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_sampler_serializes_concurrent_base_client_initialization(client, sampler, monkeypatch, fail_first):
+    entered = threading.Event()
+    both_entered = threading.Event()
+    release = threading.Event()
+    error = APIStatusError("billing issue", status_code=402)
+    count_lock = threading.Lock()
+    attempts = 0
+    waiters = 0
+    results: dict[str, object] = {}
+    errors: dict[str, BaseException] = {}
+
+    class BlockingFuture(Future):
+        def __init__(self, value, *, fail: bool) -> None:
+            super().__init__(value)
+            self.fail = fail
+
+        def result(self, timeout=None):
+            nonlocal waiters
+            with count_lock:
+                waiters += 1
+                entered.set()
+                if waiters == 2:
+                    both_entered.set()
+            assert release.wait(timeout=5)
+            if self.fail:
+                raise error
+            return self.value
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        with count_lock:
+            attempts += 1
+            call = attempts
+        self.events.append(("base_sampler", base_model))
+        if call == 1:
+            return BlockingFuture(self.sampler, fail=fail_first)
+        return self.sampler
+
+    def run(name: str) -> None:
+        try:
+            results[name] = sampler.base_sampler()
+        except BaseException as exc:
+            errors[name] = exc
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    sampler.base_client = None
+    first = threading.Thread(target=run, args=("first",))
+    second = threading.Thread(target=run, args=("second",))
+    first.start()
+    try:
+        assert entered.wait(timeout=5)
+        second.start()
+        assert both_entered.wait(timeout=5)
+        assert attempts == 1
+        assert sampler.pending_base_client is not None
+    finally:
+        release.set()
+        first.join(timeout=5)
+        if second.is_alive():
+            second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+    if fail_first:
+        assert attempts == 1
+        for name in ("first", "second"):
+            assert isinstance(errors[name], UpstreamStatusError)
+            assert errors[name].status == 402
+            assert errors[name].__cause__ is error
+        assert sampler.pending_base_client is None
+        assert sampler.base_client is None
+        assert sampler.base_sampler() is client._service.sampler
+        assert attempts == 2
+    else:
+        assert attempts == 1
+        assert errors == {}
+        assert results["first"] is client._service.sampler
+        assert results["second"] is client._service.sampler
+    assert sampler.pending_base_client is None
+    assert sampler.base_client is client._service.sampler
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sampler_path", [None, "tinker://run/sampler"])
+def test_sampler_poison_eviction_keeps_concurrent_replacement(client, sampler, monkeypatch, sampler_path):
+    both_entered = threading.Barrier(2, timeout=5)
+    replacement_ready = threading.Event()
+    role_lock = threading.Lock()
+    entered_count = 0
+    calls = 0
+    results: dict[str, SampleResult] = {}
+    errors: dict[str, BaseException] = {}
+
+    class RacingPoisonedSampler(Sampler):
+        def sample(self, *, prompt, num_samples, sampling_params, topk_sample_logprobs):
+            nonlocal entered_count
+            with role_lock:
+                entered_count += 1
+                is_first = entered_count == 1
+            both_entered.wait()
+            if not is_first:
+                assert replacement_ready.wait(timeout=5)
+            raise BadRequestError(POISONED)
+
+    class ReadySampler(Sampler):
+        def sample(self, *, prompt, num_samples, sampling_params, topk_sample_logprobs):
+            replacement_ready.set()
+            return super().sample(
+                prompt=prompt,
+                num_samples=num_samples,
+                sampling_params=sampling_params,
+                topk_sample_logprobs=topk_sample_logprobs,
+            )
+
+    poisoned = RacingPoisonedSampler(client._sdk.events)
+    replacement = ReadySampler(client._sdk.events)
+    client._service.sampler = replacement
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal calls
+        with role_lock:
+            calls += 1
+        self.events.append(("sampler", model_path) if base_model is None else ("base_sampler", base_model))
+        return self.sampler
+
+    def run(name: str) -> None:
+        try:
+            results[name] = sampler.sample(sampler_path, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+        except BaseException as exc:
+            errors[name] = exc
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    if sampler_path is None:
+        sampler.base_client = poisoned
+    else:
+        sampler.clients[sampler_path] = poisoned
+    first = threading.Thread(target=run, args=("first",))
+    second = threading.Thread(target=run, args=("second",))
+    first.start()
+    second.start()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+    assert errors == {}
+    assert results["first"].tokens == (20, 21)
+    assert results["second"].tokens == (20, 21)
+    assert calls == 1
+    if sampler_path is None:
+        assert sampler.base_client is replacement
+    else:
+        assert sampler.clients[sampler_path] is replacement
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_kl_client_serializes_concurrent_base_client_initialization(client, monkeypatch, fail_first):
+    class TokenizerSampler(Sampler):
+        def get_tokenizer(self):
+            return TemplateTokenizer({})
+
+    entered = threading.Event()
+    second_started = threading.Event()
+    release = threading.Event()
+    error = APIStatusError("service unavailable", status_code=503)
+    replacement = TokenizerSampler(client._sdk.events)
+    client._service.sampler = replacement
+    count_lock = threading.Lock()
+    attempts = 0
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    results: dict[str, object] = {}
+    errors: dict[str, BaseException] = {}
+
+    class BlockingFuture(Future):
+        def __init__(self, value, *, fail: bool) -> None:
+            super().__init__(value)
+            self.fail = fail
+
+        def result(self, timeout=None):
+            entered.set()
+            assert release.wait(timeout=5)
+            if self.fail:
+                raise error
+            return self.value
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        with count_lock:
+            attempts += 1
+            call = attempts
+        self.events.append(("base_sampler", base_model))
+        if call == 1:
+            return BlockingFuture(self.sampler, fail=fail_first)
+        return self.sampler
+
+    def run_chat_template() -> None:
+        try:
+            results["chat_template"] = client.chat_template({})
+        except BaseException as exc:
+            errors["chat_template"] = exc
+
+    def run_base_logprobs() -> None:
+        second_started.set()
+        try:
+            results["base_logprobs"] = client._base_logprobs([row])
+        except BaseException as exc:
+            errors["base_logprobs"] = exc
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    client.base_client = None
+    first = threading.Thread(target=run_chat_template)
+    second = threading.Thread(target=run_base_logprobs)
+    first.start()
+    try:
+        assert entered.wait(timeout=5)
+        second.start()
+        assert second_started.wait(timeout=5)
+        threading.Event().wait(0.05)
+        assert attempts == 1
+        assert client.base_client_lock.locked()
+    finally:
+        release.set()
+        first.join(timeout=5)
+        if second.is_alive():
+            second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+    if fail_first:
+        assert attempts == 2
+        assert errors["chat_template"] is error
+        assert "base_logprobs" not in errors
+    else:
+        assert attempts == 1
+        assert errors == {}
+        assert results["chat_template"].tokenizer is not None
+    assert results["base_logprobs"] == [[-0.5, -0.7]]
+    assert client.base_client is replacement
+
+
+@pytest.mark.unit
+def test_kl_client_poison_eviction_keeps_concurrent_replacement(client, monkeypatch):
+    both_entered = threading.Barrier(2, timeout=5)
+    replacement_ready = threading.Event()
+    role_lock = threading.Lock()
+    entered_count = 0
+    calls = 0
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    results: dict[str, list[list[float]]] = {}
+    errors: dict[str, BaseException] = {}
+
+    class RacingPoisonedSampler(Sampler):
+        def compute_logprobs(self, prompt):
+            nonlocal entered_count
+            with role_lock:
+                entered_count += 1
+                is_first = entered_count == 1
+            both_entered.wait()
+            if not is_first:
+                assert replacement_ready.wait(timeout=5)
+            raise BadRequestError(POISONED)
+
+    class ReadySampler(Sampler):
+        def compute_logprobs(self, prompt):
+            replacement_ready.set()
+            return super().compute_logprobs(prompt)
+
+    poisoned = RacingPoisonedSampler(client._sdk.events)
+    replacement = ReadySampler(client._sdk.events)
+    client._service.sampler = replacement
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal calls
+        with role_lock:
+            calls += 1
+        self.events.append(("base_sampler", base_model))
+        return self.sampler
+
+    def run(name: str) -> None:
+        try:
+            results[name] = client._base_logprobs([row])
+        except BaseException as exc:
+            errors[name] = exc
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    client.base_client = poisoned
+    first = threading.Thread(target=run, args=("first",))
+    second = threading.Thread(target=run, args=("second",))
+    first.start()
+    second.start()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+    assert errors == {}
+    assert results == {"first": [[-0.5, -0.7]], "second": [[-0.5, -0.7]]}
+    assert calls == 1
+    assert client.base_client is replacement
+
+
+@pytest.mark.unit
+def test_kl_client_chat_template_survives_concurrent_poison_clear(client):
+    in_tokenizer = threading.Event()
+    cleared = threading.Event()
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    results: dict[str, object] = {}
+    errors: dict[str, BaseException] = {}
+
+    class SlowTokenizerPoisonedSampler(Sampler):
+        def get_tokenizer(self):
+            in_tokenizer.set()
+            assert cleared.wait(timeout=5)
+            return TemplateTokenizer({})
+
+        def compute_logprobs(self, prompt):
+            raise BadRequestError(POISONED)
+
+    poisoned = SlowTokenizerPoisonedSampler(client._sdk.events)
+    replacement = Sampler(client._sdk.events)
+    client._service.sampler = replacement
+    client.base_client = poisoned
+
+    def run_chat_template() -> None:
+        try:
+            results["chat_template"] = client.chat_template({})
+        except BaseException as exc:
+            errors["chat_template"] = exc
+
+    def run_base_logprobs() -> None:
+        try:
+            assert in_tokenizer.wait(timeout=5)
+            results["base_logprobs"] = client._base_logprobs([row])
+        except BaseException as exc:
+            errors["base_logprobs"] = exc
+        finally:
+            cleared.set()
+
+    first = threading.Thread(target=run_chat_template)
+    second = threading.Thread(target=run_base_logprobs)
+    first.start()
+    second.start()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+    assert errors == {}
+    assert results["chat_template"].tokenizer is not None
+    assert results["base_logprobs"] == [[-0.5, -0.7]]
+    assert client.base_client is replacement
+    assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [("base_sampler", client._model)]
+
+
+@pytest.mark.unit
+def test_sampler_base_client_creation_passes_timeout_and_retries_after_timeout(client, sampler, monkeypatch):
+    timeouts: list[float | None] = []
+    attempts = 0
+    calls = 0
+
+    class PendingFuture:
+        def __init__(self, value) -> None:
+            self.value = value
+
+        def result(self, timeout=None):
+            nonlocal calls
+            calls += 1
+            timeouts.append(timeout)
+            if calls == 1:
+                raise TimeoutError("base client creation timed out")
+            return self.value
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return PendingFuture(self.sampler)
+        return FailingCloseFuture(APIStatusError("billing issue", status_code=402))
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    sampler.base_client = None
+    with pytest.raises(TimeoutError, match="base client creation timed out"):
+        sampler.base_sampler()
+    assert sampler.base_client is None
+    pending = sampler.pending_base_client
+    assert pending is not None
+    assert attempts == 1
+
+    # A stale client eviction must not drop the in-flight creation future.
+    sampler.forget_client(None, client=object())
+    assert sampler.pending_base_client is pending
+
+    assert sampler.base_sampler() is client._service.sampler
+    assert sampler.pending_base_client is None
+    assert sampler.base_client is client._service.sampler
+    assert attempts == 1
+    assert timeouts == [sampler._timeout_s, sampler._timeout_s]
+
+    # A real creation failure clears the pending future so the next attempt creates a new session.
+    sampler.forget_client(None)
+    with pytest.raises(UpstreamStatusError, match="billing issue") as exc_info:
+        sampler.base_sampler()
+    assert exc_info.value.status == 402
+    assert sampler.pending_base_client is None
+    assert attempts == 2
+
+    def recover_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        return self.sampler
+
+    monkeypatch.setattr(Service, "create_sampling_client", recover_sampling_client)
+    assert sampler.base_sampler() is client._service.sampler
+    assert sampler.pending_base_client is None
+    assert attempts == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", ["api_error", "mismatch"])
+def test_sampler_checkpoint_client_resolves_future_with_timeout_and_reuses_pending(
+    client, sampler, monkeypatch, failure
+):
+    path = "tinker://run/sampler"
+    timeouts: list[float | None] = []
+    order: list[str] = []
+    attempts = 0
+    wait_calls = 0
+
+    class WrongModelSampler(Sampler):
+        def get_base_model(self):
+            order.append("get_base_model")
+            return "other/model"
+
+    class OrderedSampler(Sampler):
+        def get_base_model(self):
+            order.append("get_base_model")
+            return "Qwen/Qwen3-8B"
+
+    class FutureOnly:
+        def __init__(self, value, *, fail_timeout: bool = False, error: Exception | None = None) -> None:
+            self.value = value
+            self.fail_timeout = fail_timeout
+            self.error = error
+
+        def result(self, timeout=None):
+            nonlocal wait_calls
+            wait_calls += 1
+            order.append("result")
+            timeouts.append(timeout)
+            if self.fail_timeout and wait_calls == 1:
+                raise TimeoutError("checkpoint creation timed out")
+            if self.error is not None:
+                raise self.error
+            return self.value
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        assert model_path == path
+        if attempts == 1:
+            return FutureOnly(OrderedSampler(self.events), fail_timeout=True)
+        if attempts == 2:
+            if failure == "api_error":
+                return FutureOnly(None, error=APIStatusError("service unavailable", status_code=503))
+            return FutureOnly(WrongModelSampler(self.events))
+        return FutureOnly(OrderedSampler(self.events))
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    with pytest.raises(TimeoutError, match="checkpoint creation timed out"):
+        sampler.sampling_client(path)
+    assert path not in sampler.clients
+    pending = sampler.pending_clients[path]
+    assert attempts == 1
+
+    # A stale client eviction must not drop the in-flight checkpoint creation future.
+    sampler.forget_client(path, client=object())
+    assert sampler.pending_clients[path] is pending
+
+    resolved = sampler.sampling_client(path)
+    assert isinstance(resolved, OrderedSampler)
+    assert path not in sampler.pending_clients
+    assert sampler.clients[path] is resolved
+    assert attempts == 1
+    assert timeouts == [sampler._timeout_s, sampler._timeout_s]
+    assert order == ["result", "result", "get_base_model"]
+
+    # Explicit forget clears the cached client so we can verify real failures clear pending_clients.
+    sampler.forget_client(path)
+    if failure == "api_error":
+        with pytest.raises(UpstreamStatusError, match="service unavailable") as exc_info:
+            sampler.sampling_client(path)
+        assert exc_info.value.status == 502
+    else:
+        with pytest.raises(ValueError, match="does not match"):
+            sampler.sampling_client(path)
+    assert path not in sampler.pending_clients
+    assert path not in sampler.clients
+    assert attempts == 2
+
+    recovered = sampler.sampling_client(path)
+    assert isinstance(recovered, OrderedSampler)
+    assert path not in sampler.pending_clients
+    assert sampler.clients[path] is recovered
+    assert attempts == 3
+
+
+@pytest.mark.unit
+def test_warm_sampler_retries_base_client_creation_timeout_without_duplicate_sessions(
+    tmp_path, client, sampler, monkeypatch
+):
+    from reef.train.tinker_backend.client import SingleModelClients
+    from reef.train.tinker_backend.component import TinkerTrainingComponent
+
+    class TokenizerSampler(Sampler):
+        def get_tokenizer(self):
+            return TemplateTokenizer({True: "Hi"})
+
+    attempts = 0
+    wait_calls = 0
+    timeouts: list[float | None] = []
+    replacement = TokenizerSampler(client._sdk.events)
+
+    class PendingFuture:
+        def result(self, timeout=None):
+            nonlocal wait_calls
+            wait_calls += 1
+            timeouts.append(timeout)
+            if wait_calls == 1:
+                raise TimeoutError("base client still starting")
+            return replacement
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        return PendingFuture()
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    sampler.base_client = None
+    sampler.tokenizer = None
+    component = TinkerTrainingComponent(
+        client._model,
+        TinkerSettings(state_dir=str(tmp_path / "state")),
+        SingleModelClients(client._model, client, sampler),
+    )
+    try:
+        component.warm_sampler(client._model, None)
+    finally:
+        component.close()
+
+    assert attempts == 1
+    assert timeouts == [sampler._timeout_s, sampler._timeout_s]
+    assert sampler.pending_base_client is None
+    assert sampler.base_client is replacement
+    assert [event for event in client._sdk.events if event[0] == "sample"] != []
+
+
+@pytest.mark.unit
+def test_sampler_unwraps_tinker_error_cause_from_sample_value_error(client, sampler, monkeypatch):
+    cause = APIStatusError("unauthorized", status_code=401)
+    wrapped = ValueError("poll failed")
+    wrapped.__cause__ = cause
+
+    def fail_wrapped(*, prompt, num_samples, sampling_params, topk_sample_logprobs):
+        return FailingCloseFuture(wrapped)
+
+    monkeypatch.setattr(sampler.base_client, "sample", fail_wrapped)
+    with pytest.raises(UpstreamStatusError, match="unauthorized") as exc_info:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert exc_info.value.status == 401
+    assert exc_info.value.__cause__ is wrapped
+
+    plain = ValueError("other")
+
+    def fail_plain(*, prompt, num_samples, sampling_params, topk_sample_logprobs):
+        return FailingCloseFuture(plain)
+
+    monkeypatch.setattr(sampler.base_client, "sample", fail_plain)
+    with pytest.raises(ValueError, match=r"^other$") as plain_exc:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert plain_exc.value is plain
+
+    other_wrapped = ValueError("other cause")
+    other_wrapped.__cause__ = RuntimeError("not tinker")
+
+    def fail_other_wrapped(*, prompt, num_samples, sampling_params, topk_sample_logprobs):
+        return FailingCloseFuture(other_wrapped)
+
+    monkeypatch.setattr(sampler.base_client, "sample", fail_other_wrapped)
+    with pytest.raises(ValueError, match=r"^other cause$") as other_exc:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert other_exc.value is other_wrapped
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("operation", ["chat_template", "base_logprobs"])
+def test_kl_client_base_client_creation_passes_timeout_and_retries_after_timeout(client, monkeypatch, operation):
+    class TokenizerSampler(Sampler):
+        def get_tokenizer(self):
+            return TemplateTokenizer({})
+
+    timeouts: list[float | None] = []
+    attempts = 0
+    replacement = TokenizerSampler(client._sdk.events)
+    client._service.sampler = replacement
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+
+    class TimeoutFuture(Future):
+        def __init__(self, value, *, fail: bool) -> None:
+            super().__init__(value)
+            self.fail = fail
+
+        def result(self, timeout=None):
+            timeouts.append(timeout)
+            if self.fail:
+                raise TimeoutError("base client creation timed out")
+            return self.value
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        return TimeoutFuture(self.sampler, fail=attempts == 1)
+
+    def invoke():
+        if operation == "chat_template":
+            return client.chat_template({})
+        return client._base_logprobs([row])
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    client.base_client = None
+    with pytest.raises(TimeoutError, match="base client creation timed out"):
+        invoke()
+    assert client.base_client is None
+
+    result = invoke()
+    assert client.base_client is replacement
+    if operation == "base_logprobs":
+        assert result == [[-0.5, -0.7]]
+    else:
+        assert result.tokenizer is not None
+    assert timeouts == [client._config.train_timeout_s, client._config.train_timeout_s]
