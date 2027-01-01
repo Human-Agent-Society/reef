@@ -54,6 +54,31 @@ def test_only_failures_before_sending_a_rollout_request_retry(patched_slime, sta
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("failure", [httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.RemoteProtocolError])
+def test_an_ambiguous_post_failure_is_never_replayed(patched_slime, failure):
+    http = load_module("http_utils", patched_slime / "slime/utils/http_utils.py")
+    events = []
+
+    async def request(req):
+        events.append(req.method)
+        raise failure("unknown generation outcome", request=req)
+
+    async def delay(seconds):
+        events.append("delay")
+
+    http.asyncio = SimpleNamespace(sleep=delay, timeout=asyncio.timeout)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(request)) as client:
+            http._http_client = client
+            with pytest.raises(failure, match="unknown generation outcome"):
+                await http.post("https://engine/generate", {})
+
+    asyncio.run(run())
+    assert events == ["POST"]
+
+
+@pytest.mark.integration
 def test_distributed_errors_do_not_replay_locally_and_both_paths_have_a_deadline(patched_slime):
     http = load_module("http_utils", patched_slime / "slime/utils/http_utils.py")
     events = []
