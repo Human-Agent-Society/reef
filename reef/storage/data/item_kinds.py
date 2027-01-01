@@ -282,6 +282,8 @@ class RecordRules(JsonItemRules):
     def check_json(self, item_id: str, content: Mapping[str, Any], metadata: Mapping[str, Any]) -> None:
         origin = metadata["origin"]["scenario"]
         record = copied_record(item_id, content, origin, origin)
+        if metadata["origin"]["artifact_id"] != content["artifact_id"]:
+            raise ValueError("a record must name the same artifact_id in metadata.origin and content")
         is_evaluation = metadata["origin"].get("source") == "evaluation"
         location = evaluation_call_location(metadata) if is_evaluation else None
         if location is not None and record.agent_record_id != f"{origin}/" + evaluation_call_id(
