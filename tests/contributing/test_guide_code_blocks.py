@@ -8,11 +8,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.activation_rule_plugin import ComponentRule
-from tests.support.artifact_backend_plugin import MemoryArtifactBackend
-from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
-from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
-from tests.support.training_deployment import LocalDeployment, LocalServingFactory
 
 from reef.artifact.backend import ArtifactBackend
 from reef.config.parsing import service_config_from_mapping
@@ -24,6 +19,11 @@ from reef.evaluation.activation import activation_reference, build_activation_ru
 from reef.execution.sandbox.config import build_executor
 from reef.harness.adapters import get_adapter
 from reef.inference.registry import RuntimeFactory
+from tests.support.activation_rule_plugin import ComponentRule
+from tests.support.artifact_backend_plugin import MemoryArtifactBackend
+from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
+from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
+from tests.support.training_deployment import LocalDeployment, LocalServingFactory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUIDES = (

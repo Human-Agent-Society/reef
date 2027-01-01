@@ -15,11 +15,11 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.recipes.openclawrl.support import StubPRM, write_fake_transformers
-from tests.support.round_scripts import ServedReef, current_resume, finish_reason, run_round
 
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.records import AgentRecord, RequestType
+from tests.recipes.openclawrl.support import StubPRM, write_fake_transformers
+from tests.support.round_scripts import ServedReef, current_resume, finish_reason, run_round
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 OPENCLAWRL = REPO_ROOT / "recipes" / "openclawrl"

@@ -11,14 +11,14 @@ from unittest.mock import Mock
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.spindle import MODEL, Exporter, SpindleClient
-from tests.support.spindle import settings as spindle_settings
 
 from reef.artifact.sources import HuggingFaceRevision, read_reference
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.export import checkpoint_upload
 from reef.train.tinker_backend import client
 from reef.train.tinker_backend.checkpoints import FreshStart
+from tests.support.spindle import MODEL, Exporter, SpindleClient
+from tests.support.spindle import settings as spindle_settings
 
 pytestmark = pytest.mark.unit
 

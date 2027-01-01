@@ -12,15 +12,14 @@ import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 
-from tests.support.round_scripts import TOKEN
-from tests.support.script_process import run_script
-
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.core.recipe_rounds.manifest import RecipeManifest
 from reef.core.recipe_rounds.round_task import RoundNetwork, RoundTask
 from reef.execution.sandbox.round_machine import RoundTrials
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrial
+from tests.support.round_scripts import TOKEN
+from tests.support.script_process import run_script
 
 #: The seconds between two steps of the round loop.
 STEP_SECONDS = 0.1

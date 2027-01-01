@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.conversations import conversation
 
 from reef.core.trajectory.index import TrajectoryIndex
 from reef.protocol.records import AgentRecord, RequestType
@@ -28,6 +27,7 @@ from reef.storage.scenario.samples import SampleStore
 from reef.storage.sql.data import writes
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
+from tests.support.conversations import conversation
 
 
 @contextmanager

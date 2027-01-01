@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_backend_plugin import TestArtifactBackend
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError, ArtifactSourceError
 from reef.artifact.backend import RepositoryBackend, RepositoryBackendContext
@@ -17,6 +16,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
 from reef.artifact.sources import parse_huggingface_source
 from reef.core.snapshot import SnapshotRef
+from tests.support.artifact_backend_plugin import TestArtifactBackend
 
 
 def root_tree(directory: Path, text: str = "base") -> Artifact:

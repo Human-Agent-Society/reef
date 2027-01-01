@@ -22,12 +22,6 @@ from typing import Any
 import pytest
 import yaml
 from aiohttp import web
-from tests.recipes.spade.rounds import RECIPE, SCENARIO, Rounds, ScoringLab, reply, task_name
-from tests.support.polling import wait_until
-from tests.support.script_stops import Stop
-from tests.support.served_app import Served
-from tests.support.serving import wait_for_serving
-from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.control.operations import recipe_evaluations, recipe_tasks
 from reef.control.operations.recipe_actions import ActionConflictError
@@ -37,6 +31,12 @@ from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.harness.harbor.rollouts import RolloutRow
 from reef.inference.startup import StartupFailedError
 from reef.storage.data.queries import ItemFilter
+from tests.recipes.spade.rounds import RECIPE, SCENARIO, Rounds, ScoringLab, reply, task_name
+from tests.support.polling import wait_until
+from tests.support.script_stops import Stop
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
+from tests.support.slow_model import SLOW_PARTS, slow_model
 
 EXAMPLE = RECIPE.parent / "examples" / "tinker"
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"

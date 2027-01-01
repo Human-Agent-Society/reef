@@ -9,8 +9,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.chat_templates import CharTemplate
-from tests.support.job_data import job_data_ref
 
 from reef.core.trajectory.atif import trajectory_reward
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
@@ -38,6 +36,8 @@ from reef.train.tinker_backend.component import ROLLOUTS_FILE, TinkerTrainingCom
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import TinkerSettings
+from tests.support.chat_templates import CharTemplate
+from tests.support.job_data import job_data_ref
 
 MODEL = "Qwen/Qwen3-8B"
 ROLLOUT = {"rollouts_per_task": 2, "concurrency": 2}

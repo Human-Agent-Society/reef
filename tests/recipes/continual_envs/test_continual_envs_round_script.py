@@ -20,10 +20,6 @@ from typing import Any
 
 import pytest
 from reef_client.recipe import ScriptState
-from tests.recipes.continual_envs.rounds import RECIPE, CheckLab, ProgressStore, Rounds, task_name
-from tests.recipes.continual_envs.support import SCENARIO, MemoryGenerationService, report
-from tests.support.harbor_tasks import task_for
-from tests.support.script_stops import Stop
 
 from recipes.beta.continual_envs.recipe.src import service as service_module
 from recipes.beta.continual_envs.recipe.src.pool import Pool, ReviewRule
@@ -36,6 +32,10 @@ from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import task_directory_digest
 from reef.storage.data.queries import ItemFilter
+from tests.recipes.continual_envs.rounds import RECIPE, CheckLab, ProgressStore, Rounds, task_name
+from tests.recipes.continual_envs.support import SCENARIO, MemoryGenerationService, report
+from tests.support.harbor_tasks import task_for
+from tests.support.script_stops import Stop
 
 EXAMPLE = RECIPE.parent / "examples" / "terminalworld"
 #: A pool without reviews, whose jobs train two tasks, and windows of two sessions.
@@ -927,7 +927,7 @@ def test_the_run_goes_on_when_a_person_takes_a_task_of_the_pool(
 
 @pytest.mark.integration
 def test_a_task_removed_from_its_original_benchmark_is_kept_when_still_registrable(
-    start: Callable[..., Rounds]
+    start: Callable[..., Rounds],
 ) -> None:
     rounds = start(NamedTasks(("one", "two", "three")))
     rounds.accept(*failed_window("a", "b"))
