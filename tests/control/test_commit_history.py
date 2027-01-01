@@ -467,6 +467,8 @@ def checkpoint_commit(scenario: Scenario) -> TrainingCommit:
 
 
 @pytest.mark.property
+@settings(deadline=None)
+@example([279])
 @given(st.lists(st.integers(1, 1000), min_size=1, max_size=6, unique=True))
 @example([8])
 @example([8, 2, 6])

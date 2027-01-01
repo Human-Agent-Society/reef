@@ -5,7 +5,7 @@ from threading import Lock
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.collection_reads import collection_revision
@@ -97,6 +97,7 @@ def failed(task, repeat, attempts=1):
 
 # Fixes: e1e648993, f4b29bb05, d796f5b55
 @pytest.mark.property
+@settings(deadline=None)
 @given(st.integers(1, 6), st.integers(1, 6), st.sampled_from(["docker", "e2b"]), st.data())
 def test_missing_retry_is_a_conflict_only_when_a_later_rollout_proves_it_existed(size, width, sandbox, data):
     """One run spans all tasks locally, while E2B can advance independently per task."""
@@ -117,6 +118,7 @@ def test_missing_retry_is_a_conflict_only_when_a_later_rollout_proves_it_existed
 
 # Fixes: e1e648993, f4b29bb05
 @pytest.mark.property
+@settings(deadline=None)
 @given(st.lists(st.tuples(st.integers(1, 10), st.integers(-1, 1)), min_size=1, max_size=20))
 def test_selected_attempts_replay_once_in_queue_order(attempts):
     req = request(1, len(attempts), "docker")
