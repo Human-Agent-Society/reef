@@ -382,6 +382,7 @@ def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch
     for name in (
         "_install_external_batch_keys",
         "_install_step_batch_size",
+        "install_response_only_logits_hooks",
         "_install_metric_capture",
         "_install_rollout_logging",
         "_install_critic_metrics",

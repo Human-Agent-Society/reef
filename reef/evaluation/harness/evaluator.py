@@ -205,6 +205,10 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             ),
         )
 
+    def cancel(self) -> None:
+        """Retire the worker pool without waiting for an active batch."""
+        self.worker_pool.cancel()
+
     def close(self) -> None:
         self.worker_pool.close()
 

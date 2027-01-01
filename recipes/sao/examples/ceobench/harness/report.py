@@ -328,12 +328,27 @@ def tool_calls(turn: dict) -> list[tuple[str, dict]]:
 def turn_decision(turn: dict, scripts: dict[str, str]) -> str | None:
     """The company-changing call a turn made, or ``None`` for a turn that only read.
 
+    Returns ``None`` without updating ``scripts`` if any tool call in the
+    response has non-empty invalid JSON arguments, because the agent rejects
+    the whole response in that case. Otherwise only the first tool call is
+    inspected because the agent runs only the first call and skips the rest.
     ``scripts`` holds the files the agent has written so far (path to
     content), updated here as ``write_file``/``edit_file`` calls pass, so a
     bash command that runs one of them is judged by what it contains; a
     script this rollout did not write is taken to act.
     """
-    for name, arguments in tool_calls(turn):
+    # Validate raw arguments before calling tool_calls(), which turns invalid JSON into {"raw": ...}.
+    for choice in (turn.get("response") or {}).get("choices") or []:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        for call in (message or {}).get("tool_calls") or []:
+            function = call.get("function") or {}
+            raw_arguments = function.get("arguments")
+            if isinstance(raw_arguments, str) and raw_arguments:
+                try:
+                    json.loads(raw_arguments)
+                except json.JSONDecodeError:
+                    return None
+    for name, arguments in tool_calls(turn)[:1]:
         if name in ("write_file", "edit_file"):
             path = str(arguments.get("path") or "")
             content = str(arguments.get("content") or arguments.get("new_string") or "")

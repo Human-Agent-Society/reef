@@ -33,6 +33,8 @@ def create_data_app(
     tokens: str | Iterable[str] | None = None,
     internal_api: tuple[str, Mapping[str, str]] | None = None,
     console_origins: Iterable[str] = (),
+    allowed_hosts: Iterable[str] = (),
+    bind_host: str | None = None,
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
     authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
@@ -42,6 +44,7 @@ def create_data_app(
     on demand, for the checks of a data write and for the reads. The app closes it on cleanup.
     With ``internal_api``, a deployment name and a map of roles to tokens, the app also hosts the
     authenticated REST protocol that Control and the split workers call.
+    ``allowed_hosts`` and ``bind_host`` extend the ``Host`` headers accepted when authentication is disabled.
     ``max_task_archive_bytes`` is ``data.max_task_archive_bytes``: the most bytes of the body of a task archive.
     ``authorizer`` replaces the default bearer-token authorizer when given.
     """
@@ -49,7 +52,7 @@ def create_data_app(
         raise ValueError("the data app runs the data service: build its dispatcher with the data service")
     request_handling = RequestHandling(dispatcher)
     app = service_application(tokens, authorizer=authorizer)
-    configure_browser_access(app, console_origins)
+    configure_browser_access(app, console_origins, allowed_hosts=allowed_hosts, bind_host=bind_host)
     app[REQUEST_HANDLING_KEY] = request_handling
     register_data_service_routes(
         app,

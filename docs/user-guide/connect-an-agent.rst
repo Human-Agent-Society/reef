@@ -245,7 +245,12 @@ This is the client of ``minimal``'s example
 
    def ask(question: str) -> tuple[str, str]:
        """One model call through Reef; return the answer and the call's receipt."""
-       request = {"model": "active", "messages": [{"role": "user", "content": question}], "max_tokens": 64}
+       request = {
+           "model": "active",
+           "messages": [{"role": "user", "content": question}],
+           "max_tokens": 64,
+           "chat_template_kwargs": {"enable_thinking": False},
+       }
        body, receipt = client.inference_with_record(SCENARIO, "/v1/chat/completions", request)
        return body["choices"][0]["message"]["content"], receipt
 
@@ -253,6 +258,9 @@ This is the client of ``minimal``'s example
    def report(receipt: str, score: float) -> None:
        """Report on the run that ends with the call ``receipt``: the score of your own check."""
        client.report(SCENARIO, {"score": score}, references=[receipt])
+
+``chat_template_kwargs`` turns off thinking on Qwen3 models served by Reef or Tinker. Remove it for hosted providers
+that do not accept it, such as OpenAI.
 
 ``ask`` keeps the receipt of each call, and ``report`` sends your check's score for the run that ends with it. An
 answer with status 400 or more raises ``ReefClientError``, with its ``status``, its ``code`` or None, and its

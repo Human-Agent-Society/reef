@@ -400,10 +400,46 @@ async def read_raw_chat_stream(port: int, body: bytes, extra_headers: bytes = b"
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "case",
-    ["latin1-tag", "lone-surrogate", "reef-error", "service-unavailable"],
-)
+@pytest.mark.parametrize("case", ["latin1-tag", "lone-surrogate"])
+def test_a_routed_stream_with_latin1_tag_or_lone_surrogate_succeeds_and_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Latin-1 tag headers and lone-surrogate payloads finish the stream and persist a record."""
+    text = "cut \ud83d" if case == "lone-surrogate" else "hello"
+    body = json.dumps({"model": "student", "messages": [{"role": "user", "content": text}], "stream": True}).encode()
+    extra = b"Connection: close\r\n" + (b"x-reef-tag-user: Jos\xe9\r\n" if case == "latin1-tag" else b"")
+
+    async def run() -> None:
+        async with replica(tmp_path, monkeypatch) as (client, _):
+            await wait_for_ready_status(client, 200)
+            assert client.port is not None
+            raw = await read_raw_chat_stream(client.port, body, extra)
+            assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"], raw
+            assert b'"content":"a"' in raw
+            assert b"[DONE]" in raw and b'"reef"' in raw
+
+    asyncio.run(run())
+    [record] = stored_records(tmp_path)
+    metadata = record["metadata"]
+    assert isinstance(metadata, dict)
+    if case == "latin1-tag":
+        tags = metadata["tags"]
+        assert isinstance(tags, dict)
+        assert tags["user"] == "José"
+    else:
+        raw_record = record["raw_record"]
+        assert isinstance(raw_record, dict)
+        assert raw_record["encoding"] == "ascii_json"
+        request_json = raw_record["request_json"]
+        assert isinstance(request_json, str)
+        assert r"\ud83d" in request_json
+        assert "response" not in json.loads(request_json)
+        assert record["response"] == {}
+        assert "routing" in metadata
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["reef-error", "service-unavailable"])
 def test_a_routed_stream_whose_persistence_fails_aborts_without_a_second_response(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -415,7 +451,7 @@ def test_a_routed_stream_whose_persistence_fails_aborts_without_a_second_respons
             raise ReefError("record refused")
 
         monkeypatch.setattr(ReplicaRecords, "accept_record", fail_accept)
-    elif case == "service-unavailable":
+    else:
 
         def fail_accept(self: ReplicaRecords, item: object) -> object:
             raise ServiceUnavailableError("record store down")
@@ -423,25 +459,24 @@ def test_a_routed_stream_whose_persistence_fails_aborts_without_a_second_respons
         monkeypatch.setattr(ReplicaRecords, "accept_record", fail_accept)
 
     # Direct manifest target skips router selection so only streaming + persistence run.
-    text = "cut \ud83d" if case == "lone-surrogate" else "hello"
-    body = json.dumps({"model": "student", "messages": [{"role": "user", "content": text}], "stream": True}).encode()
-    extra = b"x-reef-tag-user: Jos\xe9\r\n" if case == "latin1-tag" else b""
+    body = json.dumps(
+        {"model": "student", "messages": [{"role": "user", "content": "hello"}], "stream": True}
+    ).encode()
 
     async def run() -> None:
         async with replica(tmp_path, monkeypatch) as (client, _):
             await wait_for_ready_status(client, 200)
             assert client.port is not None
-            raw = await read_raw_chat_stream(client.port, body, extra)
+            raw = await read_raw_chat_stream(client.port, body)
             assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"], raw
             assert b'"content":"a"' in raw
             assert b"[DONE]" not in raw and b'"reef"' not in raw
-            if case != "latin1-tag":
-                async with (
-                    asyncio.timeout(5),
-                    client.post("/v1/chat/completions", headers=routing_headers(), data=body) as answer,
-                ):
-                    assert answer.status == 200
-                    with pytest.raises(aiohttp.ClientError):
-                        await answer.read()
+            async with (
+                asyncio.timeout(5),
+                client.post("/v1/chat/completions", headers=routing_headers(), data=body) as answer,
+            ):
+                assert answer.status == 200
+                with pytest.raises(aiohttp.ClientError):
+                    await answer.read()
 
     asyncio.run(run())

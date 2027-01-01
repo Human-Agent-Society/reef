@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Collection, Iterable, Iterator, Sequence
+from dataclasses import replace
 from typing import Any
 
 from reef.control.evaluation_trajectories import (
@@ -275,11 +276,15 @@ class EvaluationCallReads:
         return sorted(views, key=lambda view: view["extra"]["reef"]["evaluation"]["attempt"])
 
     def exported_rollouts(self, scenario: str, evaluation_id: str) -> tuple[WorkItem, ...] | None:
-        """The rollout items of one evaluation, in task and repeat order, for an export of its trajectories; None when
-        ``scenario`` has no evaluation ``evaluation_id``."""
+        """The rollout items of one evaluation, in task and repeat order, without their payloads, for an export of its
+        trajectories; None when ``scenario`` has no evaluation ``evaluation_id``.
+
+        Each rollout's payload is loaded one item at a time by ``iter_rollout_trajectories`` so an export does not hold
+        every rollout's harness tree in memory at once.
+        """
         if self.get(scenario, evaluation_id) is None:
             return None
-        return self.rollouts(evaluation_id, scenario)
+        return self.rollouts(evaluation_id, scenario, payload=False)
 
     def rollout_trajectories(
         self,
@@ -309,8 +314,15 @@ class EvaluationCallReads:
         """Yield one conversation at a time, in the order defined by ``attempt_trajectories``.
 
         Set ``every_attempt=True`` to include earlier attempts. Otherwise, read only the last attempt.
-        Set ``include_records=False`` to omit ``extra.reef.records``.
+        Set ``include_records=False`` to omit ``extra.reef.records``. When ``item`` has no payload (as returned by
+        ``exported_rollouts``), load its payload from the evaluations queue while keeping the state, attempt count, and
+        result of ``item``; yield nothing if the item is no longer stored.
         """
+        if not item.payload:
+            stored = self.queue.read(EVALUATIONS_QUEUE, item.id)
+            if stored is None:
+                return iter(())
+            item = replace(item, payload=stored.payload)
         rollout = rollout_of(item)
         attempt = None if every_attempt else item.attempt_count
         calls = self.rollout_calls(scenario, evaluation_id, rollout.task_index, rollout.repeat, attempt=attempt)

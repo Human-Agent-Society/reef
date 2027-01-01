@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal, NamedTuple
 
 from sqlalchemy import Table, Text, any_, bindparam, insert, select
@@ -34,6 +35,10 @@ from reef.storage.data.segments import (
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.trajectory_nodes import NodeContent, TrajectoryNodes, row_line
 from reef.storage.sql.tables import ScopedTable, batches
+
+#: The ``Connection.info`` flag marking a transaction that deleted or purged rows in ``data_item`` or
+#: ``data_deleted_item``.
+DELETED_ROWS_INFO_KEY = "reef_deleted_rows"
 
 
 class ItemText(NamedTuple):
@@ -87,8 +92,12 @@ class SQLDataDatabase(ABC):
     the segment store that keeps the content of trajectory items and nodes in the partition of each owner.
     ``job_directory_store`` keeps the job data directories: ``job_directories`` when given, else the
     ``directories`` of ``segments``, else a local directory store in a new temporary directory,
-    ``private_job_directory``, that the store removes when it closes. A subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
-    transactions run at once, ``lock_scenarios`` and ``pack_lock``.
+    ``private_job_directory``, that the store removes when it closes. ``delete_generation`` advances once a
+    transaction marked with ``mark_delete`` commits (``finish_delete_mark``), letting ``RecordRetention.prune``
+    detect in-process deletes and purges in O(1) time. ``data_version`` optionally exposes a backend
+    external-commit counter; ``in_memory`` reports whether the database has no external writers. A subclass gives
+    ``transaction``, ``write_new_items``, the column expressions of its dialect and, where transactions run at once,
+    ``lock_scenarios`` and ``pack_lock``.
 
     Purpose: ``SQLDataStore`` is one, and gives itself to the objects of its operations (``ItemReads``,
     ``ItemWrites`` and the others), which run their SQL in its transactions.
@@ -125,6 +134,8 @@ class SQLDataDatabase(ABC):
         ) = tables
         self.task_files = task_files
         self.segments = segments
+        self.delete_generation_lock = Lock()
+        self.delete_generation = 0
         self.private_job_directory: Path | None = None
         if job_directories is not None:
             self.job_directory_store = job_directories
@@ -133,6 +144,31 @@ class SQLDataDatabase(ABC):
         else:
             self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
             self.job_directory_store = LocalDirectoryStore(self.private_job_directory)
+
+    def mark_delete(self, connection: Connection) -> None:
+        """Record that ``connection`` deleted or purged rows so ``delete_generation`` advances once it commits."""
+        connection.info[DELETED_ROWS_INFO_KEY] = True
+
+    def finish_delete_mark(self, connection: Connection, *, committed: bool) -> None:
+        """Clear the pending delete marker on ``connection`` and advance ``delete_generation`` when it committed.
+
+        Skip ``connection.info`` when ``connection.invalidated`` is true, because reading ``info`` on an invalidated
+        connection checks out a new pooled connection and an invalidated connection did not commit.
+        """
+        if connection.invalidated:
+            return
+        if connection.info.pop(DELETED_ROWS_INFO_KEY, False) and committed:
+            with self.delete_generation_lock:
+                self.delete_generation += 1
+
+    @property
+    def in_memory(self) -> bool:
+        """Whether this database lives only in this store instance's memory with no external writers."""
+        return False
+
+    def data_version(self) -> int | None:
+        """The backend's external-commit version counter, or ``None`` when the backend does not expose one."""
+        return None
 
     def release_private_job_directory(self) -> None:
         """Delete the job directory that this store made for itself, if it made one. A second call does nothing."""

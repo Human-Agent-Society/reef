@@ -200,11 +200,12 @@ def s3(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeS3Client, list[str | None]]
     client = FakeS3Client({})
     endpoints: list[str | None] = []
 
-    def open_client(service: str, endpoint_url: str | None, config: Config) -> FakeS3Client:
-        endpoints.append(endpoint_url)
-        return client
+    class FakeSession:
+        def client(self, service: str, endpoint_url: str | None, config: Config) -> FakeS3Client:
+            endpoints.append(endpoint_url)
+            return client
 
-    monkeypatch.setattr(boto3, "client", open_client)
+    monkeypatch.setattr(boto3, "Session", FakeSession)
     return client, endpoints
 
 

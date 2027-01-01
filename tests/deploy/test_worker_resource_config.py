@@ -63,7 +63,7 @@ def test_gpu_resources_and_cpu_reservations_reach_ray_without_initializing_it():
     config = evaluation_executor_config(selection, needs, WorkerSpec(dict))
     assert selection.settings.backend == "ray"
     assert len(config.workers) == 3
-    assert config.options == {"num_cpus": 2, "num_gpus": 0.5}
+    assert config.options == {"num_cpus": 2, "num_gpus": 0.5, "concurrency_groups": {"cancel": 1}}
 
 
 def test_omitted_gpu_request_preserves_component_requirement(monkeypatch):

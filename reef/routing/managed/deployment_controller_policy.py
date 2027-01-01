@@ -249,7 +249,9 @@ class DeploymentPolicy:
         try:
             # Journal before the router mutation, so a crash at any point finds the committed pair.
             self._host.policy_store.write(PolicyState(committed, pending))
-            outcome = self.replace_router_document(management, document, current_etag, candidate_etag)
+            outcome = self.replace_router_document(
+                management, document, current_etag, candidate_etag, current_runtime_hash=committed.runtime_hash
+            )
             if self._host.stop_requested:
                 # Stop came during the last call. The pending journal stays, so the next start inspects the update.
                 raise InterruptedError("routing stop arrived during the policy update")
@@ -303,11 +305,22 @@ class DeploymentPolicy:
         self._host.wait_ready(initial=False, policy_close_revision=policy_close_revision)
 
     def replace_router_document(
-        self, management: RouterManagementClient, document: str, current_etag: str, candidate_etag: str
+        self,
+        management: RouterManagementClient,
+        document: str,
+        current_etag: str,
+        candidate_etag: str,
+        *,
+        current_runtime_hash: str | None = None,
     ) -> str:
         """PUT the candidate once, then inspect: ``active``, ``rejected`` (unchanged), ``failed`` or ``timeout``.
 
         The PUT and every inspection share one deadline, ``policy.ready_timeout_seconds`` from the PUT.
+        A 4xx reply with the ETag still at ``current_etag`` returns ``"rejected"`` immediately. A 5xx reply
+        with the ETag still at ``current_etag`` also returns ``"rejected"`` immediately once the router
+        reports an active, consistent runtime that does not match a returned candidate hash and matches
+        ``current_runtime_hash`` when provided. A lost reply (no HTTP status) or an ETag at
+        ``candidate_etag`` keeps inspecting until the outcome is settled or the deadline passes.
         """
         if self._host.stop_requested:
             raise InterruptedError("routing stop arrived before the policy update")
@@ -333,8 +346,18 @@ class DeploymentPolicy:
                 continue
             if etag not in {current_etag, candidate_etag}:
                 raise RoutingDeploymentError("an unknown writer changed the router configuration")
-            if etag == current_etag and status is not None and 400 <= status < 500:
-                return "rejected"
+            if etag == current_etag and status is not None and status >= 400:
+                if status < 500:
+                    return "rejected"
+                runtime_unchanged = (
+                    (expected_hash is None or runtime.generated_runtime_hash != expected_hash)
+                    and runtime.activation_status == ACTIVATION_ACTIVE
+                    and runtime.active_runtime_hash is not None
+                    and runtime.active_runtime_hash == runtime.generated_runtime_hash
+                    and (current_runtime_hash is None or runtime.active_runtime_hash == current_runtime_hash)
+                )
+                if runtime_unchanged:
+                    return "rejected"
             if etag == candidate_etag:
                 generated, active = runtime.generated_runtime_hash, runtime.active_runtime_hash
                 activation_status = runtime.activation_status

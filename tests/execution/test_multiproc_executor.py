@@ -235,3 +235,32 @@ def test_killed_worker_does_not_leave_running_harness(tmp_path):
 def test_mp_rejects_node_placement():
     with pytest.raises(ValueError, match="cluster node"):
         Executor.create(ExecutorLaunch(backend="mp", workers=(WorkerSpec(Counter),), node_id="node-1"))
+
+
+class SlowCleanupWorker:
+    def run_until_terminated(self, directory: str, delay_seconds: float) -> None:
+        root = Path(directory)
+        (root / "started").touch()
+        try:
+            time.sleep(30)
+        except SystemExit:
+            time.sleep(delay_seconds)
+            (root / "cleaned").write_text("cleaned")
+            raise
+
+
+def test_mp_shutdown_waits_for_terminate_grace_after_sigterm(tmp_path, monkeypatch):
+    from reef.execution.executor import multiproc
+
+    assert multiproc.TERMINATE_GRACE_S >= 40.0
+    monkeypatch.setattr(multiproc, "STOP_GRACE_S", 0.05)
+    monkeypatch.setattr(multiproc, "TERMINATE_GRACE_S", 2.0)
+    executor = Executor.create(ExecutorLaunch(backend="mp", workers=(WorkerSpec(SlowCleanupWorker),)))
+    pids = [rank.process.pid for rank in executor._ranks]
+    try:
+        executor.rpc(0, "run_until_terminated", args=(str(tmp_path), 0.25), non_block=True)
+        wait_until((tmp_path / "started").exists)
+    finally:
+        executor.shutdown()
+    assert (tmp_path / "cleaned").read_text() == "cleaned"
+    assert not any(child.pid in pids for child in multiprocessing.active_children())

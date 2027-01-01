@@ -27,6 +27,14 @@ def parse_references(payload: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(value)
 
 
+def inference_references(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return ``parse_references(payload)`` when valid, else ``()`` so an inference call's body never drops its record."""
+    try:
+        return parse_references(payload)
+    except ValueError:
+        return ()
+
+
 @dataclass(frozen=True)
 class AgentRecord:
     """One inference or report, with its receipt, payload, time and referenced receipts.
@@ -96,4 +104,4 @@ class AgentRecord:
         )
 
 
-__all__ = ["AgentRecord", "RequestType"]
+__all__ = ["AgentRecord", "RequestType", "inference_references", "parse_references"]

@@ -6,6 +6,7 @@ import gc
 import http.client
 import json
 import socket
+import struct
 import threading
 import urllib.error
 import urllib.request
@@ -364,12 +365,29 @@ def test_an_agent_gets_the_error_of_a_failed_call_also_when_the_capture_observer
         def call_captured(self, turn) -> None:
             raise RuntimeError("the observer failed")
 
-    # A port that is bound and does not listen refuses each connection: the upstream does not answer. The socket
-    # stays bound during the call, so a server of another test cannot take the port.
+    # A local listener that accepts and immediately resets (SO_LINGER 1, 0) refuses each connection promptly on both
+    # Linux and macOS (XNU silently drops SYNs to a bound non-listening socket) while keeping the port reserved.
     proxy = SharedCaptureProxy()
-    with socket.socket() as unused:
-        unused.bind(("127.0.0.1", 0))
-        port = unused.getsockname()[1]
+    stopping = threading.Event()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(0.05)
+        port = listener.getsockname()[1]
+
+        def refuse() -> None:
+            while not stopping.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with connection, contextlib.suppress(OSError):
+                    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+        refuser = threading.Thread(target=refuse, daemon=True)
+        refuser.start()
         proxy.start()
         try:
             path = proxy.register_trial(
@@ -384,6 +402,8 @@ def test_an_agent_gets_the_error_of_a_failed_call_also_when_the_capture_observer
             turns = proxy.unregister_trial("trial-1")
         finally:
             proxy.stop()
+            stopping.set()
+            refuser.join(timeout=5.0)
     assert refused.value.code == 502 and b"reef-client serve" in refused.value.read()
     assert [turn["status"] for turn in turns] == [502]
 

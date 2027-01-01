@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import logging
 import math
 import os
 import re
 import shutil
 import stat
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,7 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.errors import InternalError
-from reef.storage.durable_files import fsync_dir, mkdir_durable, read_json, write_json
+from reef.storage.durable_files import fsync_dir, mkdir_durable, read_json, write_json, write_text
+from reef.train.local_jobs import RESULT_FILE
 
 POLICIES = {"latest", "best_reward"}
 Inventory = tuple[list[dict[str, Any]], list[str]]
@@ -33,6 +36,22 @@ MEGATRON_TRACKER = "latest_checkpointed_iteration.txt"
 SCHEDULER_SAMPLES = "reef_scheduler_samples.txt"
 #: Where the storage keeps a record of each saved rollout, under its checkpoint root.
 RECORDS_DIRECTORY = Path(".reef-retention", "records")
+#: Pre-save intent journal written before workers start writing checkpoints for a rollout.
+INTENT_FILE = Path(".reef-retention", "saving.json")
+#: Marker written inside an HF export directory only after all files finish writing.
+HF_COMPLETE_MARKER = ".reef-complete"
+
+logger = logging.getLogger(__name__)
+
+
+class LockState(threading.local):
+    """Per-thread set of checkpoint storage lock paths currently held by this thread."""
+
+    def __init__(self) -> None:
+        self.held: set[Path] = set()
+
+
+LOCK_STATE = LockState()
 
 
 @dataclass(frozen=True)
@@ -171,17 +190,97 @@ def saved_progress(root: Path, rollout_id: int) -> tuple[int | None, dict[str, A
     return count, record
 
 
+def sync_hf_export_dir(output_dir: Path) -> None:
+    """Fsync every regular file and subdirectory in ``output_dir``, then ``output_dir`` itself."""
+    if output_dir.is_symlink() or not output_dir.is_dir():
+        raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {output_dir}")
+    if os.name == "nt":
+        return
+    for current, _subdirs, files in os.walk(output_dir, topdown=False, followlinks=False):
+        current_path = Path(current)
+        if current_path.is_symlink():
+            raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {current_path}")
+        for filename in sorted(files):
+            file_path = current_path / filename
+            if file_path.is_symlink():
+                continue
+            descriptor = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                if stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        fsync_dir(current_path)
+
+
+def write_hf_export_marker(output_dir: Path, rollout_id: int) -> None:
+    """Sync ``output_dir``'s contents and parent directory, then write the durable completion marker inside it.
+
+    Syncing here makes single-node full-weight exports durable before ``.reef-complete``
+    appears. For multi-node exports on a shared filesystem, callers must also sync each
+    writing node and wait on a barrier before rank 0 writes the marker (see
+    ``ReefMegatronTrainRayActor.finish_full_hf_export``).
+    """
+    sync_hf_export_dir(output_dir)
+    fsync_dir(output_dir.parent)
+    write_json(
+        output_dir / HF_COMPLETE_MARKER,
+        {"version": 1, "rollout_id": rollout_id, "directory": str(output_dir.resolve())},
+    )
+
+
+def hf_export_complete(output_dir: Path, rollout_id: int) -> bool:
+    """Return whether ``output_dir`` holds the completion marker bound to ``rollout_id`` and this directory."""
+    marker = output_dir / HF_COMPLETE_MARKER
+    if output_dir.is_symlink() or marker.is_symlink():
+        raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {output_dir}")
+    if not output_dir.is_dir() or not marker.is_file():
+        return False
+    try:
+        payload = read_json(marker)
+    except (OSError, ValueError):
+        return False
+    return (
+        payload is not None
+        and payload.get("version") == 1
+        and payload.get("rollout_id") == rollout_id
+        and payload.get("directory") == str(output_dir.resolve())
+    )
+
+
 def checkpoint_has_optimizer_state(megatron_root: Path, rollout_id: int) -> bool | None:
     """Whether the checkpoint of rollout ``rollout_id`` in ``megatron_root`` holds its optimizer state, as its record
-    says.
+    or an active pre-save intent says.
 
     ``megatron_root`` is the actor's or the critic's Megatron root of a ``CheckpointStorage``, which keeps its
-    records under the root's parent. The result is ``None`` when no record says: the rollout has no record, or the
-    record has no ``has_optimizer_state``.
+    records and intent journal under the root's parent. The result is ``None`` when neither says: the rollout has no
+    record or matching intent, or the record has no ``has_optimizer_state``.
     """
     record = read_json(checkpoint_record_path(megatron_root.parent, rollout_id)) or {}
     has_optimizer_state = record.get("has_optimizer_state")
-    return has_optimizer_state if isinstance(has_optimizer_state, bool) else None
+    if isinstance(has_optimizer_state, bool):
+        return has_optimizer_state
+    intent_path = megatron_root.parent / INTENT_FILE
+    if intent_path.parent.is_symlink() or intent_path.is_symlink():
+        return None
+    intent = read_json(intent_path)
+    resolved_root = megatron_root.resolve()
+    if (
+        intent is not None
+        and intent.get("version") == 1
+        and intent.get("rollout_id") == rollout_id
+        and isinstance(intent.get("has_optimizer_state"), bool)
+        and isinstance(intent.get("assets"), list)
+        and any(
+            isinstance(name, str)
+            and not Path(name).is_absolute()
+            and ".." not in Path(name).parts
+            and (megatron_root.parent / name).parent.resolve() == resolved_root
+            for name in intent["assets"]
+        )
+    ):
+        return intent["has_optimizer_state"]
+    return None
 
 
 def is_optimizer_state_loaded(megatron_root: Path, rollout_id: int, load_optimizer_state: bool | None) -> bool:
@@ -231,10 +330,12 @@ class CheckpointStorage:
         lora: bool = False,
         critic_save_interval: int = 1,
         saves_optimizer: bool = True,
+        jobs_root: str | Path | None = None,
     ) -> None:
         self.config = config
         self._lora = bool(lora)
         self._saves_optimizer = saves_optimizer
+        self.jobs_root = _optional_path(jobs_root)
         if (
             not isinstance(critic_save_interval, int)
             or isinstance(critic_save_interval, bool)
@@ -262,6 +363,7 @@ class CheckpointStorage:
         self.meta_root = self.root / ".reef-retention"
         self.records_root = self.root / RECORDS_DIRECTORY
         self.estimate_path = self.meta_root / "estimate.json"
+        self.intent_path = self.root / INTENT_FILE
         self.receipt_path = self.meta_root / "saved.json"
         self.lock_path = self.meta_root / "storage.lock"
         self._measure = measure or _allocated_bytes
@@ -270,10 +372,25 @@ class CheckpointStorage:
         )
         self._disk_usage = disk_usage
 
-    def validate_capacity(self, *, active_rollouts: set[int] | None = None) -> dict[str, Any]:
+    def validate_capacity(self, *, active_rollouts: set[int] | None = None, reconcile: bool = True) -> dict[str, Any]:
+        """Validate that the store can reserve the next checkpoint pair.
+
+        Pass ``reconcile=False`` when prior worker release has not been confirmed
+        so inspection neither publishes nor deletes in-progress checkpoints,
+        staging directories, receipts, tombstones, or ``saving.json``.
+        """
         with self._locked():
-            inventory = self._reconcile()
-            plan = self._plan(active_rollouts or set(), inventory)
+            if reconcile:
+                inventory = self._reconcile()
+                deferred_paths: set[Path] = set()
+            else:
+                inventory, deferred_paths = self.inspect_without_reconcile()
+            plan = self._plan(
+                active_rollouts or set(),
+                inventory,
+                deferred_paths=deferred_paths,
+                defer_pending=not reconcile,
+            )
             if int(plan["reservation_bytes"]) <= 0:
                 raise ValueError("cannot estimate one paired checkpoint from source or completed checkpoints")
             return plan
@@ -301,21 +418,41 @@ class CheckpointStorage:
         with self._locked():
             active = active_rollouts or set()
             inventory = self._reconcile()
+            pending = self.read_pending_intent()
+            if pending is not None:
+                raise CheckpointStorageError(
+                    f"rollout {pending['rollout_id']} of job {pending['job_id']} has an incomplete save; "
+                    f"cannot admit rollout {rollout_id}"
+                )
             if any(path.exists() or path.is_symlink() for path in self.asset_paths(rollout_id)):
                 raise CheckpointStorageError(f"checkpoint pair target already exists for rollout {rollout_id}")
-            plan = self._plan(active, inventory)
-            while not plan["blocked"] and plan["delete"]:
-                records, errors = inventory
-                catalog = {int(record["rollout_id"]): record for record in records}
-                for candidate in plan["delete"]:
-                    self._delete(catalog.pop(int(candidate)))
-                inventory = list(catalog.values()), errors
-                plan = self._plan(active, inventory)
+            plan, inventory = self.apply_plan_deletions(active, inventory)
             if not plan["blocked"]:
                 # A previous attempt may have staged a count without starting a native save.
                 for iteration in self.required_assets(rollout_id)[1:]:
                     pending_scheduler_path(iteration.parent, rollout_id).unlink(missing_ok=True)
             yield plan
+
+    def apply_plan_deletions(
+        self, active_rollouts: set[int], inventory: Inventory
+    ) -> tuple[dict[str, Any], Inventory]:
+        """Compute a capacity plan and apply evictions until the plan is clear or blocked."""
+        plan = self._plan(active_rollouts, inventory)
+        while not plan["blocked"] and plan["delete"]:
+            records, errors = inventory
+            catalog = {int(record["rollout_id"]): record for record in records}
+            for candidate in plan["delete"]:
+                self._delete(catalog.pop(int(candidate)))
+            inventory = list(catalog.values()), errors
+            plan = self._plan(active_rollouts, inventory)
+        return plan, inventory
+
+    def prepare_recovery_space(self, *, active_rollouts: set[int] | None = None) -> dict[str, Any]:
+        """Reconcile and apply required evictions before re-exporting a Case-3 Hugging Face checkpoint."""
+        with self._locked():
+            inventory = self._reconcile()
+            plan, _ = self.apply_plan_deletions(active_rollouts or set(), inventory)
+            return plan
 
     def check_rollout_owner(self, job_id: str, rollout_id: int) -> bool:
         return self.completed_record(job_id, rollout_id) is not None
@@ -371,15 +508,147 @@ class CheckpointStorage:
             counts[str(iteration.relative_to(self.root))] = saved_progress(root, rollout_id)[0]
         return counts
 
+    def read_pending_intent(self) -> dict[str, Any] | None:
+        """Return the validated active pre-save intent, or ``None`` when no intent journal exists."""
+        if self.meta_root.is_symlink() or self.intent_path.is_symlink():
+            raise CheckpointStorageError("unsafe checkpoint save intent")
+        intent = read_json(self.intent_path)
+        if intent is None:
+            return None
+        self.validate_intent(intent)
+        return intent
+
+    def validate_intent(self, intent: Mapping[str, Any]) -> None:
+        """Validate the schema, identity, reward, optimizer flag, and asset paths of a save intent."""
+        if intent.get("version") != 1:
+            raise CheckpointStorageError("unsupported checkpoint save intent")
+        self.validate_identity(intent.get("job_id"), intent.get("rollout_id"))
+        if not isinstance(intent.get("has_optimizer_state"), bool):
+            raise CheckpointStorageError("checkpoint save intent has invalid has_optimizer_state")
+        if intent.get("reward") is not None and _finite_or_none(intent.get("reward")) is None:
+            raise CheckpointStorageError("checkpoint save intent has invalid reward")
+        self.intent_assets(intent)
+
+    def intent_assets(self, intent: Mapping[str, Any]) -> tuple[Path, ...]:
+        """Resolve the export, actor, and optional critic paths named by a save intent."""
+        rollout_id = intent["rollout_id"]
+        raw_assets = intent.get("assets")
+        if not isinstance(raw_assets, list) or not all(isinstance(name, str) and name for name in raw_assets):
+            raise CheckpointStorageError("checkpoint assets disagree with the save intent")
+        if len(raw_assets) != len(set(raw_assets)):
+            raise CheckpointStorageError("checkpoint assets disagree with the save intent")
+        if any(Path(name).is_absolute() or ".." in Path(name).parts for name in raw_assets):
+            raise CheckpointStorageError("checkpoint assets disagree with the save intent")
+        pair = self.pair_paths(rollout_id)
+        resolved = tuple(self.root / name for name in raw_assets)
+        if any(path not in resolved for path in pair):
+            raise CheckpointStorageError("checkpoint assets disagree with the save intent")
+        critics = tuple(path for path in resolved if path not in pair)
+        if len(critics) > 1 or any(
+            path.name != pair[1].name
+            or path.parent.is_symlink()
+            or path.parent.resolve().parent != self.root
+            or path.parent.resolve() in {self.hf_root, self.megatron_root}
+            for path in critics
+        ):
+            raise CheckpointStorageError("checkpoint assets disagree with the save intent")
+        return (*pair, *critics)
+
+    def begin_save(
+        self,
+        job_id: str,
+        rollout_id: int,
+        *,
+        reward: float | None,
+        schedule_state: Mapping[str, Any] | None,
+    ) -> None:
+        """Persist the pre-save intent before workers write Megatron, Hugging Face, or critic checkpoints."""
+        self.validate_identity(job_id, rollout_id)
+        if self.meta_root.is_symlink() or self.intent_path.is_symlink():
+            raise CheckpointStorageError("unsafe checkpoint save intent")
+        if self.intent_path.exists():
+            raise CheckpointStorageError(f"a previous save intent still exists: {self.intent_path}")
+        assets = [str(path.relative_to(self.root)) for path in self.required_assets(rollout_id)]
+        write_json(
+            self.intent_path,
+            {
+                "version": 1,
+                "job_id": job_id,
+                "rollout_id": rollout_id,
+                "has_optimizer_state": self._saves_optimizer,
+                "assets": assets,
+                "reward": _finite_or_none(reward),
+                "schedule_state": schedule_state,
+            },
+        )
+
+    def is_hf_export_complete(self, rollout_id: int) -> bool:
+        """Return whether the Hugging Face export for ``rollout_id`` carries its completion marker."""
+        return hf_export_complete(self.pair_paths(rollout_id)[0], rollout_id)
+
+    def finish_pending_save(
+        self,
+        job_id: str,
+        rollout_id: int,
+        *,
+        reward: float | None,
+        schedule_state: Mapping[str, Any] | None,
+    ) -> None:
+        """Publish a Case-3 rollout after its Hugging Face export finishes, preserving the intent's metadata."""
+        with self._locked():
+            intent = self.read_pending_intent()
+            if intent is None:
+                raise CheckpointStorageError(f"no pending save intent exists for rollout {rollout_id}")
+            if (intent["job_id"], intent["rollout_id"]) != (job_id, rollout_id):
+                raise CheckpointStorageError(
+                    f"pending save intent belongs to rollout {intent['rollout_id']} of job {intent['job_id']}, "
+                    f"not rollout {rollout_id} of job {job_id}"
+                )
+            assets = self.intent_assets(intent)
+            hf_path, actor_path, *critic_paths = assets
+            self.check_assets((actor_path,))
+            if not self.is_hf_export_complete(rollout_id):
+                raise CheckpointStorageError(f"checkpoint HF export is incomplete for rollout {rollout_id}: {hf_path}")
+            if (actor_path.parent / MEGATRON_TRACKER).is_symlink() or latest_megatron_iteration(
+                actor_path.parent
+            ) != rollout_id:
+                raise CheckpointStorageError(f"tracker does not confirm rollout {rollout_id} in {actor_path.parent}")
+            committed_critics = self.clean_uncommitted_critics(job_id, rollout_id, critic_paths)
+            committed_assets = (hf_path, actor_path, *committed_critics)
+            self.remove_hf_staging(hf_path, rollout_id, job_id)
+            receipt = {
+                "job_id": job_id,
+                "rollout_id": rollout_id,
+                "has_optimizer_state": intent["has_optimizer_state"],
+                "assets": self.saved_assets(rollout_id, committed_assets),
+                "reward": intent["reward"],
+                "schedule_state": intent["schedule_state"],
+            }
+            write_json(self.receipt_path, receipt)
+            self.finish_saved(receipt)
+
     def record_saved(
         self, job_id: str, rollout_id: int, *, reward: float | None, schedule_state: Mapping[str, Any] | None
     ) -> None:
         """Record the workers' successful synchronous saves while admission holds the storage lock."""
+        required = self.required_assets(rollout_id)
+        self.check_assets(required)
+        intent = self.read_pending_intent()
+        if intent is not None:
+            if (intent["job_id"], intent["rollout_id"]) != (job_id, rollout_id):
+                raise CheckpointStorageError(
+                    f"pending save intent belongs to rollout {intent['rollout_id']} of job {intent['job_id']}, "
+                    f"not rollout {rollout_id} of job {job_id}"
+                )
+            if not self.is_hf_export_complete(rollout_id):
+                raise CheckpointStorageError(
+                    f"checkpoint HF export is incomplete for rollout {rollout_id}: {required[0]}"
+                )
         receipt = {
             "job_id": job_id,
             "rollout_id": rollout_id,
-            "has_optimizer_state": self._saves_optimizer,
-            "assets": self.saved_assets(rollout_id, self.required_assets(rollout_id)),
+            "has_optimizer_state": self._saves_optimizer if intent is None else intent["has_optimizer_state"],
+            "assets": self.saved_assets(rollout_id, required),
             "reward": _finite_or_none(reward),
             "schedule_state": schedule_state,
         }
@@ -413,6 +682,7 @@ class CheckpointStorage:
         ):
             raise CheckpointStorageError("published checkpoint disagrees with the save receipt")
         self.receipt_path.unlink()
+        self.intent_path.unlink(missing_ok=True)
         fsync_dir(self.meta_root)
 
     def complete(
@@ -473,7 +743,14 @@ class CheckpointStorage:
             },
         )
 
-    def _plan(self, active_rollouts: set[int], inventory: Inventory) -> dict[str, Any]:
+    def _plan(
+        self,
+        active_rollouts: set[int],
+        inventory: Inventory,
+        *,
+        deferred_paths: set[Path] | None = None,
+        defer_pending: bool = False,
+    ) -> dict[str, Any]:
         usage = self._disk_usage(self.root)
         free_floor = self.config.free_floor_bytes(usage.total)
         capacity = self.config.capacity_bytes(usage.total)
@@ -492,14 +769,31 @@ class CheckpointStorage:
             if source_paths.intersection(path.resolve() for path in self.asset_paths(rollout_id))
         )
         known_paths = {path for rollout_id in pairs for path in self.asset_paths(rollout_id)}
+        pending_committed_bytes = 0
+        unowned_deferred_bytes = 0
+        if defer_pending:
+            deferred = deferred_paths or set()
+            unowned_deferred = deferred - known_paths
+            known_paths.update(deferred)
+            unowned_deferred_bytes = sum(self.measure_existing(path) for path in unowned_deferred)
+        else:
+            pending = self.read_pending_intent()
+            if pending is not None:
+                protected.add(pending["rollout_id"])
+                pending_paths = self.pending_intent_known_paths(pending)
+                known_paths.update(pending_paths)
+                pending_committed_bytes = sum(self._measure(path) for path in pending_paths)
         unknown = self._unknown_assets(known_paths)
         live_sizes = {rollout_id: int(record["bytes"]) for rollout_id, record in pairs.items()}
         keep_ids = protected & live_sizes.keys()
         kept_bytes = sum(live_sizes[rollout_id] for rollout_id in keep_ids)
         live_bytes = sum(live_sizes.values())
+        cap_reservation = max(reservation, pending_committed_bytes)
+        remaining_reserve = max(0, reservation - pending_committed_bytes)
+        available_free = usage.free + unowned_deferred_bytes
         budget = min(
-            capacity - reservation,
-            usage.free + live_bytes - reservation - free_floor,
+            capacity - cap_reservation,
+            available_free + live_bytes - remaining_reserve - free_floor,
         )
         for rollout_id in sorted(
             (rollout_id for rollout_id in pairs if rollout_id not in protected),
@@ -509,9 +803,9 @@ class CheckpointStorage:
                 keep_ids.add(rollout_id)
                 kept_bytes += live_sizes[rollout_id]
         blocked_reasons = errors + ([f"unowned checkpoint assets: {', '.join(unknown)}"] if unknown else [])
-        if kept_bytes + reservation > capacity:
+        if kept_bytes + cap_reservation > capacity:
             blocked_reasons.append("protected checkpoints plus reservation exceed the managed storage cap")
-        if usage.free + (live_bytes - kept_bytes) - reservation < free_floor:
+        if available_free + (live_bytes - kept_bytes) - remaining_reserve < free_floor:
             blocked_reasons.append("checkpoint reservation would violate the filesystem free-space floor")
         return {
             "blocked": bool(blocked_reasons),
@@ -539,11 +833,64 @@ class CheckpointStorage:
         write_json(self._record_path(rollout_id), record)
         self._finish_delete(record)
 
+    def measure_existing(self, path: Path) -> int:
+        """Measure ``path`` in bytes, returning 0 if a live writer removes it mid-scan."""
+        try:
+            return self._measure(path)
+        except FileNotFoundError:
+            return 0
+
+    def inspect_without_reconcile(self) -> tuple[Inventory, set[Path]]:
+        """Read catalog records and pending recovery paths without mutating or deleting anything."""
+        if self.receipt_path.is_symlink():
+            raise CheckpointStorageError("unsafe checkpoint save receipt")
+        deferred_paths: set[Path] = set()
+        if (receipt := read_json(self.receipt_path)) is not None:
+            self.validate_identity(receipt.get("job_id"), receipt.get("rollout_id"))
+            deferred_paths.update(path for path in self.receipt_assets(receipt) if not path.is_symlink())
+        if (intent := self.read_pending_intent()) is not None:
+            deferred_paths.update(self.pending_reconcile_paths(intent))
+        records, errors = self._records(allow_deleting=True)
+        if errors:
+            return (records, errors), deferred_paths
+        complete: list[dict[str, Any]] = []
+        for record in records:
+            if record["status"] == "DELETING":
+                rollout_id, job_id = int(record["rollout_id"]), str(record["job_id"])
+                for path in self.asset_paths(rollout_id):
+                    tombstone = self._tombstone_path(path, rollout_id, job_id)
+                    if not path.is_symlink():
+                        deferred_paths.add(path)
+                    if not tombstone.is_symlink():
+                        deferred_paths.add(tombstone)
+            else:
+                complete.append(record)
+        return (complete, []), deferred_paths
+
+    def pending_reconcile_paths(self, intent: Mapping[str, Any]) -> set[Path]:
+        """Return non-symlink paths owned by a pending save intent, including partial assets, staging, and tombstones."""
+        rollout_id, job_id = intent["rollout_id"], intent["job_id"]
+        hf_path, actor_path, *critic_paths = self.intent_assets(intent)
+        paths: set[Path] = set()
+        for path in (hf_path, actor_path, *critic_paths):
+            tombstone = self._tombstone_path(path, rollout_id, job_id)
+            if not path.is_symlink():
+                paths.add(path)
+            if not tombstone.is_symlink():
+                paths.add(tombstone)
+        staging, tombstones = self.hf_staging_entries(hf_path, rollout_id, job_id)
+        for entry in (*staging, *tombstones):
+            if not entry.is_symlink():
+                paths.add(entry)
+        return paths
+
     def _reconcile(self) -> Inventory:
         if self.receipt_path.is_symlink():
             raise CheckpointStorageError("unsafe checkpoint save receipt")
         if (receipt := read_json(self.receipt_path)) is not None:
             self.finish_saved(receipt)
+        elif (intent := self.read_pending_intent()) is not None:
+            self.reconcile_intent(intent)
         records, errors = self._records(allow_deleting=True)
         if errors:
             return records, errors
@@ -551,6 +898,323 @@ class CheckpointStorage:
             if record["status"] == "DELETING":
                 self._finish_delete(record)
         return [record for record in records if record["status"] == "COMPLETE"], []
+
+    def pending_intent_known_paths(self, intent: Mapping[str, Any]) -> set[Path]:
+        """Return the committed checkpoint directories owned by a Case-3 pending save intent."""
+        rollout_id = intent["rollout_id"]
+        hf_path, actor_path, *critic_paths = self.intent_assets(intent)
+        known: set[Path] = set()
+        if (
+            actor_path.is_dir()
+            and not actor_path.is_symlink()
+            and latest_megatron_iteration(actor_path.parent) == rollout_id
+        ):
+            known.add(actor_path)
+        if hf_export_complete(hf_path, rollout_id):
+            known.add(hf_path)
+        for critic_path in critic_paths:
+            if (
+                critic_path.is_dir()
+                and not critic_path.is_symlink()
+                and latest_megatron_iteration(critic_path.parent) == rollout_id
+            ):
+                known.add(critic_path)
+        return known
+
+    def terminal_intent_clears_tracker(self) -> bool:
+        """Return whether a terminal owner's pending intent explains the actor tracker and clearing it removes it.
+
+        Read-only: takes no lock, creates no directories, and modifies nothing on disk. Callers use this during
+        submission to defer the base-start stale-tracker refusal until worker-safe reconciliation runs under
+        ``driver_lock``.
+        """
+        if (
+            self.jobs_root is None
+            or self.meta_root.is_symlink()
+            or self.records_root.is_symlink()
+            or self.receipt_path.is_symlink()
+            or self.receipt_path.exists()
+        ):
+            return False
+        if (self.megatron_root / MEGATRON_TRACKER).is_symlink():
+            return False
+        tracker = latest_megatron_iteration(self.megatron_root)
+        if tracker is None:
+            return False
+        try:
+            intent = self.read_pending_intent()
+        except (CheckpointStorageError, OSError, ValueError):
+            return False
+        if intent is None or intent["rollout_id"] != tracker or not self.is_owner_terminal(intent["job_id"]):
+            return False
+        actor_path = self.intent_assets(intent)[1]
+        if actor_path.is_symlink() or not actor_path.is_dir():
+            return False
+        records, errors = self._records(allow_deleting=True)
+        if errors:
+            return False
+        if any(int(record["rollout_id"]) == tracker for record in records):
+            return False
+        complete = [record for record in records if record["status"] == "COMPLETE"]
+        return self.prior_complete_rollout(self.megatron_root, tracker, complete) is None
+
+    def reconcile_intent(self, intent: Mapping[str, Any]) -> None:
+        """Reconcile an interrupted save recorded in ``saving.json`` across the three crash states.
+
+        Case 1 (actor tracker did not advance): remove partial HF, staging, actor, critic, and staged scheduler files
+        and unlink the intent so the next driver retrains ``rollout_id``.
+        Case 2 (actor tracker advanced and HF export is complete): remove any uncommitted critic directory (without
+        fabricating stale critic weights) and staging leftovers. When ``jobs_root`` is unset, leave the intent pending
+        so preflight neither discards nor prematurely publishes an abandoned save. When the owning job has a terminal
+        result file, durably discard the HF and native assets and restore affected critic and actor trackers; for a
+        resumable owner, publish ``COMPLETE`` with the intent's metadata and unlink the intent.
+        Case 3 (actor tracker advanced and HF export is missing or incomplete): remove incomplete HF, staging, and
+        uncommitted critic directories. When the caller supplied ``jobs_root`` (after confirming prior worker
+        release) and the owning job has a terminal result file, durably discard the abandoned assets and restore
+        affected critic and actor trackers so later jobs can proceed; otherwise keep the committed actor directory
+        and the intent so the resumed job can re-export HF weights without blocking capacity checks.
+        """
+        rollout_id, job_id = intent["rollout_id"], intent["job_id"]
+        assets = self.intent_assets(intent)
+        hf_path, actor_path, *critic_paths = assets
+        for path in assets:
+            if path.is_symlink():
+                raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {path}")
+        for iteration in (actor_path, *critic_paths):
+            if (iteration.parent / MEGATRON_TRACKER).is_symlink():
+                raise CheckpointStorageError(f"unsafe Megatron tracker in {iteration.parent}")
+        record = self.completed_record(job_id, rollout_id)
+        if record is not None:
+            if (
+                record.get("has_optimizer_state") is not intent["has_optimizer_state"]
+                or record.get("schedule_state") != intent["schedule_state"]
+                or record.get("reward") != intent["reward"]
+            ):
+                raise CheckpointStorageError("published checkpoint disagrees with the save intent")
+            self.remove_hf_staging(hf_path, rollout_id, job_id)
+            self.intent_path.unlink(missing_ok=True)
+            fsync_dir(self.meta_root)
+            return
+
+        actor_tracker = latest_megatron_iteration(actor_path.parent)
+        if actor_tracker is not None and actor_tracker > rollout_id:
+            raise CheckpointStorageError(
+                f"tracker in {actor_path.parent} names rollout {actor_tracker}, past save intent rollout {rollout_id}"
+            )
+        if actor_tracker != rollout_id:
+            # Case 1: Megatron save did not finish; clean every partial artifact and staged count.
+            for critic_path in critic_paths:
+                critic_tracker = latest_megatron_iteration(critic_path.parent)
+                if critic_tracker is not None and critic_tracker >= rollout_id:
+                    raise CheckpointStorageError(
+                        f"critic tracker in {critic_path.parent} advanced to {critic_tracker} "
+                        f"without actor rollout {rollout_id}"
+                    )
+            self.remove_hf_staging(hf_path, rollout_id, job_id)
+            for path in (hf_path, actor_path, *critic_paths):
+                self.remove_asset_durable(path, self._tombstone_path(path, rollout_id, job_id))
+            for iteration in (actor_path, *critic_paths):
+                pending_scheduler_path(iteration.parent, rollout_id).unlink(missing_ok=True)
+            fsync_dir(self.meta_root)
+            self.intent_path.unlink(missing_ok=True)
+            fsync_dir(self.meta_root)
+            return
+
+        if not actor_path.is_dir():
+            raise CheckpointStorageError(
+                f"tracker names rollout {rollout_id} but checkpoint directory is missing: {actor_path}"
+            )
+        self.remove_hf_staging(hf_path, rollout_id, job_id)
+        committed_critics = self.clean_uncommitted_critics(job_id, rollout_id, critic_paths)
+        if hf_export_complete(hf_path, rollout_id):
+            # Case 2: actor and HF export are complete. Check ownership before publishing: leave pending when
+            # ``jobs_root`` is unset so preflight cannot publish or lose an abandoned save, discard for terminal
+            # owners, and publish for resumable owners.
+            if self.jobs_root is None:
+                return
+            if self.is_owner_terminal(job_id):
+                logger.warning(
+                    "discarding abandoned Case-2 save for rollout %d of terminal job %s",
+                    rollout_id,
+                    job_id,
+                )
+                self.discard_terminal_intent(job_id, rollout_id, hf_path, actor_path, committed_critics)
+                return
+            if len(committed_critics) < len(critic_paths):
+                missing = [str(path) for path in critic_paths if path not in committed_critics]
+                logger.warning(
+                    "completing rollout %d of job %s without uncommitted critic checkpoint(s) %s; "
+                    "the critic will continue from its earlier checkpoint or cold-start",
+                    rollout_id,
+                    job_id,
+                    ", ".join(missing),
+                )
+            self.complete(
+                job_id,
+                rollout_id,
+                reward=intent["reward"],
+                schedule_state=intent["schedule_state"],
+                assets=(hf_path, actor_path, *committed_critics),
+                has_optimizer_state=intent["has_optimizer_state"],
+            )
+            self.intent_path.unlink(missing_ok=True)
+            fsync_dir(self.meta_root)
+            return
+
+        # Case 3: actor committed, HF export missing or incomplete. Clean the incomplete HF directory. Discard the
+        # abandoned assets and restore trackers when the owning job is terminal (confirmed after worker release);
+        # otherwise retain the committed actor checkpoint and intent so the resumed job re-exports HF weights.
+        self.remove_asset_durable(hf_path, self._tombstone_path(hf_path, rollout_id, job_id))
+        if self.is_owner_terminal(job_id):
+            logger.warning(
+                "discarding abandoned Case-3 save for rollout %d of terminal job %s",
+                rollout_id,
+                job_id,
+            )
+            self.discard_terminal_intent(job_id, rollout_id, hf_path, actor_path, committed_critics)
+
+    def is_owner_terminal(self, job_id: str) -> bool:
+        """Return whether ``jobs_root`` is configured and holds a terminal result file for ``job_id``."""
+        return self.jobs_root is not None and (self.jobs_root / job_id / RESULT_FILE).exists()
+
+    def discard_terminal_intent(
+        self,
+        job_id: str,
+        rollout_id: int,
+        hf_path: Path,
+        actor_path: Path,
+        committed_critics: Sequence[Path],
+    ) -> None:
+        """Discard an abandoned Case-2 or Case-3 save whose owning job is terminal and restore affected trackers.
+
+        Remove ``hf_path`` and restore critic trackers before the actor tracker so a crash mid-cleanup re-enters
+        Case 3 (before the actor tracker moves) or Case 1 (after the actor tracker moves).
+        """
+        records, errors = self._records(allow_deleting=True)
+        if errors:
+            raise CheckpointStorageError(f"cannot restore checkpoint trackers: {'; '.join(errors)}")
+        complete = [record for record in records if record["status"] == "COMPLETE"]
+        self.remove_asset_durable(hf_path, self._tombstone_path(hf_path, rollout_id, job_id))
+        for critic_path in committed_critics:
+            self.restore_tracker(critic_path.parent, rollout_id, complete)
+        self.restore_tracker(actor_path.parent, rollout_id, complete)
+        for path in (actor_path, *committed_critics):
+            self.remove_asset_durable(path, self._tombstone_path(path, rollout_id, job_id))
+        for iteration in (actor_path, *committed_critics):
+            pending_scheduler_path(iteration.parent, rollout_id).unlink(missing_ok=True)
+        fsync_dir(self.meta_root)
+        self.intent_path.unlink(missing_ok=True)
+        fsync_dir(self.meta_root)
+
+    @staticmethod
+    def prior_complete_rollout(
+        root: Path, abandoned_rollout_id: int, complete_records: Sequence[Mapping[str, Any]]
+    ) -> int | None:
+        """Return the newest complete rollout in ``root`` before ``abandoned_rollout_id`` whose directory exists."""
+        candidates = [
+            rollout_id
+            for record in complete_records
+            if (rollout_id := int(record["rollout_id"])) < abandoned_rollout_id
+            and (iteration := megatron_iteration_path(root, rollout_id)).is_dir()
+            and not iteration.is_symlink()
+        ]
+        return max(candidates) if candidates else None
+
+    @classmethod
+    def restore_tracker(
+        cls, root: Path, abandoned_rollout_id: int, complete_records: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Restore ``root``'s Megatron tracker to the newest complete checkpoint before ``abandoned_rollout_id``."""
+        previous = cls.prior_complete_rollout(root, abandoned_rollout_id, complete_records)
+        tracker = root / MEGATRON_TRACKER
+        if previous is not None:
+            write_text(tracker, str(previous))
+        else:
+            tracker.unlink(missing_ok=True)
+            fsync_dir(root)
+
+    def clean_uncommitted_critics(
+        self, job_id: str, rollout_id: int, critic_paths: Sequence[Path]
+    ) -> tuple[Path, ...]:
+        """Keep critic checkpoints confirmed by their tracker and remove any partial uncommitted critic directory."""
+        committed: list[Path] = []
+        removed_samples = False
+        for critic_path in critic_paths:
+            tracker_path = critic_path.parent / MEGATRON_TRACKER
+            if tracker_path.is_symlink() or critic_path.is_symlink():
+                raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {critic_path}")
+            critic_tracker = latest_megatron_iteration(critic_path.parent)
+            if critic_tracker is not None and critic_tracker > rollout_id:
+                raise CheckpointStorageError(
+                    f"critic tracker in {critic_path.parent} names rollout {critic_tracker}, "
+                    f"past save intent rollout {rollout_id}"
+                )
+            if critic_tracker == rollout_id:
+                if not critic_path.is_dir():
+                    raise CheckpointStorageError(
+                        f"tracker names rollout {rollout_id} but checkpoint directory is missing: {critic_path}"
+                    )
+                committed.append(critic_path)
+            else:
+                self.remove_asset_durable(critic_path, self._tombstone_path(critic_path, rollout_id, job_id))
+                pending_file = pending_scheduler_path(critic_path.parent, rollout_id)
+                if pending_file.exists():
+                    pending_file.unlink(missing_ok=True)
+                    removed_samples = True
+        if removed_samples:
+            fsync_dir(self.meta_root)
+        return tuple(committed)
+
+    def hf_staging_entries(self, hf_path: Path, rollout_id: int, job_id: str) -> tuple[list[Path], list[Path]]:
+        """Return ``(staging_entries, tombstones)`` under ``self.hf_root`` for an export of ``rollout_id``."""
+        if not self.hf_root.exists():
+            return [], []
+        tmp_pattern = re.compile(rf"\.{re.escape(hf_path.name)}\.[0-9a-f]{{32}}\.tmp")
+        staging_name = f".reef-staging-{rollout_id}"
+        tombstone_prefix = f".reef-delete-staging-{rollout_id}-{job_id[:12]}-"
+        staging: list[Path] = []
+        tombstones: list[Path] = []
+        for entry in list(self.hf_root.iterdir()):
+            if entry.name.startswith(tombstone_prefix):
+                tombstones.append(entry)
+            elif entry.name == staging_name or tmp_pattern.fullmatch(entry.name):
+                staging.append(entry)
+        return staging, tombstones
+
+    def remove_hf_staging(self, hf_path: Path, rollout_id: int, job_id: str) -> None:
+        """Remove HF staging directories and their tombstones left by an interrupted export of ``rollout_id``."""
+        staging, tombstones = self.hf_staging_entries(hf_path, rollout_id, job_id)
+        tombstone_prefix = f".reef-delete-staging-{rollout_id}-{job_id[:12]}-"
+        tombstone_names = {entry.name for entry in tombstones}
+        for entry in staging:
+            if f"{tombstone_prefix}{entry.name.lstrip('.')}" in tombstone_names:
+                raise CheckpointStorageError(f"checkpoint and tombstone state is unsafe: {entry}")
+        for entry in tombstones:
+            if entry.is_symlink():
+                raise CheckpointStorageError(f"checkpoint and tombstone state is unsafe: {entry}")
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            fsync_dir(entry.parent)
+        for entry in staging:
+            tombstone = entry.with_name(f"{tombstone_prefix}{entry.name.lstrip('.')}")
+            self.remove_asset_durable(entry, tombstone)
+
+    @staticmethod
+    def remove_asset_durable(original: Path, tombstone: Path) -> None:
+        """Remove ``original`` via ``tombstone`` so a crash mid-cleanup can finish on restart."""
+        if original.is_symlink() or tombstone.is_symlink() or (original.exists() and tombstone.exists()):
+            raise CheckpointStorageError(f"checkpoint and tombstone state is unsafe: {original}")
+        if original.exists():
+            os.replace(original, tombstone)
+            fsync_dir(original.parent)
+        if tombstone.exists():
+            if tombstone.is_dir():
+                shutil.rmtree(tombstone)
+            else:
+                tombstone.unlink()
+            fsync_dir(tombstone.parent)
 
     def _finish_delete(self, record: Mapping[str, Any]) -> None:
         self._validate_record(record, deleting=True)
@@ -746,7 +1410,16 @@ class CheckpointStorage:
         return original.with_name(f".reef-delete-{rollout_id}-{job_id[:12]}")
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def hold_lock(self) -> Iterator[None]:
+        """Acquire the checkpoint storage lock across multiple operations.
+
+        Re-entrant within the current thread so callers can hold the lock across
+        completion checks, Hugging Face re-export, and ``finish_pending_save``.
+        """
+        key = self.lock_path
+        if key in LOCK_STATE.held:
+            yield
+            return
         mkdir_durable(self.meta_root)
         roots: tuple[Path, ...] = (self.root, self.hf_root, self.megatron_root, self.meta_root)
         if self.critic_root is not None:
@@ -760,9 +1433,18 @@ class CheckpointStorage:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise CheckpointStorageError("checkpoint storage lock is not a regular file")
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
+            LOCK_STATE.held.add(key)
+            try:
+                yield
+            finally:
+                LOCK_STATE.held.discard(key)
         finally:
             os.close(descriptor)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        with self.hold_lock():
+            yield
 
 
 def _optional_path(value: str | Path | None) -> Path | None:

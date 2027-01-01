@@ -34,7 +34,7 @@ from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 class ServerSection:
     """HTTP bind, authentication, routing, recipe run, and scenario-limit fields of ``ServiceSettings``.
 
-    Values: matches the 15 ``reef.*`` fields of ``ServiceSettings`` plus
+    Values: matches the 16 ``reef.*`` fields of ``ServiceSettings`` plus
     ``routing_deployment``. ``routing_manifest`` is None or a non-empty path.
     ``scenario_idle_unload_s`` is None or positive. ``max_loaded_scenarios`` and
     ``max_scenarios`` satisfy ``ScenarioLimits`` and cannot be set together with
@@ -49,6 +49,7 @@ class ServerSection:
     allow_unauthenticated: bool = False
     served_url: str | None = None
     console_origins: tuple[str, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
     routing_manifest: str | None = None
     routing_deployment: RoutingDeploymentSettings = field(default_factory=RoutingDeploymentSettings)
     recipe_sources: str | Mapping[str, Any] | None = None

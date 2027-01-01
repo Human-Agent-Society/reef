@@ -22,7 +22,7 @@ from reef.core.errors import ConfigError, InternalError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.queue import TAKE_RESERVED_METADATA, WorkItem
 from reef.execution.work_logs import capture_log
-from reef.protocol.base import JsonValue
+from reef.protocol.base import JsonValue, failure_text
 from reef.storage.coordination.work_leases import LeasePool
 from reef.storage.coordination.work_queue import FairGroup, WorkLeaseLostError, WorkMaintenance, WorkQueue
 
@@ -684,7 +684,9 @@ class QueueWorker(ServiceWorker):
             logger.warning("worker %s lost %s", self.worker_id, item.id)
 
     def give_back_handed_back(self, item: WorkItem, reason: str, metadata: Mapping[str, JsonValue]) -> None:
-        """Give ``item`` back to the queue with ``reason`` and ``metadata`` while this worker keeps running."""
+        """Give ``item`` back to the queue with ``reason`` and ``metadata`` while this worker keeps running.
+        ``failure_text`` cleans ``reason`` first so log and queue match."""
+        reason = failure_text(reason, default="the worker handed the attempt back")
         logger.info("worker %s hands %s back: %s", self.worker_id, item.id, reason)
         try:
             self.queue.give_back(self.queue_name, item.id, self.worker_id, error=reason, claim=item, metadata=metadata)
@@ -709,11 +711,8 @@ class QueueWorker(ServiceWorker):
     def defer(self, item: WorkItem, reason: str) -> None:
         """Give ``item`` back with ``reason``, to wait as ``ItemDeferredError`` says. ``item`` is the item as this
         attempt took it, so its deferral count is the stored one: only this attempt can change it while it holds
-        the item. The queue refuses an error text with surrounding spaces or none, and an exception's message can
-        have them (a sandbox service's answer ends with a newline), so the worker strips ``reason`` first, as
-        ``fail`` does: else the give-back raises, and the item stays held until its lease expires and uses an
-        attempt."""
-        reason = reason.strip() or "waiting for capacity"
+        the item. ``failure_text`` cleans ``reason`` first so log and queue match."""
+        reason = failure_text(reason, default="waiting for capacity")
         delay_seconds = self.deferral_seconds(item)
         logger.info("worker %s gives %s back for %.0f s: %s", self.worker_id, item.id, delay_seconds, reason)
         try:
@@ -747,10 +746,9 @@ class QueueWorker(ServiceWorker):
         self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
     ) -> None:
         """Fail ``item`` with ``error`` and set ``metadata`` in the same change (``WorkQueue.fail``), and log a
-        warning when it failed for good; nothing happens when another worker holds it now. The queue refuses an
-        error text with surrounding spaces or none, and an exception's message can have them, so the worker strips
-        ``error`` first."""
-        error = error.strip() or "the work item failed"
+        warning when it failed for good; nothing happens when another worker holds it now. ``failure_text`` cleans
+        ``error`` first so log and queue match."""
+        error = failure_text(error, default="the work item failed")
         delay = self.retry_delay(item) if retryable else 0.0
         available_at = self.queue.current_time() + delay if delay > 0 else None
         try:

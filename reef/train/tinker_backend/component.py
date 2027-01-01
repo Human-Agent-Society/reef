@@ -346,10 +346,12 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         sampler = self.clients.sampler(model)
         if sampler is None:
             raise RuntimeError("this Tinker component has no sampler, so it cannot roll tasks out")
-        prompt = sampler.render([{"role": "user", "content": "Hi"}], template_kwargs={})
+        prompt: list[int] | None = None
         deadline = time.monotonic() + SAMPLER_WARM_TIMEOUT_S
         while True:
             try:
+                if prompt is None:
+                    prompt = sampler.render([{"role": "user", "content": "Hi"}], template_kwargs={})
                 sampler.sample(sampler_path, prompt, {"max_tokens": 1}, topk_logprobs=0)
                 return
             except TimeoutError:

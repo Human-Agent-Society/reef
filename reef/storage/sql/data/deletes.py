@@ -219,6 +219,8 @@ class ItemDeletes(DeletedItems):
         counted = self.call_totals.counted_metadata(connection, records)
         if counted:
             self.call_totals.add_call_totals(connection, owner, counted, sign=-1)
+        if kept:
+            self.database.mark_delete(connection)
         return kept
 
     def deleted_rows(
@@ -282,6 +284,8 @@ class ItemDeletes(DeletedItems):
             released.extend(int(sequence) for sequence, field in removed if field is not None)
         if released:
             self.database.trajectory_nodes(owner).release(connection, released)
+        if purged:
+            self.database.mark_delete(connection)
         return purged
 
     def page(

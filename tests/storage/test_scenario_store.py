@@ -799,7 +799,13 @@ def test_one_write_takes_a_limited_number_of_the_waiting_appends(storage, monkey
     [
         ({"text": "other"}, RecordConflictError),
         ({"text": {"no JSON"}}, TypeError),
-        ({"messages": [{"role": "assistant", "tool_calls": [{"function": 5}]}], "response": None}, AttributeError),
+        (
+            {
+                "messages": [{"role": "user", "content": "x"}],
+                "response": {"choices": [{"message": {"role": "assistant", "content": "y\ud83d"}}]},
+            },
+            UnicodeEncodeError,
+        ),
     ],
 )
 def test_a_refused_record_of_a_write_of_several_fails_only_its_own_call(

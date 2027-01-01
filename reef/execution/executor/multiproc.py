@@ -22,8 +22,10 @@ from reef.execution.executor.base import ExecutorFuture, SubmittingExecutor, che
 from reef.execution.executor.failure import ExecutorFailure, FailureState
 from reef.execution.executor.uniproc import ConcurrentExecutorFuture, shutdown_worker
 
-#: How long ranks get to exit on their own before SIGTERM, and after SIGTERM before SIGKILL.
+#: How long ranks get to exit on their own before SIGTERM.
 STOP_GRACE_S = 5.0
+#: How long ranks get after SIGTERM to finish cleanup (e.g. remote sandbox deletion) before SIGKILL.
+TERMINATE_GRACE_S = 40.0
 
 # -- Worker process --------------------------------------------------------
 
@@ -276,7 +278,7 @@ class MultiprocExecutor(SubmittingExecutor):
         _join_all(self._ranks, STOP_GRACE_S)
         for rank in _alive(self._ranks):
             rank.process.terminate()
-        _join_all(self._ranks, STOP_GRACE_S)
+        _join_all(self._ranks, TERMINATE_GRACE_S)
         for rank in self._ranks:
             if rank.process.is_alive():
                 rank.process.kill()

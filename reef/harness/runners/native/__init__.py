@@ -19,6 +19,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -60,6 +61,19 @@ _DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 
+#: Matches any unpaired UTF-16 surrogate code point (U+D800..U+DFFF).
+SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+def clean_utf8(text: str) -> str:
+    """Return ``text`` with any unpaired UTF-16 surrogate replaced by U+FFFD, unchanged when already valid UTF-8."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return SURROGATES.sub("\ufffd", text)
+
+
 class Session:
     """The trajectory: ``{type, seq, time, data}`` per line, appended and flushed as the loop goes."""
 
@@ -71,7 +85,7 @@ class Session:
     def write(self, type_: str, data: Mapping[str, Any]) -> None:
         event = {"type": type_, "seq": self._seq, "time": int(time.time() * 1000), "data": dict(data)}
         self._seq += 1
-        self._handle.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+        self._handle.write(clean_utf8(json.dumps(event, ensure_ascii=False, default=str)) + "\n")
         self._handle.flush()
 
     def close(self) -> None:
@@ -218,7 +232,7 @@ def _abort(session: Session, failure: Mapping[str, Any], turn: int = 1, **detail
 def _judged(result: dict[str, Any], verdict: Mapping[str, Any]) -> dict[str, Any]:
     """The result the model sees after post_execute: blocked with feedback, replaced content, or as run."""
     if verdict.get("kind") == "block":
-        feedback = str(verdict.get("feedback") or "blocked by a hook")
+        feedback = clean_utf8(str(verdict.get("feedback") or "blocked by a hook"))
         return {
             "content": f"Error: {feedback}",
             "is_error": True,
@@ -226,7 +240,7 @@ def _judged(result: dict[str, Any], verdict: Mapping[str, Any]) -> dict[str, Any
             "arguments": result.get("arguments"),
         }
     if isinstance(verdict.get("content"), str):
-        return {**result, "content": verdict["content"][:MAX_RESULT_CHARS]}
+        return {**result, "content": clean_utf8(verdict["content"])[:MAX_RESULT_CHARS]}
     return result
 
 
@@ -300,10 +314,11 @@ def _clip(text: str, workdir: Path, full_output_path: Path | None) -> tuple[str,
 
 def _error(code: str, message: str, arguments: Any) -> dict[str, Any]:
     """A result the model reads as an error, with one closed code."""
+    clean = clean_utf8(message)
     return {
-        "content": f"Error: {message}",
+        "content": f"Error: {clean}",
         "is_error": True,
-        "error": {"code": code, "message": message},
+        "error": {"code": code, "message": clean},
         "arguments": arguments,
     }
 
@@ -375,6 +390,7 @@ def _invoke(
     except Exception as exc:
         return _error("TOOL_FAILED", f"{type(exc).__name__}: {exc}", arguments)
     text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+    text = clean_utf8(text)
     content, clipped = _clip(text, workdir, full_output_path)
     return {
         "content": content,

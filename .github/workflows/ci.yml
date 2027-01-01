@@ -507,6 +507,7 @@ jobs:
               "harbor",
               "httpx",
               "huggingface-hub",
+              "idna",
               "litellm",
               "pyyaml",
               "reef-client",

@@ -31,6 +31,7 @@ import json
 import os
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -476,7 +477,7 @@ def accept(batch: dict[str, Any]) -> None:
         if not store.first_use("name", name, batch_key(batch)):
             print(f"the task {name} is refused: a task of this name trained before")
             continue
-        pool.add(task)
+        pool.add(task, batch["benchmark"])
     progress["batches"].remove(batch)
     store.save(progress)
 
@@ -496,28 +497,76 @@ def forget_windows() -> None:
 # --------------------------------------------------------------------------------------------------- 6. the next job
 
 
+def is_there(task: str, benchmark: str) -> bool:
+    """Whether the script may still train on ``task``, which it registered as ``benchmark``."""
+    try:
+        return any(row["id"] == task and set(row["splits"]) <= {"train"} for row in reef.tasks(benchmark))
+    except ReefClientError as exc:
+        if exc.status != 404:
+            raise
+        return False
+
+
+def can_register(key: str, task: str) -> bool:
+    """Whether ``task`` can still be registered in ``train``, checking the live rows of the benchmark it registers."""
+    try:
+        made = reef.register_tasks(key=key, tasks=[task], split="train")
+    except ReefClientError as exc:
+        if exc.status not in (400, 404):
+            raise
+        return False
+    return is_there(task, made.name)
+
+
+def lost_tasks(refusal: ReefClientError, key: str, tasks: Sequence[str]) -> set[str]:
+    """The ``tasks`` that the script may use no more: a person deleted them, or holds them out in ``eval``, since the
+    script accepted them. Raise ``refusal``, Reef's answer to an action on ``tasks``, when they do not explain it."""
+    if refusal.status not in (400, 404):
+        raise refusal
+    benchmarks = pool.value.get("benchmarks", {})
+    lost: set[str] = set()
+    for index, task in enumerate(tasks):
+        benchmark = benchmarks.get(task)
+        if benchmark is not None and is_there(task, benchmark):
+            continue
+        if not can_register(f"{key}-check-{index}", task):
+            lost.add(task)
+    if not lost:
+        raise refusal
+    for task in sorted(lost):
+        print(f"the task {task} is lost: the scenario uses it in train no more")
+    return lost
+
+
 def start_job() -> None:
     """Take the tasks of the next job when none runs, and file the job. The state names the job's tasks first, so an
-    attempt after a stop files the same job."""
-    if progress["job"] is None:
-        tasks = pool.take(job_tasks)
-        if not tasks:
-            return
-        progress["job"] = {"number": progress["jobs"], "tasks": tasks, "filed": False}
-        progress["jobs"] += 1
+    attempt after a stop files the same job. A job whose tasks are lost before Reef accepts it gives the others back,
+    and the next job takes them. Reef answers a repeat of a job that it accepted, whatever became of its tasks."""
+    while progress["job"] is None or not progress["job"]["filed"]:
+        if progress["job"] is None:
+            tasks = pool.take(job_tasks)
+            if not tasks:
+                return
+            progress["job"] = {"number": progress["jobs"], "tasks": tasks, "filed": False}
+            progress["jobs"] += 1
+            store.save(progress)
+        job = progress["job"]
+        key = f"job-{job['number']}"
+        try:
+            benchmark = reef.register_tasks(key=f"{key}-tasks", tasks=job["tasks"], split="train")
+            reef.train(
+                key=key,
+                sets=[benchmark],
+                objective="slime_dataset",
+                parameters=config["job_parameters"],
+            )
+        except ReefClientError as exc:
+            pool.give_back(job["tasks"], lost_tasks(exc, key, job["tasks"]))
+            progress["job"] = None
+            store.save(progress)
+            continue
+        job["filed"] = True
         store.save(progress)
-    job = progress["job"]
-    if job["filed"]:
-        return
-    benchmark = reef.register_tasks(key=f"job-{job['number']}-tasks", tasks=job["tasks"], split="train")
-    reef.train(
-        key=f"job-{job['number']}",
-        sets=[benchmark],
-        objective="slime_dataset",
-        parameters=config["job_parameters"],
-    )
-    job["filed"] = True
-    store.save(progress)
 
 
 # ------------------------------------------------------------------------------------------------- the round's order

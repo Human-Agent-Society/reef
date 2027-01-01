@@ -97,7 +97,12 @@ def conversation_bucket(scenario: str, payload: Mapping[str, object], session_ke
             raw_system = strip_billing_header_blocks(raw_system)
         system = message_text(raw_system) or first_text("system", "developer")
         head = [scenario, system, message_text(messages[0].get("content")), first_text("user")]
-    digest = hashlib.sha256(json.dumps(head, ensure_ascii=False).encode()).digest()
+    encoded = json.dumps(head, ensure_ascii=False)
+    try:
+        raw = encoded.encode("utf-8")
+    except UnicodeEncodeError:
+        raw = json.dumps(head, ensure_ascii=True).encode("ascii")
+    digest = hashlib.sha256(raw).digest()
     return int.from_bytes(digest[:8], "big") % BUCKET_COUNT
 
 
