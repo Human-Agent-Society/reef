@@ -517,3 +517,20 @@ finally:
 """
     reports = [f.line for f in policy.inspect_source(source, "reef/example.py") if f.subject == "ignore(Exception)"]
     assert reports == ([8] if not rebind or clause == "except KeyError" else [])
+
+
+@pytest.mark.unit
+@given(st.sampled_from(["pass", "ignore = print"]), st.sampled_from(["OSError", "TypeError"]))
+def test_outer_handlers_see_only_aliases_that_survive_inner_cleanup(policy, cleanup, error):
+    source = f"""ignore = print
+try:
+    try:
+        from contextlib import suppress as ignore
+        raise {error}
+    finally:
+        {cleanup}
+except {error}:
+    with ignore(Exception):
+        pass
+"""
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(cleanup == "pass")

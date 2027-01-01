@@ -222,6 +222,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     # A nested class or comprehension body sees the enclosing function or module.
     class_parents: list[set[str]] = []
     cleanup_scopes: list[tuple[int, set[str]]] = []
+    exception_scopes: list[tuple[int, set[str]]] = []
 
     def enclosing(names: set[str]) -> set[str]:
         return class_parents[-1] if class_parents else names
@@ -264,9 +265,11 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
             elif isinstance(node, (ast.Try, ast.TryStar)):
                 # An exception can leave the try suite after any prefix. Only success enters else.
                 interrupted = names.copy()
+                exception_scopes.append((len(class_parents), interrupted))
                 for statement in node.body:
                     yield from scan([statement], names, local_imports)
                     interrupted.update(names)
+                exception_scopes.pop()
                 if always_raises(node.body):
                     names.clear()
                 else:
@@ -301,14 +304,19 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                         interrupted.update(caught)
                 if local_imports is not None:
                     local_imports.update(handler_imports)
+                escaping = interrupted | reraised
                 if node.finalbody:
                     # Exceptions enter finally after dispatch but do not continue beyond it.
-                    temporary = (interrupted | reraised) - names
+                    temporary = escaping - names
                     names.update(temporary)
                     cleanup_scopes.append((len(class_parents), temporary))
                     yield from scan(node.finalbody, names, local_imports)
                     cleanup_scopes.pop()
+                    escaping.intersection_update(names)
                     names.difference_update(temporary)
+                # Exceptional exits reach the enclosing handlers, not the following statement.
+                if exception_scopes and exception_scopes[-1][0] == len(class_parents):
+                    exception_scopes[-1][1].update(escaping)
             elif isinstance(node, ast.Match):
                 yield from scan([node.subject], names, local_imports)
                 remaining = names.copy()
