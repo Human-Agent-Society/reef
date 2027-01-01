@@ -670,6 +670,7 @@ Lists the sets of a kind, ``benchmark`` or ``trajectory_set``: each set that has
 
    ``name`` : string, repeated
        Keeps only the sets of these names, at most 1000. Repeat the parameter for each name.
+       The URL path and query together must fit in 384 KiB after percent encoding.
 
    ``source_key`` : string
        Keeps only the stored set with this source key.

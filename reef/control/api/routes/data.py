@@ -66,8 +66,9 @@ from reef.control.operations.data_tasks import (
 )
 from reef.control.operations.data_transfer import item_archive, start_transfer, transfer_status
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
+from reef.core.errors import RequestStatusError
 from reef.core.http.auth import signed_download_url
-from reef.core.http.payload import read_object
+from reef.core.http.payload import query_int, read_object
 from reef.core.http.public import HOLD_ROUTES
 from reef.core.http.web import add_public_route
 from reef.core.work.data import INSTANCE_ID_PATTERN, MAX_QUERY_LIMIT
@@ -116,15 +117,6 @@ def parse_if_match_generation(header: str | None) -> str | None:
     return match.group(1)
 
 
-def query_int(request: web.Request, name: str, default: int) -> int:
-    """The integer query parameter ``name`` of ``request``, or ``default`` when it is absent. HTTP 400 when it is not
-    an integer."""
-    try:
-        return int(request.query.get(name, str(default)))
-    except ValueError:
-        raise web.HTTPBadRequest(text=f"{name} must be an integer") from None
-
-
 def download_seconds(request: web.Request) -> int:
     """The life of a signed download URL that ``request`` asks for: ``expires_in`` seconds, one hour by default."""
     return query_int(request, "expires_in", 3600)
@@ -140,6 +132,8 @@ async def archive_response(request: web.Request, archive: Callable[[Path], tuple
             headers={"Content-Type": media_type, "Content-Disposition": f'attachment; filename="{file.name}"'}
         )
         response.content_length = file.stat().st_size
+        if request.method == "HEAD":
+            return response
         await response.prepare(request)
         with file.open("rb") as source:
             while chunk := await asyncio.to_thread(source.read, CHUNK_BYTES):
@@ -158,7 +152,9 @@ async def write_body_file(request: web.Request, path: Path, max_bytes: int) -> N
         async for chunk in request.content.iter_chunked(CHUNK_BYTES):
             size += len(chunk)
             if size > max_bytes:
-                raise web.HTTPRequestEntityTooLarge(max_size=max_bytes, actual_size=size)
+                raise RequestStatusError(
+                    "upload exceeds size limit", code="limit_exceeded", status=413, max_body_bytes=max_bytes
+                )
             file.write(chunk)
 
 
