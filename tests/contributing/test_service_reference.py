@@ -44,6 +44,16 @@ def test_the_page_is_the_generator_output(reference: ModuleType) -> None:
 
 
 @pytest.mark.unit
+def test_queue_metadata_precedes_every_item_subsection(reference: ModuleType) -> None:
+    for queue in QUEUES:
+        if queue.metadata:
+            lines = reference.queue_section(queue)
+            first_kind = min(lines.index(f"``{kind.kind}`` items") for kind in queue.kinds)
+            for key, text in queue.metadata.items():
+                assert lines.index(f"- ``{key}``: {text}") < first_kind
+
+
+@pytest.mark.unit
 def test_every_message_lists_its_json_keys(reference: ModuleType) -> None:
     assert reference.undocumented() == []
 
