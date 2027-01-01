@@ -1355,3 +1355,31 @@ def enable():
 """
     findings = policy.inspect_source(source, "reef/example.py")
     assert [f.line for f in findings if f.rule == "broad-except"] == ([5] if size > 1 else [])
+
+
+@pytest.mark.unit
+@given(kind=st.sampled_from(["eager", "lazy", "iterable", "after", "before"]))
+def test_only_executed_calls_whose_effects_survive_are_published(policy, kind):
+    fragment = {
+        "eager": "values = [enable() for x in (1,)]",
+        "lazy": "values = (enable() for x in (1,))",
+        "iterable": "values = (x for x in (enable(),))",
+        "after": "enable(); ignore = print",
+        "before": "ignore = print; enable()",
+    }[kind]
+    source = f"""ignore = print
+def enable():
+    global ignore
+    from contextlib import suppress as ignore
+def configure():
+    global ignore
+    {fragment}
+def run():
+    ignore(Exception)
+configure()
+run()
+ignore = print
+"""
+    assert len([f for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"]) == int(
+        kind not in ("after", "lazy")
+    )

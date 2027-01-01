@@ -354,7 +354,10 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
             classes.append(part)
             bound.add(part.name)
             pending.extend((node, hidden) for node in [*part.decorator_list, *part.bases, *part.keywords])
-        elif isinstance(part, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        elif isinstance(part, ast.GeneratorExp):
+            # The generator body, filters and remaining iterables run on consumption.
+            pending.append((part.generators[0].iter, hidden))
+        elif isinstance(part, (ast.ListComp, ast.SetComp, ast.DictComp)):
             # The first iterable runs outside the comprehension. Walrus targets still bind outside.
             pending.append((part.generators[0].iter, hidden))
             hidden = hidden.union(
@@ -433,18 +436,25 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
                 continue
             visited.add(key)
             summary = effects[key]
-            if definite and key in targets:
-                for name in summary.overwritten:
-                    bind(outer, name, module=True)
             outer.update(f"{name}@other" for name in summary.possible)
-            for binding in summary.aliases:
-                record_alias(outer, binding, 0)
+            if key not in targets:
+                for binding in summary.aliases:
+                    record_alias(outer, binding, 0)
             for callee in summary.calls:
                 known = set(functions.get(callee, ())) & entry if callee else set()
                 pending.extend(known & effects.keys())
                 if not known or f"{callee}@other" in entry:
                     # An unresolved call may replace any function visible at this call site.
                     outer.update(f"{name}@other" for name in functions)
+        # Only overwrites that remain definite at normal return survive the
+        # summary scan. They supersede any earlier, transitive alias imports.
+        for key in targets:
+            summary = effects[key]
+            if definite:
+                for name in summary.overwritten:
+                    bind(outer, name, module=True)
+            for binding in summary.aliases:
+                record_alias(outer, binding, 0)
         publish_outer(names, outer)
 
     def publish_outer(names: set[str], outer: set[str]) -> None:
