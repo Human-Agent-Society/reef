@@ -26,15 +26,6 @@ import pytest
 import yaml
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.routing.routing_fakes import (
-    RUNTIME_HASH,
-    SELECTION_TOKEN,
-    ControllerCase,
-    FakeRuntime,
-    controller_case,
-    opened,
-    routing_manifest,
-)
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.stack import _Stack
@@ -53,6 +44,15 @@ from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistr
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
 from reef.routing.preview import PreviewSettings
+from tests.routing.routing_fakes import (
+    RUNTIME_HASH,
+    SELECTION_TOKEN,
+    ControllerCase,
+    FakeRuntime,
+    controller_case,
+    opened,
+    routing_manifest,
+)
 
 
 class SteppingClock:
@@ -176,7 +176,7 @@ def test_only_live_router_failures_spend_the_budget_and_every_reopen_uses_the_cu
             (previous,) = controller.container_ids
             before = len(case.actions)
             if action == "republish":
-                runtime_hash = f"{step+1:064x}"
+                runtime_hash = f"{step + 1:064x}"
                 case.management.active = case.management.generated = runtime_hash
                 controller.policy_store.write(
                     PolicyState(replace(controller.committed_policy(), runtime_hash=runtime_hash))

@@ -25,6 +25,17 @@ from typing import Any
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
+
+from reef.harness.capture import CaptureProxy, SharedCaptureProxy
+from reef.harness.runners.native import serve, serve_types
+from reef.harness.runners.native.__main__ import main
+from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, EventWriter, HeadWatch
+from reef.harness.runners.native.host import NativeHost
+from reef.harness.runners.native.serve import Server
+from reef.harness.runners.native.serve_types import HARNESS_SNAPSHOT_FILE, ServeError
+from reef.harness.tree.checks import NATIVE_RESERVED_TOOL_NAMES
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.harness.tree.validate import validate_tree
 from tests.support.harness_render import native_hook, native_json, native_tool
 from tests.support.native_serve import (
     NATIVE,
@@ -46,17 +57,6 @@ from tests.support.native_serve import (
     typed,
 )
 from tests.support.polling import wait_until
-
-from reef.harness.capture import CaptureProxy, SharedCaptureProxy
-from reef.harness.runners.native import serve, serve_types
-from reef.harness.runners.native.__main__ import main
-from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, EventWriter, HeadWatch
-from reef.harness.runners.native.host import NativeHost
-from reef.harness.runners.native.serve import Server
-from reef.harness.runners.native.serve_types import HARNESS_SNAPSHOT_FILE, ServeError
-from reef.harness.tree.checks import NATIVE_RESERVED_TOOL_NAMES
-from reef.harness.tree.tree import HarnessTree, TreePatch
-from reef.harness.tree.validate import validate_tree
 
 RULES = {"rules.md": "Be brief."}
 

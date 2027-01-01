@@ -11,8 +11,6 @@ from typing import Any
 
 from aiohttp import ClientResponse
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInferenceRuntime, live_objects
 
 from reef.artifact.backend import ArtifactBackend, DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -27,6 +25,8 @@ from reef.deploy.server.startup import data_jobs
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInferenceRuntime, live_objects
 
 TOKEN = "upload-test-token"
 HEADERS = {"x-reef-scenario": "s", "Authorization": f"Bearer {TOKEN}"}

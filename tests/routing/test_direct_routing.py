@@ -23,16 +23,6 @@ import pytest
 from aiohttp import ClientResponse, web
 from aiohttp.test_utils import TestClient, TestServer
 from multidict import CIMultiDict
-from tests.routing.routing_fakes import (
-    OPEN_DEADLINE,
-    ROUTER_HASH,
-    SELECTION_TOKEN,
-    SERVICE_TOKEN,
-    FakeSemanticRouter,
-    routing_dispatcher,
-    routing_headers,
-    running_router,
-)
 
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import CONTROL_APPLICATION, create_app
@@ -46,6 +36,16 @@ from reef.routing.lifecycle import LifecycleSettings
 from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
 from reef.routing.manifest import PREVIEW_BODY_LIMIT_BYTES, RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import EXPECTED_HASH_HEADER
+from tests.routing.routing_fakes import (
+    OPEN_DEADLINE,
+    ROUTER_HASH,
+    SELECTION_TOKEN,
+    SERVICE_TOKEN,
+    FakeSemanticRouter,
+    routing_dispatcher,
+    routing_headers,
+    running_router,
+)
 
 NEW_ROUTER_HASH = "2" * 64
 CONTROL_HEADERS = {"Authorization": "Bearer control"}

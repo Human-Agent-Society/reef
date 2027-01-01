@@ -16,14 +16,6 @@ from unittest.mock import Mock, patch
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.harness_jobs import (
-    changed_rules,
-    harness_backend,
-    harness_component,
-    harness_jobs,
-    head_of,
-    objects_of,
-)
 
 from reef.core.evaluation.policy import RolloutRequest
 from reef.core.training_request import TrainingRequest
@@ -36,6 +28,14 @@ from reef.train.harness_backend.methods.reefine import agent as reefine
 from reef.train.harness_backend.methods.reefine.agent import AgentRun
 from reef.train.harness_backend.methods.reefine.answer import request_prompt, review_answer
 from reef.train.harness_backend.state import HarnessState
+from tests.support.harness_jobs import (
+    changed_rules,
+    harness_backend,
+    harness_component,
+    harness_jobs,
+    head_of,
+    objects_of,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -228,6 +228,7 @@ def test_a_dropped_e2b_launch_stream_reattaches_to_the_same_process(pid, drops, 
     pytest.importorskip("e2b")
     from connectrpc.code import Code
     from connectrpc.errors import ConnectError
+
     from reef.execution.sandbox.e2b.commands import LAUNCH_RETRIES, wait_process
 
     sandbox, process = Mock(), Mock(pid=pid)

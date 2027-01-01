@@ -5,12 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from tests.recipes.tttd.served_training import GRID, MODEL, SCENARIO, ServedTraining
-from tests.support.round_scripts import TOKEN
 
 from recipes.tttd.examples import start_recipe
 from recipes.tttd.examples.start_recipe import running_run, wait_for_first_round
 from reef.deploy.recipe_cli import ReefServer
+from tests.recipes.tttd.served_training import GRID, MODEL, SCENARIO, ServedTraining
+from tests.support.round_scripts import TOKEN
 
 
 @pytest.mark.integration

@@ -11,8 +11,6 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.chat_backend import BODIES, ChatBackend, chunk
-from tests.support.replica import SCENARIO, replica_client
 
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.inference import dialects
@@ -21,6 +19,8 @@ from reef.inference.api.streaming import frame_for_codex_from_payload
 from reef.inference.chat_streaming import sse_frame, stored_stream_events, stream_error_frame
 from reef.inference.http import HttpInferenceHandler, error_text
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
+from tests.support.chat_backend import BODIES, ChatBackend, chunk
+from tests.support.replica import SCENARIO, replica_client
 
 pytestmark = pytest.mark.unit
 TEXT = st.text(max_size=32)

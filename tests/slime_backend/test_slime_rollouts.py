@@ -36,7 +36,6 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from litellm.litellm_core_utils import logging_worker
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
-from tests.support.cancellation import cancel_twice
 
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
 from reef.execution.sandbox.process import SandboxCapacityError
@@ -74,6 +73,7 @@ from reef.train.slime_backend.rollouts import (
     rollout_context_tokens,
 )
 from reef.train.task_rollouts import NO_VERIFIER_REWARD_ERROR, HarborSettings, TooManyRolloutsFailedError
+from tests.support.cancellation import cancel_twice
 
 DISTRIBUTION = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
 

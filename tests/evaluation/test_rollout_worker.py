@@ -20,46 +20,6 @@ from harbor.utils.import_path import import_class
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.exc import OperationalError
-from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
-from tests.support.rollout_worker import (
-    ACCESS,
-    ANSWER,
-    PAYMENT,
-    PAYMENT_ERROR,
-    PREPARATION_OPEN,
-    RATE,
-    WRAPPED_402,
-    AnsweringEndpoints,
-    CalledThenFailedLab,
-    CalledThenVerifierSandboxErrorLab,
-    CallingLab,
-    EnvironmentLab,
-    FakeSandboxService,
-    HeldEndpoints,
-    HeldTaskEndpoints,
-    HoldCheckingLab,
-    NoSandboxLab,
-    OpenEndpoints,
-    ReadingObserver,
-    RecordedPreparation,
-    RecordingPreparer,
-    SandboxErrorLab,
-    SandboxLab,
-    ServedWorker,
-    ServingRefusedWorker,
-    TimedOutThenScoredLab,
-    ToolTaskEndpoints,
-    UnreachableEndpoints,
-    add_rollout,
-    candidate_artifacts,
-    judge_call,
-    kept_codes,
-    provider_rollouts,
-    rollout,
-    scripted_provider,
-    turn,
-)
 
 from reef.control.candidates import ScenarioCandidates
 from reef.control.evaluation_progress import rollout_failure_cause
@@ -109,6 +69,46 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.train.slime_backend.rollouts import TRAINING_AGENT
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
+from tests.support.rollout_worker import (
+    ACCESS,
+    ANSWER,
+    PAYMENT,
+    PAYMENT_ERROR,
+    PREPARATION_OPEN,
+    RATE,
+    WRAPPED_402,
+    AnsweringEndpoints,
+    CalledThenFailedLab,
+    CalledThenVerifierSandboxErrorLab,
+    CallingLab,
+    EnvironmentLab,
+    FakeSandboxService,
+    HeldEndpoints,
+    HeldTaskEndpoints,
+    HoldCheckingLab,
+    NoSandboxLab,
+    OpenEndpoints,
+    ReadingObserver,
+    RecordedPreparation,
+    RecordingPreparer,
+    SandboxErrorLab,
+    SandboxLab,
+    ServedWorker,
+    ServingRefusedWorker,
+    TimedOutThenScoredLab,
+    ToolTaskEndpoints,
+    UnreachableEndpoints,
+    add_rollout,
+    candidate_artifacts,
+    judge_call,
+    kept_codes,
+    provider_rollouts,
+    rollout,
+    scripted_provider,
+    turn,
+)
 
 
 def test_the_default_endpoints_hold_the_task_directory_in_its_task_file_store(tmp_path) -> None:
@@ -946,7 +946,7 @@ def test_a_lost_waiter_cancels_only_its_own_attempt_and_frees_the_next_start(att
             next_wait = pool.submit(worker.served_candidate, rollout(), successor, attempt + 1)
             wait_until(lambda: len(queue.items(SERVING_QUEUE)) == 2)
             next_work = queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND])
-            assert next_work.id == f"serve_artifact:{rollout().item_id()}:{attempt+1}"
+            assert next_work.id == f"serve_artifact:{rollout().item_id()}:{attempt + 1}"
             queue.finish(SERVING_QUEUE, next_work.id, "inference", {"served": served.to_json()})
             assert next_wait.result(5) == served
         finally:
