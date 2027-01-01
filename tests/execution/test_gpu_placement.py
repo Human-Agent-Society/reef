@@ -4,26 +4,37 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.execution.executor.placement import GpuBundles, ModelGpuLayout, ModelGpuReservation, reserve_model_gpus
 
 
 @pytest.mark.property
 @pytest.mark.parametrize("total", [1, 2, 3, 4, 8])
-def test_every_layout_partitions_the_ordered_bundles_without_reassigning_devices(total: int) -> None:
-    # Placement indices need not follow GPU order; different nodes can repeat device IDs.
-    indices = list(reversed(range(total)))
-    devices = [index % 4 for index in range(total)]
+@settings(max_examples=20)
+@given(st.permutations(range(8)), st.lists(st.integers(0, 7), min_size=8, max_size=8))
+@example(list(reversed(range(8))), [0, 1, 2, 3] * 2)
+def test_every_layout_partitions_the_ordered_bundles_without_reassigning_devices(
+    total: int, order: list[int], gpu_ids: list[int]
+) -> None:
+    # Placement indices need not follow GPU order. Different nodes can repeat device IDs.
+    indices = [i for i in order if i < total]
+    devices = gpu_ids[:total]
+    bundles = GpuBundles(object(), indices.copy(), devices.copy())
     for training in range(total + 1):
         layout = ModelGpuLayout(training, total - training)
-        assert layout.total == total
-        bundles = GpuBundles(object(), indices.copy(), devices.copy())
+        assert (layout.total, layout.inference_offset) == (total, training)
         reservation = ModelGpuReservation(bundles, layout)
         train, serve = reservation.training, reservation.inference
         assert train.group is serve.group is bundles.group
-        assert len(train.bundle_indices) == len(train.gpu_ids) == training
-        assert train.bundle_indices + serve.bundle_indices == indices
-        assert train.gpu_ids + serve.gpu_ids == devices
+        assert train.bundle_indices == indices[:training] and train.gpu_ids == devices[:training]
+        assert serve.bundle_indices == indices[training:] and serve.gpu_ids == devices[training:]
+        # A consumer may drain its local bundle lists without changing the reservation.
+        train.bundle_indices.clear()
+        serve.gpu_ids.clear()
+        assert reservation.training.bundle_indices + reservation.inference.bundle_indices == indices
+        assert reservation.training.gpu_ids + reservation.inference.gpu_ids == devices
 
 
 @pytest.mark.property

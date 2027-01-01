@@ -5,10 +5,13 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact, ArtifactError, ArtifactPublicationError
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -110,14 +113,16 @@ async def proxied_client(tmp_path, path: str, upstream) -> AsyncIterator[tuple[T
                 yield client, dispatcher
 
 
-@pytest.mark.unit
-def test_service_rejects_missing_scenario_and_inference_accept(dispatcher_stack) -> None:
-    service = RequestHandling(
-        dispatcher_stack.enter_context(
-            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-        )
+@pytest.mark.integration
+def test_rejections_create_no_scenario_and_repeated_first_reports_share_one_root(dispatcher_stack) -> None:
+    backend = InMemoryRepositoryBackend.factory()
+    dispatcher = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            backend_factory=backend, scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+        ).start()
     )
 
+    service = RequestHandling(dispatcher)
     with pytest.raises(ReefError, match="x-reef-scenario"):
         service.accept({}, {"score": 1.0}, request_type=RequestType.REPORT)
     with pytest.raises(ValueError, match=r"inference requests must use infer\(\)"):
@@ -126,29 +131,22 @@ def test_service_rejects_missing_scenario_and_inference_accept(dispatcher_stack)
             {"model": "reef"},
             request_type=RequestType.INFERENCE,
         )
+    registry = dispatcher.lifecycle.registry
+    assert registry.get_optional("math") is None
+    first = None
+    for scenario in ("math", "other", "math"):
+        service.accept({"x-reef-scenario": scenario}, {"score": 1.0}, request_type=RequestType.REPORT)
+        runtime = registry.get(scenario)
+        assert backend(scenario).current() == runtime.repository.current_artifact
+        if scenario == "math":
+            if first is not None:
+                assert runtime is first
+            first = runtime
 
 
-@pytest.mark.unit
-def test_report_first_request_registers_the_scenarios_root_snapshot(dispatcher_stack) -> None:
-    backend = InMemoryRepositoryBackend.factory()
-    dispatcher = dispatcher_stack.enter_context(
-        assemble_dispatcher(
-            backend_factory=backend, scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-        ).start()
-    )
-
-    RequestHandling(dispatcher).accept(
-        {"x-reef-scenario": "math"},
-        {"score": 1.0},
-        request_type=RequestType.REPORT,
-    )
-
-    assert backend("math").current() == dispatcher.lifecycle.registry.get_or_create("math").repository.current_artifact
-
-
-@pytest.mark.unit
-def test_failed_registration_returns_service_unavailable_and_does_not_leave_runtime(
-    dispatcher_stack, tmp_path
+@pytest.mark.integration
+def test_repeated_registration_failures_release_the_scenario_and_allow_a_clean_retry(
+    dispatcher_stack, tmp_path, monkeypatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(
         assemble_dispatcher(
@@ -169,9 +167,15 @@ def test_failed_registration_returns_service_unavailable_and_does_not_leave_runt
         dispatcher.lifecycle.registry.get_or_create("math")
     assert dispatcher.lifecycle.registry.get_optional("math") is None
 
+    monkeypatch.setattr(RegisterFailingBackend, "register", InMemoryRepositoryBackend.register)
+    runtime = dispatcher.lifecycle.registry.get_or_create("math")
+    assert dispatcher.lifecycle.registry.get("math") is runtime
 
-@pytest.mark.unit
-def test_inference_payload_is_recorded_without_reef_body_fields(dispatcher_stack, tmp_path) -> None:
+
+@pytest.mark.integration
+def test_interleaved_rollout_and_served_calls_keep_receipts_payloads_and_training_separate(
+    dispatcher_stack, tmp_path
+) -> None:
     dispatcher = dispatcher_stack.enter_context(serving_dispatcher(tmp_path))
     commit_saved_version(dispatcher, "chat", "v1", tmp_path)
     scenario = dispatcher.lifecycle.registry.get_or_create("chat")
@@ -182,63 +186,52 @@ def test_inference_payload_is_recorded_without_reef_body_fields(dispatcher_stack
         assert (artifact.artifact_id, path) == (scenario.serving_artifact_id(), "/v1/chat/completions")
         # The engine gets the payload under the served model name.
         assert request_payload == {**payload, "model": SERVED_MODEL}
-        return {"provider": "ok"}
+
+        return {"choices": [{"message": {"content": "hi"}}], "training": STREAM_TRAINING}
+
+    expected = {"choices": [{"message": {"content": "hi"}}]}
 
     async def run() -> None:
         async with serving_client(dispatcher, backend) as client:
             await wait_for_inference(client, "chat")
-            response = await client.post("/v1/chat/completions", headers={"x-reef-scenario": "chat"}, json=payload)
-            assert response.status == 200
-            assert await response.json() == {"provider": "ok"}
-            receipts.append(response.headers["x-reef-agent-record-id"])
+            for rollout in (True, False, True, False, False, True):
+                headers = {"x-reef-scenario": "chat"}
+                if rollout:
+                    headers[ROLLOUT_HEADER] = "1"
+                    refused = await client.post(
+                        "/v1/chat/completions", headers=headers, json={**payload, "stream": True}
+                    )
+                    assert refused.status == 400
+                    await refused.read()
+                response = await client.post("/v1/chat/completions", headers=headers, json=payload)
+                assert response.status == 200
+                assert await response.json() == expected
+                if rollout:
+                    assert "x-reef-agent-record-id" not in response.headers
+                else:
+                    receipts.append(response.headers["x-reef-agent-record-id"])
+                records = scenario.records.replay("chat")
+                assert [r.agent_record_id for r in records] == receipts
+                for record in records:
+                    assert record.artifact_id == scenario.serving_artifact_id()
+                    assert record.request_type is RequestType.INFERENCE
+                    assert record.payload == {**payload, "artifact_id": record.artifact_id, "response": expected}
 
     asyncio.run(run())
-
-    [record] = scenario.records.replay("chat")
-    assert [record.agent_record_id] == receipts and record.request_type is RequestType.INFERENCE
-    # The record names the artifact that answered.
-    assert record.payload == {**payload, "artifact_id": scenario.serving_artifact_id(), "response": {"provider": "ok"}}
-    assert record.artifact_id == scenario.serving_artifact_id()
+    assert len(set(receipts)) == 3
 
 
-@pytest.mark.unit
-def test_a_rollout_call_keeps_no_record_and_returns_no_training_block(dispatcher_stack, tmp_path) -> None:
-    async def backend(artifact: InferenceArtifact, path: str, payload: dict) -> dict:
-        # An engine handler may still return a training block; serving never passes it on.
-        training = {"tokens": [1, 2, 3], "loss_mask": [1], "rollout_log_probs": [-0.5]}
-        return {"choices": [{"message": {"content": "hi"}}], "training": training}
-
-    dispatcher = dispatcher_stack.enter_context(serving_dispatcher(tmp_path))
-    served_artifact_id = dispatcher.lifecycle.registry.get_or_create("chat").serving_artifact_id()
-
-    async def run() -> None:
-        async with serving_client(dispatcher, backend) as client:
-            await wait_for_inference(client, "chat")
-            rollout = {"x-reef-scenario": "chat", ROLLOUT_HEADER: "1"}
-            body = {"model": "reef", "messages": [{"role": "user", "content": "hi"}]}
-            response = await client.post("/v1/chat/completions", headers=rollout, json=body)
-            assert response.status == 200 and "x-reef-agent-record-id" not in response.headers
-            assert await response.json() == {"choices": [{"message": {"content": "hi"}}]}
-            streamed = await client.post("/v1/chat/completions", headers=rollout, json={**body, "stream": True})
-            assert streamed.status == 400
-            served = await client.post("/v1/chat/completions", headers={"x-reef-scenario": "chat"}, json=body)
-            assert "training" not in await served.json(), "a served call never shows a training block"
-
-    asyncio.run(run())
-    records = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-    assert len(records) == 1, "only the served call is a record"
-    assert records[0].payload["artifact_id"] == served_artifact_id
-    assert "training" not in records[0].payload["response"]
-
-
-@pytest.mark.unit
-def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -> None:
+@pytest.mark.integration
+def test_truncated_chat_then_a_live_stream_preserves_delivery_order_and_only_receipts_the_second_call(
+    tmp_path,
+) -> None:
     first_chunk = b'data: {"choices":[{"delta":{"content":"hello"}}]}\r\n\n'
     final_chunk = b"data: [DONE]\n\r"
     received = {}
 
     async def run() -> None:
         finish_upstream = asyncio.Event()
+        finish_upstream_allowed = asyncio.Event()
 
         async def upstream(request):
             received["path"] = request.path
@@ -253,6 +246,8 @@ def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -
             )
             await response.prepare(request)
             await response.write(first_chunk)
+            if not finish_upstream_allowed.is_set():
+                return response
             await finish_upstream.wait()
             await response.write(final_chunk)
             return response
@@ -264,6 +259,17 @@ def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -
                     "messages": [{"role": "user", "content": "hi"}],
                     "stream": True,
                 }
+                interrupted = await client.post(
+                    "/v1/chat/completions", headers={"x-reef-scenario": "chat"}, json=payload
+                )
+                assert "x-reef-agent-record-id" not in interrupted.headers
+                with pytest.raises(ClientPayloadError):
+                    await interrupted.read()
+                history = dispatcher.lifecycle.registry.get("chat").records
+                [partial] = history.replay("chat")
+                assert partial.payload["response"]["complete"] is False
+                assert partial.payload["response"]["error"] == "the engine's SSE stream ended without a terminal event"
+                finish_upstream_allowed.set()
                 response = await client.post(
                     "/v1/chat/completions",
                     headers={"x-reef-scenario": "chat"},
@@ -280,7 +286,7 @@ def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -
                     response.content.readexactly(len(first_chunk)), timeout=STREAM_WAIT_SECONDS
                 )
                 assert first == first_chunk
-                assert dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat") == ()
+                assert history.replay("chat") == (partial,)
 
                 finish_upstream.set()
                 metadata_frame = await asyncio.wait_for(
@@ -289,7 +295,8 @@ def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -
                 metadata = json.loads(metadata_frame.removeprefix(b"data: "))
                 agent_record_id = metadata["reef"]["agent_record_id"]
 
-                records = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
+                previous, *records = history.replay("chat")
+                assert previous == partial and previous.agent_record_id != agent_record_id
                 assert len(records) == 1
                 assert records[0].agent_record_id == agent_record_id
                 assert await asyncio.wait_for(response.read(), timeout=STREAM_WAIT_SECONDS) == final_chunk
@@ -309,8 +316,8 @@ def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_anthropic_stream_attaches_receipt_only_after_record_is_stored(tmp_path) -> None:
+@pytest.mark.integration
+def test_fragmented_messages_preserve_session_and_stop_payload_across_transport_writes(tmp_path) -> None:
     content = b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n\n'
     stop = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
 
@@ -320,9 +327,11 @@ def test_anthropic_stream_attaches_receipt_only_after_record_is_stored(tmp_path)
         async def upstream(request):
             response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await response.prepare(request)
-            await response.write(content)
+            for byte in content:
+                await response.write(bytes([byte]))
             await release_stop.wait()
-            await response.write(stop)
+            for byte in stop:
+                await response.write(bytes([byte]))
             return response
 
         async with proxied_client(tmp_path, "/v1/messages", upstream) as (client, dispatcher):
@@ -339,6 +348,9 @@ def test_anthropic_stream_attaches_receipt_only_after_record_is_stored(tmp_path)
                 release_stop.set()
                 terminal = await response.read()
                 metadata = json.loads(terminal.decode().split("data: ", 1)[1])
+                assert terminal.startswith(b"event: message_stop")
+                assert metadata["type"] == "message_stop"
+                assert terminal.count(b"agent_record_id") == 1
                 [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
                 assert record.agent_record_id == metadata["reef"]["agent_record_id"]
                 assert record.payload["response"]["body"] == (content + stop).decode()
@@ -350,9 +362,9 @@ def test_anthropic_stream_attaches_receipt_only_after_record_is_stored(tmp_path)
     asyncio.run(run())
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("tail", ["closed", "done", "open"])
-def test_responses_stream_is_forwarded_and_attaches_its_receipt_to_response_completed(tmp_path, tail) -> None:
+def test_all_responses_tails_end_once_at_completed_and_preserve_every_delta(tmp_path, tail) -> None:
     delta = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
     completed = b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1"}}\n\n'
     received = {}
@@ -362,7 +374,8 @@ def test_responses_stream_is_forwarded_and_attaches_its_receipt_to_response_comp
         received["payload"] = await request.json()
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
-        await response.write(delta)
+        for part in (delta[:7], delta[7:] + delta[:1], delta[1:]):
+            await response.write(part)
         await response.write(completed + (b"data: [DONE]\n\n" if tail == "done" else b""))
         if tail == "open":
             # The upstream keeps the stream open until the test has read the body: the proxy must end it at
@@ -379,43 +392,18 @@ def test_responses_stream_is_forwarded_and_attaches_its_receipt_to_response_comp
                 body = await asyncio.wait_for(response.read(), STREAM_WAIT_SECONDS)
             finally:
                 release.set()
-            assert body.startswith(delta)
-            terminal = body[len(delta) :].decode()
+            assert body.startswith(delta * 2)
+            assert body.count(b"agent_record_id") == 1
+            assert b"[DONE]" not in body
+            terminal = body[2 * len(delta) :].decode()
             assert terminal.startswith("event: response.completed\n")
             metadata = json.loads(terminal.split("data: ", 1)[1])
             assert metadata["response"] == {"id": "resp_1"}
             [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
             assert metadata["reef"]["agent_record_id"] == record.agent_record_id
             assert record.payload["response"]["complete"] is True
-            assert record.payload["response"]["message"] == {"role": "assistant", "content": "hi"}
+            assert record.payload["response"]["message"] == {"role": "assistant", "content": "hihi"}
             assert received["payload"] == {**payload, "model": SERVED_MODEL}
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_sse_without_terminal_event_has_no_receipt_and_is_recorded_incomplete(tmp_path) -> None:
-    content = b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
-
-    async def upstream(request):
-        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-        await response.prepare(request)
-        await response.write(content)
-        return response
-
-    async def run() -> None:
-        async with proxied_client(tmp_path, "/v1/chat/completions", upstream) as (client, dispatcher):
-            response = await client.post(
-                "/v1/chat/completions",
-                headers={"x-reef-scenario": "chat"},
-                json={"messages": [{"role": "user", "content": "hi"}], "stream": True},
-            )
-            assert "x-reef-agent-record-id" not in response.headers
-            with pytest.raises(ClientPayloadError):
-                await response.read()
-            [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-            assert record.payload["response"]["complete"] is False
-            assert record.payload["response"]["error"] == "the engine's SSE stream ended without a terminal event"
 
     asyncio.run(run())
 
@@ -439,14 +427,16 @@ def serving_weight_dispatcher(tmp_path, *, training: bool = False) -> Dispatcher
     return dispatcher
 
 
-@pytest.mark.unit
-def test_aborted_inference_restarts_before_recording(dispatcher_stack, tmp_path) -> None:
+@pytest.mark.integration
+def test_a_conflict_exhausts_one_retry_and_a_later_recovery_records_only_the_success(
+    dispatcher_stack, tmp_path
+) -> None:
     """A backend ``abort`` finish reason retries; only the completed response is recorded."""
     calls = []
 
     async def backend(artifact: InferenceArtifact, path: str, payload: dict) -> dict:
         calls.append(artifact.artifact_id)
-        if len(calls) == 1:
+        if len(calls) <= 3:
             return {"choices": [{"finish_reason": "abort"}]}
         return {"choices": [{"message": {"content": "hi"}, "meta_info": {"runtime_load_id": "sglang-v1"}}]}
 
@@ -456,6 +446,13 @@ def test_aborted_inference_restarts_before_recording(dispatcher_stack, tmp_path)
     async def run() -> None:
         async with serving_client(dispatcher, backend) as client:
             await wait_for_inference(client, "chat")
+            conflict = await client.post(
+                "/v1/chat/completions", headers={"x-reef-scenario": "chat"}, json={"messages": []}
+            )
+            assert conflict.status == 409
+            assert "upstream engine aborted the generation" in await conflict.text()
+            assert calls == [head, head]
+            assert not dispatcher.lifecycle.registry.get("chat").records.replay("chat")
             response = await client.post(
                 "/v1/chat/completions", headers={"x-reef-scenario": "chat"}, json={"messages": []}
             )
@@ -465,7 +462,7 @@ def test_aborted_inference_restarts_before_recording(dispatcher_stack, tmp_path)
             }
 
     asyncio.run(run())
-    assert calls == [head, head]
+    assert calls == [head] * 4
     recorded = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
     assert len(recorded) == 1
     assert recorded[0].artifact_id == calls[-1]
@@ -482,7 +479,7 @@ class StreamRecordHandler(InferenceHandler):
 
     def __init__(
         self,
-        record_response: dict,
+        record_response: dict | None,
         frames: tuple[bytes, ...],
         *,
         record_before_terminal: bool,
@@ -621,86 +618,73 @@ def post_stream(dispatcher, handler, path: str, *, expect_failure: bool = False)
     return asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("path", "record_response", "frames", "record_before_terminal", "serves_weights"),
-    [
-        pytest.param("/v1/chat/completions", chat_stream_record("abort"), CHAT_STREAM_FRAMES, True, False, id="chat"),
-        pytest.param(
-            "/v1/messages", ABORTED_MESSAGES_RECORD, MESSAGES_STREAM_FRAMES, False, True, id="messages-weights"
-        ),
-    ],
-)
-def test_aborted_stream_has_no_receipt_and_is_recorded_incomplete(
-    tmp_path, path, record_response, frames, record_before_terminal, serves_weights
-) -> None:
-    """A stream cannot restart after it sent frames, so an aborted stream ends like an incomplete one. On a
-    scenario that serves weights, an engine abort before the first sampled token reports no runtime-load ID; it
-    is not a 409."""
-    handler = StreamRecordHandler(record_response, frames, record_before_terminal=record_before_terminal)
-    with closing(
-        serving_weight_dispatcher(tmp_path) if serves_weights else serving_dispatcher(tmp_path)
-    ) as dispatcher:
-        status, _, body = post_stream(dispatcher, handler, path)
-        assert status == 200
-        assert body == b"".join(frames)
-        assert handler.calls == 1
-        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-        recorded = record.payload["response"]
-        assert "training" not in recorded
-        assert recorded["stream_delivery"]["complete"] is False
-        assert recorded["stream_delivery"]["error"] == "upstream engine aborted the generation"
+@pytest.mark.integration
+@pytest.mark.parametrize("weights", [False, True])
+def test_abort_delivery_never_leaks_a_receipt_across_capture_timing_or_media_type(tmp_path, weights) -> None:
+    with closing(serving_weight_dispatcher(tmp_path) if weights else serving_dispatcher(tmp_path)) as dispatcher:
+        history = dispatcher.lifecycle.registry.get("chat").records
+        ids = []
+        for path, record, frames, mime in (
+            ("/v1/chat/completions", chat_stream_record("abort"), CHAT_STREAM_FRAMES, "text/event-stream"),
+            ("/v1/messages", ABORTED_MESSAGES_RECORD, MESSAGES_STREAM_FRAMES, "text/event-stream"),
+            (
+                "/v1/chat/completions",
+                chat_stream_record("abort"),
+                (json.dumps(chat_stream_record("abort")).encode(),),
+                "application/json",
+            ),
+        ):
+            for late in (False, True):
+                handler = StreamRecordHandler(record, frames, record_before_terminal=late, content_type=mime)
+                status, headers, body = post_stream(dispatcher, handler, path)
+                assert status == 200 and handler.calls == 1
+                assert body == b"".join(frames)
+                assert "x-reef-agent-record-id" not in headers
+                saved = history.replay("chat")
+                last = saved[-1]
+                assert last.agent_record_id not in ids
+                ids.append(last.agent_record_id)
+                assert [r.agent_record_id for r in saved] == ids
+                captured = last.payload["response"]
+                assert "training" not in captured
+                assert captured["stream_delivery"]["complete"] is False
+                assert captured["stream_delivery"]["error"] == "upstream engine aborted the generation"
 
 
-@pytest.mark.unit
-def test_aborted_non_sse_stream_has_no_receipt_header(tmp_path) -> None:
-    body = json.dumps(chat_stream_record("abort")).encode()
-    handler = StreamRecordHandler(
-        chat_stream_record("abort"), (body,), record_before_terminal=False, content_type="application/json"
-    )
+@pytest.mark.integration
+def test_only_completed_captures_issue_a_single_matching_receipt_across_turns(tmp_path) -> None:
     with closing(serving_dispatcher(tmp_path)) as dispatcher:
-        status, headers, received = post_stream(dispatcher, handler, "/v1/chat/completions")
-        assert status == 200
-        assert received == body
-        assert "x-reef-agent-record-id" not in headers
-        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-        recorded = record.payload["response"]
-        assert "training" not in recorded
-        assert recorded["stream_delivery"]["complete"] is False
-        assert recorded["stream_delivery"]["error"] == "upstream engine aborted the generation"
+        ids = []
+        for reason, handler in (
+            ("stop", StreamRecordHandler(chat_stream_record("stop"), CHAT_STREAM_FRAMES, record_before_terminal=True)),
+            ("abort", FinalizingStreamHandler(chat_stream_record("abort"))),
+            (
+                "stop",
+                StreamRecordHandler(chat_stream_record("stop"), CHAT_STREAM_FRAMES, record_before_terminal=False),
+            ),
+            ("stop", FinalizingStreamHandler(chat_stream_record("stop"))),
+        ):
+            status, headers, body = post_stream(dispatcher, handler, "/v1/chat/completions")
+            assert status == 200 and handler.calls == 1
+            if isinstance(handler, FinalizingStreamHandler):
+                assert handler.exhausted
+            history = dispatcher.lifecycle.registry.get("chat").records.replay("chat")
+            saved = history[-1]
+            assert saved.agent_record_id not in ids
+            ids.append(saved.agent_record_id)
+            assert [r.agent_record_id for r in history] == ids
+            complete = reason == "stop"
+            assert body.count(b"agent_record_id") == body.count(saved.agent_record_id.encode()) == int(complete)
+            assert "x-reef-agent-record-id" not in headers
+            assert body.startswith(CHAT_STREAM_FRAMES[0]) and body.endswith(CHAT_STREAM_FRAMES[-1])
+            recorded = saved.payload["response"]
+            assert "training" not in recorded
+            delivery = recorded["stream_delivery"]
+            assert delivery["complete"] is complete
+            assert ("error" in delivery) is not complete
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("record_before_terminal", [True, False], ids=["record-before-terminal", "record-with-stream"])
-def test_finished_stream_keeps_its_receipt_and_drops_the_training_block(tmp_path, record_before_terminal) -> None:
-    handler = StreamRecordHandler(
-        chat_stream_record("stop"), CHAT_STREAM_FRAMES, record_before_terminal=record_before_terminal
-    )
-    with closing(serving_dispatcher(tmp_path)) as dispatcher:
-        status, _, body = post_stream(dispatcher, handler, "/v1/chat/completions")
-        assert status == 200
-        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-        assert record.agent_record_id.encode() in body
-        recorded = record.payload["response"]
-        assert "training" not in recorded
-        assert recorded["stream_delivery"]["complete"] is True
-        assert "error" not in recorded["stream_delivery"]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("finish_reason", ["stop", "abort"])
-def test_stream_receipt_waits_for_capture_finalization(tmp_path, finish_reason) -> None:
-    handler = FinalizingStreamHandler(chat_stream_record(finish_reason))
-    with closing(serving_dispatcher(tmp_path)) as dispatcher:
-        status, _, body = post_stream(dispatcher, handler, "/v1/chat/completions")
-        assert status == 200
-        assert handler.exhausted
-        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-        assert record.payload["response"]["stream_delivery"]["complete"] is (finish_reason == "stop")
-        assert (record.agent_record_id.encode() in body) is (finish_reason == "stop")
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("frames", "capture", "failure", "stall", "error"),
     [
@@ -719,7 +703,7 @@ def test_stream_receipt_waits_for_capture_finalization(tmp_path, finish_reason) 
     ],
     ids=["before-terminal", "after-terminal", "wrong-load", "deadline", "missing-capture", "missing-terminal"],
 )
-def test_failed_stream_breaks_the_client_response_without_retrying(
+def test_an_interrupted_body_fails_once_and_a_clean_followup_preserves_the_incomplete_record(
     tmp_path, frames, capture, failure, stall, error
 ) -> None:
     handler = FinalizingStreamHandler(capture, failure=failure, frames=frames, stall=stall)
@@ -737,96 +721,96 @@ def test_failed_stream_breaks_the_client_response_without_retrying(
         assert delivery["complete"] is False
         assert error in delivery["error"]
 
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "failure", [b'data: {"choices":[{"finish_reason":"abort"}]}\n\n', b"event: error\ndata: {}\n\n"]
-)
-def test_an_opaque_stream_failure_has_no_receipt_even_with_a_terminal_frame(tmp_path, failure) -> None:
-    handler = StreamRecordHandler(None, (failure, b"data: [DONE]\n\n"), record_before_terminal=False)
-    with closing(serving_dispatcher(tmp_path)) as dispatcher:
-        body = post_stream(
-            dispatcher, handler, "/v1/chat/completions", expect_failure=failure.startswith(b"event: error")
-        )[2]
-        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-        assert record.agent_record_id.encode() not in body
-        assert record.payload["response"]["complete"] is False
+        assert "x-reef-agent-record-id" not in answer[1]
+        healthy = FinalizingStreamHandler(chat_stream_record("stop"))
+        status, _, wire = post_stream(dispatcher, healthy, "/v1/chat/completions")
+        original, new = dispatcher.lifecycle.registry.get("chat").records.replay("chat")
+        assert status == 200 and healthy.calls == 1 and healthy.exhausted
+        assert original == saved
+        assert saved.agent_record_id.encode() not in wire
+        assert wire.count(new.agent_record_id.encode()) == 1
+        assert new.payload["response"]["stream_delivery"]["complete"] is True
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("same_chunk", [True, False])
-def test_data_after_a_terminal_frame_does_not_receive_a_success_receipt(tmp_path, same_chunk) -> None:
-    frames = (*CHAT_STREAM_FRAMES, b'event: error\ndata: {"error":"capture failed"}\n\n')
-    handler = StreamRecordHandler(
-        chat_stream_record("stop"),
-        (b"".join(frames),) if same_chunk else frames,
-        record_before_terminal=False,
-    )
-    with closing(serving_dispatcher(tmp_path)) as dispatcher:
-        body = post_stream(dispatcher, handler, "/v1/chat/completions", expect_failure=True)[2]
-        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-        assert record.agent_record_id.encode() not in body
-        assert record.payload["response"]["stream_delivery"]["complete"] is False
+def fragments(parts: tuple[bytes, ...], width: int) -> tuple[bytes, ...]:
+    """A width of zero preserves the original frame boundaries."""
+    if width == 0:
+        return parts
+    wire = b"".join(parts)
+    return tuple(wire[i : i + width] for i in range(0, len(wire), width))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("same_chunk", [True, False])
-@pytest.mark.parametrize("tail", [b"data: [DO", b'event: error\ndata: {"error":"ignored tail"}\n\n'])
-def test_opaque_proxy_completion_is_independent_of_trailing_chunk_boundaries(tmp_path, same_chunk, tail) -> None:
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(width=st.integers(1, 143))
+@example(width=0)
+@example(width=1)
+@example(width=1024)
+def test_receipts_follow_terminal_semantics_across_arbitrary_transport_boundaries(width: int) -> None:
+    abort = b'data: {"choices":[{"finish_reason":"abort"}]}\n\n'
+    error = b"event: error\ndata: {}\n\n"
     terminal = b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1"}}\n\n'
-    frames = (terminal + tail, b"NE]\n\n") if same_chunk else (terminal, tail, b"NE]\n\n")
-    handler = StreamRecordHandler(None, frames, record_before_terminal=False)
-    with closing(serving_dispatcher(tmp_path)) as dispatcher:
-        body = post_stream(dispatcher, handler, "/v1/responses")[2]
-        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-        assert record.agent_record_id.encode() in body
-        assert record.payload["response"]["complete"] is True
+    ignored = b'event: error\ndata: {"error":"ignored tail"}\n\n'
+    failure = b'event: error\ndata: {"error":"capture failed"}\n\n'
+    chat = "/v1/chat/completions"
+    with TemporaryDirectory() as root, closing(serving_dispatcher(Path(root))) as dispatcher:
+        ids = []
+        for path, parts, capture, broken, ok in (
+            (chat, (abort, CHAT_STREAM_FRAMES[-1]), None, False, False),
+            (chat, (error, CHAT_STREAM_FRAMES[-1]), None, True, False),
+            (chat, (*CHAT_STREAM_FRAMES, failure), chat_stream_record("stop"), True, False),
+            ("/v1/responses", (terminal, b"data: [DO", b"NE]\n\n"), None, False, True),
+            ("/v1/responses", (terminal, ignored, b"NE]\n\n"), None, False, True),
+        ):
+            handler = StreamRecordHandler(capture, fragments(parts, width), record_before_terminal=False)
+            status, headers, body = post_stream(dispatcher, handler, path, expect_failure=broken)
+            history = dispatcher.lifecycle.registry.get("chat").records.replay("chat")
+            current = history[-1]
+            assert status == 200 and handler.calls == 1
+            assert "x-reef-agent-record-id" not in headers
+            assert current.agent_record_id not in ids
+            ids.append(current.agent_record_id)
+            assert [r.agent_record_id for r in history] == ids
+            assert body.count(b"agent_record_id") == body.count(current.agent_record_id.encode()) == int(ok)
+            recorded = current.payload["response"]
+            delivery = recorded["stream_delivery"] if capture else recorded
+            assert delivery["complete"] is ok
+            if ok:
+                assert b"ignored tail" not in body and b"[DONE]" not in body
+                assert json.loads(body.split(b"data: ", 1)[1])["response"] == {"id": "r1"}
 
 
-@pytest.mark.unit
-def test_an_engine_that_aborts_twice_is_a_conflict_and_nothing_is_recorded(tmp_path) -> None:
-    calls = []
-
-    async def backend(artifact: InferenceArtifact, path: str, payload: dict) -> dict:
-        calls.append(path)
-        return {"choices": [{"finish_reason": "abort"}]}
-
-    async def run() -> None:
-        async with serving_client(dispatcher, backend) as client:
-            await wait_for_inference(client, "chat")
-            response = await client.post(
-                "/v1/chat/completions", headers={"x-reef-scenario": "chat"}, json={"messages": []}
-            )
-            assert response.status == 409
-            assert "upstream engine aborted the generation" in await response.text()
-
-    with closing(serving_dispatcher(tmp_path)) as dispatcher:
-        asyncio.run(run())
-        assert len(calls) == 2
-        assert not dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-
-
-@pytest.mark.unit
-def test_default_local_artifact_root_is_cleaned_up_with_repository(tmp_path) -> None:
+@pytest.mark.property
+@given(order=st.permutations((0, 1, 2)))
+@settings(deadline=None, max_examples=6)
+def test_each_repository_releases_only_its_own_root_in_any_destruction_order(order) -> None:
     import gc
 
-    backend = InMemoryRepositoryBackend("chat", directory=tmp_path / "repository")
-    (tmp_path / "root").mkdir()
-    repository = Repository(backend, backend.register(Artifact.local(tmp_path / "root"), metadata={}))
-    local_root = repository.local_root
-    assert local_root.is_dir()
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "root").mkdir()
+        backend = InMemoryRepositoryBackend("chat", directory=root / "repository")
+        artifact = backend.register(Artifact.local(root / "root"), metadata={})
+        repositories = {i: Repository(backend, artifact) for i in range(3)}
+        paths = {i: repo.local_root for i, repo in repositories.items()}
+        assert len(set(paths.values())) == 3
+        assert all(path.is_dir() for path in paths.values())
+        for index in order:
+            repositories.pop(index)
+            gc.collect()
+            assert {i for i, path in paths.items() if path.exists()} == set(repositories)
+            assert (root / "root").is_dir()
 
-    del repository
-    gc.collect()
 
-    assert not local_root.exists()
+@pytest.mark.integration
+def test_failed_publications_rollback_before_a_successful_commit_on_the_same_runtime(tmp_path) -> None:
+    failing = True
 
-
-@pytest.mark.unit
-def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None:
     class FailingBackend(InMemoryRepositoryBackend):
         def publish(self, candidate, *, expected_parent, advance_head=True):
-            raise ArtifactPublicationError("repository failed")
+            if failing:
+                raise ArtifactPublicationError("repository failed")
+            return super().publish(candidate, expected_parent=expected_parent, advance_head=advance_head)
 
     with closing(
         assemble_dispatcher(
@@ -837,6 +821,7 @@ def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None
         ).start()
     ) as dispatcher:
         runtime = dispatcher.lifecycle.registry.get_or_create("chat")
+        assert runtime is not None
         previous = (runtime.repository.current_artifact, runtime.repository.checkpoint_artifact, runtime.commit_number)
         candidate = tmp_path / "candidate"
         candidate.mkdir()
@@ -853,16 +838,26 @@ def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None
         ) == previous
         assert list((tmp_path / "local").rglob("*")) == []
 
+        failing = False
+        runtime.training_commits.commit(TrainingCommit(state={"label": "new"}, artifact=Artifact.local(candidate)))
+        assert runtime.commit_number == previous[-1] + 1
+        assert runtime.repository.current_artifact != previous[0]
+        assert dispatcher.lifecycle.registry.get("chat") is runtime
 
-@pytest.mark.unit
+
+@pytest.mark.integration
 @pytest.mark.parametrize("component", ["harness", "weights"])
-def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_runs_as_a_tag(
+def test_the_saved_tag_and_served_snapshot_agree_with_the_actual_engine_call_and_wire_receipt(
     tmp_path, component
 ) -> None:
     """The inference service records every call against the snapshot that served it: it reads served_models only,
     never the catalog. The snapshot that a session says it runs stays in the record's tags."""
 
+    calls = []
+    receipts = []
+
     async def backend(artifact: InferenceArtifact, path: str, payload: dict) -> dict:
+        calls.append(artifact.artifact_id)
         return {"ok": True}
 
     # A deployment that serves weights, or one whose clients pull a harness while a stub runtime answers their calls.
@@ -894,18 +889,23 @@ def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_ru
             artifacts.append(dispatcher.lifecycle.registry.get_or_create("chat").serving_artifact_id())
         assert len(set(artifacts)) == 3
 
-        async def run() -> list[str]:
+        async def run():
             async with serving_client(dispatcher, backend) as client:
                 await wait_for_inference(client, "chat")
                 for tag in (artifacts[1], artifacts[0], "no-such-artifact", None):
                     headers = {"x-reef-scenario": "chat", **({"x-reef-tag-artifact": tag} if tag else {})}
                     response = await client.post("/v1/chat/completions", headers=headers, json={"messages": []})
                     assert response.status == 200
+                    assert await response.json() == {"ok": True}
+                    receipts.append(response.headers["x-reef-agent-record-id"])
             store = dispatcher.storage.open("chat")
             try:
                 rows = [item for item in store.records.replay("chat") if item.request_type is RequestType.INFERENCE]
             finally:
                 store.close()
+            assert len(set(receipts)) == 4
+            assert [r.agent_record_id for r in rows] == receipts
+            assert [r.artifact_id for r in rows] == calls
             return [
                 (item.artifact_id, item.payload.get("metadata", {}).get("tags", {}).get("artifact")) for item in rows
             ]

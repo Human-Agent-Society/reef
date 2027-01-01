@@ -15,9 +15,12 @@ from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
 from reef.control.api.app import create_app
@@ -370,9 +373,19 @@ def test_the_method_receives_the_served_model_binding(tmp_path: Path) -> None:
     assert list(received[0]) == ["served"]
 
 
-@pytest.mark.unit
-def test_the_served_binding_targets_the_scenario_evaluation_route() -> None:
-    """Told where Reef answers inference, runs sample the snapshot the scenario serves through it."""
+@pytest.mark.property
+@settings(deadline=None)
+@given(
+    st.text(
+        alphabet=st.characters(categories=("Ll", "Lu", "Nd")) | st.sampled_from(list(" /%?#&+")),
+        min_size=1,
+        max_size=32,
+    )
+)
+@example("agent")
+@example("org/project")
+@example("a%2Fb/雪?c#d")
+def test_served_model_routes_encode_the_scenario_as_one_reversible_segment(scenario: str) -> None:
     environ = {"REEF_UPSTREAM_URL": "http://upstream.test"}
     deployment = HarnessDeploymentSettings()
 
@@ -383,25 +396,27 @@ def test_the_served_binding_targets_the_scenario_evaluation_route() -> None:
     assert models_of(live).served().base_url == "http://upstream.test"
     endpoint = ServedEndpoint("http://127.0.0.1:8900/", token="reef-local")
     served = models_of(dataclasses.replace(live, served_endpoint=endpoint))
-    binding = served.served("agent")
-    assert binding.base_url == "http://127.0.0.1:8900/reef/scenarios/agent/evaluation"
+    binding = served.served(scenario)
+
     assert binding.api_key == "reef-local" and binding.model == "qwen3-8b"
     # A free form name is quoted: one path segment, whatever it holds.
-    assert served.served("org/project").base_url == "http://127.0.0.1:8900/reef/scenarios/org%2Fproject/evaluation"
     assert served.served().base_url == "http://upstream.test"
     # The harness service reads the same model for the layer that a client installs.
     with_models = dataclasses.replace(live, harness=HarnessFacts(get_adapter("pi")), harness_models=models_of(live))
-    assert harness_served_model(with_models, "agent", "harness") == models_of(live).served("agent")
+    assert harness_served_model(with_models, scenario, "harness") == models_of(live).served(scenario)
     # A component of a composite names itself, so its candidate's calls leave its own served hooks out.
     component = models_of(
         dataclasses.replace(live, served_endpoint=ServedEndpoint("http://127.0.0.1:8900")), "harness"
     )
-    assert (
-        component.served("agent").base_url
-        == "http://127.0.0.1:8900/reef/scenarios/agent/components/harness/evaluation"
-    )
-    # Every run of the scenario binds the served model through the same route.
-    assert served.bindings("agent").served == binding
+    for model, suffix in ((binding, "evaluation"), (component.served(scenario), "components/harness/evaluation")):
+        url = urlsplit(model.base_url)
+        assert (url.scheme, url.netloc, url.query, url.fragment) == ("http", "127.0.0.1:8900", "", "")
+        prefix, encoded, tail = url.path.removeprefix("/reef/").split("/", 2)
+        assert prefix == "scenarios" and tail == suffix
+        assert unquote(encoded) == scenario
+        if scenario == "org/project":
+            assert encoded == "org%2Fproject"
+    assert served.bindings(scenario).served == binding
 
 
 @pytest.mark.parametrize("change", ["none", "binary", "run-executor", "scorer-config", "named-model"])

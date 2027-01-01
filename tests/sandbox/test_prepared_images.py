@@ -217,13 +217,32 @@ def test_harbor_receives_only_the_prepared_image_bound_to_the_absolute_task_path
 def test_a_training_process_fails_closed_on_a_bad_file_of_task_images(
     tmp_path: Path, content: str | None, error: type[Exception], match: str | None
 ) -> None:
+    task = tmp_path / "tasks" / "add"
     images_file = tmp_path / "task-images.json"
-    if content is not None:
+    env = {TASK_IMAGES_VARIABLE: str(images_file)}
+    images_file.write_text(json.dumps({str(task): [ENTRY]}))
+    previous = task_images_from_environ("e2b", env)
+    assert previous is not None and previous.for_task(task) == prepared_images_from_json([ENTRY])
+    if content is None:
+        images_file.unlink()
+    else:
         images_file.write_text(content)
+    assert task_images_from_environ("docker", env) is None
     with pytest.raises(error, match=match) as raised:
-        task_images_from_environ("e2b", {TASK_IMAGES_VARIABLE: str(images_file)})
-    # An invalid manifest names the variable that named it.
-    assert error is OSError or str(raised.value).startswith(f"{TASK_IMAGES_VARIABLE}: ")
+        task_images_from_environ("e2b", env)
+    if isinstance(raised.value, OSError):
+        assert raised.value.filename == str(images_file)
+    else:
+        assert str(raised.value).startswith(f"{TASK_IMAGES_VARIABLE}: ")
+
+    # A retry reads the repaired manifest without reviving the previous image.
+    updated = {**ENTRY, "image": IMAGE.replace("/add@", "/updated@")}
+    images_file.write_text(json.dumps({str(task): [updated]}))
+    repaired = task_images_from_environ("e2b", env)
+    assert repaired is not None
+    image = select_prepared_image(repaired.for_task(task), task, task / "environment", None)
+    assert image is not None and image.to_json() == updated
+    assert previous.for_task(task)[0].image == IMAGE
 
 
 @pytest.mark.integration

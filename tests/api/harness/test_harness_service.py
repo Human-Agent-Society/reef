@@ -61,10 +61,19 @@ def open_service(
     )
 
 
-@pytest.mark.unit
-def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dispatcher_stack, tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_harness_service_isolation_preserves_the_last_commit_after_conflicting_replays(
+    dispatcher_stack, tmp_path: Path
+) -> None:
     repository = harness_repository(tmp_path)
+    with (
+        open_service(tmp_path, repository, frozenset(SERVICE_NAMES))[1] as combined,
+        pytest.raises(ValueError, match="without control"),
+    ):
+        create_harness_app(combined)
     _, control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
+    with pytest.raises(ValueError, match="without control"):
+        create_harness_app(control)
     create_harness_scenario(control, "demo")
     # The assembly of a control process without the harness service starts this worker.
     control.workers.add(HarnessSyncWorker(control.coordination.work_queue, control, worker_id="harness-sync-test"))
@@ -118,6 +127,9 @@ def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dis
             # The pages and the writes stay with control.
             assert (await client.get("/reef/harness/artifacts/0/page", headers=HEADERS)).status == 404
             assert (await client.get("/reef/status")).status == 404
+            final = await (await client.get("/reef/harness/artifacts", headers=HEADERS)).json()
+            assert final == catalog
+            assert [row["artifact_id"] for row in final["artifacts"] if row["active"]] == [imported["artifact_id"]]
 
     try:
         asyncio.run(run())
@@ -125,35 +137,30 @@ def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dis
         control.close()
 
 
-@pytest.mark.unit
-def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(
+@pytest.mark.integration
+def test_a_queued_harness_import_survives_offline_control_then_load_contention_and_commits_once(
     dispatcher_stack, tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr(harness_imports, "SYNC_WAIT_SECONDS", 0.2)
     repository = harness_repository(tmp_path)
     _, control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
-    create_harness_scenario(control, "demo")
+    demo = create_harness_scenario(control, "demo")
+    base = demo.artifact_catalog.artifacts()[0]["artifact_id"]
     control.close()
     harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"}))[1])
 
-    async def run() -> None:
+    async def queue_offline() -> None:
         async with TestClient(TestServer(create_harness_app(harness))) as client:
             source = await (await client.get("/reef/harness", params={"form": "source"}, headers=HEADERS)).json()
             body = {"files": MINE, "base_artifact_id": source["artifact_id"]}
             response = await client.post("/reef/harness/import", headers=HEADERS, json=body)
             assert response.status == 503 and "send it again" in await response.text()
 
-    asyncio.run(run())
+    asyncio.run(queue_offline())
     # The app closed the harness service's dispatcher; the shared queue still holds the import for control.
     with closing(open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None)) as shared:
         (item,) = shared.work_queue.read_changes(HARNESS_SYNC_QUEUE, 0)
     assert item.state == "queued" and item.scenario == "demo"
-
-
-@pytest.mark.unit
-def test_an_import_waits_for_a_free_load_slot_and_then_commits(tmp_path: Path, monkeypatch) -> None:
-    """``reef.max-loaded-scenarios`` is 1, and a training job of another scenario holds the slot. The harness service
-    answers a retryable 503, as control's own route does, and the same body gets the commit once the slot is free."""
     monkeypatch.setattr(harness_imports, "SYNC_WAIT_SECONDS", 1.0)
     running, release = threading.Event(), threading.Event()
 
@@ -161,7 +168,6 @@ def test_an_import_waits_for_a_free_load_slot_and_then_commits(tmp_path: Path, m
         running.set()
         release.wait(60)
 
-    repository = harness_repository(tmp_path)
     jobs, control = open_service(
         tmp_path,
         repository,
@@ -170,8 +176,6 @@ def test_an_import_waits_for_a_free_load_slot_and_then_commits(tmp_path: Path, m
         limits=ScenarioLimits(max_loaded_scenarios=1),
     )
     try:
-        demo = create_harness_scenario(control, "demo")
-        base = demo.artifact_catalog.artifacts()[0]["artifact_id"]
         wait_until(lambda: control.lifecycle.unload_if_idle("demo"), message="the demo scenario stayed loaded")
         busy = create_harness_scenario(control, "busy")
         file_request(busy, jobs, "r1")
@@ -179,22 +183,23 @@ def test_an_import_waits_for_a_free_load_slot_and_then_commits(tmp_path: Path, m
         assert running.wait(20)
         # The assembly of a control process without the harness service starts this worker.
         control.workers.add(HarnessSyncWorker(control.coordination.work_queue, control, worker_id="harness-sync"))
-        harness = open_service(tmp_path, repository, frozenset({"harness"}))[1]
+        resumed = open_service(tmp_path, repository, frozenset({"harness"}))[1]
 
         async def run() -> None:
-            async with TestClient(TestServer(create_harness_app(harness))) as client:
-                body = {"files": {"plugin/rules.md": "Mine.\n"}, "base_artifact_id": base}
+            async with TestClient(TestServer(create_harness_app(resumed))) as client:
+                body = {"files": MINE, "base_artifact_id": base}
                 refused = await client.post("/reef/harness/import", headers=HEADERS, json=body)
                 error = (await refused.json())["error"]
                 # The import is valid: it waits in the queue, so the client can send it again.
                 assert (refused.status, error["code"], error["retryable"]) == (503, "harness_import_pending", True)
-                (item,) = control.coordination.work_queue.items(HARNESS_SYNC_QUEUE)
-                wait_until(
-                    lambda: (
-                        control.coordination.work_queue.read(HARNESS_SYNC_QUEUE, item.id).deferred_attempt_count > 0
-                    ),
-                    message="the import did not wait for capacity",
-                )
+                (deferred,) = control.coordination.work_queue.items(HARNESS_SYNC_QUEUE)
+                assert deferred.id == item.id
+
+                def waiting() -> bool:
+                    current = control.coordination.work_queue.read(HARNESS_SYNC_QUEUE, item.id)
+                    return current is not None and current.deferred_attempt_count > 0
+
+                wait_until(waiting, message="the import did not wait for capacity")
 
                 release.set()
                 monkeypatch.setattr(harness_imports, "SYNC_WAIT_SECONDS", 60.0)
@@ -203,18 +208,11 @@ def test_an_import_waits_for_a_free_load_slot_and_then_commits(tmp_path: Path, m
                 assert (accepted.status, answer["changed"]) == (200, True)
                 # One import, one item and one commit.
                 assert len(control.coordination.work_queue.items(HARNESS_SYNC_QUEUE)) == 1
+                rows = (await (await client.get("/reef/harness/artifacts", headers=HEADERS)).json())["artifacts"]
+                assert [row["artifact_id"] for row in rows] == [base, answer["artifact_id"]]
+                assert answer["parent_artifact_id"] == base
 
         asyncio.run(run())
     finally:
         release.set()
-        control.close()
-
-
-@pytest.mark.unit
-def test_the_harness_app_runs_the_harness_service_without_control(tmp_path: Path) -> None:
-    _, control = open_service(tmp_path, harness_repository(tmp_path), frozenset(SERVICE_NAMES))
-    try:
-        with pytest.raises(ValueError, match="without control"):
-            create_harness_app(control)
-    finally:
         control.close()

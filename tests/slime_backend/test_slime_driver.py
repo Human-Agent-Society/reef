@@ -2956,8 +2956,15 @@ def test_both_roles_must_save_their_optimizer_state_as_the_deployment_does(role_
         # A fresh optimizer always requires new workers. Restoring one also requires a saved optimizer.
         for load, resumable in ((None, True), (False, False), (True, not weights_only)):
             job = replace(sft_job(component), parameters={**parameters("sao"), "load_optimizer_state": load})
-            component.write_driver_files(job, component.job_directory(job.job_id), component.prepare_driver_files(job))
+            directory = component.job_directory(job.job_id)
+            files = component.prepare_driver_files(job)
+            # Change the deployment between preparation and publication. Only a new attempt should see it.
+            write_actor_overrides(role_config, {"no_save_optim": not weights_only if consistent else weights_only})
+            component.write_driver_files(job, directory, files)
             assert component.can_keep_workers(job) is (consistent and resumable), (actor, critic, load)
+            component.write_driver_files(job, directory, component.prepare_driver_files(job))
+            assert component.can_keep_workers(job) is (not consistent and resumable), (actor, critic, load)
+            role_config.write_text(yaml.safe_dump({"megatron": roles}))
 
 
 class ProvidedCriticAlgorithm(PgAlgorithm):

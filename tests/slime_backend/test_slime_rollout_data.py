@@ -7,7 +7,7 @@ advantages and log-prob shapes, without workers or Ray.
 from __future__ import annotations
 
 from dataclasses import replace
-from itertools import product
+from itertools import permutations, product
 
 import pytest
 
@@ -84,27 +84,30 @@ def test_rollout_groups_count_only_trained_tokens_but_expand_advantages_over_eac
             "c", tokens=(30, 31, 32, 33, 34), loss_mask=(1, 0, 1, 1), log_probs=(-0.1, 0.0, -0.3, -0.4), reward=-1.0
         ),
     ]
+    advantages = (0.25, -0.25, 0.5)
     for ids in product((0, 1, 7), repeat=3):
-        converted = rollout_data(
-            {
-                "samples": rows,
-                "rollout_ids": list(ids),
-                "loss": "pg",
-                "advantages": [0.25, -0.25, 0.5],
-                "external_step_sizes": [len(set(ids))],
-            }
-        )
-        assert converted["tokens"] == [[10, 11, 12], [20, 21], [30, 31, 32, 33, 34]]
-        assert converted["loss_masks"] == [[1, 0], [1], [1, 0, 1, 1]]
-        assert converted["response_lengths"] == [2, 1, 4]
-        assert converted["rewards"] == [0.5, 1.0, -1.0]
-        assert converted["rollout_ids"] == list(ids)
-        assert converted["sample_indices"] == [0, 1, 2]
-        assert converted["loss"] == "pg"
-        assert converted["advantages"] == [[0.25, 0.25], [-0.25], [0.5] * 4]
-        assert converted["rollout_mask_sums"] == [
-            sum(count for group, count in zip(ids, (1, 1, 3), strict=True) if group == current) for current in ids
-        ], ids
+        # Group totals follow identities even when equal IDs are separated by another row.
+        totals = {i: sum(count for group, count in zip(ids, (1, 1, 3), strict=True) if group == i) for i in set(ids)}
+        for order in permutations(range(3)):
+            ordered = [rows[i] for i in order]
+            converted = rollout_data(
+                {
+                    "samples": ordered,
+                    "rollout_ids": [ids[i] for i in order],
+                    "loss": "pg",
+                    "advantages": [advantages[i] for i in order],
+                    "external_step_sizes": [len(totals)],
+                }
+            )
+            assert converted["tokens"] == [row[1] for row in ordered]
+            assert converted["loss_masks"] == [row[2] for row in ordered]
+            assert converted["response_lengths"] == [(2, 1, 4)[i] for i in order]
+            assert converted["rewards"] == [row[4] for row in ordered]
+            assert converted["rollout_ids"] == [ids[i] for i in order]
+            assert converted["sample_indices"] == [0, 1, 2]
+            assert converted["loss"] == "pg"
+            assert converted["advantages"] == [[advantages[i]] * (2, 1, 4)[i] for i in order]
+            assert converted["rollout_mask_sums"] == [totals[ids[i]] for i in order]
 
 
 @pytest.mark.property
@@ -175,25 +178,21 @@ def slime_payload(
 
 @pytest.mark.integration
 def test_assembled_multi_turn_sample_uses_existing_slime_payload_path() -> None:
-    sample = policy_trajectory(
-        "harbor-report",
-        (10, 20, 11, 21),
-        (1, 0, 1),
-        (-0.1, 0.0, -0.2),
-        0.75,
-        artifact_id="wv-1",
-        turn_count=2,
-    )
-    payload = slime_payload(JobData("batch", (sample,)), "sft", None, StepScheduling(), step_size=1)
-
-    assert payload["samples"] == [["harbor-report", [10, 20, 11, 21], [1, 0, 1], [-0.1, 0.0, -0.2], 0.75]]
-    converted = rollout_data(payload)
-
-    assert converted["tokens"] == [[10, 20, 11, 21]]
-    assert converted["loss_masks"] == [[1, 0, 1]]
-    assert converted["rollout_log_probs"] == [[-0.1, 0.0, -0.2]]
-    assert converted["rewards"] == [0.75]
-    assert converted["producing_artifact_ids"] == ["wv-1"]
+    for turns, epochs in product(range(2, 7), (1, 3)):
+        tokens = tuple(token for i in range(turns) for token in (10 + i, 20 + i))
+        mask = (1, 0) * (turns - 1) + (1,)
+        scores = tuple(-(i // 2 + 1) / 10 if trained else 0.0 for i, trained in enumerate(mask))
+        sample = policy_trajectory("harbor-report", tokens, mask, scores, 0.75, artifact_id="wv-1", turn_count=turns)
+        payload = slime_payload(JobData("batch", (sample,)), "sft", None, StepScheduling(epochs=epochs), step_size=1)
+        assert payload["samples"] == [["harbor-report", list(tokens), list(mask), list(scores), 0.75]] * epochs
+        converted = rollout_data(payload)
+        assert converted["tokens"] == [list(tokens)] * epochs
+        assert converted["loss_masks"] == [list(mask)] * epochs
+        assert converted["rollout_log_probs"] == [list(scores)] * epochs
+        assert converted["rewards"] == [0.75] * epochs
+        assert converted["producing_artifact_ids"] == ["wv-1"] * epochs
+        assert converted["rollout_ids"] == list(range(epochs))
+        assert converted["rollout_mask_sums"] == [turns] * epochs
 
 
 def grouped_batch(groups: int, size: int, data_id: str = "batch") -> JobData:

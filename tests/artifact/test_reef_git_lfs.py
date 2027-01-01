@@ -4445,3 +4445,32 @@ def test_interrupted_retirement_retries_on_the_current_marker_after_replacement(
         fresh = pin_checkout(entry)
         trim_checkouts(marker.parent)
         assert fresh is not None and (fresh / "weights").read_text() == "fresh"
+
+
+@pytest.mark.property
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+@given(copies=st.integers(1, 4), readers=st.integers(0, 3))
+def test_inheriting_the_cleanup_descriptor_does_not_pin_a_deleted_checkout(copies, readers):
+    from reef.artifact import git_lfs_cache as cache
+
+    with TemporaryDirectory() as root, contextlib.ExitStack() as children:
+        entry = Path(root) / ("e" * 40)
+        entry.mkdir()
+        marker = entry.parent / ".checkouts" / entry.name
+        views = [cache.pin_checkout(entry) for _ in range(readers)]
+        lock_marker = cache.lock_marker
+
+        def inherited_lock(path):
+            descriptor = lock_marker(path)
+            # Like a child between fork and exec, each duplicate shares the cleanup worker's flock.
+            for _ in range(copies):
+                children.callback(os.close, os.dup(descriptor))
+            return descriptor
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(cache, "lock_marker", inherited_lock)
+            cache.forget_checkout(entry)
+        while views:
+            assert entry.is_dir() and marker.stat().st_size
+            views.pop()
+        assert not entry.exists() and not marker.exists()

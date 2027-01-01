@@ -846,8 +846,13 @@ def test_a_rollout_trains_only_when_a_group_has_enough_samples() -> None:
 
 
 @pytest.mark.integration
-def test_the_failure_limit_counts_unscored_rollouts_and_preserves_non_training_metrics() -> None:
-    results = [
+@settings(max_examples=30)
+@given(success=st.integers(0, 8), unassembled=st.integers(0, 8), unscored=st.integers(1, 8), reverse=st.booleans())
+@example(success=1, unassembled=1, unscored=1, reverse=False)
+def test_the_failure_limit_counts_unscored_rollouts_and_preserves_non_training_metrics(
+    success: int, unassembled: int, unscored: int, reverse: bool
+) -> None:
+    cases = [
         TaskRolloutResult("t", "add", 0, 1.0, True, ""),
         TaskRolloutResult("t", "add", 0, 0.5, False, "no assembly"),
         TaskRolloutResult("t", "add", 0, None, False, "no sandbox"),
@@ -855,22 +860,29 @@ def test_the_failure_limit_counts_unscored_rollouts_and_preserves_non_training_m
         TaskRolloutResult("t", "sort", 1, None, False, "timeout", "verifier_failed"),
         TaskRolloutResult("t", "sort", 1, None, False, "no quota", "provider_credit"),
     ]
-    metrics = task_job_metrics(["add", "sort"], results)
+    tasks = ["add", "sort"]
+    results = [cases[0]] * success + [cases[1]] * unassembled + cases[2:] * unscored
+    rewards = [1.0] * success + [0.5] * unassembled
+    if reverse:
+        results.reverse()
+        rewards.reverse()
+    failed = 4 * unscored
+    total = success + unassembled + failed
+    metrics = task_job_metrics(tasks, results)
     assert metrics == {
-        "rollout_rewards": {"add": [1.0, 0.5], "sort": []},
-        "rollout_samples": 1,
-        "removed_rollouts": 5,
-        "failed_rollouts": 4,
-        "failed_by_cause": {"harness_error": 1, "provider_credit": 2, "verifier_failed": 1},
-        "scored_share": 2 / 6,
+        "rollout_rewards": {"add": rewards, "sort": []},
+        "rollout_samples": success,
+        "removed_rollouts": unassembled + failed,
+        "failed_rollouts": failed,
+        "failed_by_cause": {"harness_error": unscored, "provider_credit": 2 * unscored, "verifier_failed": unscored},
+        "scored_share": (success + unassembled) / total,
     }
     assert list(metrics["failed_by_cause"]) == ["harness_error", "provider_credit", "verifier_failed"]
     # A scored but unassembled rollout reports a reward even when the job stops before training.
-    tasks = ["add", "sort"]
     check_rollout_failure_rate(results, max_failed_fraction=None, task_names=tasks)
-    check_rollout_failure_rate(results, max_failed_fraction=4 / 6, task_names=tasks)
-    with pytest.raises(TooManyRolloutsFailedError, match="4 of 6") as caught:
-        check_rollout_failure_rate(results, max_failed_fraction=math.nextafter(4 / 6, 0), task_names=tasks)
+    check_rollout_failure_rate(results, max_failed_fraction=failed / total, task_names=tasks)
+    with pytest.raises(TooManyRolloutsFailedError, match=f"{failed} of {total}") as caught:
+        check_rollout_failure_rate(results, max_failed_fraction=math.nextafter(failed / total, 0), task_names=tasks)
     assert caught.value.metrics == {key: value for key, value in metrics.items() if key != "rollout_samples"}
     assert not (caught.value.metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
 
@@ -906,6 +918,13 @@ def test_a_partial_rollout_row_can_be_resumed_or_repaired_at_every_byte_boundary
         path.write_bytes(prefix + tail[:cut])
         remove_unfinished_rollout_row(tmp_path)
         assert path.read_bytes() == prefix
+        # Resume through the real append path at the last committed cursor, even after repeated repair.
+        remove_unfinished_rollout_row(tmp_path)
+        append_rollout_row(tmp_path, dataclasses.asdict(third))
+        replacement, end = read_task_rollout_results_since(tmp_path, len(prefix))
+        assert replacement == (third,) and end == path.stat().st_size
+        assert read_task_rollout_results_since(tmp_path, end) == ((), end)
+        assert read_task_rollout_results(tmp_path) == (first, third)
 
     path.write_bytes(prefix + tail)
     results, offset = read_task_rollout_results_since(tmp_path, 0)
@@ -923,10 +942,17 @@ def test_a_partial_rollout_row_can_be_resumed_or_repaired_at_every_byte_boundary
 def test_repair_and_reading_never_hide_a_damaged_complete_row(tmp_path: Path) -> None:
     path = tmp_path / TASK_ROLLOUTS_FILE
     for damaged in ('{"token": "t", "ta\n', "null\n"):
-        path.write_text(damaged)
-        remove_unfinished_rollout_row(tmp_path)
-        with pytest.raises(ValueError):
-            read_task_rollout_results(tmp_path)
+        for prefix in (b"", (json.dumps(dataclasses.asdict(result(0))) + "\n").encode()):
+            committed = prefix + damaged.encode()
+            path.write_bytes(committed + b'{"unfinished"')
+            remove_unfinished_rollout_row(tmp_path)
+            assert path.read_bytes() == committed
+            append_rollout_row(tmp_path, dataclasses.asdict(result(1)))
+            with pytest.raises(ValueError):
+                read_task_rollout_results(tmp_path)
+            with pytest.raises(ValueError):
+                read_task_rollout_results_since(tmp_path, len(prefix))
+            assert read_task_rollout_results_since(tmp_path, len(committed)) == ((result(1),), path.stat().st_size)
 
 
 def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(tmp_path: Path) -> None:

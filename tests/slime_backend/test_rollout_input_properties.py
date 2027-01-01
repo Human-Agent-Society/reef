@@ -1,10 +1,11 @@
 """The Slime engine request and wire payload preserve the training inputs."""
 
+import json
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from hypothesis import example, given, settings
@@ -28,41 +29,41 @@ from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, HarborSettings
 from tests.support.chat_templates import CharTemplate
 from tests.support.request_training import atif
 
-pytestmark = pytest.mark.unit
 limit = st.one_of(st.none(), st.integers(1, 40))
 
 
-@given(st.from_regex("[a-z]{1,8}/[a-z]+", fullmatch=True))
-@example("run/options")
-def test_slime_configuration_files_are_resolved_before_starting_workers(path):
-    options = {"sglang-config": path, "eval-config": path, "custom-rm-path": path}
-    resolved = slime_options({"training_backend_options": options})
-    assert resolved["sglang-config"] == resolved["eval-config"] == str(Path.cwd() / path)
-    assert resolved["custom-rm-path"] == path
-
-
-@given(st.sampled_from(["sglang-config", "eval-config"]), st.booleans())
-def test_worker_paths_follow_links_before_parent_components(option, absolute):
-    with TemporaryDirectory(dir=Path.cwd()) as scratch:
-        root = Path(scratch)
-        (root / "real/sub").mkdir(parents=True)
-        (root / "alias").symlink_to("real/sub")
-        expected = root / "real/options"
+@pytest.mark.property
+@settings(deadline=None, max_examples=24)
+@given(st.from_regex("[a-z]{1,8}/[a-z]{1,12}", fullmatch=True), st.booleans())
+@example("run/options", False)
+@example("run/options", True)
+def test_worker_configuration_resolves_across_directory_changes_without_collapsing_link_parents(path, absolute):
+    with TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as patch:
+        root = Path(tmp).resolve()
+        patch.chdir(root)
+        plain = slime_options(
+            {"training_backend_options": {"sglang-config": path, "eval-config": path, "custom-rm-path": path}}
+        )
+        assert plain["sglang-config"] == plain["eval-config"] == str(root / path)
+        assert plain["custom-rm-path"] == path
+        alias = root / path
+        alias.parent.mkdir(exist_ok=True)
+        target = root / "target-dir"
+        (target / "sub").mkdir(parents=True)
+        alias.symlink_to(target / "sub")
+        expected = target / "options"
         expected.touch()
-        path = root / "alias/../options"
-        value = path if absolute else path.relative_to(Path.cwd())
-        resolved = slime_options({"training_backend_options": {option: str(value)}})
-        assert Path(resolved[option]).is_absolute()
-        assert Path(resolved[option]).samefile(expected)
+        value = str(alias / ".." / "options") if absolute else f"./{path}/./../options"
+        options = {"sglang-config": value, "eval-config": value, "custom-rm-path": value}
+        resolved = slime_options({"training_backend_options": options})
+        patch.chdir(target)
+        for flag in ("sglang-config", "eval-config"):
+            assert resolved[flag] == str(alias / ".." / "options")
+            assert Path(resolved[flag]).samefile(expected)
+        assert resolved["custom-rm-path"] == value
 
 
-@given(st.from_regex("[a-z]{1,10}", fullmatch=True))
-def test_anchored_worker_paths_remove_current_directory_but_keep_parent_steps(name):
-    options = {"sglang-config": f"./{name}/./../worker.yaml"}
-    resolved = slime_options({"training_backend_options": options})
-    assert resolved["sglang-config"] == str(Path.cwd() / name / ".." / "worker.yaml")
-
-
+@pytest.mark.property
 @given(st.lists(st.integers(0, 3), min_size=2, max_size=12))
 @example([0, 1, 0])
 def test_sticky_router_keys_are_per_trial_even_when_calls_interleave(order):
@@ -74,18 +75,37 @@ def test_sticky_router_keys_are_per_trial_even_when_calls_interleave(order):
         distribution={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
     )
     engine.render = Mock(return_value=[1])
-    trials = [TrialEngineChat(engine, {}) for _ in range(4)]
+
+    trials = [TrialEngineChat(engine, {"max_new_tokens": i + 1}) for i in range(4)]
     keys = {}
-    with patch("urllib.request.urlopen", side_effect=OSError("router unavailable")) as send:
-        for index in order:
-            status, _ = trials[index].answer(CHAT_COMPLETIONS_PATH, {"messages": [{"role": "user", "content": "go"}]})
-            assert status == 502
-            key = send.call_args.args[0].get_header("X-smg-routing-key")
-            assert key and keys.setdefault(index, key) == key
-    assert len(set(keys.values())) == len(keys)
+    healthy = MagicMock()
+    healthy.__enter__.return_value = healthy
+    healthy.status = 200
+    healthy.read.return_value = json.dumps(
+        {"text": "ok", "meta_info": {"output_token_logprobs": [[-0.2, 7]]}}
+    ).encode()
+    with patch("urllib.request.urlopen") as send:
+        # Exercise each routing key across both failure and retry, reversing the interleaving.
+        for attempts, error in ((order, True), (order[::-1], False)):
+            send.side_effect = OSError("router unavailable") if error else None
+            send.return_value = healthy
+            for index in attempts:
+                status, reply = trials[index].answer(
+                    CHAT_COMPLETIONS_PATH, {"messages": [{"role": "user", "content": "go"}]}
+                )
+                assert status == (502 if error else 200)
+                if not error:
+                    assert reply["training"]["tokens"] == [1, 7]
+                request = send.call_args.args[0]
+                assert request.full_url == "http://router/generate" and send.call_args.kwargs["timeout"] == 10
+                assert json.loads(request.data)["sampling_params"]["max_new_tokens"] == index + 1
+                key = request.get_header("X-smg-routing-key")
+                assert key and keys.setdefault(index, key) == key
+    assert len(set(keys.values())) == len(set(order))
 
 
 # Fixes: 14940c1d1, cab1e59e5, 177a0eced
+@pytest.mark.property
 @given(st.integers(1, 40), st.integers(1, 40), st.integers(1, 40), limit, limit, st.booleans())
 @example(10, 10, 3, None, None, False)
 @example(11, 10, 8, 3, 4, False)
@@ -119,7 +139,9 @@ def test_rollout_text_omits_the_end_token_but_training_uses_the_whole_response(
         }
 
     engine.generate = Mock(side_effect=generate)
-    chat = TrialEngineChat(engine, {"max_new_tokens": trial, "skip_special_tokens": skip, "stop": [f"end-{agent}"]})
+    options = {"max_new_tokens": trial, "skip_special_tokens": skip, "stop": [f"end-{agent}"]}
+    chat = TrialEngineChat(engine, options)
+    options["stop"].append("later")
     room = min(bound for bound in (context - prompt, agent, job, trial) if bound is not None)
     status, result = chat.answer(
         CHAT_COMPLETIONS_PATH,
@@ -132,6 +154,9 @@ def test_rollout_text_omits_the_end_token_but_training_uses_the_whole_response(
     if room <= 0:
         assert status == 400 and chat.context_refused
         engine.generate.assert_not_called()
+        # A subsequent malformed request must clear this trial's context refusal.
+        assert chat.answer(CHAT_COMPLETIONS_PATH, {})[0] == 400
+        assert not chat.context_refused
         return
     assert status == 200 and not chat.context_refused
     assert result["usage"]["total_tokens"] == prompt + room
@@ -140,9 +165,13 @@ def test_rollout_text_omits_the_end_token_but_training_uses_the_whole_response(
     assert result["training"]["loss_mask"] == [1] * room
     assert result["training"]["rollout_log_probs"] == [-0.5] * (room - 1) + [-0.25]
     assert result["training"]["runtime_load_id"] == "weights"
+    assert result["training"]["response_message"] == result["choices"][0]["message"]
+    assert result["training"]["response_length"] == result["usage"]["completion_tokens"] == room
+    assert result["training"]["prompt_length"] == result["usage"]["prompt_tokens"] == prompt
 
 
 # Fixes: 065b6f72d, 2a4a0c9c0, 32a87270c
+@pytest.mark.property
 @given(st.lists(st.text(alphabet="abc!?01é猫", min_size=1, max_size=10), min_size=1, max_size=6), st.booleans())
 def test_sft_trains_every_assistant_token_even_if_reward_is_absent_or_null(answers, dotted):
     samples = []
@@ -158,9 +187,13 @@ def test_sft_trains_every_assistant_token_even_if_reward_is_absent_or_null(answe
     assert rows["tokens"] == [[2, 213, 9, *(100 + ord(c) for c in answer)] for answer in answers for _ in range(2)]
     assert rows["loss_masks"] == [[1] * len(answer) for answer in answers for _ in range(2)]
     assert rows["rewards"] == [0.0] * len(samples)
+    assert rows["response_lengths"] == [len(answer) for answer in answers for _ in range(2)]
+    assert rows["rollout_ids"] == list(range(len(samples)))
+    assert rows["external_step_sizes"] == [1] * len(samples)
 
 
 # Fixes: a0dedd13d
+@pytest.mark.property
 @settings(max_examples=10, deadline=None)
 @given(st.lists(st.from_regex("[a-z]{1,8}", fullmatch=True), min_size=1, max_size=5, unique=True))
 def test_rollout_manifest_names_tasks_through_their_job_mount(names):
@@ -189,10 +222,18 @@ def test_rollout_manifest_names_tasks_through_their_job_mount(names):
             job = TrainingJob("job", "slime", stack.start, data, {}, scenario="s")
             stack.component.run_slime_loop = Mock(return_value={})
             stack.component.run_task_job(job, root, HarborSettings(), None)
-            assert read_json(root / DATASET_FILE)["tasks"] == [[name, str(mount / name)] for name in names]
+            from reef.train.slime_backend.rollout_state import TaskJobSource
+
+            record = read_json(root / DATASET_FILE)
+            assert record["tasks"] == [[name, str(mount / name)] for name in names]
+            restored = TaskJobSource.from_record(record)
+            assert restored.job_id == job.job_id and restored.skip_rollouts == 0
+            assert [name for name, _ in restored.tasks] == names
+            assert all(Path(path).samefile(root / "copies" / name) for name, path in restored.tasks)
 
 
 # Fixes: 5b94174a2
+@pytest.mark.property
 @settings(max_examples=18, deadline=None)
 @given(st.lists(st.booleans(), min_size=1, max_size=8))
 @example([False, True])
@@ -203,9 +244,11 @@ def test_failed_builds_are_shared_within_a_group_and_retried_between_groups(outc
     from reef.train.slime_backend.rollouts import HarborRolloutSession
 
     builds = []
+    started, release = asyncio.Event(), asyncio.Event()
 
     async def build(path):
-        await asyncio.sleep(0)
+        started.set()
+        await release.wait()
         builds.append(path)
         return ("", None) if outcomes[len(builds) - 1] else ("failed", "sandbox_start_failed")
 
@@ -217,6 +260,12 @@ def test_failed_builds_are_shared_within_a_group_and_retried_between_groups(outc
             build=build,
             on_own_loop=lambda work: work,
         )
+        cancelled = asyncio.create_task(HarborRolloutSession.built(session, task, 0))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        release.set()
         for group in range(len(outcomes)):
             results = await asyncio.gather(*(HarborRolloutSession.built(session, task, group) for _ in range(3)))
             expected = ("", None) if any(outcomes[: group + 1]) else ("failed", "sandbox_start_failed")
@@ -227,15 +276,17 @@ def test_failed_builds_are_shared_within_a_group_and_retried_between_groups(outc
     asyncio.run(scenario())
 
 
-@given(st.integers(1, 100), st.sampled_from(["max_tokens", "max_completion_tokens"]))
-def test_null_rollout_options_are_equivalent_to_omission(limit, key):
-    body = {"messages": [{"role": "user", "content": "go"}], key: limit}
-    nulls = dict.fromkeys(["max_tokens", "max_completion_tokens", "temperature", "n"])
+@pytest.mark.property
+@given(
+    st.integers(1, 100),
+    st.sampled_from(["max_tokens", "max_completion_tokens"]),
+    st.text(alphabet="abc", min_size=1, max_size=8),
+)
+def test_null_chat_settings_preserve_alias_training_data_and_the_effective_token_limit(limit, key, model):
+    messages = [{"role": "user", "content": "go"}]
+    body = {"messages": messages, key: limit}
+    nulls = dict.fromkeys(["max_tokens", "max_completion_tokens", "temperature", "n", "model"])
     assert chat_request({**nulls, **body}) == chat_request(body)
-
-
-@given(st.text(alphabet="abc", min_size=1, max_size=8))
-def test_slime_completion_uses_the_same_model_for_null_and_absent_fields(model):
     engine = EngineChat(
         "http://router",
         model_path=model,
@@ -245,12 +296,14 @@ def test_slime_completion_uses_the_same_model_for_null_and_absent_fields(model):
     )
     engine.render = Mock(return_value=[1])
     engine.generate = Mock(return_value=(200, {"text": "yes", "meta_info": {"output_token_logprobs": [[-0.1, 2]]}}))
-    messages = [{"role": "user", "content": "go"}]
-    for options, expected in [
-        ({}, model),
-        ({"model": None, "max_tokens": None}, model),
-        ({"model": "alias"}, "alias"),
-    ]:
-        status, response = engine.answer(CHAT_COMPLETIONS_PATH, {"messages": messages, **options})
+
+    def complete(request):
+        status, response = engine.answer(CHAT_COMPLETIONS_PATH, request)
         assert status == 200
-        assert response["model"] == expected
+        return response["model"], response["training"], engine.generate.call_args.args[0]
+
+    first = complete(body)
+    assert first[0] == model and first[2]["sampling_params"]["max_new_tokens"] == limit
+    assert complete({**nulls, **body}) == first
+    assert complete({**body, "model": "alias"}) == ("alias", *first[1:])
+    assert complete({"messages": messages}) == complete({**nulls, "messages": messages})

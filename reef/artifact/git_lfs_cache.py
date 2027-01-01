@@ -61,11 +61,16 @@ def forget_checkout(entry: Path) -> None:
     if os.name == "nt":
         shutil.rmtree(entry, ignore_errors=True)
         return
+    import fcntl
+
     marker = entry.parent / ".checkouts" / entry.name
     marker.parent.mkdir(exist_ok=True)
     descriptor = lock_marker(marker)
     try:
         os.ftruncate(descriptor, 1)
+        # A child between fork and exec can keep this shared lock alive past close,
+        # blocking our own nonblocking retirement even when there are no readers.
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
     finally:
         os.close(descriptor)
     retire_checkout(marker)

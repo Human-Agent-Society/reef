@@ -87,7 +87,7 @@ def sdk(tmp_path, monkeypatch) -> SDK:
         (Path(output_path) / "adapter_config.json").write_text(json.dumps({"r": 32}))
 
     cookbook = ModuleType("tinker_cookbook")
-    cookbook.weights = SimpleNamespace(build_lora_adapter=build_lora_adapter)
+    monkeypatch.setattr(cookbook, "weights", SimpleNamespace(build_lora_adapter=build_lora_adapter), raising=False)
     monkeypatch.setitem(sys.modules, "tinker_cookbook", cookbook)
     return value
 
@@ -98,39 +98,51 @@ def artifact_directory(tmp_path: Path, checkpoint: TinkerCheckpoint = CHECKPOINT
     return directory
 
 
-@pytest.mark.unit
-def test_the_adapter_at_the_sampler_path_is_downloaded_converted_and_then_cached(tmp_path, sdk):
-    weights = TinkerSamplerWeights(tmp_path / "cache", api_key="key", project_id="p")
-    files = weights.weight_files(artifact_directory(tmp_path), "adapter")
-    digest = hashlib.sha256(CHECKPOINT.sampler_path.encode()).hexdigest()
-    assert (files.path, files.layout) == (tmp_path / "cache" / digest / "adapter", "adapter")
-    assert sdk.conversions == [(MODEL, b"tinker")]
-    assert sdk.sessions == [{"api_key": "key", "project_id": "p", "base_url": None}] and sdk.closed == ["success"]
-    # Only the converted adapter stays: the download and the staging directory are gone.
-    assert [path.name for path in (tmp_path / "cache" / digest).iterdir()] == ["adapter"]
-    # A sampler path names immutable weights, so a second load reads the cache.
-    assert weights.weight_files(artifact_directory(tmp_path), "adapter") == files
-    assert sdk.requested == [CHECKPOINT.sampler_path]
-
-
-@pytest.mark.unit
-def test_an_artifact_the_weights_cannot_give_is_refused(tmp_path, sdk, monkeypatch):
-    weights = TinkerSamplerWeights(tmp_path / "cache", api_key="key")
+@pytest.mark.integration
+def test_refused_downloads_leave_the_cache_retryable_and_other_samplers_intact(tmp_path, sdk, monkeypatch, caplog):
+    monkeypatch.delenv("TINKER_API_KEY", raising=False)
+    with pytest.raises(PluginConfigError, match="TINKER_API_KEY"):
+        TinkerSamplerWeights.from_config({"cache_dir": str(tmp_path)})
+    cache = tmp_path / "cache"
+    weights = TinkerSamplerWeights(cache, api_key="key", project_id="p")
     with pytest.raises(ReefError, match="serves as an adapter, not as full weights"):
         weights.weight_files(artifact_directory(tmp_path), "full")
     with pytest.raises(ReefError, match=r"held by https://spindle\.example, not by hosted Tinker"):
         weights.weight_files(
             artifact_directory(tmp_path, replace(CHECKPOINT, service="https://spindle.example")), "adapter"
         )
-    missing = TinkerCheckpoint(MODEL, 32, "tinker://run/weights/5", "tinker://run/sampler_weights/5")
-    with pytest.raises(ReefError, match="gives no download of tinker://run/sampler_weights/5"):
-        weights.weight_files(artifact_directory(tmp_path, missing), "adapter")
-    assert sdk.closed == ["errored"]
+
     with pytest.raises(ReefError, match="holds no Tinker checkpoint manifest"):
         weights.weight_files(tmp_path / "empty", "adapter")
-    monkeypatch.delenv("TINKER_API_KEY", raising=False)
-    with pytest.raises(PluginConfigError, match="TINKER_API_KEY"):
-        TinkerSamplerWeights.from_config({"cache_dir": str(tmp_path)})
+    assert sdk.sessions == []
+    files = weights.weight_files(artifact_directory(tmp_path), "adapter")
+    digest = hashlib.sha256(CHECKPOINT.sampler_path.encode()).hexdigest()
+    assert (files.path, files.layout) == (cache / digest / "adapter", "adapter")
+    assert [path.name for path in (cache / digest).iterdir()] == ["adapter"]
+    assert sdk.conversions == [(MODEL, b"tinker")]
+    assert sdk.sessions == [{"api_key": "key", "project_id": "p", "base_url": None}] and sdk.closed == ["success"]
+
+    missing = replace(CHECKPOINT, sampler_path="tinker://run/sampler_weights/5")
+    with pytest.raises(ReefError, match="gives no download of tinker://run/sampler_weights/5"):
+        weights.weight_files(artifact_directory(tmp_path, missing), "adapter")
+    assert sdk.closed == ["success", "errored"]
+    assert not list(cache.rglob(".staging-*"))
+    sdk.archives[missing.sampler_path] = {"adapter_config.json": b"{}", "adapter_model.safetensors": b"second"}
+
+    def fail_close(self, status):
+        self.sdk.closed.append(status)
+        return SimpleNamespace(result=lambda timeout: (_ for _ in ()).throw(TimeoutError("close timed out")))
+
+    monkeypatch.setattr(Service, "close", fail_close)
+
+    with caplog.at_level("WARNING", logger="reef.integration.tinker.service"):
+        retried = weights.weight_files(artifact_directory(tmp_path, missing), "adapter")
+    assert retried.path != files.path and (retried.path / "adapter_config.json").is_file()
+    assert "close timed out" in caplog.text and sdk.closed == ["success", "errored", "success"]
+    assert weights.weight_files(artifact_directory(tmp_path), "adapter") == files
+    assert weights.weight_files(artifact_directory(tmp_path, missing), "adapter") == retried
+    assert sdk.requested == [CHECKPOINT.sampler_path, missing.sampler_path, missing.sampler_path]
+    assert sdk.conversions == [(MODEL, b"tinker"), (MODEL, b"second")]
 
 
 def test_the_serving_side_reads_the_sampler_of_a_whole_manifest():
@@ -141,9 +153,8 @@ def test_the_serving_side_reads_the_sampler_of_a_whole_manifest():
         TinkerArtifact.from_dict({**manifest.to_dict(), "schema_version": 2})
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("fail", [False, True])
-def test_sampler_export_uses_the_configured_session_and_closes_it(tmp_path, sdk, monkeypatch, fail):
+@pytest.mark.integration
+def test_rejected_sampler_export_uses_a_fresh_configured_session_on_retry(tmp_path, sdk, monkeypatch):
     class DownloadError(Exception):
         pass
 
@@ -153,7 +164,7 @@ def test_sampler_export_uses_the_configured_session_and_closes_it(tmp_path, sdk,
     def export(service, rest, path, directory):
         assert service.sdk is sdk and rest is service
         assert path == CHECKPOINT.sampler_path and directory == output
-        if fail:
+        if len(sdk.sessions) == 1:
             raise DownloadError("export refused")
         directory.mkdir()
         (directory / "adapter_config.json").write_text("{}")
@@ -163,27 +174,10 @@ def test_sampler_export_uses_the_configured_session_and_closes_it(tmp_path, sdk,
         sys.modules, "tinker_cookbook.weights._download", SimpleNamespace(_download_through_export=export)
     )
     weights = TinkerSamplerWeights(tmp_path / "cache", api_key="key", project_id="p")
-    if fail:
-        with pytest.raises(ReefError, match="export refused"):
-            weights.download(CHECKPOINT.sampler_path, output)
-    else:
+    with pytest.raises(ReefError, match="export refused"):
         weights.download(CHECKPOINT.sampler_path, output)
-        assert (output / "adapter_config.json").is_file()
-    assert sdk.sessions == [{"api_key": "key", "project_id": "p", "base_url": None}]
-    assert sdk.closed == ["errored" if fail else "success"]
-
-
-@pytest.mark.unit
-def test_download_succeeds_with_warning_when_session_close_fails(tmp_path, sdk, monkeypatch, caplog):
-    def fail_close(self, status):
-        self.sdk.closed.append(status)
-        return SimpleNamespace(result=lambda timeout: (_ for _ in ()).throw(TimeoutError("close timed out")))
-
-    monkeypatch.setattr(Service, "close", fail_close)
-    weights = TinkerSamplerWeights(tmp_path / "cache", api_key="key")
-    output = tmp_path / "download"
-    with caplog.at_level("WARNING", logger="reef.integration.tinker.service"):
-        weights.download(CHECKPOINT.sampler_path, output)
+    assert not output.exists() and sdk.closed == ["errored"]
+    weights.download(CHECKPOINT.sampler_path, output)
     assert (output / "adapter_config.json").is_file()
-    assert sdk.closed == ["success"]
-    assert "close timed out" in caplog.text
+    assert sdk.sessions == [{"api_key": "key", "project_id": "p", "base_url": None}] * 2
+    assert sdk.closed == ["errored", "success"]

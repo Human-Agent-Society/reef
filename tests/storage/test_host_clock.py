@@ -6,6 +6,8 @@ from contextlib import closing
 from threading import Event
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from sqlalchemy.exc import OperationalError
 
 from reef.core.work.data import DATA_IMPORT_KIND
@@ -43,34 +45,46 @@ def test_a_host_clock_follows_its_last_good_sample(monkeypatch):
     assert slow.current_time() == 5080.0
 
 
-@pytest.mark.parametrize("skew_seconds", [-3600.0, 3600.0])
-@pytest.mark.unit
-def test_services_with_wrong_clocks_agree_on_the_items_in_postgres(postgres_config, monkeypatch, skew_seconds):
+@pytest.mark.integration
+def test_postgres_claims_follow_the_host_as_the_two_services_exchange_roles_and_reverse_clock_skew(
+    postgres_config, monkeypatch
+):
     url, schema = postgres_config
     own_time = time.time
     with (
         closing(PostgresCoordinationDatabase(url, schema=schema)) as first,
         closing(PostgresCoordinationDatabase(url, schema=schema)) as second,
     ):
-        monkeypatch.setattr(time, "time", lambda: own_time() + skew_seconds)
-        producer, worker = SQLWorkQueue(first), SQLWorkQueue(second, lease_seconds=30)
-        with first.read() as connection:
-            host_time = float(connection.exec_driver_sql("SELECT extract(epoch FROM clock_timestamp())").scalar_one())
-        ready = producer.append(NewWork("jobs", "ready", "math", "job", {}))
-        assert ready.available_at == pytest.approx(host_time, abs=30)
-        delayed = NewWork("jobs", "delayed", "math", "job", {}, available_at=producer.current_time() + 600)
-        producer.append(delayed)
-        taken = worker.take("jobs", "w", ["job"])
-        assert taken is not None and taken.id == "ready"
-        assert worker.take("jobs", "w", ["job"]) is None
-        # The lease holds for the other service, which counts and recovers by the same clock.
-        assert producer.maintenance.requeue_expired() == ()
-        backlog = producer.backlog("jobs")
-        assert (backlog.ready, backlog.waiting, backlog.held) == (0, 1, 1)
+
+        def adjust(skew):
+            monkeypatch.setattr(time, "time", lambda: own_time() + skew)
+
+        for skew_seconds, jobs, writer, reader in ((-3600.0, "early", first, second), (3600.0, "late", second, first)):
+            adjust(skew_seconds)
+            producer, worker = SQLWorkQueue(writer), SQLWorkQueue(reader, lease_seconds=30)
+            with writer.read() as connection:
+                host_time = float(
+                    connection.exec_driver_sql("SELECT extract(epoch FROM clock_timestamp())").scalar_one()
+                )
+            ready = producer.append(NewWork(jobs, "ready", "math", "job", {}))
+            assert ready.available_at == pytest.approx(host_time, abs=30)
+            delayed = NewWork(jobs, "delayed", "math", "job", {}, available_at=producer.current_time() + 600)
+            producer.append(delayed)
+            adjust(-skew_seconds)
+            taken = worker.take(jobs, "w", ["job"])
+            assert taken is not None and taken.id == "ready"
+            assert worker.take(jobs, "w", ["job"]) is None
+            # The lease holds for the other service, which counts and recovers by the same clock.
+            assert producer.maintenance.requeue_expired() == ()
+            backlog = producer.backlog(jobs)
+            assert (backlog.ready, backlog.waiting, backlog.held) == (0, 1, 1)
+            worker.finish(jobs, "ready", "w", {})
+            backlog = producer.backlog(jobs)
+            assert (backlog.ready, backlog.waiting, backlog.held) == (0, 1, 0)
 
 
-@pytest.mark.unit
-def test_no_caller_waits_for_a_sample_and_a_failed_one_is_taken_again_later(postgres_config, monkeypatch):
+@pytest.mark.integration
+def test_stalled_sampling_allows_reads_and_the_next_success_resets_the_queues_clock(postgres_config, monkeypatch):
     url, schema = postgres_config
     with closing(PostgresCoordinationDatabase(url, schema=schema)) as database:
         started = time.monotonic() - 120
@@ -92,6 +106,8 @@ def test_no_caller_waits_for_a_sample_and_a_failed_one_is_taken_again_later(post
         # The server does not answer, so each call uses the earlier sample.
         assert database.current_time() == pytest.approx(time.time() - 3480, abs=30)
         assert sampling.wait(10)
+        queue = SQLWorkQueue(database)
+        assert queue.current_time() == pytest.approx(time.time() - 3480, abs=30)
         database.next_sample_at = 0.0
         assert database.current_time() == pytest.approx(time.time() - 3480, abs=30)
         assert samples == ["stalled"]
@@ -104,21 +120,35 @@ def test_no_caller_waits_for_a_sample_and_a_failed_one_is_taken_again_later(post
         database.current_time()
         wait_until(lambda: not database.clock.due)
         assert database.current_time() == pytest.approx(time.time(), abs=30)
+        item = queue.append(NewWork("jobs", "recovered", "math", "job", {}))
+        assert item.available_at == pytest.approx(time.time(), abs=30)
+        assert queue.take("jobs", "w", ["job"]).id == item.id
 
 
-@pytest.mark.unit
-def test_a_lease_extension_never_shortens_the_lease():
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.integers(-100, 20), min_size=1, max_size=9))
+@example([-10, 10])
+def test_clock_regressions_preserve_the_longest_lease_and_recovery_waits_for_its_expiry(offsets):
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = SQLWorkQueue(database, lease_seconds=30)
         queue.append(NewWork("jobs", "a", "math", "job", {}), now=1000.0)
         taken = queue.take("jobs", "w", ["job"], now=1000.0)
-        # The clock was set back by ten seconds after the claim.
-        assert queue.extend_lease("jobs", "a", "w", now=990.0).lease_expires_at == taken.lease_expires_at == 1030.0
-        assert queue.extend_lease("jobs", "a", "w", now=1010.0).lease_expires_at == 1040.0
+        deadline = 1030.0
+        assert taken.lease_expires_at == deadline
+        for offset in offsets:
+            deadline = max(deadline, 1030 + offset)
+            item = queue.extend_lease("jobs", "a", "w", now=1000.0 + offset)
+            assert item.lease_expires_at == deadline
+        assert queue.maintenance.requeue_expired(now=deadline - 0.01) == ()
+        assert len(queue.maintenance.requeue_expired(now=deadline + 0.01)) == 1
+        assert queue.take("jobs", "another", ["job"], now=deadline + 1).id == "a"
 
 
-@pytest.mark.unit
-def test_a_queue_client_takes_the_time_of_the_data_service_from_its_claims(tmp_path, monkeypatch):
+@pytest.mark.integration
+def test_queue_http_client_recalibrates_across_successive_claims_without_leaking_its_clock_to_a_peer(
+    tmp_path, monkeypatch
+):
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, local):
             monkeypatch.setattr(local.database, "current_time", lambda: 5_000_000_000.0)
@@ -126,5 +156,11 @@ def test_a_queue_client_takes_the_time_of_the_data_service_from_its_claims(tmp_p
                 assert client.current_time() == pytest.approx(time.time(), abs=30)
                 assert await asyncio.to_thread(client.take, "data", "w", [DATA_IMPORT_KIND]) is None
                 assert client.current_time() == pytest.approx(5_000_000_000.0, abs=30)
+                with closing(remote(server, "data")) as peer:
+                    assert peer.current_time() == pytest.approx(time.time(), abs=30)
+                    monkeypatch.setattr(local.database, "current_time", lambda: 5_000_000_300.0)
+                    assert await asyncio.to_thread(client.take, "data", "w", [DATA_IMPORT_KIND]) is None
+                    assert client.current_time() == pytest.approx(5_000_000_300.0, abs=30)
+                    assert peer.current_time() == pytest.approx(time.time(), abs=30)
 
     asyncio.run(run())

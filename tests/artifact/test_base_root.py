@@ -48,25 +48,33 @@ def test_a_base_root_names_its_model_and_holds_only_text_inputs(tmp_path, inputs
 
 
 @pytest.mark.integration
-def test_a_missing_or_invalid_base_file_is_not_a_base_root(tmp_path):
-    directory = tmp_path / "root"
+def test_a_missing_or_invalid_base_file_is_not_a_base_root(tmp_path: Path) -> None:
+    directory = tmp_path / "weights"
     directory.mkdir()
-    # An artifact without the file is no base root, whatever else it holds.
-    (tmp_path / "weights").mkdir()
-    (tmp_path / "weights" / "config.json").write_text("{}")
-    assert read_base_root(tmp_path / "weights") is None
-    assert base_root_of(DirectoryFiles(tmp_path / "weights")) is None
-    for text, message in (
-        ("not json", "is no JSON object"),
-        (json.dumps({"inputs": LORA_INPUTS}), "the object {format, inputs}"),
-        (json.dumps({"format": "reef-base-root-2", "inputs": LORA_INPUTS}), "this Reef reads"),
-        (json.dumps({"format": BASE_FORMAT, "inputs": {"lora_rank": "8"}}), "names its base model"),
+    files = DirectoryFiles(directory)
+    config = directory / "config.json"
+    config.write_text("{}")
+    assert read_base_root(directory) is base_root_of(files) is None
+    config.unlink()
+    manifest = directory / BASE_FILE
+    for data, message in (
+        (b"not json", "is no JSON object"),
+        (b"\xff", "is no JSON object"),
+        (json.dumps({"inputs": LORA_INPUTS}).encode(), "the object {format, inputs}"),
+        (json.dumps({"format": "reef-base-root-2", "inputs": LORA_INPUTS}).encode(), "this Reef reads"),
+        (json.dumps({"format": BASE_FORMAT, "inputs": {"lora_rank": "8"}}).encode(), "names its base model"),
     ):
-        (directory / BASE_FILE).write_text(text)
+        manifest.write_bytes(data)
         with pytest.raises(ValueError, match=message):
             read_base_root(directory)
         with pytest.raises(ValueError, match=message):
-            base_root_of(DirectoryFiles(directory))
+            base_root_of(files)
+        # A retry reads the corrected file through the same directory view.
+        repaired = BaseRoot(LORA_INPUTS)
+        manifest.write_text(repaired.to_text())
+        assert read_base_root(directory) == base_root_of(files) == repaired
+    manifest.unlink()
+    assert read_base_root(directory) is base_root_of(files) is None
 
 
 @pytest.mark.property

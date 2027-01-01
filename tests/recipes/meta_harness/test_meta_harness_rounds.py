@@ -790,9 +790,9 @@ def test_an_attempt_after_a_stop_still_knows_the_model_of_the_scores_that_it_fin
     assert run.serving().files == SEED.files
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("recipe", ["meta_harness", "gepa"])
-def test_two_scores_come_from_one_model_as_far_as_both_name_it(recipe: str) -> None:
+def test_both_score_readers_compare_all_model_pairs_and_reject_the_first_incompatible_history(recipe: str) -> None:
     script = f"""
 import json, sys
 sys.path.insert(0, {str(RECIPE.parents[1] / recipe / "recipe" / "src")!r})
@@ -805,26 +805,31 @@ def said(found, *known):
     except SettingsError as exc:
         return str(exc)
 
+from itertools import product
+models = list(product((None,"v1","v2"),(None,"a","b")))
 print(json.dumps([
-    said(("v1", "b"), ("v1", "a")),
-    said((None, "a"), (None, "a")),
-    said(("v1", "b"), (None, "a")),
-    said((None, None), ("v1", "a")),
-    said((None, None), (None, None)),
-    said((None, "a"), None),
-    said((None, "a")),
-    said(("v2", "a"), ("v1", "a")),
-    said((None, "b"), (None, "a")),
-    # One of the earlier scores is enough, whatever the others say.
-    said(("v2", "a"), (None, None), None, ("v1", "a"), ("v2", "a")),
+    [found, earlier, said(found,*earlier)]
+    for found in models
+    for earlier in [(), *product([None,*models],repeat=2)]
 ]))
 """
     ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert ran.returncode == 0, ran.stderr
-    *compare, versions, names, among = json.loads(ran.stdout)
-    # An engine that starts again can serve the same weights under another name.
-    assert compare == [None] * 7
-    assert "changed from v1 to v2" in versions and "changed from a to b" in names and "changed from v1 to v2" in among
+    comparisons = json.loads(ran.stdout)
+    assert len(comparisons) == 9 * 101
+    for (artifact, name), history, message in comparisons:
+        for other in history:
+            if other is None:
+                continue
+            prior, alias = other
+            if artifact and prior and artifact != prior:
+                assert f"changed from {prior} to {artifact}" in message
+                break
+            if not artifact and not prior and name and alias and name != alias:
+                assert f"changed from {alias} to {name}" in message
+                break
+        else:
+            assert message is None
 
 
 @pytest.mark.integration

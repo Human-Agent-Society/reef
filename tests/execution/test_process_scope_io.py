@@ -68,12 +68,14 @@ def pid_gone(pid: int) -> bool:
     return not state or state.startswith("Z")
 
 
-@pytest.mark.unit
-@given(st.integers(min_value=1, max_value=255))
-@example(errno.ENOENT)
-@example(errno.ESRCH)
-@example(errno.EACCES)
-def test_only_disappearance_during_a_proc_stat_read_counts_as_exit(number: int) -> None:
+@pytest.mark.property
+@given(st.integers(1, 255), st.text(alphabet=" )Z(abc", max_size=15))
+@example(errno.ENOENT, "a ) Z")
+@example(errno.ESRCH, "(b)")
+@example(errno.EACCES, "Z")
+def test_exit_probe_distinguishes_disappearance_from_errors_and_zombie_like_process_names(
+    number: int, name: str
+) -> None:
     with (
         patch.object(sys, "platform", "linux"),
         patch.object(Path, "read_text", side_effect=OSError(number, "reading proc stat")),
@@ -85,71 +87,128 @@ def test_only_disappearance_during_a_proc_stat_read_counts_as_exit(number: int) 
                 pid_gone(os.getpid())
             assert failure.value.errno == number
 
-
-@pytest.mark.unit
-def test_empty_stdin_delivers_eof_and_early_exit_ignores_broken_pipe(tmp_path: Path) -> None:
-    empty_result = ProcessScope().run(
-        request(
-            tmp_path,
-            "import sys, time; time.sleep(0.1); print(repr(sys.stdin.buffer.read()))",
-            stdin_text="",
-        )
-    )
-    assert (empty_result.reason, empty_result.exit_code, empty_result.stdout) == ("exited", 0, "b''\n")
-
-    early_exit = ProcessScope().run(
-        request(tmp_path, "import sys; print('bye'); sys.exit(7)", stdin_text="x" * 262_144)
-    )
-    assert (early_exit.reason, early_exit.exit_code, early_exit.stdout) == ("exited", 7, "bye\n")
+    with patch.object(sys, "platform", "linux"), patch.object(Path, "read_text") as read:
+        read.return_value = f"1 ({name}) S 2"
+        assert not pid_gone(os.getpid())
+        read.return_value = f"1 ({name}) Z 2"
+        assert pid_gone(os.getpid())
 
 
-@pytest.mark.unit
-def test_exited_child_returns_promptly_when_detached_grandchild_holds_pipes(tmp_path: Path) -> None:
-    pid_file = tmp_path / "grandchild.pid"
+@pytest.mark.integration
+def test_scope_reaps_direct_children_on_exit_and_timeout_even_with_detached_pipe_holders(tmp_path: Path) -> None:
+    scope = ProcessScope()
+    pid_file = tmp_path / "detached.pid"
     source = (
-        "import pathlib, subprocess, sys; "
+        "import pathlib, subprocess, sys, time; "
         "proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True); "
         f"pathlib.Path({str(pid_file)!r}).write_text(str(proc.pid)); "
-        "print('done', flush=True); "
-        "print('note', file=sys.stderr, flush=True)"
+        "print('done', flush=True); print('note', file=sys.stderr, flush=True)"
     )
     started = time.monotonic()
     try:
-        result = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
+        result = scope.run(request(tmp_path, source))
+        elapsed = time.monotonic() - started
+        assert pid_file.exists()
+    finally:
+        kill_pid(pid_file)
+    assert scope.pids() == ()
+    assert elapsed < 2.0
+    assert (result.reason, result.exit_code, result.stdout, result.stderr) == ("exited", 0, "done\n", "note\n")
+
+    pid_file.unlink()
+    started = time.monotonic()
+    try:
+        stopped = scope.run(request(tmp_path, source + "; time.sleep(30)", timeout_seconds=0.5, grace_seconds=0.0))
         elapsed = time.monotonic() - started
     finally:
         kill_pid(pid_file)
-    assert elapsed < 2.0
-    assert (result.reason, result.exit_code, result.stdout, result.stderr) == ("exited", 0, "done\n", "note\n")
+    assert elapsed < 2.5 and stopped.reason == "timed_out"
+    assert scope.pids() == ()
+    assert scope.run(request(tmp_path, "print('next')")).stdout == "next\n"
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("redirect", [False, True], ids=["inherit-pipes", "devnull"])
 def test_exited_child_cleans_up_same_group_background_process(tmp_path: Path, redirect: bool) -> None:
-    pid_file = tmp_path / "bg.pid"
+    pids = [tmp_path / "first.pid", tmp_path / "second.pid"]
     source = f"""
 import pathlib, subprocess, sys
 stream = subprocess.DEVNULL if {redirect} else None
-proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=stream, stdout=stream, stderr=stream)
-pathlib.Path({str(pid_file)!r}).write_text(str(proc.pid))
+for path in {[str(path) for path in pids]!r}:
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], stdin=stream, stdout=stream, stderr=stream
+    )
+    pathlib.Path(path).write_text(str(proc.pid))
 print("done", flush=True)
+print("last error", file=sys.stderr, flush=True)
 """
+    scope = ProcessScope()
     started = time.monotonic()
     try:
-        result = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
+        result = scope.run(request(tmp_path, source))
         elapsed = time.monotonic() - started
-        bg_pid = int(pid_file.read_text().strip())
-        wait_until(lambda: pid_gone(bg_pid))
+        background = {int(path.read_text()) for path in pids}
+        assert len(background) == 2
+        wait_until(lambda: all(pid_gone(pid) for pid in background))
     finally:
-        kill_pid(pid_file)
+        for path in pids:
+            kill_pid(path)
     assert elapsed < 2.0
-    assert (result.reason, result.exit_code, result.stdout) == ("exited", 0, "done\n")
+    assert (result.reason, result.exit_code, result.stdout, result.stderr) == ("exited", 0, "done\n", "last error\n")
+    assert scope.pids() == ()
+    retry = scope.run(request(tmp_path, "print('next'); raise SystemExit(3)"))
+    assert (retry.exit_code, retry.stdout, retry.stderr) == (3, "next\n", "")
+    assert scope.pids() == ()
 
 
-@pytest.mark.unit
-def test_child_exiting_during_empty_selector_sleep_is_not_reported_as_timed_out(
+@pytest.mark.integration
+def test_watcher_serializes_exit_and_close_even_when_an_empty_selector_wakes_past_the_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    scope = ProcessScope()
+    real_open_exit_watcher = processes.open_exit_watcher
+    check_held_lock: list[bool] = []
+    close_held_lock: list[bool] = []
+
+    def lock_held_by_caller() -> bool:
+        held = False
+
+        def probe() -> None:
+            nonlocal held
+            acquired = scope.condition.acquire(blocking=False)
+            if acquired:
+                scope.condition.release()
+            else:
+                held = True
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join()
+        return held
+
+    class RecordingExitWatcher(ExitWatcher):
+        """ExitWatcher that checks whether ProcessScope.condition is held."""
+
+        def __init__(self, inner: ExitWatcher) -> None:
+            self.inner = inner
+
+        def check(self) -> tuple[bool, bool]:
+            if len(check_held_lock) == len(close_held_lock):
+                check_held_lock.append(lock_held_by_caller())
+            return self.inner.check()
+
+        def close(self) -> None:
+            close_held_lock.append(lock_held_by_caller())
+            self.inner.close()
+
+    monkeypatch.setattr(
+        processes, "open_exit_watcher", lambda proc: RecordingExitWatcher(real_open_exit_watcher(proc))
+    )
+    result = scope.run(request(tmp_path, "print('ok')"))
+    assert (result.reason, result.exit_code, result.stdout) == ("exited", 0, "ok\n")
+    assert check_held_lock == [True]
+    assert close_held_lock == [True]
+
     pid_file = tmp_path / "child.pid"
     release_file = tmp_path / "release"
     real_monotonic = time.monotonic
@@ -176,28 +235,11 @@ def test_child_exiting_during_empty_selector_sleep_is_not_reported_as_timed_out(
         f"release = pathlib.Path({str(release_file)!r}); "
         "\nwhile not release.exists(): time.sleep(0.01)\n"
     )
-    result = ProcessScope().run(request(tmp_path, source, timeout_seconds=5.0, grace_seconds=0.0))
+    result = scope.run(request(tmp_path, source, timeout_seconds=5.0, grace_seconds=0.0))
     assert slept
     assert (result.reason, result.exit_code, result.stdout, result.stderr) == ("exited", 0, "", "")
-
-
-@pytest.mark.unit
-def test_timed_out_child_does_not_hang_on_detached_grandchild(tmp_path: Path) -> None:
-    pid_file = tmp_path / "detached.pid"
-    source = (
-        "import pathlib, subprocess, sys, time; "
-        "proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True); "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(proc.pid)); "
-        "time.sleep(30)"
-    )
-    started = time.monotonic()
-    try:
-        result = ProcessScope().run(request(tmp_path, source, timeout_seconds=0.5, grace_seconds=0.0))
-        elapsed = time.monotonic() - started
-    finally:
-        kill_pid(pid_file)
-    assert elapsed < 2.5
-    assert result.reason == "timed_out"
+    assert check_held_lock == close_held_lock == [True, True]
+    assert scope.pids() == ()
 
 
 @pytest.mark.integration
@@ -228,20 +270,68 @@ class FakeExitWatcher(ExitWatcher):
         return None
 
 
-@pytest.mark.unit
-def test_open_exit_watcher_falls_back_when_darwin_lacks_kqueue(
+@pytest.mark.integration
+def test_darwin_fallback_suppresses_permission_errors_only_on_confirmed_unreaped_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.delattr(select, "kqueue", raising=False)
-    process = subprocess.Popen([sys.executable, "-c", "pass"], cwd=tmp_path)
+    real_killpg = os.killpg
+    killpg_calls: list[int] = []
+    denied_groups: list[int] = []
+
+    def deny_killpg(pgid: int, signum: int) -> None:
+        killpg_calls.append(signum)
+        denied_groups.append(pgid)
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", deny_killpg)
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=tmp_path)
     watcher = open_exit_watcher(process)
     try:
+        child = RunningProcess(process, request(tmp_path, "pass"))
+        child.exit_watcher = watcher
+        assert watcher.check() == (False, False)
+        with pytest.raises(PermissionError):
+            child.signal(signal.SIGKILL)
+        assert not child.kill_sent
+        assert child.signal_error is not None
+
+        child.signal_error = None
+        child.exit_watcher = FakeExitWatcher((True, True))
+        child.signal(signal.SIGTERM)
+        child.signal(signal.SIGKILL)
+        assert child.kill_sent
+        assert child.signal_error is None
+        process.kill()
         wait_until(lambda: watcher.check()[0], message="fallback watcher did not observe exit")
         assert watcher.check() == (True, False)
     finally:
+        process.kill()
         watcher.close()
         process.wait()
+    assert killpg_calls == [signal.SIGKILL, signal.SIGTERM, signal.SIGKILL]
+    killpg_calls.clear()
+    denied_groups.clear()
+    scope = ProcessScope()
+    source = "import time; time.sleep(30)"
+    started = time.monotonic()
+    try:
+        with pytest.raises(PermissionError):
+            scope.run(request(tmp_path, source, timeout_seconds=0.2, grace_seconds=0.0))
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0
+        assert killpg_calls == [signal.SIGKILL]
+        assert scope.pids() == ()
+        scope.request_stop()
+        with pytest.raises(PermissionError):
+            scope.wait_closed(0)
+    finally:
+        for pid in set(denied_groups):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                real_killpg(pid, signal.SIGKILL)
+            with contextlib.suppress(ChildProcessError, OSError):
+                os.waitpid(pid, 0)
 
 
 @pytest.mark.property
@@ -276,10 +366,12 @@ def test_successive_drains_account_for_queued_bytes_until_both_pipes_close(left,
     assert queued_pipe_bytes(*streams, None) == 0
 
 
-@pytest.mark.unit
-def test_post_exit_drain_preserves_queued_output_above_default_cap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(st.integers(1, 48), st.integers(1, 48), st.integers(8, 128))
+@example(10, 10, 16)
+def test_exit_snapshot_retains_both_queued_streams_up_to_the_shared_cap(left: int, right: int, budget: int) -> None:
+    tmp_path = Path.cwd()
     real_open_exit_watcher = processes.open_exit_watcher
 
     def wait_for_exit_then_watch(process: subprocess.Popen[bytes]) -> ExitWatcher:
@@ -287,76 +379,31 @@ def test_post_exit_drain_preserves_queued_output_above_default_cap(
         wait_until(lambda: pid_gone(process.pid), message="child did not exit before watcher opened")
         return real_open_exit_watcher(process)
 
-    monkeypatch.setattr(processes, "EXIT_DRAIN_MAX_BYTES", 8)
-    monkeypatch.setattr(processes, "EXIT_DRAIN_SNAPSHOT_MAX_BYTES", 128)
-    monkeypatch.setattr(processes, "open_exit_watcher", wait_for_exit_then_watch)
-    source = (
-        "import sys; "
-        "sys.stdout.buffer.write(b'o' * 10); sys.stdout.buffer.flush(); "
-        "sys.stderr.buffer.write(b'e' * 10); sys.stderr.buffer.flush()"
-    )
-    result = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
-    assert (result.reason, result.exit_code) == ("exited", 0)
-    assert result.stdout == "o" * 10
-    assert result.stderr == "e" * 10
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(processes, "EXIT_DRAIN_MAX_BYTES", 8)
+        monkeypatch.setattr(processes, "EXIT_DRAIN_SNAPSHOT_MAX_BYTES", 128)
+        monkeypatch.setattr(processes, "open_exit_watcher", wait_for_exit_then_watch)
+        source = (
+            "import sys; "
+            f"sys.stdout.buffer.write(b'o' * {left}); sys.stdout.buffer.flush(); "
+            f"sys.stderr.buffer.write(b'e' * {right}); sys.stderr.buffer.flush()"
+        )
+        result = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
+        assert (result.reason, result.exit_code) == ("exited", 0)
+        assert result.stdout == "o" * left
+        assert result.stderr == "e" * right
 
-    monkeypatch.setattr(processes, "EXIT_DRAIN_SNAPSHOT_MAX_BYTES", 16)
-    capped = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
-    assert (capped.reason, capped.exit_code) == ("exited", 0)
-    assert len(capped.stdout) + len(capped.stderr) == 16
+        monkeypatch.setattr(processes, "EXIT_DRAIN_SNAPSHOT_MAX_BYTES", budget)
+        capped = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
+        assert (capped.reason, capped.exit_code) == ("exited", 0)
+        assert len(capped.stdout) + len(capped.stderr) == min(left + right, budget)
+        assert result.stdout.startswith(capped.stdout) and result.stderr.startswith(capped.stderr)
 
 
-@pytest.mark.unit
-def test_exit_watcher_check_and_close_are_serialized_with_scope_condition(
+@pytest.mark.integration
+def test_continuous_writes_after_exit_respect_the_budget_and_leave_the_scope_reusable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    scope = ProcessScope()
-    real_open_exit_watcher = processes.open_exit_watcher
-    check_held_lock: list[bool] = []
-    close_held_lock: list[bool] = []
-
-    def lock_held_by_caller() -> bool:
-        held = False
-
-        def probe() -> None:
-            nonlocal held
-            acquired = scope.condition.acquire(blocking=False)
-            if acquired:
-                scope.condition.release()
-            else:
-                held = True
-
-        thread = threading.Thread(target=probe)
-        thread.start()
-        thread.join()
-        return held
-
-    class RecordingExitWatcher(ExitWatcher):
-        """ExitWatcher that checks whether ProcessScope.condition is held."""
-
-        def __init__(self, inner: ExitWatcher) -> None:
-            self.inner = inner
-
-        def check(self) -> tuple[bool, bool]:
-            if not check_held_lock:
-                check_held_lock.append(lock_held_by_caller())
-            return self.inner.check()
-
-        def close(self) -> None:
-            close_held_lock.append(lock_held_by_caller())
-            self.inner.close()
-
-    monkeypatch.setattr(
-        processes, "open_exit_watcher", lambda proc: RecordingExitWatcher(real_open_exit_watcher(proc))
-    )
-    result = scope.run(request(tmp_path, "print('ok')"))
-    assert (result.reason, result.exit_code, result.stdout) == ("exited", 0, "ok\n")
-    assert check_held_lock == [True]
-    assert close_held_lock == [True]
-
-
-@pytest.mark.unit
-def test_post_exit_drain_does_not_exceed_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real_drain_pipes = processes.drain_pipes
     drain_calls: list[tuple[int, int]] = []
 
@@ -410,84 +457,23 @@ def test_post_exit_drain_does_not_exceed_byte_budget(tmp_path: Path, monkeypatch
         "    time.sleep(0.005)\n"
     )
     try:
-        ProcessScope().run(request(tmp_path, parent_source, timeout_seconds=10.0))
+        scope = ProcessScope()
+        result = scope.run(request(tmp_path, parent_source, timeout_seconds=10.0))
     finally:
         kill_pid(pid_file)
     assert drain_calls
     assert all(count <= budget for budget, count in drain_calls)
     total_drained = sum(count for _, count in drain_calls)
     assert 0 < total_drained <= EXIT_DRAIN_MAX_BYTES
-
-
-@pytest.mark.unit
-def test_darwin_permission_error_is_suppressed_only_when_exit_is_confirmed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(sys, "platform", "darwin")
-
-    def deny_killpg(_pgid: int, _signum: int) -> None:
-        raise PermissionError(errno.EPERM, "Operation not permitted")
-
-    monkeypatch.setattr(os, "killpg", deny_killpg)
-    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=tmp_path)
-    try:
-        child = RunningProcess(process, request(tmp_path, "pass"))
-        child.exit_watcher = FakeExitWatcher((False, False))
-        with pytest.raises(PermissionError):
-            child.signal(signal.SIGKILL)
-        assert not child.kill_sent
-        assert child.signal_error is not None
-
-        child.signal_error = None
-        child.exit_watcher = FakeExitWatcher((True, True))
-        child.signal(signal.SIGTERM)
-        child.signal(signal.SIGKILL)
-        assert child.kill_sent
-        assert child.signal_error is None
-    finally:
-        process.kill()
-        process.wait()
-
-
-@pytest.mark.unit
-def test_process_scope_run_raises_promptly_on_darwin_eperm_for_live_child(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    real_killpg = os.killpg
-    killpg_calls: list[int] = []
-    pid_file = tmp_path / "live.pid"
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(processes, "open_exit_watcher", lambda _proc: FakeExitWatcher((False, False)))
-
-    def deny_killpg(pgid: int, signum: int) -> None:
-        killpg_calls.append(signum)
-        raise PermissionError(errno.EPERM, "Operation not permitted")
-
-    monkeypatch.setattr(os, "killpg", deny_killpg)
-    scope = ProcessScope()
-    source = f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)"
-    started = time.monotonic()
-    try:
-        with pytest.raises(PermissionError):
-            scope.run(request(tmp_path, source, timeout_seconds=0.2, grace_seconds=0.0))
-        elapsed = time.monotonic() - started
-        assert elapsed < 2.0
-        assert killpg_calls == [signal.SIGKILL]
-        assert scope.pids() == ()
-        scope.request_stop()
-        with pytest.raises(PermissionError):
-            scope.wait_closed(0)
-    finally:
-        if pid_file.exists():
-            with contextlib.suppress(ValueError, ProcessLookupError, PermissionError):
-                real_killpg(int(pid_file.read_text().strip()), signal.SIGKILL)
-        if pid_file.exists():
-            with contextlib.suppress(ValueError, ChildProcessError, OSError):
-                os.waitpid(int(pid_file.read_text().strip()), 0)
+    assert result.reason == "exited" and result.exit_code == 0
+    assert len(result.stdout) + len(result.stderr) >= total_drained
+    assert not set(result.stdout) - {"o"} and not set(result.stderr) - {"e"}
+    assert scope.pids() == ()
+    assert scope.run(request(tmp_path, "print('next')")).stdout == "next\n"
 
 
 # Fixes: 5d4c9d623
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=5, deadline=None)
 @given(
     st.text(alphabet="aβ🙂\r\n\x00", min_size=1, max_size=9),
@@ -496,8 +482,24 @@ def test_process_scope_run_raises_promptly_on_darwin_eperm_for_live_child(
 )
 @example("a🙂\r\nb", 4095, True)
 @example("β\r", 257, False)
-def test_duplex_pipes_preserve_the_complete_input_while_draining_both_outputs(pattern, chunk_size, capture):
+def test_duplex_pipes_preserve_the_complete_input_after_eof_and_broken_pipe(
+    pattern: str, chunk_size: int, capture: bool
+) -> None:
     """The child fills stderr before reading stdin and returns its input in independently sized blocks."""
+    scope = ProcessScope()
+    tmp_path = Path.cwd()
+    empty_result = scope.run(
+        request(
+            tmp_path,
+            "import sys, time; time.sleep(0.1); print(repr(sys.stdin.buffer.read()))",
+            stdin_text="",
+        )
+    )
+    assert (empty_result.reason, empty_result.exit_code, empty_result.stdout) == ("exited", 0, "b''\n")
+
+    early_exit = scope.run(request(tmp_path, "import sys; print('bye'); sys.exit(7)", stdin_text="x" * 262_144))
+    assert (early_exit.reason, early_exit.exit_code, early_exit.stdout) == ("exited", 7, "bye\n")
+
     payload = pattern * (150_000 // len(pattern) + 1)
     source = (
         "import sys\n"
@@ -510,26 +512,27 @@ def test_duplex_pipes_preserve_the_complete_input_while_draining_both_outputs(pa
         "    count += len(chunk)\n"
         "print(count, file=sys.stderr)\n"
     )
-    result = ProcessScope().run(
-        request(Path.cwd(), source, stdin_text=payload, capture_stdout=capture, timeout_seconds=30)
-    )
+    result = scope.run(request(Path.cwd(), source, stdin_text=payload, capture_stdout=capture, timeout_seconds=30))
     assert (result.reason, result.exit_code) == ("exited", 0)
     assert result.stdout == (payload.replace("\r\n", "\n").replace("\r", "\n") if capture else "")
     assert result.stderr == "line\n" * 30000 + f"\ufffd\n{len(payload.encode())}\n"
+    assert scope.pids() == ()
 
 
 # Fixes: 5d4c9d623
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.integers(1, 512), st.integers(1, 512), st.integers(1, 1024))
 @example(8, 8, 10)
-def test_post_exit_budget_is_shared_across_pipes_and_deferred_bytes_remain_readable(left, right, budget):
+def test_live_pipes_preserve_deferred_bytes_before_new_writes_under_a_shared_budget(left, right, budget):
     with contextlib.ExitStack() as stack:
         selector = stack.enter_context(selectors.DefaultSelector())
         streams = []
+        writers = []
         for channel, payload in (("stdout", b"x" * left), ("stderr", b"y" * right)):
             read_fd, write_fd = os.pipe()
             stream = stack.enter_context(os.fdopen(read_fd, "rb", buffering=0))
             stack.callback(os.close, write_fd)
+            writers.append(write_fd)
             os.set_blocking(read_fd, False)
             selector.register(stream, selectors.EVENT_READ, channel)
             assert os.write(write_fd, payload) == len(payload)
@@ -539,5 +542,15 @@ def test_post_exit_budget_is_shared_across_pipes_and_deferred_bytes_remain_reada
         _, _, count = drain_pipes(selector, *streams, out, err, timeout=0.05, byte_budget=budget)
         assert count == min(left + right, budget)
         assert sum(map(len, out + err)) == count
-        for stream, chunks, original in zip(streams, (out, err), (b"x" * left, b"y" * right), strict=True):
+        assert queued_pipe_bytes(*streams) == left + right - count
+        assert os.write(writers[0], b"end") == 3
+        assert os.write(writers[1], b"tail") == 4
+        remaining = left + right - count + 7
+        assert queued_pipe_bytes(*streams) == remaining
+        _, _, second = drain_pipes(selector, *streams, out, err, timeout=0, byte_budget=budget)
+        assert second == min(remaining, budget)
+        assert queued_pipe_bytes(*streams) == remaining - second
+        for stream, chunks, original in zip(
+            streams, (out, err), (b"x" * left + b"end", b"y" * right + b"tail"), strict=True
+        ):
             assert b"".join(chunks) + (stream.read() or b"") == original

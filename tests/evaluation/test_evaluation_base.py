@@ -148,11 +148,11 @@ def one_task(*values: float | None) -> RolloutScores:
 
 @pytest.mark.property
 def test_mean_comparisons_use_only_complete_pairs_but_each_side_keeps_its_own_mean() -> None:
-    policy = ComparePolicy(cast(HarnessCandidateEvaluator, None), statistic="mean")
     # Vary each score independently. Failed runs can change the sign of a comparison if paired incorrectly.
     for values in product((None, 0.0, 1.0), repeat=6):
         candidate, current = values[:3], values[3:]
-        versions = VersionScores(one_task(*candidate), one_task(*current))
+        proposed, baseline = one_task(*candidate), one_task(*current)
+        versions = VersionScores(proposed, baseline)
         pairs = [(a, b) for a, b in zip(candidate, current, strict=True) if a is not None and b is not None]
         count = len(pairs)
         left = sum(a for a, _ in pairs)
@@ -160,10 +160,23 @@ def test_mean_comparisons_use_only_complete_pairs_but_each_side_keeps_its_own_me
         assert versions.paired_means() == PairedMeans(
             left / count if count else None, right / count if count else None, paired=count, dropped=3 - count
         ), values
-        assert BetterMean().accepts(versions) == policy.accepts(versions) == (left > right), values
         for side, mean in ((candidate, versions.mean_score), (current, versions.current_mean_score)):
             scored = [score for score in side if score is not None]
             assert mean == (sum(scored) / len(scored) if scored else None), side
+
+        evaluator = ScoresOnRequest(proposed, baseline)
+        harness = cast(HarnessCandidateEvaluator, evaluator)
+        unrestricted = ComparePolicy(harness, statistic="mean")
+        assert BetterMean().accepts(versions) == unrestricted.accepts(versions) == (left > right), values
+        # The harness also checks the share of complete pairs. Exactly two of three is sufficient.
+        policy = ComparePolicy(harness, statistic="mean", min_scored_share=2 / 3)
+        decision = policy.evaluate_and_decide(UpdateCandidate("candidate-1"))
+        assert evaluator.asked == [EVALUATION_SIDES]
+        assert decision.selected == (count >= 2 and left > right), values
+        assert (decision.metrics["paired"], decision.metrics["dropped"]) == (count, 3 - count)
+        if count >= 2:
+            assert decision.metrics["candidate_mean"] == left / count
+            assert decision.metrics["current_mean"] == right / count
 
 
 @pytest.mark.property

@@ -163,13 +163,23 @@ def test_attempt_reward_checks_every_segment() -> None:
 
 
 @pytest.mark.integration
-def test_small_groups_count_attempts_even_when_their_segments_could_fill_a_group() -> None:
-    pair = (*segmented_attempt("a", 1.0, 3, group="pair"), *segmented_attempt("b", 0.0, 1, group="pair"))
-    solo = segmented_attempt("c", 1.0, 3, group="solo")
+@given(a=st.integers(2, 8), b=st.integers(1, 8), c=st.integers(3, 8), d=st.integers(1, 8))
+@example(a=3, b=1, c=3, d=1)
+def test_small_groups_count_attempts_even_when_their_segments_could_fill_a_group(a, b, c, d) -> None:
+    pair = (*segmented_attempt("a", 1.0, a, group="pair"), *segmented_attempt("b", 0.0, b, group="pair"))
+    solo = segmented_attempt("c", 1.0, c, group="solo")
     for samples, sizes in ((pair, "[2]"), (solo, "[1]"), (pair + solo, "[2, 1]")):
         with pytest.raises(ValueError, match="no comparison set of the job has 3 rollouts") as refused:
             comparison_set_advantages(JobData("small", samples))
         assert f"the sets have {sizes}" in str(refused.value)
+
+    # One new attempt enables only its own group. Segment counts cannot bias its normalization.
+    third = segmented_attempt("d", 0.5, d, group="pair")
+    actual, metrics = comparison_set_advantages(JobData("ready", pair + third + solo))
+    (first, second, last), beta = adaptive_entropic_advantages([1.0, 0.0, 0.5])
+    assert actual == pytest.approx((first,) * a + (second,) * b + (last,) * d + (0.0,) * c)
+    assert metrics["adaptive_betas"] == pytest.approx((beta, 0.0))
+    assert metrics["small_groups"] == 1
 
 
 @pytest.mark.integration

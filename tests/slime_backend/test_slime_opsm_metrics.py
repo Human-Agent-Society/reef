@@ -7,13 +7,13 @@ from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
-pytestmark = pytest.mark.unit
 
-
-@pytest.fixture
+@pytest.fixture(scope="module")
 def slime_opsm_loss(patched_slime):
     from slime.utils.ppo_utils import compute_opsm_mask, compute_policy_loss, get_pg_loss_type
 
@@ -72,12 +72,7 @@ def slime_opsm_loss(patched_slime):
     return namespace
 
 
-@pytest.mark.parametrize(("per_token", "expected"), [(False, 0.5), (True, 0.25)])
-@pytest.mark.parametrize("masked_context", [0, 128])
-@pytest.mark.parametrize("cp_size", [1, 2])
-def test_opsm_clip_fraction_counts_only_active_rejected_tokens(
-    slime_opsm_loss, per_token, expected, masked_context, cp_size
-):
+def measure_opsm(slime_opsm_loss, per_token, cp_size, lost, kept, masked_context, start):
     args = Namespace(
         loss_type="policy_loss",
         advantage_estimator="grpo",
@@ -95,8 +90,9 @@ def test_opsm_clip_fraction_counts_only_active_rejected_tokens(
         allgather_cp=False,
         recompute_loss_function=False,
     )
-    response_lengths = [1 + masked_context, 3 + masked_context]
-    masks = [torch.tensor([1] * active + [0] * masked_context) for active in (1, 3)]
+    response_lengths = [lost + masked_context, kept + masked_context]
+    masks = [torch.tensor([1] * active + [0] * masked_context) for active in (lost, kept)]
+    masks = [mask.roll(start) for mask in masks]
     batch = {
         "advantages": [
             torch.full((length,), advantage) for length, advantage in zip(response_lengths, (-1.0, 1.0), strict=True)
@@ -139,6 +135,23 @@ def test_opsm_clip_fraction_counts_only_active_rejected_tokens(
     )
     rejected, retained = gradients
     assert torch.count_nonzero(rejected) == 0
-    assert torch.count_nonzero(retained[:3]) == 6
-    assert torch.count_nonzero(retained[3:]) == 0
-    assert report["opsm_clipfrac"] == pytest.approx(expected)
+    assert torch.count_nonzero(retained[masks[1].bool()]) == 2 * kept
+    assert torch.count_nonzero(retained[~masks[1].bool()]) == 0
+    assert report["opsm_clipfrac"] == pytest.approx(lost / (lost + kept) if per_token else 0.5)
+    return report["opsm_clipfrac"], retained[masks[1].bool()] / cp_size
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(1, 8), st.integers(1, 8), st.integers(0, 128), st.integers(0, 128))
+@example(1, 3, 0, 0)
+@example(1, 3, 128, 0)
+def test_opsm_clip_fraction_and_gradients_ignore_padding_and_context_partition(
+    slime_opsm_loss, lost, kept, padding, start
+):
+    for per_token in (False, True):
+        reference, gradient = measure_opsm(slime_opsm_loss, per_token, 1, lost, kept, 0, 0)
+        for ranks in (1, 2):
+            measured, actual = measure_opsm(slime_opsm_loss, per_token, ranks, lost, kept, padding, start)
+            assert measured == pytest.approx(reference)
+            torch.testing.assert_close(actual, gradient)

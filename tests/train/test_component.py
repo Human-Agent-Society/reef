@@ -68,18 +68,36 @@ def test_a_training_job_checks_its_values_at_construction(changes, error, messag
 
 
 @pytest.mark.property
-def test_job_status_requires_an_error_exactly_for_failures_and_strictly_increasing_steps():
-    for state in ("running", "finished", "failed"):
-        error = "boom" if state == "failed" else None
-        with pytest.raises(ValueError, match="error must be set exactly when the job failed"):
-            JobStatus("job", state, error=None if error else "boom")
-        for steps in product(range(4), repeat=3):
-            checkpoints = tuple(SavedCheckpoint(step, f"/{step}", f"/{step}/weights") for step in steps)
+def test_job_status_requires_an_error_exactly_for_failures_and_strictly_increasing_steps(tmp_path):
+    for steps in product(range(4), repeat=3):
+        # A replacement worker sees the original save order after relocating both paths.
+        entries = [
+            {
+                "step": step,
+                "path": f"/old/{step}",
+                "artifact_path": f"/old/{step}/weights",
+                "metrics": {"loss": 1 / (step + 1)},
+                "directory": "/old",
+            }
+            for step in steps
+        ]
+        (tmp_path / CHECKPOINTS_FILE).write_text(json.dumps({"checkpoints": entries}))
+        restored = saved_checkpoints(tmp_path)
+        expected = tuple(
+            SavedCheckpoint(step, f"{tmp_path}/{step}", f"{tmp_path}/{step}/weights", {"loss": 1 / (step + 1)})
+            for step in steps
+        )
+        assert restored == expected
+        for state in ("running", "finished", "failed"):
+            error = "boom" if state == "failed" else None
             if steps[0] < steps[1] < steps[2]:
-                assert JobStatus("job", state, checkpoints, error=error).checkpoints == checkpoints
+                status = JobStatus("job", state, restored, error=error)
+                assert status.checkpoints == expected
+                with pytest.raises(ValueError, match="error must be set exactly when the job failed"):
+                    replace(status, error=None if error else "boom")
             else:
                 with pytest.raises(ValueError, match="increasing step order"):
-                    JobStatus("job", state, checkpoints, error=error)
+                    JobStatus("job", state, restored, error=error)
 
 
 @pytest.mark.property
@@ -215,7 +233,14 @@ def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(t
     projection = component_for(ArtifactFormat("adapter", max_rank, ("q_proj", "v_proj")))
     with pytest.raises(ValueError, match="holds a PEFT adapter in adapter/"):
         projection.facts.check_artifact(DirectoryFiles(adapter))
+    with pytest.raises(ValueError, match="holds a PEFT adapter in adapter/"):
+        projection.facts.check_artifact(DirectoryFiles(full))
     (adapter / ADAPTER_DIR / "adapter_model.safetensors").write_bytes(b"a")
+    (adapter / "config.json").write_text("{}")
+    with pytest.raises(ValueError, match="weight files at its root"):
+        full_weights.facts.check_artifact(DirectoryFiles(adapter))
+    with pytest.raises(ValueError, match="no readable JSON object"):
+        projection.facts.check_artifact(DirectoryFiles(adapter))
     any_module = component_for(ArtifactFormat("adapter", max_rank, ("all",)))
     for rank, modules in product(
         (True, 0, 1, 4, 8, 16, 17), (["q_proj"], ["v_proj", "q_proj"], ["q_proj", "o_proj"], ".*proj")
@@ -236,6 +261,17 @@ def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(t
                 projection.facts.check_artifact(files)
     with pytest.raises(ValueError, match="takes no imported snapshots"):
         StubTrainingComponent(artifact_format=None).facts.check_artifact(DirectoryFiles(full))
+    # Recover at the exact rank limit, then remove one required file from each layout.
+    (adapter / ADAPTER_DIR / "adapter_config.json").write_text(
+        json.dumps({"r": max_rank, "target_modules": ["q_proj"]})
+    )
+    projection.facts.check_artifact(DirectoryFiles(adapter))
+    (adapter / ADAPTER_DIR / "adapter_model.safetensors").unlink()
+    with pytest.raises(ValueError, match="holds a PEFT adapter in adapter/"):
+        projection.facts.check_artifact(DirectoryFiles(adapter))
+    (full / "config.json").unlink()
+    with pytest.raises(ValueError, match=r"config\.json and weight files"):
+        full_weights.facts.check_artifact(DirectoryFiles(full))
 
 
 @pytest.mark.integration

@@ -11,13 +11,18 @@ import asyncio
 import json
 import math
 import time
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
-from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ClientResponse, ServerTimeoutError, web
+from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponse, ServerTimeoutError, web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import REQUEST_HANDLING_KEY, create_app
@@ -37,7 +42,6 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.routing.adapter import RoutingDecision
 from reef.routing.preview import PreviewSettings
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.scenario.records import AppendResult
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from tests.routing.routing_fakes import (
     ROUTER_HASH,
@@ -54,7 +58,7 @@ from tests.support.delegating_handlers import lazy_stream
 from tests.support.runtime_stubs import DeclaredFacts
 
 
-def provider_server(*routes: tuple[str, str, web.Handler]) -> TestServer:
+def provider_server(*routes: tuple[str, str, Callable[[web.Request], Awaitable[web.StreamResponse]]]) -> TestServer:
     """A local provider that lists the routed models and answers the given routes."""
     app = web.Application()
     app.router.add_get("/v1/models", provider_models)
@@ -63,123 +67,169 @@ def provider_server(*routes: tuple[str, str, web.Handler]) -> TestServer:
     return TestServer(app)
 
 
-@pytest.mark.unit
-def test_routed_abort_retry_records_each_attempt_without_selecting_again(tmp_path: Path) -> None:
-    async def run() -> None:
-        received = []
-        artifact_ids = []
+CHAT = "/v1/chat/completions"
+PAYLOAD = {"model": "auto", "messages": [{"role": "user", "content": "x"}]}
+ANSWER = {"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]}
+RECEIPT = "x-reef-agent-record-id"
+DONE = b"data: [DONE]\n\n"
 
-        async def upstream(request: web.Request) -> web.Response:
-            received.append(await request.json())
-            artifact_ids.append(request.headers.get("x-reef-artifact-id"))
-            if len(received) == 1:
+
+@asynccontextmanager
+async def routed(root, upstream, *, retry=None, short_timeout=False):
+    """Exercise the HTTP app with a real preview client, HTTP provider and SQLite records."""
+    async with provider_server(("POST", CHAT, upstream)) as provider:
+        url = str(provider.make_url("")).rstrip("/")
+        adapter = routing_adapter(root, url)
+        if short_timeout:
+            # Shorten only the provider call, leaving startup checks enough time on a busy runner.
+            adapter = replace(adapter, handlers={"student": HttpInferenceHandler(url, timeout_s=2.0)})
+        with routing_dispatcher(root) as dispatcher:
+            async with running_router(adapter.snapshot) as router:
+                app = create_app(
+                    dispatcher,
+                    tokens=SERVICE_TOKEN,
+                    routing=adapter,
+                    preview=router.settings,
+                    inference_retry_policy=retry,
+                )
+                async with TestClient(TestServer(app)) as client:
+                    yield client, dispatcher, router
+
+
+def coding(dispatcher):
+    scenario = dispatcher.lifecycle.registry.get_loaded("coding")
+    assert scenario is not None
+    return scenario
+
+
+def stream_receipt(body):
+    [receipt] = [
+        json.loads(line.removeprefix(b"data: "))["reef"]["agent_record_id"]
+        for line in body.splitlines()
+        if line.startswith(b"data: {") and b'"reef"' in line
+    ]
+    return receipt
+
+
+@pytest.mark.property
+@settings(max_examples=4, deadline=None)
+@given(aborts=st.integers(0, 5))
+@example(aborts=1)
+@example(aborts=3)
+def test_each_abort_extends_the_same_attempt_chain_and_only_the_final_receipt_escapes(aborts):
+    async def run(root):
+        received = []
+
+        async def upstream(request):
+            received.append((await request.json(), request.headers.get("x-reef-artifact-id")))
+            if len(received) <= aborts:
                 return web.json_response({"choices": [{"finish_reason": "abort"}], "training": {"response_ids": [10]}})
-            return web.json_response({"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]})
+            return web.json_response(ANSWER)
 
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
-            dispatcher = routing_dispatcher(tmp_path)
-            retry = InferenceRetryPolicy(initial_s=0.001, max_s=0.002, timeout_s=2)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(
-                        dispatcher,
-                        tokens=SERVICE_TOKEN,
-                        routing=adapter,
-                        preview=router.settings,
-                        inference_retry_policy=retry,
-                    )
-                    async with TestClient(TestServer(app)) as client:
-                        payload = {
-                            "model": "auto",
-                            "messages": [{"role": "user", "content": "hi"}],
-                            "artifact_id": "caller-supplied",
-                        }
-                        response = await client.post("/v1/chat/completions", headers=routing_headers(), json=payload)
-                        assert response.status == 200, await response.text()
-                        provider_payload = {**payload, "model": "student-v1"}
-                        assert received == [provider_payload, provider_payload]
-                        assert len(router.selections) == 1
-                        aborted, succeeded = dispatcher.lifecycle.registry.get_or_create("coding").records.replay(
-                            "coding"
-                        )
-                        assert artifact_ids == [None, None]
-                        assert aborted.artifact_id is None and succeeded.artifact_id is None
-                        assert "artifact_id" not in aborted.payload and "artifact_id" not in succeeded.payload
-                        first = aborted.payload["metadata"]["routing"]
-                        second = succeeded.payload["metadata"]["routing"]
-                        assert first["execution_outcome"] == "aborted"
-                        assert first["delivery_outcome"] == "not_started"
-                        assert "training" not in aborted.payload["response"]
-                        assert first["request_id"] == second["request_id"]
-                        assert second["attempt_index"] == first["attempt_index"] + 1
-                        assert first["target_id"] == second["target_id"] == "student"
-                        assert first["router_config_hash"] == second["router_config_hash"] == ROUTER_HASH
-                        assert second["prior_attempt_ids"] == [aborted.agent_record_id]
-                        assert response.headers["x-reef-agent-record-id"] == succeeded.agent_record_id
-            finally:
-                dispatcher.close()
+        retry = InferenceRetryPolicy(initial_s=0.001, max_s=0.002, timeout_s=2)
+        async with routed(root, upstream, retry=retry) as (client, dispatcher, router):
+            payload = {**PAYLOAD, "artifact_id": "caller-supplied"}
+            response = await client.post(CHAT, headers=routing_headers(), json=payload)
+            assert response.status == 200 and await response.json() == ANSWER
+            assert received == [({**payload, "model": "student-v1"}, None)] * (aborts + 1)
+            assert len(router.selections) == 1
+            scenario = coding(dispatcher)
+            records = scenario.records.replay("coding")
+            assert len(records) == aborts + 1
+            ids = []
+            request_ids = set()
+            for index, record in enumerate(records):
+                assert record.artifact_id is None and "artifact_id" not in record.payload
+                assert "training" not in record.payload["response"]
+                route = record.payload["metadata"]["routing"]
+                request_ids.add(route["request_id"])
+                assert route["target_id"] == "student" and route["router_config_hash"] == ROUTER_HASH
+                assert route["prior_attempt_ids"] == ids and route["attempt_index"] == index + 1
+                assert route["execution_outcome"] == ("aborted" if index < aborts else "completed")
+                assert route["delivery_outcome"] == ("not_started" if index < aborts else "unconfirmed")
+                assert route["client_visible"] is (index == aborts)
+                ids.append(record.agent_record_id)
+            assert len(set(ids)) == len(ids) and len(request_ids) == 1
+            assert response.headers[RECEIPT] == ids[-1]
+            assert scenario.operations.snapshot()["serve/request/active"] == 0
 
-    asyncio.run(run())
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(Path(directory)))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("stream", [False, True])
-def test_a_client_token_creates_no_routed_scenario(tmp_path: Path, stream: bool) -> None:
-    async def run() -> None:
+@pytest.mark.integration
+def test_a_routed_service_must_be_inference_only_and_its_client_cannot_create_the_first_scenario(tmp_path):
+    dispatcher = assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=LiveObjects(training=DeclaredFacts(name="weights")),
+        local_artifact_dir=tmp_path / "local",
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+    ).start()
+    try:
+        adapter = routing_adapter(tmp_path, "http://127.0.0.1:1")
+        with pytest.raises(ValueError, match="trains nothing"):
+            create_app(
+                dispatcher,
+                tokens=SERVICE_TOKEN,
+                routing=adapter,
+                preview=PreviewSettings("http://127.0.0.1:9", SELECTION_TOKEN),
+            )
+        assert dispatcher.scenarios.list() == ()
+    finally:
+        dispatcher.close()
+
+    async def run():
         received = []
 
-        async def upstream(request: web.Request) -> web.Response:
+        async def upstream(request):
             received.append(await request.json())
-            return web.json_response({"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]})
+            return web.json_response(ANSWER)
 
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
-            dispatcher = routing_dispatcher(tmp_path)
-            token = client_token_for(SERVICE_TOKEN, ClientCredential("coding", int(time.time()) + 600))
-            client_headers = {"Authorization": f"Bearer {token}", "x-reef-scenario": "coding"}
-            payload = {"model": "auto", "messages": [{"role": "user", "content": "hi"}]}
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        call = {**payload, "stream": stream}
-                        response = await client.post("/v1/chat/completions", headers=client_headers, json=call)
-                        assert response.status == 404, await response.text()
-                        assert received == [] and dispatcher.scenarios.list() == ()
-                        # The service token creates the scenario, and then the client token calls it.
-                        for headers in (routing_headers(), client_headers):
-                            response = await client.post("/v1/chat/completions", headers=headers, json=payload)
-                            assert response.status == 200, await response.text()
-            finally:
-                dispatcher.close()
+        token = client_token_for(SERVICE_TOKEN, ClientCredential("coding", int(time.time()) + 600))
+        restricted = {"Authorization": f"Bearer {token}", "x-reef-scenario": "coding"}
+        async with routed(tmp_path, upstream) as (client, service, router):
+            for stream in (False, True):
+                response = await client.post(CHAT, headers=restricted, json={**PAYLOAD, "stream": stream})
+                assert response.status == 404 and RECEIPT not in response.headers
+                assert received == [] and service.scenarios.list() == ()
+            before = len(router.selections)
+            receipts = []
+            for headers in (routing_headers(), restricted):
+                response = await client.post(CHAT, headers=headers, json=PAYLOAD)
+                assert response.status == 200 and await response.json() == ANSWER
+                receipts.append(response.headers[RECEIPT])
+            assert len(router.selections) == before + 2
+            assert received == [{**PAYLOAD, "model": "student-v1"}] * 2
+            assert len(set(receipts)) == 2
+            assert [r.agent_record_id for r in coding(service).records.replay("coding")] == receipts
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("failure", "status"),
-    [
-        ("status", 502),
-        ("timeout", 503),
-        ("non_sse", 502),
-        ("malformed_json", 502),
-        ("non_object", 502),
-        ("provider_client_error", 400),
-    ],
-)
-def test_routed_upstream_failure_is_diagnostic_and_has_no_success_receipt(
-    tmp_path: Path, failure: str, status: int
-) -> None:
-    async def run() -> None:
-        finish = asyncio.Event()
-        received_paths = []
+HTTP_FAILURES = {
+    "status": 502,
+    "timeout": 503,
+    "non_sse": 502,
+    "malformed_json": 502,
+    "non_object": 502,
+    "provider_client_error": 400,
+}
 
-        async def upstream(request: web.Request) -> web.Response:
-            received_paths.append(request.path)
+
+@pytest.mark.integration
+def test_provider_failures_remain_diagnostic_after_a_fresh_request_succeeds(tmp_path):
+    async def run():
+        release = asyncio.Event()
+        received = []
+        failure = None
+
+        async def upstream(request):
+            received.append(request.path)
+            if failure is None:
+                return web.json_response(ANSWER)
             if failure == "timeout":
-                await finish.wait()
+                await release.wait()
             if failure == "non_sse":
                 return web.json_response({"choices": [{"message": {"content": "not a stream"}}]})
             if failure == "malformed_json":
@@ -190,151 +240,91 @@ def test_routed_upstream_failure_is_diagnostic_and_has_no_success_receipt(
                 return web.json_response({"error": "max_tokens too large"}, status=400)
             return web.json_response({"error": "temporarily unavailable"}, status=503)
 
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            provider_url = str(provider.make_url("")).rstrip("/")
-            adapter = routing_adapter(tmp_path, provider_url)
-            if failure == "timeout":
-                # Only the call to the provider ends early, and not the readiness check of a slow runner.
-                handlers = {"student": HttpInferenceHandler(provider_url, timeout_s=2.0)}
-                adapter = replace(adapter, handlers=handlers)
-            dispatcher = routing_dispatcher(tmp_path)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        response = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={
-                                "model": "auto",
-                                "messages": [{"role": "user", "content": "x"}],
-                                "stream": failure == "non_sse",
-                            },
-                        )
-                        assert response.status == status
-                        # The provider received the request; a connect-phase timeout must not satisfy the case.
-                        assert received_paths == ["/v1/chat/completions"]
-                        assert "x-reef-agent-record-id" not in response.headers
-                        assert len(router.selections) == 1
-                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
-                        [record] = scenario.records.replay("coding")
-                        assert "training" not in record.payload
-                        if failure != "timeout":
-                            # A provider's error status and an unusable successful reply fail the same way.
-                            assert record.payload["response"] == {"error_type": "UpstreamStatusError"}
-                        routing = record.payload["metadata"]["routing"]
-                        assert routing["execution_outcome"] == ("timeout" if failure == "timeout" else "error")
-                        assert routing["delivery_outcome"] == "not_started"
-                        assert routing["target_id"] == "student"
-                        assert scenario.operations.snapshot()["serve/request/active"] == 0
-            finally:
-                finish.set()
-                dispatcher.close()
+        async with routed(tmp_path, upstream, short_timeout=True) as (client, dispatcher, router):
+            history = []
+            ids = set()
+            for failure, status in HTTP_FAILURES.items():
+                try:
+                    response = await client.post(
+                        CHAT, headers=routing_headers(), json={**PAYLOAD, "stream": failure == "non_sse"}
+                    )
+                    assert response.status == status and RECEIPT not in response.headers
+                    assert b'"reef"' not in await response.read()
+                finally:
+                    if failure == "timeout":
+                        release.set()
+                scenario = coding(dispatcher)
+                *previous, record = scenario.records.replay("coding")
+                assert previous == history
+                history.append(record)
+                assert received == [CHAT] * len(history) and len(router.selections) == len(history)
+                assert "training" not in record.payload
+                if failure != "timeout":
+                    assert record.payload["response"] == {"error_type": "UpstreamStatusError"}
+                route = record.payload["metadata"]["routing"]
+                assert route["execution_outcome"] == ("timeout" if failure == "timeout" else "error")
+                assert route["delivery_outcome"] == "not_started" and route["target_id"] == "student"
+                assert route["attempt_index"] == 1 and not route["prior_attempt_ids"]
+                ids.add(route["request_id"])
+                assert scenario.operations.snapshot()["serve/request/active"] == 0
+            failure = None
+            response = await client.post(CHAT, headers=routing_headers(), json=PAYLOAD)
+            assert response.status == 200
+            *previous, stored = coding(dispatcher).records.replay("coding")
+            assert previous == history and len(ids) == len(history)
+            assert response.headers[RECEIPT] == stored.agent_record_id
+            assert stored.payload["metadata"]["routing"]["request_id"] not in ids
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize(
-    ("error_type", "status", "outcome"),
-    # ServerTimeoutError is both a TimeoutError and a ClientError; the timeout wins.
-    [(ServerTimeoutError, 503, "timeout"), (ClientConnectionError, 502, "error")],
-)
-def test_routed_transport_failure_before_any_output_keeps_one_diagnostic_attempt(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    streaming: bool,
-    error_type: type[ClientError],
-    status: int,
-    outcome: str,
-) -> None:
-    calls: list[dict[str, object]] = []
+@pytest.mark.property
+@settings(max_examples=4, deadline=None)
+@given(history=st.lists(st.tuples(st.booleans(), st.booleans()), min_size=1, max_size=5))
+@example(history=[(False, True), (True, True), (True, False), (False, False)])
+def test_transport_faults_cannot_replay_a_provider_attempt_or_leak_into_the_next_request(history):
+    async def run(root):
+        calls = []
 
-    async def fail(handler: HttpInferenceHandler, path: str, payload: dict[str, object]) -> None:
-        calls.append(payload)
-        raise error_type("provider transport failed")
+        async def upstream(request):
+            calls.append(await request.json())
+            return web.json_response(ANSWER)
 
-    monkeypatch.setattr(HttpInferenceHandler, "post_stream" if streaming else "post_json", fail)
+        async with routed(root, upstream) as (client, dispatcher, router):
+            for index, (streaming, timeout) in enumerate(history, 1):
+                # ServerTimeoutError is both a timeout and an aiohttp ClientError.
+                error_type = ServerTimeoutError if timeout else ClientConnectionError
 
-    async def run() -> None:
-        async with provider_server() as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
-            dispatcher = routing_dispatcher(tmp_path)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        body = {"model": "auto", "messages": [{"role": "user", "content": "x"}], "stream": streaming}
-                        response = await client.post("/v1/chat/completions", headers=routing_headers(), json=body)
-                        assert response.status == status
-                        assert "x-reef-agent-record-id" not in response.headers
-                        assert b'"reef"' not in await response.read()
-                        # One selection and one provider attempt: a transport failure is not retried.
-                        assert len(router.selections) == 1 and len(calls) == 1
-                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
-                        [record] = scenario.records.replay("coding")
-                        assert record.payload["response"] == {"error_type": error_type.__name__}
-                        routing = record.payload["metadata"]["routing"]
-                        assert (routing["execution_outcome"], routing["delivery_outcome"]) == (outcome, "not_started")
-                        assert routing["client_visible"] is False and routing["attempt_index"] == 1
-                        assert scenario.operations.snapshot()["serve/request/active"] == 0
-            finally:
-                dispatcher.close()
+                async def fail(handler, path, payload, error_type=error_type):
+                    calls.append(payload)
+                    raise error_type("provider transport failed")
 
-    asyncio.run(run())
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(HttpInferenceHandler, "post_stream" if streaming else "post_json", fail)
+                    body = {**PAYLOAD, "stream": streaming}
+                    response = await client.post(CHAT, headers=routing_headers(), json=body)
+                    assert response.status == (503 if timeout else 502)
+                    assert RECEIPT not in response.headers and b'"reef"' not in await response.read()
+                assert len(router.selections) == len(calls) == index
+                assert calls[-1] == {**body, "model": "student-v1"}
+                scenario = coding(dispatcher)
+                records = scenario.records.replay("coding")
+                assert len(records) == index
+                record = records[-1]
+                assert record.payload["response"] == {"error_type": error_type.__name__}
+                route = record.payload["metadata"]["routing"]
+                assert route["execution_outcome"] == ("timeout" if timeout else "error")
+                assert route["delivery_outcome"] == "not_started"
+                assert route["client_visible"] is False and route["attempt_index"] == 1
+                assert scenario.operations.snapshot()["serve/request/active"] == 0
+            response = await client.post(CHAT, headers=routing_headers(), json=PAYLOAD)
+            assert response.status == 200 and len(router.selections) == len(calls) == len(history) + 1
+            records = coding(dispatcher).records.replay("coding")
+            assert len({r.payload["metadata"]["routing"]["request_id"] for r in records}) == len(history) + 1
+            assert records[-1].agent_record_id == response.headers[RECEIPT]
 
-
-@pytest.mark.unit
-def test_routed_stream_flushes_then_records_before_issuing_receipt(tmp_path: Path) -> None:
-    async def run() -> None:
-        first_chunk = b'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
-        finish = asyncio.Event()
-
-        async def upstream(request: web.Request) -> web.StreamResponse:
-            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-            await response.prepare(request)
-            await response.write(first_chunk)
-            await finish.wait()
-            await response.write(b"data: [DONE]\n\n")
-            return response
-
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
-            dispatcher = routing_dispatcher(tmp_path)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        response = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={"model": "auto", "messages": [{"role": "user", "content": "x"}], "stream": True},
-                        )
-                        assert response.status == 200
-                        assert "x-reef-agent-record-id" not in response.headers
-                        assert (
-                            await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 30) == first_chunk
-                        )
-                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
-                        assert scenario.records.replay("coding") == ()
-                        finish.set()
-                        receipt_frame = await asyncio.wait_for(response.content.readuntil(b"\n\n"), 30)
-                        receipt = json.loads(receipt_frame.removeprefix(b"data: "))["reef"]["agent_record_id"]
-                        [record] = scenario.records.replay("coding")
-                        assert receipt == record.agent_record_id
-                        assert await response.read() == b"data: [DONE]\n\n"
-                        assert record.payload["response"]["complete"] is True
-                        routing = record.payload["metadata"]["routing"]
-                        assert routing["target_id"] == "student"
-                        assert routing["execution_outcome"] == "completed"
-                        assert routing["delivery_outcome"] == "unconfirmed"
-                        assert len(router.selections) == 1
-            finally:
-                finish.set()
-                dispatcher.close()
-
-    asyncio.run(run())
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(Path(directory)))
 
 
 class DelegatingTarget(HttpInferenceHandler):
@@ -417,59 +407,6 @@ def test_routed_calls_share_the_apps_provider_connections_until_it_stops(
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_routed_stream_disconnect_keeps_an_incomplete_attempt(tmp_path: Path) -> None:
-    async def run() -> None:
-        first_chunk = b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
-        continue_generation = asyncio.Event()
-
-        async def upstream(request: web.Request) -> web.StreamResponse:
-            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-            await response.prepare(request)
-            await response.write(first_chunk)
-            await continue_generation.wait()
-            try:
-                await response.write(first_chunk)
-                await response.write(b"data: [DONE]\n\n")
-            except ConnectionResetError:
-                pass
-            return response
-
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
-            dispatcher = routing_dispatcher(tmp_path)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        response = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={"model": "student", "messages": [{"role": "user", "content": "x"}], "stream": True},
-                        )
-                        assert (
-                            await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 30) == first_chunk
-                        )
-                        response.close()
-                        # The provider stays blocked until Reef records the disconnect.
-                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
-                        async with asyncio.timeout(30):
-                            while not scenario.records.replay("coding"):
-                                await asyncio.sleep(0.01)
-                        [record] = scenario.records.replay("coding")
-                        assert record.payload["response"]["complete"] is False
-                        assert "training" not in record.payload
-                        routing = record.payload["metadata"]["routing"]
-                        assert routing["target_id"] == "student"
-                        assert routing["delivery_outcome"] == "incomplete"
-                        assert routing["execution_outcome"] == "unknown"
-            finally:
-                continue_generation.set()
-                dispatcher.close()
-
-    asyncio.run(run())
-
-
 async def read_cut_stream(response: ClientResponse) -> bytes:
     """The bytes that the client reads before the connection breaks. Fails when the stream ends normally."""
     received = bytearray()
@@ -479,177 +416,291 @@ async def read_cut_stream(response: ClientResponse) -> bytes:
     return bytes(received)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("ending", "outcome", "delivery"),
-    [
-        ("abort", "aborted", "unconfirmed"),
-        ("stop", "completed", "unconfirmed"),
-        ("missing_terminal", "unknown", "incomplete"),
-        ("abort_without_terminal", "aborted", "incomplete"),
-    ],
-)
-def test_a_routed_stream_records_an_explicit_abort_apart_from_its_delivery(
-    tmp_path: Path, ending: str, outcome: str, delivery: str
-) -> None:
-    content = b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
-    finish = "abort" if ending.startswith("abort") else "stop"
-    last = f'data: {{"choices":[{{"index":0,"delta":{{}},"finish_reason":"{finish}"}}]}}\n\n'.encode()
-    terminal = ending in ("abort", "stop")
-    provider_body = content + last + (b"data: [DONE]\n\n" if terminal else b"")
+CHUNK = b'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
 
-    async def run() -> None:
+
+@pytest.mark.integration
+def test_one_disconnected_client_and_a_following_stream_keep_distinct_records_before_the_receipt(tmp_path):
+    async def run():
+        finish = asyncio.Event()
         calls = []
 
-        async def upstream(request: web.Request) -> web.Response:
+        async def upstream(request):
             calls.append(await request.json())
-            return web.Response(body=provider_body, content_type="text/event-stream")
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(CHUNK)
+            await finish.wait()
+            with suppress(ConnectionResetError):
+                await response.write(DONE)
+            return response
 
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
-            dispatcher = routing_dispatcher(tmp_path)
+        async with routed(tmp_path, upstream) as (client, dispatcher, router):
             try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        response = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={"model": "auto", "messages": [{"role": "user", "content": "x"}], "stream": True},
-                        )
-                        assert response.status == 200
-                        # Provider frames reach the client unchanged, and a stream is never sent twice.
-                        if terminal:
-                            body = await response.read()
-                            assert body.startswith(content + last)
-                        else:
-                            # The client reads a transport error, not a normal end, and gets no receipt.
-                            assert (content + last).startswith(await read_cut_stream(response))
-                        assert len(calls) == 1 and len(router.selections) == 1
-                        [record] = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
-                        assert record.payload["response"]["complete"] is terminal
-                        routing = record.payload["metadata"]["routing"]
-                        assert (routing["execution_outcome"], routing["delivery_outcome"]) == (outcome, delivery)
-                        assert routing["client_visible"] is True
-                        if terminal:
-                            # The receipt still refers to the stored record, aborted or not.
-                            receipt = next(
-                                json.loads(line.removeprefix(b"data: "))["reef"]["agent_record_id"]
-                                for line in body.split(b"\n")
-                                if line.startswith(b"data: {") and b'"reef"' in line
-                            )
-                            assert receipt == record.agent_record_id
-                            assert body.endswith(b"data: [DONE]\n\n")
+                dropped = await client.post(
+                    CHAT, headers=routing_headers(), json={**PAYLOAD, "model": "student", "stream": True}
+                )
+                assert await asyncio.wait_for(dropped.content.readexactly(len(CHUNK)), 30) == CHUNK
+                dropped.close()
+                scenario = coding(dispatcher)
+                async with asyncio.timeout(30):
+                    while not scenario.records.replay("coding"):
+                        await asyncio.sleep(0.01)
+                [lost] = scenario.records.replay("coding")
+                assert lost.payload["response"]["complete"] is False and "training" not in lost.payload
+                route = lost.payload["metadata"]["routing"]
+                assert (route["target_id"], route["delivery_outcome"], route["execution_outcome"]) == (
+                    "student",
+                    "incomplete",
+                    "unknown",
+                )
+                assert not router.selections
+                response = await client.post(CHAT, headers=routing_headers(), json={**PAYLOAD, "stream": True})
+                assert response.status == 200 and RECEIPT not in response.headers
+                assert await asyncio.wait_for(response.content.readexactly(len(CHUNK)), 30) == CHUNK
+                assert scenario.records.replay("coding") == (lost,)
             finally:
-                dispatcher.close()
+                finish.set()
+            frame = await asyncio.wait_for(response.content.readuntil(b"\n\n"), 30)
+            previous, record = scenario.records.replay("coding")
+            assert previous == lost and stream_receipt(frame) == record.agent_record_id != lost.agent_record_id
+            assert await response.read() == DONE
+            assert record.payload["response"]["complete"] is True
+            route = record.payload["metadata"]["routing"]
+            assert (route["target_id"], route["execution_outcome"], route["delivery_outcome"]) == (
+                "student",
+                "completed",
+                "unconfirmed",
+            )
+            assert len(router.selections) == 1 and len(calls) == 2
+            assert scenario.operations.snapshot()["serve/request/active"] == 0
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_a_routed_stream_reads_a_frame_whose_data_is_one_json_value_as_no_event(tmp_path: Path) -> None:
-    """A line of a frame's data is no event of its own, also when the whole data is one JSON value that Python
-    cannot read: an abort chunk inside it does not make the attempt abort."""
-    abort = json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "abort"}]})
-    provider_body = ('data: {"n": ' + "1" * 4301 + ', "inner": [\ndata: ' + abort + "\ndata: ]}\n\n").encode()
-
-    async def run() -> None:
-        async def upstream(request: web.Request) -> web.Response:
-            return web.Response(body=provider_body, content_type="text/event-stream")
-
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
-            dispatcher = routing_dispatcher(tmp_path)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        response = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={"model": "auto", "messages": [{"role": "user", "content": "x"}], "stream": True},
-                        )
-                        assert response.status == 200
-                        assert provider_body.startswith(await read_cut_stream(response))
-                        [record] = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
-                        routing = record.payload["metadata"]["routing"]
-                        assert (routing["execution_outcome"], routing["delivery_outcome"]) == (
-                            "unknown",
-                            "incomplete",
-                        )
-            finally:
-                dispatcher.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("streaming", [False, True])
-def test_routed_provider_logprobs_reach_the_client_and_the_record_unchanged(tmp_path: Path, streaming: bool) -> None:
-    """A routed external target is no Reef artifact: Reef sends it no artifact identity or model pin, and it keeps
-    the provider's own log probabilities, alternatives included."""
-    logprobs = {
-        "content": [
-            {
-                "token": "yes",
-                "logprob": -0.25,
-                "top_logprobs": [{"token": "yes", "logprob": -0.25}, {"token": "no", "logprob": -1.5}],
-            }
-        ]
-    }
-    choice = {"index": 0, "logprobs": logprobs, "finish_reason": "stop"}
-    answer = {"choices": [{**choice, "message": {"role": "assistant", "content": "yes"}}]}
-    frame = f"data: {json.dumps({'choices': [{**choice, 'delta': {'content': 'yes'}}]})}\n\n".encode()
-    payload = {
-        "model": "auto",
-        "messages": [{"role": "user", "content": "x"}],
-        "logprobs": True,
-        "top_logprobs": 2,
-        "stream": streaming,
-    }
+def test_failed_publication_hides_the_receipt_and_the_next_two_responses_have_durable_ids(
+    tmp_path, monkeypatch, streaming
+):
+    append_result = ItemRecordStore.append_result
+    attempted = []
 
-    async def run() -> None:
+    def fail_first_append(store, item):
+        attempted.append(item.agent_record_id)
+        if len(attempted) == 1:
+            raise OSError("test record storage is full")
+        return append_result(store, item)
+
+    monkeypatch.setattr(ItemRecordStore, "append_result", fail_first_append)
+
+    async def run():
+        finish = asyncio.Event()
+
+        async def upstream(request):
+            if not (await request.json()).get("stream"):
+                return web.json_response(ANSWER)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(CHUNK)
+            await finish.wait()
+            await response.write(DONE)
+            return response
+
+        async with routed(tmp_path, upstream) as (client, dispatcher, router):
+            try:
+                response = await client.post(CHAT, headers=routing_headers(), json={**PAYLOAD, "stream": streaming})
+                assert RECEIPT not in response.headers
+                if streaming:
+                    assert response.status == 200
+                    assert await asyncio.wait_for(response.content.readexactly(len(CHUNK)), 30) == CHUNK
+                    finish.set()
+                    trailing = await read_cut_stream(response)
+                    assert b"[DONE]" not in trailing and b'"reef"' not in trailing
+                else:
+                    assert response.status == 500
+            finally:
+                finish.set()
+            scenario = coding(dispatcher)
+            assert scenario.records.replay("coding") == ()
+            assert scenario.operations.snapshot()["serve/request/active"] == 0
+            buffered = await client.post(CHAT, headers=routing_headers(), json=PAYLOAD)
+            assert buffered.status == 200 and await buffered.json() == ANSWER
+            [first] = scenario.records.replay("coding")
+            assert buffered.headers[RECEIPT] == first.agent_record_id
+            assert scenario.operations.snapshot()["serve/request/active"] == 0
+            stream = await client.post(CHAT, headers=routing_headers(), json={**PAYLOAD, "stream": True})
+            body = await stream.read()
+            assert stream.status == 200 and body.startswith(CHUNK) and body.endswith(DONE)
+            previous, second = scenario.records.replay("coding")
+            assert first == previous and stream_receipt(body) == second.agent_record_id
+            assert len(set(attempted)) == len(router.selections) == 3
+            assert attempted[1:] == [first.agent_record_id, second.agent_record_id]
+            assert scenario.operations.snapshot()["serve/request/active"] == 0
+
+    asyncio.run(run())
+
+
+def provider_stream(ending):
+    """Construct frames independently of the service's SSE parser."""
+    content = b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+    error = b'event: error\ndata: {"error": "boom"}\n\n'
+    finish = "abort" if ending.startswith("abort") or ending == "nested" else "stop"
+    last = f'data: {{"choices":[{{"index":0,"delta":{{}},"finish_reason":"{finish}"}}]}}\n\n'.encode()
+    if ending == "stored_abort":
+        return DONE
+    if ending == "nested":
+        # An abort-shaped line inside one oversized JSON value is not a standalone event.
+        return (
+            b'data: {"n": '
+            + b"1" * 4301
+            + b', "inner": [\ndata: '
+            + last.removeprefix(b"data: ").strip()
+            + b"\ndata: ]}\n\n"
+        )
+    if ending in ("error", "abort_error"):
+        return (last if ending == "abort_error" else b"") + error + DONE
+    return content + last + (DONE if ending in ("stop", "abort") else b"")
+
+
+ENDINGS = ["stop", "abort", "missing", "abort_missing", "error", "abort_error", "stored_abort", "nested"]
+
+
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(endings=st.lists(st.sampled_from(ENDINGS), min_size=2, max_size=5), split=st.integers(1, 160))
+@example(endings=ENDINGS, split=1)
+@example(endings=list(reversed(ENDINGS)), split=63)
+def test_stream_history_keeps_execution_separate_from_delivery_and_receipts_even_across_frame_splits(endings, split):
+    from reef.core.errors import INFERENCE_ABORT_ERROR
+
+    async def run(root):
+        calls = []
+        current = None
+
+        async def upstream(request):
+            calls.append(await request.json())
+            wire = provider_stream(current)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(wire[:split])
+            await asyncio.sleep(0)
+            await response.write(wire[split:])
+            return response
+
+        original = HttpInferenceHandler.post_stream
+
+        async def open_stream(handler, path, payload):
+            stream = await original(handler, path, payload)
+            if current == "stored_abort":
+                stream.record_response = {"finish_reason": "abort"}
+            return stream
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(HttpInferenceHandler, "post_stream", open_stream)
+            async with routed(root, upstream) as (client, dispatcher, router):
+                prior = []
+                for current in endings:
+                    response = await client.post(CHAT, headers=routing_headers(), json={**PAYLOAD, "stream": True})
+                    assert response.status == 200 and RECEIPT not in response.headers
+                    terminal = current in ("stop", "abort")
+                    if terminal or current == "stored_abort":
+                        body = await response.read()
+                        assert body.endswith(DONE) and body.count(DONE) == 1
+                    else:
+                        body = await read_cut_stream(response)
+                        assert DONE not in body and provider_stream(current).startswith(body)
+                    *previous, record = coding(dispatcher).records.replay("coding")
+                    assert previous == prior
+                    prior.append(record)
+                    assert len(calls) == len(router.selections) == len(prior)
+                    stored = record.payload["response"]
+                    if current == "stored_abort":
+                        assert stored["stream_delivery"]["error"] == INFERENCE_ABORT_ERROR
+                        assert stored["stream_delivery"]["complete"] is False
+                    else:
+                        assert stored["complete"] is terminal
+                    if current in ("error", "abort_error"):
+                        assert stored["error"] == "the provider reported a stream error"
+                    route = record.payload["metadata"]["routing"]
+                    if current in ("abort", "abort_missing", "stop", "missing", "nested"):
+                        outcome = "aborted" if current.startswith("abort") else "completed" if terminal else "unknown"
+                        assert route["execution_outcome"] == outcome
+                        if current != "nested":
+                            assert route["client_visible"] is True
+                    assert route["delivery_outcome"] == ("unconfirmed" if terminal else "incomplete")
+                    if terminal:
+                        assert body.startswith(provider_stream(current).removesuffix(DONE))
+                        assert stream_receipt(body) == record.agent_record_id
+                    else:
+                        assert b'"reef"' not in body
+                assert len({record.agent_record_id for record in prior}) == len(endings)
+                assert coding(dispatcher).operations.snapshot()["serve/request/active"] == 0
+
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(Path(directory)))
+
+
+@pytest.mark.property
+@settings(max_examples=4, deadline=None)
+@given(
+    token=st.text(alphabet="abc文😀<&", min_size=1, max_size=8),
+    scores=st.lists(st.integers(-1000, -1), min_size=2, max_size=5),
+)
+@example(token="yes", scores=[-25, -150])
+def test_logprob_alternatives_survive_the_json_and_stream_round_trips_without_artifact_headers(token, scores):
+    alternatives = [
+        {"token": token if i == 0 else "no" if i == 1 else str(i), "logprob": score / 100}
+        for i, score in enumerate(scores)
+    ]
+    logprobs = {"content": [{**alternatives[0], "top_logprobs": alternatives}]}
+    choice = {"index": 0, "logprobs": logprobs, "finish_reason": "stop"}
+    answer = {"choices": [{**choice, "message": {"role": "assistant", "content": token}}]}
+    frame = f"data: {json.dumps({'choices': [{**choice, 'delta': {'content': token}}]})}\n\n".encode()
+
+    async def run(root):
         received = []
 
-        async def upstream(request: web.Request) -> web.Response:
-            received.append((await request.json(), {name.lower() for name in request.headers}))
-            if streaming:
-                return web.Response(body=frame + b"data: [DONE]\n\n", content_type="text/event-stream")
+        async def upstream(request):
+            payload = await request.json()
+            received.append((payload, {name.lower() for name in request.headers}))
+            if payload["stream"]:
+                return web.Response(body=frame + DONE, content_type="text/event-stream")
             return web.json_response(answer)
 
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
-            dispatcher = routing_dispatcher(tmp_path)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        response = await client.post("/v1/chat/completions", headers=routing_headers(), json=payload)
-                        assert response.status == 200
-                        body = await response.read()
-                        assert "x-reef-artifact-id" not in response.headers
-                [(sent, header_names)] = received
+        async with routed(root, upstream) as (client, dispatcher, router):
+            receipts = []
+            for streaming in (False, True):
+                payload = {**PAYLOAD, "logprobs": True, "top_logprobs": len(scores), "stream": streaming}
+                response = await client.post(CHAT, headers=routing_headers(), json=payload)
+                assert response.status == 200 and "x-reef-artifact-id" not in response.headers
+                body = await response.read()
+                sent, headers = received[-1]
                 assert sent == {**payload, "model": "student-v1"}
-                assert not header_names & {"x-reef-artifact-id", "x-reef-served-model", "x-reef-artifact-path"}
-                [record] = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
+                assert not headers & {"x-reef-artifact-id", "x-reef-served-model", "x-reef-artifact-path"}
+                records = coding(dispatcher).records.replay("coding")
+                assert len(received) == len(records) == len(router.selections) == len(receipts) + 1
+                record = records[-1]
                 assert record.artifact_id is None
-                assert (record.payload["logprobs"], record.payload["top_logprobs"]) == (True, 2)
+                assert (record.payload["logprobs"], record.payload["top_logprobs"]) == (True, len(scores))
                 if streaming:
-                    # The provider's frame reaches the client and the stored stream byte for byte.
-                    assert frame in body
-                    assert frame.decode() in record.payload["response"]["body"]
+                    assert frame in body and frame.decode() in record.payload["response"]["body"]
+                    receipts.append(stream_receipt(body))
                 else:
                     assert json.loads(body) == answer
                     assert record.payload["response"]["choices"][0]["logprobs"] == logprobs
-            finally:
-                dispatcher.close()
+                    receipts.append(response.headers[RECEIPT])
+                assert receipts == [entry.agent_record_id for entry in records]
+            assert len(set(receipts)) == 2
 
-    asyncio.run(run())
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(Path(directory)))
 
 
 def publish_direct_model(dispatcher: Dispatcher, scenario: str, url: str, model: str) -> None:
     """Publish the row from which upstream's inference replica reads the direct model."""
     current = dispatcher.lifecycle.registry.get_or_create(scenario)
+    assert current is not None and dispatcher.lifecycle.publisher is not None
     dispatcher.coordination.served_models.write(
         ScenarioModel(scenario, ACTIVE),
         ServedArtifact(current.serving_artifact_id(), url, model),
@@ -657,75 +708,47 @@ def publish_direct_model(dispatcher: Dispatcher, scenario: str, url: str, model:
     )
 
 
-@pytest.mark.unit
-def test_routing_disabled_preserves_direct_inference(tmp_path: Path) -> None:
-    async def run() -> None:
+@pytest.mark.integration
+def test_direct_evaluation_neither_issues_receipts_nor_changes_the_direct_inference_record(tmp_path):
+    async def run():
         received = []
 
-        async def upstream(request: web.Request) -> web.Response:
-            received.append(await request.json())
-            return web.json_response({"choices": [{"message": {"content": "direct"}}]})
+        async def upstream(request):
+            payload = await request.json()
+            received.append(payload)
+            return web.json_response(
+                {"choices": [{"message": {"content": "evaluated" if "stream" in payload else "direct"}}]}
+            )
 
-        provider_app = web.Application()
-        provider_app.router.add_post("/v1/chat/completions", upstream)
-        async with TestServer(provider_app) as provider:
-            dispatcher = routing_dispatcher(tmp_path)
-            handler = HttpInferenceHandler(str(provider.make_url("")).rstrip("/"))
-            publish_direct_model(dispatcher, "legacy", str(provider.make_url("")), "legacy-upstream")
-            payload = {"model": "unregistered-direct-model", "messages": []}
-            try:
-                async with TestClient(TestServer(create_app(dispatcher, inference_handler=handler))) as client:
-                    response = await client.post(
-                        "/v1/chat/completions", headers={"x-reef-scenario": "legacy"}, json=payload
-                    )
-                    assert response.status == 200
-                    assert received == [{**payload, "model": "legacy-upstream"}]
-                    [record] = dispatcher.lifecycle.registry.get_or_create("legacy").records.replay("legacy")
-                    assert response.headers["x-reef-agent-record-id"] == record.agent_record_id
+        async with provider_server(("POST", CHAT, upstream)) as provider:
+            with routing_dispatcher(tmp_path) as dispatcher:
+                url = str(provider.make_url("")).rstrip("/")
+                publish_direct_model(dispatcher, "legacy", url, "legacy-upstream")
+                scenario = dispatcher.lifecycle.registry.get_loaded("legacy")
+                app = create_app(dispatcher, inference_handler=HttpInferenceHandler(url))
+                async with TestClient(TestServer(app)) as client:
+                    evaluation = "/reef/scenarios/legacy/evaluation" + CHAT
+                    payload = {"model": "legacy-upstream", "messages": [], "stream": False}
+                    refused = await client.post(evaluation, json={**payload, "stream": True})
+                    assert refused.status == 400 and "does not stream" in await refused.text()
+                    assert RECEIPT not in refused.headers and not received
+                    evaluated = await client.post(evaluation, json=payload)
+                    assert evaluated.status == 200 and RECEIPT not in evaluated.headers
+                    assert evaluated.headers["x-reef-artifact-id"] == scenario.serving_artifact_id()
+                    text = await evaluated.text()
+                    assert "evaluated" in text and '"reef"' not in text
+                    assert received == [payload] and scenario.records.count("legacy") == 0
+
+                    query = {"model": "unregistered-direct-model", "messages": []}
+                    response = await client.post(CHAT, headers={"x-reef-scenario": "legacy"}, json=query)
+                    assert response.status == 200 and "direct" in await response.text()
+                    assert received[1:] == [{**query, "model": "legacy-upstream"}]
+                    [record] = scenario.records.replay("legacy")
+                    assert response.headers[RECEIPT] == record.agent_record_id
                     assert "routing" not in record.payload.get("metadata", {})
-            finally:
-                dispatcher.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("streaming", [False, True])
-def test_direct_evaluation_keeps_no_record_or_receipt(tmp_path: Path, streaming: bool) -> None:
-    async def run() -> None:
-        received: list[dict[str, object]] = []
-
-        async def upstream(request: web.Request) -> web.Response:
-            received.append(await request.json())
-            if streaming:
-                return web.Response(
-                    body=b'data: {"choices":[{"delta":{"content":"evaluated"}}]}\n\ndata: [DONE]\n\n',
-                    content_type="text/event-stream",
-                )
-            return web.json_response({"choices": [{"message": {"content": "evaluated"}}]})
-
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            dispatcher = routing_dispatcher(tmp_path)
-            scenario = dispatcher.lifecycle.registry.get_or_create("legacy")
-            handler = HttpInferenceHandler(str(provider.make_url("")).rstrip("/"))
-            publish_direct_model(dispatcher, "legacy", str(provider.make_url("")), "direct-model")
-            payload = {"model": "direct-model", "messages": [], "stream": streaming}
-            try:
-                async with TestClient(TestServer(create_app(dispatcher, inference_handler=handler))) as client:
-                    response = await client.post("/reef/scenarios/legacy/evaluation/v1/chat/completions", json=payload)
-                    assert "x-reef-agent-record-id" not in response.headers
-                    body = await response.text()
-                    if streaming:
-                        assert response.status == 400 and "does not stream" in body
-                        assert received == []
-                    else:
-                        assert response.status == 200
-                        assert response.headers["x-reef-artifact-id"] == scenario.serving_artifact_id()
-                        assert "evaluated" in body and '"reef"' not in body
-                        assert received == [payload]
-                    assert scenario.records.count("legacy") == 0
-            finally:
-                dispatcher.close()
+                    repeated = await client.post(evaluation, json=payload)
+                    assert repeated.status == 200 and RECEIPT not in repeated.headers
+                    assert received[2:] == [payload] and scenario.records.replay("legacy") == (record,)
 
     asyncio.run(run())
 
@@ -774,112 +797,6 @@ def test_a_one_pass_token_iterable_keeps_authentication_on(tmp_path: Path, route
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("streaming", [False, True])
-def test_persistence_failure_has_no_receipt_and_releases_the_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
-) -> None:
-    append_result = ItemRecordStore.append_result
-    failures_remaining = 1
-
-    def fail_first_append(store: ItemRecordStore, item: AgentRecord) -> AppendResult:
-        nonlocal failures_remaining
-        if failures_remaining:
-            failures_remaining -= 1
-            raise OSError("test record storage is full")
-        return append_result(store, item)
-
-    monkeypatch.setattr(ItemRecordStore, "append_result", fail_first_append)
-
-    async def run() -> None:
-        first_chunk = b'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
-        finish = asyncio.Event()
-
-        async def upstream(request: web.Request) -> web.StreamResponse:
-            payload = await request.json()
-            if payload.get("stream") is True:
-                response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-                await response.prepare(request)
-                await response.write(first_chunk)
-                await finish.wait()
-                await response.write(b"data: [DONE]\n\n")
-                return response
-            return web.json_response({"choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}]})
-
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
-            dispatcher = routing_dispatcher(tmp_path)
-            messages = [{"role": "user", "content": "x"}]
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        response = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={"model": "auto", "messages": messages, "stream": streaming},
-                        )
-                        assert "x-reef-agent-record-id" not in response.headers
-                        if streaming:
-                            assert response.status == 200
-                            assert (
-                                await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 30)
-                                == first_chunk
-                            )
-                            finish.set()
-                            trailing = bytearray()
-                            try:
-                                async for chunk in response.content.iter_any():
-                                    trailing.extend(chunk)
-                            except ClientPayloadError:
-                                pass
-                            assert b"[DONE]" not in trailing
-                            assert b'"reef"' not in trailing
-                        else:
-                            assert response.status == 500
-                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
-                        assert scenario.records.replay("coding") == ()
-                        assert scenario.operations.snapshot()["serve/request/active"] == 0
-
-                        recovered = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={"model": "auto", "messages": messages},
-                        )
-                        assert recovered.status == 200
-                        [record] = scenario.records.replay("coding")
-                        assert recovered.headers["x-reef-agent-record-id"] == record.agent_record_id
-                        assert scenario.operations.snapshot()["serve/request/active"] == 0
-            finally:
-                finish.set()
-                dispatcher.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_routing_refuses_a_deployment_that_trains(tmp_path: Path) -> None:
-    dispatcher = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=LiveObjects(training=DeclaredFacts(name="weights")),
-        local_artifact_dir=tmp_path / "local",
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    ).start()
-    try:
-        adapter = routing_adapter(tmp_path, "http://127.0.0.1:1")
-        with pytest.raises(ValueError, match="trains nothing"):
-            create_app(
-                dispatcher,
-                tokens=SERVICE_TOKEN,
-                routing=adapter,
-                preview=PreviewSettings("http://127.0.0.1:9", SELECTION_TOKEN),
-            )
-        assert dispatcher.scenarios.list() == ()
-    finally:
-        dispatcher.close()
-
-
 @pytest.mark.property
 def test_a_routed_attempt_requires_its_own_scenario_request_id_and_start(tmp_path: Path) -> None:
     snapshot = routing_adapter(tmp_path, "http://127.0.0.1:1").snapshot
@@ -916,235 +833,128 @@ def test_a_routed_attempt_requires_its_own_scenario_request_id_and_start(tmp_pat
             replace(attempt, **fields)
 
 
-@pytest.mark.unit
-def test_a_routed_stream_whose_headers_name_another_scenario_never_reaches_the_provider(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def run() -> None:
-        received: list[dict[str, object]] = []
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(
+    other=st.from_regex(r"other[a-z]{0,7}", fullmatch=True), case=st.integers(0, 2**15 - 1), spaces=st.integers(0, 4)
+)
+@example(other="other", case=133, spaces=1)
+def test_stream_claims_match_the_header_again_before_and_after_the_scenario_exists(other, case, spaces):
+    header = "".join(ch.upper() if case & (1 << index) else ch for index, ch in enumerate("x-reef-scenario"))
 
-        async def upstream(request: web.Request) -> web.Response:
+    async def run(root):
+        received = []
+
+        async def upstream(request):
             received.append(await request.json())
-            return web.Response(body=b"data: [DONE]\n\n", content_type="text/event-stream")
+            return web.Response(body=DONE, content_type="text/event-stream")
 
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+        async with provider_server(("POST", CHAT, upstream)) as provider:
             url = str(provider.make_url("")).rstrip("/")
-            snapshot = routing_adapter(tmp_path, url).snapshot
+            snapshot = routing_adapter(root, url).snapshot
             decision = RoutingDecision(
                 snapshot.targets["student"], snapshot.version, "coding", "student", "explicit_pin"
             )
             handler = HttpInferenceHandler(url)
-            opened: list[InferenceStream] = []
+            opened = []
             open_stream = handler.post_stream
 
-            async def keep_opened(path: str, payload: dict[str, object]) -> InferenceStream:
+            async def keep_opened(path, payload):
                 stream = await open_stream(path, payload)
                 opened.append(stream)
                 return stream
 
-            monkeypatch.setattr(handler, "post_stream", keep_opened)
-            dispatcher = routing_dispatcher(tmp_path)
-            service = RequestHandling(dispatcher)
-            payload = {"model": "student-v1", "messages": [{"role": "user", "content": "hi"}], "stream": True}
-            try:
-                with pytest.raises(ValueError, match="Scenario"):
-                    await service.routed.start_routed_stream(
-                        routing_headers("other"),
+            with routing_dispatcher(root) as dispatcher, pytest.MonkeyPatch.context() as patch:
+                patch.setattr(handler, "post_stream", keep_opened)
+                service = RequestHandling(dispatcher)
+                payload = {**PAYLOAD, "model": "student-v1", "stream": True}
+
+                async def claim(scenario):
+                    value = " " * spaces + scenario + " " * spaces
+                    return await service.routed.start_routed_stream(
+                        {header: value},
                         payload,
-                        "/v1/chat/completions",
+                        CHAT,
                         handler,
                         decision=decision,
                         scenario_model="student-v1",
                         create=True,
                     )
-                # Refused before any provider call, record or Scenario.
-                assert received == [] and opened == [] and dispatcher.scenarios.list() == ()
-                # The same Scenario, however its header is spelled, streams and is recorded under it.
-                stream, pending = await service.routed.start_routed_stream(
-                    {"X-Reef-Scenario": " coding "},
-                    payload,
-                    "/v1/chat/completions",
-                    handler,
-                    decision=decision,
-                    scenario_model="student-v1",
-                    create=True,
-                )
-                body = b"".join([chunk async for chunk in stream.chunks])
-                await stream.close()
-                record = service.routed.record_routed_stream(pending, stream_record(stream, body, complete=True))
-                assert received == [payload] and record.scenario == "coding"
-                assert record.payload["metadata"]["routing"]["target_id"] == "student"
-                # The request created its Scenario, of the model of the Scenario's default target.
-                coding = dispatcher.lifecycle.registry.get_or_create("coding")
-                assert coding is not None and coding.model == "student-v1"
-                assert dispatcher.lifecycle.registry.get_loaded("other") is None
-            finally:
-                for stream in opened:
+
+                try:
+                    with pytest.raises(ValueError, match="Scenario"):
+                        await claim(other)
+                    assert received == opened == [] and dispatcher.scenarios.list() == ()
+                    stream, pending = await claim("coding")
+                    body = b"".join([chunk async for chunk in stream.chunks])
                     await stream.close()
-                dispatcher.close()
+                    record = service.routed.record_routed_stream(pending, stream_record(stream, body, complete=True))
+                    assert (
+                        record.scenario == "coding" and record.payload["metadata"]["routing"]["target_id"] == "student"
+                    )
+                    with pytest.raises(ValueError, match="Scenario"):
+                        await claim(other)
+                    assert received == [payload] and opened == [stream]
+                    assert coding(dispatcher).model == "student-v1"
+                    assert coding(dispatcher).records.replay("coding") == (record,)
+                    assert dispatcher.lifecycle.registry.get_loaded(other) is None
+                finally:
+                    for stream in opened:
+                        await stream.close()
 
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "provider_body",
-    [
-        b'event: error\ndata: {"error": "boom"}\n\ndata: [DONE]\n\n',
-        (
-            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"abort"}]}\n\n'
-            b'event: error\ndata: {"error": "boom"}\n\n'
-            b"data: [DONE]\n\n"
-        ),
-    ],
-    ids=["error_frame", "abort_then_error_frame"],
-)
-def test_routed_stream_records_error_frame_without_terminal_or_receipt(tmp_path: Path, provider_body: bytes) -> None:
-    async def run() -> None:
-        async def upstream(request: web.Request) -> web.Response:
-            return web.Response(body=provider_body, content_type="text/event-stream")
-
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
-            dispatcher = routing_dispatcher(tmp_path)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        response = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={
-                                "model": "auto",
-                                "messages": [{"role": "user", "content": "x"}],
-                                "stream": True,
-                            },
-                        )
-                        body = await read_cut_stream(response)
-                        assert b"[DONE]" not in body
-                        assert b'"reef"' not in body
-                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
-                        assert scenario is not None
-                        [record] = scenario.records.replay("coding")
-                        assert record.payload["response"]["complete"] is False
-                        assert record.payload["response"]["error"] == "the provider reported a stream error"
-            finally:
-                dispatcher.close()
-
-    asyncio.run(run())
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(Path(directory)))
 
 
-@pytest.mark.unit
-def test_routed_stream_aborted_records_abort_error_and_writes_terminal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from reef.core.errors import INFERENCE_ABORT_ERROR
+@pytest.mark.property
+@settings(max_examples=4, deadline=None)
+@given(codepoint=st.integers(0xD800, 0xDFFF), references=st.text(min_size=1, max_size=16))
+@example(codepoint=0xD83D, references="bad")
+def test_unpaired_surrogates_keep_the_answer_and_independent_fallback_records_in_both_modes(codepoint, references):
+    content = "ok" + chr(codepoint)
 
-    async def run() -> None:
-        async def upstream(request: web.Request) -> web.Response:
-            return web.Response(body=b"data: [DONE]\n\n", content_type="text/event-stream")
-
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            url = str(provider.make_url("")).rstrip("/")
-            adapter = routing_adapter(tmp_path, url)
-            original_post_stream = HttpInferenceHandler.post_stream
-
-            async def aborted_stream(
-                self: HttpInferenceHandler, path: str, payload: dict[str, object]
-            ) -> InferenceStream:
-                stream = await original_post_stream(self, path, payload)
-                stream.record_response = {"finish_reason": "abort"}
-                return stream
-
-            monkeypatch.setattr(HttpInferenceHandler, "post_stream", aborted_stream)
-            dispatcher = routing_dispatcher(tmp_path)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        response = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={
-                                "model": "auto",
-                                "messages": [{"role": "user", "content": "x"}],
-                                "stream": True,
-                            },
-                        )
-                        body = await response.read()
-                        assert b"[DONE]" in body
-                        assert b'"reef"' not in body
-                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
-                        assert scenario is not None
-                        [record] = scenario.records.replay("coding")
-                        delivery = record.payload["response"]["stream_delivery"]
-                        assert delivery["complete"] is False
-                        assert delivery["error"] == INFERENCE_ABORT_ERROR
-            finally:
-                dispatcher.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
-def test_routed_unencodable_response_and_bad_references_return_answer_with_fallback_record(
-    tmp_path: Path, stream: bool
-) -> None:
-    async def run() -> None:
-        async def upstream(request: web.Request) -> web.StreamResponse:
+    async def run(root):
+        async def upstream(request):
             if not (await request.json()).get("stream"):
                 body = {
                     "id": "r1",
                     "object": "chat.completion",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok\ud83d"}}],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
                 }
                 return web.Response(text=json.dumps(body), content_type="application/json")
             chunk = {
                 "id": "r1",
                 "object": "chat.completion.chunk",
-                "choices": [{"index": 0, "delta": {"content": "ok\ud83d"}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": "stop"}],
             }
             response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await response.prepare(request)
             await response.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
             return response
 
-        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            url = str(provider.make_url("")).rstrip("/")
-            adapter = routing_adapter(tmp_path, url)
-            dispatcher = routing_dispatcher(tmp_path)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        response = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={
-                                "model": "auto",
-                                "messages": [{"role": "user", "content": "x"}],
-                                "references": "bad",
-                                "stream": stream,
-                            },
-                        )
-                        body = await response.read()
-                        assert response.status == 200, body
-                        if stream:
-                            assert b"data: [DONE]" in body and b"agent_record_id" in body
-                        else:
-                            assert response.headers.get("x-reef-agent-record-id")
-                            assert json.loads(body)["choices"][0]["message"]["content"] == "ok\ud83d"
-                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
-                        assert scenario is not None
-                        [record] = scenario.records.replay("coding")
-                        assert record.references == ()
-                        assert record.payload["raw_record"]["encoding"] == "ascii_json"
-                        assert "response" not in json.loads(record.payload["raw_record"]["request_json"])
-                        assert r"\ud83d" in record.payload["raw_record"]["response_json"]
-                        assert record.payload["response"] == {}
-                        assert "routing" in record.payload["metadata"]
-            finally:
-                dispatcher.close()
+        async with routed(root, upstream) as (client, dispatcher, router):
+            receipts = []
+            for stream in (False, True):
+                response = await client.post(
+                    CHAT, headers=routing_headers(), json={**PAYLOAD, "references": references, "stream": stream}
+                )
+                body = await response.read()
+                assert response.status == 200, body
+                if stream:
+                    assert body.endswith(DONE) and json.dumps(content).encode() in body
+                    receipts.append(stream_receipt(body))
+                else:
+                    assert json.loads(body)["choices"][0]["message"]["content"] == content
+                    receipts.append(response.headers[RECEIPT])
+                records = coding(dispatcher).records.replay("coding")
+                assert [record.agent_record_id for record in records] == receipts
+                record = records[-1]
+                raw = record.payload["raw_record"]
+                assert record.references == () and raw["encoding"] == "ascii_json"
+                assert "response" not in json.loads(raw["request_json"])
+                assert f"\\u{codepoint:04x}" in raw["response_json"]
+                assert record.payload["response"] == {} and "routing" in record.payload["metadata"]
+            assert len(set(receipts)) == len(router.selections) == 2
 
-    asyncio.run(run())
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(Path(directory)))

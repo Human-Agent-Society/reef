@@ -28,12 +28,16 @@ def test_variants_inherit_both_seed_deadlines(agent: int, verifier: int, limits:
         assert {key: machine[key] for key in ("cpus", "memory_mb", "storage_mb", "gpus") if key in machine} == limits
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.integers(1, 128), st.integers(1, 1024))
-def test_variant_preserves_old_harbor_resource_names(memory, storage) -> None:
+def test_legacy_harbor_resource_units_do_not_compound_over_successive_generations(memory, storage) -> None:
     from harbor.models.task.config import EnvironmentConfig
 
     limits = {"memory": f"{memory}G", "storage": f"{storage}G"}
-    child = tomllib.loads(admission.task_toml({"environment": limits}, {}))
-    environment = EnvironmentConfig.model_validate(child["environment"])
-    assert (environment.memory_mb, environment.storage_mb) == (1024 * memory, 1024 * storage)
+    parent = {"environment": limits}
+    for generation in range(4):
+        parent = tomllib.loads(admission.task_toml(parent, {"generation": str(generation)}))
+        environment = EnvironmentConfig.model_validate(parent["environment"])
+        assert (environment.memory_mb, environment.storage_mb) == (1024 * memory, 1024 * storage)
+        assert parent["metadata"] == {"generation": str(generation)}
+        assert parent["environment"]["network_mode"] == "no-network"

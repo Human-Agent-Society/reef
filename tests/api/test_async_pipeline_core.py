@@ -85,7 +85,7 @@ class BlockingLostAckBackend(InMemoryRepositoryBackend):
 
 class ImmediateBackend(InferenceHandler):
     async def inference(self, artifact, path, payload):
-        return {"metadata": {"runtime_load_id": "w0"}}
+        return {"metadata": {"runtime_load_id": artifact.artifact_id}}
 
 
 class RecordingExperimentTracker(ExperimentTracker):
@@ -197,18 +197,57 @@ def _hold_job_submission(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event]
     return started, release
 
 
-@pytest.mark.unit
-def test_request_returns_and_inference_resolves_while_training_job_is_blocked(start_dispatcher) -> None:
+@pytest.mark.integration
+def test_inference_uses_the_published_version_while_training_advances_the_chain(start_dispatcher, monkeypatch) -> None:
     component, dispatcher = start_dispatcher(block=True)
     scenario = dispatcher.lifecycle.registry.get_or_create("math")
     expected = scenario.repository.require_current_artifact()
     file_request(dispatcher, "math", "t1")
     assert component.started.wait(_ASYNC_WAIT_TIMEOUT_S)
     assert scenario.repository.require_current_artifact() == expected
+    wait_for_serving(dispatcher)
+
+    async def run() -> dict:
+        async with TestClient(TestServer(create_app(dispatcher, inference_handler=ImmediateBackend()))) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                headers={"x-reef-scenario": "math"},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert response.status == 200
+            return await response.json()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            scenario.repository,
+            "materialize",
+            lambda ref: pytest.fail(f"unexpected inference materialization: {ref.revision}"),
+        )
+        assert component.inference.active_artifact_id == scenario.serving_artifact_id()
+        assert asyncio.run(run())["metadata"]["runtime_load_id"] == scenario.serving_artifact_id()
     component.release.set()
     _wait_for_jobs(dispatcher, 1)
     assert len(component.calls) == 1
     assert scenario.commit_number == 3
+    first = scenario.repository.require_current_artifact()
+    file_request(dispatcher, "math", "t2")
+    _wait_for_jobs(dispatcher, 2)
+
+    assert [trained_sessions(job) for job in component.calls] == [["t1"], ["t2"]]
+    # Training is linear: the second job starts from the first job's checkpoint.
+    assert component.calls[0].start == component.base_start
+    assert component.calls[1].start == str(component.checkpoint_root / "1")
+    assert scenario.repository.require_current_artifact().parent_revision == first.revision
+    wait_for_serving(dispatcher)
+    assert component.inference.served == "w2"
+    assert asyncio.run(run())["metadata"]["runtime_load_id"] == scenario.serving_artifact_id()
+    assert [row["operation"] for row in dispatcher.artifacts.list_artifacts("math")] == [
+        "training",
+        "training",
+        "creation",
+    ]
+    with pytest.raises(ReefError, match="already bound"):
+        file_request(dispatcher, "other")
 
 
 def _fail_commits(monkeypatch: pytest.MonkeyPatch, count: int | None = None) -> list[TrainingCommit]:
@@ -227,9 +266,14 @@ def _fail_commits(monkeypatch: pytest.MonkeyPatch, count: int | None = None) -> 
     return failures
 
 
-@pytest.mark.unit
-def test_a_lost_submission_commit_records_the_job_that_the_queue_took(start_dispatcher, monkeypatch) -> None:
-    component, dispatcher = start_dispatcher()
+@pytest.mark.integration
+def test_lost_submission_and_publication_acknowledgements_persist_one_job_and_checkpoint(
+    start_dispatcher, monkeypatch
+) -> None:
+    BlockingLostAckBackend.started = Event()
+    BlockingLostAckBackend.release = Event()
+    BlockingLostAckBackend.failed = False
+    component, dispatcher = start_dispatcher(BlockingLostAckBackend)
     submit = JobQueueComponent.submit
     submissions: list[str] = []
 
@@ -242,17 +286,28 @@ def test_a_lost_submission_commit_records_the_job_that_the_queue_took(start_disp
     # The job is in the jobs queue, but the commit of its submission fails.
     failures = _fail_commits(monkeypatch, 1)
     file_request(dispatcher, "math", "t1")
+    assert BlockingLostAckBackend.started.wait(_ASYNC_WAIT_TIMEOUT_S)
+    assert len(failures) == dispatcher.lifecycle.errors.failure_count("math") == 1
+    BlockingLostAckBackend.release.set()
     _wait_for_jobs(dispatcher, 1)
 
+    assert len(component.calls) == 1
+    published = [row for row in dispatcher.artifacts.list_artifacts("math") if row["operation"] == "training"]
+    assert len(published) == 1
+    wait_for_serving(dispatcher)
+    assert component.inference.served == "w1"
     # The retry finds the job in the queue and records it, so the component trains it once.
-    assert len(failures) == dispatcher.lifecycle.errors.failure_count("math") == 1
     assert [job.job_id for job in component.calls] == submissions
     history = dispatcher.lifecycle.registry.get_or_create("math").store.history()
     assert {row.training_job_id for row in history} == set(submissions)
+    assert [row.checkpoint for row in history] == [False, True, False]
+    assert published[0]["artifact_id"] == dispatcher.lifecycle.registry.reload("math").serving_artifact_id()
 
 
-@pytest.mark.unit
-def test_backend_failure_reaches_reef_status(start_dispatcher, monkeypatch) -> None:
+@pytest.mark.integration
+def test_a_failed_backend_reports_its_error_and_the_next_job_uses_the_unmodified_start(
+    start_dispatcher, monkeypatch
+) -> None:
     component, dispatcher = start_dispatcher()
 
     def fail(job: TrainingJob) -> None:
@@ -268,73 +323,25 @@ def test_backend_failure_reaches_reef_status(start_dispatcher, monkeypatch) -> N
     status = dispatcher.training_status.build()["scenarios"]["math"]["last_training_commit"]
     assert status["metrics"]["training_job"]["event"] == "failed"
     assert status["metrics"]["training_job"]["error"] == "RuntimeError: backend submission failed"
-
-
-@pytest.mark.unit
-def test_lost_ack_publication_commits_the_checkpoint_once(start_dispatcher) -> None:
-    BlockingLostAckBackend.started = Event()
-    BlockingLostAckBackend.release = Event()
-    BlockingLostAckBackend.failed = False
-    component, dispatcher = start_dispatcher(BlockingLostAckBackend)
-    file_request(dispatcher, "math", "t1")
-    assert BlockingLostAckBackend.started.wait(_ASYNC_WAIT_TIMEOUT_S)
-    BlockingLostAckBackend.release.set()
-    _wait_for_jobs(dispatcher, 1)
-
-    assert len(component.calls) == 1
-    published = [row for row in dispatcher.artifacts.list_artifacts("math") if row["operation"] == "training"]
-    assert len(published) == 1
-    wait_for_serving(dispatcher)
-    assert component.inference.served == "w1"
-
-
-@pytest.mark.unit
-def test_weight_inference_does_not_materialize_its_checkpoint(start_dispatcher, monkeypatch) -> None:
-    _, dispatcher = start_dispatcher()
-    scenario = dispatcher.lifecycle.registry.get_or_create("math")
-    wait_for_serving(dispatcher)
-    monkeypatch.setattr(
-        scenario.repository,
-        "materialize",
-        lambda ref: pytest.fail(f"unexpected inference materialization: {ref.revision}"),
-    )
-
-    async def run() -> dict:
-        async with TestClient(TestServer(create_app(dispatcher, inference_handler=ImmediateBackend()))) as client:
-            response = await client.post(
-                "/v1/chat/completions",
-                headers={"x-reef-scenario": "math"},
-                json={"messages": [{"role": "user", "content": "hi"}]},
-            )
-            assert response.status == 200
-            return await response.json()
-
-    assert asyncio.run(run())["metadata"]["runtime_load_id"] == "w0"
-
-
-@pytest.mark.unit
-def test_two_jobs_form_one_deterministic_snapshot_chain(start_dispatcher) -> None:
-    component, dispatcher = start_dispatcher()
-    file_request(dispatcher, "math", "t1")
-    _wait_for_jobs(dispatcher, 1)
-    scenario = dispatcher.lifecycle.registry.get_or_create("math")
-    first = scenario.repository.require_current_artifact()
+    assert [row["operation"] for row in dispatcher.artifacts.list_artifacts("math")] == ["creation"]
+    monkeypatch.undo()
     file_request(dispatcher, "math", "t2")
     _wait_for_jobs(dispatcher, 2)
-
-    assert [trained_sessions(job) for job in component.calls] == [["t1"], ["t2"]]
-    # Training is linear: the second job starts from the first job's checkpoint.
-    assert component.calls[0].start == component.base_start
-    assert component.calls[1].start == str(component.checkpoint_root / "1")
-    assert scenario.repository.require_current_artifact().parent_revision == first.revision
-    with pytest.raises(ReefError, match="already bound"):
-        file_request(dispatcher, "other")
+    (job,) = component.calls
+    assert trained_sessions(job) == ["t2"] and job.start == component.base_start
+    status = dispatcher.training_status.build()["scenarios"]["math"]["last_training_commit"]
+    assert status["metrics"]["training_job"]["event"] == "finished"
+    assert [row["operation"] for row in dispatcher.artifacts.list_artifacts("math")] == ["training", "creation"]
 
 
-@pytest.mark.unit
-def test_training_result_metrics_reach_the_durable_commit(start_dispatcher) -> None:
+@pytest.mark.integration
+def test_training_metrics_agree_across_status_tracker_and_reopened_history(start_dispatcher) -> None:
     metrics = {"train/loss": 0.25, "train/grad_norm": 1.5}
-    _, dispatcher = start_dispatcher(complete_metrics=metrics)
+    tracker = RecordingExperimentTracker()
+    _, dispatcher = start_dispatcher(
+        experiment_tracker=tracker,
+        complete_metrics=metrics,
+    )
     dispatcher.lifecycle.registry.get_or_create("math")
 
     assert dispatcher.training_status.build()["scenarios"]["math"]["last_training_commit"] is None
@@ -360,27 +367,7 @@ def test_training_result_metrics_reach_the_durable_commit(start_dispatcher) -> N
     status["metrics"]["training_job"]["event"] = "failed"
     refreshed = dispatcher.training_status.build()["scenarios"]["math"]["last_training_commit"]
     assert refreshed["metrics"]["training_job"]["event"] == "finished"
-
-
-@pytest.mark.unit
-def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatcher) -> None:
-    tracker = RecordingExperimentTracker()
-    _, dispatcher = start_dispatcher(
-        experiment_tracker=tracker,
-        complete_metrics={"train/loss": 0.25},
-    )
-
-    file_request(dispatcher, "math", "t1")
-    _wait_for_jobs(dispatcher, 1)
-    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     produced = scenario.repository.require_current_artifact()
-    committed = next(
-        record.metrics
-        for record in scenario.store.history()
-        if record.snapshot == produced and record.operation == "training"
-    )
-
-    assert committed is not None
     assert committed["experiment/provider"] == "test"
     assert committed["experiment/run_id"] == "run-math"
     # One event per commit: the job's submission, its checkpoint and its end. A thread sends the events after the
@@ -406,6 +393,8 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert scenario.trainer.experiment_logger is tracker.loggers["math"]
     scenario.trainer.experiment_logger.log({"accepted": 1}, namespace="processor")
     assert tracker.loggers["math"].logged == [("processor", {"accepted": 1})]
+    reopened = dispatcher.lifecycle.registry.reload("math")
+    assert [event.metrics for event in tracker.events] == [record.metrics for record in reopened.store.history()]
 
 
 def test_periodic_metrics_report_a_running_job_without_status_reads(start_dispatcher, monkeypatch) -> None:
