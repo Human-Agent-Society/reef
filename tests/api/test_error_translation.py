@@ -304,8 +304,10 @@ def test_unmapped_errors_stay_untranslated(error: Exception) -> None:
     asyncio.run(check())
 
 
-@pytest.mark.unit
-def test_middleware_answers_mapped_errors_and_lets_the_rest_become_a_500(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.integration
+def test_middleware_keeps_json_and_model_errors_distinct_during_concurrent_recovery(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     async def run() -> None:
         app = web.Application(middlewares=[translate_errors])
 
@@ -385,14 +387,27 @@ def test_middleware_answers_mapped_errors_and_lets_the_rest_become_a_500(caplog:
             request_id = crashed.headers["X-Request-ID"]
             assert (await crashed.json())["request_id"] == request_id
             assert any(request_id in record.getMessage() and record.exc_info for record in caplog.records)
+            responses = await asyncio.gather(
+                *(client.get(path) for path in ("/conflict", "/refused", "/raised", "/conflict", "/nowhere"))
+            )
+            ids = {request_id}
+            for response, expected in zip(responses, (409, 400, 405, 409, 404), strict=True):
+                assert response.status == expected
+                assert response.headers["Cache-Control"] == "no-store"
+                identifier = response.headers["X-Request-ID"]
+                assert identifier == (await response.json())["request_id"]
+                assert identifier not in ids
+                ids.add(identifier)
         finally:
             await client.close()
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_every_refusal_logs_its_request_id(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.integration
+def test_repeated_refusals_log_one_distinct_request_id_and_escape_control_characters(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     async def run() -> None:
         app = service_application("secret")
 
@@ -408,11 +423,15 @@ def test_every_refusal_logs_its_request_id(caplog: pytest.LogCaptureFixture) -> 
         await client.start_server()
         try:
             credential = {"Authorization": "Bearer secret"}
-            for path, headers in (("/own", credential), ("/raised", credential), ("/own", {})):
+            ids = set()
+            for path, headers in (("/own", credential), ("/raised", credential), ("/own", {})) * 2:
                 caplog.clear()
                 with caplog.at_level(logging.WARNING, logger="reef.core.http.errors"):
                     answered = await client.get(path, headers=headers)
-                assert answered.status >= 400
+                assert answered.status == (401 if not headers else 404 if path == "/raised" else 409)
+                assert answered.headers["X-Request-ID"] not in ids
+                ids.add(answered.headers["X-Request-ID"])
+                assert (await answered.json())["request_id"] == answered.headers["X-Request-ID"]
                 messages = [record.getMessage() for record in caplog.records if record.name == "reef.core.http.errors"]
                 assert messages == [
                     f"GET {path!r} answered HTTP {answered.status} (request {answered.headers['X-Request-ID']})"
@@ -430,8 +449,10 @@ def test_every_refusal_logs_its_request_id(caplog: pytest.LogCaptureFixture) -> 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_missing_boto3_is_not_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_a_missing_storage_dependency_stays_non_retryable_through_http_translation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import builtins
 
     from reef.artifact.sources import S3Reader
@@ -445,11 +466,35 @@ def test_missing_boto3_is_not_retryable(monkeypatch: pytest.MonkeyPatch) -> None
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", block_boto3)
-    with pytest.raises(Exception) as raised:
+    from reef.artifact.sources import ArtifactSourceError
+
+    with pytest.raises(ArtifactSourceError) as raised:
         S3Reader().open("s3://bucket/prefix")
     response = translate_error(raised.value)
     assert response is not None and response.status == 503
-    assert json.loads(response.text or "")["error"]["retryable"] is False
+    expected = error_body(response)
+    assert expected["error"]["retryable"] is False
+
+    async def run() -> None:
+        app = web.Application(middlewares=[translate_errors])
+
+        async def read(request: web.Request) -> web.Response:
+            S3Reader().open("s3://bucket/" + request.match_info["key"])
+            raise AssertionError("missing package was ignored")
+
+        app.router.add_get("/{key}", read)
+        async with TestClient(TestServer(app)) as client:
+            seen = {expected["request_id"]}
+            for key in ("a", "b", "a"):
+                answer = await client.get("/" + key)
+                assert answer.status == 503
+                body = await answer.json()
+                assert body["error"] == expected["error"]
+                assert body["request_id"] == answer.headers["X-Request-ID"]
+                assert body["request_id"] not in seen
+                seen.add(body["request_id"])
+
+    asyncio.run(run())
 
 
 def concrete_path(template: str) -> str:
@@ -593,8 +638,8 @@ def test_control_route_domain_errors_return_json_envelopes(tmp_path) -> None:
     served(dispatcher, check)
 
 
-@pytest.mark.unit
-def test_inference_domain_errors_match_non_model_and_model_contracts(
+@pytest.mark.integration
+def test_model_and_service_requests_keep_their_wire_contract_across_a_serving_state_change(
     tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Non-model inference routes return JSON envelopes; model routes keep plain-text bodies."""
@@ -637,6 +682,7 @@ def test_inference_domain_errors_match_non_model_and_model_contracts(
             )
 
             sequences = itertools.count(1)
+            stable = coordination.served_models.changed_sequence
             monkeypatch.setattr(coordination.served_models, "changed_sequence", lambda: next(sequences))
             await assert_envelope(
                 await client.get("/reef/scenarios/math/inference/target?model=active", headers=credential),
@@ -644,6 +690,15 @@ def test_inference_domain_errors_match_non_model_and_model_contracts(
                 "unavailable",
                 "The serving state changed during target resolution.",
                 retryable=True,
+            )
+
+            monkeypatch.setattr(coordination.served_models, "changed_sequence", stable)
+            await assert_envelope(
+                await client.get("/reef/scenarios/math/inference/target?model=active", headers=credential),
+                404,
+                "not_found",
+                "The requested model has no serving route.",
+                retryable=False,
             )
 
             unknown = await client.post("/reef/scenarios/math/artifacts/a/v1/unknown", headers=credential, json={})
@@ -684,7 +739,7 @@ def test_inference_domain_errors_match_non_model_and_model_contracts(
         coordination.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("failure", "expect_text_on_model_route"),
     [
@@ -695,16 +750,17 @@ def test_inference_domain_errors_match_non_model_and_model_contracts(
         (web.HTTPBadRequest(text="secret client payload", reason="secret client payload"), False),
     ],
 )
-@pytest.mark.parametrize("is_model_route", [False, True], ids=["service-route", "model-route"])
-def test_translate_errors_aborts_started_stream_without_second_response(
-    caplog: pytest.LogCaptureFixture, failure: Exception, expect_text_on_model_route: bool, is_model_route: bool
+def test_each_failure_aborts_both_response_formats_and_leaves_the_next_request_usable(
+    caplog: pytest.LogCaptureFixture, failure: Exception, expect_text_on_model_route: bool
 ) -> None:
     """Once ``mark_response_started`` ran, ``translate_errors`` aborts instead of writing a second response."""
 
-    async def run() -> None:
+    async def run(is_model_route: bool) -> None:
         app = service_application("secret")
 
         async def failing_stream(request: web.Request) -> web.StreamResponse:
+            if "recover" in request.query:
+                return web.Response(text="recovered")
             response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await response.prepare(request)
             await response.write(b"data: first\n\n")
@@ -732,7 +788,9 @@ def test_translate_errors_aborts_started_stream_without_second_response(
                     writer.close()
                     await writer.wait_closed()
             assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"], bytes(raw)
-            assert b"data: first\n\n" in raw
+            assert raw.count(b"data: first\n\n") == 1
+            assert b"secret client payload" not in raw and b"upstream detail" not in raw
+            assert not raw.endswith(b"0\r\n\r\n")
             messages = [record.getMessage() for record in caplog.records if record.name == "reef.core.http.errors"]
             expected_kind = (
                 f"HTTP {failure.status}" if isinstance(failure, web.HTTPException) else type(failure).__name__
@@ -757,25 +815,32 @@ def test_translate_errors_aborts_started_stream_without_second_response(
                 with pytest.raises(aiohttp.ClientError):
                     await answer.read()
 
-    asyncio.run(run())
+            healthy = await client.get("/stream?recover", headers={"Authorization": "Bearer secret"})
+            assert healthy.status == 200 and await healthy.text() == "recovered"
+
+    for model in (False, True):
+        asyncio.run(run(model))
 
 
 # Fixes: c09af02c5
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(
     st.booleans(),
-    st.integers(0, 6),
+    st.integers(-1, 12),
     st.sampled_from([web.HTTPBadRequest, web.HTTPTooManyRequests, web.HTTPBadGateway]),
 )
+@example(False, -1, web.HTTPTooManyRequests)
 @example(False, 0, web.HTTPTooManyRequests)
+@example(True, 0, web.HTTPBadRequest)
 @example(True, 3, web.HTTPBadGateway)
-def test_only_an_unstarted_stream_can_be_replaced_by_an_http_error(model_route, written, failure):
+def test_only_failures_before_prepare_can_replace_the_response_even_before_any_frame(model_route, written, failure):
     async def run():
+        # -1 fails before prepare, 0 fails after headers and before the first body byte.
         app = service_application("test")
 
         async def stream(request):
-            if written:
+            if written >= 0:
                 response = web.StreamResponse()
                 await response.prepare(request)
                 for index in range(written):
@@ -798,16 +863,19 @@ def test_only_an_unstarted_stream_can_be_replaced_by_an_http_error(model_route, 
                         while chunk := await reader.read(1024):
                             raw.extend(chunk)
                     except ConnectionResetError:
-                        assert written
+                        assert written >= 0
             finally:
                 writer.close()
                 await writer.wait_closed()
-            expected = 200 if written else failure.status_code
+            expected = 200 if written >= 0 else failure.status_code
             assert re.findall(rb"HTTP/1\.[01] (\d{3})", raw) == [str(expected).encode()]
-            if written:
+            if written >= 0:
+                headers, separator, frames = raw.partition(b"\r\n\r\n")
+                assert separator and b"transfer-encoding: chunked" in headers.lower()
+                assert b"content-length:" not in headers.lower()
                 assert b"interrupted" not in raw
-                assert not raw.endswith(b"0\r\n\r\n")
-                assert re.findall(rb"frame-(\d+)\n", raw) == [str(i).encode() for i in range(written)]
+                assert not frames.endswith(b"0\r\n\r\n")
+                assert re.findall(rb"frame-(\d+)\n", frames) == [str(i).encode() for i in range(written)]
             else:
                 assert b"interrupted" in raw
 
