@@ -274,6 +274,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 # The type expression runs even on a miss. Only except* can continue
                 # matching after a handler body ran, on the remainder of the group.
                 handler_imports: set[str] = set()
+                reraised: set[str] = set()
                 for handler in node.handlers:
                     if handler.type:
                         yield from scan([handler.type], interrupted, local_imports)
@@ -284,17 +285,25 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     yield from scan(handler.body, caught, imports)
                     if handler.name:
                         bind(caught, handler.name)
-                    names.update(caught)
+                    if always_raises(handler.body):
+                        reraised.update(caught)
+                    else:
+                        names.update(caught)
                     if imports:
                         handler_imports.update(imports)
-                    if isinstance(node, ast.TryStar):
+                    # No exception can bypass an unconditional handler. A re-raise
+                    # reaches cleanup with the bindings left by that handler.
+                    if handler.type is None or (
+                        isinstance(handler.type, ast.Name) and handler.type.id == "BaseException"
+                    ):
+                        interrupted.clear()
+                    elif isinstance(node, ast.TryStar):
                         interrupted.update(caught)
                 if local_imports is not None:
                     local_imports.update(handler_imports)
                 if node.finalbody:
-                    # An unhandled exception also runs finally, but cannot continue past it.
-                    # An unhandled exception has already evaluated the handler types.
-                    temporary = interrupted - names
+                    # Exceptions enter finally after dispatch but do not continue beyond it.
+                    temporary = (interrupted | reraised) - names
                     names.update(temporary)
                     cleanup_scopes.append((len(class_parents), temporary))
                     yield from scan(node.finalbody, names, local_imports)

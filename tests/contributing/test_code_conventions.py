@@ -497,3 +497,23 @@ ignore = print
     assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == (
         [] if deferred else [3]
     )
+
+
+@pytest.mark.unit
+@given(
+    clause=st.sampled_from(["except", "except BaseException", "except KeyError"]),
+    rebind=st.booleans(),
+    raises=st.booleans(),
+)
+def test_finally_observes_only_reachable_exception_paths(policy, clause, rebind, raises):
+    source = f"""from contextlib import suppress as ignore
+try:
+    raise OSError
+{clause}:
+    {"ignore = print" if rebind else "pass"}
+    {"raise" if raises else "pass"}
+finally:
+    ignore(Exception)
+"""
+    reports = [f.line for f in policy.inspect_source(source, "reef/example.py") if f.subject == "ignore(Exception)"]
+    assert reports == ([8] if not rebind or clause == "except KeyError" else [])
