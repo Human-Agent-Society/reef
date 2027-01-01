@@ -291,3 +291,23 @@ def test_nested_bodies_skip_class_imports_but_the_outer_iterable_sees_them(polic
     )
     findings = policy.inspect_source(source, "reef/example.py")
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == [len(source.splitlines())]
+
+
+@pytest.mark.unit
+@given(
+    alias=st.sampled_from(["ignore", "quiet", "skip_errors"]), error=st.sampled_from(["Exception", "BaseException"])
+)
+def test_finally_observes_interrupted_bindings_only_inside_the_cleanup(
+    policy: ModuleType, alias: str, error: str
+) -> None:
+    source = f"""from contextlib import suppress as {alias}
+try:
+    may_fail()
+    {alias} = other
+finally:
+    with {alias}({error}):
+        cleanup()
+with {alias}({error}):
+    finish()
+"""
+    assert [finding.rule for finding in policy.inspect_source(source, "reef/example.py")] == ["broad-except"]

@@ -242,10 +242,19 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     yield from scan([statement], names, local_imports)
                     interrupted.update(names)
                 yield from scan(node.orelse, names, local_imports)
+                exceptional = interrupted.copy()
                 if node.handlers:
                     yield from alternatives(([handler] for handler in node.handlers), interrupted, local_imports)
                     names.update(interrupted)
-                yield from scan(node.finalbody, names, local_imports)
+                if node.finalbody:
+                    # An unhandled exception also runs finally, but cannot continue past it.
+                    temporary = exceptional - names
+                    names.update(temporary)
+                    cleanup_imports: set[str] = set()
+                    yield from scan(node.finalbody, names, cleanup_imports)
+                    if local_imports is not None:
+                        local_imports.update(cleanup_imports)
+                    names.difference_update(alias for alias in temporary if alias.split(".")[0] not in cleanup_imports)
             elif isinstance(node, ast.Match):
                 yield from scan([node.subject], names, local_imports)
                 cases: list[list[ast.AST]] = [[case] for case in node.cases]
