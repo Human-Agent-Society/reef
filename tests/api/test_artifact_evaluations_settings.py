@@ -41,7 +41,7 @@ from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
 from reef.control.evaluations.automatic import NewArtifact, NewArtifacts
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import CommitPendingError, InternalError
+from reef.core.errors import CommitPendingError, InternalError, ServiceUnavailableError
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND, rollout_of
@@ -178,10 +178,14 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
                 number = scenario.commit_number
                 commit = replace(commit, commit_number=number + 1)
                 scenario.store.append_commit(expected_commit_number=number, commit=commit)
-                scenario.commits.advance_to(commit)
                 [notification] = NewArtifact.published(commit)
+                # SQL has committed, but the trainer still has to finish or retry this commit. A catalog
+                # cached for the previous commit cannot prove that this component was carried over.
+                with pytest.raises(ServiceUnavailableError, match="trainer"):
+                    evaluations.automatic.deliver(notification)
                 document = scenario.store.states.open(PENDING_EVALUATIONS).state_document(notification.key)
                 assert document is not None
+                scenario.commits.advance_to(commit)
             if restart:
                 # A fresh reader has no process-local notification of this durable commit.
                 evaluations.close()
@@ -208,6 +212,85 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
             off = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"artifact_evaluation": None})
             assert (await off.json())["artifact_evaluation"] is None
             assert evaluations.automatic.evaluate_new(NewArtifact("s", artifact_id, None, "r")) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("resume", [False, True])
+def test_an_interrupted_automatic_start_keeps_supersession_until_an_operator_takes_over(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    evaluations = assemble_evaluations(dispatcher)
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            evaluations.configure(
+                "s", {"artifact_evaluation": {"harness": {"name": "terminus-2"}, "supersede_older": True}}
+            )
+            with dispatcher.lifecycle.access.locked("s") as scenario:
+                snapshot = next(
+                    row["snapshot"]
+                    for row in scenario.artifact_catalog.artifact_rows()
+                    if row["artifact_id"] == artifact_id
+                )
+                store = scenario.store.evaluations
+                journal = scenario.store.states.open(PENDING_EVALUATIONS)
+
+            def publish() -> NewArtifact:
+                with dispatcher.lifecycle.access.locked("s") as current:
+                    commit = CommitRecord(
+                        scenario="s",
+                        commit_number=current.commit_number + 1,
+                        snapshot=snapshot,
+                        selection=ArtifactSelection({"weights": artifact_id}),
+                        checkpoint=True,
+                        algorithm_state={},
+                        high_water_sequence=0,
+                        high_water_offset=0,
+                    )
+                    current.store.append_commit(expected_commit_number=current.commit_number, commit=commit)
+                    current.commits.advance_to(commit)
+                    [new] = NewArtifact.published(commit)
+                    return new
+
+            evaluations.automatic.deliver(publish())
+            [older] = store.active()
+            store.begin(older.evaluation_id)
+            second = publish()
+            document = journal.state_document(second.key)
+            assert document is not None
+
+            def fail_append(work):
+                raise OSError("queue interrupted")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(evaluations.queue, "append", fail_append)
+                with pytest.raises(OSError, match="queue interrupted"):
+                    evaluations.automatic.deliver(second)
+            [interrupted, still_running] = store.active()
+            assert still_running.evaluation_id == older.evaluation_id
+            assert journal.state_document(second.key) == document
+            evaluations.automatic.deliver(second)
+            assert store.read(older.evaluation_id).stop_reason == "cancelled"
+            [replayed] = store.active()
+            assert replayed.evaluation_id == interrupted.evaluation_id
+            assert journal.state_document(second.key) is None
+            assert replayed.evaluation_id in evaluations.automatic.automatic_evaluations["s", "weights"]
+            store.begin(replayed.evaluation_id)
+            if resume:
+                evaluations.cancel("s", replayed.evaluation_id)
+                evaluations.run_again("s", replayed.evaluation_id, "resume")
+                # A crash before acknowledging the publication must not reclaim this run on restart.
+                journal.write_state_document(key=second.key, document=document)
+            restarted = assemble_evaluations(dispatcher)
+            restarted.automatic.deliver(second)
+            restarted.automatic.deliver(publish())
+            previous = store.read(replayed.evaluation_id)
+            assert previous.state == ("running" if resume else "failed")
+            assert len(store.newest()) == 3
 
     asyncio.run(run())
 

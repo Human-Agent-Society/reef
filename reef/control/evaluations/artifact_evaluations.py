@@ -40,7 +40,12 @@ from typing import Literal, cast
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
 from reef.control.evaluations.admission import EvaluationAdmission
-from reef.control.evaluations.automatic import AUTOMATIC_START_PREFIX, AutomaticEvaluations, NewArtifacts
+from reef.control.evaluations.automatic import (
+    AUTOMATIC_START_PREFIX,
+    RELEASED_AUTOMATIC,
+    AutomaticEvaluations,
+    NewArtifacts,
+)
 from reef.control.evaluations.retries import RolloutAdmission, plan_rerun
 from reef.control.evaluations.scheduling import apply_admission
 from reef.control.scenario.scenario import Scenario
@@ -367,6 +372,14 @@ class ArtifactEvaluations:
                     raise EvaluationStateConflictError(lost_error)
                 template_work_items.append(template_work(rollout_of(source)))
 
+            # A replay of the automatic start must never reclaim a run taken over by an operator.
+            # Keep the release across restarts, before making any of the operator's work runnable.
+            if start_store is not None and self.access.registry.storage.journals_automatic_evaluations:
+                start_id = start_store.start_ids([evaluation_id]).get(evaluation_id, "")
+                if start_id.startswith(AUTOMATIC_START_PREFIX):
+                    current.store.states.open(RELEASED_AUTOMATIC).write_state_document(
+                        key=evaluation_id, document="true"
+                    )
             # Change the evaluation and its items.
             if request.max_concurrent_rollouts != stored.request.max_concurrent_rollouts:
                 # The settles that follow read the new limit from the store.

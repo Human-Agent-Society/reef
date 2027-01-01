@@ -283,8 +283,9 @@ class CommitHistoryScenarioStore(ScenarioStore):
                     f"{checkpoint_commit_number}; the history is corrupt"
                 )
             last_commit_number = records[-1].commit_number if records else 0
-            if checkpoint is not None and checkpoint_commit_number > last_commit_number:
-                head = checkpoint
+            adopted = checkpoint if checkpoint_commit_number > last_commit_number else None
+            if adopted is not None:
+                head = adopted
                 self._commit_history.append(head)
             elif applicable:
                 head = applicable[-1]
@@ -293,7 +294,11 @@ class CommitHistoryScenarioStore(ScenarioStore):
             else:
                 head = None
             self._initial_commit_number = checkpoint_commit_number if head is None else head.commit_number
-            return head
+        # A lazy load can adopt a published checkpoint after the startup journal scan.
+        # Notify only after its commit and any automatic evaluation are durable.
+        if adopted is not None and self.durable:
+            notify_committed(self.observers, adopted)
+        return head
 
     def close(self) -> None:
         with self._lock:

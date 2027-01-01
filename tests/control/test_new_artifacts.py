@@ -528,3 +528,107 @@ def test_publication_and_the_pending_evaluation_commit_and_roll_back_together(re
             [document] = journal.state_documents().values()
         assert json.loads(document)["settings"] == configured
         assert NewArtifact(**json.loads(document)["new"]) == NewArtifact("s", "a1", None, "rev", 1)
+
+
+@pytest.mark.integration
+@settings(deadline=None, max_examples=6)
+@given(commit_number=st.integers(1, 100), retries=st.integers(0, 3))
+def test_lazy_checkpoint_recovery_wakes_the_automatic_reader_once(commit_number, retries):
+    observer = NewArtifacts()
+    with (
+        TemporaryDirectory() as directory,
+        contextlib.closing(SQLiteScenarioStorage(Path(directory), observers=(observer,))) as storage,
+    ):
+        storage.write_settings("s", ScenarioSettings(artifact_evaluation=automatic_settings(True)))
+        commit = CommitRecord(
+            scenario="s",
+            commit_number=commit_number,
+            snapshot=SnapshotRef("rev", None),
+            selection=ArtifactSelection({"model": "a1"}),
+            checkpoint=True,
+            algorithm_state={},
+            high_water_sequence=0,
+            high_water_offset=0,
+        )
+        with contextlib.closing(storage.open("s")) as session:
+            for _ in range(retries + 1):
+                assert session.recover(checkpoint=commit) == commit
+            new = observer.queue.get_nowait()
+            assert new == NewArtifact("s", "a1", None, "rev", commit_number)
+            assert observer.queue.empty()
+            assert session.states.open(PENDING_EVALUATIONS).state_document_keys() == (new.key,)
+
+
+def test_automatic_recovery_retries_only_unread_scenarios_and_keeps_live_commits_in_order(
+    idle_dispatcher, tmp_path, monkeypatch
+):
+    from reef.control.evaluations import automatic
+
+    monkeypatch.setattr(automatic, "MODEL_RETRY_SECONDS", 0.0)
+    reader = assemble_evaluations(idle_dispatcher).automatic
+    registry = reader.access.registry
+    monkeypatch.setattr(registry.directory, "has", lambda name: True)
+    monkeypatch.setattr(registry.directory, "names", lambda: ("delayed", "ready"))
+    observer = NewArtifacts()
+    calls = []
+    delivered = []
+    with contextlib.closing(SQLiteScenarioStorage(tmp_path / "scenarios")) as storage:
+        monkeypatch.setattr(registry, "storage", storage)
+        read = storage.state_reads
+
+        @contextlib.contextmanager
+        def sometimes_fails(name):
+            calls.append(name)
+            if name == "delayed" and calls.count(name) == 1:
+                raise RuntimeError("PostgreSQL record store has been archived")
+            with read(name) as states:
+                yield states
+
+        monkeypatch.setattr(storage, "state_reads", sometimes_fails)
+        monkeypatch.setattr(reader, "deliver", lambda new: delivered.append((new.scenario, new.commit_number)))
+        for name, count in (("delayed", 2), ("ready", 1)):
+            storage.write_settings(name, ScenarioSettings(artifact_evaluation=automatic_settings(True)))
+            with contextlib.closing(storage.open(name)) as session:
+                session.states.open(PENDING_EVALUATIONS).write_state_document(key="000", document="invalid")
+                for number in range(1, count + 1):
+                    commit = CommitRecord(
+                        scenario=name,
+                        commit_number=number,
+                        snapshot=SnapshotRef(f"rev{number}", None),
+                        selection=ArtifactSelection({"model": f"a{number}"}),
+                        checkpoint=True,
+                        algorithm_state={},
+                        high_water_sequence=0,
+                        high_water_offset=0,
+                    )
+                    session.append_commit(expected_commit_number=number - 1, commit=commit)
+                if name == "delayed":
+                    observer.record_committed(commit)
+        observer.queue.put(NewArtifact("live", "a3", "model", "rev3", 3))
+        observer.queue.put(None)
+        reader.recover_and_read(observer)
+    assert calls == ["delayed", "ready", "delayed"]
+    assert delivered == [("ready", 1), ("delayed", 1), ("delayed", 2), ("live", 3)]
+
+
+@pytest.mark.parametrize("requested", [(), ("add",)])
+def test_a_missing_eval_task_keeps_later_candidates_of_the_component_waiting(idle_dispatcher, monkeypatch, requested):
+    evaluations = assemble_evaluations(idle_dispatcher)
+    settings = ArtifactEvaluationSettings(harness={"name": "terminus-2"})
+    observer = NewArtifacts()
+    tasks = {}
+    delivered = []
+
+    def deliver(new):
+        if new.scenario == "import":
+            tasks["add"] = "digest"
+            return
+        evaluations.admission.evaluated_tasks("s", requested, settings, tasks)
+        delivered.append(new.artifact_id)
+
+    monkeypatch.setattr(evaluations.automatic, "deliver", deliver)
+    for name, artifact in (("s", "first"), ("s", "second"), ("import", "task"), ("s", "third")):
+        observer.queue.put(NewArtifact(name, artifact, "model", "rev"))
+    observer.queue.put(None)
+    evaluations.automatic.read_new_artifacts(observer)
+    assert delivered == ["first", "second", "third"]

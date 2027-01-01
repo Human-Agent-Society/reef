@@ -7,12 +7,13 @@ import json
 import logging
 import queue
 import threading
+import time
 from dataclasses import replace
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
-from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
+from reef.control.evaluations.admission import EvaluationAdmission, MissingEvaluationTasksError, ModelNotReadyError
 from reef.core.errors import ServiceUnavailableError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 #: The wait before a new artifact whose scenario has not loaded its model yet is tried again, in seconds.
 MODEL_RETRY_SECONDS = 10.0
 AUTOMATIC_START_PREFIX = "reef-automatic:"
+RELEASED_AUTOMATIC = "released-automatic-evaluations"
 
 
 class NewArtifacts(CommitObserver):
@@ -77,46 +79,71 @@ class AutomaticEvaluations:
         self.pending_cancel_cleanup: dict[tuple[str, str], set[str]] = {}
         self.unresolved_cancels: dict[tuple[str, str], set[str]] = {}
 
-    def pending(self) -> list[NewArtifact]:
-        """Read only the journal, without loading scenarios or opening inference engines."""
+    def pending(self, scenario: str) -> list[NewArtifact]:
+        """Read one journal without loading its scenario. A damaged entry cannot hide later entries."""
         registry = self.access.registry
-        events: list[NewArtifact] = []
-        if registry.storage.journals_automatic_evaluations:
-            for name in registry.directory.names():
-                with registry.lock_for(name):
-                    if not registry.directory.has(name):
-                        continue
-                    with registry.storage.state_reads(name) as states:
-                        documents = states.open(PENDING_EVALUATIONS).state_documents()
-                    events.extend(NewArtifact(**json.loads(document)["new"]) for document in documents.values())
+        with registry.lock_for(scenario):
+            if not registry.directory.has(scenario):
+                return []
+            with registry.storage.state_reads(scenario) as states:
+                documents = states.open(PENDING_EVALUATIONS).state_documents()
+        events = []
+        for key, document in documents.items():
+            try:
+                new = NewArtifact(**json.loads(document)["new"])
+                if new.component is not None and not isinstance(new.component, str):
+                    raise ValueError("invalid component of pending publication")
+                if new.scenario != scenario or new.key != key:
+                    raise ValueError("publication does not match its journal key")
+                events.append(new)
+            except (KeyError, TypeError, ValueError):
+                logger.exception("invalid pending automatic evaluation %s of %s", key, scenario)
         return events
 
     def recover_and_read(self, new_artifacts: NewArtifacts) -> None:
-        """Drain older commits before their live notifications, retrying interrupted startup reads."""
-        while True:
-            try:
-                pending = self.pending()
-            except (SQLAlchemyError, ReefError, OSError):
-                logger.exception("could not read pending automatic evaluations")
-                if new_artifacts.closed.wait(MODEL_RETRY_SECONDS):
-                    return
-            else:
-                self.read_new_artifacts(new_artifacts, pending)
-                return
+        """Discover the names once. Only scenarios that could not be read need another scan."""
+        registry = self.access.registry
+        scenarios: tuple[str, ...] = ()
+        if registry.storage.journals_automatic_evaluations:
+            while True:
+                try:
+                    scenarios = registry.directory.names()
+                    break
+                except (SQLAlchemyError, ReefError, OSError, RuntimeError):
+                    logger.exception("could not list scenarios with pending automatic evaluations")
+                    if new_artifacts.closed.wait(MODEL_RETRY_SECONDS):
+                        return
+        self.read_new_artifacts(new_artifacts, scenarios)
 
-    def read_new_artifacts(self, new_artifacts: NewArtifacts, pending: list[NewArtifact] | None = None) -> None:
-        """Queue the evaluation of each new artifact that ``new_artifacts`` reports, until it reports None. An artifact
-        whose scenario has not loaded its model yet (``ModelNotReadyError``) waits, and is tried again every
-        ``MODEL_RETRY_SECONDS`` and with each new artifact. The later artifacts of the same component wait behind it, so
-        that their evaluations start in commit order: ``supersede_older_automatic`` cancels the ones that started first.
-        Those that still wait at the end are not evaluated, and the log names each."""
-        waiting = pending or []
-        timeout = 0.0 if waiting else None
+    def read_new_artifacts(self, new_artifacts: NewArtifacts, scenarios: tuple[str, ...] = ()) -> None:
+        """Deliver the journal before live notifications for each scenario.
+
+        A failed journal read defers only its scenario. Its next read includes any live publications skipped
+        meanwhile. A missing model or task defers just that component, so supersession follows commit order.
+        """
+        waiting: list[NewArtifact] = []
+        unread = dict.fromkeys(scenarios)
+        retry_at = 0.0
         while True:
+            due: list[NewArtifact] = []
+            if unread and time.monotonic() >= retry_at:
+                for scenario in tuple(unread):
+                    if new_artifacts.closed.is_set():
+                        return
+                    try:
+                        due.extend(self.pending(scenario))
+                    except (SQLAlchemyError, ReefError, OSError, RuntimeError):
+                        logger.exception("could not read pending automatic evaluations of %s", scenario)
+                    else:
+                        unread.pop(scenario)
+                retry_at = time.monotonic() + MODEL_RETRY_SECONDS
+            timeout = MODEL_RETRY_SECONDS if waiting else None
+            if unread:
+                timeout = max(0.0, retry_at - time.monotonic())
             try:
-                new = new_artifacts.queue.get(timeout=timeout)
+                new = new_artifacts.queue.get(timeout=0.0 if due else timeout)
             except queue.Empty:
-                due = waiting
+                pass
             else:
                 if new is None:
                     for artifact in waiting:
@@ -126,25 +153,29 @@ class AutomaticEvaluations:
                             artifact.scenario,
                         )
                     return
-                due = [*waiting, new]
+                if new.scenario not in unread:
+                    due.append(new)
+            due = [*waiting, *due]
             waiting = []
+            blocked: set[tuple[str, str | None]] = set()
             for artifact in due:
-                if any((each.scenario, each.component) == (artifact.scenario, artifact.component) for each in waiting):
+                key = (artifact.scenario, artifact.component)
+                if key not in blocked:
+                    try:
+                        self.deliver(artifact)
+                    except (ModelNotReadyError, MissingEvaluationTasksError):
+                        blocked.add(key)
+                    except (ServiceUnavailableError, SQLAlchemyError, OSError, RuntimeError):
+                        logger.warning("will retry automatic evaluation of %s", artifact.artifact_id, exc_info=True)
+                        blocked.add(key)
+                    except Exception:
+                        logger.exception(
+                            "could not queue the evaluation of artifact %s of %s",
+                            artifact.artifact_id,
+                            artifact.scenario,
+                        )
+                if key in blocked:
                     waiting.append(artifact)
-                    continue
-                try:
-                    self.deliver(artifact)
-                except ModelNotReadyError:
-                    waiting.append(artifact)
-                except (ServiceUnavailableError, SQLAlchemyError, OSError):
-                    logger.warning("will retry automatic evaluation of %s", artifact.artifact_id, exc_info=True)
-                    waiting.append(artifact)
-                except Exception:
-                    logger.exception(
-                        "could not queue the evaluation of artifact %s of %s", artifact.artifact_id, artifact.scenario
-                    )
-
-            timeout = MODEL_RETRY_SECONDS if waiting else None
 
     def deliver(self, new: NewArtifact) -> None:
         """A duplicate wakeup costs a document read and no scenario load."""
@@ -179,17 +210,24 @@ class AutomaticEvaluations:
         self, new: NewArtifact, settings: ArtifactEvaluationSettings, start: tuple[str, str] | None
     ) -> StoredEvaluation | None:
         """Evaluate a new artifact once, skipping components carried from an earlier snapshot."""
-        with self.access.locked(new.scenario) as current:
-            made = any(
-                row["artifact_id"] == new.artifact_id and row["snapshot"].revision == new.revision
-                for row in current.artifact_catalog.artifact_rows()
-            )
-        if not made:
-            return None
         if settings.component is None and new.component is not None:
             settings = replace(settings, component=new.component)
         elif settings.component is not None and new.component not in (None, settings.component):
             # Another component's trainer published the artifact: these settings evaluate their own component.
+            return None
+        with self.access.locked(new.scenario) as current:
+            # SQL can be ahead while the trainer retries completion of the commit. In that case the
+            # catalog can still be cached for the previous commit, even after the observer reported this one.
+            if start is not None and new.commit_number is not None and current.commit_number < new.commit_number:
+                raise ServiceUnavailableError("the trainer has not finished publishing the artifact")
+            revisions = {
+                row["snapshot"].revision
+                for row in current.artifact_catalog.artifact_rows()
+                if row["artifact_id"] == new.artifact_id
+            }
+        if not revisions and start is not None:
+            raise ServiceUnavailableError("the published artifact is not in the catalog yet")
+        if new.revision not in revisions:
             return None
         if start is None:
             accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued")
@@ -200,20 +238,27 @@ class AutomaticEvaluations:
                     raise ValueError("durable automatic evaluations require keyed starts")
                 previous = evaluations.read_started(*start)
                 if previous is not None:
-                    existing, work = previous
-                    if work is not None and existing.state in ("queued", "running"):
-                        existing = self.admission.results.publish_start(evaluations, existing, work)
-            if previous is not None:
-                self.admission.results.settle(new.scenario, existing.evaluation_id)
-                return existing
-            accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued", start=start)
+                    accepted, work = previous
+                    if accepted.state not in ("queued", "running"):
+                        return accepted
+                    if work is not None:
+                        accepted = self.admission.results.publish_start(evaluations, accepted, work)
+            if previous is None:
+                accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued", start=start)
             self.admission.results.settle(new.scenario, accepted.evaluation_id)
         if accepted is None:
             return None
         _, component = accepted.request.evaluated_artifact()
         key = (new.scenario, component)
-        with self.automatic_lock:
-            self.automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
+        # Admission and replay both register automatic ownership. An operator may already have resumed
+        # the run between the queue write and this point, including in a previous control process.
+        with self.access.locked(new.scenario) as current:
+            if start is not None:
+                released = current.store.states.open(RELEASED_AUTOMATIC)
+                if released.state_document(accepted.evaluation_id) is not None:
+                    return accepted
+            with self.automatic_lock:
+                self.automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
         if settings.supersede_older:
             try:
                 self.supersede_older_automatic(new.scenario, accepted)
@@ -334,8 +379,21 @@ class AutomaticEvaluations:
         with self.automatic_lock:
             tracked = set(self.automatic_evaluations.get(key, ()))
         pending_cleanup, cleaned_up = self.retry_pending_cancel_cleanup(scenario, component)
+        recovered: set[str] = set()
         with self.access.locked(scenario) as current:
-            active = current.store.evaluations.active()
+            store = current.store.evaluations
+            active = store.active()
+            # An acknowledged start has no pending journal entry to replay after a restart. Its reserved
+            # start ID still distinguishes it from a manual run. Inspect only untracked active peers.
+            if isinstance(store, KeyedEvaluationStore) and self.access.registry.storage.journals_automatic_evaluations:
+                peers = [
+                    item.evaluation_id
+                    for item in active
+                    if item.request.component == component and item.evaluation_id not in tracked
+                ]
+                for evaluation_id, start_id in store.start_ids(peers).items():
+                    if start_id.startswith(AUTOMATIC_START_PREFIX):
+                        recovered.add(evaluation_id)
         active_tracked: set[str] = {accepted.evaluation_id}
         to_cancel: list[str] = []
         for other in active:
@@ -352,7 +410,7 @@ class AutomaticEvaluations:
                 continue
             if other.created_at > accepted.created_at:
                 continue
-            if other.state == "queued" or other.evaluation_id in tracked:
+            if other.state == "queued" or other.evaluation_id in tracked or other.evaluation_id in recovered:
                 to_cancel.append(other.evaluation_id)
         cancelled: set[str] = set()
         failed_cancel: set[str] = set()
@@ -373,7 +431,12 @@ class AutomaticEvaluations:
                         continue
                     if candidate.created_at > accepted.created_at:
                         continue
-                    if candidate.state != "queued" and not still_tracked:
+                    if (
+                        self.access.registry.storage.journals_automatic_evaluations
+                        and current.store.states.open(RELEASED_AUTOMATIC).state_document(evaluation_id) is not None
+                    ):
+                        continue
+                    if candidate.state != "queued" and not still_tracked and evaluation_id not in recovered:
                         continue
                     self.admission.results.cancel_active(scenario, current.store.evaluations, evaluation_id)
             except Exception:
