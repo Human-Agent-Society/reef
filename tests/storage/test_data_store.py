@@ -5581,6 +5581,20 @@ def test_pruning_with_lifecycle_scans_deleted_items_once_across_live_pages(store
     assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [live.item_id]
 
 
+def live_record_sizes(connection, items, nodes):
+    """Measure the retained row and node bytes independently of the pruning counters."""
+    return {
+        row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+        for row in connection.execute(
+            select(
+                items.c.item_id,
+                func.length(items.c.content_json).label("row_bytes"),
+                nodes.c.body_bytes.label("node_bytes"),
+            ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+        ).mappings()
+    }
+
+
 @pytest.mark.parametrize("children", [2, 3], ids=["orphaned-parent", "remaining-sibling"])
 def test_pruning_with_lifecycle_handles_concurrent_delete_of_sibling(store, monkeypatch, children):
     from reef.storage.sql.data import retention as retention_module
@@ -5602,16 +5616,7 @@ def test_pruning_with_lifecycle_handles_concurrent_delete_of_sibling(store, monk
                 .where(deleted.c.item_id == parent.item_id)
             ).scalar_one()
         )
-        sizes_by_id = {
-            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-            for row in connection.execute(
-                select(
-                    items.c.item_id,
-                    func.length(items.c.content_json).label("row_bytes"),
-                    nodes.c.body_bytes.label("node_bytes"),
-                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-            ).mappings()
-        }
+        sizes_by_id = live_record_sizes(connection, items, nodes)
     sibling_bytes = sum(sizes_by_id[item.item_id] for item in remaining)
     assert parent_node_bytes > sibling_bytes
     if remaining:
@@ -5678,16 +5683,7 @@ def test_pruning_with_lifecycle_skips_held_bytes_while_shared_parent_unchanged(s
 
     with store.transaction(read_only=True) as connection:
         items, nodes = store.items_table, store.nodes_table
-        sizes_by_id = {
-            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-            for row in connection.execute(
-                select(
-                    items.c.item_id,
-                    func.length(items.c.content_json).label("row_bytes"),
-                    nodes.c.body_bytes.label("node_bytes"),
-                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-            ).mappings()
-        }
+        sizes_by_id = live_record_sizes(connection, items, nodes)
 
     original_held_bytes = store.record_retention.held_bytes
     held_bytes_calls = 0
@@ -5766,16 +5762,7 @@ def test_pruning_with_lifecycle_drops_credit_of_concurrently_purged_inactive_nod
                 .where(deleted.c.item_id == inactive_only.item_id)
             ).scalar_one()
         )
-        sizes_by_id = {
-            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-            for row in connection.execute(
-                select(
-                    items.c.item_id,
-                    func.length(items.c.content_json).label("row_bytes"),
-                    nodes.c.body_bytes.label("node_bytes"),
-                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-            ).mappings()
-        }
+        sizes_by_id = live_record_sizes(connection, items, nodes)
     assert inactive_only_node_bytes > sizes_by_id[large_unrelated.item_id] > 0
 
     original_held_bytes = store.record_retention.held_bytes
@@ -5883,16 +5870,7 @@ def test_pruning_with_lifecycle_drops_credit_of_purged_promoted_node(store, monk
                 .where(deleted.c.item_id == parent_two.item_id)
             ).scalar_one()
         )
-        sizes_by_id = {
-            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-            for row in connection.execute(
-                select(
-                    items.c.item_id,
-                    func.length(items.c.content_json).label("row_bytes"),
-                    nodes.c.body_bytes.label("node_bytes"),
-                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-            ).mappings()
-        }
+        sizes_by_id = live_record_sizes(connection, items, nodes)
     assert parent_one_node_bytes > sizes_by_id[large_unrelated.item_id] > 0
 
     original_held_bytes = store.record_retention.held_bytes
@@ -5942,7 +5920,7 @@ def test_pruning_with_lifecycle_drops_credit_of_purged_promoted_node(store, monk
     assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [survivor.item_id]
 
 
-def test_pruning_with_lifecycle_stops_after_concurrent_unrelated_delete(store, monkeypatch):
+def check_delete_stops_lifecycle_prune(store, monkeypatch, *, other=None):
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
@@ -5962,16 +5940,7 @@ def test_pruning_with_lifecycle_stops_after_concurrent_unrelated_delete(store, m
                 .where(deleted.c.item_id == parent.item_id)
             ).scalar_one()
         )
-        sizes_by_id = {
-            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-            for row in connection.execute(
-                select(
-                    items.c.item_id,
-                    func.length(items.c.content_json).label("row_bytes"),
-                    nodes.c.body_bytes.label("node_bytes"),
-                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-            ).mappings()
-        }
+        sizes_by_id = live_record_sizes(connection, items, nodes)
 
     # Budget equals the three surviving children plus their shared archived parent, so deleting ``unrelated`` after
     # ``first`` is evicted brings held bytes exactly to ``max_bytes`` while ``parent`` still has three live children.
@@ -5992,7 +5961,10 @@ def test_pruning_with_lifecycle_stops_after_concurrent_unrelated_delete(store, m
         result = original_evict(owner, rows)
         if not deleted_unrelated:
             deleted_unrelated = True
-            assert store.delete("acme", unrelated.item_id) is True
+            if other is None:
+                assert store.delete("acme", unrelated.item_id) is True
+            else:
+                assert other.deleted_items.delete("acme", unrelated.item_id, permanent=True) is True
         return result
 
     monkeypatch.setattr(store.record_retention, "held_bytes", spy_held_bytes)
@@ -6016,10 +5988,11 @@ def test_pruning_with_lifecycle_stops_after_concurrent_unrelated_delete(store, m
     ]
 
 
-def test_pruning_with_lifecycle_stops_after_external_sqlite_delete(tmp_path, monkeypatch):
-    from reef.storage.sql.data import retention as retention_module
+def test_pruning_with_lifecycle_stops_after_concurrent_unrelated_delete(store, monkeypatch):
+    check_delete_stops_lifecycle_prune(store, monkeypatch)
 
-    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+
+def test_pruning_with_lifecycle_stops_after_external_sqlite_delete(tmp_path, monkeypatch):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     data_dir = tmp_path / "data"
     with (
@@ -6027,135 +6000,7 @@ def test_pruning_with_lifecycle_stops_after_external_sqlite_delete(tmp_path, mon
         closing(SQLiteDataStore(data_dir, task_files)) as store,
         closing(SQLiteDataStore(data_dir, task_files)) as other,
     ):
-        parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
-        unrelated = inference_record("unrelated", "u" * 2000)
-        store.create("acme", [parent, first, second, third, fourth, unrelated])
-        install_external_retention(store)
-        store.deleted_items.lifecycle.archive("acme", [parent.item_id])
-
-        with store.transaction(read_only=True) as connection:
-            items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
-            parent_node_bytes = int(
-                connection.execute(
-                    select(nodes.c.body_bytes)
-                    .join(deleted, deleted.c.sequence == nodes.c.node_sequence)
-                    .where(deleted.c.item_id == parent.item_id)
-                ).scalar_one()
-            )
-            sizes_by_id = {
-                row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-                for row in connection.execute(
-                    select(
-                        items.c.item_id,
-                        func.length(items.c.content_json).label("row_bytes"),
-                        nodes.c.body_bytes.label("node_bytes"),
-                    ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-                ).mappings()
-            }
-
-        max_bytes = parent_node_bytes + sum(sizes_by_id[item.item_id] for item in (second, third, fourth))
-        original_held_bytes = store.record_retention.held_bytes
-        held_bytes_calls = 0
-
-        def spy_held_bytes(*args, **kwargs):
-            nonlocal held_bytes_calls
-            held_bytes_calls += 1
-            return original_held_bytes(*args, **kwargs)
-
-        original_evict = store.record_retention.evict_records
-        deleted_externally = False
-
-        def evict_then_delete_externally(owner, rows):
-            nonlocal deleted_externally
-            result = original_evict(owner, rows)
-            if not deleted_externally:
-                deleted_externally = True
-                assert other.deleted_items.delete("acme", unrelated.item_id, permanent=True) is True
-            return result
-
-        monkeypatch.setattr(store.record_retention, "held_bytes", spy_held_bytes)
-        monkeypatch.setattr(store.record_retention, "evict_records", evict_then_delete_externally)
-
-        evicted = store.record_retention.prune(max_bytes)
-
-        assert deleted_externally is True
-        assert evicted == 1
-        assert held_bytes_calls == 2
-        assert store.record_retention.held_bytes() == max_bytes
-        assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [
-            second.item_id,
-            third.item_id,
-            fourth.item_id,
-        ]
-
-
-def check_external_delete_stops_lifecycle_prune(store, other, monkeypatch):
-    from reef.storage.sql.data import retention as retention_module
-
-    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
-
-    parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
-    unrelated = inference_record("unrelated", "u" * 2000)
-    store.create("acme", [parent, first, second, third, fourth, unrelated])
-    install_external_retention(store)
-    store.deleted_items.lifecycle.archive("acme", [parent.item_id])
-
-    with store.transaction(read_only=True) as connection:
-        items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
-        parent_node_bytes = int(
-            connection.execute(
-                select(nodes.c.body_bytes)
-                .join(deleted, deleted.c.sequence == nodes.c.node_sequence)
-                .where(deleted.c.item_id == parent.item_id)
-            ).scalar_one()
-        )
-        sizes_by_id = {
-            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-            for row in connection.execute(
-                select(
-                    items.c.item_id,
-                    func.length(items.c.content_json).label("row_bytes"),
-                    nodes.c.body_bytes.label("node_bytes"),
-                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-            ).mappings()
-        }
-
-    max_bytes = parent_node_bytes + sum(sizes_by_id[item.item_id] for item in (second, third, fourth))
-    original_held_bytes = store.record_retention.held_bytes
-    held_bytes_calls = 0
-
-    def spy_held_bytes(*args, **kwargs):
-        nonlocal held_bytes_calls
-        held_bytes_calls += 1
-        return original_held_bytes(*args, **kwargs)
-
-    original_evict = store.record_retention.evict_records
-    deleted_externally = False
-
-    def evict_then_delete_externally(owner, rows):
-        nonlocal deleted_externally
-        result = original_evict(owner, rows)
-        if not deleted_externally:
-            deleted_externally = True
-            assert other.deleted_items.delete("acme", unrelated.item_id, permanent=True) is True
-        return result
-
-    monkeypatch.setattr(store.record_retention, "held_bytes", spy_held_bytes)
-    monkeypatch.setattr(store.record_retention, "evict_records", evict_then_delete_externally)
-
-    evicted = store.record_retention.prune(max_bytes)
-
-    assert deleted_externally is True
-    assert evicted == 1
-    assert held_bytes_calls == 2
-    assert store.record_retention.held_bytes() == max_bytes
-    assert store.read("acme", unrelated.item_id) is None
-    assert store.read_reference("acme", parent.item_id).content == parent.content
-    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [
-        second.item_id,
-        third.item_id,
-        fourth.item_id,
-    ]
+        check_delete_stops_lifecycle_prune(store, monkeypatch, other=other)
 
 
 def test_pruning_with_lifecycle_stops_after_external_delete_without_data_version(tmp_path, monkeypatch):
@@ -6169,7 +6014,7 @@ def test_pruning_with_lifecycle_stops_after_external_delete_without_data_version
         assert store.in_memory is False
         monkeypatch.setattr(store, "data_version", lambda: None)
         assert store.data_version() is None
-        check_external_delete_stops_lifecycle_prune(store, other, monkeypatch)
+        check_delete_stops_lifecycle_prune(store, monkeypatch, other=other)
 
 
 def test_pruning_with_lifecycle_stops_after_external_postgres_delete(postgres_config, tmp_path, monkeypatch):
@@ -6182,7 +6027,7 @@ def test_pruning_with_lifecycle_stops_after_external_postgres_delete(postgres_co
     ):
         assert store.in_memory is False
         assert store.data_version() is None
-        check_external_delete_stops_lifecycle_prune(store, other, monkeypatch)
+        check_delete_stops_lifecycle_prune(store, monkeypatch, other=other)
 
 
 def test_pruning_with_lifecycle_observes_delete_committed_during_data_version(tmp_path, monkeypatch):
@@ -6206,16 +6051,7 @@ def test_pruning_with_lifecycle_observes_delete_committed_during_data_version(tm
                     .where(deleted.c.item_id == parent.item_id)
                 ).scalar_one()
             )
-            sizes_by_id = {
-                row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-                for row in connection.execute(
-                    select(
-                        items.c.item_id,
-                        func.length(items.c.content_json).label("row_bytes"),
-                        nodes.c.body_bytes.label("node_bytes"),
-                    ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-                ).mappings()
-            }
+            sizes_by_id = live_record_sizes(connection, items, nodes)
 
         max_bytes = parent_node_bytes + sum(sizes_by_id[item.item_id] for item in (second, third, fourth))
         original_held_bytes = store.record_retention.held_bytes
@@ -6282,16 +6118,7 @@ def test_pruning_with_lifecycle_stops_after_concurrent_delete_without_shared_par
 
     with store.transaction(read_only=True) as connection:
         items, nodes = store.items_table, store.nodes_table
-        sizes_by_id = {
-            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-            for row in connection.execute(
-                select(
-                    items.c.item_id,
-                    func.length(items.c.content_json).label("row_bytes"),
-                    nodes.c.body_bytes.label("node_bytes"),
-                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-            ).mappings()
-        }
+        sizes_by_id = live_record_sizes(connection, items, nodes)
 
     max_bytes = sizes_by_id[second.item_id]
     original_evict = store.record_retention.evict_records
@@ -6910,16 +6737,7 @@ def test_pruning_with_lifecycle_clears_cascaded_parent_count_after_concurrent_pu
 
     with store.transaction(read_only=True) as connection:
         items, nodes = store.items_table, store.nodes_table
-        sizes_by_id = {
-            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-            for row in connection.execute(
-                select(
-                    items.c.item_id,
-                    func.length(items.c.content_json).label("row_bytes"),
-                    nodes.c.body_bytes.label("node_bytes"),
-                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-            ).mappings()
-        }
+        sizes_by_id = live_record_sizes(connection, items, nodes)
 
     original_evict = store.record_retention.evict_records
     purged_child = False
@@ -6961,16 +6779,7 @@ def test_pruning_with_lifecycle_drops_credit_after_concurrent_restore(store, mon
 
     with store.transaction(read_only=True) as connection:
         items, nodes = store.items_table, store.nodes_table
-        sizes_by_id = {
-            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-            for row in connection.execute(
-                select(
-                    items.c.item_id,
-                    func.length(items.c.content_json).label("row_bytes"),
-                    nodes.c.body_bytes.label("node_bytes"),
-                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-            ).mappings()
-        }
+        sizes_by_id = live_record_sizes(connection, items, nodes)
 
     original_evict = store.record_retention.evict_records
     did_restore = False
@@ -7013,16 +6822,7 @@ def test_pruning_with_lifecycle_reconciles_external_sqlite_restore(tmp_path, mon
 
         with store.transaction(read_only=True) as connection:
             items, nodes = store.items_table, store.nodes_table
-            sizes_by_id = {
-                row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-                for row in connection.execute(
-                    select(
-                        items.c.item_id,
-                        func.length(items.c.content_json).label("row_bytes"),
-                        nodes.c.body_bytes.label("node_bytes"),
-                    ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-                ).mappings()
-            }
+            sizes_by_id = live_record_sizes(connection, items, nodes)
 
         original_evict = store.record_retention.evict_records
         did_restore = False
