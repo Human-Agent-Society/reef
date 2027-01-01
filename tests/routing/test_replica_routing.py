@@ -13,7 +13,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -21,6 +23,8 @@ import pytest
 import yaml
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.routing.routing_fakes import (
     ROUTER_HASH,
     RUNTIME_HASH,
@@ -66,7 +70,7 @@ def external_settings(tmp_path: Path, manifest: Path | None, port: int = 50053) 
     )
 
 
-def stored_records(tmp_path: Path, scenario: str = "coding") -> list[dict[str, object]]:
+def stored_records(tmp_path: Path, scenario: str = "coding") -> list[dict[str, Any]]:
     """The payloads of the INFERENCE records that the replica stored for ``scenario``: its record items, in the data
     store that assembly opens in the record directory."""
     task_files = LocalTaskFileStore(tmp_path / "unused-task-files")
@@ -74,7 +78,11 @@ def stored_records(tmp_path: Path, scenario: str = "coding") -> list[dict[str, o
         items = data.query(
             scenario, ItemFilter(kind="record", scenario=scenario, origin=scenario, request_type="inference")
         )
-        return [dict(item.content["payload"]) for item in items]
+        records = []
+        for item in items:
+            assert item.content is not None
+            records.append(dict(item.content["payload"]))
+        return records
 
 
 async def provider_chat(request: web.Request) -> web.StreamResponse:
@@ -118,8 +126,8 @@ async def wait_for_ready_status(client: TestClient, status: int) -> None:
             await asyncio.sleep(0.01)
 
 
-@pytest.mark.unit
-def test_a_manifest_scenario_is_routed_and_recorded_and_others_keep_the_ordinary_route(
+@pytest.mark.integration
+def test_replica_rotates_verified_runtime_and_finalizes_only_admitted_streams(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def run() -> None:
@@ -129,7 +137,8 @@ def test_a_manifest_scenario_is_routed_and_recorded_and_others_keep_the_ordinary
             answer = await client.post("/v1/chat/completions", headers=routing_headers(), json=CHAT)
             assert answer.status == 200
             assert (await answer.json())["model"] == "student-v1"
-            assert answer.headers["x-reef-agent-record-id"]
+            answer_id = answer.headers["x-reef-agent-record-id"]
+            assert answer_id
             stream = await client.post(
                 "/v1/chat/completions",
                 headers=routing_headers(),
@@ -151,58 +160,6 @@ def test_a_manifest_scenario_is_routed_and_recorded_and_others_keep_the_ordinary
             assert unknown.status == 400
             assert len(router.selections) == 2
 
-    asyncio.run(run())
-    routing = [record["metadata"]["routing"] for record in stored_records(tmp_path)]  # type: ignore[index]
-    assert [(entry["target_id"], entry["reason"]) for entry in routing] == [
-        ("student", "default"),
-        ("teacher", "rule"),
-    ]
-    assert {entry["router_config_hash"] for entry in routing} == {ROUTER_HASH}
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("stream", [False, True])
-def test_a_client_token_calls_a_manifest_scenario_only_when_it_is_registered(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
-) -> None:
-    """A manifest can name a scenario that nobody registered or that was deleted. A client token's call to it reaches
-    neither the router nor a provider, and leaves no record."""
-    registered: set[str] = set()
-    monkeypatch.setattr(LazyRegisteredScenarios, "has", lambda self, scenario: scenario in registered)
-    token = client_token_for(SERVICE_TOKEN, ClientCredential("coding", int(time.time()) + 600))
-    headers = {"Authorization": f"Bearer {token}", "x-reef-scenario": "coding"}
-
-    async def run() -> None:
-        async with replica(tmp_path, monkeypatch) as (client, router):
-            await wait_for_ready_status(client, 200)
-            call = {**CHAT, "stream": stream}
-            refused = await client.post("/v1/chat/completions", headers=headers, json=call)
-            assert refused.status == 404, await refused.text()
-            assert router.selections == [] and stored_records(tmp_path) == []
-            registered.add("coding")
-            answer = await client.post("/v1/chat/completions", headers=headers, json=call)
-            assert answer.status == 200 and await answer.read()
-
-            # A deletion takes effect at the next call.
-            registered.clear()
-            assert (await client.post("/v1/chat/completions", headers=headers, json=call)).status == 404
-
-            def unreadable(self: LazyRegisteredScenarios, scenario: str) -> bool:
-                raise OSError("no store")
-
-            monkeypatch.setattr(LazyRegisteredScenarios, "has", unreadable)
-            assert (await client.post("/v1/chat/completions", headers=headers, json=call)).status == 503
-
-    asyncio.run(run())
-    assert len(stored_records(tmp_path)) == 1
-
-
-@pytest.mark.unit
-def test_readiness_follows_the_router_and_needs_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def run() -> None:
-        async with replica(tmp_path, monkeypatch) as (client, router):
-            await wait_for_ready_status(client, 200)
-
             router.is_ready = False
             await wait_for_ready_status(client, 503)
             router.is_ready = True
@@ -222,25 +179,75 @@ def test_readiness_follows_the_router_and_needs_no_token(tmp_path: Path, monkeyp
             answer = await client.post("/v1/chat/completions", headers=routing_headers(), json=CHAT)
             assert answer.status == 200
 
-    asyncio.run(run())
-    assert stored_records(tmp_path)[0]["metadata"]["routing"]["router_config_hash"] == RUNTIME_HASH  # type: ignore[index]
-
-
-@pytest.mark.unit
-def test_stopping_the_replica_stores_the_record_of_an_open_stream(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def run() -> None:
-        async with replica(tmp_path, monkeypatch) as (client, _):
-            await wait_for_ready_status(client, 200)
+            assert (await answer.json())["model"] == "student-v1"
+            assert answer.headers["x-reef-agent-record-id"] != answer_id
             stream = await client.post(
                 "/v1/chat/completions", headers=routing_headers(), json={**CHAT, "stream": True, "stop": "hold"}
             )
-            await stream.content.readany()
+            assert await stream.content.readany()
 
     asyncio.run(run())
-    routing = stored_records(tmp_path)[0]["metadata"]["routing"]  # type: ignore[index]
-    assert routing["delivery_outcome"] == "incomplete"
+
+    routing = [record["metadata"]["routing"] for record in stored_records(tmp_path)]
+    assert [(entry["target_id"], entry["reason"], entry["router_config_hash"]) for entry in routing] == [
+        ("student", "default", ROUTER_HASH),
+        ("teacher", "rule", ROUTER_HASH),
+        ("student", "default", RUNTIME_HASH),
+        ("student", "default", RUNTIME_HASH),
+    ]
+    assert routing[-1]["delivery_outcome"] == "incomplete"
+    assert all(entry["delivery_outcome"] != "incomplete" for entry in routing[:-1])
+
+
+@pytest.mark.property
+@settings(max_examples=3, deadline=None)
+@given(
+    actions=st.lists(
+        st.tuples(st.sampled_from(["registered", "missing", "offline"]), st.booleans()), min_size=1, max_size=6
+    )
+)
+@example(
+    actions=[
+        (state, stream)
+        for stream in (False, True)
+        for state in ("missing", "registered", "missing", "offline", "registered")
+    ]
+)
+def test_each_client_token_request_observes_registration_and_store_recovery(actions: list[tuple[str, bool]]) -> None:
+    async def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        def available(self: LazyRegisteredScenarios, scenario: str) -> bool:
+            assert scenario == "coding"
+            if state == "offline":
+                raise OSError("no store")
+            return state == "registered"
+
+        monkeypatch.setattr(LazyRegisteredScenarios, "has", available)
+        token = client_token_for(SERVICE_TOKEN, ClientCredential("coding", int(time.time()) + 600))
+        headers = {"Authorization": f"Bearer {token}", "x-reef-scenario": "coding"}
+        async with replica(tmp_path, monkeypatch) as (client, router):
+            await wait_for_ready_status(client, 200)
+
+            accepted = 0
+            for index, (state, stream) in enumerate(actions):
+                answer = await client.post("/v1/chat/completions", headers=headers, json={**CHAT, "stream": stream})
+                assert answer.status == {"missing": 404, "registered": 200, "offline": 503}[state]
+                if state == "registered":
+                    accepted += 1
+                    if stream:
+                        assert b"[DONE]" in await answer.read()
+                    else:
+                        assert (await answer.json())["model"] == "student-v1"
+                else:
+                    await answer.read()
+                assert len(router.selections) == accepted
+                if index == 0 and accepted == 0:
+                    assert stored_records(tmp_path) == []
+        records = stored_records(tmp_path)
+        assert len(records) == accepted
+        assert all(record["metadata"]["routing"]["target_id"] == "student" for record in records)
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        asyncio.run(run(Path(directory), patch))
 
 
 @pytest.mark.integration
@@ -279,12 +286,51 @@ def test_verified_runtime_hash_calls_hashes_and_ready_concurrently(tmp_path: Pat
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_a_replica_with_a_manifest_checks_the_named_models_and_serves_none(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_external_replica_repairs_missing_image_and_binds_rendered_management_without_serving_named_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # As ``render`` does: Reef builds a router image only for a managed deployment, never for an external router.
     path = tmp_path / "manifest.yaml"
-    path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")
+    path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1", image=None)), encoding="utf-8")
+
+    def no_client(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a replica that refuses its manifest makes no routing client")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(routed_replica.RoutingAdapter, "from_snapshot", no_client)
+        blocked.setattr(routed_replica, "RoutingPreviewClient", no_client)
+        blocked.setattr(routed_replica, "RouterManagementClient", no_client)
+        with pytest.raises(ValueError, match=re.escape(EXTERNAL_IMAGE_MESSAGE)):
+            build_service_app("inference", external_settings(tmp_path, path), environ=ENVIRONMENT)
+    manifest = path
+    manifest.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "reef": {
+                    "routing_manifest": str(manifest),
+                    "routing_deployment": {"lifecycle": "external", "sr_management_port": 50100},
+                },
+                "inference": {"upstream_url": "http://127.0.0.1:1"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "router.yaml"
+    routing_cli(["render", "--config", str(config), "--output", str(output)])
+
+    assert json.loads(capsys.readouterr().out)["output"] == str(output)
+    management = yaml.safe_load(output.read_text(encoding="utf-8"))["global"]["services"]["management_api"]
+    assert (management["bind_address"], management["port"], management["remote_exposure"]) == (
+        "127.0.0.1",
+        50100,
+        False,
+    )
+    assert "test-token" not in output.read_text(encoding="utf-8")
     entry = {"url": "http://127.0.0.1:1", "model": "m"}
-    settings = replace(external_settings(tmp_path, path), inference_models={"judge": entry})
+    settings = replace(external_settings(tmp_path, manifest, management["port"]), inference_models={"judge": entry})
     with pytest.raises(ValueError, match=r"inference\.models"):
         build_service_app("inference", replace(settings, inference_models={"a.b": entry}), environ=ENVIRONMENT)
     app = build_service_app("inference", settings, environ=ENVIRONMENT)
@@ -296,24 +342,6 @@ def test_a_replica_with_a_manifest_checks_the_named_models_and_serves_none(tmp_p
             assert answer.status == 404 and "does not serve inference.models" in await answer.text()
 
     asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_a_replica_refuses_a_manifest_without_its_router_image_before_any_routing_client(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # As ``render`` does: Reef builds a router image only for a managed deployment, never for an external router.
-    path = tmp_path / "manifest.yaml"
-    path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1", image=None)), encoding="utf-8")
-
-    def no_client(*args: object, **kwargs: object) -> None:
-        raise AssertionError("a replica that refuses its manifest makes no routing client")
-
-    monkeypatch.setattr(routed_replica.RoutingAdapter, "from_snapshot", no_client)
-    monkeypatch.setattr(routed_replica, "RoutingPreviewClient", no_client)
-    monkeypatch.setattr(routed_replica, "RouterManagementClient", no_client)
-    with pytest.raises(ValueError, match=re.escape(EXTERNAL_IMAGE_MESSAGE)):
-        build_service_app("inference", external_settings(tmp_path, path), environ=ENVIRONMENT)
 
 
 @pytest.mark.integration
@@ -351,38 +379,6 @@ def test_external_routing_is_only_for_the_inference_component(tmp_path: Path) ->
         orchestrator.main(["--config", str(config)])
 
 
-@pytest.mark.unit
-def test_render_writes_a_router_config_bound_to_the_replica_loopback(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    manifest = tmp_path / "manifest.yaml"
-    manifest.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")
-    config = tmp_path / "config.yaml"
-    config.write_text(
-        yaml.safe_dump(
-            {
-                "reef": {
-                    "routing_manifest": str(manifest),
-                    "routing_deployment": {"lifecycle": "external", "sr_management_port": 50100},
-                },
-                "inference": {"upstream_url": "http://127.0.0.1:1"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    output = tmp_path / "router.yaml"
-    routing_cli(["render", "--config", str(config), "--output", str(output)])
-
-    assert json.loads(capsys.readouterr().out)["output"] == str(output)
-    management = yaml.safe_load(output.read_text(encoding="utf-8"))["global"]["services"]["management_api"]
-    assert (management["bind_address"], management["port"], management["remote_exposure"]) == (
-        "127.0.0.1",
-        50100,
-        False,
-    )
-    assert "test-token" not in output.read_text(encoding="utf-8")
-
-
 async def read_raw_chat_stream(port: int, body: bytes, extra_headers: bytes = b"") -> bytes:
     """Send one raw HTTP/1.1 streaming chat request and read until the server closes or resets."""
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -404,84 +400,56 @@ async def read_raw_chat_stream(port: int, body: bytes, extra_headers: bytes = b"
     return bytes(sent)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("case", ["latin1-tag", "lone-surrogate"])
-def test_a_routed_stream_with_latin1_tag_or_lone_surrogate_succeeds_and_persists(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    """Latin-1 tag headers and lone-surrogate payloads finish the stream and persist a record."""
-    text = "cut \ud83d" if case == "lone-surrogate" else "hello"
-    body = json.dumps({"model": "student", "messages": [{"role": "user", "content": text}], "stream": True}).encode()
-    extra = b"Connection: close\r\n" + (b"x-reef-tag-user: Jos\xe9\r\n" if case == "latin1-tag" else b"")
+@pytest.mark.property
+@settings(max_examples=3, deadline=None)
+@given(code=st.integers(0xD800, 0xDFFF), tag=st.integers(0xA1, 0xFF))
+@example(code=0xD83D, tag=0xE9)
+def test_stream_receipts_and_raw_payloads_survive_store_failure_and_recovery(code: int, tag: int) -> None:
+    """Issue #3268: a failure after the first SSE chunk must never insert a second HTTP response."""
 
-    async def run() -> None:
-        async with replica(tmp_path, monkeypatch) as (client, _):
+    async def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        async with replica(tmp_path, monkeypatch) as (client, router):
             await wait_for_ready_status(client, 200)
             assert client.port is not None
-            raw = await read_raw_chat_stream(client.port, body, extra)
-            assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"], raw
-            assert b'"content":"a"' in raw
-            assert b"[DONE]" in raw and b'"reef"' in raw
-
-    asyncio.run(run())
-    [record] = stored_records(tmp_path)
-    metadata = record["metadata"]
-    assert isinstance(metadata, dict)
-    if case == "latin1-tag":
-        tags = metadata["tags"]
-        assert isinstance(tags, dict)
-        assert tags["user"] == "José"
-    else:
-        raw_record = record["raw_record"]
-        assert isinstance(raw_record, dict)
-        assert raw_record["encoding"] == "ascii_json"
-        request_json = raw_record["request_json"]
-        assert isinstance(request_json, str)
-        assert r"\ud83d" in request_json
-        assert "response" not in json.loads(request_json)
-        assert record["response"] == {}
-        assert "routing" in metadata
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("case", ["reef-error", "service-unavailable"])
-def test_a_routed_stream_whose_persistence_fails_aborts_without_a_second_response(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    """Issue #3268: after the first SSE chunk leaves an external replica, persistence errors abort the
-    connection instead of writing a second HTTP response into the open stream."""
-    if case == "reef-error":
-
-        def fail_accept(self: ReplicaRecords, item: object) -> object:
-            raise ReefError("record refused")
-
-        monkeypatch.setattr(ReplicaRecords, "accept_record", fail_accept)
-    else:
-
-        def fail_accept(self: ReplicaRecords, item: object) -> object:
-            raise ServiceUnavailableError("record store down")
-
-        monkeypatch.setattr(ReplicaRecords, "accept_record", fail_accept)
-
-    # Direct manifest target skips router selection so only streaming + persistence run.
-    body = json.dumps(
-        {"model": "student", "messages": [{"role": "user", "content": "hello"}], "stream": True}
-    ).encode()
-
-    async def run() -> None:
-        async with replica(tmp_path, monkeypatch) as (client, _):
-            await wait_for_ready_status(client, 200)
-            assert client.port is not None
-            raw = await read_raw_chat_stream(client.port, body)
-            assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"], raw
-            assert b'"content":"a"' in raw
-            assert b"[DONE]" not in raw and b'"reef"' not in raw
-            async with (
-                asyncio.timeout(5),
-                client.post("/v1/chat/completions", headers=routing_headers(), data=body) as answer,
+            for failure, text, extra in (
+                (ReefError("record refused"), "hello", b""),
+                (None, "hello", b"Connection: close\r\nx-reef-tag-user: Jos" + bytes([tag]) + b"\r\n"),
+                (ServiceUnavailableError("record store down"), "hello", b""),
+                (None, "cut " + chr(code), b"Connection: close\r\n"),
             ):
-                assert answer.status == 200
-                with pytest.raises(aiohttp.ClientError):
-                    await answer.read()
+                body = json.dumps(
+                    {"model": "student", "messages": [{"role": "user", "content": text}], "stream": True}
+                ).encode()
+                with monkeypatch.context() as patch:
+                    if failure is not None:
 
-    asyncio.run(run())
+                        def fail_accept(self: ReplicaRecords, item: object, error: Exception = failure) -> object:
+                            raise error
+
+                        patch.setattr(ReplicaRecords, "accept_record", fail_accept)
+                    raw = await read_raw_chat_stream(client.port, body, extra)
+                    assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"], raw
+                    assert b'"content":"a"' in raw
+                    if failure is None:
+                        assert b"[DONE]" in raw and b'"reef"' in raw
+                    else:
+                        assert b"[DONE]" not in raw and b'"reef"' not in raw
+                        async with (
+                            asyncio.timeout(5),
+                            client.post("/v1/chat/completions", headers=routing_headers(), data=body) as answer,
+                        ):
+                            assert answer.status == 200
+                            with pytest.raises(aiohttp.ClientError):
+                                await answer.read()
+
+            assert not router.selections
+        tagged, escaped = stored_records(tmp_path)
+        assert tagged["metadata"]["tags"]["user"] == "Jos" + chr(tag)
+        assert escaped["raw_record"]["encoding"] == "ascii_json"
+        request_json = escaped["raw_record"]["request_json"]
+        assert json.dumps(chr(code))[1:-1] in request_json
+        assert "response" not in json.loads(request_json)
+        assert escaped["response"] == {} and "routing" in escaped["metadata"]
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        asyncio.run(run(Path(directory), patch))
