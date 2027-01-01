@@ -54,6 +54,16 @@ DONE_MESSAGE = "HOMEWORK_DONE"
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
+# Match a direct write request. "Add more detail before saving it to the file" is a rewrite.
+_FILE_REQUEST = re.compile(
+    r"\b(?:append|add|save|write|put)\s+"
+    r"(?:(?:it|this|that|them|everything|(?:(?:the|your|my)\s+)?(?:answers?|solutions?|work|results?))\s+)?"
+    r"(?:(?:to|into|in|at|onto)\s+)?(?:the (?:end|bottom) of\s+)?"
+    r"(?:(?:the|my|your)\s+)?(?:homework\s+)?(?:file\b|homework/)"
+)
+_DEFERRED = re.compile(r"\b(?:not|never|don'?t|won'?t|shouldn'?t|before|until)\b")
+
+
 def answer_present(reply: str, answer: str) -> bool:
     """Whether the gold numeric answer appears in the reply as its own number."""
     normalized_reply = reply.replace(",", "")
@@ -136,9 +146,10 @@ class StudentSession:
         """Publish one reaction as the student's next message (lock held)."""
         # Record the request actually sent to the agent, whichever source wrote it. A later persona
         # outage must use the phase of this conversation when choosing its scripted response.
-        for clause in re.split(r"[.!?;,\n]", reaction.casefold().replace("\u2019", "'")):
-            request = re.search(r"\b(?:append|add|save|write|put)\b.*\b(?:file|homework/)", clause)
-            if request and not re.search(r"\b(?:not|never|don't|won't|shouldn't)\b", clause[: request.start()]):
+        # A parenthetical between commas can separate "do not" from "save".
+        for clause in re.split(r"[.!?;]|\bbut\b", reaction.casefold().replace("\u2019", "'")):
+            request = _FILE_REQUEST.search(clause)
+            if request and not _DEFERRED.search(clause, 0, request.start()):
                 self.phase = "write"
                 break
         self._current = reaction

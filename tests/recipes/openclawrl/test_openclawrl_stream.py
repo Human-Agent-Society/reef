@@ -16,6 +16,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from reef.core.http.auth import CLIENT_TOKEN_CONTEXT, CLIENT_TOKEN_PREFIX, read_signed_claims, token_digest
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
@@ -637,9 +639,37 @@ def test_student_remembers_the_request_to_save_across_a_persona_failure(student_
     assert _settled(session)["message"] == student_server.DONE_MESSAGE
 
 
-def test_a_student_asking_for_another_rewrite_stays_in_review(student_server):
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Don't save it to the file yet. Please rewrite it.",
+        "Do not, under any circumstances, save it to the file yet.",
+        "Please add more detail before saving it to the file.",
+        "Please add more detail before you save it to the file.",
+    ],
+)
+def test_a_student_asking_for_another_rewrite_stays_in_review(student_server, line):
     session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
-    session._react_llm = lambda: "Don't save it to the file yet. Please rewrite it."
+    replies = iter([line, None])
+    session._react_llm = lambda: next(replies)
     session.reply(CLEAN_REPLY)
-    assert _settled(session)["message"].startswith("Don't save")
+    assert _settled(session)["message"] == line
     assert session.phase == "review"
+    session.reply(AI_REPLY)
+    assert _settled(session)["message"] == student_server.NEGATIVE_REACTION
+    assert not session.done
+
+
+@given(
+    verb=st.sampled_from(["append", "add", "save", "put", "write"]),
+    target=st.sampled_from(["the file", "homework/3.txt", "the end of the homework file"]),
+    negation=st.sampled_from(["Do not", "Don't", "Don\u2019t", "Never"]),
+    aside=st.sampled_from(["", ", under any circumstances,", ", please,"]),
+)
+def test_only_affirmative_file_requests_advance_the_student(student_server, verb, target, negation, aside):
+    request = f"{verb} it to {target}"
+    session = student_server.StudentSession(dict(PROBLEM))
+    session._finish(f"{negation}{aside} {request} yet.")
+    assert session.phase == "review"
+    session._finish(f"Looks good, now {request}, don't overwrite.")
+    assert session.phase == "write"
