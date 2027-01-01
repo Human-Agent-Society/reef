@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import importlib.util
+import itertools
 import json
 import logging
 import subprocess
@@ -117,8 +118,8 @@ def stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     return _load("skill_stream_run", EXAMPLE / "run.py")
 
 
-@pytest.mark.unit
-def test_a_stage_runs_the_recipe_with_the_settings_of_the_experiment(
+@pytest.mark.integration
+def test_every_stage_uses_its_own_step_count_and_keeps_the_shared_optimizer_batch(
     stream, skills, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert [stream.stage_steps(task) for task in stream.STAGES] == [252, 167]
@@ -138,6 +139,15 @@ def test_a_stage_runs_the_recipe_with_the_settings_of_the_experiment(
     # Megatron needs a decay that is longer than the warmup, also for a smoke run.
     assert stream.run_config(2)["job_parameters"]["options"]["lr-decay-iters"] == 11
 
+    for task in stream.STAGES:
+        steps = stream.stage_steps(task)
+        settings = deep_merge(read_recipe_manifest(RECIPE).config, stream.run_config(steps))
+        args = settings["job_parameters"]["options"]
+        assert args["lr-decay-iters"] == steps
+        assert args["global-batch-size"] == args["rollout-batch-size"] == settings["job_samples"]
+        assert settings["max_artifact_lag"] == 0
+    assert options["lr-decay-iters"] == 167
+
 
 @pytest.mark.property
 def test_stage_ignores_incomplete_exports_and_resumes_at_the_highest_numeric_step(stream, tmp_path: Path) -> None:
@@ -156,8 +166,10 @@ def test_stage_ignores_incomplete_exports_and_resumes_at_the_highest_numeric_ste
         assert stream.latest_export(tmp_path) == exports / str(latest)
 
 
-@pytest.mark.unit
-def test_the_recipe_starts_once_on_the_stage_s_scenario(stream, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_each_stage_restarts_once_after_stop_and_reads_its_own_config_after_switching(
+    stream, monkeypatch: pytest.MonkeyPatch
+) -> None:
     commands = []
     states: list[str] = []
 
@@ -180,9 +192,17 @@ def test_the_recipe_starts_once_on_the_stage_s_scenario(stream, monkeypatch: pyt
     stream.run_recipe("s", "s-sdft-tooluse", "/models/m", 252)
     assert commands[-1][4:6] == ["recipe", "run"]
 
+    assert commands[1] == commands[-1]
+    states.clear()
+    stream.run_recipe("s", "s-sdft-science", "/models/another", 167)
+    command = commands[-1]
+    assert command[6:10] == ["s-sdft-science", "/workspace/Reef/recipes/sdft/recipe", "--model", "/models/another"]
+    assert json.loads(command[command.index("--config") + 1]) == stream.run_config(167)
+    assert sum(c[4:6] == ["recipe", "run"] for c in commands) == 3
 
-@pytest.mark.unit
-def test_the_rounds_of_the_stack_reach_docker_and_reef(
+
+@pytest.mark.integration
+def test_bridge_and_port_updates_reach_only_the_next_stack_and_service(
     stream, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("REEF_PORT", "29000")
@@ -203,6 +223,17 @@ def test_the_rounds_of_the_stack_reach_docker_and_reef(
     assert settings.recipe_sources is not None
     assert settings.recipe_api_url == "http://172.17.0.1:29000"
     assert Path(settings.artifact_work_dir).is_relative_to(tmp_path)
+
+    for host, port in (("172.18.0.1", 29001), ("172.19.0.1", 29002)):
+        monkeypatch.setenv("DOCKER_BRIDGE", host)
+        monkeypatch.setenv("REEF_PORT", str(port))
+        env = stream.stack_environment("s")
+        expected = f"http://{host}:{port}"
+        assert env["SDFT_RECIPE_API_URL"] == expected
+        monkeypatch.setenv("SDFT_RECIPE_API_URL", expected)
+        rebound = service_config_from_mapping(load_deployment(EXAMPLE / "serve.yaml"))
+        assert rebound.recipe_api_url == expected
+        assert settings.recipe_api_url == "http://172.17.0.1:29000"
 
 
 @pytest.mark.integration
@@ -269,7 +300,7 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         del sys.modules[name]
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("state", "training", "message", "stages"),
     [
@@ -278,7 +309,7 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         ("running", {"state": "failed", "error": "the disk is full"}, "training failed: the disk is full", 1),
     ],
 )
-def test_the_harness_ends_a_stage_whose_step_cannot_train(
+def test_a_failed_step_cancels_only_the_active_stage_and_allows_a_new_one(
     harness, monkeypatch: pytest.MonkeyPatch, state: str, training: dict | None, message: str, stages: int
 ) -> None:
     """The client token does not open the routes of recipe runs, so the harness on the host reads them."""
@@ -319,6 +350,21 @@ def test_the_harness_ends_a_stage_whose_step_cannot_train(
 
     with pytest.raises(RuntimeError, match=message):
         asyncio.run(trial.run("", SimpleNamespace(exec=endless_stage), None))
+    assert len(ended) == stages
+
+    completed = []
+
+    async def finish(command, env, timeout_sec):
+        completed.append(command)
+        assert "service-token" not in env.values()
+        return SimpleNamespace(return_code=0)
+
+    def healthy(path):
+        return {"runs": [{"run_id": "r", "state": "running"}]} if path == runs else {"rounds": [old]}
+
+    trial.reef = SimpleNamespace(get=healthy)
+    asyncio.run(trial.run("", SimpleNamespace(exec=finish), None))
+    assert len(completed) == 1
     assert len(ended) == stages
 
 
@@ -366,8 +412,8 @@ def test_skill_stream_environment_scripts_match_between_tasks() -> None:
         compile(sources.pop(), filename, "exec")
 
 
-@pytest.mark.unit
-def test_ask_retries_transient_errors_with_backoff_and_raises_on_non_transient(
+@pytest.mark.property
+def test_each_transient_prefix_backs_off_and_a_permanent_error_stops_the_sequence(
     skills, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from reef_client import ReefClientError
@@ -395,20 +441,23 @@ def test_ask_retries_transient_errors_with_backoff_and_raises_on_non_transient(
                 raise item
             return item
 
-    client = StubClient(responses)
-    assert skills.ask(client, [{"role": "user", "content": "q"}], temperature=0.0, max_tokens=16) == (
-        "<answer>B</answer>",
-        "r1",
-        5,
-    )
-    assert client.calls == 4 and sleeps == [0.5, 1.0, 2.0]
+    for count in range(4):
+        for final in (ok, ReefClientError(400, "bad request")):
+            sleeps.clear()
+            client = StubClient([*responses[:count], final, ok])
 
-    # Non-transient 400 fails immediately without retrying.
-    sleeps.clear()
-    bad = StubClient([ReefClientError(400, "bad request")])
-    with pytest.raises(ReefClientError, match="400"):
-        skills.ask(bad, [{"role": "user", "content": "q"}], temperature=0.0, max_tokens=16)
-    assert bad.calls == 1 and sleeps == []
+            def ask(client=client):
+                return skills.ask(client, [{"role": "user", "content": "q"}], temperature=0.0, max_tokens=16)
+
+            if final == ok:
+                assert ask() == ("<answer>B</answer>", "r1", 5)
+            else:
+                with pytest.raises(ReefClientError, match="400"):
+                    ask()
+            assert client.calls == count + 1
+            assert sleeps == [0.5, 1.0, 2.0][:count]
+            assert ask() == ("<answer>B</answer>", "r1", 5)
+            assert sleeps == [0.5, 1.0, 2.0][:count]
 
     # Exhausting retries re-raises the final transient error.
     sleeps.clear()
@@ -418,83 +467,9 @@ def test_ask_retries_transient_errors_with_backoff_and_raises_on_non_transient(
     assert down.calls == skills.ASK_ATTEMPTS and sleeps == [0.5, 1.0, 2.0]
 
 
-@pytest.mark.unit
-def test_judge_returns_503_on_scoring_error_and_stage_retries_or_fails(
-    skills, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import threading
-    import urllib.error
-    from http.server import ThreadingHTTPServer
-
-    from reef_client import ReefClientError
-
-    env_dir = EXAMPLE / "harbor" / "science" / "environment"
-    grade_path = EXAMPLE / "harbor" / "science" / "tests" / "grade.py"
-    monkeypatch.setenv("JUDGE_DIR", str(env_dir))
-    monkeypatch.setenv("DATA_DIR", str(tmp_path / "judge-data"))
-    monkeypatch.setenv("JUDGE_URL", "http://placeholder")
-    judge_module = _load("_skill_stream_judge_server", env_dir / "judge_server.py")
-    monkeypatch.setitem(sys.modules, "_skill_stream_judge_server", judge_module)
-    stage_module = _load("_skill_stream_stage_retry", env_dir / "stage.py")
-    monkeypatch.setitem(sys.modules, "_skill_stream_stage_retry", stage_module)
-    grade_module = _load("_skill_stream_grade", grade_path)
-    monkeypatch.setitem(sys.modules, "_skill_stream_grade", grade_module)
-    monkeypatch.setattr(stage_module, "SUBMIT_RETRY_S", 0.0)
-
-    agent_server = ThreadingHTTPServer(("127.0.0.1", 0), judge_module.Handler)
-    agent_server.is_verifier = False
-    verifier_server = ThreadingHTTPServer(("127.0.0.1", 0), judge_module.Handler)
-    verifier_server.is_verifier = True
-    threading.Thread(target=agent_server.serve_forever, daemon=True).start()
-    threading.Thread(target=verifier_server.serve_forever, daemon=True).start()
-    try:
-        agent_url = f"http://127.0.0.1:{agent_server.server_address[1]}"
-        verifier_url = f"http://127.0.0.1:{verifier_server.server_address[1]}"
-        monkeypatch.setattr(stage_module, "JUDGE_URL", agent_url)
-        monkeypatch.setenv("VERIFIER_JUDGE_URL", verifier_url)
-
-        outcomes: list[object] = [
-            {"reward": 1.0, "reason": "step 0 ok", "data": {"step": 0, "science": 1.0, "tooluse": 1.0}},
-            ReefClientError(503, "engine down"),
-            {"reward": 1.0, "reason": "step 1 ok", "data": {"step": 1, "science": 1.0, "tooluse": 1.0}},
-        ]
-
-        def score(path: Path) -> dict:
-            item = outcomes.pop(0)
-            if isinstance(item, BaseException):
-                raise item
-            return item
-
-        monkeypatch.setattr(judge_module.judge, "score", score)
-        assert stage_module.submit(0)["score"] == 1.0
-        assert stage_module.submit(1)["score"] == 1.0
-        assert [entry["score"] for entry in judge_module.judge.log] == [1.0, 1.0]
-
-        # Persistent scoring errors return 503, log nothing, and fail stage.submit.
-        outcomes.extend([ReefClientError(503, "still down")] * stage_module.SUBMIT_ATTEMPTS)
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            stage_module.submit(2)
-        assert exc_info.value.code == 503
-        exc_info.value.close()
-        assert [entry["score"] for entry in judge_module.judge.log] == [1.0, 1.0]
-
-        # Non-5xx HTTP errors (e.g. 429 after finalizing) are not retried.
-        final = grade_module.finalize(agent_url)
-        assert final["reward"] == 1.0
-        with pytest.raises(urllib.error.HTTPError) as finalized_exc:
-            stage_module.submit(3)
-        assert finalized_exc.value.code == 429
-        finalized_exc.value.close()
-    finally:
-        agent_server.shutdown()
-        agent_server.server_close()
-        verifier_server.shutdown()
-        verifier_server.server_close()
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("task", ["science", "tooluse"])
-def test_judge_deduplicates_retried_submit_and_stage_retries_dropped_response(
+def test_both_judges_deduplicate_lost_replies_recover_from_outages_and_close_on_finalization(
     skills, task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import http.client
@@ -575,12 +550,34 @@ def test_judge_deduplicates_retried_submit_and_stage_retries_dropped_response(
         assert score_calls == [0, 1, 1]
         assert [entry["score"] for entry in judge_module.judge.log] == [0.75, 1.0]
 
-        # Finalization still refuses retries of previously scored bodies.
-        assert grade_module.finalize(agent_url)["reward"] == 1.0
+        judge_module.judge.max_submissions = 4
+        attempts = stage_module.SUBMIT_ATTEMPTS
+        outcomes.extend([ReefClientError(503, "still down")] * attempts)
+        with pytest.raises(urllib.error.HTTPError) as down:
+            stage_module.submit(2)
+        assert down.value.code == 503
+        down.value.close()
+        assert score_calls == [0, 1, 1] + [2] * attempts
+        assert [entry["score"] for entry in judge_module.judge.log] == [0.75, 1.0]
+
+        outcomes.append({"reward": 0.5, "reason": "step 2 ok", "data": {"step": 2, "science": 0.5, "tooluse": 0.5}})
+        recovered = stage_module.submit(2)
+        assert recovered["score"] == 0.5 and recovered["best"] == 1.0
+        assert recovered["remaining"] == 1
+        assert stage_module.submit(2) == recovered
+        assert score_calls == [0, 1, 1] + [2] * (attempts + 1)
+
+        first_grade = grade_module.finalize(agent_url)
+        assert first_grade["reward"] == recovered["score"]
+        assert grade_module.finalize(agent_url) == first_grade
         with pytest.raises(urllib.error.HTTPError) as finalized_exc:
             stage_module.submit(0)
         assert finalized_exc.value.code == 429
         finalized_exc.value.close()
+        with pytest.raises(urllib.error.HTTPError) as new:
+            stage_module.submit(3)
+        assert new.value.code == 429
+        new.value.close()
     finally:
         agent_server.shutdown()
         agent_server.server_close()
@@ -588,25 +585,37 @@ def test_judge_deduplicates_retried_submit_and_stage_retries_dropped_response(
         verifier_server.server_close()
 
 
-@pytest.mark.unit
-def test_the_last_try_before_the_stage_is_at_the_deadline(harness, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.property
+def test_no_read_starts_after_the_deadline_even_when_retries_cross_it(
+    harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
     recipe_run = importlib.import_module("_skill_stream_harness.recipe_run")
     clock = [0.0]
     tries = []
 
     async def sleep(seconds: float) -> None:
+        assert 0 < seconds <= recipe_run.FIRST_READ_INTERVAL_S
         clock[0] += seconds
 
     def failed_jobs(client, scenario: str) -> None:
         tries.append(clock[0])
-        clock[0] += 7  # the read fails after some time
+        clock[0] += duration
 
     monkeypatch.setattr(recipe_run, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(recipe_run, "failed_jobs", failed_jobs)
     monkeypatch.setattr(recipe_run.asyncio, "sleep", sleep)
-    with pytest.raises(RuntimeError, match="the stage did not start"):
-        asyncio.run(recipe_run.jobs_failed_before(None, "math"))
-    assert tries[-1] <= recipe_run.FIRST_READ_TIMEOUT_S
+
+    limit = recipe_run.FIRST_READ_TIMEOUT_S
+    for duration in (0.125, 1, 7, limit - 1, limit, limit + 1):
+        clock[0] = 0.0
+        tries.clear()
+        with pytest.raises(RuntimeError, match="the stage did not start"):
+            asyncio.run(recipe_run.jobs_failed_before(None, "math"))
+        assert tries[0] == 0
+        assert tries[-1] <= limit <= clock[0]
+        assert all(
+            b - a == min(recipe_run.FIRST_READ_INTERVAL_S + duration, limit - a) for a, b in itertools.pairwise(tries)
+        )
 
 
 @pytest.mark.property
