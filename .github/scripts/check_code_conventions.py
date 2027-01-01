@@ -264,11 +264,17 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 names.update(exits)
             elif isinstance(node, (ast.Try, ast.TryStar)):
                 # An exception can leave the try suite after any prefix. Only success enters else.
-                interrupted = names.copy()
+                interrupted: set[str] = set()
                 exception_scopes.append((len(class_parents), interrupted))
                 for statement in node.body:
+                    # Nested try statements publish their own exceptional exits after
+                    # cleanup. Their entry bindings cannot bypass that cleanup.
+                    nested = isinstance(statement, (ast.Try, ast.TryStar))
+                    if not nested:
+                        interrupted.update(names)
                     yield from scan([statement], names, local_imports)
-                    interrupted.update(names)
+                    if not nested:
+                        interrupted.update(names)
                 exception_scopes.pop()
                 if always_raises(node.body):
                     names.clear()
@@ -312,7 +318,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     cleanup_scopes.append((len(class_parents), temporary))
                     yield from scan(node.finalbody, names, local_imports)
                     cleanup_scopes.pop()
-                    escaping.intersection_update(names)
+                    # Cleanup may introduce a new alias as well as remove an old one.
+                    escaping = names.copy()
                     names.difference_update(temporary)
                 # Exceptional exits reach the enclosing handlers, not the following statement.
                 if exception_scopes and exception_scopes[-1][0] == len(class_parents):

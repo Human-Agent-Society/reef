@@ -534,3 +534,25 @@ except {error}:
         pass
 """
     assert len(policy.inspect_source(source, "reef/example.py")) == int(cleanup == "pass")
+
+
+@pytest.mark.unit
+@given(
+    prefix=st.sampled_from(["may_fail()", ""]),
+    cleanup=st.sampled_from(["ignore = print", "pass", "from contextlib import suppress as ignore"]),
+    entry=st.sampled_from(["ignore = print", "from contextlib import suppress as ignore"]),
+)
+def test_inner_finally_controls_escaping_aliases_without_erasing_earlier_failures(policy, prefix, cleanup, entry):
+    source = f"""{entry}
+try:
+    {prefix}
+    try:
+        raise OSError
+    finally:
+        {cleanup}
+except OSError:
+    ignore(Exception)
+"""
+    prior = bool(prefix) and "suppress" in entry
+    after = "suppress" in (entry if cleanup == "pass" else cleanup)
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(prior or after)
