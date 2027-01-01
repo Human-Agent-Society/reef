@@ -562,7 +562,13 @@ def sample_chat(
     text = sampler.decode(result.tokens)
     reasoning, content = split_reasoning(text, pre_opened=pre_opened)
     response = chat_completion(
-        payload.get("model", model), messages, prompt, result, content, runtime_load_id, reasoning
+        model if payload.get("model") is None else payload["model"],
+        messages,
+        prompt,
+        result,
+        content,
+        runtime_load_id,
+        reasoning,
     )
     closing_tag_warning.check(text, pre_opened=pre_opened, request_id=response["id"])
     return response
