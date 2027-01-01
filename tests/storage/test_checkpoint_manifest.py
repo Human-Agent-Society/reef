@@ -52,6 +52,8 @@ def test_image_publishes_a_manifest_that_a_backend_can_check(attempt: Path) -> N
     manifest = CheckpointManifest(1, "job-1", "run-a", 7, files, {"seed": 10})
     marker = write_checkpoint_atomic(attempt, manifest)
     verified = verify_checkpoint(attempt)
+    if verified.job_id != "job-1":
+        raise ValueError("wrong training job")
 
     assert verified == manifest
     assert marker == attempt / "manifest.json"

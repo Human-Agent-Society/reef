@@ -74,7 +74,7 @@ algorithm must return the advantages ``(0.5, 1.0)`` in that order, and count the
        return make_trajectory([call], score)
 
 
-   @pytest.mark.integration
+   @pytest.mark.unit
    def test_each_run_trains_with_its_score_as_the_advantage():
        data = JobData("demo:request:1", (scored_run("2 + 2?", "5", 0.5), scored_run("3 + 3?", "6", 1.0)))
 
