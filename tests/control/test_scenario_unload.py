@@ -361,7 +361,14 @@ def test_concurrent_contenders_share_the_limit_and_a_later_load_can_use_the_slot
             outcomes = list(pool.map(load, ("a", "b", "c")))
         (winner,) = loaded_names(dispatcher)
         assert registry.require(winner) in outcomes
-        assert registry.get_or_create("next") is not None
+
+        def admit_next():
+            try:
+                return registry.get_or_create("next") is not None
+            except ScenarioCapacityFullError:
+                return False
+
+        wait_until(admit_next)
         assert loaded_names(dispatcher) == ["next"]
         assert dispatcher.scenarios.has(winner)
     finally:

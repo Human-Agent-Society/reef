@@ -223,7 +223,8 @@ def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(orders)
         tmp_path = Path(directory)
         with closing(
             assemble_dispatcher(
-                InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+                live=live_objects(),
+                backend_factory=InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
                 local_artifact_dir=tmp_path / "staged",
                 scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
                 coordination=memory_coordination(),
@@ -233,7 +234,7 @@ def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(orders)
             publisher = dispatcher.lifecycle.publisher
             assert publisher is not None
             initial = publisher.desired("chat")
-            assert initial is not None
+            assert initial is not None and initial.request is not None
             original = dispatcher.lifecycle.registry.require("chat")
             snapshots = []
             reloaded = threading.Event()
