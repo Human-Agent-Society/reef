@@ -717,8 +717,8 @@ def test_timed_out_reads_resume_at_the_same_byte_and_a_complete_stream_clears_th
             response = web.StreamResponse()
             await response.prepare(request)
             await response.write(b"one ")
-            for gate, piece in zip(ready, pieces, strict=True):
-                await gate.wait()
+            for release, piece in zip(ready, pieces, strict=True):
+                await release.wait()
                 await response.write(piece)
             return response
 
@@ -733,13 +733,13 @@ def test_timed_out_reads_resume_at_the_same_byte_and_a_complete_stream_clears_th
             chunks = aiter(stream.chunks)
             try:
                 assert await anext(chunks) == b"one "
-                for gate, piece in zip(ready, pieces, strict=True):
+                for release, piece in zip(ready, pieces, strict=True):
                     with pytest.raises(TimeoutError) as silence:
                         await asyncio.wait_for(anext(chunks), None if handler_limit else 0.05)
                     if handler_limit:
                         assert str(silence.value) == "the provider's stream sent nothing for 0.5 seconds"
                     assert policy.active == 1 and not policy.exits
-                    gate.set()
+                    release.set()
                     body = await anext(chunks)
                     while len(body) < len(piece):
                         body += await anext(chunks)
@@ -747,8 +747,8 @@ def test_timed_out_reads_resume_at_the_same_byte_and_a_complete_stream_clears_th
                 with pytest.raises(StopAsyncIteration):
                     await anext(chunks)
             finally:
-                for gate in ready:
-                    gate.set()
+                for release in ready:
+                    release.set()
                 await stream.close()
             assert policy.active == 0 and policy.exits == [None]
 
