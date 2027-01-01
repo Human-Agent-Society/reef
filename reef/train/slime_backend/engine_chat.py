@@ -256,11 +256,13 @@ class EngineChat(RolloutChat):
             return 502, {"error": {"message": f"the rollout engines failed: {exc}"}}
         message = {"role": "assistant", "content": answer["text"]}
         weight_version = answer["meta_info"].get("weight_version")
+        # As in chat_request, a null option has the same default as an absent one.
+        model = payload.get("model")
         return 200, {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion",
             "created": int(time.time()),
-            "model": payload.get("model", self.model_path),
+            "model": self.model_path if model is None else model,
             "choices": [{"index": 0, "message": message, "finish_reason": finish}],
             "usage": {
                 "prompt_tokens": len(prompt),
@@ -307,6 +309,7 @@ def chat_request(
     """
     if not isinstance(payload, dict):
         raise ValueError("the request body must be a JSON object")
+    payload = {key: value for key, value in payload.items() if value is not None}
     unknown = payload.keys() - REQUEST_OPTIONS - SAMPLING_OPTIONS.keys()
     if unknown or payload.get("n", 1) != 1:
         raise ValueError(f"the rollout engines answer text chat only: no {sorted(unknown)}, and n must be 1")
