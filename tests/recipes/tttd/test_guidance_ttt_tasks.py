@@ -464,28 +464,37 @@ def test_judge_queue_wait_does_not_exhaust_candidate_timeout():
     from recipes.tttd.examples.guidance_ttt.judges.protocol import Judge
 
     first_started = threading.Event()
+    candidate_budget = 2.0
+    fast_ready = threading.Barrier(4, timeout=30)
 
     class SlowThenFastJudge(Judge):
         def __call__(self, pid: str, language: str, code: str) -> dict:
             if "slow" in code:
                 first_started.set()
-                time.sleep(0.35)
+                # Occupy the only worker past each waiting candidate's execution budget.
+                fast_ready.wait()
+                time.sleep(candidate_budget + 0.5)
                 return {"valid": False, "score": 0.0, "message": "candidate timed out"}
             time.sleep(0.08)
             return {"valid": True, "score": 1.5, "message": "ok"}
 
     url = start_protocol_judge(SlowThenFastJudge(), max_workers=1)
-    scorer = JudgeScorer(url, problem_id="trimul", language="python", timeout_s=0.45, poll_interval_s=0.02)
+    blocker = JudgeScorer(url, problem_id="trimul", language="python", timeout_s=30, poll_interval_s=0.1)
+    scorer = JudgeScorer(url, problem_id="trimul", language="python", timeout_s=candidate_budget, poll_interval_s=0.1)
 
     def _submit_fast(index: int):
-        return scorer(f"# fast {index}\nx = 1\n")
+        fast_ready.wait()
+        started = time.monotonic()
+        result = scorer(f"# fast {index}\nx = 1\n")
+        assert time.monotonic() - started > candidate_budget
+        return result
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        slow_future = pool.submit(scorer, "# slow\nx = 1\n")
-        assert first_started.wait(timeout=5)
+        slow_future = pool.submit(blocker, "# slow\nx = 1\n")
+        assert first_started.wait(timeout=30)
         fast_futures = [pool.submit(_submit_fast, index) for index in range(3)]
-        slow_result = slow_future.result(timeout=10)
-        fast_results = [future.result(timeout=10) for future in fast_futures]
+        slow_result = slow_future.result(timeout=30)
+        fast_results = [future.result(timeout=30) for future in fast_futures]
 
     assert (slow_result.valid, slow_result.reward, slow_result.status) == (False, 0.0, "invalid")
     assert [(result.valid, result.reward) for result in fast_results] == [(True, 1.5)] * 3
