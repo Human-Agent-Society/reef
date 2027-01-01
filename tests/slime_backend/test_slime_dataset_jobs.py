@@ -264,6 +264,9 @@ def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_pat
     directory = stack.component.job_directory("job-0")
     directory.mkdir(parents=True)
 
+    published = []
+    stack.component.publish_checkpoint = lambda job_id, checkpoint: published.append((job_id, checkpoint))
+
     def interrupt(*args, **kwargs) -> None:
         raise OSError("checkpoint catalog unavailable")
 
@@ -286,8 +289,11 @@ def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_pat
         loss_family_override="slime",
     )
     try:
+        assert published == []
+        restarted.component.publish_checkpoint = stack.component.publish_checkpoint
         metrics = restarted.component.run(job, directory)
         assert restarted.group.train_calls == []
+        assert published == [("job-0", restarted.component.saved(directory)[0])]
         assert metrics["rollout/raw_reward"] == pytest.approx(0.25)
         assert read_json(stack.storage._record_path(1))["reward"] == pytest.approx(0.25)
     finally:

@@ -240,6 +240,32 @@ Turns and checkpoints
 - For multi-node training, use a checkpoint directory that the training host can read. See
   `checkpoint cadence <../user-guide/operate.rst#set-the-checkpoint-cadence>`__.
 
+Publish full weights from a standalone runner
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a full-weight job, pass a synchronous ``publish_checkpoint(job_id, checkpoint)`` function to
+``start_single_job`` or ``start_slime_runner``. The second argument is the job's ``SavedCheckpoint``. Read its
+``artifact_path`` without modifying it. Return ``None`` only after the destination durably holds the export.
+Use the job ID and ``checkpoint.step`` as an idempotency key. A crash after upload can repeat the call.
+Set a deadline on the transfer and check for cancellation in the publisher. The runner waits for the call
+before training again or reporting success. An exception stops the job and keeps the export pinned.
+
+Retention counts the checkpoint pair against the usual cap. While the publisher runs, other jobs can reserve
+space and evict unpinned pairs. A blocked reservation names the pending job, step and rollout. When the
+publisher returns, Reef records its acknowledgement and permits eviction. A job's recorded paths can then
+expire. Use the durable copy after that point.
+
+A restarted job offers a pending checkpoint before continuing. To resolve a recorded checkpoint after a
+terminal failure or with no space to start workers, use the same ``SaveRoot.of_options(save_hf, save)``:
+
+- Call ``root.retry_publication(job_id, rollout_id, step, publish_checkpoint=publish)`` to retry just the transfer.
+  This leaves the job's result unchanged.
+- Only if the export is no longer needed, call ``root.abandon_publication(job_id, rollout_id, step)``. This
+  records abandonment before allowing eviction. Neither operation can interrupt a publisher already running.
+
+Without a publisher, new saves use the existing retention policy. Upgrade every runner sharing a root before
+enabling the hook. Resolve all pending transfers before rolling back.
+
 Checks that fail a job
 ~~~~~~~~~~~~~~~~~~~~~~
 

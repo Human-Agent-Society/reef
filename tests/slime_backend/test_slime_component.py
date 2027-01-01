@@ -1473,6 +1473,7 @@ def test_checkpoint_storage_records_each_rollout_and_refuses_a_job_it_cannot_hol
 
     assert first.state == "finished"
     stored = json.loads(storage._record_path(0).read_text())
+    assert "publication_step" not in stored and "publication_result" not in stored
     assert (stored["rollout_id"], stored["job_id"], stored["reward"]) == (0, "job-0", pytest.approx(0.5))
     # The next job's start is protected, so the cap leaves no room for another pair.
     blocked = stack.run("sft", step=1)
@@ -1743,6 +1744,21 @@ def test_the_step_counts_find_a_later_step_without_a_token_with_loss() -> None:
     check_step_counts([2, 1, 3, 1, 1, 4], [2, 1])
     with pytest.raises(RuntimeError, match="optimizer step 1 of the rollout trains nothing: it has 1 rollouts"):
         check_step_counts(counts, [2, 1])
+
+
+@pytest.mark.unit
+def test_the_runner_accepts_a_full_weight_publisher_and_refuses_it_for_lora(tmp_path, build_calls):
+    def publish(job_id, checkpoint):
+        pytest.fail("no checkpoint during setup")
+
+    runner = start_slime_runner(settings(), *first_job(tmp_path), publish_checkpoint=publish)
+    try:
+        assert runner.publish_checkpoint is publish
+    finally:
+        runner.close()
+    build_calls["args"].megatron_lora_rank = 8
+    with pytest.raises(ValueError, match="requires full weights"):
+        start_slime_runner(settings(), *first_job(tmp_path), publish_checkpoint=publish)
 
 
 @pytest.mark.unit
