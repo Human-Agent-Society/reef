@@ -519,20 +519,28 @@ class E2BSession(RemoteSession, RecordedCommandIO):
         self.sandbox.kill(request_timeout=DELETE_TIMEOUT_S)
 
     def kill_command(self, process_id: int | None, record: str = "") -> None:
-        """Kill the process group in ``<record>.pid``, and ``process_id``, if there is one. Log a failure, and still try
-        the other kill."""
+        """Kill the process group in ``<record>.pid`` and remove its record, and kill ``process_id``, if there is one.
+        Log a failure, and still try the other kill."""
         commands = self.sandbox.commands
         kills: list[Callable[[], object]] = []
         if record:
-            kill_group = f"kill -KILL -- -$(cat {record}.pid) || true"
+            kill_group = f"kill -KILL -- -$(cat {record}.pid); rm -f {record}.*"
             kills.append(partial(commands.run, kill_group, user="root", timeout=KILL_TIMEOUT_S))
         if process_id is not None:
             kills.append(partial(commands.kill, process_id))
         for kill in kills:
-            try:
-                kill()
-            except Exception as exc:
-                logger.warning("could not stop the E2B process %s: %s", process_id, exc)
+            self.attempt(kill, f"stop the E2B process {process_id}")
+
+    def remove_record(self, record: str) -> None:
+        remove = partial(self.sandbox.commands.run, f"rm -f {record}.*", user="root", timeout=KILL_TIMEOUT_S)
+        self.attempt(remove, "remove the record of a command in the E2B sandbox")
+
+    def attempt(self, action: Callable[[], object], name: str) -> None:
+        """Do a step that no result depends on, and log its failure."""
+        try:
+            action()
+        except Exception as exc:
+            logger.warning("could not %s: %s", name, exc)
 
     def read_start(self, path: str, max_bytes: int) -> bytes:
         """The first ``max_bytes`` of ``path`` in the sandbox; nothing is read further."""

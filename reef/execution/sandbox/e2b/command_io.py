@@ -20,4 +20,8 @@ class RecordedCommandIO(ABC):
 
     @abstractmethod
     def kill_command(self, process_id: int | None, record: str = "") -> None:
-        """Try to stop the recorded process group and any known SDK process."""
+        """Try to stop the recorded process group and any known SDK process, and to remove the files of the record."""
+
+    @abstractmethod
+    def remove_record(self, record: str) -> None:
+        """Try to remove the files whose names start with ``record``."""

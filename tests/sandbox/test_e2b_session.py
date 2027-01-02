@@ -227,12 +227,7 @@ def test_recovery_after_a_failed_launch_preserves_command_identity_across_lost_e
     expected.append((0, "", ""))
     assert runner.connects == 3
     assert runner.options == [{"user": "root", "cwd": None, "timeout": 60}] * len(expected)
-    assert records(tmp_path) == sorted(["err", "out", "status"] * len(expected))
-    saved = [
-        (int(file.read_text()), file.with_suffix(".out").read_text(), file.with_suffix(".err").read_text())
-        for file in tmp_path.glob("*.status")
-    ]
-    assert sorted(saved) == sorted(expected)
+    assert not records(tmp_path)
 
 
 @pytest.mark.property
@@ -247,10 +242,26 @@ def test_both_output_streams_keep_the_last_bytes_and_a_growing_record_is_read_on
         )
         assert outcome == ProcessOutcome(0, text.encode()[-limit:].decode(errors="replace"), "ok"[-limit:])
     assert sandbox.files.closed == 16
-    record = next(sandbox.commands.home.glob("reef-command-*.out"))
+    record = sandbox.commands.home / "reef-command-1.out"
     record.write_bytes(b"x" * 50000)
     assert session.read_start(f"/root/{record.name}", 5000) == b"x" * 5000
     assert sandbox.files.closed == 17
+
+
+@pytest.mark.integration
+def test_output_that_the_sandbox_could_not_keep_is_no_empty_output(
+    session: E2BSession, sandbox: Sandbox, tmp_path: Path
+) -> None:
+    """The disk is full once the command ends: ``tail`` fails for one of its streams."""
+    (tmp_path / "bin" / "tail").write_text(
+        '#!/bin/sh\ncase "$3" in *.$FULL) exit 1;; esac\nPATH=/usr/bin:/bin exec tail "$@"\n'
+    )
+    (tmp_path / "bin" / "tail").chmod(0o755)
+    for full in ("out", "err"):
+        with pytest.raises(ProgramLaunchError, match="could not read the command's output"):
+            session.execute("echo done", env={"FULL": full}, timeout=60)
+    assert session.execute("echo done", env={"FULL": "none"}, timeout=60) == ProcessOutcome(0, "done\n", "")
+    assert not records(tmp_path)
 
 
 def drops() -> list[Exception | None]:

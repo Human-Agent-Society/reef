@@ -104,11 +104,12 @@ def recorded_command(record: str, max_output: int) -> str:
     start with ``record``.
 
     ``.pid`` holds the session's process group while the command runs. At its end, ``.out`` and ``.err`` hold the last
-    ``max_output`` bytes of its output streams, and then ``.status`` its exit status, which is also the shell's.
+    ``max_output`` bytes of its output streams, or a full disk leaves the file out, and then ``.status`` its exit status, which is also the shell's.
     """
     return (
         f"setsid /bin/sh -c 'echo $$ >{record}.pid; exec /bin/sh {record}.sh' >{record}.log.out 2>{record}.log.err </dev/null; status=$?; "
-        f"for stream in out err; do tail -c {max_output} {record}.log.$stream >{record}.$stream; done; "
+        f"for stream in out err; do tail -c {max_output} {record}.log.$stream >{record}.$stream"
+        f" || rm -f {record}.$stream; done; "
         f"rm -f {record}.sh {record}.log.out {record}.log.err {record}.pid; echo $status >{record}.status; exit $status"
     )
 
@@ -172,4 +173,6 @@ def run_recorded(
         )
     except Exception as exc:
         raise ProgramLaunchError(f"could not read the command's output in the E2B sandbox: {exc}") from exc
+    finally:
+        records.remove_record(record)
     return ProcessOutcome(exit_code, stdout, stderr)
