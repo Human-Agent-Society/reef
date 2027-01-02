@@ -52,6 +52,7 @@ from tests.support.remote_inference import (
     serving_config,
     started_service,
 )
+from tests.support.serving_runtimes import published_snapshot
 
 
 @pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
@@ -498,6 +499,61 @@ def test_pinned_runtime_recovers_without_repeating_a_broken_pause(
         assert len(component[3]) == previous + 1
         assert answer() == "AAA"
         assert not group.pins.uncertain
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("layout", ["full", "adapter"])
+def test_a_published_route_answers_again_after_a_switch_that_failed_partway(
+    component, server, tmp_path, monkeypatch, layout
+):
+    """Nothing publishes again after the failure, so recovery must restore the weights under the route's own name."""
+    config = serving_config(
+        component[0], artifact_format=(ArtifactFormat("full") if layout == "full" else ADAPTER).to_dict()
+    )
+    runtime = RuntimeRegistry().build(config, model_path="toy", environ=TOKENS)
+    runtime.set_owner_sequence(1)
+    runtime.open()
+    artifacts = []
+    for marker in "AB":
+        root = tmp_path / marker
+        files = root if layout == "full" else root / ADAPTER_DIR
+        files.mkdir(parents=True)
+        (files / "marker.txt").write_text(marker)
+        if layout == "adapter":
+            (files / "adapter_config.json").write_text('{"r": 16}')
+        artifacts.append(published_snapshot(root, marker))
+    old, new = artifacts
+    try:
+        runtime.activate_checkpoint(old, scenario="math")
+        route = runtime.served_artifact(old.artifact_id, "math")
+        assert route is not None
+        adapter = route.model_name if layout == "adapter" else None
+
+        def answer():
+            return pinned_request(route.url, server.engine, route.model_name, adapter=adapter)["text"]
+
+        assert answer() == "AAA"
+        load = FakeEngines.load_weight_files
+
+        def load_partway(engines, files, **binding):
+            load(engines, files, **binding)
+            if engines.events[-1][4].get("marker.txt") == "B":
+                raise RuntimeError("partial toy load")
+
+        # Every stack fails on the new weights, also one that the activation starts.
+        monkeypatch.setattr(FakeEngines, "load_weight_files", load_partway)
+        with pytest.raises((ReefError, RuntimeError), match="partial toy load"):
+            runtime.activate_checkpoint(new, scenario="math")
+        # The engines may hold a part of the new weights, so the route refuses instead of answering with them.
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            answer()
+        assert refused.value.code == 421 and runtime.served_artifact(old.artifact_id, "math") is None
+        # The call that the health watcher makes while a restoration is pending.
+        group = runtime.groups[runtime.active["math"]] if layout == "full" else runtime.group_of("math")
+        assert group is not None and group.recovery_pending
+        group.recover_engines()
+        assert answer() == "AAA" and runtime.served_artifact(old.artifact_id, "math") == route
     finally:
         runtime.shutdown()
 
