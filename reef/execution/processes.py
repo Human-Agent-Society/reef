@@ -176,10 +176,16 @@ class ChildPipes:
                 os.set_blocking(pipe.fileno(), False)
                 selector.register(pipe, selectors.EVENT_READ, name)
 
-    def watch(self, descriptors: tuple[int, ...]) -> None:
-        """End a wait of ``serve`` also when one of ``descriptors`` is readable, until ``unwatch``."""
-        for descriptor in descriptors:
-            self.opened_selector().register(descriptor, selectors.EVENT_READ, "watched")
+    def watch(self, descriptors: tuple[int, ...]) -> tuple[int, ...]:
+        """End a wait of ``serve`` also when one of ``descriptors`` is readable, until ``unwatch``. Return the
+        descriptors, or none when the system has no room to watch them (``ENOSPC``: epoll's limit for each user)."""
+        for number, descriptor in enumerate(descriptors):
+            try:
+                self.opened_selector().register(descriptor, selectors.EVENT_READ, "watched")
+            except OSError:
+                self.unwatch(descriptors[:number])
+                return ()
+        return descriptors
 
     def unwatch(self, descriptors: tuple[int, ...]) -> None:
         for descriptor in descriptors:
@@ -700,8 +706,7 @@ class ProcessScope(Execution):
     ) -> bool:
         """Serve the pipes of ``child`` until it exits, and signal it when its time or its grace ends. Return whether
         it is still a zombie, whose PID no other process can have."""
-        descriptors = exit_watcher.descriptors()
-        pipes.watch(descriptors)
+        descriptors = pipes.watch(exit_watcher.descriptors())
         longest = MAX_WAIT_SECONDS if descriptors else POLL_INTERVAL_SECONDS
         while True:
             with self.condition:

@@ -596,6 +596,27 @@ def test_a_child_is_checked_at_intervals_when_the_host_gives_no_event(tmp_path: 
     assert len(checks) > 4 and len(os.listdir("/proc/self/fd")) == opened
 
 
+@linux_only
+@pytest.mark.parametrize("room", [0, 1])
+def test_a_child_is_checked_at_intervals_when_epoll_has_no_room_for_its_events(
+    tmp_path: Path, monkeypatch, room
+) -> None:
+    class FullSelector(selectors.EpollSelector):
+        watched = 0
+
+        def register(self, fileobj, events, data=None):
+            if data == "watched":
+                self.watched += 1
+                if self.watched > room:
+                    raise OSError(errno.ENOSPC, "no space left on device")
+            return super().register(fileobj, events, data)
+
+    checks = counted_checks(monkeypatch)
+    monkeypatch.setattr(selectors, "DefaultSelector", FullSelector)
+    assert ProcessScope().run(request(tmp_path, "import time; time.sleep(0.3); print('ok')")).stdout == "ok\n"
+    assert len(checks) > 4
+
+
 @pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(st.floats(0.0, 0.1), st.sampled_from([0.0, 0.05, 0.2]), st.booleans())
