@@ -28,6 +28,8 @@ import json
 import math
 import queue
 import re
+import select
+import socket
 import struct
 import threading
 import time
@@ -50,6 +52,10 @@ REOFFER_SECONDS = 60.0
 STREAM_CONTENT_TYPE = "application/x-reef-reply-stream"
 #: Maximum payload size allowed in one binary reply frame (16 MiB).
 MAX_STREAM_FRAME_BYTES = 16 * 1024 * 1024
+#: How often, in seconds, the relay looks whether a process that waits for its answer closed its connection.
+LEFT_CHECK_SECONDS = 0.5
+#: A poller that sends this header learns which requests lost their process (``Relay.take``).
+DEPARTURES_HEADER = "x-relay-departures"
 CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
 
 
@@ -197,20 +203,49 @@ def validate_answer_seconds(value: float) -> float:
     return seconds
 
 
+def has_left(connection: socket.socket) -> bool:
+    """Whether the process at the other end of ``connection`` closed it."""
+    try:
+        readable, _, _ = select.select([connection], [], [], 0)
+        return bool(readable) and not connection.recv(1, socket.MSG_PEEK)
+    except ConnectionError:
+        return True
+
+
 class Pending:
-    """The ID and ordered answer pieces of one request waiting for Reef."""
+    """The ID and ordered answer pieces of one request waiting for Reef.
+
+    Values: ``taken`` is True once ``/next`` gave the request out. ``left`` is True once its process stopped waiting
+    before the end of the answer. The lock of the ``Relay`` guards both.
+    """
 
     def __init__(self) -> None:
         self.id = uuid.uuid4().hex
         self.pieces: queue.Queue[dict] = queue.Queue()
         self.sequence = 0
+        self.taken = False
+        self.left = False
+
+    def next_piece(self, connection: socket.socket, seconds: float) -> dict:
+        """The next answer piece. ``queue.Empty`` when none came within ``seconds``, and ``ConnectionResetError`` when
+        the process closed its ``connection`` first."""
+        deadline = time.monotonic() + seconds
+        while True:
+            left = deadline - time.monotonic()
+            try:
+                return self.pieces.get(timeout=max(0.0, min(left, LEFT_CHECK_SECONDS)))
+            except queue.Empty:
+                if left <= LEFT_CHECK_SECONDS:
+                    raise
+            if has_left(connection):
+                raise ConnectionResetError("the process closed its connection")
 
 
 def forward_frames(reader: ReplyReader, pending: Pending) -> bool:
     """Give the frames of a stream reply to the process that waits on ``pending``. Return whether the stream reached
-    its end frame; a stream that breaks off or has a wrong frame did not."""
+    its end frame; a stream that breaks off or has a wrong frame did not, nor one whose process left."""
     try:
-        while (record := reader.read_frame()) is not None:
+        while (record := reader.read_frame()) is not None and not pending.left:
             tag, payload = record
             if tag == b"H":
                 head = json.loads(payload.decode("utf-8"))
@@ -246,7 +281,9 @@ class Relay:
     Values: ``open`` maps the ID of each request that a process still waits on to its ``Pending``. ``waiting`` holds
     the open requests that ``/next`` can give out, oldest first. ``given`` maps each open request that ``/next`` gave
     out, and that has no reply piece yet, to the monotonic time it went out and the request. No ID is in both
-    ``waiting`` and ``given``. ``lock`` guards all three, and ``request_ready`` signals a new waiting request.
+    ``waiting`` and ``given``. ``departed`` holds the IDs of the requests that Reef took and whose process left, until
+    a poller that asked for them (``tells_departures``) gets them. ``lock`` guards them all, and ``request_ready``
+    signals a new waiting request or departure.
 
     Purpose: ``local_handler`` adds a request and removes it when its answer ends; ``tunnel_handler`` gives requests
     to Reef (``take``) and takes their reply pieces.
@@ -258,6 +295,8 @@ class Relay:
         self.waiting: OrderedDict[str, dict[str, str | dict[str, str]]] = OrderedDict()
         self.open: dict[str, Pending] = {}
         self.given: dict[str, tuple[float, dict[str, str | dict[str, str]]]] = {}
+        self.departed: list[str] = []
+        self.tells_departures = False
         self.lock = threading.Lock()
         self.request_ready = threading.Condition(self.lock)
 
@@ -277,12 +316,30 @@ class Relay:
             self.request_ready.notify()
         return pending
 
-    def take(self) -> dict[str, str | dict[str, str]] | None:
+    def close(self, pending: Pending, *, left: bool) -> None:
+        """Forget a request whose answer ended, or whose process ``left`` before that. Reef then ends its call."""
+        with self.request_ready:
+            self.waiting.pop(pending.id, None)
+            self.given.pop(pending.id, None)
+            self.open.pop(pending.id, None)
+            pending.left = left
+            if left and pending.taken and self.tells_departures:
+                self.departed.append(pending.id)
+                self.request_ready.notify()
+
+    def take(self, departures: bool = False) -> dict[str, str | dict[str, str]] | dict[str, list[str]] | None:
         """The oldest waiting request, or None when none waits within ``POLL_SECONDS``. A given request without a
-        reply piece for ``REOFFER_SECONDS`` waits again first: the exchange that took it may have lost it."""
+        reply piece for ``REOFFER_SECONDS`` waits again first: the exchange that took it may have lost it.
+
+        With ``departures``, the IDs of the requests whose process left come before that, as ``{"departed": [...]}``.
+        """
         deadline = time.monotonic() + POLL_SECONDS
         with self.request_ready:
+            self.tells_departures = self.tells_departures or departures
             while True:
+                if departures and self.departed:
+                    departed, self.departed = self.departed, []
+                    return {"departed": departed}
                 now = time.monotonic()
                 for request_id, (given_at, request) in list(self.given.items()):
                     if now - given_at >= REOFFER_SECONDS:
@@ -291,6 +348,7 @@ class Relay:
                 if self.waiting:
                     request_id, request = self.waiting.popitem(last=False)
                     self.given[request_id] = (now, request)
+                    self.open[request_id].taken = True
                     return request
                 if now >= deadline:
                     return None
@@ -350,8 +408,9 @@ class Relay:
                 pending = relay.enqueue(self.command, self.path, headers, self.rfile.read(length) if length else b"")
                 answer_seconds = ANSWER_SECONDS if relay.answer_seconds is None else relay.answer_seconds
                 first = None
+                ended = False
                 try:
-                    first = pending.pieces.get(timeout=answer_seconds)
+                    first = pending.next_piece(self.connection, answer_seconds)
                     status = int(first.get("status") or 502)
                     self.send_response(status)
                     for name, value in (first.get("headers") or {}).items():
@@ -369,20 +428,18 @@ class Relay:
                             self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                             self.wfile.flush()
                         if piece.get("end"):
+                            ended = True
                             if piece.get("error"):
                                 self.close_connection = True
                             elif chunked:
                                 self.wfile.write(b"0\r\n\r\n")
                                 self.wfile.flush()
                             return
-                        piece = pending.pieces.get(timeout=answer_seconds)
+                        piece = pending.next_piece(self.connection, answer_seconds)
                 except (BrokenPipeError, ConnectionResetError, queue.Empty):
                     self.close_connection = True
                 finally:
-                    with relay.lock:
-                        relay.waiting.pop(pending.id, None)
-                        relay.given.pop(pending.id, None)
-                        relay.open.pop(pending.id, None)
+                    relay.close(pending, left=not ended)
                 if first is None:
                     # The local client can time out first and disconnect before the error body is written.
                     with suppress(BrokenPipeError, ConnectionResetError):
@@ -447,7 +504,7 @@ class Relay:
                 if self.path != "/next":
                     self.answer(404)
                     return
-                request = relay.take()
+                request = relay.take(departures=DEPARTURES_HEADER in self.headers)
                 if request is None:
                     self.answer(204)
                     return

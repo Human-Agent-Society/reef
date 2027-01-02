@@ -504,9 +504,9 @@ def test_reset_poll_and_expired_upload_leave_the_relay_empty_and_ready_to_reuse(
     polling = threading.Event()
     take = relay.take
 
-    def noted_take() -> dict[str, str | dict[str, str]] | None:
+    def noted_take(departures: bool = False):
         polling.set()
-        value = take()
+        value = take(departures)
         finished.set()
         return value
 
