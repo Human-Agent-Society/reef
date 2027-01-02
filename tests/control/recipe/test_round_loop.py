@@ -278,35 +278,39 @@ def test_only_the_item_of_the_open_attempt_keeps_the_history_and_the_carried_fil
     def kept() -> set[str]:
         return {item.id for item in queue.items(RECIPE_ROUNDS_QUEUE, kind=RECIPE_ROUND_KIND) if item.payload}
 
-    try:
-        loop.step_scenario("s")
-        finish_trial(dispatcher, RoundTrialResult("src failed"))
-        loop.step_scenario("s")
-        assert kept() == {round_item_id(run.run_id, 0, 2)}
-        finish_trial(dispatcher, decided)
-        loop.step_scenario("s")
+    def stopped(*_args, **_kwargs):
+        raise RuntimeError("control stopped")
 
-        # Control stops after the drop and before the next round opens: the next step opens it, with what it needs.
-        def stop(*_args, **_kwargs):
-            raise RuntimeError("control stopped")
-
+    def step_stopped_before(write: str) -> None:
+        """Control stops right before the write that says that the attempt is over, and the next step repeats it."""
         with monkeypatch.context() as patch:
-            patch.setattr(ScenarioRounds, "open", stop)
+            patch.setattr(ScenarioRounds, write, stopped)
             with pytest.raises(RuntimeError, match="control stopped"):
                 loop.step_scenario("s")
         assert kept() == set()
         loop.step_scenario("s")
-        assert kept() == {round_item_id(run.run_id, 1, 1)}
-        received = finish_trial(dispatcher, decided)
-        assert [summary.reason for summary in received.history] == ["not better"] and received.carry == decided.carry
+
+    try:
+        loop.step_scenario("s")
+        finish_trial(dispatcher, RoundTrialResult("src failed"))
+        step_stopped_before("open")
+        assert kept() == {round_item_id(run.run_id, 0, 2)}
+        finish_trial(dispatcher, decided)
+        step_stopped_before("advance")
+        assert rounds_of(dispatcher, run).current().stage == "decided" and kept() == set()
         # The result stays, for a control instance that lost its lease and still reads the decided round.
         assert round_result_of(queue.read(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, 0, 2))) == decided
 
         loop.step_scenario("s")
+        assert kept() == {round_item_id(run.run_id, 1, 1)}
+        received = finish_trial(dispatcher, decided)
+        assert [summary.reason for summary in received.history] == ["not better"] and received.carry == decided.carry
         loop.step_scenario("s")
+        loop.step_scenario("s")
+        assert kept() == {round_item_id(run.run_id, 2, 1)}
         stop_recipe_run(dispatcher.lifecycle.access, "s", run.run_id)
-        loop.step_scenario("s")
-        assert kept() == set()
+        step_stopped_before("advance")
+        assert rounds_of(dispatcher, run).current().stage == "decided" and kept() == set()
     finally:
         dispatcher.close()
 
