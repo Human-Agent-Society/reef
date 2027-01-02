@@ -24,17 +24,19 @@ from reef.train.slime_backend.checkpoints import (
     read_root_id,
     write_published_start,
 )
+from reef.train.slime_backend.publication import check_publication_start, publish_saved_checkpoint
 from reef.train.slime_backend.reef_adapters import preflight
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
 from reef.train.slime_backend.reef_adapters.training_job import storage as checkpoint_storage
+from reef.train.slime_backend.reef_adapters.training_job.retention import retention_options
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
     CheckpointStorageError,
     RetentionSettings,
     critic_checkpoint_due,
 )
-from reef.train.slime_backend.single_job import SaveRoot, check_publication_start, publish_saved_checkpoint
+from reef.train.slime_backend.single_job import SaveRoot
 
 Usage = namedtuple("Usage", "total used free")
 
@@ -255,15 +257,15 @@ def test_a_foreign_critic_asset_blocks_reclamation_until_removed(name, size):
 @given(total=st.integers(10, 1000000), cap=st.integers(1, 1000000), excess=st.integers(11, 99))
 @example(total=1000, cap=950, excess=20)
 def test_retention_arguments_enforce_the_free_floor_even_for_an_explicit_cap(total, cap, excess):
-    default, unused = checkpoint_storage.retention_options(["--lr=0.1"])
+    default, unused = retention_options(["--lr=0.1"])
     assert unused == ["--lr=0.1"]
     assert default.capacity_bytes(total) == total * 8 // 10
     assert default.free_floor_bytes(total) == total // 10
-    capped, unused = checkpoint_storage.retention_options([f"--reef-checkpoint-max-storage={cap}B", "--lr=0.1"])
+    capped, unused = retention_options([f"--reef-checkpoint-max-storage={cap}B", "--lr=0.1"])
     assert unused == ["--lr=0.1"]
     assert capped.capacity_bytes(total) == min(cap, total - total // 10)
     with pytest.raises(ValueError, match="must not exceed"):
-        checkpoint_storage.retention_options(
+        retention_options(
             ["--reef-checkpoint-max-storage-fraction=0.9", f"--reef-checkpoint-min-free-space-fraction={excess / 100}"]
         )
 
