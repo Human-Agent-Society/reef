@@ -728,7 +728,7 @@ def answer_with_agent(
         )
         answer = read_answer(run, request, record)
     if scope is None or not scope.closed:
-        keep_left_tree(workspace, head.apply(answer.patch))
+        keep_left_tree(workspace, head.apply(answer.patch), run.descriptor.layout)
     return answer
 
 
@@ -791,8 +791,10 @@ def keep_session(sessions: Path, target: Path) -> None:
             kept.writelines(log.read_text(encoding="utf-8", errors="replace") for log in logs)
 
 
-def keep_left_tree(workspace: Workspace, candidate: HarnessTree) -> None:
-    """Copy the tree the agent left to ``output/agent-harness/`` when the job's candidate is another one."""
+def keep_left_tree(workspace: Workspace, candidate: HarnessTree, layout: TreeLayout) -> None:
+    """Copy the tree the agent left to ``output/agent-harness/`` when the job's candidate is another one. A directory
+    that can hold no file of the tree, such as the ``node_modules/`` of an install, stays out: the answer's notes name
+    it, and its thousands of files would hide the job's own records."""
     try:
         left = workspace.tree()
     except ValueError:
@@ -800,7 +802,12 @@ def keep_left_tree(workspace: Workspace, candidate: HarnessTree) -> None:
         # answer's notes name.
         left = None
     if left != candidate:
-        copy_plain_tree(workspace.harness, workspace.output / LEFT_TREE_DIR)
+        matchers = layout_directory_matchers(layout)
+        copy_plain_tree(
+            workspace.harness,
+            workspace.output / LEFT_TREE_DIR,
+            enters=lambda parts: directory_can_hold_part(parts, matchers),
+        )
 
 
 __all__ = [
