@@ -137,7 +137,7 @@ def test_a_machine_that_cannot_write_says_nothing_about_the_source(code: int) ->
 
 
 @pytest.mark.property
-@settings(max_examples=10, deadline=None)
+@settings(max_examples=30, deadline=None)
 @given(
     st.sampled_from([tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME]),
     st.sampled_from([[100 << 20], [20 << 20] * 4, [60_000], [1000] * 2000]),
@@ -145,6 +145,7 @@ def test_a_machine_that_cannot_write_says_nothing_about_the_source(code: int) ->
 )
 @example(tarfile.XHDTYPE, [100 << 20], False)
 @example(tarfile.XGLTYPE, [60_000], True)
+@example(tarfile.XGLTYPE, [60_000], False)
 def test_a_small_source_with_large_headers_is_refused_before_they_fill_the_memory(
     kind: bytes, sizes: list[int], records: bool
 ) -> None:
@@ -155,8 +156,9 @@ def test_a_small_source_with_large_headers_is_refused_before_they_fill_the_memor
         try:
             with contextlib.suppress(RecipeSourceError):
                 unpack_source(source, Path(directory))
-                # Only one header that tarfile drops, a comment of one file, is within the limits.
-                assert kind == tarfile.XHDTYPE and sizes == [60_000]
+                # Only one header of 60 kB is within the limits, unless it is a long name or has many global records.
+                assert sizes == [60_000] and kind != tarfile.GNUTYPE_LONGNAME
+                assert kind == tarfile.XHDTYPE or not records
             most = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()

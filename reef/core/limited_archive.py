@@ -9,6 +9,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import BinaryIO
 
+from reef.protocol.base import ReefError
+
 #: The most header bytes of one member: its own, and the extended ones that hold a long name.
 MAX_MEMBER_HEADER_BYTES = 64 * 1024
 #: The most records of an archive's global headers, which ``tarfile`` copies to each member. ``git archive`` writes one.
@@ -17,7 +19,7 @@ MAX_GLOBAL_RECORDS = 16
 MAX_NAME_CHARS = 4096
 
 
-class ArchiveLimitError(ValueError):
+class ArchiveLimitError(ReefError, ValueError):
     """An archive holds more than its reader takes."""
 
 
