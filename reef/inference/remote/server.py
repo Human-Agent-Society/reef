@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -11,6 +10,7 @@ from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
+import orjson
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, TCPConnector, web
 
 from reef.core.cancellation import run_to_end, wait_ended
@@ -45,11 +45,11 @@ class PinnedGeneration:
         self.engine = engine
         self.abort_body: dict[str, object]
         if engine == "sglang":
-            self.body = json.dumps({**payload, "rid": request_id}).encode()
+            self.body = orjson.dumps({**payload, "rid": request_id})
             self.abort_path = "/abort_request"
             self.abort_body = {"rid": request_id, "abort_all": False}
         else:
-            self.body = json.dumps({**payload, "request_id": request_id}).encode()
+            self.body = orjson.dumps({**payload, "request_id": request_id})
             self.abort_path = "/inference/v1/abort_requests"
             self.abort_body = {"request_ids": ["generate-tokens-" + request_id]}
         self.abort_task: asyncio.Task[None] | None = None
@@ -474,7 +474,7 @@ class RemoteInferenceServer:
         if method != "POST" or path_qs != path:
             raise web.HTTPNotFound(text="not a pinned generation route")
         try:
-            payload = json.loads(body)
+            payload = orjson.loads(body)
         except ValueError as exc:
             raise web.HTTPBadRequest(text="generation needs a JSON object") from exc
         if not isinstance(payload, Mapping):
