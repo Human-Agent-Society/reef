@@ -518,8 +518,10 @@ class GitWorkspace:
             "filter.lfs.required=false",
         ]
         if paths is not None:
-            # A line is a pattern. After a backslash, a special character names itself.
-            patterns = "".join("/" + re.sub(r"([\\*?\[ ])", r"\\\1", path) + "\n" for path in paths)
+            # A line is a pattern. After a backslash, a special character names itself. Nothing names a line break, so
+            # "?", which matches any character, stands in its place.
+            escaped = (re.sub(r"([\\*?\[ ])", r"\\\1", path) for path in paths)
+            patterns = "".join("/" + re.sub(r"[\r\n]", "?", pattern) + "\n" for pattern in escaped)
             (git_directory / "info" / "sparse-checkout").write_text(patterns, encoding="utf-8")
             settings += ["core.sparseCheckout=true", "core.sparseCheckoutCone=false"]
         options = [option for setting in settings for option in ("-c", setting)]

@@ -8,7 +8,9 @@ import gzip
 import io
 import json
 import os
+import shutil
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,13 +20,16 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from reef.artifact.artifact import Artifact
 from reef.artifact.backend import DefaultStart, FileDownload
 from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.components import ComponentSpec
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
 from reef.control.api.app import create_app
 from reef.control.operations import data_transfer
+from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import Caller, RequestAuthorizer
 from reef.core.http.routes import PublicRoute, RouteTarget
@@ -42,6 +47,7 @@ from reef.train.service.job_queue import job_json
 from tests.support.harbor_tasks import task_for
 from tests.support.job_data import job_data_ref
 from tests.support.polling import async_wait_for_value
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime
 from tests.support.trajectory_uploads import (
     TOKEN,
     atif,
@@ -517,6 +523,113 @@ def test_an_artifacts_file_list_gives_the_repositorys_urls_without_materializing
         assert (await client.get(f"{files_route}?expires_in=0", headers=AUTH)).status == 400
 
     served(dispatcher, check)
+
+
+#: A model of many shards beside a harness of two files.
+SHARDS = {f"model-{index:03}.safetensors": "weights" for index in range(128)}
+TREE = {"rules.md": "be brief", "skills/a.md": "skill"}
+
+
+def sharded_live(*components: str) -> LiveObjects:
+    """A deployment that serves ``components`` of a ``SHARDS`` model and a ``TREE`` harness, which no job trains."""
+    weights = DeclaredFacts(ComponentSpec(), DefaultStart(files=SHARDS), name="weights")
+    harness = DeclaredFacts(ComponentSpec(kind="harness"), DefaultStart(files=TREE), name="harness")
+    return LiveObjects(
+        runtime=StubInferenceRuntime(),
+        training=weights if "weights" in components else None,
+        harness=harness if "harness" in components else None,
+    )
+
+
+async def files_route_of(client: TestClient, component: str) -> str:
+    """The files route of the one artifact of ``component`` in the scenario ``s``, without its query."""
+    listing = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
+    (artifact_id,) = [row["artifact_id"] for row in listing["artifacts"] if row["component"] == component]
+    return f"/reef/scenarios/s/artifacts/{artifact_id}/files"
+
+
+def test_a_file_of_one_component_is_listed_and_downloaded_without_the_other_files(tmp_path: Path) -> None:
+    signed: list[str] = []
+    fetched: list[tuple[str | None, tuple[str, ...]]] = []
+
+    class SelectingBackend(SigningBackend):
+        """Signs and fetches only the files that it is asked for, as an object store can, and counts them."""
+
+        def file_downloads(self, ref: SnapshotRef, expires_in_seconds: int) -> tuple[FileDownload, ...]:
+            raise AssertionError("the file list signed the whole snapshot")
+
+        def component_downloads(
+            self, ref: SnapshotRef, prefix: str, expires_in_seconds: int
+        ) -> tuple[FileDownload, ...]:
+            files = DirectoryFiles(self.materialize(ref).local_path)
+            selected = [path for path in files.paths() if path.startswith(prefix)]
+            signed.extend(selected)
+            expires_at = int(time.time()) + expires_in_seconds
+            return tuple(
+                FileDownload(path, files.file(path).stat().st_size, f"https://store.example/{path}", expires_at)
+                for path in selected
+            )
+
+        def materialize_component_files(
+            self, ref: SnapshotRef, name: str | None, paths: tuple[str, ...] | None
+        ) -> Artifact:
+            whole = super().materialize_component_files(ref, name, paths)
+            if paths is None:
+                return whole
+            fetched.append((name, paths))
+            directory = Path(tempfile.mkdtemp(dir=tmp_path))
+            for path in paths:
+                if (whole.local_path / path).is_file():
+                    (directory / path).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(whole.local_path / path, directory / path)
+            return Artifact(whole.ref, None, local_path=directory, metadata=whole.metadata)
+
+    dispatcher = dispatcher_for(
+        tmp_path,
+        live=sharded_live("weights", "harness"),
+        factory=SelectingBackend.factory(directory=tmp_path / "repository"),
+    )
+
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status == 201
+        route = f"{await files_route_of(client, 'harness')}?component=harness"
+        listing = await (await client.get(route, headers=AUTH)).json()
+        assert [(entry["path"], entry["url"]) for entry in listing["files"]] == [
+            (path, f"https://store.example/harness/{path}") for path in TREE
+        ]
+        assert signed == ["harness/rules.md", "harness/skills/a.md"]
+        assert fetched == []
+
+        downloaded = await client.get(f"{route}&path=skills/a.md", headers=AUTH)
+        assert (downloaded.status, await downloaded.read()) == (200, b"skill")
+        assert fetched == [("harness", ("skills/a.md",))]
+        assert (await client.get(f"{route}&path=missing", headers=AUTH)).status == 404
+        # A directory is not a file.
+        assert (await client.get(f"{route}&path=skills", headers=AUTH)).status == 404
+        fetched.clear()
+        # No file of an artifact has such a path, so the backend is not asked for it.
+        for path in ("../weights/model-000.safetensors", "/rules.md", "./rules.md", "skills//a.md", ".", "a%00b"):
+            refused = await client.get(f"{route}&path={path}", headers=AUTH)
+            assert (refused.status, (await refused.json())["error"]["code"]) == (404, "artifact_not_found"), path
+        assert fetched == []
+
+    served(dispatcher, check)
+
+
+def test_a_backend_that_only_signs_whole_snapshots_lists_the_files_of_one_component(tmp_path: Path) -> None:
+    factory = SigningBackend.factory(directory=tmp_path / "repository")
+
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status == 201
+        route = f"{await files_route_of(client, 'harness')}?component=harness"
+        listing = await (await client.get(route, headers=AUTH)).json()
+        assert [(entry["path"], entry["url"]) for entry in listing["files"]] == [
+            (path, f"https://store.example/harness/{path}") for path in TREE
+        ]
+        downloaded = await client.get(f"{route}&path=rules.md", headers=AUTH)
+        assert (downloaded.status, await downloaded.read()) == (200, b"be brief")
+
+    served(dispatcher_for(tmp_path, live=sharded_live("weights", "harness"), factory=factory), check)
 
 
 def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_urls(
