@@ -361,8 +361,9 @@ def test_a_named_file_may_have_the_special_characters_of_a_git_pattern(
     tmp_path: Path, git_lfs_server: GitLFSServer
 ) -> None:
     """A path of ``materialize_component_files`` names that file, and not the files that it matches as a pattern."""
-    named = ("x[1].bin", "*z.bin", "c,d.bin", "back\\slash.bin", "q?.txt", "space ")
-    root = root_tree(tmp_path / "root", {name: f"bytes of {name}" for name in (*named, "x1.bin", "z.bin", "qq.txt")})
+    named = ("x[1].bin", "*z.bin", "c,d.bin", "back\\slash.bin", "q?.txt", "space ", "line\nbreak.bin", "return\r")
+    others = ("x1.bin", "z.bin", "qq.txt", "line-break.bin")
+    root = root_tree(tmp_path / "root", {name: f"bytes of {name}" for name in (*named, *others)})
     for kind, repository in (("local", tmp_path / "artifacts.git"), ("remote", git_lfs_server.url)):
         writer, reader = (
             GitLFSRepositoryBackend("s", repository, work_dir=base / "work", cache_dir=base / "cache")
@@ -372,8 +373,75 @@ def test_a_named_file_may_have_the_special_characters_of_a_git_pattern(
         read = reader.materialize_component_files(writer.register(root, metadata={}), None, named)
 
         assert read.local_path is not None and lfs_files(read.local_path) == sorted(named)
-        assert all((read.local_path / name).read_text() == f"bytes of {name}" for name in named)
-    assert len(git_lfs_server.downloaded) == 4
+        assert all((read.local_path / name).read_bytes() == f"bytes of {name}".encode() for name in named)
+    assert len(git_lfs_server.downloaded) == 5
+
+
+def test_a_named_file_of_a_local_component_is_not_downloaded_again(
+    tmp_path: Path, git_lfs_server: GitLFSServer
+) -> None:
+    """A reader that listed a component, and so holds it, reads one of its files from that checkout. A cold reader
+    downloads the one file."""
+    weights = root_tree(tmp_path / "weights", {"a.bin": "a", "b.bin": "b"})
+    harness = root_tree(tmp_path / "harness", {"rules.md": "rules"})
+    snapshot = compose_snapshot({"weights": weights, "harness": harness}, directory=tmp_path / "composed")
+    writer, warm, cold = (
+        GitLFSRepositoryBackend("s", git_lfs_server.url, work_dir=base / "work", cache_dir=base / "cache")
+        for base in (tmp_path / "writer", tmp_path / "warm", tmp_path / "cold")
+    )
+    root = writer.register(snapshot, metadata=dict(snapshot.storage_metadata))
+
+    read = cold.materialize_component_files(root, "weights", ("a.bin",))
+    assert read.local_path is not None and lfs_files(read.local_path) == ["a.bin"]
+    assert len(git_lfs_server.downloaded) == 1
+
+    component = warm.materialize_component(root, "weights")
+    assert len(git_lfs_server.downloaded) == 3
+    again = warm.materialize_component_files(root, "weights", ("a.bin",))
+    assert again.local_path == component.local_path
+    assert len(git_lfs_server.downloaded) == 3
+
+
+def test_a_named_directory_is_no_file_and_downloads_nothing(tmp_path: Path, git_lfs_server: GitLFSServer) -> None:
+    writer, reader = (
+        GitLFSRepositoryBackend("s", git_lfs_server.url, work_dir=base / "work", cache_dir=base / "cache")
+        for base in (tmp_path / "writer", tmp_path / "reader")
+    )
+    root = writer.register(root_tree(tmp_path / "root", {"shards/a.bin": "a", "shards/b.bin": "b"}), metadata={})
+
+    read = reader.materialize_component_files(root, None, ("shards",))
+
+    assert read.local_path is not None and lfs_files(read.local_path) == []
+    assert git_lfs_server.downloaded == []
+
+
+def test_a_named_file_is_downloaded_without_a_nested_file_of_its_name(
+    tmp_path: Path, git_lfs_server: GitLFSServer
+) -> None:
+    writer, reader = (
+        GitLFSRepositoryBackend("s", git_lfs_server.url, work_dir=base / "work", cache_dir=base / "cache")
+        for base in (tmp_path / "writer", tmp_path / "reader")
+    )
+    root = writer.register(root_tree(tmp_path / "root", {"a.bin": "root", "sub/a.bin": "nested"}), metadata={})
+
+    read = reader.materialize_component_files(root, None, ("a.bin",))
+
+    assert read.local_path is not None and (read.local_path / "a.bin").read_text() == "root"
+    assert len(git_lfs_server.downloaded) == 1
+
+
+def test_a_named_lfs_file_may_end_in_a_space(tmp_path: Path, git_lfs_server: GitLFSServer) -> None:
+    writer, reader = (
+        GitLFSRepositoryBackend("s", git_lfs_server.url, work_dir=base / "work", cache_dir=base / "cache")
+        for base in (tmp_path / "writer", tmp_path / "reader")
+    )
+    files = {"sub/.gitattributes": "model* filter=lfs\n", "sub/model ": "weights"}
+    root = writer.register(root_tree(tmp_path / "root", files), metadata={})
+
+    read = reader.materialize_component_files(root, None, ("sub/model ",))
+
+    assert read.local_path is not None and (read.local_path / "sub/model ").read_text() == "weights"
+    assert len(git_lfs_server.downloaded) == 1
 
 
 @pytest.mark.integration
