@@ -6,11 +6,12 @@ reader. Each function decides on the file that it has opened, so an entry that c
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import shutil
 import stat
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 #: What ``open`` answers for a missing entry, a link and a socket.
 NO_PLAIN_FILE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP})
@@ -48,6 +49,30 @@ def write_new_text(path: Path, text: str) -> None:
     path.unlink(missing_ok=True)
     with path.open("x", encoding="utf-8") as file:
         file.write(text)
+
+
+def write_new_text_below(root: Path, relative: PurePosixPath, text: str) -> None:
+    """Write ``text`` to a new file ``relative`` below the directory ``root``, in place of the entry that has this name.
+
+    Make its directories when they are missing. ``OSError`` when one of them is a link or is no directory, so the file
+    is below ``root`` whatever another program puts there.
+    """
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    directory = os.open(root, directory_flags)
+    try:
+        for part in relative.parent.parts:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, dir_fd=directory)
+            child = os.open(part, directory_flags | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(relative.name, dir_fd=directory)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        with os.fdopen(os.open(relative.name, flags, 0o666, dir_fd=directory), "w", encoding="utf-8") as file:
+            file.write(text)
+    finally:
+        os.close(directory)
 
 
 def copy_plain_tree(source: Path, target: Path) -> None:
