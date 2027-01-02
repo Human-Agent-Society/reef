@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
@@ -196,6 +197,22 @@ def test_overlapping_rollouts_refuse_a_correction_that_score_centering_cannot_us
         assert argument_module.job_slime_arguments(settings(), family, declined)[0].use_tis is False
         vars(args).update(right)
         assert argument_module.job_slime_arguments(settings(), family, job)[0].use_tis is True
+
+
+@pytest.mark.property
+@given(task_jobs=st.lists(st.booleans(), min_size=1, max_size=5))
+@hypothesis_settings(max_examples=20, deadline=None)
+def test_a_job_is_checked_as_the_kind_of_job_it_is_whichever_came_before(task_jobs: list[bool]) -> None:
+    """Only a task job gets the importance sampling of overlapping rollouts, and with it the checks of that option."""
+    family = resolve_loss_family(SLIME_ALGORITHMS["sft"])
+    with worker_launch() as (root, build_calls, patch):
+        patch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
+        patch.setattr(argument_module, "prepare_slime_arguments", lambda *_, **__: (copy(build_calls["args"]), None))
+        build_calls["args"].rollout_function_path = TASK_ASYNC_ROLLOUT_PATH
+        component = checked_component(root, settings())
+        for is_task in task_jobs:
+            job = SlimeJobParameters.from_parameters({"objective": "sft", **({"harbor": {}} if is_task else {})})
+            assert component.loss_family_args(family, job).use_tis is is_task
 
 
 def checked_component(tmp_path: Path, deployment: SlimeSettings) -> slime_component.SlimeTrainingComponent:
