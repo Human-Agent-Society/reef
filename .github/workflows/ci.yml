@@ -431,7 +431,7 @@ jobs:
           python verification/history.py --full --junit source.xml --junit retired.xml
           python verification/history.py --required-report source.xml --modules \
             tests/inference/engines/vllm/test_vllm_engine.py tests/inference/test_local_engine.py \
-            tests/storage/test_data_store.py tests/deploy/test_open_file_limit.py
+            tests/storage/test_data_store*.py tests/deploy/test_open_file_limit.py
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
