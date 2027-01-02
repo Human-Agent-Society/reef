@@ -371,7 +371,7 @@ def test_a_worker_ends_when_its_parent_does(server: RangeServer, tmp_path: Path)
     server.files, server.faults = {"file": b"f" * 100}, itertools.repeat("stall")
     (tmp_path / "file").write_bytes(bytes(100))
     part = {"part": 0, "url": server.remote("file", tmp_path).url, "headers": {}, "path": str(tmp_path / "file")}
-    lines = [{"threads": 1, "ca_file": None}, {**part, "start": 0, "end": 100, "size": 100}]
+    lines = [{"threads": 1, "ca_file": None}, {**part, "start": 0, "end": 100, "size": 100, "s3_checksum": False}]
     # The input ends while the worker waits for the server, as it does when the parent is killed.
     ended = subprocess.run(
         [sys.executable, "-I", str(range_worker.__file__)],
