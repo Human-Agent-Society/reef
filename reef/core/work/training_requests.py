@@ -8,11 +8,10 @@ report counts without disclosing the stored sample IDs or their positions.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Self
 
-from reef.core.messages import EmptyMessage, Message, read_int, read_number, read_optional_object
+from reef.core.message_fields import INTEGER, NUMBER, POSITIVE_INTEGER
+from reef.core.messages import DeclarativeMessage, EmptyMessage, message_field, read_optional_object
 from reef.core.training_request import TrainingRequest, source_fields, utc_time
 from reef.core.work.queue import NewWork, QueueContract, WorkItem, WorkKind
 from reef.protocol.base import JsonValue, MessageError
@@ -32,64 +31,34 @@ def training_request_kind(scenario: str) -> str:
     return REQUEST_KIND_PREFIX + scenario
 
 
-@dataclass(frozen=True)
-class RequestConsumed(Message):
+class RequestConsumed(DeclarativeMessage, constants={"consumed": True}):
     """The result of a ``training_requests`` item whose request a training commit consumed.
 
-    JSON keys:
-
-    - ``consumed`` (boolean): always true. No code reads it; the item's state ``finished`` says the same.
-
     Purpose: control's ``ScenarioTrainingRequests.settle`` stores it when it finishes the item of a consumed request;
-    no code reads it.
+    no code reads it, because the item's state ``finished`` says the same.
     """
 
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"consumed": True}
 
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        if value.get("consumed") is not True:
-            raise MessageError("consumed must be true")
-        return cls()
-
-
-@dataclass(frozen=True)
-class DataProgress(Message):
+class DataProgress(DeclarativeMessage):
     """How far control wrote the data of a training request's job.
-
-    JSON keys:
-
-    - ``written_samples`` (integer): the distinct samples whose rows control wrote, from 0 to ``sample_count``.
-    - ``sample_count`` (integer): the distinct samples that the write covers, at least 1.
-    - ``updated_at`` (number): when control reported it, in seconds since the epoch.
 
     Purpose: control writes it into ``metadata["data_progress"]`` of the request's item
     (``ScenarioTrainingRequests.report_data``), and the request listing shows it (``request_json``).
     """
 
-    written_samples: int
-    sample_count: int
-    updated_at: float
+    written_samples: int = message_field(
+        "written_samples",
+        INTEGER,
+        "the distinct samples whose rows control wrote, from 0 to ``sample_count``.",
+    )
+    sample_count: int = message_field(
+        "sample_count", POSITIVE_INTEGER, "the distinct samples that the write covers, at least 1."
+    )
+    updated_at: float = message_field("updated_at", NUMBER, "when control reported it, in seconds since the epoch.")
 
-    def __post_init__(self) -> None:
-        read_int(self.to_json(), "sample_count", minimum=1)
-        read_number(self.to_json(), "updated_at")
-        if read_int(self.to_json(), "written_samples") > self.sample_count:
-            raise MessageError("written_samples must be at most sample_count")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "written_samples": self.written_samples,
-            "sample_count": self.sample_count,
-            "updated_at": self.updated_at,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(
-            read_int(value, "written_samples"), read_int(value, "sample_count"), read_number(value, "updated_at")
-        )
+    def check_values(self) -> None:
+        if self.written_samples > self.sample_count:
+            raise MessageError("written_samples must be at most sample_count", key="written_samples")
 
 
 class DataProgressSink(ABC):

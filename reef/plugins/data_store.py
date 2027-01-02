@@ -27,7 +27,7 @@ The base classes of this kind: ``SegmentStore``, ``DirectoryStore``, ``TaskFileS
 
 from reef.control.dispatcher import Dispatcher
 from reef.core.evaluation.calls import EvaluationCallTotals
-from reef.core.messages import Message
+from reef.core.messages import DeclarativeMessage, Message
 from reef.core.plugin_references import PluginConfigError
 from reef.core.plugins import Plugin, PluginReference
 from reef.core.records_types import RecordLoss
@@ -131,6 +131,7 @@ __all__ = [
     "CollectionNotFoundError",
     "ContentReplacement",
     "DataStore",
+    "DeclarativeMessage",
     "DeletedItem",
     "DeletedItems",
     "DirectoryStore",

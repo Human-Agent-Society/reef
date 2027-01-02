@@ -112,7 +112,7 @@ def test_each_checkpoint_is_committed_once_across_late_arrivals_replays_and_rest
     published = []
     for number, step in enumerate(order):
         saved = SavedCheckpoint(step, f"path-{step}", None, {"loss": step}, frozenset({f"p{step}"}), f"stored-{step}")
-        entries.append(StoredCheckpoint(saved).to_json())
+        entries.append(StoredCheckpoint.of(saved).to_json())
         queue.append_progress(JOBS_QUEUE, "j1", "worker", entries[-1], number=number, claim=claim)
         if number == 2:
             # An identical replay and the terminal outcome can both arrive before control next polls.
@@ -126,7 +126,7 @@ def test_each_checkpoint_is_committed_once_across_late_arrivals_replays_and_rest
         assert list(item.progress) == entries
         expected = sorted(entries[: number + 1], key=lambda row: row["step"])
         assert job_json(item)["checkpoints"] == expected
-        assert [StoredCheckpoint(c).to_json() for c in view.status("j1").checkpoints] == expected
+        assert [StoredCheckpoint.of(c).to_json() for c in view.status("j1").checkpoints] == expected
         with closing(JobLoop(view, scenario="s")) as loop:
             publication = loop.poll(state, late_parent=lambda job_id, step: "earlier").result
         assert publication.artifact.content == saved.content
@@ -154,11 +154,11 @@ def test_conflicting_checkpoint_replay_fails_that_job_without_hiding_the_origina
         saved = SavedCheckpoint(1, "path", None, content="stored")
         for number, checkpoint in enumerate((saved, replace(saved, content="other"))):
             queue.append_progress(
-                JOBS_QUEUE, "j1", "worker", StoredCheckpoint(checkpoint).to_json(), number=number, claim=claim
+                JOBS_QUEUE, "j1", "worker", StoredCheckpoint.of(checkpoint).to_json(), number=number, claim=claim
             )
         status = JobQueueComponent(StepFacts(), queue).status("j1")
         assert status.state == "failed" and "conflicting saved checkpoints" in status.error
-        assert job_json(queue.read(JOBS_QUEUE, "j1"))["checkpoints"] == [StoredCheckpoint(saved).to_json()]
+        assert job_json(queue.read(JOBS_QUEUE, "j1"))["checkpoints"] == [StoredCheckpoint.of(saved).to_json()]
 
 
 @pytest.mark.integration
@@ -173,7 +173,7 @@ def test_quarantine_incompatible_progress_then_publish_the_next_job_without_loca
     queue.take(JOBS_QUEUE, "training-0", [job_kind("old-release")])
     entry = {"step": 1, "path": "/old/step-1", "artifact_path": "/old/step-1", "metrics": {}, "changed_parts": []}
     queue.append_progress(JOBS_QUEUE, "old", "training-0", entry, number=0)
-    current = StoredCheckpoint(SavedCheckpoint(2, "/old/step-2", None, content="old:2")).to_json()
+    current = StoredCheckpoint.of(SavedCheckpoint(2, "/old/step-2", None, content="old:2")).to_json()
     queue.append_progress(JOBS_QUEUE, "old", "training-0", current, number=1)
     # The listing shows only the checkpoints of the current form, also after the item is quarantined below.
     assert scenario_jobs(queue, "s")[0]["checkpoints"] == [current]

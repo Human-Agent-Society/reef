@@ -86,7 +86,7 @@ OLD_AND_NEW: list[tuple[dict, Message]] = [
     (
         {"step": 2, "path": "/jobs/j1/step-2", "content": "j1:2:1:checkpoint", "metrics": {"loss": 0.5}}
         | {"changed_parts": ["a", "b"]},
-        StoredCheckpoint(CHECKPOINT),
+        StoredCheckpoint.of(CHECKPOINT),
     ),
     ({"state": "finished", "metrics": {"loss": 0.1}}, JobResult({"loss": 0.1})),
     (
@@ -191,7 +191,7 @@ def test_stored_malformed_messages_are_rejected_by_their_queue_readers(
         claim = queue.take(name, "trainer", [kind])
         assert claim and claim.payload == payload
         if message_type is StoredCheckpoint:
-            queue.append_progress(name, "bad", "trainer", StoredCheckpoint(CHECKPOINT).to_json(), number=0)
+            queue.append_progress(name, "bad", "trainer", StoredCheckpoint.of(CHECKPOINT).to_json(), number=0)
             queue.append_progress(name, "bad", "trainer", value, number=1)
             reader = contract.progress_of
         elif message_type is JobResult:
@@ -202,7 +202,7 @@ def test_stored_malformed_messages_are_rejected_by_their_queue_readers(
         item = queue.read(name, "bad")
         assert item is not None
         if message_type is StoredCheckpoint:
-            assert listed_checkpoints(item) == [StoredCheckpoint(CHECKPOINT)]
+            assert listed_checkpoints(item) == [StoredCheckpoint.of(CHECKPOINT)]
         with pytest.raises(MessageError, match=error):
             reader(item)
 
@@ -226,7 +226,7 @@ def test_a_legacy_progress_entry_does_not_hide_later_durable_checkpoints() -> No
         claim = queue.take(JOBS_QUEUE, "trainer", [work.kind])
         assert claim and JOB_KIND_CONTRACT.payload_of(claim) == JobPayload.of(JOB)
         queue.append_progress(JOBS_QUEUE, "j1", "trainer", old, number=0)
-        second = StoredCheckpoint(CHECKPOINT)
+        second = StoredCheckpoint.of(CHECKPOINT)
         queue.append_progress(JOBS_QUEUE, "j1", "trainer", second.to_json(), number=1)
         item = queue.read(JOBS_QUEUE, "j1")
         assert item and JOB_KIND_CONTRACT.payload_of(item) == JobPayload.of(JOB)

@@ -133,7 +133,7 @@ def test_resume_a_legacy_checkpoint_publish_then_sweep_only_uncommitted_files(tm
     queue.take(JOBS_QUEUE, "training-0", [job_kind("steps")])
     queue.start(JOBS_QUEUE, "j1", "training-0")
     first = SavedCheckpoint(1, "/old/step-1", None, {"loss": 1.0}, content="j1:1")
-    queue.append_progress(JOBS_QUEUE, "j1", "training-0", StoredCheckpoint(first).to_json(), number=0)
+    queue.append_progress(JOBS_QUEUE, "j1", "training-0", StoredCheckpoint.of(first).to_json(), number=0)
     backends = registered_backends(tmp_path / "artifacts")
     backend = backends("s")
     legacy = tmp_path / "legacy"
