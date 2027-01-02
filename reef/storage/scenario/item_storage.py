@@ -92,7 +92,7 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
     notification order; each session gives them its commits, and gives its records that were inserted for the first
     time to those that are ``RecordObserver`` (``record_observers``). ``task_import`` is the deployment's task
     import, or None. ``record_stores`` maps a scenario to its ``ItemRecordStore``, at most ``MAX_KEPT_RECORD_STORES``
-    entries from the least to the most recently used, for scenarios with an owner other than their own name;
+    entries from the least to the most recently used;
     ``record_stores_lock`` guards it. ``record_writes`` has a key for each scenario whose records a thread
     writes, or is about to write: the calls that wait for the next write, the oldest first. ``writing_threads`` holds
     the identifiers (``threading.get_ident``) of the threads that write now. ``record_writes_lock`` guards both.
@@ -150,15 +150,19 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         append does not land during it. ``RuntimeError`` after ``close``."""
 
     @abstractmethod
-    def stored_records(self, scenario: str) -> ItemRecordStore | None:
+    def stored_records(self, scenario: str, kept: ItemRecordStore | None = None) -> ItemRecordStore | None:
         """The ``item_records`` of ``scenario`` with its stored settings, or None when the storage holds none
         (``holds_scenario``). ``archive`` of this storage waits until the read ends, because ``item_records`` can make
-        a generation."""
+        a generation. It gives ``kept`` while that has the owner of the settings, without a look at its generation."""
 
-    def item_records(self, scenario: str, settings: ScenarioSettings) -> ItemRecordStore:
+    def item_records(
+        self, scenario: str, settings: ScenarioSettings, kept: ItemRecordStore | None = None
+    ) -> ItemRecordStore:
         """The records of ``scenario`` with ``settings`` in its current generation. The data store makes a generation
         when the scenario has none, so the caller first checks that the scenario is not archived."""
         owner = settings.owner or scenario
+        if kept is not None and kept.owner == owner:
+            return kept
         generation = self.data.scenario_generation(owner, scenario)
         return ItemRecordStore(self.data, owner, scenario, generation, self.record_observers)
 
@@ -311,7 +315,7 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
     def written_records(self, scenario: str, write: Callable[[RecordStore], Written]) -> Written:
         """What ``write`` returns for the record store of ``scenario``.
 
-        It keeps the record store of a scenario with an owner other than its own name: such an owner does not change
+        It keeps the record store of a scenario. An owner other than the scenario's name does not change
         (``ScenarioRegistry.check_owner_change``). The default owner can still change, so each write reads it.
 
         The data store checks the generation of a kept record store. When the generation ended, the write reads the
@@ -321,7 +325,9 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
             kept = self.record_stores.get(scenario)
             if kept is not None:
                 self.record_stores.move_to_end(scenario)
-        if kept is not None and self.holds_scenario(scenario):
+        if kept is not None and (
+            self.holds_scenario(scenario) if kept.owner != scenario else self.stored_records(scenario, kept) is kept
+        ):
             with suppress(ScenarioArchivedError):
                 return write(kept)
         stored = self.stored_records(scenario)
@@ -329,12 +335,11 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
             # The storage holds no settings of the scenario: the records go the way of a session, all or none.
             with closing(self.open(scenario)) as session:
                 return write(session.records)
-        if stored.owner != scenario:
-            with self.record_stores_lock:
-                self.record_stores[scenario] = stored
-                self.record_stores.move_to_end(scenario)
-                if len(self.record_stores) > MAX_KEPT_RECORD_STORES:
-                    self.record_stores.popitem(last=False)
+        with self.record_stores_lock:
+            self.record_stores[scenario] = stored
+            self.record_stores.move_to_end(scenario)
+            if len(self.record_stores) > MAX_KEPT_RECORD_STORES:
+                self.record_stores.popitem(last=False)
         return write(stored)
 
     def close_observers(self) -> None:

@@ -22,11 +22,13 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     MetaData,
+    Select,
     String,
     Table,
     Text,
     and_,
     any_,
+    bindparam,
     cast,
     func,
     inspect,
@@ -90,6 +92,7 @@ from reef.storage.sql.setup import (
     postgres_url,
     validate_postgres_schema,
 )
+from reef.storage.sql.statements import Statements
 from reef.storage.sql.tables import ScopedTable
 
 logger = logging.getLogger(__name__)
@@ -153,6 +156,7 @@ class PostgresRecordDatabase:
         #: True after ``close``; a transaction then raises ``RuntimeError``.
         self.closed = False
         self._schema = schema
+        self.statements = Statements()
         metadata = MetaData(schema=schema)
         self._stores = Table(
             "record_store",
@@ -222,9 +226,14 @@ class PostgresRecordDatabase:
         """The ID of the active generation of ``name`` in the snapshot of ``connection``, or None for a missing or
         archived name. It takes no lock."""
         key = hashlib.sha256(name.encode("utf-8")).hexdigest()
-        storage_id = connection.execute(
-            select(self._stores.c.storage_id).where(self._stores.c.active_key == key, self._stores.c.name == name)
-        ).scalar_one_or_none()
+        stores = self._stores.c
+
+        def build() -> Select[str]:
+            active = (stores.active_key == bindparam("active_key"), stores.name == bindparam("scenario"))
+            return select(stores.storage_id).where(*active)
+
+        query = self.statements.get(("active storage",), build)
+        storage_id = connection.execute(query, {"active_key": key, "scenario": name}).scalar_one_or_none()
         return None if storage_id is None else str(storage_id)
 
     def active_settings(self, connection: Connection, name: str) -> ScopedTable | None:
@@ -235,13 +244,18 @@ class PostgresRecordDatabase:
     def stored_settings(self, name: str) -> ScenarioSettings | None:
         """Read the active generation and its settings in one statement. None for a missing or archived name."""
         stores, settings = self._stores, self.settings_table
-        query = (
-            select(settings.c.name, settings.c.value_json)
-            .select_from(stores.outerjoin(settings, settings.c.storage_id == stores.c.storage_id))
-            .where(stores.c.active_key.in_(active_keys([name])), stores.c.name == name)
-        )
+
+        def build() -> Select[str, str]:
+            return (
+                select(settings.c.name, settings.c.value_json)
+                .select_from(stores.outerjoin(settings, settings.c.storage_id == stores.c.storage_id))
+                .where(stores.c.active_key == bindparam("active_key"), stores.c.name == bindparam("scenario"))
+            )
+
+        query = self.statements.get(("stored settings",), build)
+        (active_key,) = active_keys([name])
         with self.transaction(single_read=True) as connection:
-            rows = connection.execute(query).all()
+            rows = connection.execute(query, {"active_key": active_key, "scenario": name}).all()
         # A generation without settings gives one row without a name.
         return SQLScenarioDatabase.settings_of([row for row in rows if row[0] is not None]) if rows else None
 
@@ -677,10 +691,10 @@ class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins, OwnerRead
         with self._database.transaction(single_read=True) as connection:
             return self._database.active_storage_id(connection, scenario) is not None
 
-    def stored_records(self, scenario: str) -> ItemRecordStore | None:
+    def stored_records(self, scenario: str, kept: ItemRecordStore | None = None) -> ItemRecordStore | None:
         with self.operation(scenario):
             settings = self._database.stored_settings(scenario)
-            return None if settings is None else self.item_records(scenario, settings)
+            return None if settings is None else self.item_records(scenario, settings, kept)
 
     @contextmanager
     def state_reads(self, scenario: str) -> Iterator[StateStorageReads]:

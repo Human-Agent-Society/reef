@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.sql.dml import Insert, ReturningInsert
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.trajectory.atif_calls import provider_payload
@@ -42,6 +43,7 @@ from reef.storage.sql.data.tables import (
 from reef.storage.sql.data.trajectory_nodes import NodeContent, TrajectoryNodes, row_line
 from reef.storage.sql.postgres_engine import NO_ANSWER
 from reef.storage.sql.setup import sqlite_filter
+from reef.storage.sql.statements import Statements
 from reef.storage.sql.tables import ScopedTable, batches
 
 #: The most rows that one statement inserts into ``data_item``. A row can hold the whole content of an item, so this
@@ -107,7 +109,7 @@ class SQLDataDatabase(ABC):
     ``delete_generation`` advances once a
     transaction marked with ``mark_delete`` commits (``finish_delete_mark``), letting ``RecordRetention.prune``
     detect in-process deletes and purges in O(1) time. ``data_version`` optionally exposes a backend
-    external-commit counter; ``in_memory`` reports whether the database has no external writers. A subclass
+    external-commit counter; ``statements`` holds the frequent statements on its tables; ``in_memory`` reports whether the database has no external writers. A subclass
     (``SQLiteDataDatabase``, ``PostgresDataDatabase``) gives ``transaction``, ``savepoint``, ``close``,
     ``metadata_string`` and, where transactions run at once, ``reserve_sequences``, ``lock_scenarios`` and ``pack_lock``.
 
@@ -142,6 +144,7 @@ class SQLDataDatabase(ABC):
         self.sync_revisions_table = tables.sync_revisions
         self.task_files = task_files
         self.segments = segments
+        self.statements = Statements()
         self.delete_generation_lock = Lock()
         self.delete_generation = 0
         self.inactive_generation = 0
@@ -161,13 +164,17 @@ class SQLDataDatabase(ABC):
         if not scopes:
             return
         table = self.sync_revisions_table
-        upsert = sqlite_insert(table) if self.sqlite else postgresql_insert(table)
-        now = time.time()
-        connection.execute(
-            upsert.on_conflict_do_update(
+
+        def build() -> Insert:
+            upsert = sqlite_insert(table) if self.sqlite else postgresql_insert(table)
+            return upsert.on_conflict_do_update(
                 index_elements=[table.c.owner, table.c.scenario],
                 set_={"revision": upsert.excluded.revision, "changed_at": upsert.excluded.changed_at},
-            ),
+            )
+
+        now = time.time()
+        connection.execute(
+            self.statements.get(("write sync revisions",), build),
             [
                 {"owner": owner, "scenario": name, "revision": uuid.uuid4().hex, "changed_at": now}
                 for owner, name in sorted(scopes)
@@ -259,13 +266,17 @@ class SQLDataDatabase(ABC):
         The insert never fails on the unique ``(owner, item_id)``: a row that another transaction inserts first wins,
         and the caller compares digests after the insert.
         """
-        # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.
-        dialect_insert = sqlite_insert if self.sqlite else postgresql_insert
-        statement = (
-            dialect_insert(self.items_table)
-            .on_conflict_do_nothing(index_elements=["owner", "item_id"])
-            .returning(self.items_table.c.item_id, self.items_table.c.sequence)
-        )
+
+        def build() -> ReturningInsert[str, int]:
+            # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.
+            dialect_insert = sqlite_insert if self.sqlite else postgresql_insert
+            return (
+                dialect_insert(self.items_table)
+                .on_conflict_do_nothing(index_elements=["owner", "item_id"])
+                .returning(self.items_table.c.item_id, self.items_table.c.sequence)
+            )
+
+        statement = self.statements.get(("write new items",), build)
         # The rows are parameters, so the statement compiles once. SQLAlchemy puts them in input order into VALUES
         # lists, whose order gives the sequences that the rows do not name. A skipped row returns nothing, so the item
         # ID names each result.
@@ -350,7 +361,8 @@ class SQLDataDatabase(ABC):
 
     def trajectory_nodes(self, owner: str) -> TrajectoryNodes:
         """The trajectory nodes of the record items of ``owner``."""
-        return TrajectoryNodes(ScopedTable(self.nodes_table, {"owner": owner}), self.partition(owner))
+        nodes = ScopedTable(self.nodes_table, {"owner": owner})
+        return TrajectoryNodes(nodes, self.partition(owner), self.statements)
 
     def rows(
         self,

@@ -31,7 +31,7 @@ from __future__ import annotations
 import logging
 import time
 from abc import abstractmethod
-from collections.abc import Callable, Collection, Hashable, Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from itertools import count
 from pathlib import Path
@@ -42,7 +42,6 @@ import sqlalchemy
 from sqlalchemy import (
     URL,
     ColumnElement,
-    Executable,
     MetaData,
     String,
     bindparam,
@@ -81,6 +80,7 @@ from reef.storage.sql.setup import (
     postgres_url,
     validate_postgres_schema,
 )
+from reef.storage.sql.statements import Statements
 
 #: In the statement that takes a queue's counter on PostgreSQL: this transaction commits without a wait for the disk.
 COMMIT_BEFORE_FLUSH: ColumnElement[str] = literal_column("set_config('synchronous_commit', 'off', true)", String)
@@ -127,21 +127,10 @@ class CoordinationDatabase(CoordinationResource):
     #: The file that the holder of the control lease keeps locked, when every control instance runs on one machine.
     holder_lock_path: Path | None = None
 
-    def __init__(
-        self, tables: CoordinationTables, statements: dict[tuple[Hashable, ...], Executable] | None = None
-    ) -> None:
+    def __init__(self, tables: CoordinationTables, statements: Statements | None = None) -> None:
         self.tables = tables
-        self.statements = {} if statements is None else statements
+        self.statements = Statements() if statements is None else statements
         self.receipts_written = count()
-
-    def statement[E: Executable](self, form: tuple[Hashable, ...], build: Callable[[], E]) -> E:
-        """The statement ``form``, which ``build`` makes at its first use: to build a statement takes longer than to
-        run it. So ``build`` must read no value of one call, and give each of them a ``bindparam``. ``form`` starts with
-        a name of its own and holds all that changes the SQL. Two threads can build it at once, and both are right."""
-        found = self.statements.get(form)
-        if found is None:
-            found = self.statements[form] = build()
-        return cast(E, found)
 
     @abstractmethod
     @contextmanager
@@ -292,7 +281,7 @@ class QueueCounters:
         self.connection = connection
         self.table = database.tables.queue_sequence
         self.sequence = database.tables.sequence
-        self.step_statement = database.statement(("step counter",), database.step_counter)
+        self.step_statement = database.statements.get(("step counter",), database.step_counter)
         # One order for all transactions: two that need the same two queues cannot wait for each other. The step
         # comes with the lock, so that a transaction with one change, the usual one, needs no other statement.
         self.stored = {queue: self.step(queue) for queue in sorted(set(queues))}

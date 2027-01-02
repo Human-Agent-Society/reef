@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
-from sqlalchemy import Table, and_, true
+from sqlalchemy import Table, and_, bindparam, true
 from sqlalchemy.sql.elements import ColumnElement
 
 #: The most values in one SQL ``IN`` list, below the variable limit of every supported SQLite build.
@@ -50,3 +50,11 @@ class ScopedTable:
     def condition(self) -> ColumnElement[bool]:
         """Select the rows of this store: every column in ``scope`` equals its value."""
         return and_(true(), *(self.table.c[key] == value for key, value in self.scope.items()))
+
+    def bound_condition(self) -> ColumnElement[bool]:
+        """``condition`` for a statement that is built once: ``scope_values`` gives the values of its parameters."""
+        return and_(true(), *(self.table.c[key] == bindparam(f"scope_{key}") for key in self.scope))
+
+    @property
+    def scope_values(self) -> dict[str, str]:
+        return {f"scope_{key}": value for key, value in self.scope.items()}

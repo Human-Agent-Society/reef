@@ -135,7 +135,7 @@ class SQLWorkClaims(SQLWorkPart):
 
     def any_takeable(self, named: bool) -> Select[tuple[str]]:
         """The query of a look for an item, one of ``look_named`` when ``named``."""
-        return self.database.statement(
+        return self.database.statements.get(
             ("any takeable", named),
             lambda: select(self.table.c.item_id).where(*self.takeable, *self.chosen(named)).limit(ONE),
         )
@@ -275,7 +275,7 @@ class SQLWorkClaims(SQLWorkPart):
     def candidates(self, claim: ClaimRequest) -> Select[tuple[object, ...]]:
         """The first ``CANDIDATES`` items that ``claim`` can take, in the order in which successive claims take them."""
         form = (claim.fair_group, claim.item_ids is not None)
-        return self.database.statement(
+        return self.database.statements.get(
             ("claim candidates", *form), lambda: self.in_order(*form, select(*self.offered_columns), CANDIDATES)
         )
 
@@ -290,7 +290,7 @@ class SQLWorkClaims(SQLWorkPart):
             query = self.in_order(*form, select(item), CANDIDATES if locks else 1).limit(ONE)
             return query.with_for_update(skip_locked=True, of=item) if locks else query
 
-        return self.database.statement(("claim first", *form), build)
+        return self.database.statements.get(("claim first", *form), build)
 
     @cached_property
     def offered_columns(self) -> list[ColumnElement[Any]]:
@@ -412,7 +412,7 @@ class SQLWorkClaims(SQLWorkPart):
             "offered_starts": [entry["started_at"] for entry in assigned],
         }
         timed = claim.now is None
-        taken = self.database.statement(("claim candidate", timed), lambda: self.claim_statement(timed))
+        taken = self.database.statements.get(("claim candidate", timed), lambda: self.claim_statement(timed))
         found = connection.execute(taken, bound, execution_options=FLUSH_AFTER).mappings().first()
         return None if found is None else item_from_row(found)
 

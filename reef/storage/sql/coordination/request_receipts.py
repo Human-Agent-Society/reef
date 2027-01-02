@@ -155,7 +155,7 @@ class Receipt:
         check_reply(reply)
         reply_json = json.dumps(reply, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         connection.execute(
-            database.statement(("write receipt",), lambda: insert(database.tables.work_request).inline()),
+            database.statements.get(("write receipt",), lambda: insert(database.tables.work_request).inline()),
             {
                 "request_id": self.request_id,
                 "fingerprint": self.fingerprint,
@@ -200,7 +200,7 @@ def locked_request(
     database = queue.database
     table = database.tables.work_request
     with queue.transaction(*queues) as bound, bound.database.connection(write=True) as connection:
-        read = database.statement(
+        read = database.statements.get(
             ("receipt",), lambda: select(table).where(table.c.request_id == bindparam("receipt_id"))
         )
         existing = connection.execute(read, {"receipt_id": receipt.request_id}).mappings().first()

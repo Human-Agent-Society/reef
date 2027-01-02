@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Event, Lock
 from typing import Any
 
-from sqlalchemy import bindparam, delete, insert, select, update
+from sqlalchemy import Select, bindparam, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.trajectory.atif_calls import call_shape
@@ -728,9 +728,13 @@ class ItemWrites:
     def current_generation(self, connection: Connection, owner: str, scenario: str) -> str | None:
         """The current generation of ``scenario`` of ``owner``, or None when it has none."""
         generations = self.database.generations_table
-        return connection.execute(
-            select(generations.c.generation).where(generations.c.owner == owner, generations.c.scenario == scenario)
-        ).scalar_one_or_none()
+
+        def build() -> Select[str]:
+            of_scenario = (generations.c.owner == bindparam("owner"), generations.c.scenario == bindparam("scenario"))
+            return select(generations.c.generation).where(*of_scenario)
+
+        query = self.database.statements.get(("current generation",), build)
+        return connection.execute(query, {"owner": owner, "scenario": scenario}).scalar_one_or_none()
 
     def replace_task(
         self, owner: str, item_id: str, files: Path | TaskFilesReference, *, expected_digest: str | None = None

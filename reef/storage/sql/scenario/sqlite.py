@@ -541,10 +541,10 @@ class SQLiteScenarioStorage(ItemScenarioStorage, EvaluationTaskPins, OwnerReads)
                 return scenario in self._memory_settings
             return (self._directory / f"{self._scenario_key(scenario)}.sqlite3").exists()
 
-    def stored_records(self, scenario: str) -> ItemRecordStore | None:
+    def stored_records(self, scenario: str, kept: ItemRecordStore | None = None) -> ItemRecordStore | None:
         with self._lock:
             settings = self.stored_settings(scenario)
-            return None if settings is None else self.item_records(scenario, settings)
+            return None if settings is None else self.item_records(scenario, settings, kept)
 
     @contextmanager
     def state_reads(self, scenario: str) -> Iterator[StateStorageReads]:

@@ -252,7 +252,7 @@ class SQLWorkRows(SQLWorkPart):
             query = select(self.table).where(*self.bound_key)
             return query.with_for_update() if lock else query
 
-        query = self.database.statement(("item", lock), build)
+        query = self.database.statements.get(("item", lock), build)
         found = connection.execute(query, {"key_queue": queue, "key_item": item_id}).mappings().first()
         return None if found is None else item_from_row(found)
 
@@ -298,7 +298,7 @@ class SQLWorkRows(SQLWorkPart):
             later = func.greatest(bindparam("held_until", type_=Float), func.coalesce(table.c.lease_expires_at, 0.0))
             return update(table).where(*self.bound_key, *held).values(lease_expires_at=later).returning(table)
 
-        statement = self.database.statement(("extend held", claim is None), build)
+        statement = self.database.statements.get(("extend held", claim is None), build)
         bound: dict[str, object] = {
             "key_queue": queue,
             "key_item": item_id,
@@ -343,7 +343,7 @@ class SQLWorkRows(SQLWorkPart):
         """Write ``changes`` to ``item`` as the change ``moment``, with the next change sequence."""
         values = changed_values(counters.next(item.queue), moment, changes)
         names = tuple(sorted(values))
-        written = self.database.statement(
+        written = self.database.statements.get(
             ("write item", names),
             lambda: (
                 update(self.table)
@@ -405,7 +405,7 @@ class SQLWorkRows(SQLWorkPart):
             "read_sequence": item.changed_sequence,
             **{f"new_{name}": values[name] for name in names},
         }
-        written = self.database.statement(
+        written = self.database.statements.get(
             ("write unchanged item", names, numbered), lambda: build().returning(*self.returned)
         )
         saved = connection.execute(written, bound, execution_options=FLUSH_AFTER).mappings().first()
@@ -455,7 +455,7 @@ class SQLWorkRows(SQLWorkPart):
             added = postgresql_insert(self.table).from_select([*names, *numbered], row, include_defaults=False)
             return added.on_conflict_do_nothing().returning(self.table.c.created_sequence)
 
-        statement = self.database.statement(("append new item",), build)
+        statement = self.database.statements.get(("append new item",), build)
         bound = {"step_queue": work.queue, **{f"new_{name}": value for name, value in values.items()}}
         sequence = connection.execute(statement, bound, execution_options=FLUSH_AFTER).scalar()
         return None if sequence is None else new_item(dict(work.payload), values, int(sequence))

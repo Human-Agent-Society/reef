@@ -9,13 +9,29 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain, product
 from math import prod
 from typing import Any, NamedTuple
 
-from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, func, select, update
-from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    Index,
+    Integer,
+    MetaData,
+    Select,
+    String,
+    Table,
+    Text,
+    Update,
+    bindparam,
+    func,
+    literal_column,
+    select,
+    update,
+)
+from sqlalchemy.engine import Connection, Result, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.trajectory.atif_calls import AtifCall, CallShape, atif_entries, atif_reply, call_shape
@@ -33,6 +49,7 @@ from reef.storage.sql.data.token_ids import (
     stored_token_ids,
 )
 from reef.storage.sql.postgres_engine import NO_ANSWER
+from reef.storage.sql.statements import Statements
 from reef.storage.sql.tables import IN_LIST_SIZE, ScopedTable, batches
 
 #: The columns that place a row's content in a segment, NULL for content in the row itself.
@@ -239,6 +256,7 @@ class TrajectoryNodes:
     * ``record_count`` is 1 while the node's record is stored, plus the number of child nodes. A node whose count
       reaches 0 is deleted, so a node stays while a stored record needs its entries.
 
+    ``statements`` holds the frequent statements of the database.
     ``segments`` is None, or the segment partition of a table with the ``SEGMENT_COLUMNS``. There, a node whose
     ``entries_json`` is NULL keeps its ``NodeTexts`` in a segment line.
 
@@ -250,6 +268,7 @@ class TrajectoryNodes:
 
     nodes: ScopedTable
     segments: SegmentPartition | None = None
+    statements: Statements = field(default_factory=Statements)
 
     def append(
         self,
@@ -355,22 +374,9 @@ class TrajectoryNodes:
                 and table.c.list_sha256 in wanted
                 and prod(map(len, value_batches)) <= PROBED_PREFIXES * 2
             ):
-                # The usual single-conversation lookup. A grouped MIN or MAX can scan every retry. Use a
-                # bounded set of scalar probes instead, each reading one end of a covering index.
-                order = table.c.node_sequence.asc() if oldest else table.c.node_sequence.desc()
-                lookup = select(table.c.node_sequence).where(
-                    self.nodes.condition(), table.c.scenario == scenario_batch[0]
+                rows = self.probe(
+                    connection, scenario_batch[0], tuple(wanted), list(product(*value_batches)), first_sequence, oldest
                 )
-                if first_sequence:
-                    lookup = lookup.where(table.c.node_sequence < first_sequence)
-                lookups = [
-                    lookup.where(*(column == value for column, value in zip(wanted, keys, strict=True)))
-                    .order_by(order)
-                    .limit(1)
-                    .scalar_subquery()
-                    for keys in product(*value_batches)
-                ]
-                eligible = table.c.node_sequence.in_(lookups)
             else:
                 selected = (
                     select(selected_sequence)
@@ -381,23 +387,66 @@ class TrajectoryNodes:
                     )
                     .group_by(*group)
                 )
-                eligible = table.c.node_sequence.in_(selected)
-            rows = connection.execute(
-                select(
-                    table.c.scenario,
-                    table.c.list_sha256,
-                    table.c.node_sequence,
-                    table.c.entry_count,
-                    table.c.reply_count,
-                    table.c.reply_sha256,
-                    table.c.agent_record_id,
-                ).where(self.nodes.condition(), eligible)
-            )
+                rows = connection.execute(
+                    self.parent_columns().where(self.nodes.condition(), table.c.node_sequence.in_(selected))
+                )
             for scenario, list_sha256, sequence, count, reply_count, reply, record_id in rows:
                 found = ParentCandidate(int(sequence), int(count), int(reply_count), reply, record_id)
                 same_request = candidates.setdefault((scenario, list_sha256), [])
                 if found not in same_request:
                     same_request.append(found)
+
+    def parent_columns(self) -> Select[str, str, int, int, int, str, str]:
+        """The columns of a ``ParentCandidate``, after the two of its key."""
+        nodes = self.nodes.table.c
+        return select(
+            nodes.scenario,
+            nodes.list_sha256,
+            nodes.node_sequence,
+            nodes.entry_count,
+            nodes.reply_count,
+            nodes.reply_sha256,
+            nodes.agent_record_id,
+        )
+
+    def probe(
+        self,
+        connection: Connection,
+        scenario: str,
+        columns: tuple[ColumnElement[str], ...],
+        keys: Sequence[tuple[str, ...]],
+        first_sequence: int,
+        oldest: bool,
+    ) -> Result[str, str, int, int, int, str, str]:
+        """``add_extreme`` for the few ``keys`` of the usual lookup, of one conversation, each a value of each of
+        ``columns``. A grouped MIN or MAX can scan every retry. This looks each key up alone, at one end of a covering
+        index."""
+        nodes = self.nodes.table.c
+
+        def build() -> Select[str, str, int, int, int, str, str]:
+            lookup = select(nodes.node_sequence).where(
+                self.nodes.bound_condition(), nodes.scenario == bindparam("scenario")
+            )
+            if first_sequence:
+                lookup = lookup.where(nodes.node_sequence < bindparam("first_sequence"))
+            order = nodes.node_sequence.asc() if oldest else nodes.node_sequence.desc()
+            lookups = [
+                lookup.where(*(column == bindparam(f"{column.key}_{number}") for column in columns))
+                .order_by(order)
+                .limit(literal_column("1", Integer))
+                .scalar_subquery()
+                for number in range(len(keys))
+            ]
+            return self.parent_columns().where(self.nodes.bound_condition(), nodes.node_sequence.in_(lookups))
+
+        names = tuple(column.key for column in columns)
+        form = ("probe nodes", *self.nodes.scope, names, len(keys), bool(first_sequence), oldest)
+        bound: dict[str, object] = {**self.nodes.scope_values, "scenario": scenario}
+        if first_sequence:
+            bound["first_sequence"] = first_sequence
+        for number, values in enumerate(keys):
+            bound |= {f"{name}_{number}": value for name, value in zip(names, values, strict=True)}
+        return connection.execute(self.statements.get(form, build), bound)
 
     def add_unique_replies(
         self,
@@ -608,31 +657,38 @@ class TrajectoryNodes:
             texts = NodeTexts(row["entries_json"], row["shape_json"], row["call_json"], None)
             sequence = row["node_sequence"]
             row.update(token_columns(texts, stored_ids[sequence] if sequence in token_ids else None))
-        connection.execute(table.insert().inline(), values, execution_options=NO_ANSWER)
+        insert = self.statements.get(("insert nodes",), lambda: table.insert().inline())
+        connection.execute(insert, values, execution_options=NO_ANSWER)
         # A parent that is new in this call gets its children here too. Most parents have one child, so this is
         # usually one statement.
         by_count: dict[int, list[int]] = {}
         for sequence, count in children.items():
             by_count.setdefault(count, []).append(sequence)
+
+        def build() -> Update:
+            named = table.c.node_sequence.in_(bindparam("sequences", expanding=True))
+            counted = table.c.record_count + bindparam("children", type_=BigInteger)
+            return update(table).where(self.nodes.bound_condition(), named).values(record_count=counted)
+
+        count_children = self.statements.get(("count children", *self.nodes.scope), build)
         for count, sequences in by_count.items():
             for batch in batches(sequences):
-                connection.execute(
-                    update(table)
-                    .where(self.nodes.condition(), table.c.node_sequence.in_(batch))
-                    .values(record_count=table.c.record_count + count),
-                    execution_options=NO_ANSWER,
-                )
+                bound = {**self.nodes.scope_values, "children": count, "sequences": batch}
+                connection.execute(count_children, bound, execution_options=NO_ANSWER)
 
     def marked_nodes(self, connection: Connection, sequences: Collection[int]) -> dict[int, RowMapping]:
         """The stored nodes of ``sequences``, by sequence, with what ``inherited_entries`` needs of a parent."""
         table = self.nodes.table
+
+        def build() -> Select[tuple[object, ...]]:
+            columns = (table.c.node_sequence, table.c.parent_sequence, table.c.inherited_count, table.c.entry_marks)
+            named = table.c.node_sequence.in_(bindparam("sequences", expanding=True))
+            return select(*columns).where(self.nodes.bound_condition(), named)
+
+        query = self.statements.get(("marked nodes", *self.nodes.scope), build)
         nodes: dict[int, RowMapping] = {}
         for batch in batches(sorted(sequences)):
-            found = connection.execute(
-                select(
-                    table.c.node_sequence, table.c.parent_sequence, table.c.inherited_count, table.c.entry_marks
-                ).where(self.nodes.condition(), table.c.node_sequence.in_(batch))
-            ).mappings()
+            found = connection.execute(query, {**self.nodes.scope_values, "sequences": batch}).mappings()
             nodes.update((int(row["node_sequence"]), row) for row in found)
         return nodes
 
