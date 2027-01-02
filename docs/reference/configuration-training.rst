@@ -420,7 +420,14 @@ Set the optimizer and learning-rate flags in ``options`` too.
    * - ``scaffold_tolerance``
      - integer
      - ``8``
-     - The most tokens at the end of a prompt that the next prompt may drop, while the response after them still trains.
+     - The most tokens at the end of a prompt that the next prompt may drop while the rollout stays in one training row.
+
+**Training rows.** A rollout trains as one row while each prompt of its model calls extends the calls before it. A
+prompt that does not, such as one whose chat template drops earlier thinking or whose history the agent compacted,
+starts another row with its full prompt. So every sampled token trains once, after the prompt that its sampler read. The
+rows of one rollout share its score and advantage, count as one rollout in the loss, and train in one optimizer step. Each
+further row repeats prompt tokens, which costs training time. The job metrics ``rollout_rows`` and
+``multi_row_rollouts`` count the rows, and the rollouts with more than one.
 
 **On Tinker.** A task job on Tinker takes the parameter ``rollout`` in place of ``harbor``, with the same keys and
 these:
@@ -438,6 +445,8 @@ A task job refuses these settings, because Reef supplies the tasks, the rollouts
 
 - the job parameters ``scheduling`` and ``learning_rate_schedule``;
 - ``rollout-top-p`` other than 1, and ``over-sampling-batch-size`` other than ``rollout-batch-size``;
+- a fixed ``micro-batch-size``, because the training rows of a step vary: set ``use-dynamic-batch-size`` with
+  ``max-tokens-per-gpu``;
 - ``group-rm``, ``reward-key``, ``data-source-path``, ``custom-generate-function-path``, another
   ``rollout-function-path``, ``partial-rollout``, ``dynamic-sampling-filter-path`` and ``use-rollout-routing-replay``.
 

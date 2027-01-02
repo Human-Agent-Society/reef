@@ -129,7 +129,6 @@ any-annotation|reef/train/slime_backend/reef_adapters/train_groups.py|2
 any-annotation|reef/train/slime_backend/reef_adapters/worker_hooks.py|9
 any-annotation|reef/train/slime_backend/resources.py|1
 any-annotation|reef/train/slime_backend/rollout_group.py|2
-any-annotation|reef/train/slime_backend/rollout_state.py|1
 any-annotation|reef/train/slime_backend/rollouts.py|2
 any-annotation|reef/train/slime_backend/runner.py|2
 any-annotation|reef/train/slime_backend/vocab_parallel.py|17

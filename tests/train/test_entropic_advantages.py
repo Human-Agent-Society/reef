@@ -14,9 +14,9 @@ from hypothesis import strategies as st
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.protocol.samples import TrajectorySample
-from reef.protocol.training.job_data import JobData
+from reef.protocol.training.job_data import JobData, group_attempts
 from reef.train.entropic_advantages import adaptive_entropic_advantages, comparison_set_advantages
-from reef.train.objectives import attempt_reward, group_attempts
+from reef.train.objectives import attempt_reward
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm

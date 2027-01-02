@@ -52,12 +52,15 @@ from reef.train.slime_backend.rollout_state import (
     TASK_ROLLOUTS_FILE,
     PartialRolloutRecord,
     RolloutCursorState,
+    RolloutFields,
     SampleFields,
+    SlimeSample,
     TaskJobSource,
     TaskPrompts,
     TaskRolloutResult,
     append_rollout_row,
     apply_fields,
+    apply_rollout,
     check_rollout_can_train,
     check_rollout_failure_rate,
     read_task_rollout_results_since,
@@ -231,6 +234,12 @@ def source_of(tmp_path: Path, **harbor: Any) -> TaskJobSource:
 
 
 def run_one(session: HarborRolloutSession, source: TaskJobSource, group_index: int = 0) -> SampleFields:
+    """The one row of a rollout of the source's task."""
+    (row,) = run_rows(session, source, group_index).rows
+    return row
+
+
+def run_rows(session: HarborRolloutSession, source: TaskJobSource, group_index: int = 0) -> RolloutFields:
     ((name, path),) = source.tasks
     return asyncio.run(session.run(name, Path(path), group_index))
 
@@ -251,16 +260,8 @@ def sessions():
         session.close()
 
 
-class FakeSample:
-    """The fields of Slime's ``Sample`` that a generate function reads and writes."""
-
-    tokens: list[int]
-    response: str
-    response_length: int
-    loss_mask: list[int]
-    rollout_log_probs: list[float]
-    weight_versions: list[str]
-    reward: float
+class FakeSample(SlimeSample):
+    """A Slime sample as the data source makes it, before its rollout."""
 
     class Status(Enum):
         PENDING = "pending"
@@ -350,7 +351,7 @@ class RaisingLab(AgentLab):
 
 
 class ForkLab(AgentLab):
-    """The second call's prompt rewrites the first prompt, so the calls are no one linear rollout."""
+    """The second call's prompt rewrites the first prompt, so the calls train as two rows."""
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         post(agent, [{"role": "user", "content": "first"}])
@@ -396,7 +397,6 @@ def test_a_mixed_group_isolates_every_failure_and_preserves_only_verifier_scores
             OTHER_FAILURE_CAUSE,
         ),
         (AgentLab(turns=0), (200, GENERATED), 1.0, "no model call", None),
-        (ForkLab(), (200, GENERATED), 1.0, "do not assemble", None),
         (RaisingLab(), (200, GENERATED), None, "the Modal client failed", OTHER_FAILURE_CAUSE),
         (CapacityLab(), (200, GENERATED), None, "no capacity", "sandbox_capacity"),
         (AgentLab(reward=0.0), (200, abort), None, "abort", "provider_unavailable"),
@@ -430,11 +430,13 @@ def test_a_mixed_group_isolates_every_failure_and_preserves_only_verifier_scores
     assert len(rows) == len(failures) + 1
     assert rows[-1] == TaskRolloutResult("token", "add", 2, 0.0, True, "")
     assert task_job_metrics(["add"], rows) == {
-        "rollout_rewards": {"add": [1.0, 1.0, 0.0]},
+        "rollout_rewards": {"add": [1.0, 0.0]},
         "rollout_samples": 1,
-        "removed_rollouts": 13,
+        "rollout_rows": 1,
+        "multi_row_rollouts": 0,
+        "removed_rollouts": 12,
         "failed_rollouts": 11,
-        "scored_share": 3 / 14,
+        "scored_share": 2 / 13,
         "failed_by_cause": {
             OTHER_FAILURE_CAUSE: 3,
             "provider_access": 2,
@@ -548,7 +550,7 @@ def test_default_and_named_agents_keep_each_others_options_out_of_concurrent_rol
             )
         )
 
-    assert all(not fields.remove_sample and fields.reward == 1.0 for fields in asyncio.run(run_both()))
+    assert all(not fields.is_removed and fields.rows[0].reward == 1.0 for fields in asyncio.run(run_both()))
     for lab in labs:
         assert len(lab.agents) == 2
         assert all(agent["model_name"] == "openai//models/m" for agent in lab.agents)
@@ -613,7 +615,7 @@ def test_blocked_trials_share_a_remote_build_and_write_once_per_group_on_indepen
         finally:
             lab.release.set()
         samples = await asyncio.gather(*rollouts)
-        assert all(not sample.remove_sample and sample.reward == 1.0 for sample in samples)
+        assert all(not fields.is_removed and fields.rows[0].reward == 1.0 for fields in samples)
 
     asyncio.run(scenario())
     assert lab.all_released and lab.most == 2 and lab.runs == 5 and lab.builds == ["add"]
@@ -696,14 +698,14 @@ def test_only_new_groups_retry_shared_failed_or_cancelled_builds_and_success_is_
             (1, "no build capacity"),
             (0, "no build capacity"),
         ]:
-            assert all(sample.remove_sample and error in sample.error for sample in await group(index))
+            assert all(fields.is_removed and error in fields.error for fields in await group(index))
         assert len(lab.builds) == 3 and lab.runs == 0
         for index in (2, 2, 1):
             with pytest.raises(asyncio.CancelledError):
                 await session.run(name, Path(path), index)
         assert len(lab.builds) == 4
         for index in (3, 4):
-            assert all(not sample.remove_sample for sample in await group(index))
+            assert all(not fields.is_removed for fields in await group(index))
 
     asyncio.run(scenario())
     assert lab.builds == ["add"] * 5 and lab.runs == 4
@@ -754,8 +756,8 @@ def test_only_the_exact_prepared_path_can_start_among_concurrent_tasks_with_the_
     samples = asyncio.run(scenario())
     assert lab.builds == [] and lab.runs == 3
     assert [env["kwargs"]["prepared_images"] for env in lab.environments] == [[image]] * 3
-    assert all(not sample.remove_sample for sample in samples[::2])
-    assert all(sample.remove_sample and "list no task at" in sample.error for sample in samples[1::2])
+    assert all(not fields.is_removed for fields in samples[::2])
+    assert all(fields.is_removed and "list no task at" in fields.error for fields in samples[1::2])
     rows = read_task_rollout_results(tmp_path / "job")
     assert sorted((row.group_index, row.assembled) for row in rows) == [(i, i % 2 == 0) for i in range(6)]
 
@@ -819,6 +821,7 @@ def test_only_a_normalized_group_baseline_needs_multiple_samples_per_task() -> N
         ({"dynamic_sampling_filter_path": "my.filter"}, "--dynamic-sampling-filter-path"),
         ({"rollout_top_p": 0.9}, "--rollout-top-p"),
         ({"use_rollout_routing_replay": True}, "--use-rollout-routing-replay"),
+        ({"use_dynamic_batch_size": False, "micro_batch_size": 1}, "set --use-dynamic-batch-size"),
     ],
 )
 def test_an_option_that_cannot_work_is_refused(overrides: dict[str, Any], message: str) -> None:
@@ -854,7 +857,7 @@ def test_the_failure_limit_counts_unscored_rollouts_and_preserves_non_training_m
     success: int, unassembled: int, unscored: int, reverse: bool
 ) -> None:
     cases = [
-        TaskRolloutResult("t", "add", 0, 1.0, True, ""),
+        TaskRolloutResult("t", "add", 0, 1.0, True, "", rows=3),
         TaskRolloutResult("t", "add", 0, 0.5, False, "no assembly"),
         TaskRolloutResult("t", "add", 0, None, False, "no sandbox"),
         TaskRolloutResult("t", "sort", 1, None, False, "quota", "provider_credit"),
@@ -873,6 +876,8 @@ def test_the_failure_limit_counts_unscored_rollouts_and_preserves_non_training_m
     assert metrics == {
         "rollout_rewards": {"add": rewards, "sort": []},
         "rollout_samples": success,
+        "rollout_rows": 3 * success,
+        "multi_row_rollouts": success,
         "removed_rollouts": unassembled + failed,
         "failed_rollouts": failed,
         "failed_by_cause": {"harness_error": unscored, "provider_credit": 2 * unscored, "verifier_failed": unscored},
@@ -884,7 +889,8 @@ def test_the_failure_limit_counts_unscored_rollouts_and_preserves_non_training_m
     check_rollout_failure_rate(results, max_failed_fraction=failed / total, task_names=tasks)
     with pytest.raises(TooManyRolloutsFailedError, match=f"{failed} of {total}") as caught:
         check_rollout_failure_rate(results, max_failed_fraction=math.nextafter(failed / total, 0), task_names=tasks)
-    assert caught.value.metrics == {key: value for key, value in metrics.items() if key != "rollout_samples"}
+    trained = {"rollout_samples", "rollout_rows", "multi_row_rollouts"}
+    assert caught.value.metrics == {key: value for key, value in metrics.items() if key not in trained}
     assert not (caught.value.metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
 
     check_rollout_failure_rate([], max_failed_fraction=0.1, task_names=tasks)
@@ -1043,13 +1049,19 @@ def test_mixed_version_journals_agree_on_failure_causes_at_each_resume_boundary(
         (("t", "add", 0, 1.0, True, "", "verifier_failed"), "no failure cause"),
         (("t", "add", 0, 1.0, False, ""), "needs its error"),
         (("t", "add", 0, None, False, "boom", "unknown_cause"), "cause must be one of"),
+        (("t", "add", 0, 1.0, True, "", None, 0), "a positive number of rows"),
+        (("t", "add", 0, 1.0, False, "failed", None, 2), "one removed row"),
     ],
 )
 def test_a_result_that_contradicts_itself_is_refused(tmp_path, result_fields: tuple[Any, ...], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         TaskRolloutResult(*result_fields)
     row = dict(
-        zip(("token", "task", "group_index", "reward", "assembled", "error", "cause"), result_fields, strict=False)
+        zip(
+            ("token", "task", "group_index", "reward", "assembled", "error", "cause", "rows"),
+            result_fields,
+            strict=False,
+        )
     )
     append_rollout_row(tmp_path, row)
     if row.get("cause") == "unknown_cause":
@@ -1375,7 +1387,9 @@ def test_a_driver_handoff_replaces_the_session_and_rejects_late_rollouts_without
             )
             for index, (name, path) in enumerate(source.tasks)
         ]
-        return await asyncio.gather(*trials)
+        rollouts = await asyncio.gather(*trials)
+        assert all(len(samples) == 1 for samples in rollouts)
+        return [sample for (sample,) in rollouts]
 
     try:
         samples = asyncio.run(generate(source.token))
@@ -1412,7 +1426,7 @@ def test_a_driver_handoff_replaces_the_session_and_rejects_late_rollouts_without
         assert previous.endpoint.server is None or previous.endpoint.server.fileno() == -1
         args.use_score_centering = True
         stale = FakeSample(metadata={"task": name, "path": path, "token": source.token})
-        asyncio.run(generate_task_rollout(args, stale, {}))
+        assert asyncio.run(generate_task_rollout(args, stale, {})) == [stale]
         assert stale.remove_sample and "newer driver" in stale.metadata["abort_reason"]
         assert stale.rollout_topk_token_ids == [[0, 1]]
         assert stale.rollout_topk_log_probs is not None
@@ -1752,6 +1766,9 @@ def slime_builder() -> Any:
         reward_key=None,
         n_samples_per_prompt=3,
         rollout_batch_size=1,
+        use_dynamic_batch_size=True,
+        balance_by_flops=False,
+        balance_data=False,
     )
     return batch_builder.BatchBuilder(args)
 
@@ -1841,3 +1858,93 @@ def test_training_rewards_exclude_provider_refusals_and_terminal_service_failure
     (result,) = read_task_rollout_results(Path(source.job_directory))
     assert fields.remove_sample == (not expected_rewards)
     assert task_job_metrics([result.task], [result])["rollout_rewards"][result.task] == expected_rewards
+
+
+@pytest.mark.integration
+def test_a_rewritten_history_keeps_every_call_as_rows_of_one_rollout(tmp_path) -> None:
+    source = source_of(tmp_path, scaffold_tolerance=0)
+    chat = ForkChat((200, LIMITED))
+    with closing(HarborRolloutSession(source, chat=chat, model="/models/m", top_k=0, lab=ForkLab())) as session:
+        fields = run_rows(session, source, 2)
+    (result,) = read_task_rollout_results(tmp_path / "job")
+    assert result == TaskRolloutResult("token", "add", 2, 1.0, True, "", rows=2)
+    assert not fields.is_removed
+    sample = FakeSample(metadata={"task": "add"})
+    samples = apply_rollout(sample, fields)
+    assert samples[0] is sample and samples[1].metadata is not sample.metadata
+    assert [row.tokens for row in samples] == [[1, 2, 3, 7, 8], [40, 41, 42, 7, 8]]
+    for row in samples:
+        assert (row.rollout_id, row.index, row.group_index, row.reward) == (5, 5, 2, 1.0)
+        assert (row.loss_mask, row.rollout_log_probs) == ([1, 1], [-0.1, -0.2])
+        assert (row.weight_versions, row.status) == (["3"], FakeSample.Status.TRUNCATED)
+
+
+def test_the_rows_of_one_rollout_share_a_reward_and_none_is_removed() -> None:
+    for rows, message in (
+        ((), "at least one sample"),
+        ((assembled(1.0), assembled(0.5)), "share its reward"),
+        ((assembled(0.0), removed_fields("failed", 0)), "a removed rollout has one row"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            RolloutFields(rows)
+
+
+@pytest.mark.property
+@settings(deadline=None)
+@given(st.lists(st.tuples(st.integers(0, 4), st.integers(0, 3)), min_size=2, max_size=6), st.integers(1, 2))
+@example([(1, 1), (3, 0)], 2)
+@example([(0, 0), (2, 1), (1, 3)], 2)
+def test_slime_counts_a_rollout_once_and_keeps_its_rows_in_one_step(rollouts, ranks) -> None:
+    """Each rollout has a number of rows, 0 for a removed one, and a reward. Slime's own code flattens the group,
+    computes the advantages and the loss denominators, and schedules the data-parallel ranks."""
+    data_utils = pytest.importorskip("slime.observability.rollout_data_utils", reason="requires the Slime runtime")
+    from slime.utils.dp_schedule import build_dp_schedule
+
+    types = pytest.importorskip("slime.utils.types", reason="requires the Slime runtime")
+    builder = slime_builder()
+    group = [
+        apply_rollout(
+            types.Sample(group_index=0, index=index, metadata={"task": "add"}),
+            RolloutFields((assembled(float(reward)),) * rows) if rows else RolloutFields.removed("failed", 0),
+        )
+        for index, (rows, reward) in enumerate(rollouts)
+    ]
+    # RolloutManager._get_rollout_data: it flattens by the shape of the first element at each level.
+    data: list[Any] = [group]
+    data_utils.validate_rollout_id_annotated(data)
+    while data and isinstance(data[0], list):
+        data = [item for items in data for item in items]
+    converted = builder.convert(data)
+
+    owners = [index for index, (rows, _) in enumerate(rollouts) for _ in range(max(rows, 1))]
+    assert converted["rollout_ids"] == owners
+    assert converted["rollout_mask_sums"] == [2 * rollouts[owner][0] for owner in owners]
+    # The advantages equal those of a group whose rollouts have one row each.
+    single = builder.convert(
+        slime_samples([assembled(float(reward)) if rows else removed_fields("failed", 0) for rows, reward in rollouts])
+    )
+    assert converted["rewards"] == [single["rewards"][owner] for owner in owners]
+
+    step_size = 2
+    builder.args.max_tokens_per_gpu = 10
+    layout = {"dp_size": ranks, "cp_size": 1, "vpp_size": 1, "microbatch_group_size_per_vp_stage": 1}
+    partitions, micro_batches, counts, _ = build_dp_schedule(
+        builder.args,
+        layout,
+        [len(tokens) for tokens in converted["tokens"]],
+        global_batch_size=step_size,
+        rollout_indices=owners,
+    )
+    steps: dict[int, set[int]] = {}
+    for partition, batches in zip(partitions, micro_batches, strict=True):
+        cursor = 0
+        for step, count in enumerate(counts):
+            for batch in batches[cursor : cursor + count]:
+                for row in batch:
+                    steps.setdefault(owners[partition[row]], set()).add(step)
+            cursor += count
+    kept = len(rollouts) // step_size * step_size
+    assert steps == {owner: {owner // step_size} for owner in range(kept)}
+    assert sorted(row for partition in partitions for row in partition) == [
+        row for row, owner in enumerate(owners) if owner < kept
+    ]

@@ -47,7 +47,8 @@ class StepRows:
 def schedule_job_data(data: JobData, unit: RolloutUnit, scheduling: StepScheduling, *, step_size: int) -> StepRows:
     """The source rows of each optimizer step of ``data``: its rollouts under ``unit``, expanded by ``scheduling``.
 
-    A rollout is one trajectory, or under ``unit`` ``"comparison_set"`` the trajectories of one comparison set; a
+    A rollout is one trajectory, under ``unit`` ``"attempt"`` the segments of one attempt, or under
+    ``"comparison_set"`` the trajectories of one comparison set; a
     trajectory without a comparison set is its own rollout. ``step_size`` is the units of one optimizer step:
     rollouts, or packs when ``scheduling.packing_length`` is set, which counts each trajectory's
     ``training["tokens"]``. Job data with fewer units trains them as one partial step under

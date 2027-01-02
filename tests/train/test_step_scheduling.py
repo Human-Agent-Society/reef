@@ -51,7 +51,7 @@ def job_data(groups, counts, prefix="r") -> JobData:
 @pytest.mark.parametrize("schedule", [slime_schedule, tinker_schedule], ids=["slime", "tinker"])
 @given(
     size=st.integers(max_value=0) | st.booleans() | st.floats() | st.text(max_size=6),
-    unit=st.sampled_from(["sample", "comparison_set"]),
+    unit=st.sampled_from(["sample", "attempt", "comparison_set"]),
     packing=st.none() | st.integers(1, 6),
 )
 @example(0, "sample", None)
@@ -216,3 +216,23 @@ def test_empty_packing_still_checks_capacity(limit):
         pack_rollouts([], limit)
     with pytest.raises(ValueError, match="packing_length"):
         StepScheduling.from_parameter({"packing_length": limit})
+
+
+@pytest.mark.property
+@given(st.lists(st.integers(1, 4), min_size=1, max_size=8), st.integers(1, 4), st.booleans())
+@example([1, 3, 2], 2, False)
+def test_the_segments_of_an_attempt_share_one_optimizer_step(segments, size, shuffle) -> None:
+    owners = [attempt for attempt, count in enumerate(segments) for _ in range(count)]
+    marks = [{"index": index, "count": count} for count in segments for index in range(count)]
+    data = job_data(["g"] * len(owners), [2] * len(owners))
+    marked = tuple(
+        sample.with_training(segment=mark) if mark["count"] > 1 else sample
+        for sample, mark in zip(data.samples, marks, strict=True)
+    )
+    steps = tinker_schedule(JobData("job", marked), "attempt", StepScheduling(shuffle=shuffle), step_size=size).steps
+    assert sorted(chain.from_iterable(steps)) == list(range(len(owners)))
+    attempts = [{owners[row] for row in step} for step in steps]
+    assert sum(map(len, attempts)) == len(segments)
+    assert [len(step) for step in attempts] == [
+        min(size, len(segments) - start) for start in range(0, len(segments), size)
+    ]
