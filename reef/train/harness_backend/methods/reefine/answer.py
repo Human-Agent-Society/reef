@@ -57,6 +57,7 @@ from reef.train.harness_backend.methods.reefine.answer_formatting import (
     REVIEW_PROMPT,
     UNRESTRICTED_AGENT,
     client_text,
+    covers_more,
     design_text,
     failures_section,
     failures_text,
@@ -64,7 +65,8 @@ from reef.train.harness_backend.methods.reefine.answer_formatting import (
     files_in_short,
     files_view,
     harness_section,
-    json_in,
+    json_object_in,
+    json_values,
     kept_design,
     parse_answer,
     parse_answer_requires,
@@ -73,7 +75,6 @@ from reef.train.harness_backend.methods.reefine.answer_formatting import (
     request_parts,
     review_commands,
     slipped_json,
-    uncovered_count,
     undeclared_env,
     unrestricted_agents,
     widened_permissions,
@@ -239,7 +240,7 @@ class RequestAnswers:
                 "failure": f"the change does not deliver the request: {reason}",
                 "attempts": attempt,
             }
-        elif self.kept is None or uncovered_count(answer.notes) < uncovered_count(self.kept.notes):
+        elif self.kept is None or covers_more(answer.notes, self.kept.notes):
             self.kept = answer
             self.kept_attempt = attempt
         if review is None or (review["result"] == "complete" and review.get("delivers") is not False):
@@ -512,7 +513,7 @@ def review_answer(
     if reply is None:
         return None, reason
     review = parse_review(reply)
-    if review is None and json_in(reply, openers=("{",)) is None and '"result"' in reply:
+    if review is None and not json_object_in(reply, "result") and '"result"' in reply:
         # The model wrote the object but a stray quote broke its JSON: asked once more before the job records that
         # no review ran.
         reply, reason = ask(
@@ -538,10 +539,10 @@ def tool_steps(models: ModelBindings, request_text: str, files_text: str, tools:
     reply, _ = ask(models, plan_prompt, max_tokens=max_tokens(4096), timeout_s=timeout_s(60.0))
     if reply is None:
         return []
-    value = json_in(reply)
-    items = value if isinstance(value, list) else [value]
+    listed = (value if isinstance(value, list) else [value] for _, value in json_values(reply))
+    plans = [items for items in listed if any(isinstance(item, dict) and "needs_tool" in item for item in items)]
     steps: list[str] = []
-    for item in items:
+    for item in plans[-1] if plans else ():
         if not isinstance(item, dict) or item.get("needs_tool") is not True:
             continue
         step = item.get("step")
