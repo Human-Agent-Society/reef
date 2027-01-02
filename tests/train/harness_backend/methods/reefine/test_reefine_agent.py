@@ -550,6 +550,31 @@ def test_trial_log_distinguishes_head_timeout_driver_failure_and_refused_edit(tm
         gateway.stop()
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("linked", ["trial-result.json", "sessions"])
+def test_a_trial_does_not_read_its_report_through_a_link(tmp_path, monkeypatch, linked) -> None:
+    """The code under trial writes the directory of the report, and the agent reads the result."""
+    outside = tmp_path / "operator"
+    outside.mkdir()
+    (outside / "trial-result.json").write_text('{"passed": true, "password": "operator-only"}')
+
+    def launch(*args, root, **kwargs):
+        if linked == "sessions":
+            (root / "sessions").symlink_to(outside)
+        else:
+            (root / "sessions").mkdir()
+            (root / "sessions" / linked).symlink_to(outside / linked)
+        return ProcessOutcome(0, "", ""), []
+
+    monkeypatch.setattr(reefine_agent, "launch_pi", launch)
+    run, gateway = gateway_run(tmp_path, timeout_s=100)
+    try:
+        result = run.trial("", trial_script({"steps": [{"prompt": "hello", "expect": {"model_called": True}}]}))
+    finally:
+        gateway.stop()
+    assert not result["passed"] and "operator-only" not in json.dumps(result)
+
+
 class ThreeCalls(JobCalls):
     """The record of a job, with a budget of three model calls (``ModelCalls.spend``)."""
 

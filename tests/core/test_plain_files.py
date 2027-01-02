@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import errno
 import os
+import tempfile
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
-from reef.core.plain_files import copy_plain_tree, open_plain, read_plain_text, write_new_text
+from reef.core.plain_files import copy_plain_tree, keep_plain_files, open_plain, read_plain_text, write_new_text
 
 
 @pytest.mark.integration
@@ -131,3 +134,67 @@ def test_open_plain_gives_none_for_a_directory_without_permissions(
     assert open_plain(tmp_path) is None
     with pytest.raises(PermissionError):
         open_plain(regular)
+
+
+#: What a program can leave at a name: the kinds of entry, and links of both kinds to what it must not reach.
+ENTRY_KINDS = ("file", "directory", "link", "broken link", "directory link", "hard link", "pipe", "closed directory")
+
+
+@pytest.mark.property
+@given(
+    entries=st.lists(st.tuples(st.lists(st.sampled_from("abc"), min_size=1, max_size=3), st.sampled_from(ENTRY_KINDS)))
+)
+@example(entries=[(["a"], "link")])
+@example(entries=[(["a"], "closed directory"), (["a", "b"], "link")])
+@example(entries=[(["a"], "hard link")])
+def test_writes_below_a_kept_directory_never_reach_a_file_outside(entries: list[tuple[list[str], str]]) -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        outside, directory = Path(temporary) / "outside", Path(temporary) / "directory"
+        outside.mkdir()
+        directory.mkdir()
+        (outside / "file").write_text("operator", encoding="utf-8")
+        files, closed = {}, []
+        for parts, kind in entries:
+            path = directory.joinpath(*parts)
+            if os.path.lexists(path) or any(not parent.is_dir() or parent.is_symlink() for parent in path.parents):
+                continue
+            if kind in ("directory", "closed directory"):
+                path.mkdir()
+                closed += [path] if kind == "closed directory" else []
+            elif kind == "file":
+                path.write_text("agent", encoding="utf-8")
+                files[path] = "agent"
+            elif kind == "hard link":
+                os.link(outside / "file", path)
+                files[path] = "operator"
+            elif kind == "pipe":
+                os.mkfifo(path)
+            else:
+                path.symlink_to({"link": outside / "file", "broken link": outside / "new"}.get(kind, outside))
+        for path in reversed(closed):
+            path.chmod(0)
+
+        keep_plain_files(directory)
+
+        kept = list(directory.rglob("*"))
+        assert {path: path.read_text(encoding="utf-8") for path in kept if not path.is_dir()} == files
+        assert not [path for path in kept if path.is_symlink()]
+        for name in "abc":
+            if not (directory / name).is_dir():
+                (directory / name).write_text("reef", encoding="utf-8")
+        assert [path.read_text(encoding="utf-8") for path in outside.iterdir()] == ["operator"]
+        assert sorted(path.name for path in Path(temporary).iterdir()) == ["directory", "outside"]
+
+
+@pytest.mark.integration
+def test_a_link_in_place_of_a_kept_directory_becomes_an_empty_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_text("operator", encoding="utf-8")
+    directory = tmp_path / "directory"
+    for _ in range(2):
+        keep_plain_files(directory)
+        assert directory.is_dir() and not directory.is_symlink() and not list(directory.iterdir())
+        directory.rmdir()
+        directory.symlink_to(outside)
+    assert (outside / "file").read_text(encoding="utf-8") == "operator"

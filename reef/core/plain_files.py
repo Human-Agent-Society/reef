@@ -11,6 +11,7 @@ import errno
 import os
 import shutil
 import stat
+import tempfile
 from pathlib import Path, PurePosixPath
 
 #: What ``open`` answers for a missing entry, a link and a socket.
@@ -97,4 +98,31 @@ def copy_plain_tree(source: Path, target: Path) -> None:
         os.utime(copied, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
-__all__ = ["copy_plain_tree", "open_plain", "read_plain_text", "write_new_text"]
+def unlock_directories(directory: Path) -> None:
+    """Give the owner of ``directory`` access to it and to each directory below it, without following a link."""
+    directory.chmod(0o700)
+    for parent, names, _ in os.walk(directory):
+        for name in names:
+            child = Path(parent) / name
+            if not child.is_symlink():
+                child.chmod(0o700)
+
+
+def keep_plain_files(directory: Path) -> None:
+    """Replace ``directory`` by a copy that holds only its directories and regular files (``copy_plain_tree``), once
+    the program that wrote there has ended. What this host then reads or writes below ``directory`` stays there.
+
+    The copy also parts a hard link from the file that it shares. A ``directory`` that is missing, is a link or is no
+    directory becomes an empty one. Each directory gets the access rights of a new one."""
+    with tempfile.TemporaryDirectory(prefix=".plain-", dir=directory.parent) as temporary:
+        copied, replaced = Path(temporary) / "copied", Path(temporary) / "replaced"
+        if directory.is_dir() and not directory.is_symlink():
+            unlock_directories(directory)
+        copy_plain_tree(directory, copied)
+        copied.mkdir(exist_ok=True)
+        if os.path.lexists(directory):
+            directory.rename(replaced)
+        copied.rename(directory)
+
+
+__all__ = ["copy_plain_tree", "keep_plain_files", "open_plain", "read_plain_text", "write_new_text"]

@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
+from reef.core.plain_files import copy_plain_tree, keep_plain_files, read_plain_text
 from reef.core.prompts import untrusted_text
 from reef.core.training_request import TrainingRequest
 from reef.execution.processes import CURRENT_PROCESS_SCOPE
@@ -50,7 +51,7 @@ from reef.harness.adapters.parts import TreeLayout, template_pattern
 from reef.harness.gateway import AgentTool
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import headless_command, launch_agent, read_session
-from reef.harness.runs.trajectory import final_assistant_text
+from reef.harness.runs.trajectory import final_assistant_text, session_copy
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.train.harness_backend.agent.run import agent_env
@@ -507,8 +508,10 @@ class AgentRun:
                 script=script,
             )
             if script is not None:
-                report_path = root / "sessions" / "trial-result.json"
-                if not report_path.is_file():
+                # The candidate's code can leave a link there, which Reef would follow on this host.
+                with session_copy(root / "sessions") as sessions:
+                    report_text = read_plain_text(sessions / "trial-result.json")
+                if report_text is None:
                     return self.record_check(
                         "trial",
                         {
@@ -519,7 +522,7 @@ class AgentRun:
                             "stderr_tail": outcome.stderr[-MAX_STDERR_CHARS:],
                         },
                     )
-                report = json.loads(report_path.read_text(encoding="utf-8"))
+                report = json.loads(report_text)
                 result = {"ran": True, "mode": "scripted", **report, "exit_code": outcome.exit_code}
                 self.services.calls.note(
                     "trial",
@@ -705,6 +708,8 @@ def answer_with_agent(
             # The executor copies the agent's files back even after a timeout; the run's own records follow them.
             record["seconds"] = round(time.monotonic() - started, 1)
             record["trials"] = run.trials
+            # The agent can leave a link there, which Reef would follow on this host.
+            keep_plain_files(workspace.output)
             run.write_checks()
             keep_session(home / run.descriptor.trajectory_path, workspace.output / SESSION_FILE)
     scope = CURRENT_PROCESS_SCOPE.get()
@@ -773,13 +778,13 @@ def failed(notes: Mapping[str, Any], reason: str) -> Answer:
 
 def keep_session(sessions: Path, target: Path) -> None:
     """Copy the agent's session logs under ``sessions`` into ``target``, one after another."""
-    if not sessions.is_dir():
-        return
-    logs = sorted(sessions.rglob("*.jsonl"))
-    if not logs:
-        return
-    with open(target, "x", encoding="utf-8") as kept:
-        kept.writelines(log.read_text(encoding="utf-8", errors="replace") for log in logs)
+    with session_copy(sessions) as copied:
+        logs = sorted(copied.rglob("*.jsonl"))
+        if not logs:
+            return
+        target.unlink(missing_ok=True)
+        with open(target, "x", encoding="utf-8") as kept:
+            kept.writelines(log.read_text(encoding="utf-8", errors="replace") for log in logs)
 
 
 def keep_left_tree(workspace: Workspace, candidate: HarnessTree) -> None:
@@ -787,10 +792,11 @@ def keep_left_tree(workspace: Workspace, candidate: HarnessTree) -> None:
     try:
         left = workspace.tree()
     except ValueError:
-        # A symbolic link or a binary file the agent left is no candidate: the copy keeps it as it was.
+        # A symbolic link or a binary file the agent left is no candidate. The copy leaves out the links, which the
+        # answer's notes name.
         left = None
     if left != candidate:
-        shutil.copytree(workspace.harness, workspace.output / LEFT_TREE_DIR, symlinks=True)
+        copy_plain_tree(workspace.harness, workspace.output / LEFT_TREE_DIR)
 
 
 __all__ = [
