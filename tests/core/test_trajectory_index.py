@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -507,6 +508,96 @@ def test_sql_batches_and_the_live_index_link_mixed_system_spellings_without_rewr
             assert saved == record.payload
             restored = replace(record, payload=saved)
             assert make_trajectory([restored]).trajectory["steps"] == make_trajectory([record]).trajectory["steps"]
+
+
+def raw_stream(field: str, text: str, size: int) -> dict[str, JsonValue]:
+    """The record of a streamed reply ``text`` that Reef kept as bytes, with ``size`` characters in each event."""
+    parts = [text[start : start + size] for start in range(0, len(text), size)]
+    events: list[JsonValue]
+    if field == "messages":
+        events = [{"choices": [{"index": 0, "delta": {"role": "assistant", "content": part}}]} for part in parts]
+    elif field == "input":
+        events = [
+            {"type": "response.completed", "response": {"output": [{"role": "assistant", "content": text}]}},
+        ]
+    else:
+        block: dict[str, JsonValue] = {"type": "content_block_delta", "index": 0}
+        events = [
+            *([{"type": "ping"}] if size == 2 else []),
+            {"type": "message_start", "message": {"type": "message", "role": "assistant", "content": []}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            *({**block, "delta": {"type": "text_delta", "text": part}} for part in parts),
+            {"type": "content_block_stop", "index": 0},
+        ]
+    return {"stream": True, "body": "".join(f"data: {json.dumps(event)}\n\n" for event in events)}
+
+
+@settings(deadline=None, max_examples=40)
+@given(
+    field=st.sampled_from(["messages", "input", "anthropic"]),
+    replies=st.lists(st.text("ab é", min_size=1, max_size=6), min_size=2, max_size=3, unique=True),
+    size=st.integers(1, 3),
+    data=st.data(),
+)
+def test_a_call_continues_the_kept_stream_whose_reply_it_resends(
+    field: str, replies: list[str], size: int, data: st.DataObject
+) -> None:
+    """A stream that Reef kept as bytes had no reply for the links, so a later call continued the newest attempt and
+    not its own, and a scoped call continued none."""
+    answered = data.draw(st.integers(0, len(replies) - 1))
+    name = "input" if field == "input" else "messages"
+    task: JsonValue = {"role": "user", "content": "go"}
+    shared: dict[str, JsonValue] = {"metadata": {"tags": {"trajectory-scope": "agent-7"}}}
+    attempts = [{name: [task], "response": raw_stream(field, reply, size), **shared} for reply in replies]
+    answer = {name: [task, {"role": "assistant", "content": replies[answered]}, task], **shared}
+    answer["response"] = raw_stream(field, "done", size)
+    records = [
+        AgentRecord(f"r{i}", "s", RequestType.INFERENCE, payload, i) for i, payload in enumerate([*attempts, answer])
+    ]
+
+    linked = next(call for call in conversations(records) if call[-1] is records[-1])
+
+    assert [record.agent_record_id for record in linked] == [f"r{answered}", records[-1].agent_record_id]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"stream": True, "body_base64": "a"},
+        {"stream": True, "body": 'data: {"choices": [{"index": 0, "delta": {"content": "\\ud800"}}]}\n\n'},
+    ],
+    ids=["no base64", "half a surrogate pair"],
+)
+def test_a_kept_stream_that_cannot_be_read_has_no_reply(response: JsonValue) -> None:
+    key = call_key({"messages": [USER], "response": response})
+    assert key is not None and key.reply_count == 0
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_a_failed_messages_call_stays_in_its_conversation(streamed: bool) -> None:
+    error: JsonValue = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+    failed = {"stream": True, "body": f"event: error\ndata: {json.dumps(error)}\n\n"} if streamed else error
+    resent: JsonValue = [USER, {"role": "assistant", "content": "one"}, USER]
+    first = {"messages": [USER], "response": raw_stream("anthropic", "one", 2)}
+    records = [
+        AgentRecord("first", "s", RequestType.INFERENCE, first, 0.0),
+        AgentRecord("failed", "s", RequestType.INFERENCE, {"messages": resent, "response": failed}, 1.0),
+    ]
+    assert conversations(records) == [records]
+
+
+def test_the_items_of_a_stream_that_broke_off_keep_their_order() -> None:
+    call: JsonValue = {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"}
+    events: list[JsonValue] = [
+        {"type": "response.output_text.delta", "output_index": 0, "delta": "one"},
+        {"type": "response.output_item.done", "output_index": 1, "item": call},
+    ]
+    response = {"stream": True, "body": "".join(f"data: {json.dumps(event)}\n\n" for event in events)}
+    response["complete"] = False
+    first = call_key({"input": [USER], "response": response})
+    again = call_key({"input": [USER, {"role": "assistant", "content": "one"}, call]})
+    assert first is not None and again is not None and first.reply_count == 2
+    assert again.continues(1, first.reply_count, first.reply_sha256)
 
 
 def read_differently(marker: str) -> list[tuple[str, JsonValue]]:
