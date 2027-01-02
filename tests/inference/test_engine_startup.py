@@ -7,6 +7,7 @@ import importlib
 import math
 import random
 import socket
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -15,6 +16,8 @@ import pytest
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 import ray
+from hypothesis import given
+from hypothesis import strategies as st
 from ray.exceptions import RayTaskError
 
 from reef.inference.engines import process
@@ -503,6 +506,7 @@ def test_server_owner_check_accepts_listeners_of_the_server_tree(monkeypatch):
             ("0.0.0.0", 18000, 4322, "LISTEN"),  # an API server child of the engine
             ("127.0.0.2", 18000, 900, "LISTEN"),  # another address cannot answer 10.0.0.5
             ("10.0.0.5", 18001, 901, "LISTEN"),
+            ("::", 18000, 902, "LISTEN"),  # IPv4 connections go to the server's IPv4 listeners
             ("10.0.0.5", 18000, None, "ESTABLISHED"),
         ],
         children=(4322,),
@@ -511,18 +515,64 @@ def test_server_owner_check_accepts_listeners_of_the_server_tree(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "listener",
+    "listeners",
     [
-        ("10.0.0.5", 18000, 900, "LISTEN"),
+        [("10.0.0.5", 18000, SERVER_PID, "LISTEN"), ("10.0.0.5", 18000, 900, "LISTEN")],
         # No visible process: for example, a server in another container on the host network.
-        ("10.0.0.5", 18000, None, "LISTEN"),
-        ("::", 18000, None, "LISTEN"),
+        [("10.0.0.5", 18000, SERVER_PID, "LISTEN"), ("10.0.0.5", 18000, None, "LISTEN")],
+        [("::", 18000, SERVER_PID, "LISTEN"), ("::", 18000, None, "LISTEN")],
+        [("::", 18000, None, "LISTEN")],
     ],
 )
-def test_server_owner_check_reports_another_listener_as_a_port_conflict(monkeypatch, listener):
-    install_psutil(monkeypatch, [("10.0.0.5", 18000, SERVER_PID, "LISTEN"), listener])
+def test_server_owner_check_reports_another_listener_as_a_port_conflict(monkeypatch, listeners):
+    install_psutil(monkeypatch, listeners)
     with pytest.raises(PortConflictError, match=r"10\.0\.0\.5:18000"):
         check_server_owner("10.0.0.5", 18000, SERVER_PID)
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(["10.0.0.5", "0.0.0.0", "::", "127.0.0.2"]), st.sampled_from([SERVER_PID, 900, None])
+        ),
+        max_size=5,
+    )
+)
+def test_server_owner_check_accepts_only_a_server_that_gets_every_ipv4_connection(listeners):
+    # Linux looks for a listener on the exact address, then on 0.0.0.0, then on a "::" that also takes IPv4.
+    receivers: list[int | None] = []
+    for address in ("10.0.0.5", "0.0.0.0", "::"):
+        receivers = receivers or [pid for ip, pid in listeners if ip == address]
+    with pytest.MonkeyPatch.context() as patch:
+        install_psutil(patch, [(ip, 18000, pid, "LISTEN") for ip, pid in listeners])
+        try:
+            check_server_owner("10.0.0.5", 18000, SERVER_PID)
+            accepted = True
+        except RuntimeError:
+            accepted = False
+    if accepted:
+        assert receivers and set(receivers) == {SERVER_PID}
+    elif receivers and set(receivers) == {SERVER_PID}:
+        assert any(ip in {"10.0.0.5", "0.0.0.0"} and pid != SERVER_PID for ip, pid in listeners)
+
+
+def test_an_ipv6_only_listener_does_not_refuse_an_ipv4_server():
+    pytest.importorskip("psutil")
+    program = (
+        "import socket; s = socket.create_server(('127.0.0.1', 0)); print(s.getsockname()[1], flush=True); input()"
+    )
+    with subprocess.Popen([sys.executable, "-c", program], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+        assert server.stdout is not None
+        port = int(server.stdout.readline())
+        try:
+            try:
+                other = socket.create_server(("::", port), family=socket.AF_INET6)
+            except OSError:
+                pytest.skip("this host has no IPv6")
+            with other:
+                check_server_owner("127.0.0.1", port, server.pid)
+        finally:
+            server.kill()
 
 
 @pytest.mark.parametrize(

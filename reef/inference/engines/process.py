@@ -92,7 +92,9 @@ def check_server_owner(address: str, port: int, server_pid: int) -> None:
     readiness check. SGLang binds its HTTP port only after the model loads.
     vLLM binds its port with ``SO_REUSEADDR`` early but listens only after the
     load, and on Linux another server can bind the same port and listen first.
-    Call this after the server answers. A listener with no visible process,
+    Call this after the server answers. An IPv4 connection goes to an IPv4
+    listener before one on ``::``, so a listener on ``::`` cannot answer for a
+    server that holds an IPv4 one on an IPv4 address. A listener with no visible process,
     such as one in another container on the host network, counts as another
     process. Without ``psutil``, or when it cannot read the socket table, the
     check logs a warning and passes.
@@ -108,11 +110,11 @@ def check_server_owner(address: str, port: int, server_pid: int) -> None:
         logger.warning("psutil is not installed, so the owner of port %d is not checked", port)
         return
 
-    resolved = {info[4][0] for info in socket.getaddrinfo(address.strip("[]"), port, type=socket.SOCK_STREAM)}
+    resolved = {str(info[4][0]) for info in socket.getaddrinfo(address.strip("[]"), port, type=socket.SOCK_STREAM)}
     addresses = {"0.0.0.0", "::", *resolved}
     try:
-        listener_pids = [
-            connection.pid
+        listeners = [
+            (connection.laddr.ip, connection.pid)
             for connection in psutil.net_connections(kind="tcp")
             if connection.status == psutil.CONN_LISTEN
             and connection.laddr.port == port
@@ -126,9 +128,11 @@ def check_server_owner(address: str, port: int, server_pid: int) -> None:
         return
     except psutil.NoSuchProcess as error:
         raise RuntimeError(f"inference process exited after its server answered on port {port}") from error
-    if not listener_pids:
+    if not any(":" in ip for ip in resolved) and any(":" not in ip and pid in server_pids for ip, pid in listeners):
+        listeners = [(ip, pid) for ip, pid in listeners if ":" not in ip]
+    if not listeners:
         raise RuntimeError(f"nothing listens on inference port {address}:{port} after the server answered")
-    if any(pid not in server_pids for pid in listener_pids):
+    if any(pid not in server_pids for _, pid in listeners):
         raise PortConflictError(f"another process listens on inference port {address}:{port}")
 
 
