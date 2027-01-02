@@ -178,7 +178,7 @@ def written_host_cache_options(args: SlimeArguments, arguments: Sequence[str]) -
     """The options of the KV cache in host memory that the deployment writes, as SGLang ``ServerArgs`` names.
 
     They are in ``arguments`` or in Slime's ``--custom-config-path`` file. The parsed values do not show them: Slime
-    gives each option a value, which can equal a written one. An option that the file sets to ``null`` is not written.
+    gives each option a value, which can equal a written one. ``null`` in the file is a written value too.
     """
     in_file: set[str] = set()
     if args.custom_config_path:
@@ -188,8 +188,7 @@ def written_host_cache_options(args: SlimeArguments, arguments: Sequence[str]) -
     return {
         name
         for name in ("enable_hierarchical_cache", *HOST_CACHE_SIZES)
-        if getattr(args, f"sglang_{name}") is not None
-        and (f"sglang_{name}" in in_file or option_values(arguments, f"--sglang-{name.replace('_', '-')}") is not None)
+        if f"sglang_{name}" in in_file or option_values(arguments, f"--sglang-{name.replace('_', '-')}") is not None
     }
 
 
@@ -217,7 +216,8 @@ def share_host_cache_memory(args: SlimeArguments, arguments: Sequence[str]) -> N
             and not args.rollout_external
             and host_cache_by_default(options)
         )
-        args.sglang_enable_hierarchical_cache |= args.reef_optional_host_cache
+        if args.reef_optional_host_cache:
+            args.sglang_enable_hierarchical_cache = True
     total = DEFAULT_HOST_CACHE_FRACTION if args.reef_optional_host_cache else HOST_CACHE_FRACTION
     if args.rollout_num_gpus and written.isdisjoint(HOST_CACHE_SIZES):
         # The groups of ``sglang_config`` can have engines of any size, and one fraction holds for all of them.

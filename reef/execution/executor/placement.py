@@ -77,11 +77,10 @@ def host_cache_fraction(gpus_per_engine: int, host_gpus: int, total: float = HOS
 
 def host_cache_by_default(options: Mapping[str, Any]) -> bool:
     """Whether Reef turns on the KV cache in host memory for an engine with these ``ServerArgs`` fields: the deployment
-    set no option of that cache, and none that excludes it. ``None`` counts as not set for each field of
-    ``HOST_CACHE_SIZES`` and ``HOST_CACHE_CONFLICTS``, and ``False`` only for the latter."""
+    set no option of that cache, whatever its value, and none that excludes it. ``None`` and ``False`` in
+    ``HOST_CACHE_CONFLICTS`` count as not set."""
     return (
-        "enable_hierarchical_cache" not in options
-        and all(options.get(name) is None for name in HOST_CACHE_SIZES)
+        options.keys().isdisjoint(("enable_hierarchical_cache", *HOST_CACHE_SIZES))
         and not any(options.get(name) for name in HOST_CACHE_CONFLICTS)
         and options.get("disaggregation_mode") in (None, "null")
     )

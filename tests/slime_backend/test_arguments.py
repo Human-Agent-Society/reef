@@ -616,7 +616,7 @@ def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
 ) -> None:
     monkeypatch.setattr(preflight, "host_gpu_count", lambda at_least: max(at_least, host))
 
-    def fraction(*arguments: str, **written: float | None) -> float | None:
+    def fraction(*arguments: str, **written: float) -> float | None:
         """``written`` is in the --custom-config-path file, whose values Slime puts into its parsed arguments."""
         custom = tmp_path / "custom.yaml"
         custom.write_text(json.dumps(written))
@@ -640,8 +640,6 @@ def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
     assert fraction(sglang_hicache_size=30) == fraction(sglang_hicache_ratio=3.0) == 0.8
     assert fraction(sglang_hicache_host_memory_fraction=0.05) == 0.05
     assert fraction(sglang_hicache_host_memory_fraction=0.8) == 0.8
-    # A null leaves the size to Reef.
-    assert fraction(sglang_hicache_ratio=None) == fraction(sglang_hicache_size=None) == 0.75 * share
 
 
 @pytest.mark.parametrize(
@@ -688,7 +686,9 @@ def test_rollout_engines_keep_conversations_in_host_memory_unless_the_job_needs_
         ("hicache_size", 30),
         ("hicache_size", 0),
         ("hicache_host_memory_fraction", 0.8),
+        ("hicache_ratio", None),
         ("enable_hierarchical_cache", False),
+        ("enable_hierarchical_cache", None),
     ],
 )
 def test_a_written_option_of_the_host_cache_keeps_the_default_off(tmp_path, in_file, name, value) -> None:
@@ -708,4 +708,5 @@ def test_a_written_option_of_the_host_cache_keeps_the_default_off(tmp_path, in_f
         **{f"sglang_{name}": value},
     )
     preflight.share_host_cache_memory(args, () if in_file else (f"--sglang-{name.replace('_', '-')}={value}",))
-    assert args.reef_optional_host_cache is args.sglang_enable_hierarchical_cache is False
+    assert not args.reef_optional_host_cache
+    assert not args.sglang_enable_hierarchical_cache

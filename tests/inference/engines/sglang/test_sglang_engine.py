@@ -707,6 +707,7 @@ def test_disk_adapters_load_and_unload_by_wire_name_without_the_distributed_sche
         ({"enable_lmcache": True}, None),
         ({"hicache_size": 30}, None),
         ({"hicache_size": 0}, None),
+        ({"hicache_size": None}, None),
         ({"enable_hierarchical_cache": False}, None),
         ({"enable_hierarchical_cache": True}, 0.75 / 4),
         ({"enable_hierarchical_cache": True, "hicache_size": 30}, None),
