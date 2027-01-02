@@ -15,6 +15,7 @@ from typing import Any
 
 from reef.core.errors import InternalError
 from reef.harness.runners.native.enforce import Tool
+from reef.harness.runners.native.graph import DEFAULT_CONTEXT_WINDOW
 from reef.harness.runners.native.graph_loop import TurnLoop
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.checks import NATIVE_EVENTS, NATIVE_LOOP_DEFAULT_MAX_STEPS, scope_bindings, validate_native_loop
@@ -421,8 +422,6 @@ def binding_from(models_path: Path) -> ModelBinding:
 
 def context_window_from(models_path: Path) -> int:
     """``context_window`` in models.json (a config node with target ``models`` sets it), else the default."""
-    from reef.harness.runners.native.graph import DEFAULT_CONTEXT_WINDOW  # late: graph.py imports this module
-
     data = json.loads(models_path.read_text(encoding="utf-8"))
     value = data.get("context_window")
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:

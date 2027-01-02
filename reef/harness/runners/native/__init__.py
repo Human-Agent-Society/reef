@@ -19,7 +19,6 @@ import argparse
 import copy
 import json
 import os
-import re
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -28,6 +27,8 @@ from typing import Any
 
 from reef_client.provider_protocol import usage_of
 
+from reef.harness.runners.native import graph as graphs
+from reef.harness.runners.native import graph_loop
 from reef.harness.runners.native.enforce import (
     Enforcer,
     InProcessEnforcer,
@@ -35,7 +36,9 @@ from reef.harness.runners.native.enforce import (
     ToolFailedError,
     select_enforcer,
 )
+from reef.harness.runners.native.host import NativeHost
 from reef.harness.runners.native.loader import HookModule, LoadError, Next, ToolModule, binding_from
+from reef.harness.runners.native.text import clean_utf8
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
 
 #: Step and tool result budgets; a run also runs under the executor's wall clock.
@@ -50,7 +53,6 @@ MAX_COMPLETION_TOKENS = 4096
 #: Provider attempts one step may spend and the longest wait between them, whatever a request_error hook asks.
 MAX_REQUEST_ATTEMPTS = 4
 MAX_RETRY_DELAY_MS = 10_000
-DEFAULT_SYSTEM_PROMPT = "You are a coding agent. Use the tools to complete the task, then answer."
 SESSION_VERSION = 1
 #: What the loop decides at each event when no hook says otherwise.
 _DEFAULTS: dict[str, dict[str, Any]] = {
@@ -59,19 +61,6 @@ _DEFAULTS: dict[str, dict[str, Any]] = {
     "request_error": {"kind": "fail"},
     "post_execute": {"kind": "accept", "contexts": []},
 }
-
-
-#: Matches any unpaired UTF-16 surrogate code point (U+D800..U+DFFF).
-SURROGATES = re.compile(r"[\ud800-\udfff]")
-
-
-def clean_utf8(text: str) -> str:
-    """Return ``text`` with any unpaired UTF-16 surrogate replaced by U+FFFD, unchanged when already valid UTF-8."""
-    try:
-        text.encode("utf-8")
-        return text
-    except UnicodeEncodeError:
-        return SURROGATES.sub("\ufffd", text)
 
 
 class Session:
@@ -246,9 +235,6 @@ def _judged(result: dict[str, Any], verdict: Mapping[str, Any]) -> dict[str, Any
 
 def run_loop(prompt: str, root: Path, session_dir: Path, workdir: Path) -> int:
     """One turn: the tree's loop as code when it carries one, else its graph (or the seed graph) walked stage by stage."""
-    from reef.harness.runners.native import graph as graphs  # late: graph.py imports this module
-    from reef.harness.runners.native.host import NativeHost
-
     binding = binding_from(root / "models.json")
     session = Session(session_dir / "session.jsonl")
     header = {
@@ -289,8 +275,6 @@ def run_loop(prompt: str, root: Path, session_dir: Path, workdir: Path) -> int:
         loop = _Loop(session, root, session_dir, header, enforcer=enforcer)
         run = graphs.Run(loop, prompt, binding, host, workdir)
         if module is not None:
-            from reef.harness.runners.native import graph_loop
-
             return graph_loop.run_loop_module(run, module)
         return graphs.run_graph(run, graph)
     finally:
