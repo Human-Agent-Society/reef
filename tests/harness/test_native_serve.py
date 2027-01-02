@@ -13,6 +13,7 @@ import os
 import shutil
 import signal
 import socket
+import socketserver
 import stat
 import subprocess
 import sys
@@ -21,13 +22,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.harness.capture import CaptureProxy, SharedCaptureProxy
-from reef.harness.runners.native import serve, serve_types
+from reef.harness.runners.native import serve, serve_cli, serve_socket, serve_types
 from reef.harness.runners.native.__main__ import main
 from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, EventWriter, HeadWatch
 from reef.harness.runners.native.host import NativeHost
@@ -1029,7 +1031,7 @@ def test_an_older_mount_that_settles_late_does_not_lose_a_replaced_head(tmp_path
         ]
         for number, request in enumerate(requests, 1):
             request.generation = number
-        server.next_generation, server.mounted_generation = 3, 1
+        server.mount_queue.next_generation, server.mount_queue.mounted_generation = 3, 1
         refused = {"mounted": False, "error": "refused"}
         server.settle_mount(requests[1], refused)
         server.settle_mount(requests[0], {"mounted": True, "error": None})
@@ -1050,7 +1052,7 @@ def test_an_older_head_that_fails_late_does_not_hide_the_newest_replaced_head(tm
         ]
         for number, request in enumerate(requests, 1):
             request.generation = number
-        server.next_generation = 3
+        server.mount_queue.next_generation = 3
         for number in (1, 0, 2):
             server.settle_mount(requests[number], {"mounted": False, "error": "refused"})
         assert server._watch._announced is None
@@ -1370,7 +1372,7 @@ def test_the_mount_command_fails_when_a_restart_would_not_bring_the_artifact_bac
     from reef.harness.runners.native.__main__ import main
 
     reply = {"type": "control/result", "data": {"mounted": True, "artifact_id": "r2", "error": error}}
-    monkeypatch.setattr(serve, "request", lambda *args, **kwargs: reply)
+    monkeypatch.setattr(serve_cli, "request", lambda *args, **kwargs: reply)
     (tmp_path / "native").mkdir()
     (tmp_path / "native" / "models.json").write_text("{}")
     assert main(["mount", "r2", "--tree", str(tmp_path)]) == exit_code
@@ -1550,28 +1552,21 @@ def test_serve_session_and_outputs_replace_lone_surrogates(
     }
 
     # Socket handler reply containing a lone surrogate encodes cleanly as valid UTF-8 JSON.
-    class FakeReef:
-        def handle(self, req: Any, sink: serve_types.EventSink) -> dict[str, Any]:
-            return {"type": "turn/result", "data": {"exit": 0, "text": "bad\ud83d"}}
+    def reply(req: object, sink: serve_types.EventSink) -> dict[str, Any]:
+        return {"type": "turn/result", "data": {"exit": 0, "text": "bad\ud83d"}}
 
-    class FakeServer:
-        reef = FakeReef()
-
-    handler = object.__new__(serve._Handler)
-    handler.server = FakeServer()
-    handler.rfile = io.BytesIO(b'{"turn": {"prompt": "hi"}}\n')
-    handler.wfile = io.BytesIO()
-    handler.handle()
-    assert json.loads(handler.wfile.getvalue().decode("utf-8")) == {
+    output = io.BytesIO()
+    serve_socket.exchange(reply, io.BytesIO(b'{"turn": {"prompt": "hi"}}\n'), output)
+    assert json.loads(output.getvalue().decode("utf-8")) == {
         "type": "turn/result",
         "data": {"exit": 0, "text": "bad\ufffd"},
     }
 
-    # CLI turn_command sanitizes both JSON and --quiet stdout output.
+    # The turn command sanitizes both JSON and --quiet stdout output.
     (tmp_path / "native").mkdir()
     (tmp_path / "native" / "models.json").write_text("{}")
     monkeypatch.setattr(
-        serve,
+        serve_cli,
         "request",
         lambda *args, **kwargs: {"type": "turn/result", "data": {"exit": 0, "text": "hi\udce9"}},
     )
@@ -1579,8 +1574,10 @@ def test_serve_session_and_outputs_replace_lone_surrogates(
         (False, '{"type": "turn/result", "data": {"exit": 0, "text": "hi\ufffd"}}\n'),
         (True, "hi\ufffd\n"),
     ):
-        args = argparse.Namespace(tree=tmp_path, socket=None, prompt="hi", session=None, workdir=".", quiet=quiet)
-        assert serve.turn_command(args) == 0
+        args = argparse.Namespace(
+            command="turn", tree=tmp_path, socket=None, prompt="hi", session=None, workdir=".", quiet=quiet
+        )
+        assert serve.run_command(args) == 0
         assert capsys.readouterr().out == expected
 
 
@@ -1596,3 +1593,38 @@ def test_a_tool_only_turn_never_returns_the_previous_answer(tmp_path: Path, reef
         assert typed(events, "turn/end")[0]["reason"]["kind"] == "max-steps"
         assert second["text"] == ""
         assert second["receipts"] == ["r-2"]
+
+
+@pytest.mark.property
+@given(st.lists(st.sampled_from(["text", "\u2028", "\u0085", "\u2029"]), min_size=1, max_size=10))
+@example(["\u2028"])
+def test_resumed_sessions_count_json_records_including_unicode_line_separators(parts: list[str]) -> None:
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "session.jsonl"
+        with contextlib.closing(serve_types.ServeSession(path)) as first:
+            first.write("assistant/message", {"content": "".join(parts)})
+        with contextlib.closing(serve_types.ServeSession(path)) as second:
+            second.write("turn/end", {})
+        with path.open(encoding="utf-8") as records:
+            assert [json.loads(record)["seq"] for record in records] == [0, 1]
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=4)
+@given(st.sampled_from(["head", "pinned"]), st.sampled_from([PermissionError, FileNotFoundError]))
+@example("head", PermissionError)
+def test_a_failed_socket_bind_releases_the_watch_proxy_and_mount(follow: str, error: type[OSError]) -> None:
+    with TemporaryDirectory() as directory, contextlib.closing(FakeReef()) as reef:
+        reef.publish("r1", RULES)
+        server = Server(pulled_tree(Path(directory), reef, "r1"), scenario=SCENARIO, follow=follow)
+        try:
+            with (
+                patch.object(socketserver.ThreadingUnixStreamServer, "__init__", side_effect=error("cannot bind")),
+                pytest.raises(error, match="cannot bind"),
+            ):
+                server.start()
+            assert server._watch._thread is None
+            assert server._proxy.server is None
+            assert not server.mounts_dir.exists()
+        finally:
+            server.stop()
