@@ -79,7 +79,7 @@ class SQLWorkClaims(SQLWorkQueueBase):
 
     Values: as ``SQLWorkQueueBase``. ``ready`` is the SQL condition of an item that waits for no more than a worker,
     and ``takeable`` adds the queue and the kinds of one look. ``take`` claims the oldest such item under the
-    counter of its queue, with a fair order between groups when the caller asks for one. ``has_claimable`` and ``backlog`` read
+    counter of its queue, with a fair order between groups when the caller asks for one. ``next_ids`` and ``backlog`` read
     without the counter.
 
     Purpose: ``SQLWorkQueue`` inherits it, and adds the changes of an item after its claim.
@@ -119,23 +119,21 @@ class SQLWorkClaims(SQLWorkQueueBase):
         longer than to run it."""
         return select(self.table.c.item_id).where(*self.takeable).limit(1)
 
-    def has_claimable(
+    def next_ids(
         self,
         queue: str,
         kinds: Sequence[str],
         *,
-        now: float | None = None,
         exclude_item_ids: Collection[str] = (),
-    ) -> bool:
-        """Whether at least one item in ``queue`` matches ``take`` without acquiring its counter."""
-        if not kinds:
-            return False
-        any_takeable = self.any_takeable
-        if exclude_item_ids:
-            any_takeable = any_takeable.where(self.table.c.item_id.not_in(sorted(exclude_item_ids)))
-        look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": self.database.moment(now)}
+        fair_group: FairGroup | None = None,
+        item_ids: Collection[str] | None = None,
+    ) -> tuple[str, ...]:
+        """The IDs of at most ``CANDIDATES`` items that successive calls of ``take`` would give now, read without the
+        counter. A ``transaction`` that then takes only from them does not sort the other items under the counter."""
+        claim = ClaimRequest(queue, "", list(kinds), None, None, exclude_item_ids, fair_group, item_ids)
         with self.database.read() as connection:
-            return connection.execute(any_takeable, look).first() is not None
+            found = connection.execute(self.candidates(claim), self.look(claim, self.database.current_time()))
+            return tuple(row["item_id"] for row in found.mappings())
 
     @queue_operation
     def backlog(self, queue: str, *, kinds: Sequence[str] | None = None, now: float | None = None) -> WorkBacklog:
