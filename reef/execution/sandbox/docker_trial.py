@@ -46,7 +46,7 @@ class DockerTrialEnvironment(DockerEnvironment):
             await super().start(force_build)
             return
         self.extra_docker_compose_paths.append(Path(__file__).with_name("docker-init.yaml"))
-        # The sidecar that controls a task's network is a second container, and Harbor waits for its health.
+        # The container that controls a task's network is a second one, and Harbor waits for its health.
         is_alone = not self._enable_egress_control
         token = STARTS_ONE_CONTAINER.set(is_alone)
         try:

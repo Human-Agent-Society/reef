@@ -1231,7 +1231,7 @@ def test_only_default_docker_trials_get_an_init_process(
 
 
 @pytest.mark.parametrize("status", ["Up Less than a second", "Up 1 second (health: starting)", ""])
-@pytest.mark.parametrize("setup", ["alone", "compose", "sidecar"])
+@pytest.mark.parametrize("setup", ["alone", "compose", "network-control"])
 def test_only_a_lone_container_without_a_health_check_starts_without_the_compose_wait(
     monkeypatch, tmp_path: Path, status: str, setup: str
 ) -> None:
@@ -1253,7 +1253,7 @@ def test_only_a_lone_container_without_a_health_check_starts_without_the_compose
         trial_paths=TrialPaths(tmp_path),
         task_env_config=EnvironmentConfig(),
     )
-    env._enable_egress_control = setup == "sidecar"
+    env._enable_egress_control = setup == "network-control"
     commands: list[list[str]] = []
 
     async def run(self, command, *args, **kwargs):
