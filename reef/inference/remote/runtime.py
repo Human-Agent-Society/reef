@@ -61,6 +61,21 @@ ROUTER_REQUEST_TIMEOUT_SECONDS = 14400
 ROUTER_TIMEOUT_MARGIN_SECONDS = 60
 
 
+def loras_per_batch(options: Mapping[str, object], capacity: int) -> int:
+    """SGLang can keep more adapters on the host than it admits to one batch."""
+    limit = options.get("max_loras_per_batch", capacity)
+    if isinstance(limit, str) and limit.strip().isdecimal():
+        limit = int(limit)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= capacity:
+        raise ValueError(f"max-loras-per-batch must be an integer between 1 and max-loaded-adapters ({capacity})")
+    overlap = options.get("enable_lora_overlap_loading")
+    if isinstance(overlap, str):
+        overlap = overlap.strip().lower() == "true"
+    if overlap and capacity > 2 * limit:
+        raise ValueError("enable-lora-overlap-loading requires max-loaded-adapters <= 2 * max-loras-per-batch")
+    return limit
+
+
 def serving_engine_config(
     engine: str,
     *,
@@ -97,6 +112,8 @@ def serving_engine_config(
     input the engine cannot serve.
     """
     values = {key.replace("-", "_"): value for key, value in options.items()}
+    if "max_loras_per_batch" in values and (engine != "sglang" or artifact_format.layout != "adapter"):
+        raise ValueError("max-loras-per-batch requires SGLang with adapter artifacts")
     placement = {
         "model_path": model_path,
         "num_gpus": num_gpus,
@@ -138,7 +155,7 @@ def serving_engine_config(
             enable_lora=True,
             max_lora_rank=artifact_format.adapter_rank,
             max_loaded_loras=adapter_capacity,
-            max_loras_per_batch=adapter_capacity,
+            max_loras_per_batch=loras_per_batch(values, adapter_capacity),
             lora_target_modules=list(artifact_format.adapter_target_modules),
             tokenizer_worker_num=1,
         )
