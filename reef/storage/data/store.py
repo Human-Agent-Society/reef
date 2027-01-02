@@ -128,7 +128,10 @@ class DataStore(ABC):
       int, it returns the items with ``after < sequence < before`` newest first: the last ``limit`` of them, so that
       a reader pages backward. Without ``content``, each item's ``content`` is None, and the store does not read it.
       ``limit`` is from 1 to ``MAX_QUERY_LIMIT``. A bad ``owner``, ``after``, ``limit`` or ``before`` is a
-      ``ValueError``.
+      ``ValueError``. With ``max_bytes`` (RFC #1542), which needs ``content`` and a kind other than ``record``
+      (``check_max_bytes``), the page ends before the item that would bring the UTF-8 bytes of the stored JSON content
+      above it. The first item always comes, so a page is empty only when no item is left. Reef gives the keyword only
+      when a client sends one.
     * ``count(owner, item_filter, after)`` returns the number of items of ``owner`` in ``item_filter`` with
       ``sequence > after``: the number of items that a reader gets when it pages through ``query(owner,
       item_filter, after=after)`` to the end, each page from the ``after`` of the last item of the page before.
@@ -283,6 +286,7 @@ class DataStore(ABC):
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
         before: int | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[StoredItem, ...]: ...
 
     @abstractmethod

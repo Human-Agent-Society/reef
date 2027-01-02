@@ -137,6 +137,12 @@ Lists the owner's items in sequence order. All filters together select the items
    ``content`` : 0 or 1 : 0
        1 adds the content of each item.
 
+   ``max_bytes`` : integer : none
+       The page ends before the item that would bring its content above this many bytes. The first item always comes,
+       also when it is larger. It needs ``content=1`` and a ``kind`` other than ``record``. The bytes are those of the
+       stored JSON content in UTF-8, without the metadata. The response can be larger, because it escapes characters
+       outside ASCII. An older service ignores the parameter.
+
 **Response:** 200:
 
 .. container:: config
@@ -148,7 +154,8 @@ Lists the owner's items in sequence order. All filters together select the items
        Each ``{id, sequence, digest, metadata}``, and ``content`` when asked for.
 
    ``next`` : integer or null
-       The ``after`` or ``before`` of the next page; null when the page is not full.
+       The ``after`` or ``before`` of the next page; null when the page is not full. With ``max_bytes``, a page that
+       is not full also has it when more items follow, so read until it is null.
 
 **Errors:**
 
@@ -156,7 +163,7 @@ Lists the owner's items in sequence order. All filters together select the items
 
    400
        ``group_value`` without ``group_key``, ``split`` without ``scenario``, ``request_type`` without ``kind=record``,
-       or a value out of range.
+       ``max_bytes`` without ``content=1`` or without a ``kind`` other than ``record``, or a value out of range.
 
 **Example:**
 

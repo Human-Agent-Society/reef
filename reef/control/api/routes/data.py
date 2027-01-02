@@ -260,6 +260,7 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
             limit=query_int(request, "limit", MAX_QUERY_LIMIT),
             content=content == 1,
             before=query_int(request, "before", 0) or None,
+            max_bytes=query_int(request, "max_bytes", 0) if "max_bytes" in request.query else None,
         )
         return web.json_response(listing)
 
