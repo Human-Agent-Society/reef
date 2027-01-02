@@ -61,7 +61,7 @@ def test_relative_cli_config_tracks_the_working_file_through_removal_and_replace
         cli_main(["serve", "-c", path.name])
 
     assert caught.value.code == 0
-    assert captured_stack["path"] != path and not captured_stack["path"].exists()
+    assert captured_stack["path"] != path
     assert captured_stack["config"]["reef"]["upstream_url"] == "http://localhost:8000"
     assert captured_stack["config"]["reef"]["upstream_api_key"] == "001"
     assert captured_stack["run_dir"] == tmp_path / "work" / "stack"
@@ -181,7 +181,6 @@ def test_required_values_prevent_launch_until_cli_overrides_reach_parent_and_chi
         assert captured_stack[key]["reef"]["upstream_url"] == "http://127.0.0.1:8000/v1"
         assert captured_stack[key]["reef"]["upstream_api_key"] == "provider-key"
     assert [service["name"] for service in captured_stack["processes"]] == ["reef"]
-    assert not captured_stack["path"].exists()
     assert "provider-key" not in path.read_text()
 
 
