@@ -361,13 +361,6 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
         return self.item_reads.record_trajectories(owner, item_ids)
 
-    def in_lock_order(
-        self, connection: Connection, values: Sequence[Mapping[str, Any]]
-    ) -> Sequence[Mapping[str, Any]]:
-        """The ``data_item`` rows ``values`` in the order in which an insert can take them without a deadlock. A row
-        whose place changes names its sequence, so the sequences keep the order of ``values``."""
-        return list(values)
-
     def savepoint(self, connection: Connection) -> AbstractContextManager[object]:
         return connection.begin_nested()
 
