@@ -35,7 +35,7 @@ from typing import Any, TypeVar
 
 from reef_client.client import ReefClient, ReefClientError
 
-from reef.core.errors import InternalError, inference_aborted
+from reef.core.errors import InternalError
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner
 from reef.core.plain_files import read_plain_text
 from reef.core.tasks.harbor import HarborTaskError, primary_reward, read_harbor_task
@@ -44,9 +44,10 @@ from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
 from reef.harness.capture import CaptureObserver, SharedCaptureProxy
+from reef.harness.harbor.capture_mode import call_aborted, capture_mode
 from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScore
-from reef.protocol.samples.generator import RolloutTurn, TaskRollout
+from reef.protocol.samples.generator import TaskRollout
 
 #: Terminus 2 with its model and endpoint left to the binding, the same placeholders the adapter descriptors use.
 #: LiteLLM routes to api_base only under a provider prefix and strips it before the call, so Reef sees the model name.
@@ -278,56 +279,6 @@ def task_identity(task_path: Path) -> dict[str, str]:
     return identity
 
 
-def call_aborted(response: Mapping[str, object]) -> bool:
-    """Whether the captured ``response`` of a model call reports an engine abort: ``inference_aborted``, or an OpenAI
-    response (``object`` ``response``) with ``status`` ``cancelled``, which is how vLLM ends an aborted one."""
-    return inference_aborted(response) or (
-        response.get("object") == "response" and response.get("status") == "cancelled"
-    )
-
-
-def unanswered_ending(turn: Mapping[str, object]) -> str:
-    """How a captured call that answered 200 but is not ``answered`` ended: an engine abort, or no complete answer."""
-    response = turn.get("response")
-    if isinstance(response, Mapping) and call_aborted(response):
-        return "answered 200 and the engine aborted it"
-    return "answered 200 and ended without a complete answer"
-
-
-def call_failure(turns: Sequence[Mapping[str, object]]) -> str:
-    """Why no model call got a receipt: the count of failed calls and what the service answered the first one.
-
-    A failed call is one without a receipt or not ``answered`` (``call_answered``).
-    """
-    failed = [turn for turn in turns if not turn["answered"] or not turn.get("receipt")]
-    if not failed:
-        return ""
-    first = failed[0]
-    if first.get("status") == 200 and not first["answered"]:
-        return f"{len(failed)} model calls failed; the first {unanswered_ending(first)}"
-    response = first.get("response")
-    if isinstance(response, Mapping):
-        error = response.get("error")
-        message = error.get("message") if isinstance(error, Mapping) else error
-        detail = str(message) if message else json.dumps(response)[:200]
-    else:
-        detail = str(response or "no body")[:200]
-    return f"{len(failed)} model calls failed; the first answered {first.get('status')}: {detail}"
-
-
-def unrecorded_call_failure(turns: Sequence[Mapping[str, object]]) -> str:
-    """Why no model call of a rollout answered: the count of calls not ``answered`` and the first answer."""
-    failed = [turn for turn in turns if not turn["answered"]]
-    if not failed:
-        return "the agent made no model call"
-    first = failed[0]
-    if first.get("status") == 200:
-        return f"{len(failed)} model calls failed; the first {unanswered_ending(first)}"
-    response = first.get("response")
-    detail = json.dumps(response)[:200] if isinstance(response, Mapping) else str(response or "no body")[:200]
-    return f"{len(failed)} model calls failed; the first answered {first.get('status')}: {detail}"
-
-
 def task_directory_stamp(task_path: Path) -> tuple[tuple[str, int, int], ...] | None:
     """Sorted ``(relative_path, mtime_ns, size)`` entries for all files and directories in ``task_path``, or ``None`` if unreadable."""
     if not (task_path / "task.toml").is_file():
@@ -447,9 +398,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         self.extra_instruction_paths = tuple(Path(path) for path in extra_instruction_paths)
         # A measurement run (an arm run for its reward alone) keeps its rollouts out of the training data.
         self.is_reporting = is_reporting
-        # An unrecorded rollout: Reef keeps no record of its calls, and the rollout keeps their turns.
-        self.is_unrecorded = is_unrecorded
-        self.keeps_turns = keeps_turns
+        self.capture_mode = capture_mode(
+            calls_model=model is not None, is_unrecorded=is_unrecorded, keeps_turns=keeps_turns
+        )
         # The reward for a rollout whose verifier ran past its timeout; None leaves such a rollout unscored.
         self.verifier_timeout_reward = verifier_timeout_reward
         self.concurrency = concurrency
@@ -733,28 +684,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             row, turns = await self.captured_trial(
                 task_path, self.policy_model.name, rollout_id, tags, overrides, inference_url
             )
-        receipts: tuple[str, ...] = ()
-        answered: tuple[RolloutTurn, ...] = ()
-        if self.policy_model is None:
-            failed_calls, error = 0, row.error
-        elif self.is_unrecorded and self.keeps_turns:
-            answered = tuple(
-                RolloutTurn(turn["request"], turn["response"])
-                for turn in turns
-                if turn["answered"]
-                and isinstance(turn.get("request"), Mapping)
-                and isinstance(turn.get("response"), Mapping)
-            )
-            failed_calls = len(turns) - len(answered)
-            error = row.error or ("" if answered else unrecorded_call_failure(turns))
-        elif self.is_unrecorded:
-            failed_calls = sum(not turn["answered"] for turn in turns)
-            error = row.error or ("" if failed_calls < len(turns) else unrecorded_call_failure(turns))
-        else:
-            receipts = tuple(str(turn["receipt"]) for turn in turns if turn.get("receipt") and turn["answered"])
-            failed_calls = len(turns) - len(receipts)
-            error = row.error or ("" if receipts else call_failure(turns))
-        if self.policy_model is not None and not turns and not row.error:
+        calls = self.capture_mode.summary(turns, run_failed=bool(row.error))
+        error = row.error or calls.error
+        if self.capture_mode.calls_model and not turns and not row.error:
             # An agent that ends before its first call leaves the reason in its own output.
             exited = agent_command_exit(row.trial_uri)
             if exited:
@@ -766,25 +698,15 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         if reward is None and self.verifier_timeout_reward is not None and verifier_timed_out(row.trial_uri):
             reward = self.verifier_timeout_reward
         report_ids: tuple[str, ...] = ()
-        if self.is_reporting and reward is not None and receipts:
+        if self.is_reporting and reward is not None and calls.receipts:
             try:
                 report_ids = await asyncio.to_thread(
-                    self.report, task_path, rollout_id, reward, row, receipts, extra_instructions
+                    self.report, task_path, rollout_id, reward, row, calls.receipts, extra_instructions
                 )
             except TaskRolloutError as exc:
                 # A refused report is this rollout's failure, not the caller's: the rollout comes back unreported
                 # with the reason, and the other rollouts in flight go on.
                 error = str(exc)
-        if self.is_unrecorded and self.keeps_turns and turns:
-            tool_calls = [
-                turn for turn in turns if isinstance(turn.get("request"), Mapping) and turn["request"].get("tools")
-            ]
-            if tool_calls and row.error and tool_calls[-1] is not turns[-1]:
-                tool_calls.append(turns[-1])
-            statuses = tuple(turn["status"] for turn in (tool_calls or turns))
-            calls_answered = tuple(turn["answered"] for turn in (tool_calls or turns))
-        else:
-            statuses, calls_answered = (), ()
         aborted_calls = sum(
             isinstance(turn.get("response"), Mapping) and call_aborted(turn["response"]) for turn in turns
         )
@@ -795,13 +717,13 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             reward=reward,
             rewards=dict(row.rewards),
             error=error,
-            receipts=receipts,
-            failed_calls=failed_calls,
+            receipts=calls.receipts,
+            failed_calls=calls.failed_calls,
             report_agent_record_ids=report_ids,
             trial_uri=row.trial_uri,
-            turns=answered,
-            model_call_statuses=statuses,
-            model_calls_answered=calls_answered,
+            turns=calls.turns,
+            model_call_statuses=calls.statuses,
+            model_calls_answered=calls.answered,
             aborted_calls=aborted_calls,
             extra_instructions=extra_instructions,
         )
@@ -824,9 +746,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                 scenario=self.scenario,
                 token=self.token,
                 tags=tags,
-                is_unrecorded=self.is_unrecorded,
+                is_unrecorded=self.capture_mode.is_unrecorded,
                 observer=self.capture_observer,
-                keeps_bodies=self.keeps_turns or not self.is_unrecorded,
+                keeps_bodies=self.capture_mode.keeps_bodies,
             )
             try:
                 base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}{proxy_path}"
