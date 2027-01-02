@@ -1443,10 +1443,14 @@ def test_a_checkpoint_reaches_control_when_it_is_stored_and_waits_for_no_interva
     """Both workers would look again only after a minute."""
     watched, woken = threading.Event(), threading.Event()
 
-    class WokenChanges(Changes):
-        def reconcile_data(self) -> None:
-            watched.set()
+    class WaitingWatcher(StoreChangesWatcher):
+        """Tells when it read the queue and starts to wait."""
 
+        def wait_for_round(self) -> None:
+            watched.set()
+            super().wait_for_round()
+
+    class WokenChanges(Changes):
         def wake_training(self, scenario: str) -> None:
             woken.set()
 
@@ -1470,7 +1474,7 @@ def test_a_checkpoint_reaches_control_when_it_is_stored_and_waits_for_no_interva
     with closing(memory_coordination(lease_seconds=300)) as coordination:
         queue = coordination.work_queue
         round_loop = RoundLoop(Mock(loaded_scenarios=lambda: ()), queue, None, RefusedActivation())
-        watcher = StoreChangesWatcher(round_loop.registry, queue, WokenChanges(), round_loop, interval_seconds=60)
+        watcher = WaitingWatcher(round_loop.registry, queue, WokenChanges(), round_loop, interval_seconds=60)
         worker = TrainingJobWorker(
             LateSteps(tmp_path / "jobs"),
             queue,
