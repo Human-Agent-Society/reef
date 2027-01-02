@@ -57,9 +57,10 @@ class TttdTinkerAlgorithm(TinkerAlgorithm):
     def inputs(
         self, rows: Sequence[TokenRow], base_logprobs: Sequence[Sequence[float]], *, kl_coef: float
     ) -> list[dict[str, list[Any] | MatrixInput]]:
-        # Without a KL coefficient, each response token has the advantage of its rollout.
+        # Without a KL coefficient, each sampled token has the advantage of its rollout. The tokens between two replies,
+        # such as tool results, have none, as the observations of the reference.
         if not kl_coef:
-            return [row.inputs([row.advantage] * len(row.mask)) for row in rows]
+            return [row.inputs([row.advantage * mask for mask in row.mask]) for row in rows]
         if len(base_logprobs) != len(rows):
             raise ValueError("TTTD base KL requires one frozen-base log-probability row per sample")
 
@@ -81,12 +82,11 @@ class TttdTinkerAlgorithm(TinkerAlgorithm):
         mean = sum(sum(values) for values in differences) / count
 
         # 3. The centered penalty: a selected token whose difference is above the average loses advantage, and
-        #    one below the average gains it. The mask selects the tokens of the KL penalty only: the policy term
-        #    keeps the rollout's advantage on every response token, forced prefill tokens included, as on Slime.
+        #    one below the average gains it.
         return [
             row.inputs(
                 [
-                    row.advantage + kl_coef * mask * (mean - difference)
+                    mask * (row.advantage + kl_coef * (mean - difference))
                     for mask, difference in zip(row.mask, values, strict=True)
                 ]
             )
