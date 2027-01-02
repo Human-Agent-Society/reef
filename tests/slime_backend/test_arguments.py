@@ -7,6 +7,7 @@ from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from hypothesis import example, given, settings
@@ -14,6 +15,7 @@ from hypothesis import strategies as st
 
 pytest.importorskip("torch")
 
+from reef.train.slime_backend.reef_adapters import preflight
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.slime_arguments import (
     REEF_BEFORE_TRAIN_STEP_HOOK_PATH,
@@ -602,3 +604,34 @@ def test_preflight_and_actor_overrides_require_transport_for_effective_weight_mo
             with pytest.raises(ValueError, match="actor overrides"):
                 role_arguments(args, "actor")
         assert (args.update_weight_mode, args.update_weight_transport) == base
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    ("per_engine", "host", "config", "share"),
+    [(1, 8, None, 1 / 8), (2, 8, None, 1 / 4), (16, 8, None, 1), (4, 8, "x.yaml", 1 / 8)],
+)
+def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
+    monkeypatch, enabled, per_engine, host, config, share
+) -> None:
+    monkeypatch.setattr(preflight, "host_gpu_count", lambda at_least: max(at_least, host))
+
+    def fraction(*arguments: str, **parsed: Any) -> float | None:
+        args = SlimeArguments(
+            rollout_num_gpus=8,
+            rollout_num_gpus_per_engine=per_engine,
+            num_gpus_per_node=4,
+            sglang_enable_hierarchical_cache=enabled,
+            sglang_config=config,
+            **parsed,
+        )
+        preflight.share_host_cache_memory(args, arguments)
+        return args.sglang_hicache_host_memory_fraction
+
+    # A group of an sglang_config can turn the cache on for itself, so the share does not depend on the main option.
+    assert fraction("--lr", "1") == 0.75 * share
+    # A size that the deployment writes stays, also one from a --custom-config-path file, which has no argument here.
+    assert fraction("--sglang-hicache-size", "30", sglang_hicache_size=30) == 0.8
+    assert fraction("--sglang-hicache-host-memory-fraction=0.8") == 0.8
+    assert fraction(sglang_hicache_size=30) == fraction(sglang_hicache_ratio=3.0) == 0.8
+    assert fraction(sglang_hicache_host_memory_fraction=0.05) == 0.05

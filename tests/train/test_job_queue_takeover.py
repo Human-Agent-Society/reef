@@ -104,6 +104,18 @@ class ExternalSteps(StepComponent, RecoverableTrainingComponent):
         raise AssertionError("a stop must name the attempt")
 
 
+def wait_until_no_stop_is_pending(worker):
+    """Wait as an operator does: a zero counts only when the worker counted it after this call."""
+    called_at = time.monotonic()
+
+    def settled():
+        snapshot = worker.health_snapshot()
+        age = snapshot["training_stops_age_seconds"]
+        return snapshot["training_stops_pending"] == 0 and age < time.monotonic() - called_at - 0.001
+
+    wait_until(settled)
+
+
 def external_worker(root, component, queue, backends):
     return TrainingJobWorker(
         component,
@@ -197,7 +209,7 @@ def test_a_successful_same_scope_handoff_stops_only_the_predecessor(adopt, expir
             assert winner.state == "finished"
             successor = TrainingAttempt("j1", winner.created_sequence, winner.attempt_count)
             assert queue.training_stops.pending(predecessor) or replacement.calls
-            wait_until(lambda: second.health_snapshot()["training_stops_pending"] == 0)
+            wait_until_no_stop_is_pending(second)
             assert replacement.calls == [predecessor]
             assert original.marker.exists() == adopt
             assert replacement.marker.read_text() == repr(successor)
@@ -264,7 +276,7 @@ def test_a_refusal_deadline_releases_the_only_slot_and_preserves_stop_delivery(o
             assert queue.read(JOBS_QUEUE, "j2").state == "finished"
             assert queue.maintenance.delete_final(finished_before=queue.current_time() + 10) == 2
             release.set()
-            wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+            wait_until_no_stop_is_pending(worker)
             assert component.calls == [TrainingAttempt("j1", refused.created_sequence, refused.attempt_count)]
             assert reads == ["j2"]
         finally:
@@ -324,7 +336,7 @@ def test_refusal_publishes_records_only_for_confirmed_attempts_across_restarts(o
             try:
                 assert worker.run_once()
                 item = queue.read(JOBS_QUEUE, "j1")
-                wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+                wait_until_no_stop_is_pending(worker)
                 attempt = TrainingAttempt("j1", item.created_sequence, item.attempt_count)
                 assert component.calls == [attempt] * (len(outages) + 1)
                 assert item.metadata[RECORD_UPLOADS_KEY] == {str(item.attempt_count): "absent" if cancel else "stored"}
@@ -383,7 +395,7 @@ def test_delayed_external_submission_and_offline_cancel_are_fenced_across_worker
             assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
             predecessor = TrainingAttempt("j1", first.created_sequence, 1)
             wait_until(original.fence(predecessor).exists)
-            wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+            wait_until_no_stop_is_pending(worker)
         assert original.calls == [predecessor] and not original.marker.exists()
 
         with restart() as (queue, current, worker, _):
@@ -403,7 +415,8 @@ def test_delayed_external_submission_and_offline_cancel_are_fenced_across_worker
             attempt = TrainingAttempt("j1", cancelled.created_sequence, cancelled.attempt_count)
             assert attempt != predecessor and current.marker.read_text() == repr(attempt)
             assert queue.maintenance.delete_final(finished_before=now + 1) == 1
-            assert worker.health_snapshot()["training_stops_pending"] == 1
+            assert worker.health_snapshot()["training_stops_pending"] is None
+            assert worker.stop_worker.count() == worker.health_snapshot()["training_stops_pending"] == 1
 
         stopped = False
         for index, outage in enumerate(outages):
@@ -424,12 +437,25 @@ def test_delayed_external_submission_and_offline_cancel_are_fenced_across_worker
                 snapshot = worker.health_snapshot()
                 assert snapshot["training_stops_pending"] == 1
                 assert snapshot["training_stops_repeated"] == int(index > 0)
+                # A store that does not answer is no reason to restart this process.
+                healthy = snapshot["healthy"]
+                patch.setattr(queue.training_stops, "counts", Mock(side_effect=ConnectionError("store down")))
+                with pytest.raises(ConnectionError, match="store down"):
+                    worker.stop_worker.run_round()
+                snapshot = worker.health_snapshot()
+                assert snapshot["training_stops_pending"] is None and snapshot["healthy"] is healthy
             now += 2**index
 
         with restart() as (queue, final, worker, _):
             worker.start()
-            wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
+            wait_until_no_stop_is_pending(worker)
             assert final.calls == [attempt] and not final.marker.exists()
+            # The stop worker that ends by itself is a fault, and one that was told to stop is not.
+            worker.stop_worker.begin_stop()
+            wait_until(lambda: not worker.stop_worker.thread.is_alive())
+            assert worker.health_snapshot()["healthy"] is False
+            worker.begin_stop()
+            assert worker.health_snapshot()["healthy"] is True
         with restart() as (queue, replay, worker, _):
             now += 60
             worker.stop_worker.run_round()

@@ -21,6 +21,8 @@ from reef.storage.sql.data.call_totals import start_call_total_fill
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import DATA_SCHEMA_STEPS, VERSION_TABLE
 from reef.storage.sql.data.tables import data_tables
+from reef.storage.sql.data.token_id_migration import TokenIdMigration
+from reef.storage.sql.data.token_id_step import refuse_unmigrated
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import configure_sqlite_wal, optimize_sqlite
 
@@ -51,7 +53,14 @@ class SQLiteDataDatabase(SQLDataDatabase):
 
     sqlite = True
 
-    def __init__(self, directory: Path | None, task_files: TaskFileStore, segments: SegmentStore | None) -> None:
+    def __init__(
+        self,
+        directory: Path | None,
+        task_files: TaskFileStore,
+        segments: SegmentStore | None,
+        *,
+        migrate: bool = False,
+    ) -> None:
         metadata = MetaData()
         super().__init__(data_tables(metadata, sqlite=self.sqlite), task_files, segments)
         self.wal_file = None if directory is None else directory.absolute() / "data-store.sqlite3-wal"
@@ -81,8 +90,12 @@ class SQLiteDataDatabase(SQLDataDatabase):
             upgrade_schema(
                 self.connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
+            if not migrate:
+                refuse_unmigrated(self.connection, metadata.schema)
             start_call_total_fill(self.connection, self)
             optimize_sqlite(self.connection)
+        if migrate:
+            TokenIdMigration(self).run()
 
     @contextmanager
     def transaction(

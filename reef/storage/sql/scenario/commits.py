@@ -23,6 +23,10 @@ from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.state_documents import SQLStateStore
 from reef.storage.sql.tables import ScopedTable
 
+#: The store of state documents that names the writer of the commits, and its one key.
+COMMIT_WRITERS = "commit_writers"
+COMMIT_WRITER_KEY = "control"
+
 
 def commit_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:
     """Define the ``scenario_commit`` table in ``metadata``: one row per commit.
@@ -76,6 +80,9 @@ class SQLCommitHistory(CommitHistory):
     transaction. Once a PostgreSQL store generation is archived, every
     operation raises ``RuntimeError``, as the record operations of the same
     session do.
+
+    ``writers`` is the store of state documents whose document ``COMMIT_WRITER_KEY`` holds the writer.
+    Each write of it and each append hold the same write transaction lock, so they have one order.
     """
 
     def __init__(
@@ -84,12 +91,14 @@ class SQLCommitHistory(CommitHistory):
         table: ScopedTable,
         *,
         pending: SQLStateStore,
+        writers: SQLStateStore,
         label: str,
         durable: bool,
     ) -> None:
         self.database = database
         self.table = table
         self.pending = pending
+        self.writers = writers
         self._label = label
         self._durable = durable
         self._lock = RLock()
@@ -119,9 +128,29 @@ class SQLCommitHistory(CommitHistory):
                 self._cached = ()
                 raise
 
+    def write_connection(self) -> Connection:
+        """The connection of the locked block that runs."""
+        if self._connection is None:
+            raise RuntimeError("the commit history is not locked")
+        return self._connection
+
     def records(self) -> tuple[CommitRecord, ...]:
         with self._lock, self._transaction(write=False) as connection:
             return self._read(connection)
+
+    def writer(self) -> str | None:
+        with self._lock, self._transaction(write=False) as connection:
+            writer: str | None = connection.scalar(
+                select(self.writers.table.c.document).where(self.writers.matching(document_key=COMMIT_WRITER_KEY))
+            )
+        return writer
+
+    def replace_writer(self, old: str | None, new: str) -> bool:
+        with self.locked():
+            if self.writer() != old:
+                return False
+            self.writers.write_document_in(self.write_connection(), key=COMMIT_WRITER_KEY, document=new)
+        return True
 
     def append(self, record: CommitRecord) -> None:
         encoded = encode_commit(record)

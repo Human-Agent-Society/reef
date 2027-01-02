@@ -7,6 +7,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from reef.core.values import check_no_nul
 from reef.core.work.data import ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.protocol.records import RequestType
 from reef.storage.data.sets import HOLD_ITEM_KINDS
@@ -56,6 +57,10 @@ class ItemFilter:
     id_prefix: str | None = None
 
     def __post_init__(self) -> None:
+        # PostgreSQL takes no NUL in a parameter.
+        check_no_nul(
+            (self.scenario, self.origin, self.group, self.benchmark, self.trajectory_set, self.id_prefix), "a filter"
+        )
         if self.kind is not None and self.kind not in ITEM_KINDS:
             raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {self.kind!r}")
         for name in (self.scenario, self.origin):

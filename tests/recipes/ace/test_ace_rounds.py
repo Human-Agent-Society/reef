@@ -500,10 +500,9 @@ def test_the_script_reads_at_most_the_cap_of_runs_and_skips_a_run_whose_records_
 
 def forget_records(ace: AceRounds, monkeypatch: pytest.MonkeyPatch, *record_ids: str) -> None:
     """Remove ``record_ids`` as retention does: the scenario reads them no more."""
-    read = ace.dispatcher.records.read_record
-    monkeypatch.setattr(
-        ace.dispatcher.records, "read_record", lambda s, name: None if name in record_ids else read(s, name)
-    )
+    records = ace.dispatcher.lifecycle.registry.require("s").records
+    read = records.read_for_audit
+    monkeypatch.setattr(records, "read_for_audit", lambda s, name: None if name in record_ids else read(s, name))
 
 
 def open_next_round_now(ace: AceRounds) -> None:

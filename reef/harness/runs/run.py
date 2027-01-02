@@ -53,6 +53,10 @@ class TaskRunError(ReefError):
     """The run could not be launched or torn down."""
 
 
+class TaskTimeoutError(TaskRunError):
+    """The run started and did not end within its time limit, so the tree, not the environment, failed it."""
+
+
 class TrajectoryKeepError(ReefError):
     """The run completed but its trajectory could not be kept, so the step has no record of it."""
 
@@ -326,7 +330,9 @@ def run_task(
                 timeout=timeout,
                 stdin=stdin,
             )
-        except (ProgramLaunchError, ProgramTimeoutError) as exc:
+        except ProgramTimeoutError as exc:
+            raise TaskTimeoutError(str(exc)) from exc
+        except ProgramLaunchError as exc:
             raise TaskRunError(str(exc)) from exc
         with session_copy(root / descriptor.trajectory_path) as sessions:
             trajectory = reader(sessions)

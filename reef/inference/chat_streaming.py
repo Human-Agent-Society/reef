@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import orjson
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 from reef_client.sse import synthesize_sse_events
 
@@ -185,7 +186,11 @@ async def sse_json_event_batches(chunks: AsyncIterator[bytes]) -> AsyncIterator[
     """
 
     def decode_event(payload: str) -> dict[str, Any]:
-        value = json.loads(payload)
+        try:
+            value = orjson.loads(payload)
+        except orjson.JSONDecodeError:
+            # ``json`` also reads an infinite log-prob, and its error names what is wrong.
+            value = json.loads(payload)
         if not isinstance(value, dict):
             raise ValueError("native stream event must be a JSON object")
         if isinstance(value.get("error"), Mapping):
@@ -399,14 +404,14 @@ class _OpenAIChunkWriter(_StreamWriter):
         mark = uuid.uuid4().hex
         self.delta_start, _, self.delta_end = self._chunk(mark).partition(json.dumps(mark).encode())
 
-    def delta_chunk(self, delta: Mapping[str, Any]) -> bytes:
-        """``_chunk(delta)``, with only ``delta`` encoded anew."""
+    def text_chunk(self, name: str, text: str) -> bytes:
+        """``_chunk({name: text})``, byte for byte, with only ``text`` encoded anew."""
         try:
-            return self.delta_start + json.dumps(delta, ensure_ascii=False).encode() + self.delta_end
-        except UnicodeEncodeError:
+            return b'%b{"%b": %b}%b' % (self.delta_start, name.encode(), orjson.dumps(text), self.delta_end)
+        except orjson.JSONEncodeError:
             # Text with a lone surrogate has no UTF-8 form. ``_chunk`` raises the error of the whole frame, whose
             # message names the position in the frame: the client and the record get that message.
-            return self._chunk(delta)
+            return self._chunk({name: text})
 
     def _chunk(self, delta: Mapping[str, Any] | str, **choice_fields: Any) -> bytes:
         finish_reason = choice_fields.pop("finish_reason", None)
@@ -417,10 +422,10 @@ class _OpenAIChunkWriter(_StreamWriter):
         return [self._chunk({"role": "assistant"})]
 
     def thinking(self, value: str) -> list[bytes]:
-        return [self.delta_chunk({"reasoning_content": value})]
+        return [self.text_chunk("reasoning_content", value)]
 
     def text(self, value: str) -> list[bytes]:
-        return [self.delta_chunk({"content": value})]
+        return [self.text_chunk("content", value)]
 
     def tool_call(self, index: int, call_id: str, name: str, arguments: str, *, announced: bool) -> list[bytes]:
         tool_delta: dict[str, Any] = {"index": index, "function": {"arguments": arguments}}

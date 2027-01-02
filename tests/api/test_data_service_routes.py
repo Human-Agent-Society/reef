@@ -655,9 +655,11 @@ def test_a_file_of_one_component_is_listed_and_downloaded_without_the_other_file
         assert (await client.get(f"{route}&path=skills", headers=AUTH)).status == 404
         fetched.clear()
         # No file of an artifact has such a path, so the backend is not asked for it.
-        for path in ("../weights/model-000.safetensors", "/rules.md", "./rules.md", "skills//a.md", ".", "a%00b"):
+        for path in ("../weights/model-000.safetensors", "/rules.md", "./rules.md", "skills//a.md", "."):
             refused = await client.get(f"{route}&path={path}", headers=AUTH)
             assert (refused.status, (await refused.json())["error"]["code"]) == (404, "artifact_not_found"), path
+        refused = await client.get(f"{route}&path=a%00b", headers=AUTH)
+        assert (refused.status, (await refused.json())["error"]["code"]) == (400, "invalid_request")
         assert fetched == []
 
     served(dispatcher, check)

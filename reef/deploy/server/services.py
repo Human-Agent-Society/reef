@@ -40,6 +40,7 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.closing import CloseErrors, close_after_failure
 from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
 from reef.core.http.cors import configure_browser_access
+from reef.core.http.drain import finish_requests_on_stop
 from reef.core.http.web import service_application
 from reef.data.app import create_data_app
 from reef.data.transport import configure_queue_transport, data_queue_settings
@@ -237,6 +238,7 @@ class InferenceApp(ServiceApp):
             await asyncio.to_thread(resources.close)
 
         app.cleanup_ctx.insert(0, inference_lifetime)
+        finish_requests_on_stop(app)
         return app
 
 
@@ -393,7 +395,9 @@ class TrainingApp(ServiceApp):
             # The job worker starts the component's jobs first (``TrainingComponent.start_jobs``).
             for worker in (*workers, *check_workers):
                 worker.start()
-            app = service_application(settings.tokens, authorizer=authorizer)
+            app = service_application(
+                settings.tokens, health_check=ServiceWorkers([*workers, *check_workers]).health, authorizer=authorizer
+            )
             configure_browser_access(
                 app, settings.console_origins, allowed_hosts=settings.allowed_hosts, bind_host=settings.host
             )

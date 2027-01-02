@@ -688,3 +688,25 @@ def test_disk_adapters_load_and_unload_by_wire_name_without_the_distributed_sche
             assert actor.unload_lora_adapter(name) == {"success": True}
             expected.append(("unload_lora_adapter", {"lora_name": name}))
         assert actor.requests == expected
+
+
+@pytest.mark.parametrize(
+    ("options", "fraction"),
+    [
+        ({}, None),
+        ({"enable_hierarchical_cache": False}, None),
+        ({"enable_hierarchical_cache": True}, 0.75 / 4),
+        ({"enable_hierarchical_cache": True, "hicache_size": 30}, None),
+        ({"enable_hierarchical_cache": True, "hicache_ratio": 3.0}, None),
+        ({"enable_hierarchical_cache": True, "hicache_host_memory_fraction": 0.5}, 0.5),
+    ],
+)
+def test_an_engine_gets_the_share_of_host_memory_of_its_gpus(monkeypatch, options, fraction):
+    """The group has two of the host's eight GPUs, so engines of other groups can start beside it."""
+    fields = ("enable_hierarchical_cache", "hicache_size", "hicache_ratio", "hicache_host_memory_fraction")
+    module = types.SimpleNamespace(ServerArgs=type("ServerArgs", (), {"__struct_fields__": fields}))
+    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", module)
+    monkeypatch.setattr(engine_module, "host_gpu_count", lambda at_least: max(at_least, 8))
+    config = SGLangSettings("model", 2, 2, 2, options=options)
+    sent = ReefSGLangEngine(config, 0)._server_options("10.0.0.1:5000", 30000, None, "::1")
+    assert sent.get("hicache_host_memory_fraction") == fraction

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -21,11 +22,13 @@ from reef.core.work.inference import (
     automatic_retry_count,
 )
 from reef.core.work.queue import WorkItem
+from reef.execution.standby import standby
 from reef.execution.workers import IntervalWorker, check_grace_seconds
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
+from reef.storage.scenario.store import ControlWriter
 
 logger = logging.getLogger(__name__)
 
@@ -59,17 +62,18 @@ def wait_for_control_lease(
     """Take the control lease for ``instance_id``, waiting while another instance holds a lease that has not
     expired; return the state. ``poll_seconds`` is the time between tries, a third of the lease by default."""
     interval = lease.lease_seconds / 3 if poll_seconds is None else poll_seconds
-    reported = False
-    while (state := lease.acquire(instance_id)) is None:
-        if not reported:
-            holder = lease.current()
-            logger.info(
-                "standby: control instance %s waits for the control lease held by %s",
-                instance_id,
-                None if holder is None else holder.instance_id,
-            )
-            reported = True
-        time.sleep(interval)
+    state = lease.acquire(instance_id)
+    if state is None:
+        holder = lease.current()
+        logger.info(
+            "standby: control instance %s waits for the control lease held by %s",
+            instance_id,
+            None if holder is None else holder.instance_id,
+        )
+        with standby(os.environ):
+            while state is None:
+                time.sleep(interval)
+                state = lease.acquire(instance_id)
     logger.info("control instance %s holds the control lease, number %d", instance_id, state.number)
     return state
 
@@ -85,7 +89,7 @@ class ControlInstance(ABC):
         """Another instance took the lease: stop the work that only the active instance does."""
 
 
-class ServedModelsPublisher(IntervalWorker):
+class ServedModelsPublisher(IntervalWorker, ControlWriter):
     """Queue each loaded scenario's selection while this instance holds the control lease.
 
     ``registry`` owns the scenarios; ``coordination`` stores requests and the lease.
@@ -135,6 +139,8 @@ class ServedModelsPublisher(IntervalWorker):
         self.instance = instance
         self.instance_id = instance_id
         self.lease: ControlLeaseState | None = None
+        #: Whether this instance ever took the lease. Its commits are checked from then on, also after a loss.
+        self.took_lease = False
         self.wait_for_control = wait_for_control
         self.stop_delay_seconds = stop_delay_seconds
         self.scenario_locks: dict[str, threading.Lock] = {}
@@ -172,6 +178,15 @@ class ServedModelsPublisher(IntervalWorker):
                     f"control instance {None if holder is None else holder.instance_id} holds the control lease"
                 )
         self.next_lease_extend_at = 0.0
+        self.took_lease = True
+
+    @property
+    def writer_id(self) -> str | None:
+        return self.instance_id if self.took_lease else None
+
+    def holds_lease(self) -> bool:
+        holder = self.coordination.control_lease.current()
+        return holder is not None and holder.instance_id == self.instance_id
 
     def start(self) -> None:
         """Take the lease synchronously and start renewal before the dispatcher loads any scenarios."""

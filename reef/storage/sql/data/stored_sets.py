@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.engine import Connection
 
+from reef.core.values import check_no_nul
 from reef.core.work.data import check_owner
 from reef.protocol.base import canonical_json
 from reef.storage.data.sets import (
@@ -100,6 +101,7 @@ class SQLStoredSets(StoredSets):
     ) -> tuple[StoredSet, bool]:
         check_owner(owner)
         check_set_key(kind, name, source_key)
+        check_no_nul((name, source_key), "a set's name or source_key")
         checked = check_set_attributes({} if attributes is None else attributes)
         with self.database.transaction() as connection:
             # The creates of an owner run one at a time, so two writers of one source make one set.

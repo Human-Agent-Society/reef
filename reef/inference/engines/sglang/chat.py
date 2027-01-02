@@ -36,6 +36,7 @@ from reef.inference.engines.sglang.sampling import (
     check_sampling_params,
     check_stop_token_ids,
     check_top_logprobs,
+    engine_request_id,
 )
 from reef.inference.native_stream import IncrementalChatHandler, NativeStreamDecoder
 from reef.inference.types import EngineAnswerError
@@ -149,9 +150,10 @@ class SGLangGenerateClient(NativeGenerateClient):
         top_logprobs = request.get("top_logprobs")
         if wants_logprobs and top_logprobs is not None:
             native_payload["top_logprobs_num"] = top_logprobs
-        for key in ("lora_path", "rid"):
-            if key in request:
-                native_payload[key] = request[key]
+        if "lora_path" in request:
+            native_payload["lora_path"] = request["lora_path"]
+        if request.get("rid") is not None:
+            native_payload["rid"] = engine_request_id(request["rid"])
         return native_payload
 
     def parse(self, response: Mapping[str, Any]) -> CapturedGeneration:

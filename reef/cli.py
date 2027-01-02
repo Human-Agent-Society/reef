@@ -10,14 +10,14 @@ config options; the configuration reference documents the layout.
 
 A deployment file holds no recipe. ``reef recipe run`` runs a recipe directory
 (``recipe.yml``) on a scenario of a running Reef, round by round. ``reef token
-create`` makes a token for a client of one scenario.
+create`` makes a token for a client of one scenario. ``reef migrate`` converts the stored calls of an earlier Reef.
 """
 
 from __future__ import annotations
 
 import sys
 
-_COMMANDS = {"serve", "recipe", "token"}
+_COMMANDS = {"serve", "recipe", "token", "migrate"}
 
 
 def _help_text():
@@ -27,6 +27,7 @@ usage: reef <command> [options]
   serve   Start inference, connect a provider, or run a configured stack (-c CONFIG)
   recipe  Run a recipe directory on a scenario of a running Reef (run, status, stop)
   token   Make a token for a client of one scenario
+  migrate Convert the stored calls of an earlier Reef, once, with every service stopped
 
   --version   Print the installed reef version
 
@@ -77,6 +78,10 @@ def main(argv=None):
             from reef.deploy.token_cli import main as token_main
 
             token_main(rest)
+        elif cmd == "migrate":
+            from reef.deploy.migrate_cli import main as migrate_main
+
+            migrate_main(rest)
         else:
             from reef.deploy.orchestrator import DeployStartupError
             from reef.deploy.orchestrator import main as serve_main
