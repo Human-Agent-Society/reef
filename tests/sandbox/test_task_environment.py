@@ -1340,7 +1340,6 @@ def test_commands_and_copies_reach_the_container_by_its_id_or_as_harbor_sends_th
 
     from reef.execution.sandbox.docker_trial import SWAP_EXIT_CODES, DockerTrialEnvironment
 
-    swapped = ["sh", "-c", SWAP_EXIT_CODES, "sh"]
     shared = tmp_path / "shared"
     shared.mkdir()
     (tmp_path / "Dockerfile").write_text("FROM scratch\n")
@@ -1397,7 +1396,7 @@ def test_commands_and_copies_reach_the_container_by_its_id_or_as_harbor_sends_th
     variables = ["-e", "SET=by the trial", "-e", "A=x y=$z"]
     assert output == "out\n" and "".join(lines) == "out\n"
     assert engine == [
-        ["exec", "-w", "/work", *variables, "-u", "1000", "c0ffee", *swapped, "bash", "-c", "make it"],
+        ["exec", "-w", "/work", *variables, "-u", "1000", "c0ffee", *SWAP_EXIT_CODES, "bash", "-c", "make it"],
         ["cp", str(tmp_path / "Dockerfile"), "c0ffee:/work/Dockerfile"],
         ["cp", f"{tmp_path}/.", "c0ffee:/work"],
         ["cp", f"{tmp_path}/assets/.", "c0ffee:/work"],
@@ -1450,8 +1449,51 @@ def test_a_command_that_stops_its_process_group_is_no_success(command: str, opti
 
     # A session of its own keeps the signal away from the test run.
     ended = subprocess.run(
-        ["sh", "-c", SWAP_EXIT_CODES, "sh", "bash", "-c", command],
+        [*SWAP_EXIT_CODES, "bash", "-c", command],
         env={**os.environ, "SHELLOPTS": options},
         start_new_session=True,
     )
     assert ended.returncode == 0, "the swapped code of a command that SIGTERM ended"
+
+
+def test_the_swap_of_exit_codes_keeps_the_environment_of_the_command(tmp_path: Path) -> None:
+    from reef.execution.sandbox.docker_trial import SWAP_EXIT_CODES
+
+    (tmp_path / "profile").write_text("echo read once\n")
+    env = {"PATH": os.environ["PATH"], "a.b": "1", "x-y": "2", "BASH_ENV": str(tmp_path / "profile")}
+    command = ["bash", "-c", "env; exit 7"]
+    direct = subprocess.run(command, env=env, capture_output=True, text=True)
+    swapped = subprocess.run([*SWAP_EXIT_CODES, *command], env=env, capture_output=True, text=True)
+    assert {"a.b=1", "x-y=2"} <= set(direct.stdout.split("\n"))
+    assert sorted(swapped.stdout.split("\n")) == sorted(direct.stdout.split("\n"))
+
+
+def test_a_windows_container_gets_its_files_as_harbor_sends_them(monkeypatch, tmp_path: Path) -> None:
+    from harbor.environments.docker.docker_windows import WindowsOps
+    from harbor.models.task.config import EnvironmentConfig, TaskOS
+    from harbor.models.trial.paths import TrialPaths
+
+    from reef.execution.sandbox.docker_trial import DockerTrialEnvironment
+
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    env = DockerTrialEnvironment(
+        environment_dir=tmp_path,
+        environment_name="test",
+        session_id="trial",
+        trial_paths=TrialPaths(tmp_path),
+        task_env_config=EnvironmentConfig(os=TaskOS.WINDOWS),
+    )
+    sent: list[str] = []
+
+    async def upload(self, source, target: str) -> None:
+        sent.append(target)
+
+    monkeypatch.setattr(WindowsOps, "upload_file", upload)
+    monkeypatch.setattr(WindowsOps, "upload_dir", upload)
+
+    async def copies() -> None:
+        await env.upload_file(tmp_path / "Dockerfile", "C:/work/Dockerfile")
+        await env.upload_dir(tmp_path, "C:/work")
+
+    asyncio.run(copies())
+    assert sent == ["C:/work/Dockerfile", "C:/work"]

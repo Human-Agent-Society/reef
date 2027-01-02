@@ -20,9 +20,17 @@ TERMINATED = 143
 #: at the stop of Reef's service. Only with the swap does that read as an ended command and not as a success. The
 #: shell's own error output is closed, so it reports no signal that ended the command. It outlives a SIGTERM that the
 #: command sends to its whole process group, such as ``kill 0``: its own end by that signal would read as a success.
+#: Harbor's commands need bash anyway, and sh drops variables such as ``a.b`` from the environment. In its POSIX mode
+#: bash leaves the file of ``BASH_ENV`` to the command's own shell.
 SWAP_EXIT_CODES = (
-    'exec 3>&2 2>/dev/null; trap : TERM; ("$@" 2>&3 3>&-) && code=0 || code=$?; '
-    f"case $code in 0) exit {TERMINATED};; {TERMINATED}) exit 0;; esac; exit $code"
+    "bash",
+    "--posix",
+    "-c",
+    (
+        'exec 3>&2 2>/dev/null; trap : TERM; ("$@" 2>&3 3>&-) && code=0 || code=$?; '
+        f"case $code in 0) exit {TERMINATED};; {TERMINATED}) exit 0;; esac; exit $code"
+    ),
+    "bash",
 )
 
 
@@ -93,9 +101,8 @@ class DockerTrialEnvironment(DockerEnvironment):
         # On a Windows host it also corrects the line ends of scripts.
         if sys.platform != "win32" and await self.main_container():
             is_shared = self._platform._bind_mount_containing(source_dir) is not None
-            # The "/." copies what is in the directory. An absolute path drops it, so it comes after.
-            contents = f"{self._platform._compose_host_path(source_dir)}/."
-            if not is_shared and await self.copied_in(contents, target_dir):
+            # The "/." copies what is in the directory.
+            if not is_shared and await self.copied_in(source_dir, target_dir, suffix="/."):
                 return
         await super().upload_dir(source_dir, target_dir)
 
@@ -153,7 +160,7 @@ class DockerTrialEnvironment(DockerEnvironment):
             arguments += ["-u", str(account)]
         shell = self._platform.exec_shell_args(command)
         result = await self.engine(
-            [*arguments, container, "sh", "-c", SWAP_EXIT_CODES, "sh", *shell],
+            [*arguments, container, *SWAP_EXIT_CODES, *shell],
             timeout_sec=timeout_sec,
             on_output=self._output_callback(),
         )
@@ -162,16 +169,18 @@ class DockerTrialEnvironment(DockerEnvironment):
 
     @override
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
-        if not await self.copied_in(self._platform._compose_host_path(source_path), target_path):
+        if not await self.copied_in(source_path, target_path):
             await super().upload_file(source_path, target_path)
 
-    async def copied_in(self, source: str, target: str) -> bool:
-        """Whether the engine copied ``source``, an absolute path of this host, to ``target`` in the container.
-        Harbor has another way for a container that refuses the copy."""
+    async def copied_in(self, source: Path | str, target: str, suffix: str = "") -> bool:
+        """Whether the engine copied ``source`` of this host to ``target`` in the container. Harbor has another way
+        for a container that refuses the copy, and for a Windows container."""
         container = await self.main_container()
         if not container:
             return False
-        copied = await self.engine(["cp", source, f"{container}:{target}"])
+        # An absolute path drops a "/." at its end, so the suffix comes after.
+        path = f"{self._platform._compose_host_path(source)}{suffix}"
+        copied = await self.engine(["cp", path, f"{container}:{target}"])
         return copied.return_code == 0
 
     async def main_container(self) -> str:
