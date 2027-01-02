@@ -30,7 +30,10 @@ from typing import IO, Literal
 from reef.core.errors import InternalError
 from reef.execution.lifecycle import Execution, validate_wait_timeout
 
+#: The wait between two checks of a child whose end gives no event (``ExitWatcher.descriptors``).
 POLL_INTERVAL_SECONDS = 0.05
+#: The longest wait for an event; epoll refuses a wait of weeks.
+MAX_WAIT_SECONDS = 3600.0
 STDIN_CHUNK_BYTES = 32_768
 READ_CHUNK_BYTES = 65_536
 EXIT_DRAIN_SECONDS = 0.05
@@ -173,6 +176,15 @@ class ChildPipes:
                 os.set_blocking(pipe.fileno(), False)
                 selector.register(pipe, selectors.EVENT_READ, name)
 
+    def watch(self, descriptors: tuple[int, ...]) -> None:
+        """End a wait of ``serve`` also when one of ``descriptors`` is readable, until ``unwatch``."""
+        for descriptor in descriptors:
+            self.opened_selector().register(descriptor, selectors.EVENT_READ, "watched")
+
+    def unwatch(self, descriptors: tuple[int, ...]) -> None:
+        for descriptor in descriptors:
+            self.opened_selector().unregister(descriptor)
+
     def serve(self, seconds: float) -> None:
         """Write input and read output for one wait of at most ``seconds``."""
         selector = self.opened_selector()
@@ -263,7 +275,10 @@ class ExitWatcher(ABC):
     """Non-blocking observer of one child's exit state owned by ProcessScope.run.
 
     check returns ``(exited, still_zombie)`` without blocking. Subclasses that
-    keep an OS handle release it in close; close is idempotent.
+    keep an OS handle release it in close; close is idempotent. descriptors are
+    readable when check can give another result or wake was called; with none,
+    the caller checks again every POLL_INTERVAL_SECONDS. wake ends the caller's
+    wait for them, from any thread, and check takes the wake back.
     """
 
     @abstractmethod
@@ -271,6 +286,12 @@ class ExitWatcher(ABC):
 
     @abstractmethod
     def close(self) -> None: ...
+
+    def descriptors(self) -> tuple[int, ...]:
+        return ()
+
+    def wake(self) -> None:
+        return None
 
 
 class PollExitWatcher(ExitWatcher):
@@ -293,8 +314,51 @@ class PollExitWatcher(ExitWatcher):
         return None
 
 
+class EventExitWatcher(ExitWatcher):
+    """ExitWatcher of Linux, whose descriptors give an event for the child's exit and for a wake.
+
+    process is the watched child, not reaped yet. pidfd is readable once it has
+    exited. woken is an eventfd. Both are closed when closed is True. The
+    scope's condition serializes the calls.
+    """
+
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+        """Raise OSError when the kernel or the limit of open files refuses a descriptor, and AttributeError when this
+        Python has none."""
+        self.process = process
+        self.closed = False
+        self.pidfd = os.pidfd_open(process.pid)
+        try:
+            self.woken = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+        except (AttributeError, OSError):
+            os.close(self.pidfd)
+            raise
+
+    def check(self) -> tuple[bool, bool]:
+        with contextlib.suppress(BlockingIOError):
+            os.eventfd_read(self.woken)
+        return child_exited(self.process)
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            os.close(self.pidfd)
+            os.close(self.woken)
+
+    def descriptors(self) -> tuple[int, ...]:
+        return self.pidfd, self.woken
+
+    def wake(self) -> None:
+        os.eventfd_write(self.woken, 1)
+
+
 def open_exit_watcher(process: subprocess.Popen[bytes]) -> ExitWatcher:
     """Observe child exit without reaping when supported."""
+    if sys.platform == "linux":
+        try:
+            return EventExitWatcher(process)
+        except (AttributeError, OSError):
+            return PollExitWatcher(process, use_waitid=True)
     if sys.platform == "darwin":
         try:
             kq = select.kqueue()
@@ -535,7 +599,12 @@ class RunningProcess:
         if self.kill_at is None:
             self.reason = reason
             self.kill_at = time.monotonic() + grace_seconds
-            self.signal(signal.SIGTERM if grace_seconds else signal.SIGKILL)
+            try:
+                self.signal(signal.SIGTERM if grace_seconds else signal.SIGKILL)
+            finally:
+                # The thread that waits for the exit has new times to keep, or an error to raise.
+                if self.exit_watcher is not None:
+                    self.exit_watcher.wake()
 
 
 SCOPE_TOPOLOGY_LOCK = RLock()
@@ -630,10 +699,14 @@ class ProcessScope(Execution):
     ) -> bool:
         """Serve the pipes of ``child`` until it exits, and signal it when its time or its grace ends. Return whether
         it is still a zombie, whose PID no other process can have."""
+        descriptors = exit_watcher.descriptors()
+        pipes.watch(descriptors)
+        longest = MAX_WAIT_SECONDS if descriptors else POLL_INTERVAL_SECONDS
         while True:
             with self.condition:
                 exited, still_zombie = exit_watcher.check()
                 if exited:
+                    pipes.unwatch(descriptors)
                     return still_zombie
                 if child.signal_error is not None:
                     raise child.signal_error
@@ -644,9 +717,9 @@ class ProcessScope(Execution):
                     child.signal(signal.SIGKILL)
                 next_deadline = child.kill_at if child.kill_at is not None else deadline
                 interval = (
-                    POLL_INTERVAL_SECONDS
-                    if next_deadline is None
-                    else max(0.001, min(POLL_INTERVAL_SECONDS, next_deadline - now))
+                    longest
+                    if next_deadline is None or child.kill_sent
+                    else max(0.001, min(longest, next_deadline - now))
                 )
             pipes.serve(interval)
 

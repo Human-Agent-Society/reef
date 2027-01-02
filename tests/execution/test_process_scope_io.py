@@ -554,3 +554,67 @@ def test_live_pipes_preserve_deferred_bytes_before_new_writes_under_a_shared_bud
             streams, (out, err), (b"x" * left + b"end", b"y" * right + b"tail"), strict=True
         ):
             assert b"".join(chunks) + (stream.read() or b"") == original
+
+
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="needs a pidfd")
+
+
+def counted_checks(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Record the result of each look at a child."""
+    checks: list[bool] = []
+    real = processes.child_exited
+
+    def counted(process: subprocess.Popen[bytes]) -> tuple[bool, bool]:
+        result = real(process)
+        checks.append(result[0])
+        return result
+
+    monkeypatch.setattr(processes, "child_exited", counted)
+    return checks
+
+
+@linux_only
+@pytest.mark.parametrize("open_pipes", [True, False])
+def test_a_running_child_costs_its_scope_no_checks(tmp_path: Path, monkeypatch, open_pipes: bool) -> None:
+    checks = counted_checks(monkeypatch)
+    source = "import os, time; " + ("" if open_pipes else "os.close(1); os.close(2); ") + "time.sleep(0.5)"
+    assert ProcessScope().run(request(tmp_path, source)).exit_code == 0
+    # One at the start, one for each pipe that closes, and one for the exit.
+    assert checks[-1] and len(checks) <= 4
+
+
+@linux_only
+@pytest.mark.parametrize("missing", ["pidfd_open", "eventfd"])
+def test_a_child_is_checked_at_intervals_when_the_host_gives_no_event(tmp_path: Path, monkeypatch, missing) -> None:
+    def refuse(*args: object) -> int:
+        raise OSError(errno.EMFILE, "too many open files")
+
+    checks = counted_checks(monkeypatch)
+    monkeypatch.setattr(os, missing, refuse)
+    opened = len(os.listdir("/proc/self/fd"))
+    assert ProcessScope().run(request(tmp_path, "import time; time.sleep(0.3); print('ok')")).stdout == "ok\n"
+    assert len(checks) > 4 and len(os.listdir("/proc/self/fd")) == opened
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.floats(0.0, 0.1), st.sampled_from([0.0, 0.05, 0.2]), st.booleans())
+@example(0.05, 0.2, True)
+def test_a_stop_from_another_thread_ends_a_child_that_ignores_it_when_its_grace_ends(delay, grace, started) -> None:
+    """The waiting thread sleeps until an event, so the stop has to wake it to keep the new deadline."""
+    scope = ProcessScope()
+    source = "trap '' TERM; echo ready; while :; do sleep 1; done"
+    env = {"PATH": "/usr/bin:/bin"}
+    command = ProcessRequest(argv=("/bin/sh", "-c", source), cwd=Path("/"), env=env, timeout_seconds=None)
+    results = []
+    runner = threading.Thread(target=lambda: results.append(scope.run(command)), daemon=True)
+    runner.start()
+    wait_until(lambda: bool(scope.pids()), message="the child did not start")
+    if started:
+        time.sleep(0.05)
+    time.sleep(delay)
+    asked = time.monotonic()
+    scope.request_stop(grace_seconds=grace)
+    runner.join(timeout=10)
+    assert results and results[0].reason == "stopped"
+    assert time.monotonic() - asked < grace + 2
