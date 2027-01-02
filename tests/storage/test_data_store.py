@@ -3010,6 +3010,23 @@ def test_a_verifier_call_links_apart_from_the_agent_calls_and_a_call_kept_before
         store.create("acme", [NewItem("coding/e1:0:0:1:0", content, verifier_item.metadata)])
 
 
+def test_verifier_metadata_selects_a_rollout_even_with_imported_file_names(store):
+    def file(index, repeat, *, scenario="coding", evaluation="e1"):
+        return evaluation_trajectory_item(
+            scenario, evaluation, EvaluationTrajectory(index, repeat, 1, 0, "trajectory.json", ATIF)
+        )
+
+    wanted = file(1, 2)
+    imported = NewItem("coding/imported", wanted.content, wanted.metadata)
+    store.create(
+        "acme", [file(11, 2), file(1, 20), file(1, 2, scenario="other"), file(1, 2, evaluation="e2"), wanted, imported]
+    )
+    store.create("other", [wanted])
+    rows = list(evaluation_trajectory_items(store, "acme", "coding", "e1", content=False, rollout=(1, 2)))
+    assert [(item.item_id, item.content) for item in rows] == [(wanted.item_id, None), (imported.item_id, None)]
+    assert not list(evaluation_trajectory_items(store, "acme", "coding", "e1", content=False, rollout=(1, 1)))
+
+
 def test_a_trajectory_that_a_verifier_wrote_is_no_scenarios_data(store):
     trajectory = EvaluationTrajectory(0, 0, 1, 0, "trajectory.json", ATIF)
     item = evaluation_trajectory_item("coding", "e1", trajectory)

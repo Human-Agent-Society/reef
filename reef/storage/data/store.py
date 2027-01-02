@@ -86,6 +86,20 @@ class EvaluationTaskPins(ABC):
         """Files needed by active evaluations and by evaluations still within their retry window."""
 
 
+class RolloutTrajectoryReads(ABC):
+    """Optional metadata projection for a verifier's files in item sequence order.
+
+    A reader still validates each location and rechecks it after fetching the content.
+    Other stores can page through the evaluation with the regular item filter.
+    """
+
+    @abstractmethod
+    def rollout_trajectory_metadata(
+        self, owner: str, scenario: str, evaluation_id: str, task_index: int, repeat: int, *, after: int
+    ) -> tuple[StoredItem, ...]:
+        """The first ``MAX_QUERY_LIMIT`` candidates after the sequence, without file contents."""
+
+
 class DataStore(ABC):
     """The data of a deployment: items of content and metadata, each in one owner.
 

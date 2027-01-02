@@ -57,7 +57,7 @@ from reef.storage.data.metadata import ListChange
 from reef.storage.data.queries import ItemFilter, check_sets
 from reef.storage.data.segments import DirectoryStore, LocalDirectoryStore, SegmentStore
 from reef.storage.data.sets import ListedSet
-from reef.storage.data.store import DataStore, listed_sets
+from reef.storage.data.store import DataStore, RolloutTrajectoryReads, listed_sets
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.collections import SQLTaskCollections
@@ -107,7 +107,7 @@ WAL_LIMIT_BYTES = 32 * 2**20
 WAL_WAIT_MS = 1000
 
 
-class SQLDataStore(DataStore, SQLDataDatabase):
+class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     """A data store in the tables of ``data_tables``, whose operations are objects that share its database.
 
     Values: the store is its own database (``SQLDataDatabase``): a subclass sets ``sqlite`` (``True`` for SQLite,
@@ -239,6 +239,13 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         before: int | None = None,
     ) -> tuple[StoredItem, ...]:
         return self.item_reads.query(owner, item_filter, after=after, limit=limit, content=content, before=before)
+
+    def rollout_trajectory_metadata(
+        self, owner: str, scenario: str, evaluation_id: str, task_index: int, repeat: int, *, after: int
+    ) -> tuple[StoredItem, ...]:
+        # Imported verifier files can have arbitrary names under the scenario prefix.
+        files = ItemFilter(kind="trajectory", group=("evaluation_id", evaluation_id), id_prefix=f"{scenario}/")
+        return self.item_reads.query(owner, files, after=after, content=False, rollout=(task_index, repeat))
 
     def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int:
         return self.item_reads.count(owner, item_filter, after=after)
