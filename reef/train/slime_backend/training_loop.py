@@ -342,6 +342,7 @@ class SlimeJobRunner(SlimeJobs):
         if needs_rendering(data):
             rendered = render_job_data(data, self.chat_template())
             data = rendered.data
+            rollout_metrics.update(rendered.sources.metrics())
             if rendered.left_out:
                 rollout_metrics["unrenderable_samples"] = len(rendered.left_out)
                 if not data.samples:

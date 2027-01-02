@@ -112,6 +112,7 @@ Answers an OpenAI Chat Completions request and stores its record.
 
    ``return_token_ids`` : boolean : false
        SGLang and vLLM: add ``prompt_token_ids`` and ``choices[0].token_ids``. A stream sends them in its last chunk.
+       The record keeps them, and training then uses these tokens instead of rendering the text of the call again.
 
 Sampling parameters pass through, with the scenario's ``serving_config``. A weight engine replaces ``lora_path`` with
 the served adapter.
