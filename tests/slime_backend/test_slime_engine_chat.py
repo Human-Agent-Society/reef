@@ -359,20 +359,17 @@ def reply_of(tokens: list[int], version: str, cached: int | None) -> EngineReply
     ),
 )
 def test_reuse_counts_the_repeated_tokens_that_the_engine_did_not_hold(block, calls) -> None:
-    """Against every sequence that an engine with unlimited memory would hold, whatever the order of the calls."""
+    """Against every sequence that an engine with unlimited memory would hold, whatever the order of the calls. An
+    answer of the earlier weights can come after one of the later weights."""
     reuse, histories, unique = PromptReuse(block=block), [[], [], []], iter(range(10**6))
-    computed: list[list[int]] = []
-    version = None
+    computed: dict[str, list[list[int]]] = {}
     waiting: list[tuple[list[int], EngineReply, Any]] = []
     reusable = recomputed = counted = 0
 
     def finish() -> None:
-        nonlocal version, computed
         for prompt, reply, sent in waiting:
             reuse.answered(prompt, reply, sent)
-            if reply.weight_versions[0] != version:
-                version, computed = reply.weight_versions[0], []
-            computed.append([*prompt, *reply.tokens][:-1])
+            computed.setdefault(reply.weight_versions[0], []).append([*prompt, *reply.tokens][:-1])
         waiting.clear()
 
     for index, change, added, sampled, kept, weights, overlaps in calls:
@@ -384,9 +381,9 @@ def test_reuse_counts_the_repeated_tokens_that_the_engine_did_not_hold(block, ca
         elif change == "fork":
             history = histories[(index + 1) % 3]
         prompt = [*history, *(next(unique) for _ in range(added))]
-        most = max((common_length(prompt[:-1], known) for known in computed), default=0)
-        cached = min(kept, most) if weights == version else 0
-        if weights == version:
+        most = max((common_length(prompt[:-1], known) for known in computed.get(weights, [])), default=0)
+        cached = min(kept, most)
+        if weights in computed:
             reusable += most
             recomputed += most - cached
             counted += 1

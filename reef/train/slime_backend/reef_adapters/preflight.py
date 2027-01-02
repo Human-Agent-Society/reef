@@ -168,14 +168,15 @@ def configure_rollout_runtime(args: SlimeArguments) -> None:
 
 
 def share_host_cache_memory(args: SlimeArguments, arguments: Sequence[str]) -> None:
-    """Divide a node's memory among its rollout engines when they keep KV there and the deployment gives no size.
+    """Divide a node's memory among the rollout engines that keep KV there, when the deployment gives no size.
+
+    Each group of ``sglang_config`` can turn that cache on for itself, and the share does nothing for engines without it.
 
     A size comes from ``arguments``, or from Slime's ``--custom-config-path`` file, which only the parsed value shows.
     """
     flags = (f"--sglang-{name.replace('_', '-')}" for name in HOST_CACHE_SIZES)
     if (
         args.rollout_num_gpus
-        and args.sglang_enable_hierarchical_cache
         and all(option_values(arguments, flag) is None for flag in flags)
         and all(getattr(args, f"sglang_{name}") == unset for name, unset in HOST_CACHE_SIZES.items())
     ):

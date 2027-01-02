@@ -628,7 +628,8 @@ def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
         preflight.share_host_cache_memory(args, arguments)
         return args.sglang_hicache_host_memory_fraction
 
-    assert fraction("--lr", "1") == (0.75 * share if enabled else 0.8)
+    # A group of an sglang_config can turn the cache on for itself, so the share does not depend on the main option.
+    assert fraction("--lr", "1") == 0.75 * share
     # A size that the deployment writes stays, also one from a --custom-config-path file, which has no argument here.
     assert fraction("--sglang-hicache-size", "30", sglang_hicache_size=30) == 0.8
     assert fraction("--sglang-hicache-host-memory-fraction=0.8") == 0.8

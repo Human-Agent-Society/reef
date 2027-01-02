@@ -84,8 +84,8 @@ class PromptReuse:
     Values: ``reusable_tokens`` counts the prompt tokens that the agent had already sent or received when it made the
     call, so that the engines could have kept them, and ``recomputed_tokens``, from 0 to ``reusable_tokens``, those
     whose KV the answering engine did not hold. Both count whole blocks of ``block`` tokens. The agent can keep several
-    conversations and make calls at the same time. A call counts only when its weights also sampled the calls before
-    it, because a weight update always clears the KV, and only when the engines gave their version and
+    conversations and make calls at the same time. A call counts only against the calls that the same weights answered
+    before it, because a weight update always clears the KV, and only when the engines gave their version and
     ``cached_tokens``.
     Purpose: each ``TrialEngineChat`` keeps one, and ``HarborRolloutSession`` adds it to the rollout's result.
     """
@@ -93,9 +93,9 @@ class PromptReuse:
     reusable_tokens: int = 0
     recomputed_tokens: int = 0
     block: int = 64
-    #: The weights that sampled the last answer, and a hash of every prefix of whole blocks that they computed.
-    version: str | None = None
-    computed: set[int] = field(default_factory=set)
+    #: A hash of every prefix of whole blocks that each version of the weights computed. Answers can come out of order
+    #: around an update, so a version stays when another one answers.
+    computed: dict[str, set[int]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def prefixes(self, tokens: list[int]) -> Iterator[int]:
@@ -105,23 +105,25 @@ class PromptReuse:
             prefix = hash((prefix, *tokens[end - self.block : end]))
             yield prefix
 
-    def sent(self, prompt: list[int]) -> tuple[str | None, int]:
-        """The ``version`` as a call is sent, and the tokens at the start of ``prompt`` that it had computed."""
+    def sent(self, prompt: list[int]) -> dict[str, int]:
+        """As a call is sent: the tokens at the start of ``prompt`` that each version of the weights had computed."""
+        prefixes = list(self.prefixes(prompt))
         with self.lock:
-            repeated = sum(1 for _ in takewhile(self.computed.__contains__, self.prefixes(prompt)))
-            return self.version, repeated * self.block
+            return {
+                version: sum(1 for _ in takewhile(computed.__contains__, prefixes)) * self.block
+                for version, computed in self.computed.items()
+            }
 
-    def answered(self, prompt: list[int], reply: EngineReply, sent: tuple[str | None, int]) -> None:
+    def answered(self, prompt: list[int], reply: EngineReply, sent: Mapping[str, int]) -> None:
         """Count a call whose ``sent`` value ``PromptReuse.sent`` gave."""
-        version = reply.weight_versions[0] if len(reply.weight_versions) == 1 else None
-        sent_version, repeated = sent
+        if len(reply.weight_versions) != 1:
+            return
+        version = reply.weight_versions[0]
         with self.lock:
-            if version is not None and version == sent_version and reply.cached_tokens is not None:
-                self.reusable_tokens += repeated
-                self.recomputed_tokens += max(repeated - reply.cached_tokens, 0)
-            if version != self.version:
-                self.version, self.computed = version, set()
-            self.computed.update(self.prefixes([*prompt, *reply.tokens]))
+            if version in sent and reply.cached_tokens is not None:
+                self.reusable_tokens += sent[version]
+                self.recomputed_tokens += max(sent[version] - reply.cached_tokens, 0)
+            self.computed.setdefault(version, set()).update(self.prefixes([*prompt, *reply.tokens]))
 
 
 class EngineCallError(ReefError):
