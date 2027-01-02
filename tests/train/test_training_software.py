@@ -10,6 +10,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from reef.train.service import software
 from reef.train.service.software import git_commit, source_digest, training_software
 
 NAMES = st.sampled_from(["a.py", "b.py", "sub/a.py", "sub/b.py"])
@@ -36,10 +37,18 @@ def test_two_sources_have_one_digest_exactly_when_their_files_are_the_same(left,
 
 
 def test_the_software_names_this_python_and_the_source_of_reef() -> None:
-    software = training_software()
-    assert "python" in software["versions"]
-    assert len(software["sources"]["reef"]) == 64
+    named = training_software()
+    assert "python" in named["versions"]
+    assert len(named["sources"]["reef"]) == 64
     assert source_digest([]) is None
+
+
+def test_a_service_without_slime_does_not_look_for_its_packages(monkeypatch) -> None:
+    looked_for = []
+    monkeypatch.setattr(software, "distributions", list)
+    monkeypatch.setattr(software, "package_locations", looked_for.append)
+    assert training_software.__wrapped__()["sources"] == {}
+    assert looked_for == []
 
 
 @pytest.mark.parametrize(

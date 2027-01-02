@@ -43,8 +43,8 @@ DISTRIBUTIONS = frozenset(
         "vllm",
     }
 )
-#: The packages whose version does not name their source.
-SOURCE_PACKAGES = ("megatron", "reef", "slime", "slime_plugins")
+#: The packages of the distributions whose version does not name their source.
+SOURCE_PACKAGES = {"megatron-core": ("megatron",), "reef-infra": ("reef",), "slime": ("slime", "slime_plugins")}
 
 
 def source_digest(locations: Iterable[str]) -> str | None:
@@ -98,7 +98,8 @@ def training_software() -> dict[str, JsonValue]:
         if commit is not None:
             commits[name] = commit
     sources: dict[str, JsonValue] = {}
-    for package in SOURCE_PACKAGES:
+    # A service without Slime does not look for the packages of Slime.
+    for package in (package for name, packages in SOURCE_PACKAGES.items() if name in versions for package in packages):
         digest = source_digest(package_locations(package))
         if digest is not None:
             sources[package] = digest
