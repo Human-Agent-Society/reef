@@ -1835,8 +1835,9 @@ def test_a_named_file_may_have_the_special_characters_of_a_git_pattern(
     tmp_path: Path, git_lfs_server: GitLFSServer
 ) -> None:
     """A path of ``materialize_component_files`` names that file, and not the files that it matches as a pattern."""
-    named = ("x[1].bin", "*z.bin", "c,d.bin", "back\\slash.bin", "q?.txt", "space ", "line\nbreak.txt", "return\r")
-    root = root_tree(tmp_path / "root", {name: f"bytes of {name}" for name in (*named, "x1.bin", "z.bin", "qq.txt")})
+    named = ("x[1].bin", "*z.bin", "c,d.bin", "back\\slash.bin", "q?.txt", "space ", "line\nbreak.bin", "return\r")
+    others = ("x1.bin", "z.bin", "qq.txt", "line-break.bin")
+    root = root_tree(tmp_path / "root", {name: f"bytes of {name}" for name in (*named, *others)})
     for kind, repository in (("local", tmp_path / "artifacts.git"), ("remote", git_lfs_server.url)):
         writer, reader = (
             GitLFSRepositoryBackend("s", repository, work_dir=base / "work", cache_dir=base / "cache")
@@ -1847,7 +1848,7 @@ def test_a_named_file_may_have_the_special_characters_of_a_git_pattern(
 
         assert read.local_path is not None and lfs_files(read.local_path) == sorted(named)
         assert all((read.local_path / name).read_bytes() == f"bytes of {name}".encode() for name in named)
-    assert len(git_lfs_server.downloaded) == 4
+    assert len(git_lfs_server.downloaded) == 5
 
 
 def test_a_named_file_of_a_local_component_is_not_downloaded_again(
@@ -1873,6 +1874,19 @@ def test_a_named_file_of_a_local_component_is_not_downloaded_again(
     again = warm.materialize_component_files(root, "weights", ("a.bin",))
     assert again.local_path == component.local_path
     assert len(git_lfs_server.downloaded) == 3
+
+
+def test_a_named_directory_is_no_file_and_downloads_nothing(tmp_path: Path, git_lfs_server: GitLFSServer) -> None:
+    writer, reader = (
+        GitLFSRepositoryBackend("s", git_lfs_server.url, work_dir=base / "work", cache_dir=base / "cache")
+        for base in (tmp_path / "writer", tmp_path / "reader")
+    )
+    root = writer.register(root_tree(tmp_path / "root", {"shards/a.bin": "a", "shards/b.bin": "b"}), metadata={})
+
+    read = reader.materialize_component_files(root, None, ("shards",))
+
+    assert read.local_path is not None and lfs_files(read.local_path) == []
+    assert git_lfs_server.downloaded == []
 
 
 def object_bytes(repository: Path) -> int:
