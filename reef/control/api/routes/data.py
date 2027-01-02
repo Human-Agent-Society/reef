@@ -77,7 +77,7 @@ from reef.core.errors import RequestStatusError
 from reef.core.http.auth import signed_download_url
 from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.public import HOLD_ROUTES
-from reef.core.http.web import add_public_route
+from reef.core.http.web import add_public_route, attachment_header
 from reef.core.work.data import INSTANCE_ID_PATTERN, MAX_QUERY_LIMIT
 from reef.protocol.samples import FILES_DIGEST_PATTERN
 
@@ -178,7 +178,7 @@ async def archive_response(request: web.Request, archive: Callable[[Path], ItemA
         response = web.StreamResponse(
             headers={
                 "Content-Type": made.media_type,
-                "Content-Disposition": f'attachment; filename="{file.name}"',
+                **attachment_header(made.name),
                 **digest_etag(made.digest),
             }
         )

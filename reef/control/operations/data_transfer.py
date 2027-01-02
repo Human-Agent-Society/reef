@@ -441,13 +441,14 @@ def write_export_archive(
 class ItemArchive:
     """The download of one item (``item_archive``).
 
-    Values: ``file`` is the path of a file, and ``media_type`` its content type. ``digest`` is the digest of the item
+    Values: ``file`` is the path of a file, ``name`` the name to save it under, and ``media_type`` its content type. ``digest`` is the digest of the item
     that the file was made from, so it names the files or the content in it, not the bytes of a tar.gz.
 
     Purpose: a route sends the file, with ``digest`` as its ``ETag``.
     """
 
     file: Path
+    name: str
     media_type: str
     digest: str
 
@@ -478,21 +479,21 @@ def item_archive(
     """Write the archive of the item ``item_id`` of ``owner`` into ``directory``, and return it.
 
     A task's archive is the tar.gz of its files under its name; another item's is its content as JSON. ``name`` is
-    None for the last part of the ID, or another name of the file and of the task's directory. ``reference`` and
+    None for the last part of the ID, or another name of the download and of the task's directory. ``reference`` and
     ``expected_digest`` are as in ``referenced_item``. One read of the item gives its digest and its files, so a
     replacement meanwhile does not mix two versions.
     """
     item = referenced_item(data, owner, item_id, reference=reference, expected_digest=expected_digest)
     if name is None:
         name = item_id.rsplit("/", 1)[-1]
+    # An ID can hold more bytes than a file name can.
+    file = directory / "archive"
     if item.kind == "task":
-        archive = directory / f"{name}.tar.gz"
-        with tarfile.open(archive, "w:gz", compresslevel=ARCHIVE_GZIP_LEVEL) as tar:
+        with tarfile.open(file, "w:gz", compresslevel=ARCHIVE_GZIP_LEVEL) as tar:
             tar.add(data.require_store().task_path(item), arcname=name)
-        return ItemArchive(archive, "application/gzip", item.digest)
-    document = directory / f"{name}.json"
-    document.write_text(json.dumps(dict(item.content or {}), ensure_ascii=False), encoding="utf-8")
-    return ItemArchive(document, "application/json", item.digest)
+        return ItemArchive(file, f"{name}.tar.gz", "application/gzip", item.digest)
+    file.write_text(json.dumps(dict(item.content or {}), ensure_ascii=False), encoding="utf-8")
+    return ItemArchive(file, f"{name}.json", "application/json", item.digest)
 
 
 def add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
