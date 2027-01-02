@@ -255,7 +255,6 @@ def dispose_component_serving(
 
 
 __all__ = [
-    "SlimeJobRunner",
     "SlimeWorkers",
     "dispose_component_serving",
     "serving_record",
