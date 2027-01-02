@@ -19,6 +19,11 @@ from reef.core.work.evaluation import (
 from reef.core.work.queue import WorkItem
 from reef.storage.coordination.work_queue import WorkQueue
 
+#: The seconds between two reads of the queue's changes when nothing changed.
+RESULT_POLL_SECONDS = 0.2
+#: The seconds after which a settle at the end of a rollout's capacity wait runs again when it failed.
+DUE_SETTLE_RETRY_SECONDS = 5.0
+
 
 class SettlementSchedule:
     """One timer lock guards due settlements and activation retries. Never run a callback under it."""

@@ -98,7 +98,7 @@ class EvaluationActivations:
 
     Purpose:
     ``EvaluationResults`` records activation commit numbers, durable pending markers, and activation requests;
-    ``EvaluationResults.read_results`` pops due retries and runs ``activate_due``; startup recovery calls
+    ``ResultReader.read_results`` pops due retries and runs ``activate_due``; startup recovery calls
     ``reconcile_pending_activations``. On construction, all dicts are empty and ``activation_count`` is ``0``.
 
     Locking:
@@ -116,7 +116,7 @@ class EvaluationActivations:
         self.due_settles_lock = lock
         #: The activations that found a training result waiting for its commit (``activate``): the request, the
         #: tries made, the time of the next try, the request order, and the artifact's commit number (or ``None``).
-        #: By scenario, component and evaluated artifact ID; ``EvaluationResults.read_results`` runs them.
+        #: By scenario, component and evaluated artifact ID; ``ResultReader.read_results`` runs them.
         self.due_activations: dict[tuple[str, str, str], ActivationRetry] = {}
         #: Evaluation IDs and finish times with durable pending-activation markers, keyed like ``due_activations``
         #: so ``activate`` keeps its existing signature. ``due_settles_lock`` guards this dict.

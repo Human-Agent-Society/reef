@@ -251,7 +251,7 @@ class ArtifactEvaluations:
             journal = current.store.states.open(PENDING_RERUNS)
             pending = RerunPlan.read(journal, evaluation_id)
             if pending is None:
-                return self.results.cancel_stored(scenario, current.store.evaluations, stored)
+                return self.results.cleanup.cancel_stored(scenario, current.store.evaluations, stored)
             # Supersede the rerun before cancelling any item. Recovery must finish cancellation,
             # even if control stops before the first queue write or halfway through cleanup.
             plan = replace(pending, cancelled=True)

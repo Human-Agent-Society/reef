@@ -1,7 +1,7 @@
 """How Reef ends the artifact evaluations of a scenario as their rollouts end.
 
 The evaluation service's workers run each ``evaluation_rollout`` item of the ``evaluations`` work queue.
-``EvaluationResults`` reads the queue's changes in a thread. It adds the next rollouts of an evaluation under
+``ResultReader`` follows queue changes. ``EvaluationResults`` adds the next rollouts of an evaluation under
 ``max_concurrent_rollouts``, stops an evaluation whose rollouts fail too often (``max_failed_fraction``), and, when
 every rollout is final, stores the evaluation's ``PolicyEvaluation`` and gives it to the scenario's activation rule.
 ``reef.control.evaluation_progress`` holds the pure rollout and progress helpers, and
@@ -14,23 +14,20 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Callable
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.evaluation_progress import (
-    CANCELLED_ERROR,
     STOPPED_ERROR,
-    evaluation_progress,
-    evaluation_stop_reason,
     planned_rollout,
-    rollout_ended,
     rollout_parked,
     rollout_work,
 )
 from reef.control.evaluation_work import EvaluationWork
+from reef.control.evaluations import polling
 from reef.control.evaluations.activations import EvaluationActivations, StorageEvaluationSource
+from reef.control.evaluations.cleanup import SERVER_FAILURE, EvaluationCleanup
 from reef.control.evaluations.polling import SettlementCursor, SettlementSchedule
 from reef.control.evaluations.recovery import reconcile_scenario
 from reef.control.evaluations.reruns import PENDING_RERUNS, AutomaticOwnership, RerunPlan
@@ -45,31 +42,120 @@ from reef.core.errors import InternalError, ScenarioDeletedError, ScenarioNotFou
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, harness_item
 from reef.core.work.evaluation import (
-    CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
     PREPARATION_PREFIX,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
-    preparation_id,
     rollout_item_id,
     rollout_of,
     template_item_id,
 )
 from reef.core.work.inference import SERVING_QUEUE
-from reef.core.work.queue import NewWork, WorkItem
+from reef.core.work.queue import NewWork
 from reef.evaluation.service.policy import SERVE_POLL_S, SERVE_WAIT_S
 from reef.protocol.base import ReefError
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 
 logger = logging.getLogger(__name__)
 
-#: The seconds between two reads of the queue's changes when nothing changed.
-RESULT_POLL_SECONDS = 0.2
-#: The seconds after which a settle at the end of a rollout's capacity wait runs again when it failed.
-DUE_SETTLE_RETRY_SECONDS = 5.0
-SERVER_FAILURE = "inference could not serve the evaluation: "
+
+class ResultReader:
+    """Own one polling thread and its stop event.
+
+    The queue, timer schedule and activation retries outlive each reader. Only the running
+    thread holds callbacks for startup reconciliation and transactional settlement.
+    """
+
+    def __init__(self, queue: WorkQueue, schedule: SettlementSchedule, activations: EvaluationActivations) -> None:
+        self.queue = queue
+        self.schedule = schedule
+        self.activations = activations
+        self.thread: threading.Thread | None = None
+        self.stopped = threading.Event()
+
+    def open(
+        self, reconcile: Callable[[tuple[str, ...] | None], tuple[str, ...]], settle: Callable[[str, str], bool]
+    ) -> None:
+        """Start the thread that ends evaluations; a second call does nothing."""
+        if self.thread is not None:
+            return
+        self.stopped.clear()
+        self.thread = threading.Thread(
+            target=self.read_results, args=(reconcile, settle), name="reef-evaluation-results", daemon=True
+        )
+        self.thread.start()
+
+    def close(self) -> None:
+        """Stop the thread. Queued rollouts stay in the queue; another instance of the service ends them."""
+        self.stopped.set()
+        if self.thread is not None:
+            # A marker read may still hold the scenario. Let it leave before the caller closes
+            # the store or a subsequent open clears the stop event for a new reader.
+            self.thread.join()
+            self.thread = None
+
+    def read_results(
+        self, reconcile: Callable[[tuple[str, ...] | None], tuple[str, ...]], settle: Callable[[str, str], bool]
+    ) -> None:
+        """Fail the evaluations whose rollouts the queue lost (``fail_stopped``), then settle each evaluation whose
+        rollouts changed, and each one whose due settle time came (``schedule``), until ``close``. A first read of
+        the changes reads every item, so a new thread settles each evaluation, and finds the due times again."""
+        reconcile_at: float | None = 0.0
+        retry_scenarios: tuple[str, ...] | None = None
+        cursor = SettlementCursor()
+        replay_preparations_at: float | None = 0.0
+        while not self.stopped.is_set():
+            if reconcile_at is not None and time.time() >= reconcile_at:
+                try:
+                    retry_scenarios = reconcile(retry_scenarios)
+                except (SQLAlchemyError, ReefError, OSError, RuntimeError):
+                    logger.exception("could not reconcile stopped evaluations")
+                    reconcile_at = time.time() + polling.DUE_SETTLE_RETRY_SECONDS
+                else:
+                    reconcile_at = time.time() + polling.DUE_SETTLE_RETRY_SECONDS if retry_scenarios else None
+            self.activations.reconcile_due(self.stopped)
+            if self.stopped.is_set():
+                return
+            if replay_preparations_at is not None and time.time() >= replay_preparations_at:
+                # Failure of this scan must not stall ordinary rollout settlement.
+                try:
+                    starts = self.queue.items(
+                        SERVING_QUEUE, id_prefix=PREPARATION_PREFIX, states=("failed", "finished"), payload=False
+                    )
+                except Exception:
+                    logger.exception("could not read evaluation server starts")
+                    replay_preparations_at = time.time() + polling.DUE_SETTLE_RETRY_SECONDS
+                else:
+                    for start in starts:
+                        self.schedule.settle_after(
+                            start.scenario, start.id.removeprefix(PREPARATION_PREFIX), self.queue.current_time()
+                        )
+                    replay_preparations_at = None
+            try:
+                changes = self.queue.read_changes(EVALUATIONS_QUEUE, cursor.sequence, payload=False)
+            except Exception:
+                # The store can fail for a moment; the thread reads again after its poll time.
+                logger.exception("could not read the evaluations queue")
+                self.stopped.wait(polling.RESULT_POLL_SECONDS)
+                continue
+            cursor.apply(changes, settle, self.schedule, self.queue, polling.DUE_SETTLE_RETRY_SECONDS)
+            activations = self.schedule.apply_due(
+                self.queue.current_time(), self.activations, settle, polling.DUE_SETTLE_RETRY_SECONDS
+            )
+            for activation_key, retry in activations.items():
+                if self.stopped.is_set():
+                    return
+                # A failed activation of a waiting request ends no evaluation: the reader goes on with the
+                # other evaluations, and logs the failure as ``settle_changed`` logs a failed settle.
+                try:
+                    self.activations.activate_due(activation_key, retry)
+                except Exception:
+                    logger.exception("could not activate artifact %s of %s", activation_key[2], activation_key[0])
+            if not changes:
+                self.stopped.wait(polling.RESULT_POLL_SECONDS)
 
 
 class EvaluationResults:
@@ -83,7 +169,7 @@ class EvaluationResults:
     may have removed completed work. Journaled automatic starts stay protected while active.
     For these and for younger starts, recovery appends the missing work.
 
-    The optional thread runs read_results until the stopped event is set. The due_settles map holds
+    The reader drives settlement. The schedule holds due
     times of the queue (``WorkQueue.current_time``) by scenario and evaluation ID. The schedule lock also guards
     the EvaluationActivations instance (activations), which uses access and the dispatcher's serving service.
 
@@ -97,88 +183,17 @@ class EvaluationResults:
     ) -> None:
         self.access = access
         self.reads = reads
-        self.work_retention_seconds = work_retention_seconds
-        self.thread: threading.Thread | None = None
-        self.stopped = threading.Event()
         self.schedule = SettlementSchedule()
-        self.due_settles = self.schedule.due
         self.activations = EvaluationActivations(self.access, serving, self.schedule.lock)
         self.automatic = AutomaticOwnership()
+        self.cleanup = EvaluationCleanup(reads, self.schedule, work_retention_seconds)
+        self.reader = ResultReader(reads.queue, self.schedule, self.activations)
 
     def open(self) -> None:
-        """Start the thread that ends evaluations; a second call does nothing."""
-        if self.thread is not None:
-            return
-        self.stopped.clear()
-        self.thread = threading.Thread(target=self.read_results, name="reef-evaluation-results", daemon=True)
-        self.thread.start()
+        self.reader.open(self.fail_stopped, self.settle_changed)
 
     def close(self) -> None:
-        """Stop the thread. Queued rollouts stay in the queue; another instance of the service ends them."""
-        self.stopped.set()
-        if self.thread is not None:
-            # A marker read may still hold the scenario. Let it leave before the caller closes
-            # the store or a subsequent open clears the stop event for a new reader.
-            self.thread.join()
-            self.thread = None
-
-    def read_results(self) -> None:
-        """Fail the evaluations whose rollouts the queue lost (``fail_stopped``), then settle each evaluation whose
-        rollouts changed, and each one whose due settle time came (``due_settles``), until ``close``. A first read of
-        the changes reads every item, so a new thread settles each evaluation, and finds the due times again."""
-        reconcile_at: float | None = 0.0
-        retry_scenarios: tuple[str, ...] | None = None
-        cursor = SettlementCursor()
-        replay_preparations_at: float | None = 0.0
-        while not self.stopped.is_set():
-            if reconcile_at is not None and time.time() >= reconcile_at:
-                try:
-                    retry_scenarios = self.fail_stopped(retry_scenarios)
-                except (SQLAlchemyError, ReefError, OSError, RuntimeError):
-                    logger.exception("could not reconcile stopped evaluations")
-                    reconcile_at = time.time() + DUE_SETTLE_RETRY_SECONDS
-                else:
-                    reconcile_at = time.time() + DUE_SETTLE_RETRY_SECONDS if retry_scenarios else None
-            self.activations.reconcile_due(self.stopped)
-            if self.stopped.is_set():
-                return
-            if replay_preparations_at is not None and time.time() >= replay_preparations_at:
-                # Failure of this scan must not stall ordinary rollout settlement.
-                try:
-                    starts = self.reads.queue.items(
-                        SERVING_QUEUE, id_prefix=PREPARATION_PREFIX, states=("failed", "finished"), payload=False
-                    )
-                except Exception:
-                    logger.exception("could not read evaluation server starts")
-                    replay_preparations_at = time.time() + DUE_SETTLE_RETRY_SECONDS
-                else:
-                    for start in starts:
-                        self.settle_after(
-                            start.scenario, start.id.removeprefix(PREPARATION_PREFIX), self.reads.queue.current_time()
-                        )
-                    replay_preparations_at = None
-            try:
-                changes = self.reads.queue.read_changes(EVALUATIONS_QUEUE, cursor.sequence, payload=False)
-            except Exception:
-                # The store can fail for a moment; the thread reads again after its poll time.
-                logger.exception("could not read the evaluations queue")
-                self.stopped.wait(RESULT_POLL_SECONDS)
-                continue
-            cursor.apply(changes, self.settle_changed, self.schedule, self.reads.queue, DUE_SETTLE_RETRY_SECONDS)
-            activations = self.schedule.apply_due(
-                self.reads.queue.current_time(), self.activations, self.settle_changed, DUE_SETTLE_RETRY_SECONDS
-            )
-            for activation_key, retry in activations.items():
-                if self.stopped.is_set():
-                    return
-                # A failed activation of a waiting request ends no evaluation: the reader goes on with the
-                # other evaluations, and logs the failure as ``settle_changed`` logs a failed settle.
-                try:
-                    self.activations.activate_due(activation_key, retry)
-                except Exception:
-                    logger.exception("could not activate artifact %s of %s", activation_key[2], activation_key[0])
-            if not changes:
-                self.stopped.wait(RESULT_POLL_SECONDS)
+        self.reader.close()
 
     def start_rerun(self, current: Scenario, stored: StoredEvaluation, plan: RerunPlan) -> StoredEvaluation:
         """Journal the plan before any mutation. A lost reply to the journal write needs a check too."""
@@ -187,14 +202,14 @@ class EvaluationResults:
             return self.finish_rerun(current, stored, plan)
         except Exception:
             self.settle_after(
-                current.name, stored.evaluation_id, self.reads.queue.current_time() + DUE_SETTLE_RETRY_SECONDS
+                current.name, stored.evaluation_id, self.reads.queue.current_time() + polling.DUE_SETTLE_RETRY_SECONDS
             )
             raise
 
     def finish_rerun(self, current: Scenario, stored: StoredEvaluation, plan: RerunPlan) -> StoredEvaluation:
         """Apply or supersede an accepted plan under the scenario lock, then retire its journal entry."""
         if plan.cancelled:
-            updated = self.cancel_stored(current.name, current.store.evaluations, stored)
+            updated = self.cleanup.cancel_stored(current.name, current.store.evaluations, stored)
         else:
             updated = plan.apply(current.store, self.reads.queue, stored)
             # A retry can finish here through settlement or a repeated request after a lost reply.
@@ -205,117 +220,9 @@ class EvaluationResults:
         plan.complete(current.store, stored.evaluation_id)
         return updated
 
-    def cancel_stored(self, scenario: str, store: EvaluationStore, stored: StoredEvaluation) -> StoredEvaluation:
-        """Finish an earlier cancellation or cancel work that is still active."""
-        evaluation_id = stored.evaluation_id
-        if stored.state in ("queued", "running"):
-            return self.cancel_active(scenario, store, evaluation_id)
-        if evaluation_stop_reason(stored) == "cancelled":
-            preparation = self.reads.preparation(evaluation_id)
-            if preparation is not None and not preparation.final:
-                self.reads.queue.cancel(SERVING_QUEUE, preparation.id, CANCELLED_ERROR)
-            self.cancel_rollouts(scenario, store, stored)
-        return stored
-
-    def cancel_active(self, scenario: str, store: EvaluationStore, evaluation_id: str) -> StoredEvaluation:
-        """Cancel an active evaluation under the scenario lock, before another rollout can start."""
-        self.reads.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
-        cancelled = store.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=time.time(), stop_reason="cancelled")
-        self.cancel_rollouts(scenario, store, cancelled)
-        return cancelled
-
-    def cancel_rollouts(self, scenario: str, store: EvaluationStore, cancelled: StoredEvaluation) -> None:
-        """Finish cancellation under the scenario lock, including retries after a partial queue failure."""
-        evaluation_id = cancelled.evaluation_id
-        items = self.reads.rollouts(evaluation_id, scenario, payload=False)
-        templates = self.reads.templates(evaluation_id, scenario, payload=False)
-        item_ids = [item.id for item in (*items, *templates.values())]
-        if item_ids:
-            self.reads.queue.cancel_items(EVALUATIONS_QUEUE, item_ids, CANCELLED_ERROR)
-        updated_items = self.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
-        if not self.complete_ended_items(cancelled, updated_items, time.time()):
-            return
-        # Preserve progress already saved for this end, even if retention pruned some or all items.
-        self.keep_progress(scenario, store, cancelled, items=updated_items, only_if_missing=True)
-
-    def complete_ended_items(self, ended: StoredEvaluation, items: Sequence[WorkItem], now: float) -> bool:
-        """Whether ``items`` can supply complete progress for ``ended`` without risking retention loss."""
-        if not all(rollout_ended(item) for item in items):
-            return False
-        if not items:
-            return (
-                ended.finished_at is not None
-                and evaluation_stop_reason(ended) == "cancelled"
-                and ended.finished_at > now - self.work_retention_seconds
-            )
-        if ended.result is not None:
-            scores = ended.result.scores
-            return len(items) == len(scores.tasks) * scores.count
-        if ended.finished_at is None:
-            return False
-        if ended.finished_at <= now - self.work_retention_seconds:
-            # Within retention the sweeper protects even a partial plan from an early stop.
-            # After that, missing items might have been deleted rather than never scheduled.
-            planned = len(ended.request.task_names) * ended.request.rollouts_per_task
-            return len(items) == planned
-        return True
-
-    def clear_wait_marks(self, scenario: str, evaluation_id: str, error: str) -> tuple[WorkItem, ...]:
-        """Take ``RETRY_WAIT_METADATA`` off each rollout of an evaluation whose items a cancel or a stop just ended
-        with ``error`` (``WorkQueue.cancel_items``), so that none of them waits. A rollout that a retry or a resume
-        chose keeps the error of its last attempt. A rollout parked for want of capacity (``CAPACITY_WAIT_ERROR``)
-        gets ``error`` in the same change (``WorkQueue.relabel_failed``), as if the cancel had ended it queued, so
-        that ``rollout_cancelled`` and the evaluation's error say what ended it. The rollouts are read after the
-        cancel: a worker parks only a rollout that it holds (``EvaluationRolloutWorker.defer``), and a cancelled one
-        is final, so this read finds every rollout that a worker parked before the cancel."""
-        items = self.reads.rollouts(evaluation_id, scenario, payload=False)
-        updated: list[WorkItem] = []
-        for item in items:
-            if item.metadata.get(RETRY_WAIT_METADATA) is not True:
-                updated.append(item)
-                continue
-            if item.error == CAPACITY_WAIT_ERROR:
-                changed = self.reads.queue.relabel_failed(
-                    EVALUATIONS_QUEUE, item.id, error, {RETRY_WAIT_METADATA: False}
-                )
-            else:
-                changed = self.reads.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
-            if changed is not None:
-                updated.append(replace(changed, payload={}))
-        return tuple(updated)
-
     def settle_after(self, scenario: str, evaluation_id: str, due_at: float) -> None:
-        """Let ``read_results`` settle the evaluation at ``due_at``, or earlier when it has an earlier due time."""
+        """Let ``ResultReader.read_results`` settle the evaluation at ``due_at``, or earlier when it has an earlier due time."""
         self.schedule.settle_after(scenario, evaluation_id, due_at)
-
-    def keep_progress(
-        self,
-        scenario: str,
-        store: EvaluationStore,
-        ended: StoredEvaluation,
-        *,
-        items: tuple[WorkItem, ...] | None = None,
-        only_if_missing: bool = False,
-    ) -> None:
-        """Keep in ``store`` the progress of ``ended``, an evaluation that just ended
-        (``EvaluationStore.keep_ended_progress``): the ``evaluation_progress`` that its rollouts give now, or None
-        without rollouts or a dedicated start. Later reads can use that progress even after the queue deletes the
-        items. With ``only_if_missing``, preserve any value already saved for that end. The caller holds the
-        scenario's lock and ended the rollouts before the call; it keeps nothing while a rollout has not ended."""
-        try:
-            current_items = (
-                self.reads.rollouts(ended.evaluation_id, scenario, payload=False) if items is None else items
-            )
-            if ended.finished_at is not None and all(rollout_ended(item) for item in current_items):
-                progress = self.reads.progress(ended, current_items, time.time())
-                store.keep_ended_progress(
-                    ended.evaluation_id, ended.finished_at, progress, only_if_missing=only_if_missing
-                )
-        except (ReefError, OSError, ValueError):
-            self.settle_after(
-                scenario, ended.evaluation_id, self.reads.queue.current_time() + DUE_SETTLE_RETRY_SECONDS
-            )
-            raise
 
     def settle_changed(self, scenario: str, evaluation_id: str) -> bool:
         """Settle the evaluation ``evaluation_id`` of ``scenario``, whose rollout items changed (``settle``), and log
@@ -351,9 +258,9 @@ class EvaluationResults:
             if stopped is not None:
                 item = stopped
         error = f"{SERVER_FAILURE}{item.error}"
-        self.clear_wait_marks(scenario, evaluation_id, error)
+        self.cleanup.clear_wait_marks(scenario, evaluation_id, error)
         failed = store.fail(evaluation_id, error=error, finished_at=time.time())
-        self.keep_progress(scenario, store, failed)
+        self.cleanup.keep_progress(scenario, store, failed)
         return True
 
     def settle_rollout_prefix(self, scenario: str, stored: StoredEvaluation) -> bool | None:
@@ -429,28 +336,7 @@ class EvaluationResults:
             if pending is not None:
                 stored = self.finish_rerun(current, stored, pending)
             if stored.finished_at is not None:
-                # Startup replays retained items. Repair an interrupted end without repeating activation
-                # or replacing a concurrent settlement, even when it saved a null progress value.
-                if evaluation_id in evaluations.ended_progress([evaluation_id]):
-                    return
-                items = self.reads.rollouts(evaluation_id, scenario, payload=False)
-                now = time.time()
-                if not items:
-                    start = self.reads.preparation(evaluation_id)
-                    if start is None or not start.final:
-                        return
-                    failed_start = start.state == "failed" and stored.error == f"{SERVER_FAILURE}{start.error}"
-                    # A cancellation can race with readiness. Only infer zero published rollouts
-                    # while the sweeper still protects every item of this end.
-                    cancelled = evaluation_stop_reason(stored) == "cancelled" and stored.finished_at > (
-                        now - self.work_retention_seconds
-                    )
-                    if not (failed_start or cancelled):
-                        return
-                elif not self.complete_ended_items(stored, items, now):
-                    return
-                progress = evaluation_progress(stored, items, now)
-                evaluations.keep_ended_progress(evaluation_id, stored.finished_at, progress, only_if_missing=True)
+                self.cleanup.repair_progress(scenario, evaluations, stored)
                 return
             if self.waiting_for_server(scenario, evaluations, evaluation_id):
                 return
@@ -483,7 +369,7 @@ class EvaluationResults:
                     logger.info("evaluation %s of %s stopped early: %s", evaluation_id, scenario, plan.error)
                 else:
                     logger.warning("evaluation %s of %s stopped: %s", evaluation_id, scenario, plan.error)
-                self.stop(
+                self.cleanup.stop(
                     scenario,
                     evaluations,
                     evaluation_id,
@@ -522,29 +408,6 @@ class EvaluationResults:
             marker = self.activations.finish_marker(scenario, request, evaluation_id)
         if marker is not None:
             self.activations.activate_finished(scenario, request, marker)
-
-    def stop(
-        self,
-        scenario: str,
-        store: EvaluationStore,
-        evaluation_id: str,
-        items: Sequence[WorkItem],
-        *,
-        item_error: str,
-        error: str,
-        stop_reason: str,
-    ) -> None:
-        """Stop the evaluation ``evaluation_id`` of ``scenario``: end each of its queue ``items`` that is not final
-        with ``item_error``, take the wait marks off its rollouts, fail it in ``store`` with ``error`` and
-        ``stop_reason``, and keep its progress.
-
-        The rollouts end first, so that a reader that sees the failed evaluation counts them. The caller holds the
-        scenario's lock, so no settle adds a rollout to the evaluation meanwhile.
-        """
-        self.reads.queue.cancel_items(EVALUATIONS_QUEUE, [item.id for item in items], item_error)
-        updated_items = self.clear_wait_marks(scenario, evaluation_id, item_error)
-        stopped = store.fail(evaluation_id, error=error, finished_at=time.time(), stop_reason=stop_reason)
-        self.keep_progress(scenario, store, stopped, items=updated_items)
 
     def end(
         self,
@@ -622,7 +485,7 @@ class EvaluationResults:
                         current.name, request, evaluation_id, finished.finished_at
                     )
                 try:
-                    self.keep_progress(current.name, evaluations, finished)
+                    self.cleanup.keep_progress(current.name, evaluations, finished)
                 except (ReefError, ValueError) as exc:
                     logger.warning("could not keep progress of evaluation %s: %s", evaluation_id, exc)
             else:
@@ -632,7 +495,7 @@ class EvaluationResults:
                     finished_at=time.time(),
                     stop_reason=result.reason,
                 )
-                self.keep_progress(current.name, evaluations, failed)
+                self.cleanup.keep_progress(current.name, evaluations, failed)
         except (InternalError, SQLAlchemyError, OSError, RuntimeError):
             # The end and its marker can already be committed despite a lost reply. A later
             # rollout settle sees a finished evaluation, so only marker recovery can activate it.
@@ -662,7 +525,7 @@ class EvaluationResults:
         names = self.access.registry.directory.names() if scenarios is None else scenarios
         failed: list[str] = []
         for scenario in names:
-            if self.stopped.is_set():
+            if self.reader.stopped.is_set():
                 return ()
             try:
                 reconcile_scenario(
@@ -680,12 +543,12 @@ class EvaluationResults:
                 failed.append(scenario)
                 logger.exception("could not fail the stopped evaluations of %s", scenario)
         if scenarios is None:
-            self.activations.reconcile_pending_activations(source=startup_source, stopped=self.stopped)
+            self.activations.reconcile_pending_activations(source=startup_source, stopped=self.reader.stopped)
         return tuple(failed)
 
     def start_work_expired(self, stored: StoredEvaluation) -> bool:
         """Return whether the queue could already have removed the initial work for this start."""
-        return time.time() - stored.created_at >= self.work_retention_seconds
+        return time.time() - stored.created_at >= self.cleanup.work_retention_seconds
 
     def publish_start(
         self, evaluations: KeyedEvaluationStore, stored: StoredEvaluation, first_work_json: str

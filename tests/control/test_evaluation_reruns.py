@@ -270,7 +270,7 @@ def test_startup_finds_a_plan_even_before_reopen_and_without_a_queue_change(dura
     with durable_dispatcher() as dispatcher:
         control = assemble_evaluations(dispatcher)
         control.results.fail_stopped()
-        assert ("s", "e") in control.results.due_settles
+        assert ("s", "e") in control.results.schedule.due
         assert "recovering 1 pending evaluation reruns" in caplog.text
         control.results.settle("s", "e")
         assert [row.state for row in rows(control.queue)] == ["finished", "queued", "failed"]
@@ -317,7 +317,7 @@ def test_startup_retries_a_failed_rerun_scan_with_no_queue_rows(read, outages):
                 return read(journal, **kwargs)
 
             monkeypatch.setattr(SQLStateStore, read.__name__, interrupted)
-            monkeypatch.setattr("reef.control.evaluations.results.DUE_SETTLE_RETRY_SECONDS", 0.02)
+            monkeypatch.setattr("reef.control.evaluations.polling.DUE_SETTLE_RETRY_SECONDS", 0.02)
             control.open()
             try:
                 wait_until(lambda: len(rows(control.queue)) == 1)

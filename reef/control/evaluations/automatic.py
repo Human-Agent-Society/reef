@@ -330,7 +330,7 @@ class AutomaticEvaluations:
             if stored is None or stored.state != "failed" or evaluation_stop_reason(stored) != "cancelled":
                 return
             self.admission.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
-            self.admission.results.cancel_rollouts(scenario, current.store.evaluations, stored)
+            self.admission.results.cleanup.cancel_rollouts(scenario, current.store.evaluations, stored)
 
     def retry_pending_cancel_cleanup(self, scenario: str, component: str) -> tuple[set[str], set[str]]:
         """Retry unfinished cancellation cleanup and resolve pending state inspections."""
@@ -457,7 +457,7 @@ class AutomaticEvaluations:
                         continue
                     if candidate.state != "queued" and not still_tracked and evaluation_id not in recovered:
                         continue
-                    self.admission.results.cancel_active(scenario, current.store.evaluations, evaluation_id)
+                    self.admission.results.cleanup.cancel_active(scenario, current.store.evaluations, evaluation_id)
             except Exception:
                 failed_cancel.add(evaluation_id)
                 logger.exception(

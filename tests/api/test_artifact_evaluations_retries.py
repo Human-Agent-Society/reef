@@ -223,8 +223,8 @@ def test_a_repeated_cancel_after_retention_expires_finishes_cleanup_without_savi
 
             # Second cancel arrives after retention expired: cleanup finishes, no incomplete snapshot is saved.
             monkeypatch.setattr(
-                "reef.control.evaluations.results.time",
-                SimpleNamespace(time=lambda: finished_at + evaluations.results.work_retention_seconds + 1.0),
+                "reef.control.evaluations.cleanup.time",
+                SimpleNamespace(time=lambda: finished_at + evaluations.results.cleanup.work_retention_seconds + 1.0),
             )
             second = await client.post(f"{route}/cancel", headers=AUTH)
             assert second.status == 200, await second.text()
