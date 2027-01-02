@@ -58,3 +58,25 @@ class TemplateTokenizer:
             self.SPECIAL_TOKENS[token - self.SPECIAL_BASE] if token >= self.SPECIAL_BASE else chr(token)
             for token in token_ids
         )
+
+
+class SizedTokenizer(FakeTokenizer):
+    """A ``FakeTokenizer`` with a vocabulary of 100 tokens."""
+
+    def __len__(self) -> int:
+        return 100
+
+
+class NoTemplateTokenizer(FakeTokenizer):
+    """A tokenizer without a chat template of its own, which looks for one as ``transformers`` does."""
+
+    def get_chat_template(self, chat_template=None, tools=None):
+        if chat_template is None:
+            raise ValueError("tokenizer.chat_template is not set")
+        return chat_template
+
+    def apply_chat_template(self, messages, *, chat_template=None, tools=None, **kwargs):
+        self.get_chat_template(chat_template, tools)
+        if "documents" in kwargs:
+            raise ValueError("a document needs a text")
+        return super().apply_chat_template(messages, **kwargs)
