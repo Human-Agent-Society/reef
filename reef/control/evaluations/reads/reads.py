@@ -34,7 +34,13 @@ from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
 from reef.storage.data.store import DataStore
-from reef.storage.scenario.evaluations import EvaluationSource, KeyedEvaluationStore, StoredEvaluation
+from reef.storage.scenario.evaluations import (
+    AcceptedStart,
+    EvaluationSource,
+    KeyedEvaluationStore,
+    StoredEvaluation,
+    check_evaluation_start_id,
+)
 from reef.storage.scenario.record_items import evaluation_call_items
 
 #: The most ended evaluations whose progress one ``EndedProgress`` keeps.
@@ -127,7 +133,7 @@ class EvaluationReads(EvaluationCallReads):
     guards ``ended_summaries``.
 
     Purpose: service assembly shares one reader across evaluation queries and result processing. The read routes
-    call ``get``, ``newest``, ``newest_for_list``, ``status_json``, ``summaries_json``, ``rollout_page_json``,
+    call ``get``, ``find_start``, ``newest``, ``newest_for_list``, ``status_json``, ``summaries_json``, ``rollout_page_json``,
     ``rollouts_json``, ``calls_json``, ``call_json``, ``trajectories_json``, ``exported_rollouts`` and
     ``rollout_trajectories``. No method changes an evaluation or a rollout. ``status_json`` caches saved progress.
     ``rollout_views`` caches the call totals of an ended rollout.
@@ -139,6 +145,18 @@ class EvaluationReads(EvaluationCallReads):
         self.rollout_orders = RolloutOrders()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
+
+    def find_start(self, scenario: str, start_id: str) -> AcceptedStart | None:
+        """Find the evaluation that ``start_id`` started in ``scenario``, or return None for an unused start ID.
+
+        Raise ``ValueError`` for an ID that no start can have, and ``NotImplementedError`` for a store without keyed
+        starts.
+        """
+        check_evaluation_start_id(start_id)
+        with self.source.evaluation_store(scenario) as store:
+            if not isinstance(store, KeyedEvaluationStore):
+                raise NotImplementedError("the scenario store does not support evaluation start IDs")
+            return store.find_start(start_id)
 
     def rollout_page_json(
         self,

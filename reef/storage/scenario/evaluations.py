@@ -83,6 +83,21 @@ class EvaluationStart:
             raise ValueError("the saved admission data must be a non-empty string")
 
 
+@dataclass(frozen=True)
+class AcceptedStart:
+    """The evaluation that a start ID names, and whether the work queue still lacks its first work item.
+
+    ``pending`` stays true for an evaluation that a client cancelled before that write, until a resume makes the write.
+    """
+
+    start_id: str
+    evaluation_id: str
+    pending: bool
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {"start_id": self.start_id, "evaluation_id": self.evaluation_id, "pending": self.pending}
+
+
 def check_evaluation_start_id(start_id: object) -> str:
     """Return a valid evaluation start ID or raise ValueError."""
     if (
@@ -439,6 +454,10 @@ class KeyedEvaluationStore(EvaluationStore):
         """
 
     @abstractmethod
+    def find_start(self, start_id: str) -> AcceptedStart | None:
+        """Find what ``start_id`` started, or return None for an unused start ID. Compare no fingerprint."""
+
+    @abstractmethod
     def start_ids(self, evaluation_ids: Sequence[str]) -> dict[str, str]:
         """Return the start ID of each of ``evaluation_ids`` that a start with an ID made, by evaluation ID."""
 
@@ -475,6 +494,7 @@ class EvaluationSource(ABC):
 __all__ = [
     "EVALUATION_STATES",
     "EVALUATION_STOP_REASONS",
+    "AcceptedStart",
     "EvaluationSource",
     "EvaluationState",
     "EvaluationStateConflictError",
