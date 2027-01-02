@@ -38,6 +38,7 @@ from reef.storage.data.queries import ItemFilter, check_groups, check_sets
 from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ListedSet, ScenarioHolds, StoredSet, StoredSets, held_sets
 from reef.storage.data.task_collections import TaskCollectionStore
+from reef.storage.data.task_holds import TaskHolds
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.data.trajectory_writes import TrajectoryWrites
 
@@ -150,6 +151,7 @@ class DataStore(ABC):
     * ``stored_sets`` keeps the stored sets of items (``StoredSets``, RFC #2047).
     * ``trajectory_writes`` changes trajectories and their sets in one transaction (``TrajectoryWrites``, RFC #1519), and
       replaces content under a condition (RFC #3386). It is None in a store without that capability. SQLite and PostgreSQL have it.
+    * ``task_holds`` holds tasks in one split (``TaskHolds``). It is None in a store without that capability.
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
     * ``update_lists(owner, item_ids, changes)`` applies each ``ListChange`` of ``changes`` to the list under its key
@@ -631,6 +633,8 @@ class DataStore(ABC):
     stored_sets: StoredSets
     #: The writes that change trajectories and their sets in one transaction, or None when the store has none.
     trajectory_writes: TrajectoryWrites | None = None
+    #: The holds of tasks in one split, or None when the store has none.
+    task_holds: TaskHolds | None = None
     #: The retention of record items.
     record_retention: RecordRetentionStore
     #: The call totals of evaluation rollouts.

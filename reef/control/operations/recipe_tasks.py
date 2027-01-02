@@ -38,6 +38,8 @@ from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.local_tasks import files_digest
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import RECIPE_ROUND_SOURCE_KEY_PREFIX, SetNotFoundError, StoredSet, check_set_attributes
+from reef.storage.data.store import DataStore
+from reef.storage.data.task_holds import TaskHolds, check_one_split
 from reef.storage.data.tasks import SPLIT_NAMES
 
 #: The most bytes of the tar.gz of one ``register_tasks`` request, before its base64: the request body is in memory.
@@ -173,14 +175,15 @@ def register_tasks(
     #. Its plan (``TaskSetPlan``), once the whole request is checked. A refused request writes nothing.
     #. The scenario's hold of the benchmark, when the request has a split. It comes before the tasks, so no task of
        the benchmark is ever without its split.
-    #. The new items, or the membership of the existing ones, in one transaction.
+    #. The new items, or the membership of the existing ones, in one transaction. Existing tasks and the hold are
+       one write, which checks their splits again (``TaskHolds.hold_tasks``).
     #. The stored set, last.
 
     So a call with a key whose plan has another fingerprint is refused before it writes anything
     (``ActionConflictError``), a call whose set exists answers the plan's result, and any other call finishes what a
-    stopped one left. The scenario's lock is held for the round, the plan and the hold. For tasks that exist, it is held
-    until they are in the benchmark: two requests at one time cannot put a task in both splits. No file is read or
-    written under it.
+    stopped one left. The scenario's lock is held for the round, the plan and the hold, and no file is read or written
+    under it. Another control instance does not see that lock. When it gives a task the other split at the same time,
+    the store refuses one of the two requests, and the refused one keeps its key.
     """
     permitted_run(dispatcher, credential, "register_tasks")
     request = TaskRequest.of(body)
@@ -228,6 +231,8 @@ def write_task_set(
         return plan.result()
     if request.split is not None:
         checked_hold(data, owner, scenario, BENCHMARK, request.split)
+        if directories is None:
+            required_task_holds(store)
     attributes: dict[str, JsonValue] = {
         "title": request.title,
         "source": {
@@ -249,7 +254,7 @@ def write_task_set(
         if directories is None:
             reachable_tasks(data, credential, owner, tuple(identities))
             if request.split is not None:
-                check_one_split(data, owner, scenario, tuple(identities), request.split)
+                check_one_split(store.uses.splits(owner, scenario, tuple(identities)), scenario, request.split)
         if plan is None:
             item_ids = {name: name if directories is None else directories[name].name for name in identities}
             # The name follows from the request: two control instances that handle it at one time, the older one
@@ -257,10 +262,15 @@ def write_task_set(
             name = hashlib.sha256(canonical_json([source_key, fingerprint]).encode()).hexdigest()[:32]
             plan = TaskSetPlan(fingerprint, name, item_ids)
             rounds.write_task_set_plan(key, plan)
-        if request.split is not None:
-            store.holds.hold(owner, scenario, BENCHMARK, plan.set_name, request.split)
         if directories is None:
-            store.join_set(owner, BENCHMARK, plan.set_name, list(plan.tasks.values()))
+            # Another control instance can give a task its other split after the check above, so the store checks again.
+            tasks = list(plan.tasks.values())
+            if request.split is None:
+                store.join_set(owner, BENCHMARK, plan.set_name, tasks)
+            else:
+                required_task_holds(store).hold_tasks(owner, scenario, plan.set_name, request.split, tasks)
+        elif request.split is not None:
+            store.holds.hold(owner, scenario, BENCHMARK, plan.set_name, request.split)
     if directories is not None:
         made = {"scenario": scenario, "run_id": run_id, "key": key}
         store.create(
@@ -280,16 +290,11 @@ def write_task_set(
     return plan.result()
 
 
-def check_one_split(data: DataAccess, owner: str, scenario: str, item_ids: Sequence[str], split: str) -> None:
-    """Raise ``ValueError`` when ``scenario`` uses one of the tasks ``item_ids`` in another split than ``split``."""
-    used = data.require_store().uses.splits(owner, scenario, item_ids)
-    for item_id in item_ids:
-        others = used.get(item_id, frozenset()) - {split}
-        if others:
-            raise ValueError(
-                f"the scenario uses the task {item_id!r} in the split {min(others)}: "
-                f"register_tasks does not also put it in {split}"
-            )
+def required_task_holds(store: DataStore) -> TaskHolds:
+    """The ``task_holds`` of ``store``; ``ValueError`` when it has none."""
+    if store.task_holds is None:
+        raise ValueError("this deployment's data store cannot put stored tasks in one split")
+    return store.task_holds
 
 
 def made_by_run(source: object, credential: RoundCredential) -> bool:
