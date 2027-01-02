@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from reef.core.cancellation import await_shared, run_to_end
+from reef.core.errors import ReefError
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
 from reef.core.tasks.harbor import primary_reward
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
@@ -234,7 +235,7 @@ SLOT_LOOK_S = 1.0
 DRIVER_REPLACED_ERROR = "a newer driver of the job replaced this rollout's driver"
 
 
-class SessionClosedError(RuntimeError):
+class SessionClosedError(ReefError):
     """The session closed before the work had a slot, so the work never started."""
 
 
