@@ -29,7 +29,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.harness.capture import CaptureProxy, SharedCaptureProxy
-from reef.harness.runners.native import serve, serve_cli, serve_socket, serve_types
+from reef.harness.runners.native import serve, serve_socket, serve_types
 from reef.harness.runners.native.__main__ import main
 from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, EventWriter, HeadWatch
 from reef.harness.runners.native.host import NativeHost
@@ -1372,7 +1372,7 @@ def test_the_mount_command_fails_when_a_restart_would_not_bring_the_artifact_bac
     from reef.harness.runners.native.__main__ import main
 
     reply = {"type": "control/result", "data": {"mounted": True, "artifact_id": "r2", "error": error}}
-    monkeypatch.setattr(serve_cli, "request", lambda *args, **kwargs: reply)
+    monkeypatch.setattr(serve, "request", lambda *args, **kwargs: reply)
     (tmp_path / "native").mkdir()
     (tmp_path / "native" / "models.json").write_text("{}")
     assert main(["mount", "r2", "--tree", str(tmp_path)]) == exit_code
@@ -1566,7 +1566,7 @@ def test_serve_session_and_outputs_replace_lone_surrogates(
     (tmp_path / "native").mkdir()
     (tmp_path / "native" / "models.json").write_text("{}")
     monkeypatch.setattr(
-        serve_cli,
+        serve,
         "request",
         lambda *args, **kwargs: {"type": "turn/result", "data": {"exit": 0, "text": "hi\udce9"}},
     )

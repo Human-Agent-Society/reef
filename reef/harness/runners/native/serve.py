@@ -18,6 +18,7 @@ the run form: one process, one turn.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import secrets
 import signal
@@ -41,7 +42,7 @@ from reef.harness.runners.native.artifact_client import (
     ArtifactUpdateListener,
     HeadWatch,
 )
-from reef.harness.runners.native.conversations import Conversation
+from reef.harness.runners.native.conversations import Conversation, TurnHost
 from reef.harness.runners.native.enforce import select_enforcer
 from reef.harness.runners.native.graph import GraphError, Run, run_graph
 from reef.harness.runners.native.graph_loop import run_loop_module
@@ -51,7 +52,13 @@ from reef.harness.runners.native.mounts import HostMounts, MountQueue
 from reef.harness.runners.native.selftools import HostTool, ServeState, self_tools
 from reef.harness.runners.native.serve_cli import client_command
 from reef.harness.runners.native.serve_snapshot import boot_snapshot, install_snapshot
-from reef.harness.runners.native.serve_socket import CommandSocket, error_response, refuse_second_process, request
+from reef.harness.runners.native.serve_socket import (
+    CommandResponder,
+    CommandSocket,
+    command_reply,
+    error_response,
+    refuse_second_process,
+)
 from reef.harness.runners.native.serve_types import (
     _SESSION_NAME,
     DEFAULT_POLL_INTERVAL_S,
@@ -75,7 +82,7 @@ from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.harness.tree.validate import validate_patch
 
 
-class Server(ServeState, ArtifactUpdateListener):
+class Server(ServeState, ArtifactUpdateListener, TurnHost, CommandResponder):
     """The resident process: the mounted host, the sessions, the proxy, the snapshot watch and the socket.
 
     The state lock guards the mount queue, active artifact and conversation order. The turn lock
@@ -224,7 +231,7 @@ class Server(ServeState, ArtifactUpdateListener):
             raise ServeError(f"artifact {artifact_id} does not mount: {failure['error']}")
         try:
             self._watch.start()
-            listener = CommandSocket(self.socket_path, self.respond)
+            listener = CommandSocket(self.socket_path, self)
             listener.start()
             self._socket_server = listener
         except BaseException:
@@ -699,11 +706,10 @@ class Server(ServeState, ArtifactUpdateListener):
                         workdir,
                         session,
                         native=self.native,
-                        host=self.host,
                         binding=self.binding,
                         artifact_id=self._artifact_id,
                         enforcer=self._enforcer,
-                        between_steps=self.between_steps,
+                        server=self,
                     )
                     # Read at each turn start: a mount between turns lands on the next one, and a mount inside the turn
                     # (landed by before_step) changes the host under a loop that keeps this module object until the end.
@@ -757,10 +763,15 @@ class Server(ServeState, ArtifactUpdateListener):
         return result
 
 
+def request(path: Path, payload: Mapping[str, Any], sink: EventSink | None = None) -> dict[str, Any]:
+    """Send a command, stream its events to ``sink`` and decode the final reply."""
+    return json.loads(command_reply(path, payload, sink))
+
+
 def run_command(args: Namespace) -> int:
     """Start the resident server or send a command to the running instance."""
     if args.command != "serve":
-        return client_command(args)
+        return client_command(args, request)
     try:
         server = Server(
             args.tree,

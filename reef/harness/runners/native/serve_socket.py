@@ -6,6 +6,7 @@ import json
 import socket
 import socketserver
 import threading
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from io import BufferedIOBase
 from pathlib import Path
@@ -14,7 +15,12 @@ from typing import Any, cast
 from reef.harness.runners.native.serve_types import EventSink, ServeError
 from reef.harness.runners.native.text import clean_utf8
 
-type Respond = Callable[[object, EventSink], dict[str, Any]]
+
+class CommandResponder(ABC):
+    """The resident server that handles each incoming command."""
+
+    @abstractmethod
+    def respond(self, message: object, sink: EventSink) -> dict[str, Any]: ...
 
 
 def refuse_second_process(path: Path) -> None:
@@ -51,7 +57,9 @@ class ConnectionSink(EventSink):
             self.alive = False
 
 
-def exchange(respond: Respond, rfile: BufferedIOBase, wfile: BufferedIOBase) -> None:
+def exchange(
+    respond: Callable[[object, EventSink], dict[str, Any]], rfile: BufferedIOBase, wfile: BufferedIOBase
+) -> None:
     """Decode a single request and write its events followed by the final reply."""
     sink = ConnectionSink(wfile)
     try:
@@ -67,7 +75,7 @@ class CommandHandler(socketserver.StreamRequestHandler):
     """Each connection carries one command to the responding server."""
 
     def handle(self) -> None:
-        exchange(cast(CommandSocket, self.server).respond, self.rfile, self.wfile)
+        exchange(cast(CommandSocket, self.server).responder.respond, self.rfile, self.wfile)
 
 
 class CommandSocket(socketserver.ThreadingUnixStreamServer):
@@ -75,9 +83,9 @@ class CommandSocket(socketserver.ThreadingUnixStreamServer):
 
     daemon_threads = True
 
-    def __init__(self, path: Path, respond: Respond) -> None:
+    def __init__(self, path: Path, responder: CommandResponder) -> None:
         self.path = path
-        self.respond = respond
+        self.responder = responder
         super().__init__(str(path), CommandHandler)
 
     def start(self) -> None:
@@ -94,7 +102,7 @@ class CommandSocket(socketserver.ThreadingUnixStreamServer):
         self.path.unlink(missing_ok=True)
 
 
-def request(path: Path, payload: Mapping[str, Any], sink: EventSink | None = None) -> dict[str, Any]:
+def command_reply(path: Path, payload: Mapping[str, Any], sink: EventSink | None) -> str:
     """One request to a serve process: every line but the last goes to ``sink``; the last is the answer."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         try:
@@ -110,4 +118,4 @@ def request(path: Path, payload: Mapping[str, Any], sink: EventSink | None = Non
                 last = line.rstrip("\n")
     if last is None:
         raise ServeError("the serve process closed the connection without an answer")
-    return json.loads(last)
+    return last

@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import sys
 from argparse import Namespace
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from reef.harness.runners.native.serve_socket import request
 from reef.harness.runners.native.serve_types import EventSink, ServeError, socket_path
 from reef.harness.runners.native.text import clean_utf8
 
@@ -24,7 +24,10 @@ class Stdout(EventSink):
             print(line, flush=True)
 
 
-def client_command(args: Namespace) -> int:
+def client_command(
+    args: Namespace,
+    request: Callable[[Path, Mapping[str, Any], EventSink | None], dict[str, Any]],
+) -> int:
     """Send a turn or control request and convert its response to the CLI output and exit code."""
     payload: dict[str, Any]
     sink = None

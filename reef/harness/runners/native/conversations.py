@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,12 +16,23 @@ from reef.harness.runners.native.serve_types import ServeSession
 from reef.harness.runs.model_binding import ModelBinding
 
 
+class TurnHost(ABC):
+    """The active harness and the server's opportunity to change it between model steps."""
+
+    @property
+    @abstractmethod
+    def host(self) -> NativeHost: ...
+
+    @abstractmethod
+    def between_steps(self, run: Run) -> None: ...
+
+
 class ServeLoop(_Loop):
     """One session's loop in the serve form: a queued mount lands and the wall clock is checked before each step."""
 
     def __init__(
         self,
-        between_steps: Callable[[Run], None],
+        server: TurnHost,
         session: Session,
         root: Path,
         session_dir: Path,
@@ -28,10 +40,10 @@ class ServeLoop(_Loop):
         enforcer: Enforcer,
     ) -> None:
         super().__init__(session, root, session_dir, header, enforcer=enforcer)
-        self.between_steps = between_steps
+        self.server = server
 
     def before_step(self, run: Run) -> None:
-        self.between_steps(run)
+        self.server.between_steps(run)
 
 
 @dataclass
@@ -50,13 +62,13 @@ class Conversation:
         session: ServeSession,
         *,
         native: Path,
-        host: NativeHost,
         binding: ModelBinding,
         artifact_id: str | None,
         enforcer: Enforcer,
-        between_steps: Callable[[Run], None],
+        server: TurnHost,
     ) -> Run:
         """Keep the transcript and refresh host, output paths and step counters for this turn."""
+        host = server.host
         loop, run = self.loop, self.run
         if loop is None or run is None:
             header = {
@@ -69,7 +81,7 @@ class Conversation:
                 "session": self.id,
                 "artifact_id": artifact_id,
             }
-            loop = ServeLoop(between_steps, session, native, self.dir, header, enforcer)
+            loop = ServeLoop(server, session, native, self.dir, header, enforcer)
             run = Run(loop, prompt, binding, host, workdir, session=session)
             tools, hooks, module = run.tools, run.hooks, host.loop
             session.write(
