@@ -252,7 +252,9 @@ def register_data_routes(app: web.Application, dispatcher: Dispatcher) -> None:
     async def get_task_archive(request: web.Request) -> web.StreamResponse:
         credential = credential_of(request)
         item_id = request.match_info["item_id"]
-        return await archive_response(request, partial(recipe_tasks.task_archive, dispatcher, credential, item_id))
+        return await archive_response(
+            request, dispatcher.data, partial(recipe_tasks.task_archive, dispatcher, credential, item_id)
+        )
 
     add_public_route(app, "recipe_rounds.get_records", get_records)
     add_public_route(app, "recipe_rounds.get_record", get_record)

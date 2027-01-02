@@ -11,8 +11,11 @@ import errno
 import os
 import shutil
 import stat
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
+#: The most directories between the top of a copied tree and a file in it.
+MAX_TREE_DEPTH = 100
 #: What ``open`` answers for a missing entry, a link and a socket.
 NO_PLAIN_FILE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP})
 
@@ -75,26 +78,59 @@ def write_new_text_below(root: Path, relative: PurePosixPath, text: str) -> None
         os.close(directory)
 
 
-def copy_plain_tree(source: Path, target: Path) -> None:
-    """Copy the directories and the regular files below ``source`` to the new directory ``target``, with their times.
-    Leave out every other entry. A ``source`` that is missing, is a link or is no directory gives no ``target``."""
+def copy_plain_tree(source: Path, target: Path, *, keep_links: bool = False) -> None:
+    """Copy the directories and the regular files below ``source`` to the new directory ``target``, with their times,
+    and with ``keep_links`` the links as links.
+
+    Leave out every other entry, each one more than ``MAX_TREE_DEPTH`` directories down, and each one whose path is too
+    long for this host. A ``source`` that is missing, is a link or is no directory gives no ``target``. ``OSError`` for
+    a ``target`` that exists, a file that cannot be read, and a copy that cannot be written."""
     if source.is_symlink() or not source.is_dir():
         return
     directories: list[tuple[Path, os.stat_result]] = []
-    for directory, _, names, dir_fd in os.fwalk(source, follow_symlinks=False):
-        copied = target / Path(directory).relative_to(source)
-        copied.mkdir(parents=True)
-        directories.append((copied, os.fstat(dir_fd)))
-        for name in names:
-            descriptor = open_plain(name, dir_fd)
-            if descriptor is None:
-                continue
-            with os.fdopen(descriptor, "rb") as file, (copied / name).open("xb") as copy:
-                shutil.copyfileobj(file, copy)
-                times = os.fstat(file.fileno())
-            os.utime(copied / name, ns=(times.st_atime_ns, times.st_mtime_ns))
+    for directory, below, names, dir_fd in os.fwalk(source, follow_symlinks=False):
+        place = Path(directory).relative_to(source)
+        copied = target / place
+        with skip_long_path():
+            copied.mkdir(parents=True)
+            directories.append((copied, os.fstat(dir_fd)))
+            for name in [*below, *names] if keep_links else names:
+                with skip_long_path():
+                    copy_plain_entry(name, dir_fd, copied / name, keep_links)
+        # The walk holds a descriptor for each directory above, and another program chose how many there are.
+        if len(place.parts) >= MAX_TREE_DEPTH:
+            below.clear()
     for copied, times in directories:
         os.utime(copied, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+def copy_plain_entry(name: str, dir_fd: int, copied: Path, keep_links: bool) -> None:
+    """Copy the regular file ``name`` of the directory ``dir_fd``, or with ``keep_links`` the link. Leave out any
+    other entry."""
+    if keep_links:
+        try:
+            link = os.readlink(name, dir_fd=dir_fd)
+        except OSError:
+            pass  # no link
+        else:
+            os.symlink(link, copied)
+            return
+    descriptor = open_plain(name, dir_fd)
+    if descriptor is None:
+        return
+    with os.fdopen(descriptor, "rb") as file, copied.open("xb") as copy:
+        shutil.copyfileobj(file, copy)
+        times = os.fstat(file.fileno())
+    os.utime(copied, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+@contextlib.contextmanager
+def skip_long_path() -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
 
 
 __all__ = ["copy_plain_tree", "open_plain", "read_plain_text", "write_new_text"]

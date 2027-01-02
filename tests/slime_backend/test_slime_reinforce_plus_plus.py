@@ -46,7 +46,10 @@ def slime_dispatch(patched_slime, monkeypatch):
         "RolloutBatch": dict,
         "torch": torch,
         "mpu": mpu,
+        "compute_approx_kl": utility.compute_approx_kl,
+        "get_grpo_returns": utility.get_grpo_returns,
         "get_reinforce_plus_plus_returns": utility.get_reinforce_plus_plus_returns,
+        "get_reinforce_plus_plus_baseline_advantages": utility.get_reinforce_plus_plus_baseline_advantages,
         "distributed_masked_whiten": distributed_masked_whiten,
     }
     exec(compile(ast.Module(body=[dispatch], type_ignores=[]), str(loss_path), "exec"), namespace)
@@ -119,6 +122,29 @@ def test_masked_replies_leave_whitening_unchanged_under_permutation_and_reward_s
                 torch.testing.assert_close(values[weights], observed + shift)
                 torch.testing.assert_close(advantages[weights], expected)
                 assert torch.cat(batch["loss_masks"]).tolist() == active
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("estimator", ["grpo", "gspo", "cispo", "reinforce_plus_plus", "reinforce_plus_plus_baseline"])
+def test_a_job_may_set_kl_coef_exactly_when_slimes_estimator_reads_it(dispatch_returns, estimator):
+    from reef.train.slime_backend.objectives.native import SlimeNativeAlgorithm
+
+    compute, args = dispatch_returns
+    vars(args).update(advantage_estimator=estimator, normalize_advantages=False, kl_loss_type="k1")
+    advantages = {}
+    for args.kl_coef in (0.0, 0.5):
+        batch = {
+            "rewards": [1.0],
+            "response_lengths": [2],
+            "total_lengths": [3],
+            "log_probs": [torch.tensor([-0.5, -1.0])],
+            "ref_log_probs": [torch.tensor([-2.0, -3.0])],
+            "loss_masks": [torch.ones(2, dtype=torch.long)],
+        }
+        compute(args, batch)
+        advantages[args.kl_coef] = batch["advantages"][0]
+    is_read = not torch.equal(advantages[0.0], advantages[0.5])
+    assert is_read == ("kl-coef" in SlimeNativeAlgorithm().trained_loss_terms(args))
 
 
 def policy_step(dispatch, utility, gap, gamma, *, harbor):

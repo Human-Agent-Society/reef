@@ -31,11 +31,14 @@ import shutil
 import stat
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
+from uuid import uuid4
 
+from reef.core.plain_files import copy_plain_tree
 from reef.execution.processes import CURRENT_PROCESS_SCOPE
 from reef.execution.sandbox.environment import execute
 from reef.execution.sandbox.process import (
@@ -43,10 +46,11 @@ from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramExecutor,
     ProgramLaunchError,
+    ProgramOutputError,
     ProgramTimeoutError,
 )
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.runs.trajectory import reader_for, session_copy
+from reef.harness.runs.trajectory import TrajectoryError, reader_for, session_copy
 from reef.protocol.base import ReefError
 
 
@@ -56,6 +60,10 @@ class TaskRunError(ReefError):
 
 class TaskTimeoutError(TaskRunError):
     """The run started and did not end within its time limit, so the tree, not the environment, failed it."""
+
+
+class TaskOutputError(TaskRunError):
+    """The run ended, and Reef cannot read what its own processes left, so the tree, not the environment, failed it."""
 
 
 class TrajectoryKeepError(ReefError):
@@ -79,30 +87,75 @@ class TaskResult:
     residue: tuple[str, ...]
 
 
-def remove_run_root(root: Path) -> None:
-    """Remove a root, repairing ordinary permission damage once."""
+def repair_modes(root: Path) -> None:
+    """Give the owner of the directory ``root`` access to each entry in it again, where a run took it away.
 
-    if not root.exists() and not root.is_symlink():
+    Links stay as they are, and so does an entry of another owner.
+    """
+    if root.is_symlink():
         return
+    with suppress(OSError):
+        root.chmod(stat.S_IMODE(root.stat().st_mode) | stat.S_IRWXU)
+    # The walk opens a directory only after the loop below has repaired it.
+    for directory, directories, files in os.walk(root):
+        for names, access in ((directories, stat.S_IRWXU), (files, stat.S_IRUSR | stat.S_IWUSR)):
+            for name in names:
+                path = os.path.join(directory, name)
+                with suppress(OSError):
+                    mode = os.lstat(path).st_mode
+                    if not stat.S_ISLNK(mode) and mode & access != access:
+                        os.chmod(path, stat.S_IMODE(mode) | access)
 
-    def repair(path: Path) -> None:
-        if path.is_symlink():
-            return
-        if path.is_dir():
-            path.chmod(path.stat().st_mode | stat.S_IRWXU)
-            for child in path.iterdir():
-                repair(child)
-        else:
-            path.chmod(path.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR)
+
+def files_below(root: Path) -> Iterator[str]:
+    """The path of each file below ``root``, relative to it. Leave out one whose path is too long to open."""
+    for directory, _, names in os.walk(root):
+        for name in names:
+            path = os.path.join(directory, name)
+            if os.path.isfile(path):
+                yield Path(path).relative_to(root).as_posix()
+
+
+def remove_any_tree(root: Path) -> None:
+    """Remove the directory ``root``, whatever its permissions are and however deep it is.
+
+    ``shutil.rmtree`` enters one directory within another, so a deep enough tree stops it. This moves each directory up
+    to ``root`` before it enters it.
+    """
+    root.chmod(stat.S_IRWXU)
+    waiting = [root]
+    while waiting:
+        directory = waiting.pop()
+        with os.scandir(directory) as entries:
+            for entry in list(entries):
+                if entry.is_dir(follow_symlinks=False):
+                    # The move of a directory also writes its entry for the one above.
+                    os.chmod(entry.path, stat.S_IRWXU)
+                    moved = root / f"reef-removed-{uuid4().hex}"
+                    os.rename(entry.path, moved)
+                    waiting.append(moved)
+                else:
+                    os.unlink(entry.path)
+        if directory != root:
+            directory.rmdir()
+    root.rmdir()
+
+
+def remove_run_root(root: Path) -> None:
+    """Remove a root, also one that its run damaged. A link in its place goes, and what it leads to stays."""
+
+    if root.is_symlink():
+        root.unlink()
+    if not root.exists():
+        return
 
     try:
         shutil.rmtree(root)
-    except OSError:
+    except (OSError, RecursionError):
         if not root.exists() and not root.is_symlink():
             return
         try:
-            repair(root)
-            shutil.rmtree(root)
+            remove_any_tree(root)
         except OSError as exc:
             raise TaskRunError(f"cannot remove run root {root}: {exc}") from exc
 
@@ -115,9 +168,9 @@ def keep_trajectory(source: Path, target: Path) -> None:
         # Executors may create the writable session directory before the harness starts.
         if not any(source.iterdir()):
             return
-        # Links are copied as links so an evolved tool cannot pull an outside file into the record,
-        # and an existing target is refused so a kept record is never merged over.
-        shutil.copytree(source, target, symlinks=True)
+        # Links are copied as links so an evolved tool cannot pull an outside file into the record, and a pipe is left
+        # out. An existing target is refused so a kept record is never merged over.
+        copy_plain_tree(source, target, keep_links=True)
     except OSError as exc:
         raise TrajectoryKeepError(f"cannot keep run trajectory under {target}: {exc}") from exc
 
@@ -337,15 +390,26 @@ def run_task(
             )
         except ProgramTimeoutError as exc:
             raise TaskTimeoutError(str(exc)) from exc
+        except ProgramOutputError as exc:
+            raise TaskOutputError(str(exc)) from exc
         except ProgramLaunchError as exc:
             raise TaskRunError(str(exc)) from exc
+        # A run that could hide its log from Reef would have no score, and the evaluation would drop its pair.
+        repair_modes(root)
         with session_copy(root / descriptor.trajectory_path) as sessions:
-            trajectory = reader(sessions)
+            try:
+                trajectory = reader(sessions)
+            # The agent can also make a directory with the name of a log. The copy holds nothing else that is not a file.
+            except (TrajectoryError, IsADirectoryError) as exc:
+                # The runner of a task directory writes the log itself. Any other log is the agent's own.
+                if descriptor.takes_task_directory:
+                    raise
+                raise TaskOutputError(str(exc)) from exc
         written = {*([] if stdin is None else [STDIN_FILE]), *(str(PurePosixPath(relative)) for relative in files)}
         residue = tuple(
             sorted(
                 relative
-                for relative in (str(path.relative_to(root).as_posix()) for path in root.rglob("*") if path.is_file())
+                for relative in files_below(root)
                 if relative not in written
                 and not relative.startswith("workspace/")
                 and not whitelisted(relative, descriptor.cleanup_whitelist)
