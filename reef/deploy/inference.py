@@ -102,6 +102,24 @@ INFERENCE_COMMANDS = {
 }
 
 
+def refuse_training_settings(settings: ServiceSettings) -> None:
+    """Raise ``DeployConfigError`` for a setting that only the engines of a training deployment read, in a deployment
+    that trains no weights."""
+    ignored = {
+        "inference.serving": settings.inference_serving is not None,
+        "inference.serving-config": bool(settings.inference_serving_config),
+        # One adapter asks nothing of the engines.
+        "inference.max-loaded-adapters": settings.inference_max_loaded_adapters not in (None, 1),
+        "inference.prefix-sharing": settings.inference_prefix_sharing is not None,
+    }
+    names = [name for name, is_set in ignored.items() if is_set]
+    if names:
+        raise DeployConfigError(
+            f"{', '.join(names)} need training.backend: without it no engine reads them. Configure a local engine "
+            "with its own inference.options, such as disable-radix-cache of SGLang"
+        )
+
+
 def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> None:
     """Write the ``local_engine`` runtime section (``reef.inference.local_engine``) for ``inference.backend``: the
     inference worker starts the engine with the model of the first scenario that serves (RFC #1972). Resolve the
@@ -292,6 +310,7 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
             raise DeployConfigError("invalid reef.host or reef.port")
         config["processes"] = [reef_server_process(config, settings)]
         return
+    refuse_training_settings(settings)
     if settings.inference_backend is not None:
         # Validate the public bind and timeout before checking GPU dependencies.
         if not 1 <= settings.port <= 65535 or settings.inference_timeout_s <= 0:
