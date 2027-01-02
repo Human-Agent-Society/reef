@@ -42,7 +42,7 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import WorkItem
 from reef.execution.workers import ItemDeferredError, ItemFailedError, QueueWorker, WorkerStoppedError
-from reef.inference.contracts import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime, apply_startup_config
 from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.startup import (
     STARTUP_FAILED_PREFIX,
@@ -737,11 +737,15 @@ class ServingWorker(QueueWorker):
         # The runtime reports each artifact's startup phases to the item's progress (RFC #1283).
         reporter = QueueStartupReporter(self.queue, item, self.worker_id)
         # Before the activation, so that an engine that starts for the artifact starts with the override and with the
-        # scenario's model.
+        # scenario's model. The model comes first: it can decide which engine the artifact loads into.
         serving_config = dict(request.serving_config)
-        runtime.apply_serving_config(item.scenario, serving_config)
         runtime.set_scenario_model(item.scenario, request.model)
         has_weight_component = components.loaded_component is not None
+        if components.loaded_component is None:
+            runtime.apply_serving_config(item.scenario, serving_config)
+        else:
+            active_artifact = components.component_artifact(artifact, components.loaded_component)
+            apply_startup_config(runtime, item.scenario, active_artifact, serving_config)
         # The artifacts are resolved here, so that the threads only call the runtime.
         beside_artifacts: dict[str, Artifact] = {
             name: components.component_artifact(repository.select(served.selection), served.component)

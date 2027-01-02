@@ -9,9 +9,10 @@ import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
@@ -21,7 +22,7 @@ from reef.core.http.remote import ENGINE_GROUP_NAME
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles
-from reef.inference.contracts import InferenceHandler
+from reef.inference.contracts import ArtifactServingConfigurer, InferenceHandler
 from reef.inference.deployment import InferenceService
 from reef.inference.engine_groups import (
     AdapterGroupsRuntime,
@@ -808,6 +809,98 @@ def test_engine_groups_serve_each_scenario_in_groups_of_its_own(tmp_path):
     assert route_beside.model_name != route_b.model_name and released.generate() == (b.local_path, b.local_path)
     assert serving.idle == {} and launcher.stopped == [] and list(launcher.engines) == [full(1), full(2)]
     assert serving.served_model_name("math") == route_c.model_name
+
+
+def test_engine_groups_give_the_next_artifact_only_to_the_group_that_loads_it(tmp_path, monkeypatch):
+    applied: list[tuple[str, str]] = []
+
+    class ConfigurableGroup(FullWeightServingRuntime, ArtifactServingConfigurer):
+        def apply_artifact_serving_config(self, scenario, artifact, override):
+            applied.append((self.base_url.rsplit("/", 1)[1], artifact.artifact_id))
+
+        def apply_serving_config(self, scenario, override):
+            raise AssertionError("a group that takes the artifact gets no call without it")
+
+    class ConfigurableLauncher(GroupLauncher):
+        group_type: type[FullWeightServingRuntime] = ConfigurableGroup
+
+        def start_group(self, name, model):
+            url = f"{GROUPS_URL}/groups/{name}"
+            return opened(self.group_type(GroupEngines(url), self.handler_for(url), model_path=model))
+
+    launcher = ConfigurableLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, c = checkpoints(tmp_path)
+    # No group runs yet, so there is nothing to apply the override to.
+    serving.apply_artifact_serving_config("math", a, {"target": 1})
+    assert applied == []
+    serving.activate_checkpoint(a, scenario="math")
+    serving.serve_artifact(b, scenario="math", serving_config={})
+    # ``c`` loads in place of the active checkpoint. ``b`` has a group already, so the group of ``a`` gets no call.
+    for artifact in (a, c, b):
+        serving.apply_artifact_serving_config("math", artifact, {"target": 1})
+    assert applied == [(full(1), "a"), (full(1), "c"), (full(2), "b")]
+    serving.apply_artifact_serving_config("code", a, {"target": 1})
+    assert len(applied) == 3
+    # A checkpoint that serves beside the active one already gets the new override with its own artifact.
+    serving.serve_artifact(b, scenario="math", serving_config={"target": 2})
+    assert applied[3:] == [(full(2), "b")]
+    serving.shutdown()
+
+    # A group that takes no artifact gets the call without one.
+    plain: list[tuple[str, dict]] = []
+    launcher.group_type = FullWeightServingRuntime
+    other = opened(EngineGroupsRuntime(launcher))
+    other.activate_checkpoint(a, scenario="math")
+    monkeypatch.setattr(
+        other.groups[full(1)], "apply_serving_config", lambda scenario, override: plain.append((scenario, override))
+    )
+    other.apply_artifact_serving_config("math", b, {"target": 1})
+    other.serve_artifact(b, scenario="math", serving_config={"target": 2})
+    assert plain == [("math", {"target": 1}), ("math", {"target": 2})]
+    other.shutdown()
+
+
+@settings(max_examples=12, deadline=None)
+@given(takes_artifact=st.lists(st.booleans(), min_size=1, max_size=3), data=st.data())
+@example(takes_artifact=[True, True], data=None)
+def test_a_checkpoint_that_serves_beside_gets_an_override_with_its_own_artifact(takes_artifact, data):
+    calls: list[tuple[str, str | None]] = []
+
+    class PlainGroup(FullWeightServingRuntime):
+        def apply_serving_config(self, scenario, override):
+            calls.append((self.base_url.rsplit("/", 1)[1], None))
+
+    class ConfigurableGroup(PlainGroup, ArtifactServingConfigurer):
+        def apply_artifact_serving_config(self, scenario, artifact, override):
+            calls.append((self.base_url.rsplit("/", 1)[1], artifact.artifact_id))
+
+    class MixedLauncher(GroupLauncher):
+        def start_group(self, name, model):
+            group_type = ConfigurableGroup if takes_artifact[int(name.split("-")[1]) - 1] else PlainGroup
+            url = f"{GROUPS_URL}/groups/{name}"
+            return opened(group_type(GroupEngines(url), self.handler_for(url), model_path=model))
+
+    target = 1 if data is None else data.draw(st.integers(0, len(takes_artifact) - 1))
+    serving = opened(EngineGroupsRuntime(MixedLauncher(capacity=len(takes_artifact))))
+    with TemporaryDirectory() as directory:
+        served = checkpoints(Path(directory))[: len(takes_artifact)]
+        try:
+            serving.activate_checkpoint(served[0], scenario="math")
+            for artifact in served[1:]:
+                serving.serve_artifact(artifact, scenario="math", serving_config={})
+            calls.clear()
+            serving.serve_artifact(served[target], scenario="math", serving_config={"target": 1})
+        finally:
+            serving.shutdown()
+    # A group that takes the artifact gets only its own one, and every other group keeps the plain call.
+    expected: list[tuple[str, str | None]] = []
+    for index, takes in enumerate(takes_artifact):
+        if not takes:
+            expected.append((full(index + 1), None))
+        elif index == target:
+            expected.append((full(index + 1), served[index].artifact_id))
+    assert calls == expected
 
 
 def test_an_idle_group_stops_only_when_a_group_of_another_model_needs_its_gpus(tmp_path):
@@ -1652,6 +1745,35 @@ def test_adapter_groups_stop_serving_frees_current_adapter_slot(tmp_path):
         assert runtime.served_artifact("new", "new") is not None
     finally:
         runtime.shutdown()
+
+
+def test_adapter_groups_give_the_next_artifact_to_the_group_of_the_scenarios_model(tmp_path):
+    applied: list[tuple[str, str, str]] = []
+
+    class ConfigurableGroup(AdapterServingRuntime, ArtifactServingConfigurer):
+        def apply_artifact_serving_config(self, scenario, artifact, override):
+            applied.append((self.model_path, scenario, artifact.artifact_id))
+
+    class ConfigurableLauncher(GroupLauncher):
+        def start_group(self, name, model):
+            url = f"{GROUPS_URL}/groups/{name}"
+            return opened(
+                ConfigurableGroup(
+                    RunningEngines(Engines()), self.handler_for(url), model_path=model, adapter_capacity=1
+                )
+            )
+
+    runtime = opened(AdapterGroupsRuntime(ConfigurableLauncher()))
+    adapter = published_snapshot(saved_adapter(tmp_path / "adapter"), "adapter")
+    runtime.activate_checkpoint(adapter, scenario="math")
+    runtime.apply_artifact_serving_config("math", adapter, {"target": 1})
+    runtime.set_scenario_model("code", "org/coder")
+    runtime.apply_artifact_serving_config("code", adapter, {"target": 1})
+    assert applied == [("test-model", "math", "adapter")]
+    runtime.activate_checkpoint(adapter, scenario="code")
+    runtime.apply_artifact_serving_config("code", adapter, {"target": 1})
+    assert applied[1:] == [("org/coder", "code", "adapter")]
+    runtime.shutdown()
 
 
 def test_recover_engines_drops_missing_adapter_and_resumes_in_one_restart(tmp_path):

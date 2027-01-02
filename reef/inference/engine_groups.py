@@ -29,7 +29,12 @@ from typing import Any, Generic, TypeVar
 from reef.artifact.artifact import Artifact
 from reef.core.evaluation.policy import ArtifactKind
 from reef.core.serving import ServedArtifact
-from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.contracts import (
+    ArtifactServingConfigurer,
+    InferenceHandler,
+    InferenceRuntime,
+    apply_startup_config,
+)
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, SavedWeightServingRuntime
 from reef.inference.types import InferenceOwnerLostError, converted_apis, full_weight_name
 from reef.protocol.base import JsonValue, ReefError
@@ -183,7 +188,7 @@ class GroupBinding:
             raise ValueError("a group binding's route names the binding's artifact")
 
 
-class LaunchedGroupsRuntime(InferenceRuntime, Generic[GroupT]):
+class LaunchedGroupsRuntime(InferenceRuntime, ArtifactServingConfigurer, Generic[GroupT]):
     """An inference runtime whose engine groups ``launcher`` starts and stops, each group with one model.
 
     Values: the class attributes describe the groups of a subclass. ``group_runtime_type`` is the runtime class of
@@ -487,11 +492,18 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     ) -> ServedArtifact | None:
         """Serve ``artifact`` beside the active checkpoint of ``scenario``, in a group of its own; return its route.
 
-        ``serving_config`` applies to the scenario's groups first (``apply_serving_config``). None when the binding
-        became uncertain after the load, as ``served_artifact`` says.
+        ``serving_config`` applies first: to the group that holds ``artifact`` already, and to each other group of the
+        scenario that is no ``ArtifactServingConfigurer``. One that is keeps its fields, which are for the checkpoint
+        that it holds. None when the binding became uncertain after the load, as ``served_artifact`` says.
         """
-        self.apply_serving_config(scenario, serving_config)
         with self.lock:
+            holder = self.group_of(scenario, artifact.artifact_id)
+            for name, binding in self.bindings.items():
+                group = self.groups[name]
+                if binding.scenario == scenario and (
+                    name == holder or not isinstance(group, ArtifactServingConfigurer)
+                ):
+                    apply_startup_config(group, scenario, artifact, serving_config)
             self.load(artifact, scenario, in_active_group=False)
             return self.served_artifact(artifact.artifact_id, scenario)
 
@@ -501,6 +513,19 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
             for name, binding in self.bindings.items():
                 if binding.scenario == scenario:
                     self.groups[name].apply_serving_config(scenario, override)
+
+    def apply_artifact_serving_config(
+        self, scenario: str, artifact: Artifact, override: Mapping[str, JsonValue]
+    ) -> None:
+        """Apply ``override`` for ``artifact`` to the running group that its activation uses (``load``): the one that
+        holds it, else the one of the scenario's active checkpoint. Without such a group this does nothing.
+
+        The scenario's other groups keep their fields: the switch must not fail on a checkpoint that it leaves, and
+        ``serve_artifact`` applies the override for each checkpoint that stays beside ``artifact``."""
+        with self.lock:
+            name = self.group_of(scenario, artifact.artifact_id) or self.active.get(scenario)
+            if name is not None:
+                apply_startup_config(self.groups[name], scenario, artifact, override)
 
     def served_model_name(self, scenario: str) -> str:
         """The route name of the scenario's active checkpoint, or the scenario's model while it has none."""
@@ -691,6 +716,15 @@ class AdapterGroupsRuntime(LaunchedGroupsRuntime[AdapterServingRuntime]):
             group = self.group_of(scenario)
             if group is not None:
                 group.apply_serving_config(scenario, override)
+
+    def apply_artifact_serving_config(
+        self, scenario: str, artifact: Artifact, override: Mapping[str, JsonValue]
+    ) -> None:
+        """Apply ``override`` for ``artifact`` to the group of the scenario's model. Nothing while none runs."""
+        with self.lock:
+            group = self.group_of(scenario)
+            if group is not None:
+                apply_startup_config(group, scenario, artifact, override)
 
     def stop_serving(self, served: ServedArtifact) -> None:
         """Unload the adapter of ``served`` in the group at its URL; a URL of no group changes nothing."""
