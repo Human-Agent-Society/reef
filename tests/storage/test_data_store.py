@@ -2876,13 +2876,13 @@ def test_a_prefix_read_reads_the_index_range_of_the_prefix(postgres_config, tmp_
         assert statements and all("ORDER BY reef" in text and ".sequence + " in text for text in statements)
 
 
-def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_path):
+def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_sqlite(tmp_path):
     with closing(SQLiteDataStore(None, LocalTaskFileStore(tmp_path))) as store:
         with store.transaction(read_only=True) as connection:
             sqlite = connection.connection.driver_connection
         store.create("acme", [rollout_call(0, 1, 0), rollout_call(11, 1, 0)])
 
-        def read_sparse_rollouts() -> int:
+        def read_sparse_rollouts() -> tuple[int, int]:
             progress = 0
 
             def count() -> int:
@@ -2898,18 +2898,25 @@ def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_pa
                     for item in evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(index, 0))
                 ]
                 assert found == ["coding/e1:0:0:1:0", "coding/e1:11:0:1:0"]
+                item_steps, progress = progress, 0
                 kept = store.call_totals.read("acme", "coding", "e1", [(0, 0), (11, 0), (11, 1)])
                 assert set(kept) == {(0, 0), (11, 0)}
-                return progress
+                return item_steps, progress
             finally:
                 sqlite.set_progress_handler(None, 0)
 
-        sparse = read_sparse_rollouts()
+        item_steps, total_steps = read_sparse_rollouts()
         store.create("acme", [rollout_call(index, 1, 0) for index in range(12, 512)])
         # A page with calls needs neither the other tasks nor the other repeats of a selected task.
         store.create("acme", [rollout_call(0, 1, 0, repeat=i) for i in range(1, 501)])
-        crowded = read_sparse_rollouts()
-        assert crowded <= 2 * sparse + 10
+        crowded_items, crowded_totals = read_sparse_rollouts()
+        assert crowded_items <= 2 * item_steps + 10
+        assert crowded_totals <= 2 * total_steps + 10
+        # Statistics can change the plan for a multi-task page from an index seek to a table scan.
+        with store.transaction() as connection:
+            connection.exec_driver_sql("ANALYZE data_evaluation_call_total")
+        _, analyzed_totals = read_sparse_rollouts()
+        assert analyzed_totals <= 2 * total_steps + 10
 
         # One rollout can span several storage pages. The cursor follows insertion order, not ID sort order.
         new_calls = [rollout_call(0, 1, index) for index in range(MAX_QUERY_LIMIT + 1, 0, -1)]

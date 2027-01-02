@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import ColumnElement, Table, and_, delete, func, insert, select, true, tuple_, update
+from sqlalchemy import Select, and_, delete, func, insert, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
@@ -25,10 +25,20 @@ from reef.storage.sql.tables import IN_LIST_SIZE, batches
 CALL_TOTAL_FILL_SEQUENCES = 20_000
 
 
-def rollout_filters(table: Table, rollouts: Sequence[tuple[int, int]] | None) -> Iterable[ColumnElement[bool]]:
-    """Restrict the call total key by exact positions, or all positions for an unpaged read."""
+def rollout_queries(
+    database: SQLDataDatabase,
+    owner: str,
+    scenario: str,
+    evaluation_id: str,
+    rollouts: Sequence[tuple[int, int]] | None,
+) -> Iterable[Select[Any]]:
+    """Read exact rollout positions, or all positions for an unpaged read."""
+    table = database.call_totals_table
+    c = table.c
+    statement = select(c.task_index, c.repeat, c.attempt, c.caller, *(c[name] for name, _ in CALL_TOTAL_COLUMNS))
+    evaluation = and_(c.owner == owner, c.scenario == scenario, c.evaluation_id == evaluation_id)
     if rollouts is None:
-        yield true()
+        yield statement.where(evaluation)
         return
     # A larger coordinate cannot be stored in an integer column or bound as a SQLite parameter.
     positions = sorted(
@@ -39,10 +49,21 @@ def rollout_filters(table: Table, rollouts: Sequence[tuple[int, int]] | None) ->
     (first, low), (last, high) = positions[0], positions[-1]
     if first == last and high - low + 1 == len(positions):
         # One run of repeats fits in one index range regardless of the size of the page.
-        yield and_(table.c.task_index == first, table.c.repeat.between(low, high))
+        yield statement.where(evaluation, c.task_index == first, c.repeat.between(low, high))
         return
     for batch in batches(positions, IN_LIST_SIZE // 2):
-        yield tuple_(table.c.task_index, table.c.repeat).in_(batch)
+        if database.sqlite:
+            # SQLite 3.40 can scan the table for (task_index, repeat) IN (VALUES ...). Keep the
+            # requested pairs on the left of an outer join so each one drives a full key lookup.
+            pairs = func.json_each(json.dumps(batch)).table_valued("value")
+            match = and_(
+                evaluation,
+                c.task_index == func.json_extract(pairs.c.value, "$[0]"),
+                c.repeat == func.json_extract(pairs.c.value, "$[1]"),
+            )
+            yield statement.select_from(pairs.outerjoin(table, match))
+        else:
+            yield statement.where(evaluation, tuple_(c.task_index, c.repeat).in_(batch))
 
 
 class CallTotals(EvaluationCallTotalStore):
@@ -166,19 +187,16 @@ class CallTotals(EvaluationCallTotalStore):
         self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
     ) -> dict[tuple[int, int], RolloutCallTotals] | None:
         check_owner(owner)
-        table = self.database.call_totals_table
-        c = table.c
-        statement = select(
-            c.task_index, c.repeat, c.attempt, c.caller, *(c[name] for name, _ in CALL_TOTAL_COLUMNS)
-        ).where(c.owner == owner, c.scenario == scenario, c.evaluation_id == evaluation_id)
         found: dict[tuple[int, int], RolloutCallTotals] = {}
         with self.database.transaction(read_only=True) as connection:
             end, through = self.call_fill_state(connection)
             if through < end:
                 return None
-            for condition in rollout_filters(table, rollouts):
-                with connection.execute(statement.where(condition)) as rows:
+            for statement in rollout_queries(self.database, owner, scenario, evaluation_id, rollouts):
+                with connection.execute(statement) as rows:
                     for task, repeat, attempt, caller, *counts in rows:
+                        if task is None:  # A requested pair without totals in the SQLite outer join.
+                            continue
                         found.setdefault((task, repeat), {})[(attempt, caller)] = EvaluationCallTotals(
                             *map(int, counts)
                         )
