@@ -39,20 +39,11 @@ from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.base import canonical_json
 from reef.storage.data.item_kinds import json_digest
 from reef.storage.data.sets import MAX_SET_ATTRIBUTES_BYTES, SET_KEYS
-from reef.storage.sql.data.tables import CALL_TOTAL_COLUMNS as CALL_TOTAL_COLUMNS
-from reef.storage.sql.data.tables import CALL_TOTAL_KEY as CALL_TOTAL_KEY
 from reef.storage.sql.data.tables import (
     USES_TABLE,
-    data_tables,
     item_is_inference,
     node_of_scenario_call,
 )
-from reef.storage.sql.data.tables import DataTables as DataTables
-from reef.storage.sql.data.tables import item_columns as item_columns
-from reef.storage.sql.data.tables import item_evaluation_id as item_evaluation_id
-from reef.storage.sql.data.tables import item_id_in as item_id_in
-from reef.storage.sql.data.tables import item_id_prefix as item_id_prefix
-from reef.storage.sql.data.tables import use_id_prefix as use_id_prefix
 from reef.storage.sql.data.trajectory_nodes import trajectory_node_table
 from reef.storage.sql.schema_upgrades import SchemaStep
 
@@ -622,4 +613,4 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
 )
 
 
-__all__ = ["DATA_SCHEMA_STEPS", "data_tables"]
+__all__ = ["DATA_SCHEMA_STEPS"]

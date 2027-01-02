@@ -18,7 +18,7 @@ from reef.protocol.base import ReefError
 from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
 from reef.storage.sql.data.database import SQLDataDatabase
-from reef.storage.sql.data.schema import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
+from reef.storage.sql.data.tables import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
 from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 #: The item sequences that one transaction of ``fill_call_totals`` reads.
