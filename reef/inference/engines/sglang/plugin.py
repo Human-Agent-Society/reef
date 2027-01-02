@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -10,6 +11,10 @@ from typing import Any
 from reef.inference.types import RuntimeLoadId
 
 REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
+#: ``1`` when the deployment did not ask for ``enable_hierarchical_cache`` itself, so an engine can start without it.
+OPTIONAL_HOST_CACHE_ENV = "SGLANG_REEF_OPTIONAL_HOST_CACHE"
+
+logger = logging.getLogger(__name__)
 
 
 def session_is_open(updater: object) -> bool:
@@ -243,6 +248,42 @@ def install_colocated_retract_offload() -> None:
         HookRegistry.register(f"sglang.srt.managers.scheduler.Scheduler.{name}", hook, HookType.AROUND)
 
 
+def install_optional_host_cache() -> None:
+    """Start an engine without the KV cache in host memory when SGLang cannot build one that only Reef asked for.
+
+    SGLang refuses to start with ``enable_hierarchical_cache`` when the host has too little free memory, or when it
+    cannot size the cache for the model. The refusal comes after the weights are loaded, and every rank of the engine
+    reaches the same one, because they agree on the size first. The scheduler then builds its cache again, in GPU
+    memory only, as without the option.
+    """
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.mem_cache.kv_cache_builder import build_kv_cache
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.runtime_context import get_context
+
+    schedulers: list[Any] = []
+
+    def init_model_worker(original: Callable[..., object], self: Any, *args: Any, **kwargs: Any):
+        schedulers[:] = [self]
+        return original(self, *args, **kwargs)
+
+    def build(original: Callable[..., object], *args: Any, **kwargs: Any):
+        if not kwargs.get("enable_hierarchical_cache"):
+            return original(*args, **kwargs)
+        try:
+            return original(*args, **kwargs)
+        except ValueError as refusal:
+            logger.warning("This engine keeps its KV cache in GPU memory only: %s", refusal)
+        get_context().override("reef.host_cache", enable_hierarchical_cache=False)
+        for scheduler in schedulers:
+            scheduler.enable_hierarchical_cache = scheduler.enable_decode_hicache = False
+        return original(*args, **{**kwargs, "enable_hierarchical_cache": False, "hicache_draft_plan": None})
+
+    worker, builder = f"{Scheduler.__module__}.{Scheduler.__qualname__}.init_model_worker", build_kv_cache.__module__
+    HookRegistry.register(worker, init_model_worker, HookType.AROUND)
+    HookRegistry.register(f"{builder}.build_kv_cache", build, HookType.AROUND)
+
+
 def install_sglang_plugin() -> None:
     """Install hooks when a Reef-configured SGLang process loads plugins."""
     if os.environ.get(REEF_SGLANG_PLUGIN_ENV) != "1":
@@ -251,3 +292,5 @@ def install_sglang_plugin() -> None:
     # This patch is dormant unless generation is paused in retract mode, so
     # installing it for both Reef layouts keeps one native plugin lifecycle.
     install_colocated_retract_offload()
+    if os.environ.get(OPTIONAL_HOST_CACHE_ENV) == "1":
+        install_optional_host_cache()
