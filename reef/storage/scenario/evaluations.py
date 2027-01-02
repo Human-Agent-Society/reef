@@ -404,18 +404,26 @@ class EvaluationStore(ABC):
         """The keys of at most ``limit`` evaluations in the order of ``EvaluationPosition``, newest first: those in
         ``state`` and after ``before`` in the list, when they are given. ``ValueError`` unless ``limit`` is positive.
 
-        SQL stores override this to read the keys alone; the default inspects up to 10,000 recent evaluations.
+        SQL stores override this to read the keys alone; the default reads the evaluations, more of them until the page
+        is complete.
         """
         if limit < 1:
             raise ValueError("limit must be a positive integer")
-        keys = [
-            EvaluationKey(EvaluationPosition(stored.created_at, stored.evaluation_id), stored.finished_at)
-            for stored in self.newest_for_list(limit=10_000)
-            if state is None or stored.state == state
-        ]
-        return newest_first(key for key in keys if before is None or list_order(key.position) < list_order(before))[
-            :limit
-        ]
+        window = limit
+        while True:
+            read = self.newest_for_list(limit=window)
+            keys = newest_first(
+                EvaluationKey(EvaluationPosition(stored.created_at, stored.evaluation_id), stored.finished_at)
+                for stored in read
+                if state is None or stored.state == state
+            )
+            keys = tuple(key for key in keys if before is None or list_order(key.position) < list_order(before))[
+                :limit
+            ]
+            # An evaluation as old as the last one that was read can be missing: ``newest_for_list`` orders by time alone.
+            if len(read) < window or (len(keys) == limit and keys[-1].position.created_at > read[-1].created_at):
+                return keys
+            window *= 2
 
     def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, tuple[float, dict[str, JsonValue] | None]]:
         """Map each requested ID with saved progress to its current finish time and progress.

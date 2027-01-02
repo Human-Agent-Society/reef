@@ -11,7 +11,7 @@ from hypothesis import strategies as st
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.queue import NewWork
-from reef.storage.scenario.evaluations import EvaluationPosition, newest_first
+from reef.storage.scenario.evaluations import EvaluationPosition, EvaluationStore, newest_first
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
@@ -156,6 +156,33 @@ def test_evaluation_pages_are_the_merged_lists_while_evaluations_come_and_scenar
         kept = {(scenario, key.position) for scenario, key in merged if scenario not in gone}
         assert kept <= set(seen)
         assert {scenario for scenario, _ in seen} <= set(asked[:2])
+
+    check()
+
+
+@pytest.mark.property
+def test_a_store_without_its_own_key_query_gives_every_page(storage):
+    runs = iter(range(10**6))
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        stored=st.lists(EVALUATIONS, max_size=12),
+        limit=st.integers(1, 3),
+        state=st.sampled_from((None, "failed", "running")),
+    )
+    def check(stored, limit, state):
+        scenario = f"default-{next(runs)}"
+        for _, created_at, start, failed in stored:
+            add_evaluation(storage, scenario, f"{start}{next(runs)}", created_at, failed=failed)
+        with closing(storage.open(scenario)) as session:
+            before = None
+            while True:
+                page = session.evaluations.newest_keys(limit=limit, state=state, before=before)
+                read = EvaluationStore.newest_keys(session.evaluations, limit=limit, state=state, before=before)
+                assert read == page
+                if len(page) < limit:
+                    break
+                before = page[-1].position
 
     check()
 
