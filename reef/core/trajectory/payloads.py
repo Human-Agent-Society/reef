@@ -455,7 +455,7 @@ RENDER = {OPENAI_CHAT: openai_chat_message, ANTHROPIC: anthropic_message, OPENAI
 READ_ITEMS = (None, "message", "function_call", "function_call_output", "reasoning")
 
 
-def chat_content_left_out(message: Mapping[str, Any]) -> dict[str, JsonValue]:
+def chat_content_left_out(message: Mapping[str, Any], separator: str) -> dict[str, JsonValue]:
     left: dict[str, JsonValue] = {}
     role = message.get("role")
     if role not in ("user", "assistant", "system", "developer", "tool"):
@@ -478,7 +478,7 @@ def chat_content_left_out(message: Mapping[str, Any]) -> dict[str, JsonValue]:
 BLOCK_ORDER = {"tool_result": 0, "thinking": 1, "redacted_thinking": 1, "tool_use": 3}
 
 
-def anthropic_content_left_out(message: Mapping[str, Any]) -> dict[str, JsonValue]:
+def anthropic_content_left_out(message: Mapping[str, Any], separator: str) -> dict[str, JsonValue]:
     content = message.get("content")
     if not isinstance(content, list):
         return {}
@@ -498,13 +498,23 @@ def anthropic_content_left_out(message: Mapping[str, Any]) -> dict[str, JsonValu
     for is_text, run in itertools.groupby(shown, lambda block: block.get("type") == "text"):
         kinds = [BLOCK_ORDER.get(str(block.get("type")), 2) for block in ([{}] if is_text else run)]
         ranks += kinds
-        order += [{"text": sum(len(str(block["text"])) for block in run)}] if is_text else kinds
+        order += [{"text": len(separator.join(str(block["text"]) for block in run))}] if is_text else kinds
     if ranks != sorted(ranks):
         left["order"] = order
     return left
 
 
-def openai_responses_content_left_out(item: Mapping[str, Any]) -> dict[str, JsonValue]:
+def joined_text(output: JsonValue, separator: str) -> JsonValue:
+    """The output of a tool as one string, when its parts hold text alone."""
+    if isinstance(output, list) and all(
+        isinstance(part, Mapping) and part.keys() == {"type", "text"} and isinstance(part["text"], str)
+        for part in output
+    ):
+        return separator.join(part["text"] for part in output)
+    return output
+
+
+def openai_responses_content_left_out(item: Mapping[str, Any], separator: str) -> dict[str, JsonValue]:
     kind = item.get("type")
     if kind == "reasoning":
         # The ATIF form holds the summary, or nothing of a reasoning item without one.
@@ -514,7 +524,10 @@ def openai_responses_content_left_out(item: Mapping[str, Any]) -> dict[str, Json
         return {}
     # A client can leave out the ID and the status that the provider gave an item. A reference is its ID alone.
     names = ("status",) if kind in (None, "item_reference") else ("id", "status")
-    return {name: value for name, value in item.items() if name not in names and value is not None}
+    left = {name: value for name, value in item.items() if name not in names and value is not None}
+    if "output" in left:
+        left["output"] = joined_text(left["output"], separator)
+    return left
 
 
 LEFT_OUT = {
@@ -524,13 +537,13 @@ LEFT_OUT = {
 }
 
 
-def content_left_out(message: Mapping[str, Any], provider: str) -> dict[str, JsonValue]:
+def content_left_out(message: Mapping[str, Any], provider: str, separator: str = "") -> dict[str, JsonValue]:
     """What a model can read in ``message`` but its ATIF elements (``ELEMENTS``) do not hold, such as the input of a
     custom tool call, the error mark of a tool result or the order of mixed blocks. Empty when they hold everything.
 
     Another spelling of one message, such as ``cache_control``, an item's ``id`` or a null field, is not part of it. Nor
-    is the place where a text is split into parts."""
-    return LEFT_OUT[provider](message)
+    is the place where a text is split into parts, which ``separator`` joins."""
+    return LEFT_OUT[provider](message, separator)
 
 
 def message_entry(message: Any, provider: str, *, copied: bool) -> list[dict[str, Any]]:
