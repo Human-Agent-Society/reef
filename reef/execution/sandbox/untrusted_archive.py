@@ -8,6 +8,7 @@ one; the links come last, and only those that lead to something in the copy stay
 
 from __future__ import annotations
 
+import errno
 import gzip
 import logging
 import os
@@ -32,6 +33,20 @@ MAX_NAME_CHARS = 4096
 MAX_DEPTH = 128
 #: The most path components that Reef follows to find where a link leads.
 MAX_LINK_STEPS = 1024
+#: The errors of a host that cannot store or read a file, whatever the file is.
+HOST_FAULTS = frozenset(
+    {
+        errno.ENOSPC,
+        errno.EDQUOT,
+        errno.EIO,
+        errno.EROFS,
+        errno.EMFILE,
+        errno.ENFILE,
+        errno.ENOMEM,
+        errno.EACCES,
+        errno.EPERM,
+    }
+)
 
 
 class UntrustedArchiveError(InternalError):
@@ -220,7 +235,8 @@ def unpack_untrusted(source: BinaryIO, directory: Path, *, max_bytes: int, max_f
     Leave out each member that would land outside the copy, each link that does not lead to something in it, and each
     device and pipe. Raise :class:`UntrustedArchiveError`, and leave no ``directory``, when the members hold more than
     ``max_bytes`` or there are more than ``max_files``, and for an archive that is not a tar as ``tar -C <dir> .``
-    writes it. ``source`` is read no further than the first member over a limit.
+    writes it. ``source`` is read no further than the first member over a limit. An ``OSError`` of
+    :data:`HOST_FAULTS` says nothing about the archive, so it stays one.
     """
     with tempfile.TemporaryDirectory(prefix="reef-copy-", dir=directory.parent) as temporary:
         staged = Path(temporary) / "root"
@@ -228,6 +244,10 @@ def unpack_untrusted(source: BinaryIO, directory: Path, *, max_bytes: int, max_f
         try:
             with HeaderLimitedGzip(fileobj=source, mode="rb") as unzipped:
                 UntrustedArchive(staged, max_bytes, max_files).unpack(unzipped)
-        except (tarfile.TarError, zlib.error, OSError, EOFError, ValueError, ArithmeticError, RecursionError) as exc:
+        except OSError as exc:
+            if exc.errno in HOST_FAULTS:
+                raise
+            raise UntrustedArchiveError(f"it is no archive that Reef can unpack: {exc}") from exc
+        except (tarfile.TarError, zlib.error, EOFError, ValueError, ArithmeticError, RecursionError) as exc:
             raise UntrustedArchiveError(f"it is no archive that Reef can unpack: {exc}") from exc
         staged.rename(directory)

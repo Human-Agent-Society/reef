@@ -130,6 +130,10 @@ class ProgramLaunchError(InternalError):
     """The process could not be launched; raised for run_task to map."""
 
 
+class ProgramOutputError(ProgramLaunchError):
+    """The program ran to its end, and the sandbox refused the copy of what it left, such as one over a size limit."""
+
+
 class SandboxProgram(ABC):
     """The program an executor runs, and what an executor needs to resolve or install it.
 

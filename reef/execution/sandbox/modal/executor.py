@@ -296,12 +296,10 @@ class ModalSession(RemoteSession):
         except Exception as exc:
             raise ProgramLaunchError(f"the Modal sandbox could not run the process: {exc}") from exc
         finally:
-            try:
-                self.pull(root)
-            except Exception as exc:
-                if finished:
-                    raise ProgramLaunchError(f"could not copy {root.name} back from the Modal sandbox") from exc
-                logger.warning("could not copy %s back from the failed Modal process", root.name)
+            if finished:
+                self.pull_outcome(root)
+            else:
+                self.pull_leftovers(root)
 
 
 __all__ = ["ModalExecutor", "ModalSession"]
