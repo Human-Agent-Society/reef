@@ -172,7 +172,7 @@ def rollout_rows(
         )
     else:
         ordered = iter(positions)
-    listed = [
+    return [
         views.get((index, repeat))
         or {
             "task": request.task_names[index],
@@ -196,7 +196,6 @@ def rollout_rows(
         }
         for index, repeat in ordered
     ]
-    return listed
 
 
 def attach_call_totals(listed: list[dict[str, Any]], kept: Mapping[tuple[int, int], RolloutCallTotals]) -> None:
