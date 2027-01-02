@@ -80,6 +80,7 @@ class TrajectoryPublisher:
         self.store = cast(SQLDataStore, store)
         self.database = cast(PostgresDataDatabase, self.store.database)
         self.queue = cast(SQLWorkQueue, queue)
+        self.queue_database = cast(PostgresCoordinationDatabase, self.queue.database)
         self.table = self.queue.database.tables.trajectory_publication
 
     def receipts(
@@ -151,7 +152,7 @@ class TrajectoryPublisher:
             "created_sequence": claim.created_sequence,
             "group_number": group_number,
         }
-        with self.database.transaction() as connection:
+        with self.queue_database.refusals_on_disk(), self.database.transaction() as connection:
             # Staged files have fresh IDs. Pin them against reclaim on this connection before the
             # work row so a slow backing store cannot block lease renewal or cancellation.
             held_segments = frozenset(row["segment_id"] for row in pending.values.values() if row["segment_id"])
