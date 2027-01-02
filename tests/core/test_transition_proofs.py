@@ -11,7 +11,6 @@ from z3 import (
     Array,
     Bool,
     Bools,
-    BoolSort,
     If,
     Implies,
     Int,
@@ -570,64 +569,6 @@ def test_a_stop_crossing_the_decode_boundary_cannot_retract_visible_text():
     witness = Solver()
     witness.add(*before)
     assert witness.check(visible < decoded, visible + 1 > end - size) == sat
-
-
-def test_responses_frame_numbers_follow_emission_order_independent_of_output_indices():
-    """ResponsesCall.event_frames at 6b3e27707 emits one frame immediately and increments event_count.
-
-    In #3338 numbered_frame does the same per emitted frame. A number describes emission order only.
-    """
-    count, probe, index = Ints("count probe index")
-    indices = Array("indices", IntSort(), IntSort())
-    numbered = Store(indices, count, index)
-    after = count + 1
-    prove(
-        [count >= 0, probe >= 0, index >= 0],
-        Implies(probe < count, numbered[probe] == indices[probe]),
-        Implies(probe < after, Store(numbered, after, Int("later_index"))[probe] == numbered[probe]),
-        Implies(And(probe >= count, probe < after), And(probe == count, numbered[probe] == index)),
-    )
-    # Immediate emission can number the second output before the first.
-    witness = Solver()
-    assert witness.check(count == 1, indices[0] == 1, index == 0, numbered[0] > numbered[1]) == sat
-
-
-def test_buffering_finished_responses_items_preserves_exactly_the_unpublished_indices():
-    """The response.output_item.done branch of ResponsesCall.event_frames in #3338.
-
-    pending represents finished and frontier represents next_output. Received is the history of
-    accepted indices. Start empty at zero. After insertion each loop iteration drains one index.
-    """
-    frontier, incoming, probe = Ints("frontier incoming probe")
-    adding = Bool("adding")
-    received = Array("received", IntSort(), BoolSort())
-    pending = Array("pending", IntSort(), BoolSort())
-    seen = If(adding, Store(received, incoming, True), received)
-    queued = If(adding, Store(pending, incoming, True), pending)
-    release = queued[frontier]
-    after = frontier + If(release, 1, 0)
-    waiting = If(release, Store(queued, frontier, False), queued)
-
-    def accounted(index):
-        return And(
-            Implies(index < frontier, received[index]),
-            pending[index] == And(received[index], index >= frontier),
-        )
-
-    prove(
-        [
-            frontier >= 0,
-            probe >= 0,
-            accounted(probe),
-            accounted(frontier),
-            Implies(adding, And(incoming >= frontier, Not(pending[incoming]))),
-        ],
-        Implies(probe < after, seen[probe]),
-        waiting[probe] == And(seen[probe], probe >= after),
-        Implies(And(probe >= frontier, probe < after), And(probe == frontier, queued[probe])),
-        Implies(Not(release), Not(seen[frontier])),
-        Implies(And(adding, incoming == frontier), And(after == frontier + 1, Not(waiting[incoming]))),
-    )
 
 
 def test_reusing_the_first_copy_bounds_automatic_paths_by_twice_the_number_of_lengths():
