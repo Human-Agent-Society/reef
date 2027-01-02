@@ -711,3 +711,56 @@ def test_a_written_option_of_the_host_cache_keeps_the_default_off(tmp_path, in_f
     preflight.share_host_cache_memory(args, () if in_file else (f"--sglang-{name.replace('_', '-')}={value}",))
     assert not args.reef_optional_host_cache
     assert not args.sglang_enable_hierarchical_cache
+
+
+def router_arguments(**values: object) -> SlimeArguments:
+    return SlimeArguments(
+        **{
+            "rollout_num_gpus": 4,
+            "rollout_num_gpus_per_engine": 1,
+            "router_policy": "cache_aware",
+            "router_assignment_mode": "random",
+            **values,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("job", "keeps"),
+    [
+        ({}, True),
+        ({"rollout_num_gpus": 0}, False),
+        ({"rollout_num_gpus": 1}, False),
+        ({"rollout_num_gpus_per_engine": 4}, False),
+        ({"rollout_num_gpus_per_engine": 2}, True),
+        ({"rollout_external": True}, False),
+        ({"sglang_config": "x.yaml"}, False),
+        ({"prefill_num_servers": 1}, False),
+    ],
+)
+def test_each_trial_stays_on_one_of_several_equal_engines(job, keeps) -> None:
+    args = router_arguments(**job)
+    preflight.keep_trials_on_engines(args, ("--lr", "1"))
+    expected = ("manual", "min_group") if keeps else ("cache_aware", "random")
+    assert (args.router_policy, args.router_assignment_mode) == expected
+
+
+@pytest.mark.parametrize("in_file", [True, False])
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("router_policy", "cache_aware"),
+        ("router_assignment_mode", "random"),
+        ("router_balance_abs_threshold", 10),
+        ("router_balance_rel_threshold", 1.2),
+    ],
+)
+def test_a_written_router_option_keeps_the_calls_where_the_deployment_sends_them(
+    tmp_path, in_file, name, value
+) -> None:
+    """Also when the value equals Slime's own default, which the parsed arguments cannot show."""
+    custom = tmp_path / "custom.yaml"
+    custom.write_text(json.dumps({name: value} if in_file else {}))
+    args = router_arguments(custom_config_path=str(custom), **{name: value})
+    preflight.keep_trials_on_engines(args, () if in_file else (f"--{name.replace('_', '-')}={value}",))
+    assert (args.router_policy, args.router_assignment_mode) == ("cache_aware", "random")

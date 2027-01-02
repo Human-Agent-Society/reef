@@ -30,6 +30,7 @@ from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import explicit_flag_names
+from reef.train.slime_backend.reef_adapters.preflight import keep_trials_on_engines
 from reef.train.slime_backend.reef_adapters.startup import loss_family_arguments, prepare_slime_arguments
 from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
 from reef.train.slime_backend.rollouts import overlaps_training
@@ -240,6 +241,8 @@ def job_slime_arguments(
     family_args, family_config = loss_family_arguments(args, family, family_arguments)
     # Harbor and prompt datasets share the same Slime data source. Only Harbor discounts across active actions.
     family_args.reef_harbor_task = parameters.harbor is not None
+    if family_args.reef_harbor_task:
+        keep_trials_on_engines(family_args, family_arguments)
     if job_options.get("use-tis") is not False and needs_importance_sampling(family_args):
         family_args.use_tis = True
         if family_args.use_score_centering:
