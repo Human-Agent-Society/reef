@@ -255,7 +255,7 @@ class HarborRolloutSession:
             settings,
             self.endpoint,
             model=model,
-            work_dir=Path(source.job_directory) / "rollouts",
+            work_dir=rollout_directory(source),
             lab=lab,
             agent=TRAINING_AGENT,
         )
@@ -413,6 +413,30 @@ def rollout_context_tokens(args: SlimeArguments) -> int | None:
 
 #: The session of the job run that the save root's record names, by its token: at most one, in the rollout manager.
 SESSIONS: dict[str, HarborRolloutSession] = {}
+#: The job directories whose trials this process has run. It stops those itself, so only the trials that a directory
+#: held before belong to a killed process.
+OWN_JOB_DIRECTORIES: set[str] = set()
+
+
+def remove_killed_trials(source: TaskJobSource) -> None:
+    """Remove the Docker sandboxes that an earlier rollout manager of the job left running when it was killed.
+
+    Only one driver of a job runs at a time, so no live process runs the trials that the job's directory already holds.
+    """
+    if source.harbor.sandbox != "docker" or source.job_directory in OWN_JOB_DIRECTORIES:
+        return
+    OWN_JOB_DIRECTORIES.add(source.job_directory)
+    trials = rollout_directory(source) / "lab" / "trials"
+    if trials.is_dir():
+        # Imported here: only a live Harbor session needs Harbor's Docker environment.
+        from reef.execution.sandbox.docker_leftovers import remove_leftover_trials
+
+        remove_leftover_trials([trial.name for trial in trials.iterdir()])
+
+
+def rollout_directory(source: TaskJobSource) -> Path:
+    """The work directory of the job's rollouts."""
+    return Path(source.job_directory) / "rollouts"
 
 
 def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | None:
@@ -434,6 +458,7 @@ def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | Non
     if model is None:
         raise RuntimeError("a task job's rollouts need the --hf-checkpoint of the scenario's model")
     source = TaskJobSource.from_record(record)
+    remove_killed_trials(source)
     top_k = head_count(args)
     chat = EngineChat(
         f"http://{args.sglang_router_ip}:{args.sglang_router_port}",
