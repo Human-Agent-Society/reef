@@ -126,11 +126,11 @@ def test_a_publication_takes_every_scenario_lock_in_one_call(store, monkeypatch)
     lock_scenarios = store.database.lock_scenarios
     locked = []
 
-    def record(connection, owner, scenarios, *, shared=()):
+    def record(connection, owner, scenarios, *, shared=(), **options):
         names = set(scenarios)
         assert not set(shared)
         locked.append(names)
-        lock_scenarios(connection, owner, names)
+        lock_scenarios(connection, owner, names, **options)
 
     monkeypatch.setattr(store.database, "lock_scenarios", record)
     new = trajectory("new", scenarios={"u": "train"})
@@ -445,10 +445,10 @@ def test_a_replacement_numbers_each_use_under_the_lock_of_its_scenario(before, m
             locked.clear()
             return digest(*args)
 
-        def record_locks(connection, owner, scenarios, *, shared=()):
+        def record_locks(connection, owner, scenarios, *, shared=(), **options):
             names = list(scenarios)
             locked.update(names)
-            lock_scenarios(connection, owner, names, shared=shared)
+            lock_scenarios(connection, owner, names, shared=shared, **options)
 
         def record_uses(connection, owner, stored):
             used.update(stored.metadata["scenarios"])

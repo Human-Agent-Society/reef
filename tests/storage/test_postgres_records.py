@@ -428,7 +428,7 @@ def test_postgres_pools_reuse_concurrent_readers_without_changing_the_next_trans
             records.transaction(read_only=True),
         ):
             with snapshot as connection:
-                assert connection.get_isolation_level() == "REPEATABLE READ"
+                assert connection.exec_driver_sql("SHOW transaction_isolation").scalar() == "repeatable read"
                 assert not connection.connection.driver_connection.autocommit
         for write in (data.database.transaction(), coordination.connection(write=True), records.transaction()):
             with write as connection:

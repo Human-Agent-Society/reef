@@ -28,7 +28,6 @@ from sqlalchemy import (
     and_,
     any_,
     cast,
-    create_engine,
     func,
     inspect,
     select,
@@ -56,6 +55,7 @@ from reef.storage.scenario.state_documents import StateStorageReads
 from reef.storage.scenario.store import OwnerReads, ScenarioSettings
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import PostgresDataStore
+from reef.storage.sql.postgres_engine import postgres_engine
 from reef.storage.sql.scenario.commits import COMMIT_WRITERS, SQLCommitHistory, commit_table
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
@@ -85,7 +85,6 @@ from reef.storage.sql.scenario.schema import (
 from reef.storage.sql.scenario.state_documents import SQLStateStorage, state_document_table
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import (
-    POSTGRES_POOL_SIZE,
     advisory_lock_key,
     advisory_lock_namespace_of,
     postgres_url,
@@ -103,13 +102,7 @@ def record_engine(database_url: str) -> Engine:
     """A connection pool of the record database at ``database_url``; the caller disposes it. ``ReefError`` without the
     PostgreSQL driver."""
     try:
-        return create_engine(
-            postgres_url(database_url),
-            pool_pre_ping=True,
-            hide_parameters=True,
-            pool_size=POSTGRES_POOL_SIZE,
-            max_overflow=0,
-        )
+        return postgres_engine(postgres_url(database_url))
     except ModuleNotFoundError:
         raise ReefError("PostgreSQL records require the reef-infra[postgres] extra") from None
 
@@ -240,10 +233,17 @@ class PostgresRecordDatabase:
         return None if storage_id is None else ScopedTable(self.settings_table, {"storage_id": storage_id})
 
     def stored_settings(self, name: str) -> ScenarioSettings | None:
-        """Read the active generation and its settings in one snapshot. None for a missing or archived name."""
-        with self.transaction(read_only=True) as connection:
-            settings = self.active_settings(connection, name)
-            return None if settings is None else SQLScenarioDatabase.read_settings_in(connection, settings)
+        """Read the active generation and its settings in one statement. None for a missing or archived name."""
+        stores, settings = self._stores, self.settings_table
+        query = (
+            select(settings.c.name, settings.c.value_json)
+            .select_from(stores.outerjoin(settings, settings.c.storage_id == stores.c.storage_id))
+            .where(stores.c.active_key.in_(active_keys([name])), stores.c.name == name)
+        )
+        with self.transaction(single_read=True) as connection:
+            rows = connection.execute(query).all()
+        # A generation without settings gives one row without a name.
+        return SQLScenarioDatabase.settings_of([row for row in rows if row[0] is not None]) if rows else None
 
     def stored_owners(self, names: Collection[str]) -> dict[str, str]:
         """The owner of each of ``names`` with an active generation (``OwnerReads.stored_owners``), in one query."""
@@ -372,7 +372,9 @@ class PostgresRecordDatabase:
             raise RuntimeError("PostgreSQL record database is closed")
         isolation = "AUTOCOMMIT" if single_read else "REPEATABLE READ" if read_only else "READ COMMITTED"
         with (
-            self._engine.connect().execution_options(isolation_level=isolation) as connection,
+            self._engine.connect().execution_options(
+                isolation_level=isolation, postgresql_readonly=read_only
+            ) as connection,
             connection.begin(),
         ):
             yield connection

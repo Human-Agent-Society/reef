@@ -269,7 +269,7 @@ def test_segment_writers_exclude_reclaim_before_waiting_for_set_holds(publishers
     original = uses.lock_uses
     checked = []
 
-    def check_order(connection, owner, metadata):
+    def check_order(connection, owner, metadata, held_now=True):
         # A queued EXCLUSIVE lock must not get between the advisory lock and a writer's ROW SHARE.
         # Probe from a second session before the writer even asks for the advisory lock.
         table = connection.dialect.identifier_preparer.format_table(store.database.segment_table)
