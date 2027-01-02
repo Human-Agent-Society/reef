@@ -22,13 +22,15 @@ logger = logging.getLogger(__name__)
 class HolderLock:
     """The lock file ``path``, as one control instance uses it.
 
-    ``descriptor`` is the open file while this instance has the lock, and None otherwise. A file system without locks
+    ``descriptor`` is the open file while this instance has the lock, and None otherwise. ``name`` is the holder that
+    this instance wrote to the file since it took the lock, or None. A file system without locks
     gives no lock: control then waits for the end of the lease, as it does on other stores.
     """
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.descriptor: int | None = None
+        self.name: str | None = None
 
     def take(self) -> str | None:
         """Take the lock if no running process has it, and return the name that the file has, which is empty at first.
@@ -63,15 +65,30 @@ class HolderLock:
             # A crash between the two calls leaves an empty name, which certifies nothing.
             os.ftruncate(self.descriptor, 0)
             os.pwrite(self.descriptor, instance_id.encode("utf-8"), 0)
+            self.name = instance_id
         except OSError as exc:
             logger.warning("could not name the holder of the control lease, so a crash costs the whole lease: %s", exc)
             self.release()
 
     def release(self) -> None:
-        """Give the lock back; safe to call repeatedly."""
-        descriptor, self.descriptor = self.descriptor, None
+        """Give the lock back; safe to call repeatedly. The file keeps its name, as when the process ends."""
+        descriptor, self.descriptor, self.name = self.descriptor, None, None
         if descriptor is not None:
             os.close(descriptor)
+
+    def forget(self, instance_id: str) -> None:
+        """Take the name ``instance_id`` out of the file and give the lock back, for a holder that goes on running: it
+        can still extend its lease. Do nothing when this instance did not write that name."""
+        descriptor = self.descriptor
+        if descriptor is None or self.name != instance_id:
+            return
+        try:
+            os.ftruncate(descriptor, 0)
+        except OSError as exc:
+            # The name would certify the end of a holder that runs, so the lock stays until the process ends.
+            logger.warning("could not clear the name of the control lease's holder: %s", exc)
+            return
+        self.release()
 
 
 __all__ = ["HolderLock"]

@@ -32,6 +32,20 @@ STEPS = st.lists(
 @example(steps=[("acquire", 0), ("crash", 0), ("acquire", 1), ("acquire", 2)])
 # The second holder ends while the file has the name of the first.
 @example(steps=[("acquire", 0), ("release", 0), ("advance", 0), ("acquire", 1), ("crash", 1), ("acquire", 2)])
+# The first holder runs on after it released, and extends its lease again.
+@example(steps=[("acquire", 0), ("release", 0), ("extend", 0), ("acquire", 1)])
+# The second holder took an expired lease while the first still had the lock, so nothing proves its end.
+@example(
+    steps=[
+        ("acquire", 0),
+        ("advance", 0),
+        ("advance", 0),
+        ("acquire", 1),
+        ("crash", 1),
+        ("acquire", 2),
+        ("acquire", 0),
+    ]
+)
 def test_only_the_lease_of_an_ended_process_is_taken_before_its_end(steps: list[tuple[str, int]]) -> None:
     """Each instance has its own connection and lock file, as its own process has. A crash drops its lock and writes
     nothing, as the kernel does; the instance that starts again in its place has a new name."""
@@ -39,7 +53,9 @@ def test_only_the_lease_of_an_ended_process_is_taken_before_its_end(steps: list[
         databases = [SQLiteCoordinationDatabase(Path(directory)) for _ in range(INSTANCES)]
         leases = [SQLControlLease(database, lease_seconds=LEASE_SECONDS) for database in databases]
         names = [f"control-{index}" for index in range(INSTANCES)]
-        ended: set[str] = set()
+        # The lock file: the instance that has the lock, and the name that it holds.
+        locked_by: str | None = None
+        written = ""
         now, number = 100.0, 0
         holder: str | None = None
         expires_at = 0.0
@@ -51,15 +67,18 @@ def test_only_the_lease_of_an_ended_process_is_taken_before_its_end(steps: list[
                 elif action == "crash":
                     assert lease.holder_lock is not None
                     lease.holder_lock.release()
-                    ended.add(name)
+                    locked_by = None if locked_by == name else locked_by
                     names[index] = f"control-{index}-{step}"
                 elif action == "acquire":
                     state = lease.acquire(name, now=now)
-                    may_take = holder in (None, name) or expires_at < now or holder in ended
+                    is_proved = locked_by is None and written == holder
+                    may_take = holder in (None, name) or expires_at < now or is_proved
                     assert (state is not None) is may_take
                     if state is not None:
                         number += holder != name or expires_at < now
                         holder, expires_at = name, now + LEASE_SECONDS
+                        if locked_by is None:
+                            locked_by = written = name
                         assert (state.instance_id, state.number, state.expires_at) == (name, number, expires_at)
                 elif action == "extend":
                     assert (lease.extend(name, now=now) is not None) is (holder == name)
@@ -67,6 +86,8 @@ def test_only_the_lease_of_an_ended_process_is_taken_before_its_end(steps: list[
                         expires_at = now + LEASE_SECONDS
                 else:
                     assert lease.release(name, now=now) is (holder == name and expires_at >= now)
+                    if locked_by == name:
+                        locked_by, written = None, ""
                     if holder == name and expires_at >= now:
                         expires_at = now
                     # The next step comes later than the release, as it does on a real clock.

@@ -98,7 +98,7 @@ class SQLControlLease(ControlLease):
                 self.write_state(connection, ControlLeaseState(instance_id, held.number, moment), existed=True)
         # The lock ends after the row: another instance that gets it finds a lease that ended.
         if self.holder_lock is not None:
-            self.holder_lock.release()
+            self.holder_lock.forget(instance_id)
         return is_holder
 
     def number_in(self, connection: Connection) -> int:
