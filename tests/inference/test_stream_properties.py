@@ -27,7 +27,7 @@ from reef.inference.chat_streaming import (
     stored_stream_events,
     stream_error_frame,
 )
-from reef.inference.dialects import event_bytes, for_litellm
+from reef.inference.dialects import event_bytes, for_conversion
 
 pytestmark = pytest.mark.property
 
@@ -236,8 +236,8 @@ def test_conversion_is_idempotent_and_filters_each_choice_by_its_own_finish_reas
     ]
     reply = {"choices": choices, "usage": {"completion_tokens": 5}}
     original = json.dumps(reply)
-    converted = for_litellm(reply)
-    assert for_litellm(converted) == converted
+    converted = for_conversion(reply)
+    assert for_conversion(converted) == converted
     assert json.dumps(reply) == original and converted["usage"] == reply["usage"]
     for index, (result, reason) in enumerate(zip(converted["choices"], reasons, strict=True)):
         assert result["index"] == index and result["finish_reason"] == reason and result["message"]["content"] == text
