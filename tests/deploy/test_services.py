@@ -1451,9 +1451,9 @@ def test_a_checkpoint_reaches_control_when_it_is_stored_and_waits_for_no_interva
             woken.set()
 
     class LateSteps(StepComponent):
-        """Saves its checkpoints after the worker looked and waits."""
+        """Saves its checkpoints after the worker looked and waits, and ends the job only after ``released``."""
 
-        looked = threading.Event()
+        looked, released = threading.Event(), threading.Event()
 
         def status(self, job_id: str) -> JobStatus:
             status = super().status(job_id)
@@ -1463,7 +1463,9 @@ def test_a_checkpoint_reaches_control_when_it_is_stored_and_waits_for_no_interva
         def run(self, job: TrainingJob, directory: Path) -> Mapping[str, object]:
             assert self.looked.wait(20)
             time.sleep(0.2)
-            return super().run(job, directory)
+            result = super().run(job, directory)
+            assert self.released.wait(40)
+            return result
 
     with closing(memory_coordination(lease_seconds=300)) as coordination:
         queue = coordination.work_queue
@@ -1484,6 +1486,10 @@ def test_a_checkpoint_reaches_control_when_it_is_stored_and_waits_for_no_interva
             assert watched.wait(20)
             queue.append(queued_step())
             assert woken.wait(20)
+            (item,) = queue.items(JOBS_QUEUE)
+            assert item.progress
+            assert item.state == "running"
         finally:
+            LateSteps.released.set()
             watcher.stop()
             worker.stop()
