@@ -56,7 +56,9 @@ Lists the artifacts of a scenario, newest first.
        ``{"kind": "item", "item", "uri", "version"}``.
 
    ``metrics`` : object
-       The metrics of a training or sync row.
+       The metrics of a training or sync row. The row of a trained checkpoint has ``training_software``: the
+       ``versions`` of the packages that trained it, the ``commits`` of those installed from Git, and the SHA-256
+       ``sources`` of Reef, Slime and Megatron as they were on the training service's machine.
 
 **Example:**
 
