@@ -8,6 +8,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import takewhile
+from typing import Any
 
 from sqlalchemy import (
     CTE,
@@ -16,13 +17,17 @@ from sqlalchemy import (
     Float,
     FromClause,
     Select,
+    String,
+    Subquery,
     Text,
+    and_,
     bindparam,
     case,
     cast,
     column,
     extract,
     func,
+    literal_column,
     select,
     true,
     union_all,
@@ -34,12 +39,15 @@ from sqlalchemy.engine import Connection, RowMapping
 from reef.core.work.queue import ATTEMPT_STARTED_AT, HELD_STATES, OPEN_STATES, RUN_SCOPE, WorkItem
 from reef.protocol.base import canonical_json, require_text
 from reef.storage.coordination.work_queue import FairGroup, WorkBacklog, WorkQueue, check_kinds
-from reef.storage.sql.coordination.schema import ready_item
+from reef.storage.sql.coordination.schema import id_prefix, queue_order, ready_item
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkRows, item_from_row, queue_operation
 
 #: How many items a claim reads before it takes the first one that is still free. Workers that look at the same time
 #: read the same items, so more workers than this can find all of them taken, and look again.
 CANDIDATES = 32
+
+#: A literal, as in the condition of the indexes of the fair groups, so that both databases use these indexes.
+QUEUED = literal_column("'queued'", String)
 
 #: How often a claim looks without a lock before it looks under the lock.
 UNLOCKED_CLAIMS = 3
@@ -84,7 +92,8 @@ class SQLWorkClaims(SQLWorkPart):
     ``database`` and ``table`` are its database and its item table. ``ready`` is the SQL condition of an item that waits for no more than a worker,
     and ``takeable`` adds the queue and the kinds of one look. ``take`` claims the oldest such item under the
     counter of its queue, with a fair order between groups when the caller asks for one. ``next_ids`` and ``backlog`` read
-    without the counter.
+    without the counter. ``statements`` keeps the query of each form of a claim (its fair group, whether it names items,
+    and whether it holds the counter), because to build one takes longer than to run it.
 
     Purpose: ``SQLWorkQueue.claims``.
     """
@@ -94,18 +103,7 @@ class SQLWorkClaims(SQLWorkPart):
         self.rows = rows
         self.database = rows.database
         self.table = rows.table
-
-    @staticmethod
-    def _group_key(col: ColumnElement[str], dialect: str) -> ColumnElement[str]:
-        """The ``"id_prefix"`` group of the item ID ``col`` (``WorkQueue.take``)."""
-        position = func.instr if dialect == "sqlite" else func.strpos
-        first = position(col, ":")
-        second = position(func.substr(col, first + 1), ":")
-        return case(
-            (first == 0, col),
-            (second == 0, func.substr(col, 1, first - 1)),
-            else_=func.substr(col, 1, first + second - 1),
-        )
+        self.statements: dict[tuple[FairGroup | None, bool, bool], Select[tuple[object, ...]]] = {}
 
     @cached_property
     def ready(self) -> ColumnElement[bool]:
@@ -215,23 +213,30 @@ class SQLWorkClaims(SQLWorkPart):
         return self.take_locked(claim)
 
     def look(self, claim: ClaimRequest, moment: float) -> dict[str, object]:
-        """The values of ``takeable`` for ``claim``."""
-        return {"look_queue": claim.queue, "look_kinds": claim.kinds, "look_moment": moment}
+        """The values of ``takeable`` and of ``chosen`` for ``claim``."""
+        return {
+            "look_queue": claim.queue,
+            "look_kinds": claim.kinds,
+            "look_moment": moment,
+            "look_excluded": sorted(claim.exclude_item_ids),
+            "look_named": sorted(claim.item_ids or ()),
+        }
 
-    def chosen(self, claim: ClaimRequest) -> list[ColumnElement[bool]]:
-        """The conditions of ``claim`` on the item IDs."""
-        conditions: list[ColumnElement[bool]] = []
-        if claim.exclude_item_ids:
-            conditions.append(self.table.c.item_id.not_in(sorted(claim.exclude_item_ids)))
-        if claim.item_ids is not None:
-            conditions.append(self.table.c.item_id.in_(sorted(claim.item_ids)))
+    def chosen(self, named: bool) -> list[ColumnElement[bool]]:
+        """The conditions of a claim on the item IDs: not one of ``look_excluded`` and, of ``named`` items, one of
+        ``look_named``."""
+        conditions: list[ColumnElement[bool]] = [
+            self.table.c.item_id.not_in(bindparam("look_excluded", expanding=True))
+        ]
+        if named:
+            conditions.append(self.table.c.item_id.in_(bindparam("look_named", expanding=True)))
         return conditions
 
     def group_of(self, table: FromClause, fair_group: FairGroup) -> ColumnElement[str]:
-        """The fair group of an item of ``table``, the item table or an alias of it."""
-        if fair_group == "scenario":
-            return table.c.scenario
-        return self._group_key(table.c.item_id, "postgresql" if self.database.locks_rows else "sqlite")
+        """The fair group of an item of ``table``, the item table or an alias of it, as the indexes have it."""
+        scenario = fair_group == "scenario"
+        group = table.c.scenario if scenario else id_prefix(table.c.item_id, sqlite=not self.database.locks_rows)
+        return self.database.code_point_order(group)
 
     def held_counts(self, fair_group: FairGroup) -> CTE:
         """The number of held items of the queue ``look_queue`` for each fair group that has one."""
@@ -253,15 +258,28 @@ class SQLWorkClaims(SQLWorkPart):
         )
 
     def candidates(self, claim: ClaimRequest) -> Select[tuple[object, ...]]:
-        """The first ``CANDIDATES`` items that ``claim`` can take, in the order in which successive claims take them.
+        """The first ``CANDIDATES`` items that ``claim`` can take, in the order in which successive claims take them."""
+        form = (claim.fair_group, claim.item_ids is not None, False)
+        if form not in self.statements:
+            self.statements[form] = self.in_order(*form[:2], select(*self.offered_columns), CANDIDATES)
+        return self.statements[form]
 
-        In a fair order, the item at place ``n`` of its group is taken when the group holds ``n`` items more than now.
-        So workers that look at the same time take from different groups, as they do one after the other.
-        """
-        item = self.table
-        order_sequence = func.coalesce(item.c.queue_sequence, item.c.created_sequence)
-        columns = [
-            item.c[name]
+    def first(self, claim: ClaimRequest) -> Select[tuple[object, ...]]:
+        """The first item that ``claim`` can take, for a transaction that holds the counter."""
+        form = (claim.fair_group, claim.item_ids is not None, True)
+        if form not in self.statements:
+            item = self.table
+            # SQLite has one writer. PostgreSQL skips an item that a statement without the counter locked.
+            locks = self.database.locks_rows
+            query = self.in_order(*form[:2], select(item), CANDIDATES if locks else 1).limit(1)
+            self.statements[form] = query.with_for_update(skip_locked=True, of=item) if locks else query
+        return self.statements[form]
+
+    @cached_property
+    def offered_columns(self) -> list[ColumnElement[Any]]:
+        """The columns of an item that ``claim_candidate`` needs."""
+        return [
+            self.table.c[name]
             for name in (
                 "item_id",
                 "serial_key",
@@ -272,31 +290,88 @@ class SQLWorkClaims(SQLWorkPart):
                 "metadata_json",
             )
         ]
-        conditions = [*self.takeable, *self.chosen(claim)]
-        if claim.fair_group is None:
-            return select(*columns).where(*conditions).order_by(order_sequence).limit(CANDIDATES)
-        group = self.database.code_point_order(self.group_of(item, claim.fair_group))
-        place = func.row_number().over(partition_by=group, order_by=order_sequence)
-        waiting = (
-            select(item.c.item_id, group.label("group_key"), order_sequence.label("turn"), place.label("place"))
-            .where(*conditions)
-            .subquery("waiting")
-        )
-        held = self.held_counts(claim.fair_group)
-        level = func.coalesce(held.c.active_count, 0) + waiting.c.place
+
+    def in_order(
+        self, fair_group: FairGroup | None, named: bool, query: Select[tuple[object, ...]], count: int
+    ) -> Select[tuple[object, ...]]:
+        """``query``, which reads columns of the item table, for the first ``count`` items that a claim can take.
+
+        In a fair order, the item at place ``n`` of its group is taken when the group holds ``n`` items more than now.
+        So workers that look at the same time take from different groups, as they do one after the other.
+        """
+        item = self.table
+        if fair_group is None:
+            conditions = (*self.takeable, *self.chosen(named))
+            return query.where(*conditions).order_by(queue_order(item)).limit(count)
+        held = self.held_counts(fair_group)
+        waiting = self.waiting(fair_group, named, held, count)
+        place = func.row_number().over(partition_by=waiting.c.group_key, order_by=waiting.c.turn)
+        level = func.coalesce(held.c.active_count, 0) + place
         first = (
-            select(waiting.c.item_id, level.label("level"), waiting.c.turn)
+            select(waiting.c.queue, waiting.c.item_id, level.label("level"), waiting.c.turn)
             .select_from(waiting.outerjoin(held, held.c.group_key == waiting.c.group_key))
             .order_by(level, waiting.c.turn)
-            .limit(CANDIDATES)
+            .limit(count)
             .subquery("first")
         )
-        return (
-            select(*columns)
-            .join_from(first, item, item.c.item_id == first.c.item_id)
-            .where(item.c.queue == bindparam("look_queue"))
-            .order_by(first.c.level, first.c.turn)
+        found = and_(item.c.queue == first.c.queue, item.c.item_id == first.c.item_id)
+        # Each item is there. The outer join makes SQLite, which does not know that ``first`` is short, look up the items
+        # of ``first``; PostgreSQL knows it, and cannot lock the rows of an outer join.
+        look_up = query.join_from(first, item, found, isouter=not self.database.locks_rows)
+        return look_up.order_by(first.c.level, first.c.turn)
+
+    def waiting(self, fair_group: FairGroup, named: bool, held: CTE, count: int) -> Subquery:
+        """The queue, the ID, the group and the ``queue_order`` of items that a claim can take, with at least the first
+        ``count`` of its fair order among them.
+
+        A claim of named items reads these. Any other claim steps through the groups of the queue in their index, reads
+        the first item of each, and keeps the ``count`` groups whose first items come first: ``count`` items come before
+        each item of another group. So its work grows with the groups and not with the items that wait.
+        """
+        item = self.table
+        group = self.group_of(item, fair_group)
+        if named:
+            columns = (item.c.queue, item.c.item_id, group.label("group_key"), queue_order(item).label("turn"))
+            return select(*columns).where(*self.takeable, *self.chosen(named)).subquery("waiting")
+        queued = (item.c.queue == bindparam("look_queue"), item.c.state == QUEUED)
+        first_group = select(func.min(group)).where(*queued).scalar_subquery()
+        groups = select(first_group.label("group_key")).cte("fair_groups", recursive=True)
+        next_group = select(func.min(group)).where(*queued, group > groups.c.group_key).correlate(groups)
+        groups = groups.union_all(select(next_group.scalar_subquery()).where(groups.c.group_key.is_not(None)))
+        heads = self.first_of_each(groups, fair_group, 1).subquery("heads")
+        best = (
+            select(heads.c.group_key)
+            .select_from(heads.outerjoin(held, held.c.group_key == heads.c.group_key))
+            .order_by(func.coalesce(held.c.active_count, 0), heads.c.turn)
+            .limit(count)
+            .subquery("best")
         )
+        return self.first_of_each(best, fair_group, count).subquery("waiting")
+
+    def first_of_each(
+        self, groups: FromClause, fair_group: FairGroup, count: int
+    ) -> Select[tuple[str, str, str, int]]:
+        """The first ``count`` items of each of ``groups`` that a claim which names no items can take, with the columns
+        of ``waiting``."""
+        item = self.table
+        turn = queue_order(item)
+        look = (
+            select(item.c.queue, item.c.item_id, turn.label("turn"))
+            .where(*self.takeable, *self.chosen(False), item.c.state == QUEUED)
+            .where(self.group_of(item, fair_group) == groups.c.group_key)
+            .order_by(turn)
+            .limit(count)
+            .correlate(groups)
+        )
+        if self.database.locks_rows:
+            found = look.lateral("found")
+            columns = select(found.c.queue, found.c.item_id, groups.c.group_key, found.c.turn)
+            return columns.select_from(groups.join(found, true()))
+        # SQLite has no LATERAL, and looks the items up by their IDs.
+        ids = look.with_only_columns(item.c.item_id)
+        found_here = and_(item.c.queue == bindparam("look_queue"), item.c.item_id.in_(ids))
+        columns = select(item.c.queue, item.c.item_id, groups.c.group_key, turn.label("turn"))
+        return columns.select_from(groups.join(item, found_here))
 
     def claim_candidate(
         self, connection: Connection, claim: ClaimRequest, rows: Sequence[RowMapping], moment: float
@@ -372,31 +447,17 @@ class SQLWorkClaims(SQLWorkPart):
 
     def take_locked(self, claim: ClaimRequest) -> WorkItem | None:
         """Claim the first item of ``claim`` under the lock of the counter, which no other change can pass."""
-        item = self.table
-        chosen = self.chosen(claim)
+        chosen = self.chosen(claim.item_ids is not None)
         # Most looks find nothing: read first, so that an idle worker takes no write lock. The write runs the query
         # again, so an item that another worker took meanwhile is not taken twice.
         with self.database.read() as connection:
             look = self.look(claim, self.database.moment(claim.now))
             if connection.execute(self.any_takeable.where(*chosen), look).first() is None:
                 return None
-        query = select(item).where(*self.takeable, *chosen)
-        order_sequence = func.coalesce(item.c.queue_sequence, item.c.created_sequence)
-        if claim.fair_group is None:
-            query = query.order_by(order_sequence).limit(1)
-        else:
-            held = self.held_counts(claim.fair_group)
-            query = (
-                query.select_from(item.outerjoin(held, held.c.group_key == self.group_of(item, claim.fair_group)))
-                .order_by(func.coalesce(held.c.active_count, 0), order_sequence)
-                .limit(1)
-            )
-        if self.database.locks_rows:
-            query = query.with_for_update(skip_locked=True, of=item)
         with self.database.write_queues((claim.queue,)) as (connection, counters):
             # The wait for the counter can be longer than a lease, which starts now.
             moment = self.database.moment(claim.now)
-            found = connection.execute(query, self.look(claim, moment)).mappings().first()
+            found = connection.execute(self.first(claim), self.look(claim, moment)).mappings().first()
             if found is None:
                 return None
             return self.rows.write_item(

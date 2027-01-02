@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
-from reef.artifact import git_lfs_local
 from reef.artifact.artifact import ArtifactPublicationError
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_client import GitClient
@@ -209,10 +208,10 @@ def link_lfs_objects(
                     stored.parent.mkdir(parents=True, exist_ok=True)
                 written.chmod(0o555 if status.st_mode & stat.S_IXUSR else 0o444)
                 if durable:
-                    git_lfs_local.fsync_file(written)
+                    durable_files.fsync_file(written)
                 os.replace(written, stored)
             if durable:
-                git_lfs_local.fsync_file(stored)
+                durable_files.fsync_file(stored)
                 durable_files.fsync_dir(stored.parent)
         finally:
             written.unlink(missing_ok=True)

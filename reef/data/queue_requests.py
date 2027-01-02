@@ -48,6 +48,9 @@ from reef.storage.sql.coordination.work_queue_claims import UNLOCKED_CLAIMS
 
 logger = logging.getLogger(__name__)
 
+#: The error of an item whose assignment alone exceeds the response limit.
+OVERSIZED_ITEM_ERROR = f"no worker can receive this item: its JSON is larger than {MAX_REQUEST_BYTES >> 20} MiB"
+
 
 class EmptyPollError(ReefError):
     """No assignment was made. Leave the poll uncommitted so it can wait outside the transaction."""
@@ -203,20 +206,19 @@ def mutation_receipt(
     action: str,
     body: dict[str, JsonValue],
     recovery_limit: int,
-    excluded_item_ids: set[str],
     next_ids: Collection[str] | None,
 ) -> dict[str, JsonValue]:
     """Apply one changing ``action`` in the transaction of ``bound`` and give its token-free receipt.
 
     Input: the transaction-bound queue, the caller's ``role`` and ``secret``, the queue ``name``, the ``item_id`` of
-    the path, the ``action``, the authorized request body, the most expired items to requeue, the IDs that a claim
-    skips, and the only IDs that it can take, or None for any. Output: ``{"status": <HTTP status>, "body": <reply>}``.
+    the path, the ``action``, the authorized request body, the most expired items to requeue, and the only IDs
+    that a claim can take, or None for any. Output: ``{"status": <HTTP status>, "body": <reply>}``.
     The reply has no lease tokens, but the function checks its size with the leases that the caller attaches later.
 
     Failures: ``EmptyPollError`` for a claim without assignments or a recovery without expired items.
-    ``QueueResponseTooLargeError`` when the reply exceeds the response limit, so that the transaction rolls back. For
-    a claim of one oversized assignment, the function first adds its ID to ``excluded_item_ids``. Each operation
-    also raises its own errors, such as ``PermissionError`` or ``WorkConflictError``.
+    ``QueueResponseTooLargeError`` when the reply exceeds the response limit, so that the transaction rolls back. A
+    claim of one oversized assignment commits instead: no worker can ever receive this item, so it ends as failed, and
+    the reply holds no assignment. Each operation also raises its own errors, such as ``PermissionError`` or ``WorkConflictError``.
     """
     if action == "requeue-expired":
         return {"status": 200, "body": requeue_expired_reply(bound, role, body, recovery_limit)}
@@ -246,7 +248,6 @@ def mutation_receipt(
             action,
             body,
             secret,
-            exclude_item_ids=excluded_item_ids,
             next_ids=next_ids,
         )
         if action == "claims" and not reply["assignments"]:
@@ -258,12 +259,12 @@ def mutation_receipt(
         encode_response(with_leases(reply, action, secret, bound, replayed=False))
     except QueueResponseTooLargeError:
         assignments = cast(list[dict[str, JsonValue]], reply["assignments"]) if action == "claims" else []
-        if len(assignments) == 1:
-            # The assignment rolls back. Skip only this oversized row for this poll.
-            skipped_id = read_text(assignments[0], RESOURCES[name].id_field)
-            excluded_item_ids.add(skipped_id)
-            logger.warning("Skipping oversized %s assignment %s", name, skipped_id)
-        raise
+        if len(assignments) != 1:
+            raise
+        oversized = read_text(assignments[0], RESOURCES[name].id_field)
+        logger.error("The %s item %s is too large for a worker to receive, and ends as failed", name, oversized)
+        bound.fail(name, oversized, read_text(body, "worker_id"), OVERSIZED_ITEM_ERROR, retryable=False)
+        reply = {**reply, "assignments": []}
     return {"status": status, "body": reply}
 
 
@@ -324,19 +325,16 @@ def queue_request(
     # A maintenance request can change each queue.
     queues = (name,) if name in CONTRACTS else tuple(CONTRACTS)
     recovery_limit = 16
-    excluded_item_ids: set[str] = set()
     next_ids: tuple[str, ...] | None = None
     looks = 0
-    # An oversized reply rolls back. Try again with one item: a claim skips each oversized assignment, and a
-    # recovery of one oversized item commits without it.
+    # An oversized reply rolls back. Try again with one item: a claim ends an oversized item as failed, and a recovery
+    # of one oversized item commits without it.
     while True:
         if action == "claims":
             _, claim_kinds, _, _, fair_group, item_ids = parse_claim_request(queue, CONTRACTS[name], body)
             # Look for work first and for a receipt after it: a request of the same key that commits between the two
             # looks has its receipt seen, so this one replays it instead of answering that nothing came.
-            next_ids = queue.claims.next_ids(
-                name, claim_kinds, exclude_item_ids=excluded_item_ids, fair_group=fair_group, item_ids=item_ids
-            )
+            next_ids = queue.claims.next_ids(name, claim_kinds, fair_group=fair_group, item_ids=item_ids)
             if not next_ids and not has_active_receipt(queue, request_id):
                 raise EmptyPollError
             looks += 1
@@ -347,7 +345,6 @@ def queue_request(
             check_fields(body)
             if not queue.maintenance.has_expired() and not has_active_receipt(queue, request_id):
                 raise EmptyPollError
-        previous_excluded = len(excluded_item_ids)
         operation = partial(
             mutation_receipt,
             role=role,
@@ -357,7 +354,6 @@ def queue_request(
             action=action,
             body=body,
             recovery_limit=recovery_limit,
-            excluded_item_ids=excluded_item_ids,
             next_ids=next_ids,
         )
         try:
@@ -369,7 +365,7 @@ def queue_request(
             if not next_ids:
                 raise
         except QueueResponseTooLargeError:
-            if action == "claims" and (len(excluded_item_ids) > previous_excluded or body.get("limit", 1) != 1):
+            if action == "claims" and body.get("limit", 1) != 1:
                 body = {**body, "limit": 1}
             elif action == "requeue-expired" and recovery_limit > 1:
                 recovery_limit = 1

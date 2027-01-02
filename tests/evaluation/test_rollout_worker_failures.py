@@ -10,6 +10,7 @@ from dataclasses import replace
 from itertools import cycle, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import pytest
 from hypothesis import example, given, settings
@@ -689,6 +690,17 @@ def test_a_cancel_during_the_stop_of_a_trial_neither_cuts_its_cleanup_nor_gets_l
     assert cleaned == [True]
 
 
+def hold_attempt_clock(monkeypatch, queue):
+    """Hold the clocks of ``queue`` and of its template worker until the returned event is set, which moves both by a
+    second. So a stall of the test process uses up no attempt. The timer that ends a build runs on real time."""
+    expired = threading.Event()
+    now = time.time()
+    clock = SimpleNamespace(monotonic=lambda: now + expired.is_set())
+    monkeypatch.setattr(queue.database, "current_time", clock.monotonic)
+    monkeypatch.setattr("reef.evaluation.service.template_worker.time", clock)
+    return expired
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("initial", ["ready", "busy", "timeout", "failure"])
 def test_template_retry_reuses_stored_files_until_the_queue_commits_one_success(monkeypatch, tmp_path, initial):
@@ -716,6 +728,7 @@ def test_template_retry_reuses_stored_files_until_the_queue_commits_one_success(
 
     with monkeypatch.context() as patch:
         if initial == "timeout":
+            hold_attempt_clock(patch, queue)
             patch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.3)
             patch.setattr("reef.evaluation.service.template_worker.TEMPLATE_FIRST_RETRY_S", 1)
         assert worker.run_once()
@@ -737,21 +750,23 @@ def test_template_retry_reuses_stored_files_until_the_queue_commits_one_success(
 @pytest.mark.integration
 @pytest.mark.parametrize("behavior", [*DEADLINE_BEHAVIORS, "expired lookup"])
 def test_template_deadline_covers_lookup_and_build_and_fences_late_results(monkeypatch, tmp_path, behavior):
+    queue = memory_coordination().work_queue
     endpoints = OpenEndpoints(tmp_path)
     resolve = endpoints.task_version
 
+    expired = hold_attempt_clock(monkeypatch, queue)
+    monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.3)
+
     def slow_lookup(rollout):
-        time.sleep(0.05)
+        expired.set()
         return resolve(rollout)
 
     if behavior == "expired lookup":
         monkeypatch.setattr(endpoints, "task_version", slow_lookup)
-        monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.02)
         builder = RecordedBuilder()
     else:
-        monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.3)
         builder = DeadlineBuilder(behavior)
-    queue = memory_coordination().work_queue
+        builder.cancelled = expired
     value = e2b_rollout()
     item_id = template_item_id(value.evaluation_id, value.task_index)
     queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))

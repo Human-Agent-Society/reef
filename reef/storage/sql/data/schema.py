@@ -596,6 +596,19 @@ class OrderedRequestLookup(SchemaStep):
         )
 
 
+class EntryMarks(SchemaStep):
+    """Version 15 to 16 of the data tables: ``data_record_node`` gets ``inherited_count`` and ``entry_marks``, which
+    stay NULL in the stored nodes. The version changes, so that an earlier Reef refuses the tables: it would read all
+    entries of a parent for a node that inherits only some of them."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        present = {column["name"] for column in inspect(connection).get_columns("data_record_node", schema)}
+        name = connection.dialect.identifier_preparer.format_table(Table("data_record_node", MetaData(schema=schema)))
+        for column, kind in (("inherited_count", "BIGINT"), ("entry_marks", "TEXT")):
+            if column not in present:
+                connection.exec_driver_sql(f"ALTER TABLE {name} ADD COLUMN {column} {kind}")
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -612,6 +625,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     DataPreconditions(),
     OrderedRequestLookup(),
     SeparateTokenIds(),
+    EntryMarks(),
 )
 
 

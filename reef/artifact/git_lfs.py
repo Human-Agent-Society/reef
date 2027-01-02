@@ -41,7 +41,7 @@ from reef.artifact.git_lfs_contents import (
     read_manifest,
     token_config,
 )
-from reef.artifact.git_lfs_local import file_state, fsync_local_refs, fsync_tree
+from reef.artifact.git_lfs_local import file_state, fsync_local_refs
 from reef.artifact.git_lfs_objects import LFS_ATTRIBUTES, LocalLFSObjects
 from reef.artifact.git_lfs_refs import HUB_REFS, REEF_REFS, REF_LAYOUTS, RefLayout, encoded_scenario, read_remote_refs
 from reef.artifact.git_lfs_tree import removal, same_file, text_change, tree_change
@@ -601,7 +601,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                         linked_unreadable.append(target)
                 for path, text in files.items():
                     (tree / path).write_text(text, encoding="utf-8")
-                fsync_tree(tree, skip_files=linked_unreadable)
+                durable_files.fsync_tree(tree, skip_files=linked_unreadable)
                 tree.rename(destination)
                 durable_files.fsync_dir(destination.parent)
             pin_checkout(destination)

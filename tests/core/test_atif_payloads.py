@@ -272,7 +272,7 @@ def test_private_fields_stay_in_extra_and_tools_take_the_function_schema() -> No
     ]
     system, user, assistant, results = call.entries
     assert system[0]["message"] == [{"type": "text", "text": "Be precise"}]
-    assert system[0]["extra"]["reef"]["patch"] == {"[]": {"0": {"~": {"cache_control": {"=": {"type": "ephemeral"}}}}}}
+    assert "extra" not in system[0] and call.call["marks"][0] == [0, [0], {"type": "ephemeral"}]
     assert user[0]["message"][1] == {
         "type": "image",
         "source": {"media_type": "image/png", "path": "data:image/png;base64,AAAA"},

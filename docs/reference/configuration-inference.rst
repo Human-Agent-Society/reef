@@ -49,7 +49,9 @@ the section.
      - string
      - ``engines`` when an engine key is set, else the training backend's own
      - How a weight-training deployment serves: ``engines``, ``trainer`` (the training backend serves), ``none``
-       (nothing serves) or a ``module:Factory`` runtime.
+       (nothing serves) or a ``module:Factory`` runtime. Without ``training.backend``, ``reef serve`` refuses this
+       key, ``inference.serving-config``, ``inference.prefix-sharing`` and an ``inference.max-loaded-adapters``
+       above 1, because no engine reads them.
    * - ``inference.backend``
      - string
      - ``sglang``
@@ -242,18 +244,29 @@ Keep conversations in host memory
 
 An agent that waits for a tool has no request in the engine, so the engine can drop its conversation from the GPU's KV
 cache and compute it again at the next call. SGLang's option ``enable-hierarchical-cache`` keeps a copy in the host's
-memory instead. Set it under ``inference.options``, or as ``sglang-enable-hierarchical-cache`` for Slime's rollout
-engines. It is off by default, because it pins that memory and SGLang does not support it for every model.
+memory instead. Reef turns it on for its SGLang engines and for Slime's rollout engines, with up to half of the host's
+free memory. An engine that cannot build it, for lack of memory or because SGLang does not support it for the model,
+logs the reason and starts with its GPU cache only.
 
-- Without a size, each engine takes the share of the host's free memory that matches its share of the host's GPUs: all
-  engines together at most 75%, and each at most twice its GPU cache. SGLang first keeps 10 GiB free. An engine fails to
-  start when less is free. ``hicache-size`` sets the gigabytes of each engine, and ``hicache-ratio`` the multiple of its
-  GPU cache.
+To turn it off, set ``enable-hierarchical-cache: false`` under ``inference.options``, or
+``sglang-enable-hierarchical-cache: false`` for Slime's rollout engines. With ``true``, all engines together take up to
+75% of the free memory, and an engine that cannot build the cache fails to start. Reef leaves the option as it is:
+
+- for engines that share their GPUs with the training or go to host memory between steps, and with ``sglang-config``
+- with an option that excludes it or sets its size, such as ``disable-radix-cache``, ``enable-lmcache`` or
+  ``hicache-size``
+- for the local engine of a deployment that trains no weights
+
+The size:
+
+- Without a size, each engine takes the share of the host's free memory that matches its share of the host's GPUs, and
+  at most twice its GPU cache. SGLang first keeps 10 GiB free. ``hicache-size`` sets the gigabytes of each engine, and
+  ``hicache-ratio`` the multiple of its GPU cache. Each needs ``enable-hierarchical-cache: true``.
 - Containers that share one host's memory without a memory limit of their own do not see each other's engines. Set
   ``hicache-size`` there.
 - Size it for all open conversations: agents at once, times the tokens of a conversation, times the KV bytes of a token.
   For Qwen3-4B, which has 147 kB per token, 10,000 tokens take 1.5 GB.
-- SGLang reserves the memory when it starts, which took 39 seconds for 24 GB.
+- The engine reserves the memory when it starts. Two engines on one host took 14 seconds for 110 GB each.
 - A weight update clears this copy too, so no call uses KV of earlier weights.
 
 One RTX 4090 with Qwen3-4B, SGLang 0.5.23 and 3-second tools ran this many calls per second. Each rollout has 12 calls
