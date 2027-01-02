@@ -237,14 +237,15 @@ class AtifCall:
 
 
 def is_anthropic_response(response: object) -> bool:
-    """Whether ``response`` is an Anthropic message, or the record of a stream of one (``recorded_response``)."""
+    """Whether ``response`` is an Anthropic message or error, or the record of a stream of one (``recorded_response``).
+    A Chat Completions error has no ``type`` beside its ``error``."""
     if not isinstance(response, Mapping):
         return False
     if response.get("stream") is not True:
-        return response.get("type") == "message"
+        return response.get("type") in ("message", "error")
     # A server can send a ping before the message starts.
     first = next((event for event in recorded_events(response) if event.get("type") != "ping"), {})
-    return first.get("type") == "message_start"
+    return first.get("type") in ("message_start", "error")
 
 
 def payload_provider(payload: Mapping[str, Any]) -> str | None:

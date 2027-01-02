@@ -571,3 +571,16 @@ def test_a_call_continues_the_kept_stream_whose_reply_it_resends(
 def test_a_kept_stream_that_cannot_be_read_has_no_reply(response: JsonValue) -> None:
     key = call_key({"messages": [USER], "response": response})
     assert key is not None and key.reply_count == 0
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_a_failed_messages_call_stays_in_its_conversation(streamed: bool) -> None:
+    error: JsonValue = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+    failed = {"stream": True, "body": f"event: error\ndata: {json.dumps(error)}\n\n"} if streamed else error
+    resent: JsonValue = [USER, {"role": "assistant", "content": "one"}, USER]
+    first = {"messages": [USER], "response": raw_stream("anthropic", "one", 2)}
+    records = [
+        AgentRecord("first", "s", RequestType.INFERENCE, first, 0.0),
+        AgentRecord("failed", "s", RequestType.INFERENCE, {"messages": resent, "response": failed}, 1.0),
+    ]
+    assert conversations(records) == [records]
