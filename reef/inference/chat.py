@@ -30,6 +30,7 @@ import jinja2
 import orjson
 
 from reef.core.chat_requests import prompt_text_parts
+from reef.core.control_tokens import ControlTokens
 from reef.core.errors import UpstreamStatusError
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
@@ -297,6 +298,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         self.decoding_tokenizer = tokenizer
         self.decoding_lock = threading.Lock() if tokenizer is None else self.tokenizer_lock
         self.prompt_encoder: PromptEncoder | None = None
+        # The control tokens of the tokenizer that renders prompts; None before the first render.
+        self.control_tokens: ControlTokens | None = None
         self._tool_call_parser = tool_call_parser.strip() if tool_call_parser else None
         # Sampling values applied when the client omits a parameter. Native
         # generate routes have engine defaults (temperature 1.0), NOT the
@@ -711,14 +714,19 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         encoder = self.prompt_encoder
         if encoder is not None and not shapes_only_text(tokenizer.apply_chat_template, render_kwargs):
             encoder = None
+        render_kwargs["add_generation_prompt"] = True
         with self.tokenizer_lock:
+            if self.control_tokens is None:
+                self.control_tokens = ControlTokens(tokenizer)
+            control_tokens = self.control_tokens
             try:
-                rendered = tokenizer.apply_chat_template(
-                    template_messages,
-                    tokenize=encoder is None,
-                    add_generation_prompt=True,
-                    **render_kwargs,
-                )
+                if encoder is None:
+                    rendered: object = control_tokens.full_encode(
+                        tokenizer.apply_chat_template, template_messages, render_kwargs
+                    )
+                else:
+                    text_messages, text_kwargs = control_tokens.as_text(template_messages, render_kwargs)
+                    text = tokenizer.apply_chat_template(text_messages, tokenize=False, **text_kwargs)
             except jinja2.TemplateSyntaxError:
                 raise  # The deployed template is broken, which no change of the messages repairs.
             except jinja2.TemplateError as exc:
@@ -731,7 +739,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 raise
         if encoder is not None:
             # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
-            prompt_ids = encoder.encode(rendered)
+            prompt_ids = encoder.encode(text)
             if not prompt_ids:
                 raise HandlerFaultError("chat template input_ids must be a non-empty integer list")
             return prompt_ids

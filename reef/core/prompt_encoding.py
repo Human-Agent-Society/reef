@@ -36,6 +36,9 @@ from typing import Any, NamedTuple
 import tokenizers
 from tokenizers import Tokenizer, decoders, normalizers, pre_tokenizers
 
+#: The mark inside a control token that is text (``reef.core.control_tokens``). An encoder cuts the prompt there and
+#: drops the mark. Unicode reserves this character for the use inside one program.
+TEXT_MARK = "\ufdd0"
 #: The memory that one encoder keeps for texts and their token IDs. English text takes about 8 bytes per token.
 CACHE_BYTES = 64 * 1024 * 1024
 #: The largest entry that the cache keeps, so that one long text cannot remove all others.
@@ -199,7 +202,9 @@ class PromptEncoder:
     a text between two added tokens to its IDs, the least recently used first. ``cached_bytes`` is the memory of its
     entries, at most ``CACHE_BYTES`` between two calls. ``lock`` guards both.
 
-    ``encode(text)`` equals ``backend.encode(text, add_special_tokens=False).ids``.
+    ``encode(text)`` equals ``backend.encode(text, add_special_tokens=False).ids`` for a text without ``TEXT_MARK``.
+    At each mark it cuts the text too, and the mark gives no ID. So a control token with a mark inside encodes as text
+    (``reef.core.control_tokens``).
     Purpose: ``TokenNativeChatHandler`` and a task job's ``EngineChat`` each keep one for their tokenizer, and encode
     each rendered prompt with it.
     """
@@ -215,6 +220,8 @@ class PromptEncoder:
             raise ValueError("A prompt encoder needs an added token with normalized=False to cut the prompt at")
         self.longest_added_token = max(map(len, self.added_token_ids))
         self.added_token_pattern = re.compile(f"({longest_match_pattern(sorted(self.added_token_ids))})")
+        # For a prompt with a mark only: it has no common first characters, so its search is six times slower.
+        self.marked_pattern = re.compile(f"({longest_match_pattern(sorted({*self.added_token_ids, TEXT_MARK}))})")
         self.cached_ids: OrderedDict[str, array[int]] = OrderedDict()
         self.cached_bytes = 0
         self.lock = threading.Lock()
@@ -234,17 +241,18 @@ class PromptEncoder:
         known = shared_length(tokens.text, text) - self.longest_added_token
         kept = bisect_right(tokens.cuts, known, key=lambda cut: cut.start)
         _, offset, id_count = tokens.cuts[kept - 1] if kept else PromptCut(0, 0, 0)
-        # The added tokens are at the odd indices, and the texts between them, which can be empty, at the even ones.
-        parts = self.added_token_pattern.split(text[offset:])
+        # The added tokens and the marks are at the odd indices. The texts between them, which can be empty, are at
+        # the even ones.
+        parts = (self.marked_pattern if TEXT_MARK in text else self.added_token_pattern).split(text[offset:])
         part_ids = self.part_ids(parts[::2])
         end_ids: list[int] = []
         cuts = []
         for index, part in enumerate(parts):
-            if index % 2:
+            if index % 2 == 0:
+                end_ids.extend(part_ids[part])
+            elif part != TEXT_MARK:
                 end_ids.append(self.added_token_ids[part])
                 cuts.append(PromptCut(offset, offset + len(part), id_count + len(end_ids)))
-            else:
-                end_ids.extend(part_ids[part])
             offset += len(part)
         return tokens.replace(id_count, end_ids, text, cuts)
 

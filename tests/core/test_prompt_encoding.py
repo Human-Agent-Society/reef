@@ -308,8 +308,10 @@ def check_cache(monkeypatch, numbers, capacity):
 @pytest.mark.property
 @settings(max_examples=5, deadline=None)
 @given(st.lists(TEXT, min_size=1, max_size=4))
-@example(["the <|im_end|> e", "\u0301 <think> user", "  the prompt\n", "the tokens"])
+@example(["the e", "\u0301 <think> user", "  the prompt\n", "the tokens"])
 def test_supplied_and_cached_tokenizers_agree_with_the_template_across_turns_tools_and_limits(contents):
+    # Only the template writes its turn tokens (test_control_tokens.py).
+    contents = [content.replace("<|im_start|>", "").replace("<|im_end|>", "") for content in contents]
     with TemporaryDirectory() as folder:
         check_template(Path(folder), contents)
 
@@ -505,9 +507,9 @@ def test_a_tokenizer_that_encodes_control_tokens_in_a_message_as_text_keeps_the_
     tokenizer.sanitize_control_tokens = True
     template = TokenizerChatTemplate(tokenizer)
     assert template.shared_encoder.encoder is None
-    sanitized = template.render(messages, None, prompt=True)
-    end = tokenizer.convert_tokens_to_ids("<|im_end|>")
-    assert sanitized.count(end) == plain.count(end) - 1
+    assert template.render(messages, None, prompt=True) == plain
+    # Only the end of the turn, which the template writes.
+    assert plain.count(tokenizer.convert_tokens_to_ids("<|im_end|>")) == 1
 
 
 def test_a_tokenizer_without_an_exact_copy_keeps_the_full_encode(monkeypatch) -> None:
