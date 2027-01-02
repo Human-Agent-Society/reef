@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import math
+import mmap
 import os
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any
 
@@ -12,6 +16,12 @@ from reef.execution.executor.placement import OPTIONAL_HOST_CACHE_ENV
 from reef.inference.types import RuntimeLoadId
 
 REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
+
+# Linux 5.14. SGLang uses it by its number too, because Python's ``mmap`` does not name it.
+MADV_POPULATE_WRITE = 23
+# What one thread fills at a time. On a GPU host 8 threads filled 16 GiB in 0.5 s, and one in 1.4 s.
+POPULATE_BYTES = 256 * 2**20
+POPULATE_THREADS = 8
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +316,60 @@ def install_optional_host_cache() -> None:
     HookRegistry.register(f"{build_kv_cache.__module__}.build_kv_cache", build, HookType.AROUND)
 
 
+def populated_memory(size: int) -> mmap.mmap:
+    """Anonymous memory of ``size`` bytes that has all its pages, for a device to pin.
+
+    Threads fill it, in huge pages where the host has them. The mapping is private, because Linux gives shared memory
+    no huge pages by default. A process that this one forks does not get the mapping, so no write here can move a page
+    away from the one that the device uses. Raises ``OSError`` where the kernel cannot do this.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    memory = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    memory.madvise(mmap.MADV_DONTFORK)
+    try:
+        memory.madvise(mmap.MADV_HUGEPAGE)
+    except OSError:
+        logger.info("This kernel has no transparent huge pages; the host cache uses small pages")
+    start = ctypes.addressof(ctypes.c_char.from_buffer(memory))
+
+    def populate(offset: int) -> None:
+        # ``mmap.madvise`` keeps the interpreter lock during the call, and a call through ctypes does not.
+        if libc.madvise(start + offset, min(POPULATE_BYTES, size - offset), MADV_POPULATE_WRITE):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+
+    with ThreadPoolExecutor(POPULATE_THREADS) as threads:
+        list(threads.map(populate, range(0, size, POPULATE_BYTES)))
+    return memory
+
+
+def install_fast_host_memory() -> None:
+    """Allocate the KV cache in host memory with :func:`populated_memory`.
+
+    SGLang fills shared memory in small pages from one thread, at about 2 GiB/s, and the cache can be twice as large as
+    the KV cache of the GPU. An engine with ``SGLANG_HUGEPAGE_SIZE`` keeps SGLang's own allocation.
+    """
+    from sglang.srt.mem_cache.pool_host import common
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    def allocate(original: Callable[..., Any], dims: tuple[int, ...], dtype: Any) -> Any:
+        import torch
+
+        count = math.prod(dims)
+        if count == 0 or os.environ.get("SGLANG_HUGEPAGE_SIZE"):
+            return original(dims, dtype)
+        try:
+            memory = populated_memory(count * torch.empty([], dtype=dtype).element_size())
+        except OSError as error:
+            logger.warning("Allocating the host cache as SGLang does: %s", error)
+            return original(dims, dtype)
+        # The tensor keeps the mapping until it is freed.
+        return torch.frombuffer(memory, dtype=dtype, count=count).reshape(dims)
+
+    HookRegistry.register(f"{common.__name__}.alloc_mmap", allocate, HookType.AROUND)
+
+
 def install_sglang_plugin() -> None:
     """Install hooks when a Reef-configured SGLang process loads plugins."""
     if os.environ.get(REEF_SGLANG_PLUGIN_ENV) != "1":
@@ -316,3 +380,4 @@ def install_sglang_plugin() -> None:
     install_colocated_retract_offload()
     if os.environ.get(OPTIONAL_HOST_CACHE_ENV) == "1":
         install_optional_host_cache()
+    install_fast_host_memory()

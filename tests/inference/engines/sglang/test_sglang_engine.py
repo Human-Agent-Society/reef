@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import importlib.util
 import json
+import mmap
 import pkgutil
 import sys
 import threading
@@ -31,6 +33,7 @@ from reef.inference.engines.sglang.lora_schema import adapter_scoped_prefix_cach
 from reef.inference.engines.sglang.plugin import (
     REEF_SGLANG_PLUGIN_ENV,
     install_colocated_retract_offload,
+    install_fast_host_memory,
     install_optional_host_cache,
     install_runtime_load_id_updates,
 )
@@ -424,6 +427,9 @@ def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             "BeginWeightUpdateReqInput": lambda selector="all": SimpleNamespace(selector=selector),
             "EndWeightUpdateReqInput": SimpleNamespace,
         },
+        "mem_cache": {},
+        "mem_cache.pool_host": {},
+        "mem_cache.pool_host.common": {"alloc_mmap": lambda dims, dtype: ("SGLang's allocation", dims, dtype)},
     }
     hook_registry = hook_registry_module()
     contents["plugins.hook_registry"] = {
@@ -739,6 +745,43 @@ def test_a_model_without_the_host_cache_starts_only_where_the_cache_is_optional(
     args = resolved_server_args(options, optional_host_cache=optional)
     # Where the deployment asked for the cache, SGLang's own refusal stops the start.
     assert args.options == {"model_path": "model", "enable_hierarchical_cache": supported or not optional}
+
+
+@pytest.mark.property
+@settings(max_examples=30, deadline=None)
+@given(size=st.integers(1, 40 * mmap.PAGESIZE), pages=st.integers(1, 9))
+def test_memory_for_the_host_cache_has_all_its_pages(size: int, pages: int) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sglang_plugin, "POPULATE_BYTES", pages * mmap.PAGESIZE)
+        memory = sglang_plugin.populated_memory(size)
+    resident = ctypes.create_string_buffer(-(-size // mmap.PAGESIZE))
+    assert libc.mincore(ctypes.addressof(ctypes.c_char.from_buffer(memory)), size, resident) == 0
+    assert all(page & 1 for page in resident.raw)
+    assert memory[:] == bytes(size)
+    memory[:] = b"x" * size
+    memory.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("case", ["the kernel refuses", "the deployment chose a page size", "a host cache"])
+def test_the_host_cache_falls_back_to_the_allocation_of_sglang(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    element = SimpleNamespace(element_size=lambda: 2)
+    tensor = SimpleNamespace(reshape=lambda dims: ("Reef's allocation", dims, "int16"))
+    torch = SimpleNamespace(empty=lambda shape, dtype: element, frombuffer=lambda memory, dtype, count: tensor)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.delenv("SGLANG_HUGEPAGE_SIZE", raising=False)
+    if case == "the kernel refuses":
+        monkeypatch.setattr(sglang_plugin, "MADV_POPULATE_WRITE", 9999)
+    elif case == "the deployment chose a page size":
+        monkeypatch.setenv("SGLANG_HUGEPAGE_SIZE", "2MB")
+    sglang = sglang_classes(monkeypatch)
+    install_fast_host_memory()
+    sglang.HookRegistry.apply_hooks()
+    common = sys.modules["sglang.srt.mem_cache.pool_host.common"]
+    owner = "Reef's allocation" if case == "a host cache" else "SGLang's allocation"
+    assert common.alloc_mmap((3, 5), "int16") == (owner, (3, 5), "int16")
 
 
 def start_rank(outcome: str, *, enabled: bool, every_rank_built: bool) -> SimpleNamespace:
