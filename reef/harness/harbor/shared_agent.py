@@ -24,6 +24,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from reef.core.errors import ReefError
 from reef.harness.harbor.agent_bundle import (
     BUNDLE_PREFIX,
     CONTAINER_AGENT_ROOT,
@@ -75,7 +76,7 @@ LINK_SHARED_AGENT = (
 )
 
 
-class DockerCommandError(Exception):
+class DockerCommandError(ReefError):
     """A ``docker`` command that prepares a shared agent failed, or gave an answer that Reef cannot read."""
 
 
