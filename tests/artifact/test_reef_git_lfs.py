@@ -1904,6 +1904,20 @@ def test_a_named_file_is_downloaded_without_a_nested_file_of_its_name(
     assert len(git_lfs_server.downloaded) == 1
 
 
+def test_a_named_lfs_file_may_end_in_a_space(tmp_path: Path, git_lfs_server: GitLFSServer) -> None:
+    writer, reader = (
+        GitLFSRepositoryBackend("s", git_lfs_server.url, work_dir=base / "work", cache_dir=base / "cache")
+        for base in (tmp_path / "writer", tmp_path / "reader")
+    )
+    files = {"sub/.gitattributes": "model* filter=lfs\n", "sub/model ": "weights"}
+    root = writer.register(root_tree(tmp_path / "root", files), metadata={})
+
+    read = reader.materialize_component_files(root, None, ("sub/model ",))
+
+    assert read.local_path is not None and (read.local_path / "sub/model ").read_text() == "weights"
+    assert len(git_lfs_server.downloaded) == 1
+
+
 def object_bytes(repository: Path) -> int:
     """The bytes of the LFS objects that the local ``repository`` holds."""
     return sum(path.stat().st_size for path in (repository / "lfs" / "objects").rglob("*") if path.is_file())

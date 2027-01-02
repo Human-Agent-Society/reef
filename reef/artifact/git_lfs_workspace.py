@@ -561,8 +561,8 @@ class GitWorkspace:
         only: tuple[str, ...] = ()
         if paths is not None:
             # A comma ends a pattern of Git LFS. A "?" matches any character, so also the special one in its place.
-            # Without the leading slash, a file name matches in every directory.
-            names = ("/" + re.sub(r"[\\*?\[,]", "?", path) for path in paths)
+            # Without the leading slash, a file name matches in every directory. Git LFS trims space at the end.
+            names = ("/" + re.sub(r"[\\*?\[,]|\s\Z", "?", path) for path in paths)
             only = ("--include", ",".join(f"{name}**" if name.endswith("/") else name for name in names))
         self.client.git("-c", f"lfs.storage={storage.resolve()}", "lfs", "fetch", *only, "origin", commit)
         for path, object_id, byte_count in missing:
