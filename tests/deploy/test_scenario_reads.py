@@ -201,7 +201,7 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
             # The last completion counts exactly at the window edge, then ages out without a queue write.
             with monkeypatch.context() as poll:
                 clock = Mock()
-                poll.setattr("reef.control.evaluation_reads.time", clock)
+                poll.setattr("reef.control.evaluations.reads.reads.time", clock)
                 clock.time.return_value = finished.ended_at + 1200
                 first = progress(score_levels=True)
                 assert first["eta_seconds"] == 3600

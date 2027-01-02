@@ -12,7 +12,7 @@ import logging
 import threading
 from dataclasses import asdict, dataclass
 
-from reef.control.evaluation_progress import CANCELLED_ERROR, archived_attempt_metadata, template_work
+from reef.control.evaluations.progress import CANCELLED_ERROR, archived_attempt_metadata, template_work
 from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
     EVALUATIONS_QUEUE,

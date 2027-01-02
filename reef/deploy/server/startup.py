@@ -28,7 +28,7 @@ from reef.config.settings import ServiceSettings, setting_name
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluations.automatic import NewArtifacts
+from reef.control.evaluations.activation.automatic import NewArtifacts
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.harness_imports import HarnessSyncWorker

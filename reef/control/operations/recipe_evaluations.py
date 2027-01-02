@@ -22,10 +22,10 @@ from typing import Any, cast
 
 from reef.control.collection_reads import benchmark_task_items
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluation_reads import EvaluationReads
-from reef.control.evaluation_reads_calls import rollout_call_metadata
-from reef.control.evaluation_trajectories import call_record, is_title_generation_call
-from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.reads.calls import rollout_call_metadata
+from reef.control.evaluations.reads.reads import EvaluationReads
+from reef.control.evaluations.reads.trajectories import call_record, is_title_generation_call
+from reef.control.evaluations.service import ArtifactEvaluations
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, call_view, permitted_run
 from reef.control.operations.recipe_rounds import RoundPermissionError, open_round
 from reef.control.operations.recipe_tasks import owner_data, reachable_tasks

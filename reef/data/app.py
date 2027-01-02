@@ -19,7 +19,7 @@ from reef.control.api.routes.scenario_files import register_scenario_file_routes
 from reef.control.api.routes.scenarios import register_scenario_reads
 from reef.control.api.routes.tasks import register_task_routes
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluation_reads import EvaluationReads
+from reef.control.evaluations.reads.reads import EvaluationReads
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.core.http.auth import RequestAuthorizer
 from reef.core.http.cors import configure_browser_access
