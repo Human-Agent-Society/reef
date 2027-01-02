@@ -34,6 +34,7 @@ from reef.inference.engines.sglang.plugin import (
     REEF_SGLANG_PLUGIN_ENV,
     install_colocated_retract_offload,
     install_fast_host_memory,
+    install_fast_weight_loads,
     install_optional_host_cache,
     install_runtime_load_id_updates,
 )
@@ -416,7 +417,10 @@ def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             return True
 
     contents: dict[str, dict[str, object]] = {
-        "runtime_context": {"get_serving": lambda: serving},
+        "runtime_context": {
+            "get_serving": lambda: serving,
+            "get_parallel": lambda: SimpleNamespace(tp_size=1, pp_size=1),
+        },
         "managers.scheduler_components": {},
         "managers.scheduler_components.weight_updater": {
             "SchedulerWeightUpdaterManager": SchedulerWeightUpdaterManager
@@ -427,6 +431,10 @@ def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             "UpdateWeightFromDiskReqOutput": SimpleNamespace,
             "BeginWeightUpdateReqInput": lambda selector="all": SimpleNamespace(selector=selector),
             "EndWeightUpdateReqInput": SimpleNamespace,
+        },
+        "model_loader": {},
+        "model_loader.loader": {
+            "buffered_multi_thread_safetensors_weights_iterator": lambda files, **options: ("SGLang's", files, options)
         },
         "mem_cache": {},
         "mem_cache.pool_host": {},
@@ -808,6 +816,42 @@ def test_the_host_cache_falls_back_to_the_allocation_of_sglang(monkeypatch: pyte
     common = sys.modules["sglang.srt.mem_cache.pool_host.common"]
     owner = "Reef's allocation" if case == "a host cache" else "SGLang's allocation"
     assert common.alloc_mmap((3, 5), "int16") == (owner, (3, 5), "int16")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("options", "cuda", "gpus", "reader"),
+    [
+        ({}, True, (1, 1), "Reef's"),
+        ({}, True, (2, 1), "Reef's"),
+        ({}, True, (4, 1), "SGLang's"),
+        ({}, True, (2, 2), "SGLang's"),
+        ({}, False, (1, 1), "SGLang's"),
+        ({"disable_mmap": True}, True, (1, 1), "SGLang's"),
+        ({"prefetch": True}, True, (1, 1), "SGLang's"),
+        ({"drop_cache_after_load": True}, True, (1, 1), "SGLang's"),
+    ],
+)
+def test_an_engine_keeps_the_reader_of_sglang_where_reefs_is_slower_or_a_setting_asks_for_it(
+    monkeypatch: pytest.MonkeyPatch, options: dict[str, bool], cuda: bool, gpus: tuple[int, int], reader: str
+) -> None:
+    buffers = object()
+    replacement = SimpleNamespace(
+        BUFFERS_OF_PROCESS=buffers, read_weights=lambda files, held: ("Reef's", files, held is buffers)
+    )
+    monkeypatch.setitem(sys.modules, "reef.inference.engines.sglang.weight_reader", replacement)
+    torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: cuda))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    sglang = sglang_classes(monkeypatch)
+    parallel = SimpleNamespace(tp_size=gpus[0], pp_size=gpus[1])
+    monkeypatch.setattr(sys.modules["sglang.srt.runtime_context"], "get_parallel", lambda: parallel)
+    install_fast_weight_loads()
+    sglang.HookRegistry.apply_hooks()
+    loader = sys.modules["sglang.srt.model_loader.loader"]
+    given = {"disable_mmap": False, "prefetch": False, "prefetch_num_threads": 4, "drop_cache_after_load": False}
+    answer = loader.buffered_multi_thread_safetensors_weights_iterator(["a"], max_workers=8, **{**given, **options})
+    kept = {"max_workers": 8, **given, **options}
+    assert answer == (reader, ["a"], True if reader == "Reef's" else kept)
 
 
 def start_rank(outcome: str, *, enabled: bool, every_rank_built: bool) -> SimpleNamespace:
