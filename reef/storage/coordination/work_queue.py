@@ -172,7 +172,7 @@ class PrefixChanges:
     one state counts last, so that an item that comes or goes in between makes the numbers differ. A queue that
     reads the set in parts at different times gives as ``sequence`` a change that it read before the first part.
 
-    Purpose: a ``WorkQueue`` makes it. ``EvaluationReads.running_rollouts`` reads the rollouts of a running
+    Purpose: a ``WorkQueue`` makes it. ``EvaluationWork.running_rollouts`` reads the rollouts of a running
     evaluation with it, whose status a client asks for again and again while few of them change.
     """
 
@@ -398,7 +398,9 @@ class WorkQueue(ABC):
         its ``id`` must also be one of them. When ``fair_group``
         is None, takes the eligible item with the lowest queue order (``created_sequence``, or the requeue sequence
         set by ``requeue_at_back``). When ``fair_group`` is ``"scenario"``
-        or ``"id_prefix"`` (the substring before the first ``":"`` of ``item_id``), prefers the group with the fewest
+        or ``"id_prefix"`` (the first two parts of an ``item_id`` with three or more parts between ``":"``, such as
+        the kind and the evaluation of ``evaluation_rollout:<evaluation>:<task>:<repeat>``; else the text before its
+        first ``":"``), prefers the group with the fewest
         ``assigned`` or ``running`` items in ``queue``, breaking ties by lowest queue order. The item becomes
         ``assigned``, with ``worker_id``, ``lease_expires_at = now + lease_seconds``, and one more attempt. Its
         ``started_at`` becomes ``now`` when it has none or when every earlier attempt was given back
@@ -517,12 +519,16 @@ class WorkQueue(ABC):
         does not exist; a final item does not change."""
 
     @abstractmethod
-    def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
+    def cancel_items(
+        self, queue: str, item_ids: Sequence[str], error: str, *, metadata: Mapping[str, JsonValue] | None = None
+    ) -> int:
         """Cancel each item of ``item_ids`` in ``queue`` as ``cancel`` does, and return the number of items that
         changed. The changes get their numbers in the order of ``item_ids``. An ID that names no item, a final item
         and a repeated ID change nothing. The call is not atomic: an error can leave some of the items cancelled, and
         a second call cancels the rest. A producer with many items calls it in place of one ``cancel`` for each
-        item, which takes one transaction for each item."""
+        item, which takes one transaction for each item. ``metadata`` sets its keys in the metadata of each item that
+        changes, in the same change, such as the reason of the cancel. The queue reserves ``TAKE_RESERVED_METADATA``
+        for take: a ``metadata`` with one raises ValueError."""
 
     @abstractmethod
     def relabel_failed(

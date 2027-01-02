@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
@@ -677,9 +678,12 @@ class SQLWorkQueue(SQLWorkClaims):
             )
 
     @queue_operation
-    def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
+    def cancel_items(
+        self, queue: str, item_ids: Sequence[str], error: str, *, metadata: Mapping[str, JsonValue] | None = None
+    ) -> int:
         error = failure_text(error)
-        open_items = select(self.table.c.item_id).where(
+        check_transition_metadata(queue, metadata or {})
+        open_items = select(self.table.c.item_id, self.table.c.metadata_json).where(
             self.table.c.queue == queue, self.table.c.state.not_in(sorted(FINAL_STATES))
         )
         if self.database.locks_rows:
@@ -696,6 +700,7 @@ class SQLWorkQueue(SQLWorkClaims):
                 worker_id=None,
                 lease_expires_at=None,
                 ended_at=bindparam("cancel_time"),
+                metadata_json=bindparam("cancel_metadata"),
             )
         )
         cancelled_count = 0
@@ -704,15 +709,27 @@ class SQLWorkQueue(SQLWorkClaims):
         for batch in batches(dict.fromkeys(item_ids)):
             moment = self.database.current_time()
             with self.changes(queue) as (connection, counter):
-                found = set(connection.execute(open_items.where(self.table.c.item_id.in_(batch))).scalars())
+                found = {
+                    row.item_id: row.metadata_json
+                    for row in connection.execute(open_items.where(self.table.c.item_id.in_(batch)))
+                }
                 changes = [
-                    {"cancelled_item_id": item_id, "cancel_sequence": counter.next(), "cancel_time": moment}
+                    {
+                        "cancelled_item_id": item_id,
+                        "cancel_sequence": counter.next(),
+                        "cancel_time": moment,
+                        "cancel_metadata": (
+                            canonical_json({**json.loads(found[item_id]), **metadata}) if metadata else found[item_id]
+                        ),
+                    }
                     for item_id in batch
                     if item_id in found
                 ]
                 if changes:
                     connection.execute(cancel_item, changes)
-                    settle_training_stops(connection, self.database.tables.training_stop, queue, found, now=moment)
+                    settle_training_stops(
+                        connection, self.database.tables.training_stop, queue, set(found), now=moment
+                    )
                 cancelled_count += len(changes)
         return cancelled_count
 

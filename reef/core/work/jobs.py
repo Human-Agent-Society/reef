@@ -568,3 +568,14 @@ class CheckResult(DeclarativeMessage):
             "for every other answer."
         ),
     )
+    parameters: Mapping[str, JsonValue] | None = message_field(
+        "parameters",
+        kind="optional_object",
+        default=None,
+        omit_none=True,
+        doc_type="object",
+        description=(
+            "the parameters of an accepted job with every name resolved (``JobParameterResolver``), with which control "
+            "queues the job; absent for every other answer, and when the component resolves none."
+        ),
+    )

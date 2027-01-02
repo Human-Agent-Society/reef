@@ -73,7 +73,7 @@ class AcceptedEvaluations:
 
     def __init__(self, results: EvaluationResults) -> None:
         self.access = results.access
-        self.queue = results.reads.queue
+        self.queue = results.queue
         self.results = results
 
     def replay(

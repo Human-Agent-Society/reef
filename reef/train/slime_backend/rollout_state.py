@@ -25,7 +25,7 @@ from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAU
 from reef.protocol.base import JsonValue
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.samples.generator import TaskRollout
-from reef.storage.durable_files import append_line
+from reef.storage.durable_files import append_line, read_json, write_json
 from reef.train.slime_backend.parameters import without_step_deadline
 from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError
 
@@ -143,6 +143,11 @@ class TaskPrompts(Generic[Prompt]):
         return len(self.samples)
 
 
+def task_batch_count(task_count: int, batch_size: int) -> int:
+    """The Slime rollouts of a task job. The last one repeats the first tasks when the tasks do not fill it."""
+    return math.ceil(task_count / batch_size)
+
+
 PARTIAL_ROLLOUT_STATUSES = ("in_progress", "completed", "aborted")
 
 
@@ -199,7 +204,9 @@ class RolloutCursorState:
     """Tracks the dataset cursor and incomplete rollouts together for deterministic resume.
 
     Incomplete entries in ``pending`` are re-emitted before ``dataset_cursor`` advances, so overlapping rollout
-    and training steps never shift the resume position or silently drop prompt groups.
+    and training steps never shift the resume position or silently drop prompt groups. ``running`` holds the pending
+    prompts that this object gave out, which it does not give out again. It is not part of the record: after a
+    restart, nothing runs.
     """
 
     def __init__(
@@ -211,6 +218,7 @@ class RolloutCursorState:
         self.dataset_cursor = _require_non_negative_int(dataset_cursor, "dataset_cursor")
         self.epoch = _require_non_negative_int(epoch, "epoch")
         self.pending: dict[str, PartialRolloutRecord] = {}
+        self.running: set[str] = set()
         if pending is not None:
             for key, record in pending.items():
                 if key != record.prompt_id:
@@ -268,6 +276,7 @@ class RolloutCursorState:
         if status not in ("completed", "aborted"):
             raise ValueError(f"terminal status must be 'completed' or 'aborted', got {status!r}")
         record = self.pending.pop(prompt_id, None)
+        self.running.discard(prompt_id)
         if record is None:
             return None
         return PartialRolloutRecord(
@@ -278,6 +287,10 @@ class RolloutCursorState:
             completed_turns=record.completed_turns,
             status=status,
         )
+
+    def finished(self, prompt_count: int) -> int:
+        """The prompts given out and finished so far, in epochs of ``prompt_count`` prompts."""
+        return self.epoch * prompt_count + self.dataset_cursor - len(self.pending)
 
     def next_batch(
         self, prompts: TaskPrompts[Prompt], batch_size: int, *, shuffle: bool = True
@@ -294,7 +307,10 @@ class RolloutCursorState:
             raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
         count = len(prompts)
         batch: list[tuple[str, Prompt]] = []
-        resumed = sorted(self.pending.values(), key=lambda r: (r.epoch, r.dataset_cursor, r.prompt_id))
+        resumed = sorted(
+            (record for record in self.pending.values() if record.prompt_id not in self.running),
+            key=lambda r: (r.epoch, r.dataset_cursor, r.prompt_id),
+        )
         resumed_partial = False
         for record in resumed[:batch_size]:
             if record.dataset_cursor >= count:
@@ -318,6 +334,7 @@ class RolloutCursorState:
                 continue
             self.begin(prompt_id, dataset_cursor=self.dataset_cursor, epoch=self.epoch)
             batch.append((prompt_id, prompt))
+        self.running.update(prompt_id for prompt_id, _ in batch)
         return batch, resumed_partial
 
     def to_record(self) -> dict[str, Any]:
@@ -348,6 +365,66 @@ class RolloutCursorState:
             epoch=record["epoch"],
             pending=pending,
         )
+
+
+#: The batch that the rollout manager gave to training last, in the job's directory (``TaskBatch``).
+TASK_BATCH_FILE = "task-batch.json"
+#: The weights that generated each trained group of an overlapping task job, one JSON object per line, in the job's
+#: directory (``GeneratedResults.record_groups``).
+TRAINED_GROUPS_FILE = "trained-groups.jsonl"
+
+
+@dataclass(frozen=True)
+class TaskGroup:
+    """One prompt group of an overlapping task job.
+
+    Values: ``prompt_id`` is the group's position in the job (``RolloutCursorState``), ``task`` the task's name, and
+    ``group_index`` Slime's non-negative index of the group. ``weight_versions`` holds the distinct engine weight
+    versions that sampled the group, in ascending order. It is empty for a group without a trained rollout.
+    """
+
+    prompt_id: str
+    task: str
+    group_index: int
+    weight_versions: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class TaskBatch:
+    """The groups of one Slime rollout of an overlapping task job, and the position of the job after it.
+
+    Values: ``token`` names the job run and ``rollout_id`` the Slime rollout. ``groups`` is not empty. ``cursor`` is a
+    ``RolloutCursorState`` record in which the groups of this and earlier batches are finished, and every other group
+    that started is pending. Purpose: the rollout manager writes it to ``TASK_BATCH_FILE`` in one replacement, and the
+    driver saves ``cursor`` with the checkpoint of the step that trains the batch. So a restart from any checkpoint
+    runs exactly the groups that the checkpoint did not train.
+    """
+
+    token: str
+    rollout_id: int
+    groups: tuple[TaskGroup, ...]
+    cursor: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if not self.groups:
+            raise ValueError("a task batch has at least one group")
+        pending = {record["prompt_id"] for record in self.cursor["pending"]}
+        if pending & {group.prompt_id for group in self.groups}:
+            raise ValueError("a group of a task batch cannot still be pending")
+
+    def write(self, directory: Path) -> None:
+        write_json(directory / TASK_BATCH_FILE, asdict(self))
+
+    @classmethod
+    def read(cls, directory: Path, *, token: str, rollout_id: int) -> TaskBatch:
+        """The batch of ``rollout_id``; ``RuntimeError`` when the file holds none or another one."""
+        record = read_json(directory / TASK_BATCH_FILE)
+        if record is None or (record["token"], record["rollout_id"]) != (token, rollout_id):
+            raise RuntimeError(f"the rollout manager recorded no task batch of rollout {rollout_id} in {directory}")
+        groups = tuple(
+            TaskGroup(**{**group, "weight_versions": tuple(group["weight_versions"])}) for group in record["groups"]
+        )
+        return cls(token, rollout_id, groups, record["cursor"])
 
 
 @dataclass(frozen=True)
@@ -518,10 +595,17 @@ def row_fields(
         status="truncated" if context_refused or captures[-1].get("finish_reason") == "length" else "completed",
         remove_sample=False,
         response=captures[-1]["response_message"]["content"],
-        weight_versions=tuple(capture["weight_version"] for capture in captures if "weight_version" in capture),
+        weight_versions=tuple(version for capture in captures for version in capture_versions(capture)),
         topk_token_ids=topk_ids,
         topk_log_probs=topk_values,
     )
+
+
+def capture_versions(capture: Mapping[str, Any]) -> Sequence[str]:
+    """The engine weight versions that sampled one call: several when a weight update interrupted it, or none."""
+    if "weight_versions" in capture:
+        return capture["weight_versions"]
+    return [capture["weight_version"]] if "weight_version" in capture else []
 
 
 class SlimeSample(ABC):

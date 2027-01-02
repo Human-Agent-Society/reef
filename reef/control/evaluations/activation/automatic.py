@@ -79,15 +79,8 @@ class AutomaticEvaluations:
     def __init__(self, admission: EvaluationAdmission, results: EvaluationResults) -> None:
         self.results = results
         self.ownership = results.ownership
-        self.automatic_lock = self.ownership.automatic_lock
-        self.automatic_evaluations = self.ownership.automatic_evaluations
-        self.pending_cancel_cleanup = self.ownership.pending_cancel_cleanup
-        self.unresolved_cancels = self.ownership.unresolved_cancels
         self.admission = admission
         self.access = admission.access
-
-    def release_automatic_ownership(self, scenario: str, component: str, evaluation_id: str) -> None:
-        self.ownership.release_automatic_ownership(scenario, component, evaluation_id)
 
     def pending(self, scenario: str) -> list[NewArtifact]:
         """Read one journal without loading its scenario. A damaged entry cannot hide later entries."""
@@ -277,7 +270,6 @@ class AutomaticEvaluations:
         if accepted is None:
             return None
         _, component = accepted.request.evaluated_artifact()
-        key = (new.scenario, component)
         # Admission and replay both register automatic ownership. An operator may already have resumed
         # the run between the queue write and this point, including in a previous control process.
         with self.access.locked(new.scenario) as current:
@@ -286,8 +278,7 @@ class AutomaticEvaluations:
                 if released.state_document(accepted.evaluation_id) is not None:
                     return accepted
             if accepted.state in ("queued", "running"):
-                with self.automatic_lock:
-                    self.automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
+                self.ownership.track(new.scenario, component, accepted.evaluation_id)
         if settings.supersede_older:
             try:
                 self.supersede_older_automatic(new.scenario, accepted)
@@ -302,25 +293,18 @@ class AutomaticEvaluations:
         return accepted
 
     def prune_automatic_evaluations(self, scenario: str, component: str) -> None:
-        """Drop terminal or deleted IDs from ``automatic_evaluations`` even when supersession is disabled."""
-        key = (scenario, component)
-        with self.automatic_lock:
-            tracked = set(self.automatic_evaluations.get(key, ()))
-            pending_cleanup = set(self.pending_cancel_cleanup.get(key, ()))
-        if not tracked:
+        """Release terminal or deleted evaluations even when supersession is disabled."""
+        owned = self.ownership.owned(scenario, component)
+        if not owned.running:
             return
-        tracked_ids = list(tracked)
+        tracked_ids = list(owned.running)
         active_ids: set[str] = set()
         with self.access.locked(scenario) as current:
             for start in range(0, len(tracked_ids), 500):
                 for item in current.store.evaluations.read_for_list(tracked_ids[start : start + 500]):
                     if item.state in ("queued", "running"):
                         active_ids.add(item.evaluation_id)
-        with self.automatic_lock:
-            current_tracked = self.automatic_evaluations.get(key)
-            if current_tracked is not None:
-                stale = tracked - active_ids - pending_cleanup
-                self.automatic_evaluations[key] = current_tracked - stale
+        self.ownership.forget_ended(scenario, component, owned.running - active_ids - owned.cleanup)
 
     def retry_cancel_cleanup(self, scenario: str, evaluation_id: str) -> None:
         """Retry remaining queue cleanup for an evaluation already marked failed/cancelled.
@@ -331,18 +315,16 @@ class AutomaticEvaluations:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state != "failed" or evaluation_stop_reason(stored) != "cancelled":
                 return
-            self.results.reads.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
+            self.results.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
             self.results.cleanup.cancel_rollouts(scenario, current.store.evaluations, stored)
 
     def retry_pending_cancel_cleanup(self, scenario: str, component: str) -> tuple[set[str], set[str]]:
         """Retry unfinished cancellation cleanup and resolve pending state inspections."""
-        key = (scenario, component)
-        with self.automatic_lock:
-            unresolved = set(self.unresolved_cancels.get(key, ()))
-            pending_cleanup = set(self.pending_cancel_cleanup.get(key, ()))
+        owned = self.ownership.owned(scenario, component)
+        pending_cleanup = set(owned.cleanup)
         resolved_unresolved: set[str] = set()
         promoted_cleanup: set[str] = set()
-        for evaluation_id in unresolved:
+        for evaluation_id in owned.unresolved:
             try:
                 with self.access.locked(scenario) as current:
                     stored = current.store.evaluations.read(evaluation_id)
@@ -370,24 +352,9 @@ class AutomaticEvaluations:
             else:
                 cleaned_up.add(evaluation_id)
         if resolved_unresolved or promoted_cleanup or cleaned_up:
-            with self.automatic_lock:
-                unresolved_set = self.unresolved_cancels.get(key)
-                if unresolved_set is not None:
-                    unresolved_set.difference_update(resolved_unresolved)
-                    if not unresolved_set:
-                        self.unresolved_cancels.pop(key, None)
-                cleanup_set = self.pending_cancel_cleanup.setdefault(key, set())
-                cleanup_set.update(promoted_cleanup)
-                cleanup_set.difference_update(cleaned_up)
-                if not cleanup_set:
-                    self.pending_cancel_cleanup.pop(key, None)
-                # Retire cleaned/resumed IDs from automatic_evaluations immediately so disabled paths and
-                # failed active() scans cannot lose the resumed-run exclusion.
-                tracked_set = self.automatic_evaluations.get(key)
-                if tracked_set is not None:
-                    tracked_set.difference_update(cleaned_up)
-                    if not tracked_set:
-                        self.automatic_evaluations.pop(key, None)
+            self.ownership.finish_cleanup(
+                scenario, component, resolved=resolved_unresolved, found=promoted_cleanup, cleaned=cleaned_up
+            )
         return pending_cleanup, cleaned_up
 
     def recovered_automatic(self, store: EvaluationStore, peers: list[str]) -> set[str]:
@@ -410,9 +377,8 @@ class AutomaticEvaluations:
     def supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
         """Cancel older queued or running automatic evaluations of the same component."""
         _, component = accepted.request.evaluated_artifact()
-        key = (scenario, component)
-        with self.automatic_lock:
-            tracked = set(self.automatic_evaluations.get(key, ()))
+        before = self.ownership.owned(scenario, component)
+        tracked = before.running
         pending_cleanup, cleaned_up = self.retry_pending_cancel_cleanup(scenario, component)
         with self.access.locked(scenario) as current:
             store = current.store.evaluations
@@ -451,10 +417,8 @@ class AutomaticEvaluations:
         for evaluation_id in to_cancel:
             try:
                 with self.access.locked(scenario) as current:
-                    with self.automatic_lock:
-                        still_tracked = evaluation_id in self.automatic_evaluations.get(key, ())
-                        still_pending_cleanup = evaluation_id in self.pending_cancel_cleanup.get(key, ())
-                    if still_pending_cleanup:
+                    now_owned = self.ownership.owned(scenario, component)
+                    if evaluation_id in now_owned.cleanup:
                         continue
                     candidate = current.store.evaluations.read(evaluation_id)
                     if candidate is None or candidate.state not in ("queued", "running"):
@@ -471,7 +435,11 @@ class AutomaticEvaluations:
                         and current.store.states.open(RELEASED_AUTOMATIC).state_document(evaluation_id) is not None
                     ):
                         continue
-                    if candidate.state != "queued" and not still_tracked and evaluation_id not in recovered:
+                    if (
+                        candidate.state != "queued"
+                        and evaluation_id not in now_owned.running
+                        and evaluation_id not in recovered
+                    ):
                         continue
                     self.results.cleanup.cancel_active(scenario, current.store.evaluations, evaluation_id)
             except Exception:
@@ -497,20 +465,14 @@ class AutomaticEvaluations:
                     )
             else:
                 cancelled.add(evaluation_id)
-        with self.automatic_lock:
-            if needs_cleanup:
-                self.pending_cancel_cleanup.setdefault(key, set()).update(needs_cleanup)
-            if uninspected_cancels:
-                self.unresolved_cancels.setdefault(key, set()).update(uninspected_cancels)
-            current_tracked = self.automatic_evaluations.get(key)
-            if current_tracked is not None:
-                # Keep IDs added after ``tracked`` was read, exclude IDs released since the snapshot,
-                # and retry IDs whose cancel failed unless they were released.
-                seen_inactive = tracked - active_tracked
-                released = tracked - current_tracked
-                restored = (active_tracked | failed_cancel) - released
-                updated = ((current_tracked - seen_inactive - cleaned_up) | restored) - cancelled
-                if updated:
-                    self.automatic_evaluations[key] = updated
-                else:
-                    self.automatic_evaluations.pop(key, None)
+        self.ownership.finish_supersession(
+            scenario,
+            component,
+            before,
+            active=active_tracked,
+            failed=failed_cancel,
+            cancelled=cancelled,
+            cleaned=cleaned_up,
+            needs_cleanup=needs_cleanup,
+            uninspected=uninspected_cancels,
+        )

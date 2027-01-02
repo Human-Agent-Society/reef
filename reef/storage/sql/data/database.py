@@ -10,7 +10,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal, NamedTuple
@@ -255,9 +255,21 @@ class SQLDataDatabase(ABC):
         deletes a file."""
 
     @abstractmethod
+    def savepoint(self, connection: Connection) -> AbstractContextManager[object]:
+        """A part of the transaction of ``connection``. When the block raises, only its writes are rolled back and only
+        its locks released."""
+
+    def reserve_sequences(self, connection: Connection, item_ids: Sequence[str]) -> dict[str, int]:
+        """The sequences for new items with the different IDs ``item_ids``, in the order of ``item_ids``, by item ID in
+        the order in which the transaction must insert them. Empty when it can insert them in the order given: always
+        in a store whose transactions already run one at a time."""
+        return {}
+
+    @abstractmethod
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        """Insert the ``data_item`` rows ``values``, at least one, in order, each unless the owner has its ID already;
-        return the sequence of each row that it inserted, by item ID. The rows go to the database in several
+        """Insert the ``data_item`` rows ``values``, at least one, each with its own ID, unless the owner has its ID already;
+        return the sequence of each row that it inserted, by item ID and in rising order. They keep the order of ``values``, and
+        two calls that insert the same IDs at once do not deadlock, in whatever order they name them. The rows go to the database in several
         statements, so their number has no limit of one statement's variables.
 
         The insert never fails on the unique ``(owner, item_id)``: a row that another transaction inserts first wins,

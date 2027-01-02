@@ -378,12 +378,14 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     A name is in at most one of ``groups``, ``idle`` and ``retiring``, and together they are at most
     ``launcher.capacity``. ``unconfirmed`` maps the name of each group of ``retiring`` whose engines did not pause
     either to the route of its last checkpoint, which may still answer. ``active`` maps each scenario that has an active checkpoint to the name of its group,
-    which ``bindings`` holds with that scenario.
+    which ``bindings`` holds with that scenario. ``kept_beside`` holds each scenario whose current startup serves its
+    active checkpoint beside the next one (``serve_artifact``). A startup begins with ``set_scenario_model``, which
+    removes the scenario, and so does a successful activation.
 
     Each served checkpoint has its own group of its scenario's model, on GPUs that no other group holds. A scenario's
     first activation takes a group (``take_group``): an idle one of the model, else a new one. A later activation of
     another checkpoint of the scenario loads into the group of its active checkpoint, in place, as one full-weight
-    runtime does; the other groups keep their checkpoints. A checkpoint that the scenario serves beside the active one
+    runtime does; the other groups keep their checkpoints. A scenario of ``kept_beside`` loads into another group instead. A checkpoint that the scenario serves beside the active one
     (``serve_artifact``) gets a group of its own. A group becomes idle when ``stop_serving`` releases its checkpoint. Its GPUs stay taken until a group of another model needs them, so
     the next checkpoint of the same model needs no engine start. When every group that the GPUs hold serves a
     checkpoint, a load that needs one more raises ``ReefError`` and changes no binding.
@@ -408,6 +410,7 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         self.unconfirmed: dict[str, ServedArtifact] = {}
         self.bindings: dict[str, GroupBinding] = {}
         self.active: dict[str, str] = {}
+        self.kept_beside: set[str] = set()
 
     def named_groups(self) -> tuple[tuple[str, SavedWeightServingRuntime], ...]:
         return (*self.groups.items(), *self.idle.items(), *self.retiring.items())
@@ -444,6 +447,11 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     @property
     def binds_per_scenario(self) -> bool:
         return True
+
+    def set_scenario_model(self, scenario: str, model: str | None) -> None:
+        with self.lock:
+            super().set_scenario_model(scenario, model)
+            self.kept_beside.discard(scenario)
 
     def group_of(self, scenario: str, artifact_id: str) -> str | None:
         """The name of the group that holds ``artifact_id`` of ``scenario``, or None."""
@@ -505,8 +513,14 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         if scenario is None:
             raise ReefError("engine groups bind each scenario's checkpoint, so an activation names its scenario")
         with self.lock:
-            name = self.load(artifact, scenario, in_active_group=True, override=self.overrides.get(scenario))
+            name = self.load(
+                artifact,
+                scenario,
+                in_active_group=scenario not in self.kept_beside,
+                override=self.overrides.get(scenario),
+            )
             self.active[scenario] = name
+            self.kept_beside.discard(scenario)
             return self.groups[name].loaded_version
 
     def serve_artifact(
@@ -518,6 +532,9 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         scenario that is no ``ArtifactServingConfigurer``. One that is keeps its fields, which are for the checkpoint
         that it holds. A group that starts for ``artifact`` gets it before it loads. None when the binding
         became uncertain after the load, as ``served_artifact`` says.
+
+        When ``artifact`` is the active checkpoint, the activation of the same startup loads into another group and
+        leaves this one as it is (``kept_beside``).
         """
         with self.lock:
             holder = self.group_of(scenario, artifact.artifact_id)
@@ -527,7 +544,9 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
                     name == holder or not isinstance(group, ArtifactServingConfigurer)
                 ):
                     apply_startup_config(group, scenario, artifact, serving_config)
-            self.load(artifact, scenario, in_active_group=False, override=serving_config)
+            name = self.load(artifact, scenario, in_active_group=False, override=serving_config)
+            if self.active.get(scenario) == name:
+                self.kept_beside.add(scenario)
             return self.served_artifact(artifact.artifact_id, scenario)
 
     def apply_serving_config(self, scenario: str, override: Mapping[str, JsonValue]) -> None:

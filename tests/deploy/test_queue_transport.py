@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -29,11 +30,11 @@ from reef.data.transport import QueueTransportResources, configure_queue_transpo
 from reef.deploy.server import services
 from reef.deploy.server import startup as server
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
-from reef.protocol.base import ReefError
+from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.training.job_data import JobData
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.data.training_job import TrainingJob
-from reef.train.component import JobCheckPendingError, JobDraft
+from reef.train.component import JobCheckPendingError, JobDraft, JobParameterResolver
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from tests.support.coordination import memory_coordination
@@ -292,12 +293,19 @@ def test_data_app_only_registers_internal_routes_when_configured(
     asyncio.run(run())
 
 
+class PresetComponent(StubTrainingComponent, JobParameterResolver):
+    """Replaces the preset of a job with its revision."""
+
+    def resolved_parameters(self, job: TrainingJob) -> Mapping[str, JsonValue]:
+        return {"revision": "a" if job.parameters == {"preset": "stable"} else "unknown"}
+
+
 def test_split_control_and_training_exchange_work_through_the_data_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(ServiceWorkers, "start", lambda self: None)
     monkeypatch.setattr(ServedModelsPublisher, "start", lambda self: None)
-    component = StubTrainingComponent(tmp_path / "checkpoints")
+    component = PresetComponent(tmp_path / "checkpoints")
     checked = []
     monkeypatch.setattr(component, "check_remote_artifact", checked.append)
     live = LiveObjects(training=component)
@@ -384,7 +392,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                         component.facts.name,
                         component.base_start,
                         job_data_ref(JobData("training-data")),
-                        {},
+                        {"preset": "stable"},
                         scenario="demo",
                     )
                     deadline = asyncio.get_running_loop().time() + 15
@@ -398,6 +406,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                         assert asyncio.get_running_loop().time() < deadline, "Training did not finish Control's job"
                         await asyncio.sleep(0.02)
                     assert component.submitted[0].job_id == job.job_id
+                    assert component.submitted[0].parameters == {"revision": "a"}
                     assert len(status.checkpoints) == 1
                     assert not control.coordination.work_queue.lock_queue.items(JOBS_QUEUE)
                     assert ("POST", "/internal/v1/training/requests") in requests

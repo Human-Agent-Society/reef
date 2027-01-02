@@ -708,6 +708,28 @@ class RecoverableTrainingComponent(TrainingComponent):
         """
 
 
+class JobParameterResolver(ABC):
+    """An optional interface of a ``TrainingComponent`` whose parameters can name something that changes later, such as
+    a preset. A component without it trains each job with the parameters that control submitted.
+
+    Purpose: ``TrainingCheckWorker`` resolves the parameters of a job in the same check that accepts the job
+    (``reef.train.service.job_queue.job_to_check``), and control queues the job with them. Every attempt, on any
+    worker, then reads the same values.
+    """
+
+    @abstractmethod
+    def resolved_parameters(self, job: TrainingJob) -> Mapping[str, JsonValue]:
+        """All parameters of ``job``, with each name replaced by the exact value that it has now.
+
+        ``job.start`` can still name a snapshot (``SnapshotStart``). The result is a JSON object that
+        ``facts.parameters_schema`` admits, and a value that is exact already stays as it is. Users read it in the job
+        listing, so it holds no credential. Raise ``ValueError`` to refuse the job, for example for an unknown name.
+
+        ``TrainingComponent.check_job`` then checks the job with the result. A worker that gets the job later and
+        cannot run these values refuses it in ``submit``, and puts no other value in their place.
+        """
+
+
 @dataclass(frozen=True)
 class TrainingArtifactLayout(ArtifactLayout):
     """The layout of the snapshots of a training backend: an import of the component it trains must meet it.

@@ -28,6 +28,9 @@ QUICK_WORKERS = (
     ("reef.evaluation.service.worker", "EvaluationRolloutWorker"),
     ("reef.train.service.worker", "TrainingJobWorker"),
 )
+#: The queue workers that wait before they retry a failed item, which an in-process test retries at once: the module and
+#: the class. The wait is 30 s for a rollout.
+QUICK_RETRIES = (("reef.evaluation.service.worker", "EvaluationRolloutWorker"),)
 #: A shorter time makes a test slower: the polls of a dispatcher's ten workers then take more time than the test.
 QUICK_SECONDS = 0.05
 
@@ -82,6 +85,9 @@ def quick_worker_polls(monkeypatch: pytest.MonkeyPatch) -> None:
         if name in sys.modules:
             defaults = vars(sys.modules[name])[worker].__init__.__kwdefaults__
             monkeypatch.setitem(defaults, "poll_seconds", QUICK_SECONDS)
+    for name, worker in QUICK_RETRIES:
+        if name in sys.modules:
+            monkeypatch.setattr(vars(sys.modules[name])[worker], "retry_delay_seconds", 0.0)
 
 
 @pytest.fixture

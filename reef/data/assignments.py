@@ -31,6 +31,8 @@ from reef.core.work.evaluation import (
     RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_REQUEUE_COUNT_METADATA,
+    STOP_REASON_METADATA,
+    STOP_RUN_ACCEPTED_METADATA,
     parse_rollout_attempts,
 )
 from reef.core.work.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
@@ -55,7 +57,12 @@ def checked_metadata(
 ) -> dict[str, JsonValue]:
     """Validate registered metadata annotations. Control-only keys require ``allow_control_keys=True``."""
     updates = object_value(value, "metadata")
-    control_only = {DECIDED_STOP_BYPASS_METADATA, RETRY_STOP_REASON_METADATA}
+    control_only = {
+        DECIDED_STOP_BYPASS_METADATA,
+        RETRY_STOP_REASON_METADATA,
+        STOP_REASON_METADATA,
+        STOP_RUN_ACCEPTED_METADATA,
+    }
     for key, entry in updates.items():
         if (
             key in TAKE_RESERVED_METADATA
@@ -66,7 +73,7 @@ def checked_metadata(
             raise ValueError(f"metadata key {key!r} is not a worker annotation of {contract.name}")
         if key == ASKED_AT_KEY:
             read_number({key: entry}, key)
-        elif key in {AUTOMATIC_RETRIES, SANDBOX_REQUEUE_COUNT_METADATA}:
+        elif key in {AUTOMATIC_RETRIES, SANDBOX_REQUEUE_COUNT_METADATA, STOP_RUN_ACCEPTED_METADATA}:
             read_int({key: entry}, key)
         elif key in {ANSWER_READ_KEY, DECIDED_STOP_BYPASS_METADATA, RETRY_WAIT_METADATA}:
             read_bool({key: entry}, key)

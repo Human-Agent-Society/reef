@@ -166,7 +166,8 @@ broad-except|reef/control/dispatcher.py|3
 broad-except|reef/control/dispatcher_lifecycle.py|2
 broad-except|reef/control/evaluations/activation/activations.py|3
 broad-except|reef/control/evaluations/activation/automatic.py|7
-broad-except|reef/control/evaluations/settlement/results.py|6
+broad-except|reef/control/evaluations/settlement/reader.py|3
+broad-except|reef/control/evaluations/settlement/results.py|3
 broad-except|reef/control/operational_metrics.py|1
 broad-except|reef/control/operations/recipe_actions.py|1
 broad-except|reef/control/recipe/rounds/loop.py|1
@@ -308,10 +309,10 @@ suppression|tests/slime_backend/test_dataset_source_cursor.py|5
 suppression|tests/slime_backend/test_inference_resources.py|1
 suppression|tests/slime_backend/test_sao_parity.py|1
 suppression|tests/slime_backend/test_single_job.py|2
-suppression|tests/slime_backend/test_slime_component.py|3
-suppression|tests/slime_backend/test_slime_driver.py|1
+suppression|tests/slime_backend/test_slime_component_startup.py|2
+suppression|tests/slime_backend/test_slime_driver_process.py|1
 suppression|tests/slime_backend/test_slime_objectives.py|1
-suppression|tests/slime_backend/test_slime_rollouts.py|1
+suppression|tests/slime_backend/test_slime_rollout_records.py|1
 suppression|tests/storage/test_data_queue_messages.py|4
 suppression|tests/storage/test_data_store_sets.py|1
 suppression|tests/storage/test_evaluation_store.py|1
@@ -322,6 +323,7 @@ suppression|tests/support/native_harness.py|3
 suppression|tests/support/native_serve.py|2
 suppression|tests/support/round_scripts.py|1
 suppression|tests/support/script_process.py|7
+suppression|tests/support/slime_component_jobs.py|1
 suppression|tests/support/stored_checkpoints.py|3
 suppression|tests/tinker_backend/test_tinker_client.py|1
 suppression|tests/tinker_backend/test_tinker_objectives.py|1
@@ -546,7 +548,6 @@ underscore-name|tests/recipes/tttd/test_tttd_judge.py|1
 underscore-name|tests/recipes/tttd/test_tttd_packing_tasks.py|2
 underscore-name|tests/recipes/tttd/test_tttd_run_controller.py|5
 underscore-name|tests/reef_client/test_reef_client_serve.py|6
-underscore-name|tests/slime_backend/test_checkpoint_storage.py|5
 underscore-name|tests/slime_backend/test_dataset_source_cursor.py|1
 underscore-name|tests/slime_backend/test_distill_algorithm.py|2
 underscore-name|tests/slime_backend/test_distill_parity.py|3

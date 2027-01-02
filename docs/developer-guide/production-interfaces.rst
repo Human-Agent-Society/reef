@@ -363,8 +363,11 @@ of the serving itself.
      - The ``InferenceHandler`` that sends the request to the engine
    * - ``InferenceRuntime.activate_checkpoint(artifact, *, scenario=None)``
      - Yes
-     - Before traffic goes to a version: at a commit that activates it, at an activation, and at a start
-     - The runtime load ID that serves the version. A raise reports a failed activation.
+     - Before traffic goes to a version: at a commit that activates it, at an activation, and at a start. The
+       versions that the scenario serves beside it start first. Only for a scenario without a route, a runtime with
+       more than one of ``serving_slots`` can get both at once.
+     - The runtime load ID that serves the version. A raise reports a failed activation. Leave every version that
+       serves beside this one as it is, also one that was active until now.
    * - ``InferenceRuntime.served_artifact(artifact_id, scenario)``
      - Yes
      - The inference service publishes the route of a version
@@ -384,7 +387,7 @@ of the serving itself.
    * - ``ArtifactServingConfigurer.apply_artifact_serving_config(scenario, artifact, override)``
      - When a valid value depends on the version
      - In place of ``apply_serving_config`` for a version with weights: after ``set_scenario_model``, and before
-       the activation and the start of any version beside it
+       the start of any version beside it and the activation
      - Nothing. ``artifact`` is the version that serves next. Check the fields against it, and leave the engine
        that serves now as it is until the activation. When only the fields changed, ``artifact`` serves already,
        so apply them now. The runtime class names this base class beside ``InferenceRuntime``.
@@ -480,8 +483,7 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
      - Reef refuses the setting of the scenario
    * - ``apply_artifact_serving_config``
      - ``ValueError`` for a value that the version does not take
-     - The startup of the version fails before it activates, and the earlier routes stay. For a version that serves
-       beside the active one, the active one may have changed already, and Reef does not undo that.
+     - The startup of the version fails before anything that a route names changes. The earlier routes stay.
    * - ``inference``
      - ``UpstreamStatusError(message, status=...)``
      - The client gets that HTTP status
@@ -821,6 +823,16 @@ process: the subclass names only its factory.
      - The backend's own default parameters of a job of that kind. Reef puts them under the job's parameters, so
        a job's parameters name every value that trains it, and leaves them out of the job's ID. The default
        declares none
+
+When a job's parameters can name something that changes later, such as a preset, the component also subclasses
+``JobParameterResolver``. Its ``resolved_parameters(job)`` returns all parameters with each name replaced by the exact
+value, for example the revision of the preset. Reef calls it in the check that accepts the job, before ``check_job``, and
+queues the job with the result, so a retry or another worker trains the same values. The result must pass
+``parameters_schema``, so the schema admits both forms. The job listing shows it under ``parameters``, and the
+names that the user sent under ``request.parameters``, so put no credential in it. A worker that cannot run a resolved value
+must refuse the job in ``submit``. ``check_draft`` still gets the names. Upgrade Data and then control before you
+start a training service with such a component. An older Data Service refuses the answer, and the training request fails.
+An older control ignores the answer, and the job keeps its names, as a job that is in the queue already does.
 
 For work that survives a worker restart, subclass ``RecoverableTrainingComponent``. Give every
 worker that can recover the same attempts a stable, non-secret ``run_scope``. Upgrade control,

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import cast
 
@@ -181,8 +180,8 @@ class TrajectoryPublisher:
                 raise WorkLeaseLostError("the publication receipt was removed during replay")
 
             self.queue.check_holder(current, claim.queue, claim.id, worker, server_time(connection), claim=claim)
-            (stored,) = writes.write_creates(
-                owner, [pending], nullcontext(connection), lock_existing=True, held_segments=held_segments
+            stored = writes.write_creates_within(
+                connection, owner, pending, lock_existing=True, held_segments=held_segments
             )
             versions = tuple((item.item_id, item.sequence, item.digest) for item in stored)
             connection.execute(

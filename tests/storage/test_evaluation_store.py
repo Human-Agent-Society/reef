@@ -438,7 +438,7 @@ def test_a_failed_evaluation_keeps_its_stop_reason_until_it_reopens(storage):
         assert (stopped.stop_reason, stopped.error) == ("failure_stop", "the text is free")
         assert evaluations.read("e1") == stopped
         assert evaluations.newest(limit=1) == (stopped,) and evaluations.newest_for_list(limit=1) == (stopped,)
-        assert "stop_reason" not in stopped.to_json()
+        assert stopped.to_json()["stop_reason"] == "failure_stop"
         # A reopened evaluation has no reason, and a failure for another cause stores none.
         assert evaluations.reopen("e1").stop_reason is None
         assert evaluations.fail("e1", error="the candidate did not load", finished_at=20.0).stop_reason is None

@@ -1,4 +1,4 @@
-""""""
+"""The Git LFS backend: publication, snapshots, credentials, bindings and remote registration."""
 
 from __future__ import annotations
 

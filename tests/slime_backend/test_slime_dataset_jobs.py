@@ -27,6 +27,7 @@ from reef.train.slime_backend.jobs import ROLLOUT_FILE, continued_rollout_id
 from reef.train.slime_backend.objectives.native import (
     DATASET_SOURCE_PATH,
     SLIME_SYNC_ROLLOUT_PATH,
+    TASK_ASYNC_ROLLOUT_PATH,
     SlimeNativeAlgorithm,
 )
 from reef.train.slime_backend.parameters import SlimeJobParameters
@@ -447,6 +448,16 @@ def test_dataset_restart_replays_only_the_unsaved_suffix(tmp_path, dataset_args,
         assert [checkpoint.step for checkpoint in restarted.component.saved(directory)] == [2, 4]
     finally:
         restarted.component.close()
+
+
+@pytest.mark.integration
+def test_a_dataset_job_refuses_the_rollout_function_of_overlapping_task_jobs(tmp_path, dataset_args) -> None:
+    stack, _, _ = dataset_stack(tmp_path)
+    job = dataset_job(stack, "job-0")
+    stack.component.check_job(job)
+    stack.args.rollout_function_path = TASK_ASYNC_ROLLOUT_PATH
+    with pytest.raises(ValueError, match="a dataset job cannot run with --rollout-function-path"):
+        stack.component.check_job(job)
 
 
 @pytest.mark.integration

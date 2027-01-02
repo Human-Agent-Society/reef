@@ -30,7 +30,8 @@ connections, the locks and the SQL of their dialect.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from operator import itemgetter
 from pathlib import Path
 from queue import LifoQueue
 from threading import Lock, RLock
@@ -238,8 +239,11 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
         before: int | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[StoredItem, ...]:
-        return self.item_reads.query(owner, item_filter, after=after, limit=limit, content=content, before=before)
+        return self.item_reads.query(
+            owner, item_filter, after=after, limit=limit, content=content, before=before, max_bytes=max_bytes
+        )
 
     def rollout_trajectory_metadata(
         self, owner: str, scenario: str, evaluation_id: str, task_index: int, repeat: int, *, after: int
@@ -298,9 +302,11 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     def delete_scenario(self, owner: str, scenario: str) -> int:
         return self.deleted_items.delete_scenario(owner, scenario)
 
-    def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem:
+    def replace_task(
+        self, owner: str, item_id: str, files: Path | TaskFilesReference, *, expected_digest: str | None = None
+    ) -> StoredItem:
         with self.task_files.publication():
-            return self.item_writes.replace_task(owner, item_id, files)
+            return self.item_writes.replace_task(owner, item_id, files, expected_digest=expected_digest)
 
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         return self.item_writes.replace_trajectory(owner, item_id, content)
@@ -355,6 +361,9 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
         return self.item_reads.record_trajectories(owner, item_ids)
 
+    def savepoint(self, connection: Connection) -> AbstractContextManager[object]:
+        return connection.begin_nested()
+
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.
         insert = sqlite_insert if self.sqlite else postgresql_insert
@@ -364,11 +373,17 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
             .returning(self.items_table.c.item_id, self.items_table.c.sequence)
         )
         # The rows are parameters, so the statement compiles once. SQLAlchemy puts them in input order into VALUES
-        # lists, whose order gives the sequences. A skipped row returns nothing, so the item ID names each result.
+        # lists, whose order gives the sequences that the rows do not name. A skipped row returns nothing, so the item
+        # ID names each result.
+        sequences = self.reserve_sequences(connection, [row["item_id"] for row in values])
+        by_id = {row["item_id"]: row for row in values}
+        rows: Sequence[Mapping[str, Any]] = values
+        if sequences:
+            rows = [{**by_id[item_id], "sequence": number} for item_id, number in sequences.items()]
         written = connection.execute(
-            statement, list(values), execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
+            statement, rows, execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
         )
-        return {item_id: int(sequence) for item_id, sequence in written}
+        return {item_id: int(sequence) for item_id, sequence in sorted(written, key=itemgetter(1))}
 
     def is_inference(self) -> ColumnElement[bool]:
         return item_is_inference(self.items_table, sqlite=self.sqlite)
@@ -671,6 +686,18 @@ class PostgresDataStore(SQLDataStore):
                 committed = True
             finally:
                 self.finish_delete_mark(connection, committed=committed)
+
+    def reserve_sequences(self, connection: Connection, item_ids: Sequence[str]) -> dict[str, int]:
+        # An insert waits for another transaction that inserted the same ID, until that one ends. So two transactions
+        # that insert the same IDs must take them in one order, which is the ID order.
+        ordered = sorted(item_ids)
+        if ordered == list(item_ids):
+            return {}
+        table = connection.dialect.identifier_preparer.format_table(self.items_table)
+        next_sequence = func.nextval(func.pg_get_serial_sequence(table, self.items_table.c.sequence.name))
+        reserved = sorted(connection.scalars(select(next_sequence).select_from(func.generate_series(1, len(ordered)))))
+        sequences = dict(zip(item_ids, reserved, strict=True))
+        return {item_id: sequences[item_id] for item_id in ordered}
 
     def metadata_string(self, key: str) -> ColumnElement[str]:
         metadata = cast(self.items_table.c.metadata_json, JSONB)

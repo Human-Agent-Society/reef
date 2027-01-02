@@ -16,8 +16,8 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.evaluations.activation.activations import EvaluationActivations
-from reef.control.evaluations.reads.reads import EvaluationReads
 from reef.control.evaluations.settlement.results import EvaluationResults
+from reef.control.evaluations.work import EvaluationWork
 from reef.core.activation import Activate
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError
@@ -188,7 +188,7 @@ class ActivationScenario:
     def results(self) -> EvaluationResults:
         """Settle evaluations with the same scenario and serving operations used for activation."""
         queue = SimpleNamespace(items=lambda *args, **kwargs: (), read_items=lambda *args, **kwargs: ())
-        return EvaluationResults(self.access, EvaluationReads(self, queue, None), self.serving, 3600)
+        return EvaluationResults(self.access, EvaluationWork(queue), self.serving, 3600)
 
     def record_activation(self, scenario: str, artifact_id: str, component: str | None) -> None:
         """Append the call to ``activated``; raise ``CommitPendingError`` once if ``artifact_id`` is in ``pending_on``."""

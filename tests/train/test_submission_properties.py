@@ -38,7 +38,7 @@ def test_lost_replies_freeze_the_accepted_payload_across_restarts(count, retries
     data = JobData("first", tuple(recorded_trajectory(name, {}, 1.0) for name in ids), request=request)
     with closing(memory_coordination()) as coordination:
         view = JobQueueComponent(LocalFacts(), coordination.work_queue)
-        view.require_checked = Mock()
+        view.require_checked = Mock(side_effect=lambda job: job)
         view.check_draft = Mock(return_value=frozenset({"text"}))
         submit = view.submit
 

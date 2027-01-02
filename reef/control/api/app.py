@@ -439,7 +439,10 @@ def assemble_evaluations(
     if not isinstance(require_pinned_inputs, bool):
         raise TypeError("require_pinned_inputs is a bool")
     results = EvaluationResults(
-        dispatcher.lifecycle.access, dispatcher.evaluation_reads, dispatcher.serving, dispatcher.work_retention_seconds
+        dispatcher.lifecycle.access,
+        dispatcher.evaluation_reads.work,
+        dispatcher.serving,
+        dispatcher.work_retention_seconds,
     )
     admission = EvaluationAdmission(
         dispatcher.lifecycle.candidates,

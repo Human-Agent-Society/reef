@@ -15,6 +15,7 @@ from reef.control.api.routes.data import archive_response
 from reef.control.api.routes.evaluations import register_rollout_reads
 from reef.control.api.routes.scenarios import register_scenario_changes
 from reef.control.operations.data_sets import restore_items
+from reef.control.operations.data_transfer import ItemArchive
 from reef.core.errors import InternalError
 from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.web import service_application
@@ -83,7 +84,7 @@ def test_head_and_download_agree_on_both_routes_across_repeated_reads(payload):
     def archive(root):
         file = root / "item"
         file.write_bytes(payload)
-        return file, "application/octet-stream"
+        return ItemArchive(file, "application/octet-stream", "0" * 64)
 
     async def download(request):
         return await archive_response(request, archive)

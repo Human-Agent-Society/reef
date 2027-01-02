@@ -1,4 +1,4 @@
-""""""
+"""The work queue: submission, claims, serial keys, retries, cancels, deletion and the backlog."""
 
 import dataclasses
 import hashlib
@@ -879,6 +879,22 @@ def test_bulk_cancel_resumes_after_a_partial_commit_without_renumbering_or_touch
     assert not queue.read_changes("jobs", changes[-1].changed_sequence)
 
 
+@pytest.mark.integration
+def test_bulk_cancel_sets_its_metadata_only_on_the_items_that_it_changes(open_coordination):
+    queue = open_coordination().queue
+    queue.append_many([job(item_id, serial_key=None) for item_id in ("done", "marked", "plain")], now=0)
+    queue.take("jobs", "w", ["training_job:tinker"], now=1)
+    done = queue.finish("jobs", "done", "w", {}, now=2)
+    queue.write_metadata("jobs", "marked", "kept", 1)
+    queue.write_metadata("jobs", "marked", "why", "old")
+    with pytest.raises(ValueError):
+        queue.cancel_items("jobs", ["marked"], "stop", metadata={RUN_SCOPE: "r"})
+    assert queue.cancel_items("jobs", ["done", "marked", "plain"], "stop", metadata={"why": "new"}) == 2
+    marked, plain = queue.read_items("jobs", ["marked", "plain"])
+    assert (marked.metadata, plain.metadata) == ({"kept": 1, "why": "new"}, {"why": "new"})
+    assert queue.read("jobs", "done") == done
+
+
 @pytest.mark.property
 def test_a_work_item_has_a_worker_exactly_while_it_is_held():
     for state in ("queued", "assigned", "running", "finished", "failed"):
@@ -1193,6 +1209,28 @@ def test_take_fair_group_handles_empty_active_set_prefixes_states_and_queue_isol
     assert taken_c0 is not None and taken_c0.id == "c0"
     taken_a1 = queue.take("scen", "w2", ["job"], now=29, fair_group="scenario")
     assert taken_a1 is not None and taken_a1.id == "a1"
+
+
+@pytest.mark.property
+def test_the_fair_group_of_an_id_is_its_first_two_parts_when_it_has_three(open_coordination):
+    queue = open_coordination().queue
+    groups = {
+        "kind:e1:0:0": "kind:e1",
+        "kind:e1:0:1": "kind:e1",
+        "kind:e2:0:0": "kind:e2",
+        "kind::0": "kind:",
+        "::": ":",
+        ":a": "",
+        "a:b": "a",
+        "a:": "a",
+        "a": "a",
+        "é:ü:0": "é:ü",
+    }
+    with queue.database.read() as connection:
+        dialect = connection.dialect.name
+        for item_id, group in groups.items():
+            key = queue._group_key(sqlalchemy.literal(item_id), dialect)
+            assert connection.execute(sqlalchemy.select(key)).scalar_one() == group, item_id
 
 
 def test_take_fair_group_order_and_query_plan():

@@ -7,12 +7,13 @@ from dataclasses import dataclass
 from typing import Literal
 
 from reef.control.evaluations.progress import (
-    DECIDED_ERROR,
     check_rollout_order,
     evaluation_stop_reason,
+    item_stop_reason,
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
+    rollout_outcome,
     rollout_timed_out,
 )
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -20,6 +21,7 @@ from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
     RETRY_STOP_METADATA,
     RETRY_STOP_REASON_METADATA,
+    STOP_RUN_ACCEPTED_METADATA,
     item_position,
     rollout_item_id,
 )
@@ -78,6 +80,8 @@ class RerunSelection:
                 valid = value is False or (type(value) is int and value > 0)
             elif key == RETRY_STOP_REASON_METADATA:
                 valid = value is False or value in ("decided_stop", "cancelled")
+            elif key == STOP_RUN_ACCEPTED_METADATA:
+                valid = type(value) is int and value > 0
             else:
                 valid = False
             if not valid:
@@ -141,6 +145,15 @@ def plan_rerun(
             )
 
     marks: list[tuple[str, str, str | int | bool]] = []
+    # A provider refusal that this request leaves in place is accepted: without this mark, the next settle would stop
+    # the evaluation for it again. The mark names the attempt, so any other refusal still stops the evaluation, also one
+    # that comes while this request is being applied.
+    chosen = {item.id for item in again}
+    marks.extend(
+        (item.id, STOP_RUN_ACCEPTED_METADATA, item.attempt_count)
+        for item in items
+        if item.id not in chosen and rollout_ended(item) and rollout_outcome(item).action == "stop_run"
+    )
     stop_reason = evaluation_stop_reason(stored)
     bypass = False
     if operation == "resume":
@@ -153,7 +166,7 @@ def plan_rerun(
         bypass = (
             request.stop_when_decided
             or stop_reason == "decided_stop"
-            or any(item.error == DECIDED_ERROR for item in items)
+            or any(item_stop_reason(item) == "decided_stop" for item in items)
             or any(item.metadata.get(RETRY_STOP_REASON_METADATA) == "decided_stop" for item in items)
         )
         if bypass:

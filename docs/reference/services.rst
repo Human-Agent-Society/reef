@@ -438,6 +438,8 @@ Ask the named training component whether it can train a job or read an artifact,
        the message of the ``ValueError`` with which the component refused; null when it accepted. An archive always answers null. Missing reads as null.
    ``modalities`` : list of string
        what the job of an accepted draft can train on (``reef.protocol.training.modalities``), sorted; absent for every other answer.
+   ``parameters`` : object
+       the parameters of an accepted job with every name resolved (``JobParameterResolver``), with which control queues the job; absent for every other answer, and when the component resolves none.
 
 ``evaluations``
 ~~~~~~~~~~~~~~~
@@ -452,13 +454,15 @@ Metadata keys:
 - ``waits_for_retry``: true on a final rollout item that runs again once max_concurrent_rollouts lets it, else false or missing. Control writes it for a retry or a resume; the evaluation worker writes it when it parks a rollout that found no capacity, whose error is then 'waiting for capacity' and which waits until its available_at. Control reads it.
 - ``retry_stopped``: on the first rollout item and each rollout item that a retry of a failure stop ran again, the number of rollouts that the stop left unstarted, which wait for a resume; false or missing otherwise. Control writes it, reads it, and sets it to false on a resume.
 - ``decided_stop_bypassed``: true on the first rollout item and each resumed rollout item after an explicit resume overrode a decided early stop, else false or missing. Control writes and reads it.
+- ``stop_reason``: {reason, error}: why control cancelled the item or ended its wait, a stop reason of its evaluation, and the item error of that change. The record counts only while the item has that error. Control writes and reads it.
+- ``stop_run_accepted_attempt``: the attempt, from 1, of a rollout whose failure stops the evaluation, when a retry or a resume left that failure in place, else missing. That attempt does not stop the evaluation again. Control writes and reads it.
 - ``retry_stop_reason``: on the first rollout item and each rollout item that a retry of a decided stop ran again, the stop reason that left unstarted rollouts waiting for a resume; false or missing otherwise (defaults to failure_stop when RETRY_STOP_METADATA is set). Control writes it, reads it, and sets it to false on a resume.
 - ``failure_cause``: {attempt, cause}: the last attempt, from 1, that failed with a known cause, and the cause, a name of ROLLOUT_FAILURE_CAUSES; the evaluation worker sets it in the change that fails the attempt, and control reads it for a failed rollout whose last attempt is that attempt and that control did not end for lost rollouts.
 - ``agent_calls``: an object of each attempt, as a decimal string, to the number of agent calls that it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls check them against it (agent_calls_kept).
 - ``attempts``: an object of each ended attempt, as a decimal string from 1, to its RolloutAttempt JSON object ({outcome, error, cause, score, trial_exception, started_at, ended_at}); the evaluation worker writes it when an attempt fails or is given back, control archives a final attempt before retrying or resuming it, and evaluation reads expose per-attempt outcomes.
 - ``sandbox_requeue_count``: number of times the worker requeued this rollout at the sandbox provider's request without consuming a retry. Defaults to 0.
 - ``sandbox_stop_record``: provider record used to stop the attempt's sandboxes and confirm they are gone before the rollout runs again. Null or absent when no stop is pending.
-- ``attempt_deadline``: on a template item, {attempt, at}: the Unix time at which its attempt fails when the templates are not ready, and the number of that attempt among those that count, from 1. The evaluation worker writes it at the first check of the attempt and reads it at each later one; a retry removes it.
+- ``attempt_deadline``: on a template item, {attempt, at, waits_for}: the Unix time at which its attempt fails when the templates are not ready, the number of that attempt among those that count, from 1, and, once its builder said that the templates are pending, the builder's reason. The evaluation worker writes it at the first check of the attempt and reads it at each later one; a retry removes it.
 
 ``evaluation_rollout`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

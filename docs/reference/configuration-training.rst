@@ -145,8 +145,8 @@ the objective in its own argument, ``objective``.
    * - ``resume_step``
      - integer
      - 0
-     - Completed batches of trajectories or completed rollouts of a fixed-consumption dataset.
-       See `Continue an input plan`_. Task jobs do not accept a positive offset.
+     - Completed batches of trajectories, or completed rollouts of a fixed-consumption dataset or a task job.
+       See `Continue an input plan`_.
    * - ``scheduling``
      - object
      - ``{}``
@@ -182,7 +182,8 @@ plan runs no more batches. An offset beyond the end fails the job.
 
 Count a partial final batch as one input step. Count a batch even when the optimizer skips its update.
 A dataset rollout must consume a fixed number of prompts. An external offset cannot restore a partial rollout,
-dynamic filtering, oversampling or a custom rollout function.
+dynamic filtering, oversampling or a custom rollout function. A task job whose rollouts overlap training continues only
+from a checkpoint of such a job, which records the tasks that it trained (`Overlap rollouts with training`_).
 
 For file datasets, ``best_reward`` ranks checkpoints by ``rollout/trained_reward``. Each distinct
 rollout with at least one planned token with loss contributes once, even when its segments span
@@ -453,8 +454,9 @@ A task job refuses these settings, because Reef supplies the tasks, the rollouts
 - a fixed ``micro-batch-size``, because the training rows of a step vary: set ``use-dynamic-batch-size`` with
   ``max-tokens-per-gpu``;
 - ``log-passrate``, because Slime counts one reward per rollout and a rollout can train as several rows;
-- ``group-rm``, ``reward-key``, ``data-source-path``, ``custom-generate-function-path``, another
-  ``rollout-function-path``, ``partial-rollout``, ``dynamic-sampling-filter-path`` and ``use-rollout-routing-replay``.
+- ``group-rm``, ``reward-key``, ``data-source-path``, ``custom-generate-function-path``, ``partial-rollout``,
+  ``dynamic-sampling-filter-path`` and ``use-rollout-routing-replay``;
+- ``rollout-function-path``, except for the function of `Overlap rollouts with training`_.
 
 Engines and estimator
 ~~~~~~~~~~~~~~~~~~~~~
@@ -484,6 +486,29 @@ Batches and iterations
 - Each job runs ``ceil(tasks / rollout-batch-size)`` rollout iterations. The last batch repeats tasks to fill it.
   ``save_interval`` counts iterations.
 - If an iteration has no trainable group, the job fails with its first rollout error.
+
+Overlap rollouts with training
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default, an iteration trains after all of its tasks end, so one slow task holds up the step. To train on the tasks
+that end first, while the others go on, set this under ``training.options``:
+
+.. code-block:: yaml
+
+   rollout-num-gpus: 1
+   rollout-function-path: reef.train.slime_backend.fully_async_tasks.generate_task_batch
+   fully-async-group-prefetch-factor: 1
+
+- ``fully-async-group-prefetch-factor`` is the number of further batches of tasks that run during a step.
+- A model call that a weight update interrupts continues with the new weights, so one rollout can hold tokens of several
+  versions. ``trained-groups.jsonl`` in the job's directory lists, for each trained task, the steps whose weights
+  generated it. The metrics ``rollout/weights_age_mean`` and ``rollout/weights_age_max`` count the steps trained since
+  the oldest of them.
+- A checkpoint does not wait for running tasks. After a restart, the job runs each task that its last checkpoint did
+  not train again from its start. Each task still trains once.
+- Dataset jobs do not support this function, so the job's check refuses them.
+- Rollouts need their own GPUs: the job's check refuses ``colocate``, ``offload-rollout`` and a
+  ``flush-cache-interval`` other than 1.
 
 Sampling and chat
 ~~~~~~~~~~~~~~~~~

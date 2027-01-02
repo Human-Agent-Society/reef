@@ -99,10 +99,11 @@ def held_cycle(monkeypatch: pytest.MonkeyPatch) -> Iterator[HeldCycle]:
     held = HeldCycle()
     require_checked = JobQueueComponent.require_checked
 
-    def held_require_checked(self: JobQueueComponent, job: TrainingJob) -> None:
-        require_checked(self, job)
+    def held_require_checked(self: JobQueueComponent, job: TrainingJob) -> TrainingJob:
+        accepted = require_checked(self, job)
         if job.component == HARNESS:
             held.submit()
+        return accepted
 
     monkeypatch.setattr(JobQueueComponent, "require_checked", held_require_checked)
     yield held

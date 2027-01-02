@@ -350,13 +350,13 @@ def test_cache_checkout_singleflight_and_warm_reads_skip_git(tmp_path: Path, mon
 
     # Warm reads execute zero git subprocesses.
     git_calls: list[tuple[str, ...]] = []
-    real_run = GitClient.run
+    real_run = GitClient.raw_output
 
     def spy_run(self: GitClient, command, **kwargs):
         git_calls.append(tuple(command))
         return real_run(self, command, **kwargs)
 
-    monkeypatch.setattr(GitClient, "run", spy_run)
+    monkeypatch.setattr(GitClient, "raw_output", spy_run)
     assert reader.snapshot_metadata(root)
     assert reader.materialize_component(root, "weights").local_path == paths[0]
     assert git_calls == []

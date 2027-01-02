@@ -44,7 +44,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 4
    * - `training_backend`_
      - A training backend: what turns a job of samples into a new artifact.
-     - 6
+     - 7
    * - `work_queue`_
      - The work queues between the services, their messages, and the workers that take their items.
      - 1
@@ -166,7 +166,7 @@ Import from ``reef.plugins.data_store``.
 
 **Functions**
 
-``check_expected_generation``, ``check_expected_instance_id``, ``check_expected_instances``, ``check_expected_revisions``, ``check_owner``, ``check_publication``, ``check_replacement_condition``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
+``check_expected_digest``, ``check_expected_generation``, ``check_expected_instance_id``, ``check_expected_instances``, ``check_expected_revisions``, ``check_owner``, ``check_publication``, ``check_replacement_condition``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
 
 **Other classes and values**
 
@@ -178,7 +178,7 @@ Import from ``reef.plugins.data_store``.
 
 **Errors**
 
-``CollectionNotFoundError``, ``HoldPreconditionError``, ``ItemConflictError``, ``ItemNotFoundError``, ``ItemRevisionConflictError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
+``CollectionNotFoundError``, ``HoldPreconditionError``, ``ItemConflictError``, ``ItemDigestConflictError``, ``ItemNotFoundError``, ``ItemRevisionConflictError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
 
 evaluation
 ----------
@@ -400,6 +400,8 @@ Import from ``reef.plugins.training_backend``.
   Data to set: ``facts``.
 - ``RecoverableTrainingComponent``: A component that can stop external work even after a worker restart.
   Abstract: ``cancel``, ``import_start``, ``status``, ``stop_attempt``, ``submit``, ``submit_attempt``.
+- ``JobParameterResolver``: An optional interface of a ``TrainingComponent`` whose parameters can name something that changes later, such as a preset. A component without it trains each job with the parameters that control submitted.
+  Abstract: ``resolved_parameters``.
 - ``TrainingComponentFactory``: Build the training component that a training deployment's component config describes.
   Abstract: ``__call__``, ``facts``.
 - ``TrainingBackendFacts``: What a training backend states about itself from its configuration alone, without a training component.
