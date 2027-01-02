@@ -22,6 +22,7 @@ original value exactly, so ``provider_payload(atif_call(P))`` equals ``P``.
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -481,10 +482,17 @@ def anthropic_content_left_out(message: Mapping[str, Any]) -> dict[str, JsonValu
     redacted = [b.get("data") for b in blocks if b.get("type") == "redacted_thinking"]
     if redacted:
         left["redacted_thinking"] = redacted
-    # A client drops an empty text block when it resends a reply.
-    order = [BLOCK_ORDER.get(str(b.get("type")), 2) for b in blocks if b.get("type") != "text" or b.get("text")]
-    if order != sorted(order):
-        left["order"] = list(order)
+    # A client can drop an empty text block, or split a text, when it resends a message. So texts beside each other count
+    # as one, and its length tells where the other blocks stand between the texts.
+    ranks: list[int] = []
+    order: list[JsonValue] = []
+    shown = [block for block in blocks if block.get("type") != "text" or block.get("text")]
+    for is_text, run in itertools.groupby(shown, lambda block: block.get("type") == "text"):
+        kinds = [BLOCK_ORDER.get(str(block.get("type")), 2) for block in ([{}] if is_text else run)]
+        ranks += kinds
+        order += [{"text": sum(len(str(block["text"])) for block in run)}] if is_text else kinds
+    if ranks != sorted(ranks):
+        left["order"] = order
     return left
 
 

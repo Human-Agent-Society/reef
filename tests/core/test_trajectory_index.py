@@ -550,6 +550,20 @@ def call_with(field: str, item: JsonValue) -> dict[str, JsonValue]:
     return {"system": "Be brief.", "messages": items} if field == "system" else {field: items}
 
 
+def test_the_place_of_a_tool_block_between_texts_counts_and_the_split_of_a_text_does_not() -> None:
+    def key(*texts: str) -> str:
+        """The key of a message with these texts, where ``|`` is a tool block."""
+        tool: JsonValue = {"type": "tool_use", "id": "t", "name": "f", "input": {}}
+        content = [tool if text == "|" else {"type": "text", "text": text} for text in texts]
+        found = call_key(call_with("system", {"role": "assistant", "content": content}))
+        assert found is not None
+        return found.list_sha256
+
+    assert key("|", "ab") == key("|", "a", "b") == key("|", "a", "", "b") == key("", "|", "ab")
+    assert key("ab", "|") == key("a", "b", "|")
+    assert len({key("|", "abc"), key("a", "|", "bc"), key("ab", "|", "c"), key("abc", "|")}) == 4
+
+
 @settings(deadline=None, max_examples=60)
 @given(
     kind=st.integers(0, len(read_differently("")) - 1),
