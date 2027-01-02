@@ -62,7 +62,7 @@ def test_lease_renewal_never_shortens_a_claim_or_locks_the_change_counter(offset
         queue.append(NewWork("jobs", "j", "math", "train", {}), now=100)
         claim = queue.take("jobs", "w", ["train"], now=100)
         expiry = 130
-        with patch.object(db, "write", side_effect=AssertionError("renewal took a sequence counter")):
+        with patch.object(db, "write_queues", side_effect=AssertionError("renewal took a sequence counter")):
             for offset in offsets:
                 renewed = queue.extend_lease("jobs", "j", "w", claim=claim, now=100 + offset)
                 expiry = max(expiry, 130 + offset)

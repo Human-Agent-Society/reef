@@ -99,7 +99,7 @@ def test_transactions_announce_once_per_changed_queue_only_after_commit(history:
             before = observed()
             items = [work(f"{index}-{n}", name) for n, name in enumerate(names)]
             outcome = nullcontext() if commit else pytest.raises(RuntimeError, match="undone")
-            with outcome, queue.transaction() as bound:
+            with outcome, queue.transaction("jobs", "other") as bound:
                 for item in items:
                     bound.append(item)
                     assert observed() == before
@@ -131,7 +131,7 @@ def test_serving_recovery_and_rollback_preserve_the_owner_and_announce_only_the_
     serving.recover_completed(owner, "worker", stop_delay_seconds=0, kept=(route,))
     assert queue.announcements(SERVING_QUEUE) == 3
 
-    with pytest.raises(RuntimeError, match="rollback"), queue.transaction() as bound:
+    with pytest.raises(RuntimeError, match="rollback"), queue.transaction(SERVING_QUEUE) as bound:
         pending = SQLServedModels(bound, SQLControlLease(bound.database))
         pending.request("other", serve_payload("lost"), control_lease_number=control.number)
         raise RuntimeError("rollback")
@@ -139,7 +139,7 @@ def test_serving_recovery_and_rollback_preserve_the_owner_and_announce_only_the_
     recovered = queue.take(SERVING_QUEUE, "worker", ["serve"])
     assert recovered is not None and recovered.scenario == "demo" and recovered.metadata["recovery"]
     assert queue.take(SERVING_QUEUE, "worker", ["serve"]) is None
-    with queue.transaction() as bound:
+    with queue.transaction(SERVING_QUEUE) as bound:
         bound_serving = SQLServedModels(bound, SQLControlLease(bound.database))
         bound_serving.request("other", serve_payload("b"), control_lease_number=control.number)
         assert queue.announcements(SERVING_QUEUE) == 3, "nothing is stored yet"
@@ -164,11 +164,11 @@ def test_waiters_ignore_uncommitted_changes_rollback_and_other_queues_but_observ
 
     waiting = threading.Thread(target=queue.wait_for_work, args=("jobs", seen, 60.0))
     waiting.start()
-    with pytest.raises(RuntimeError), queue.transaction() as bound:
+    with pytest.raises(RuntimeError), queue.transaction("jobs") as bound:
         bound.append(work("aborted"))
         raise RuntimeError
     assert queue.announcements("jobs") == seen
-    with queue.transaction() as bound:
+    with queue.transaction("jobs") as bound:
         bound.append(work("a"))
         assert waiting.is_alive()
     waiting.join(timeout=5.0)

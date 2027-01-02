@@ -11,7 +11,6 @@ from sqlalchemy import ColumnElement, Select, bindparam, case, func, select, uni
 from reef.core.work.queue import ATTEMPT_STARTED_AT, HELD_STATES, OPEN_STATES, RUN_SCOPE, WorkItem
 from reef.protocol.base import canonical_json, require_text
 from reef.storage.coordination.work_queue import FairGroup, WorkBacklog, check_kinds
-from reef.storage.sql.coordination.database import WORK_SEQUENCE
 from reef.storage.sql.coordination.schema import ready_item
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkQueueBase, item_from_row, queue_operation
 
@@ -20,8 +19,8 @@ class SQLWorkClaims(SQLWorkQueueBase):
     """The part of a SQL work queue that gives items to workers.
 
     Values: as ``SQLWorkQueueBase``. ``ready`` is the SQL condition of an item that waits for no more than a worker,
-    and ``takeable`` adds the queue and the kinds of one look. ``take`` claims the oldest such item under the work
-    counter, with a fair order between groups when the caller asks for one. ``has_claimable`` and ``backlog`` read
+    and ``takeable`` adds the queue and the kinds of one look. ``take`` claims the oldest such item under the
+    counter of its queue, with a fair order between groups when the caller asks for one. ``has_claimable`` and ``backlog`` read
     without the counter.
 
     Purpose: ``SQLWorkQueue`` inherits it, and adds the changes of an item after its claim.
@@ -69,7 +68,7 @@ class SQLWorkClaims(SQLWorkQueueBase):
         now: float | None = None,
         exclude_item_ids: Collection[str] = (),
     ) -> bool:
-        """Whether at least one item in ``queue`` matches ``take`` without acquiring ``WORK_SEQUENCE``."""
+        """Whether at least one item in ``queue`` matches ``take`` without acquiring its counter."""
         if not kinds:
             return False
         any_takeable = self.any_takeable
@@ -180,7 +179,7 @@ class SQLWorkClaims(SQLWorkQueueBase):
             )
         if self.database.locks_rows:
             query = query.with_for_update(skip_locked=True, of=item)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+        with self.database.write_queues((queue,)) as (connection, counters):
             if now is None:
                 # The wait for the counter can be longer than a lease, which starts now.
                 moment = self.database.current_time()
@@ -199,7 +198,7 @@ class SQLWorkClaims(SQLWorkQueueBase):
             started_at = chosen.started_at if (chosen.started_at is not None and prior_ran) else moment
             return self.write_item(
                 connection,
-                counter,
+                counters,
                 chosen,
                 moment,
                 state="assigned",

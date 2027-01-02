@@ -31,10 +31,7 @@ from reef.storage.coordination.work_queue import (
     WorkLeaseLostError,
 )
 from reef.storage.sql.coordination.control_lease import SQLControlLease
-from reef.storage.sql.coordination.database import (
-    WORK_SEQUENCE,
-    SQLiteCoordinationDatabase,
-)
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.served_models import SQLServedModels
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from tests.support.serving import serve_payload, take_inference_owner
@@ -268,14 +265,14 @@ def test_serving_replays_are_read_only_except_for_explicit_retries_under_current
     stores = open_coordination(lease_seconds=10)
     table, queue = stores.served, stores.queue
     cases = count()
-    real_write = table.database.write
+    real_write = table.database.write_queues
     writes = []
 
-    def tracked_write(sequence):
-        writes.append(sequence)
-        return real_write(sequence)
+    def tracked_write(queues):
+        writes.append(tuple(queues))
+        return real_write(queues)
 
-    monkeypatch.setattr(table.database, "write", tracked_write)
+    monkeypatch.setattr(table.database, "write_queues", tracked_write)
 
     @settings(max_examples=5, deadline=None)
     @given(st.lists(st.integers(0, 9), min_size=1, max_size=4))
@@ -307,7 +304,7 @@ def test_serving_replays_are_read_only_except_for_explicit_retries_under_current
                 request(payload, retry_failed=True, automatic_retries=-1)
             assert writes == []
             current = request(payload, retry_failed=True, automatic_retries=count_retries)
-            assert current.id != item.id and current.state == "queued" and writes == [WORK_SEQUENCE]
+            assert current.id != item.id and current.state == "queued" and writes == [(SERVING_QUEUE,)]
             assert current.metadata == ({AUTOMATIC_RETRIES: count_retries} if count_retries else {})
         other = request(serve_payload("b"), automatic_retries=3)
         assert other.metadata == {}

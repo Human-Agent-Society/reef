@@ -611,24 +611,24 @@ def test_steady_state_and_retry_rounds_write_only_changes_and_redeployment_super
     request_calls: list[tuple[bool, int]] = []
     write_calls: list[int] = []
     real_request = store.serving_requests.request
-    real_write = store.database.write
+    real_write = store.database.write_queues
 
     def tracked_request(scenario, payload, **kwargs):
         request_calls.append((kwargs.get("retry_failed", False), kwargs.get("automatic_retries", 0)))
         return real_request(scenario, payload, **kwargs)
 
-    def tracked_write(sequence):
-        write_calls.append(sequence)
-        return real_write(sequence)
+    def tracked_write(queues):
+        write_calls.append(tuple(queues))
+        return real_write(queues)
 
     monkeypatch.setattr(store.serving_requests, "request", tracked_request)
-    monkeypatch.setattr(store.database, "write", tracked_write)
+    monkeypatch.setattr(store.database, "write_queues", tracked_write)
 
     publisher.acquire(now=100.0)
     assert published_round(publisher, now=100.0)
     assert len(request_calls) == 1 and len(write_calls) == 1
 
-    # Steady-state rounds skip both serving writes and WORK_SEQUENCE locks.
+    # Steady-state rounds skip both serving writes and the locks of queue counters.
     assert published_round(publisher, now=101.0)
     assert published_round(publisher, now=199.9)
     assert len(request_calls) == 1 and len(write_calls) == 1

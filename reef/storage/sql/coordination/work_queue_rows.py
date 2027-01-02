@@ -34,7 +34,7 @@ from reef.storage.coordination.work_queue import (
 )
 from reef.storage.sql.coordination.database import (
     CoordinationDatabase,
-    SequenceCounter,
+    QueueCounters,
     TransactionCoordinationDatabase,
 )
 from reef.storage.sql.setup import prefix_range
@@ -146,8 +146,8 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
     ``key`` returns both equality predicates for the pair. ``row`` returns the matching
     item or None and requests a row lock only when the caller asks and the database
     supports it. ``locked_item`` holds the write transaction open across the caller's
-    block. ``write_item`` applies changes to an existing item with the transaction's
-    next sequence and the supplied timestamp. It returns the stored item or raises
+    block. ``write_item`` applies changes to an existing item with the next
+    sequence of its queue and the supplied timestamp. It returns the stored item or raises
     ``ReefError`` if the row disappeared.
     """
 
@@ -177,10 +177,10 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
         """Lock and return a work item only while the worker holds its lease and any supplied claim."""
 
     def write_item(
-        self, connection: Connection, counter: SequenceCounter, item: WorkItem, moment: float, **changes: object
+        self, connection: Connection, counters: QueueCounters, item: WorkItem, moment: float, **changes: object
     ) -> WorkItem:
         """Write ``changes`` to ``item`` as the change ``moment``, with the next change sequence."""
-        values: dict[str, object] = {"changed_sequence": counter.next(), "changed_at": moment}
+        values: dict[str, object] = {"changed_sequence": counters.next(item.queue), "changed_at": moment}
         for name, value in changes.items():
             if name == "progress":
                 values["progress_json"] = canonical_json(list(cast(Sequence[object], value)))
@@ -188,7 +188,10 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
                 values["result_json"] = None if value is None else canonical_json(value)
             else:
                 values[name] = value
-        connection.execute(update(self.table).where(*self.key(item.queue, item.id)).values(**values))
+        written = update(self.table).where(*self.key(item.queue, item.id)).values(**values).returning(*self.table.c)
+        saved = connection.execute(written).mappings().first()
+        if saved is None:
+            raise ReefError(f"work item {item.queue}/{item.id} disappeared")
         if changes.get("state") in ("failed", "finished"):
             settle_training_stops(
                 connection,
@@ -198,10 +201,7 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
                 now=moment,
                 finished=item if changes["state"] == "finished" else None,
             )
-        saved = self.row(connection, item.queue, item.id)
-        if saved is None:
-            raise ReefError(f"work item {item.queue}/{item.id} disappeared")
-        return saved
+        return item_from_row(saved)
 
     @queue_operation
     def read(self, queue: str, item_id: str) -> WorkItem | None:
