@@ -483,8 +483,8 @@ import.
        An invalid ``Idempotency-Key``, a ``uri`` without ``://``, another key, another ``kind``, or an invalid
        ``set_instances``, such as a set that ``metadata`` does not name. Other problems fail the transfer later.
 
-   409 ``idempotency_conflict``
-       The ``Idempotency-Key`` already started an import with another body.
+   409
+       ``idempotency_conflict``: the ``Idempotency-Key`` already started an import with another body.
 
 **Example:**
 
@@ -636,8 +636,8 @@ restart. The rules of the key are those of `Start an import`_.
        ``set`` with ``ids``, ``kind``, or ``scenario``, an invalid ``set``, or another key. Another scheme or an
        existing file fails the export later.
 
-   409 ``idempotency_conflict``
-       The ``Idempotency-Key`` already started an export with another body.
+   409
+       ``idempotency_conflict``: the ``Idempotency-Key`` already started an export with another body.
 
 **Example:**
 
