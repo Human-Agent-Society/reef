@@ -242,9 +242,9 @@ def test_earliest_announcement_per_prefix_dominates_every_other_path():
 
 
 def test_best_fit_consumes_capacity_and_oversized_rollouts_are_never_reused():
-    """One insertion in pack_rollouts, assuming the sorted free list contains only positive residuals.
+    """One insertion in pack_rollouts, assuming only positive residuals are available for reuse.
 
-    For an existing pack, bisect_left gives a fitting entry. Otherwise a new empty pack is opened.
+    For an existing pack, the selected entry fits. Otherwise a new empty pack is opened.
     A full or oversized pack has no entry, so a later insertion cannot change it.
     """
     limit, remaining, tokens = Ints("limit remaining tokens")

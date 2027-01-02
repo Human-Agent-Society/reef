@@ -4,7 +4,6 @@ dispatcher, and ``create_harness_app`` the app of the harness service alone."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import tempfile
@@ -35,6 +34,7 @@ from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
 from reef.control.scenario.registry import ScenarioDirectory
 from reef.control.workers.serving import ServingWorker
+from reef.core.cancellation import cancel_and_wait
 from reef.core.http.auth import RequestAuthorizer, normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
@@ -416,9 +416,7 @@ def open_local_cycles_once_listening(app: web.Application, dispatcher: Dispatche
         try:
             yield
         finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await cancel_and_wait(task)
 
     app.cleanup_ctx.append(open_local_cycles)
 

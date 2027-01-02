@@ -44,6 +44,22 @@ async def handle():
     assert [finding.line for finding in findings] == [5, 6, 7, 10, 12, 13, 14, 16, 19, 20, 21, 25, 27]
 
 
+def test_antipattern_policy_refuses_raw_shields_and_suppressed_cancels() -> None:
+    source = """
+await asyncio.shield(work())
+await shield(task)
+with contextlib.suppress(asyncio.CancelledError):
+    await task
+with suppress(OSError, CancelledError):
+    await task
+with suppress(OSError):
+    await task
+await run_to_end(work())
+"""
+    assert [finding.line for finding in policy.inspect_source(source, "reef/example.py")] == [2, 3, 4, 6]
+    assert [finding.line for finding in policy.inspect_source(source, policy.CANCELLATION_MODULE)] == [4, 6]
+
+
 def test_ruff_version_matches_pre_commit_and_pyproject() -> None:
     import re
     import tomllib

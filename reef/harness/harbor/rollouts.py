@@ -35,6 +35,7 @@ from typing import Any, TypeVar
 
 from reef_client.client import ReefClient, ReefClientError
 
+from reef.core.cancellation import await_shared
 from reef.core.errors import InternalError
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner
 from reef.core.plain_files import read_plain_text
@@ -161,7 +162,7 @@ async def stop_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
             task.cancel()
     cleanup = asyncio.gather(*tasks, return_exceptions=True)
     try:
-        await asyncio.shield(cleanup)
+        await await_shared(cleanup)
     except asyncio.CancelledError:
         await cleanup
         raise
