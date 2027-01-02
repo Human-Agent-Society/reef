@@ -330,7 +330,8 @@ WITHDRAWAL = ServePayload(None)
 class ServeResult(Message):
     """The result of a finished ``serve`` item: the routes that it published.
 
-    The object is empty for a withdrawal and for a request that a newer one replaced before it published.
+    The object is empty for a withdrawal and for a request that a newer one replaced before it published. A
+    replaced request still publishes when its activation ended what a published route names.
 
     JSON keys:
 

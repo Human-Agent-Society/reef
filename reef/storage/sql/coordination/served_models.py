@@ -333,6 +333,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         serving_config: Mapping[str, JsonValue],
         stop_delay_seconds: float,
         owner: WorkItem,
+        route_ended: bool = False,
         now: float | None = None,
     ) -> WorkItem:
         if item.queue != SERVING_QUEUE or item.kind != SERVING_KIND:
@@ -346,7 +347,11 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
             current = self.request_in(connection, item.scenario)
             result = ServeResult({})
             with self.database.counter(connection, SERVED_SEQUENCE) as served_counter:
-                if current is not None and current.id == item.id:
+                publishes = current is not None and (
+                    current.id == item.id
+                    or (route_ended and SERVE_KIND_CONTRACT.payload_of(current).request is not None)
+                )
+                if publishes:
                     self.write_routes(connection, served_counter, item.scenario, models, moment + stop_delay_seconds)
                     self.write_serving_config(connection, served_counter, item.scenario, serving_config)
                     result = ServeResult(models)

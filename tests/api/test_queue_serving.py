@@ -18,7 +18,7 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout, candidate_work
-from reef.core.work.inference import WITHDRAWAL, ScenarioModel, ServePayload, ServeRequest
+from reef.core.work.inference import WITHDRAWAL, ScenarioModel, ServePayload, ServeRequest, ServeResult
 from reef.core.work.queue import NewWork
 from reef.data.serving_client import RemoteServingRequests
 from reef.storage.coordination.served_models import ControlLeaseConflictError
@@ -178,7 +178,8 @@ def test_serving_idempotency_and_stale_owner_do_not_republish(tmp_path: Path) ->
     asyncio.run(run())
 
 
-def test_superseded_serving_claim_finishes_without_publishing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("route_ended", [False, True])
+def test_superseded_serving_claim_publishes_only_when_it_ended_a_route(tmp_path: Path, route_ended: bool) -> None:
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, queue):
             lease = SQLControlLease(queue.database)
@@ -207,11 +208,14 @@ def test_superseded_serving_claim_finishes_without_publishing(tmp_path: Path) ->
                     serving_config={},
                     stop_delay_seconds=0,
                     owner=owner,
+                    route_ended=route_ended,
                 )
-                assert result.result == {} and result.state == "finished"
-                assert local.read_scenario("demo") == {}
+                published = {"active": old_route} if route_ended else {}
+                assert ServeResult.from_json(result.result).routes == published and result.state == "finished"
+                assert local.read_scenario("demo") == published
                 assert (await asyncio.to_thread(control.current_request, "demo")).id == newer.id
-                assert any(stop.served == old_route for stop in local.due_stops(time.time() + 1))
+                stopped = any(stop.served == old_route for stop in local.due_stops(time.time() + 1))
+                assert stopped is not route_ended
 
     asyncio.run(run())
 

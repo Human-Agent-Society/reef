@@ -955,6 +955,11 @@ components:
           additionalProperties: {$ref: ../messages.schema.json#/$defs/ServedArtifact}
         configuration: {$ref: ../messages.schema.json#/$defs/JsonObject}
         stop_delay_seconds: {type: number, minimum: 0}
+        route_ended:
+          type: boolean
+          default: false
+          description: The activation ended what a published route of the scenario names. The routes then publish even
+            when a newer request replaced this one, unless that request withdraws the scenario.
       required: [serving_request_id, claim, owner, routes, configuration, stop_delay_seconds]
       additionalProperties: false
     CompleteStop:

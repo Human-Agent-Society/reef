@@ -96,7 +96,7 @@ def serving_operation(
         return {"recovered": True}
     common = {"serving_request_id", "claim", "owner"}
     if action == "publish":
-        closed_fields(body, common | {"routes", "configuration", "stop_delay_seconds"})
+        closed_fields(body, common | {"routes", "configuration", "stop_delay_seconds"}, {"route_ended"})
     elif action == "complete-stop":
         closed_fields(body, common | {"stop"})
     else:
@@ -118,6 +118,7 @@ def serving_operation(
             owner=owner,
             serving_config=read_object(body, "configuration"),
             stop_delay_seconds=read_number(body, "stop_delay_seconds"),
+            route_ended=read_bool(body, "route_ended", False),
         )
     else:
         stop_json = read_object(body, "stop")

@@ -80,6 +80,7 @@ class RemoteServingRequests(ServingRequests):
         serving_config: Mapping[str, JsonValue],
         stop_delay_seconds: float,
         owner: WorkItem,
+        route_ended: bool = False,
         now: float | None = None,
     ) -> WorkItem:
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)
@@ -93,6 +94,8 @@ class RemoteServingRequests(ServingRequests):
                 "routes": {name: model.to_json() for name, model in models.items()},
                 "configuration": dict(serving_config),
                 "stop_delay_seconds": stop_delay_seconds,
+                # A data service from before this field refuses it, so the data service upgrades before inference.
+                **({"route_ended": True} if route_ended else {}),
             },
         )
         return self.queue.response_item(response)
