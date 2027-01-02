@@ -9,7 +9,7 @@ import tarfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from itertools import chain
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 from reef.protocol.base import ReefError
 
@@ -87,7 +87,8 @@ def open_limited_tar(
                 if len(member.name) > MAX_NAME_CHARS or len(member.linkname) > MAX_NAME_CHARS:
                     raise ArchiveLimitError(f"a name in the archive has more than {MAX_NAME_CHARS} characters")
                 # An extended header can hold any integer: a negative one, or one of thousands of digits.
-                regions = member.sparse or ()
+                # The type stubs call ``sparse`` bytes; it is a list of offsets and sizes.
+                regions = cast(list[tuple[int, int]], member.sparse or [])
                 numbers = (member.size, *chain.from_iterable(regions))
                 if min(numbers) < 0:
                     raise ArchiveLimitError("the archive has a negative size")
