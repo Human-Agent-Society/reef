@@ -221,10 +221,10 @@ def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_pa
     ):
         agent_settings({"sandbox": "none"}, None, {}, state_dir=state_dir)
     monkeypatch.setattr("reef.train.harness_backend.agent.settings.host_sandbox", lambda: BwrapExecutor)
-    with pytest.raises(ValueError, match="one of 'host', 'none', 'e2b', 'modal'"):
+    with pytest.raises(ValueError, match="one of 'host', 'none', 'boxd', 'e2b', 'modal'"):
         agent_settings({}, {"provider": "docker"}, {}, state_dir=state_dir)
     # The host's sandbox has one name on every host: bwrap and seatbelt are refused at startup.
-    with pytest.raises(ValueError, match="one of 'host', 'none', 'e2b', 'modal'"):
+    with pytest.raises(ValueError, match="one of 'host', 'none', 'boxd', 'e2b', 'modal'"):
         agent_settings({}, {"provider": "seatbelt"}, {}, state_dir=state_dir)
     with pytest.raises(ValueError, match="options only with a cloud provider"):
         agent_settings({}, {"provider": "host", "e2b_template": "mine"}, {}, state_dir=state_dir)
@@ -260,6 +260,16 @@ def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_pa
     assert modal is not None and isinstance(modal.executor, ModalExecutor)
     assert (modal.executor.app_name, modal.executor.timeout_s) == ("reef-agents", 90.0)
     assert modal.executor.owner == deployment_owner(state_dir)
+    # A cloud sandbox has no egress list and no limits: they are refused, not ignored.
+    for provider in ("boxd", "e2b", "modal"):
+        for restriction in ({"egress_hosts": ["api.example.com"]}, {"limits": {"processes": 8}}):
+            with pytest.raises(ValueError, match=f"{provider} does not implement {next(iter(restriction))}"):
+                agent_settings({}, {"provider": provider, **restriction}, {}, state_dir=state_dir)
+    with pytest.raises(ValueError, match="does not implement limits"):
+        agent_settings({}, {"provider": STAND_IN_PROVIDER, "limits": {"processes": 8}}, {}, state_dir=state_dir)
+    # A provider that has the option gets it.
+    monkeypatch.setattr(StandInRemoteExecutor, "provider_options", frozenset({"region", "limits"}))
+    assert agent_settings({}, {"provider": STAND_IN_PROVIDER, "limits": {"processes": 8}}, {}, state_dir=state_dir)
     monkeypatch.undo()
 
     def unavailable(self) -> None:
