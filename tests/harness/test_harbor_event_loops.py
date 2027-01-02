@@ -69,6 +69,7 @@ def test_rollouts_of_one_task_on_several_loops_all_run_also_in_a_later_evaluatio
             assert list(slots.map(rollout, range(4))) == [RolloutRow({"reward": 1.0})] * 4
 
 
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="lists the open files of the process")
 @given(outcomes=st.lists(st.sampled_from(["reward", "error", "raise"]), min_size=1, max_size=6))
 @hypothesis_settings(max_examples=20, deadline=None)
 @pytest.mark.property
@@ -87,7 +88,7 @@ def test_an_ended_rollout_keeps_no_connection_to_the_results(outcomes: list[str]
                 raise OSError("the trial failed")
             return executors.EpisodeResult(rewards={"reward": 1.0}, error="failed" if outcome == "error" else None)
 
-    async def rollouts(root: Path) -> list[RolloutRow | BaseException]:
+    async def rollouts(root: Path) -> list:
         lab = ReefEvalLab(root)
         runs = (
             lab.run(root / outcome, {"name": "nop"}, key=str(i), tags={}, overrides={})
@@ -104,7 +105,10 @@ def test_an_ended_rollout_keeps_no_connection_to_the_results(outcomes: list[str]
             opened = [os.path.realpath(entry) for entry in Path("/proc/self/fd").glob("*")]
         finally:
             gc.enable()
-    assert [isinstance(row, OSError) for row in rows] == [outcome == "raise" for outcome in outcomes]
+    expected = {"reward": "", "error": "failed", "raise": "the trial failed"}
+    ended = [str(row) if isinstance(row, OSError) else row.error for row in rows]
+    assert ended == [expected[outcome] for outcome in outcomes]
+    assert [isinstance(row, RolloutRow) for row in rows] == [outcome != "raise" for outcome in outcomes]
     assert not [path for path in opened if path.startswith(str(root))]
 
 
