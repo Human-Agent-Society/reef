@@ -35,6 +35,46 @@ To add:
 
 Keep the formats of HTTP and of the queues with `their services <../reference/services.rst>`__.
 
+Optional capabilities
+---------------------
+
+``DataStore`` and ``InferenceRuntime`` get no new methods. Put a new optional operation in an interface of its own, so
+that a caller can ask whether a plugin has it before anything changes:
+
+#. Check first that the existing calls do not already give the result. A keyword argument that only narrows an existing
+   method, such as ``expected_revisions``, can go on that method.
+#. Write an abstract base class with only the operations that belong together. Its docstring gives their values, errors
+   and guarantees.
+#. Expose it. A data store has it as an attribute, which is ``None`` by default. A runtime implements it as a second
+   base class, and the caller checks with ``isinstance``.
+#. In the caller, refuse before any change when the capability is missing. Do not use a weaker operation without
+   saying so.
+
+For example, suppose that some data stores could pin items:
+
+.. code:: python
+
+   class ItemPins(ABC):
+       """Pins of items. A pinned item cannot be deleted."""
+
+       @abstractmethod
+       def pin(self, owner: str, item_id: str) -> None:
+           """Pin the item. An unknown ID is an ``ItemNotFoundError``."""
+
+
+   class DataStore(ABC):
+       #: The pins of items, or None when the store cannot pin.
+       item_pins: ItemPins | None = None
+
+
+   def pin_item(store: DataStore, owner: str, item_id: str) -> None:
+       if store.item_pins is None:
+           raise NotImplementedError("the data store cannot pin items")
+       store.item_pins.pin(owner, item_id)
+
+``KeyedEvaluationStore`` in Reef is an example of the check with ``isinstance``.
+``tests/contributing/test_narrow_interfaces.py`` fails when one of the two classes gets a new method or property.
+
 Where a recipe runs
 -------------------
 
