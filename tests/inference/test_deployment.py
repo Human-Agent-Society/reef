@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.core import plugins
+from reef.core import plugin_references
 from reef.core.errors import DeployConfigError
 from reef.inference import deployment
 from reef.inference.deployment import InferenceService
@@ -54,7 +54,7 @@ def test_a_receiver_reference_names_a_class_that_inherits_the_service(reference)
 
 def test_an_installed_entry_point_adds_no_engine_name(monkeypatch):
     installed = (SimpleNamespace(value=f"{__name__}:Receiver"),)
-    monkeypatch.setattr(plugins, "entry_points", lambda **kwargs: installed)
+    monkeypatch.setattr(plugin_references, "entry_points", lambda **kwargs: installed)
     message = "unknown inference backend 'custom'; use one of: sglang, vllm, 'package.module:ClassName'"
     with pytest.raises(DeployConfigError, match=f"^{re.escape(message)}$"):
         deployment.inference_service_for("custom", {})

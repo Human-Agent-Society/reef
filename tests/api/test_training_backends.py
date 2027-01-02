@@ -14,7 +14,7 @@ import yaml
 
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
-from reef.core import plugins
+from reef.core import plugin_references
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy import training
 from reef.deploy.inference import command_line_config
@@ -110,14 +110,14 @@ def test_in_process_backend_rejects_other_topologies(tmp_path, overrides):
 
 def test_installed_backend_name_and_dotted_reference_resolve_the_same_definition(monkeypatch):
     point = EntryPoint(name="test-mlx", value=BACKEND, group="reef.training_backends")
-    monkeypatch.setattr(plugins, "entry_points", lambda **kwargs: (point,))
+    monkeypatch.setattr(plugin_references, "entry_points", lambda **kwargs: (point,))
     assert isinstance(training.training_deployment_for("test-mlx"), LocalDeployment)
     assert isinstance(training.training_deployment_for(BACKEND), LocalDeployment)
 
 
 @pytest.mark.parametrize("points", [(), (1, 2)])
 def test_missing_or_ambiguous_backend_does_not_fall_back_to_slime(monkeypatch, points):
-    monkeypatch.setattr(plugins, "entry_points", lambda **kwargs: points)
+    monkeypatch.setattr(plugin_references, "entry_points", lambda **kwargs: points)
     with pytest.raises(DeployConfigError, match=r"unknown|ambiguous"):
         training.training_deployment_for("unavailable")
 

@@ -21,7 +21,8 @@ The base classes of this kind: ``SegmentStore``, ``DirectoryStore``, ``TaskFileS
 from reef.control.dispatcher import Dispatcher
 from reef.core.evaluation.calls import EvaluationCallTotals
 from reef.core.messages import Message
-from reef.core.plugins import Plugin, PluginConfigError, PluginReference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import Plugin, PluginReference
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_ITEMS_PER_CREATE, MAX_QUERY_LIMIT, check_owner

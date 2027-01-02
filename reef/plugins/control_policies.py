@@ -9,7 +9,8 @@ The base classes of this kind: ``ScenarioAdmission``, ``ArchiveWriter``.
 from reef.control.operations.data import KINDS
 from reef.control.operations.data_transfer import ArchiveWriter, ArchiveWriters, FileWriter, S3Writer
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
-from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import ConfiguredPlugin, Plugin, PluginReference
 
 __all__ = [
     "KINDS",

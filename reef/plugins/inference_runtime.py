@@ -38,7 +38,8 @@ from reef.core.errors import (
 )
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.messages import Message
-from reef.core.plugins import Plugin, PluginConfigError, PluginReference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import Plugin, PluginReference
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.trajectory.atif_calls import payload_provider
