@@ -355,7 +355,9 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.protocol.samples",
             "reef.storage.data.tasks",
         ),
+        "reef.storage.data.job_batches": (),
         "reef.storage.data.job_data": (
+            "reef.storage.data.job_batches.ordered_job_reads",
             "reef.core",
             "reef.protocol.samples",
             "reef.protocol.training.job_data",
@@ -393,6 +395,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.tasks",
         ),
         "reef.storage.data.job_directories": (
+            "reef.storage.data.job_batches.ordered_job_reads",
             "reef.core",
             "reef.core.work.jobs",
             "reef.protocol.training.job_data",
@@ -806,7 +809,9 @@ def test_inference_contracts_import_only_lower_contracts_and_no_backend() -> Non
         "residency.py": ("reef.inference.contracts", "reef.inference.engine_contracts", "reef.inference.types"),
         "deployment.py": ("reef.inference.contracts", "reef.inference.engine_contracts", "reef.inference.types"),
         "registry.py": ("reef.inference.contracts", "reef.inference.types"),
+        "engine_session.py": ("reef.inference.engine_contracts",),
         "serving.py": (
+            "reef.inference.engine_session",
             "reef.inference.contracts",
             "reef.inference.engine_contracts",
             "reef.inference.residency",

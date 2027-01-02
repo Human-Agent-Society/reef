@@ -13,7 +13,8 @@ The data store of a deployment: the data items of every owner, and the files and
   store. ``task_collections`` holds benchmarks and collections of task items.
 - ``artifact_items`` holds the artifacts of a workspace as items.
 - ``segments`` holds segment files, which keep the large content of items outside the database.
-- ``job_data`` holds the read-only files of a training job. ``training_job`` binds a queued job to a data reader.
+- ``job_data`` holds the read-only files of a training job. ``job_batches`` bounds parallel reads of its batches and
+  task directories. ``training_job`` binds a queued job to a data reader.
 - After a data write, ``sync`` asks Control to sync a scenario.
 
 These modules import ``reef.core``, ``reef.core.work.data``, ``reef.protocol.training``, ``reef.storage.coordination`` and each other.

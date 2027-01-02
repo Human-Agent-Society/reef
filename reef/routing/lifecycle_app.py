@@ -23,6 +23,7 @@ from typing import cast
 from aiohttp import web
 from aiohttp.typedefs import Middleware
 
+from reef.core.cancellation import cancel_and_wait
 from reef.core.http.errors import RESPONSE_STARTED, mark_response_started
 from reef.core.http.payload import UPLOAD_ACCEPTANCE
 from reef.routing.lifecycle import (
@@ -300,8 +301,6 @@ def configure_owner_watch(app: web.Application, acceptance: RequestAcceptance, o
         finally:
             loop.remove_reader(owner_fd)
             os.close(owner_fd)
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await cancel_and_wait(task)
 
     app.cleanup_ctx.append(watch_owner)

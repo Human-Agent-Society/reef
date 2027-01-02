@@ -1934,7 +1934,8 @@ directories of training jobs in it, as ``segments.directories``. Its abstract me
      - Copies the files under ``source`` as the directory ``key``, and returns its URI. When the store holds the key
        already, it keeps the first copy.
    * - ``open_directory``
-     - Returns a local directory with the files at ``uri``
+     - Returns a local directory with the files at ``uri``. It stays readable until ``delete_directory`` of its key or
+       the end of the process that opened it. A store with a cache must not remove its copy earlier.
    * - ``delete_directory``
      - Removes the directory. A missing one is no error.
 

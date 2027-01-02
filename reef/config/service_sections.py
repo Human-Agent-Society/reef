@@ -1,22 +1,21 @@
 """Typed section dataclasses for ``ServiceSettings``.
 
-Each frozen dataclass groups one domain of ``ServiceSettings`` fields and owns
-the validation invariants for those fields. None of these classes declare
-``config_help`` metadata, so ``check_settings_reference.py`` continues to
-generate the reference page from ``ServiceSettings`` alone.
+Each frozen dataclass names the ``ServiceSettings`` fields of one domain and owns
+the validation invariants for those fields. ``ServiceSettings`` alone declares
+their defaults, public paths and help; ``SettingsSection.from_values`` copies the
+values, so a new setting needs its declaration there and its name and type here.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, fields
+from typing import Any, Self
 from urllib.parse import urlsplit
 
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.sources import ArtifactSourceReader
-from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.recipe.sources import RECIPE_SOURCES, RecipeSources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.evaluation.service.policy import ON_STOP_CHOICES, check_finish_timeout
@@ -24,42 +23,50 @@ from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
 from reef.execution.sandbox.task_environment import checked_task_environment
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
-from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
 from reef.storage.data.segments import SegmentStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 
 
 @dataclass(frozen=True, slots=True)
-class ServerSection:
+class SettingsSection:
+    """A validated view of the ``ServiceSettings`` fields that a subclass names."""
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, Any]) -> Self:
+        """Build the section from ``values``, which has a value for each of its fields and may have others."""
+        return cls(**{item.name: values[item.name] for item in fields(cls)})
+
+
+@dataclass(frozen=True, slots=True)
+class ServerSection(SettingsSection):
     """HTTP bind, authentication, routing, recipe run, and scenario-limit fields of ``ServiceSettings``.
 
-    Values: matches the 16 ``reef.*`` fields of ``ServiceSettings`` plus
+    Values: matches the ``reef.*`` fields of ``ServiceSettings`` plus
     ``routing_deployment``. ``routing_manifest`` is None or a non-empty path.
     ``scenario_idle_unload_s`` is None or positive. ``max_loaded_scenarios`` and
     ``max_scenarios`` satisfy ``ScenarioLimits`` and cannot be set together with
     ``scenario_admission``. ``recipe_api_url`` is None or an absolute HTTP(S) URL.
-    ``recipe_harbor`` is a non-empty program name. Purpose: ``ServiceSettings.server``
-    constructs and validates this view, and ``ServiceSettings.from_sections`` reads it.
+    ``recipe_harbor`` is a non-empty program name.
     """
 
-    host: str = "0.0.0.0"
-    port: int = 8900
-    tokens: tuple[str, ...] = ()
-    allow_unauthenticated: bool = False
-    served_url: str | None = None
-    console_origins: tuple[str, ...] = ()
-    allowed_hosts: tuple[str, ...] = ()
-    routing_manifest: str | None = None
-    routing_deployment: RoutingDeploymentSettings = field(default_factory=RoutingDeploymentSettings)
-    recipe_sources: str | Mapping[str, Any] | None = None
-    recipe_api_url: str | None = None
-    recipe_harbor: str = "harbor"
-    allow_implicit_scenario_creation: bool = True
-    scenario_idle_unload_s: float | None = None
-    max_loaded_scenarios: int | None = None
-    max_scenarios: int | None = None
-    scenario_admission: str | Mapping[str, Any] | None = None
+    host: str
+    port: int
+    tokens: tuple[str, ...]
+    allow_unauthenticated: bool
+    served_url: str | None
+    console_origins: tuple[str, ...]
+    allowed_hosts: tuple[str, ...]
+    routing_manifest: str | None
+    routing_deployment: RoutingDeploymentSettings
+    recipe_sources: str | Mapping[str, Any] | None
+    recipe_api_url: str | None
+    recipe_harbor: str
+    allow_implicit_scenario_creation: bool
+    scenario_idle_unload_s: float | None
+    max_loaded_scenarios: int | None
+    max_scenarios: int | None
+    scenario_admission: str | Mapping[str, Any] | None
 
     def __post_init__(self) -> None:
         if self.routing_manifest is not None and (
@@ -97,42 +104,40 @@ class ServerSection:
 
 
 @dataclass(frozen=True, slots=True)
-class InferenceSection:
+class InferenceSection(SettingsSection):
     """Inference backend, engine, upstream, retry, and runtime fields of ``ServiceSettings``.
 
-    Values: matches the 23 ``inference.*`` fields of ``ServiceSettings`` plus
+    Values: matches the ``inference.*`` fields of ``ServiceSettings`` plus
     ``inference_runtime``. ``inference_connection_limit`` is None or a positive
     integer (not bool). ``inference_max_loaded_adapters`` is None or a positive
     integer (not bool). ``inference_prefix_sharing`` is None or bool. ``inference_serving``
     is None or a non-empty string. ``inference_serving_config`` is a mapping.
-    Purpose: ``ServiceSettings.inference`` constructs and validates this view, and
-    ``ServiceSettings.from_sections`` reads it.
     """
 
-    inference_url: str | None = None
-    inference_backend: str | None = None
-    tensor_parallel_size: int | None = None
-    inference_num_gpus: int | None = None
-    inference_options: Mapping[str, Any] = field(default_factory=dict)
-    inference_profiles: Mapping[str, Any] = field(default_factory=dict)
-    inference_remote: Mapping[str, Any] = field(default_factory=dict)
-    inference_serving: str | None = None
-    inference_serving_config: Mapping[str, Any] = field(default_factory=dict)
-    inference_max_loaded_adapters: int | None = None
-    inference_prefix_sharing: bool | None = None
-    upstream_url: str | None = None
-    upstream_api_key: str | None = None
-    upstream_api: str = "openai"
-    upstream_apis: tuple[str, ...] = ()
-    inference_timeout_s: float = 300.0
-    inference_models: Mapping[str, Any] = field(default_factory=dict)
-    inference_connection_limit: int | None = None
-    inference_handler_factory: str | None = None
-    inference_handler_config: Mapping[str, Any] = field(default_factory=dict)
-    inference_retry_initial_s: float = 0.05
-    inference_retry_max_s: float = 1.0
-    inference_retry_timeout_s: float = 300.0
-    inference_runtime: Mapping[str, Any] | None = None
+    inference_url: str | None
+    inference_backend: str | None
+    tensor_parallel_size: int | None
+    inference_num_gpus: int | None
+    inference_options: Mapping[str, Any]
+    inference_profiles: Mapping[str, Any]
+    inference_remote: Mapping[str, Any]
+    inference_serving: str | None
+    inference_serving_config: Mapping[str, Any]
+    inference_max_loaded_adapters: int | None
+    inference_prefix_sharing: bool | None
+    upstream_url: str | None
+    upstream_api_key: str | None
+    upstream_api: str
+    upstream_apis: tuple[str, ...]
+    inference_timeout_s: float
+    inference_models: Mapping[str, Any]
+    inference_connection_limit: int | None
+    inference_handler_factory: str | None
+    inference_handler_config: Mapping[str, Any]
+    inference_retry_initial_s: float
+    inference_retry_max_s: float
+    inference_retry_timeout_s: float
+    inference_runtime: Mapping[str, Any] | None
 
     def __post_init__(self) -> None:
         connection_limit = self.inference_connection_limit
@@ -154,26 +159,25 @@ class InferenceSection:
 
 
 @dataclass(frozen=True, slots=True)
-class TrainingSection:
+class TrainingSection(SettingsSection):
     """Training backend, Ray, model path, and executor fields of ``ServiceSettings``.
 
-    Values: matches the 8 ``training.*`` fields of ``ServiceSettings`` plus
+    Values: matches the ``training.*`` fields of ``ServiceSettings`` plus
     ``model_path`` and ``execution_config``. ``training_max_jobs`` is a positive
     integer (not bool). ``execution_config`` is a mapping whose keys are a subset
-    of ``{"execution", "executors"}``. Purpose: ``ServiceSettings.training``
-    constructs and validates this view, and ``ServiceSettings.from_sections`` reads it.
+    of ``{"execution", "executors"}``.
     """
 
-    ray_address: str | None = None
-    ray_namespace: str = "reef"
-    training_backend: str | None = None
-    training_ready_timeout: int = 3600
-    training_backend_options: Mapping[str, Any] = field(default_factory=dict)
-    train_timeout_s: float | None = None
-    training_max_jobs: int = 1
-    training_settings: Mapping[str, Any] = field(default_factory=dict)
-    model_path: str | None = None
-    execution_config: Mapping[str, Any] = field(default_factory=dict)
+    ray_address: str | None
+    ray_namespace: str
+    training_backend: str | None
+    training_ready_timeout: int
+    training_backend_options: Mapping[str, Any]
+    train_timeout_s: float | None
+    training_max_jobs: int
+    training_settings: Mapping[str, Any]
+    model_path: str | None
+    execution_config: Mapping[str, Any]
 
     def __post_init__(self) -> None:
         if not isinstance(self.execution_config, Mapping):
@@ -190,53 +194,49 @@ class TrainingSection:
 
 
 @dataclass(frozen=True, slots=True)
-class TeacherSection:
+class TeacherSection(SettingsSection):
     """Frozen SGLang teacher-engine fields of ``ServiceSettings``.
 
-    Values: matches the 5 ``teacher.*`` fields of ``ServiceSettings``.
-    Purpose: ``ServiceSettings.teacher`` constructs this view, and
-    ``ServiceSettings.from_sections`` reads it.
+    Values: matches the ``teacher.*`` fields of ``ServiceSettings``.
     """
 
-    teacher_model_path: str | None = None
-    teacher_num_gpus: int = 1
-    teacher_port: int = 30001
-    teacher_timeout: float = 300.0
-    teacher_options: Mapping[str, Any] = field(default_factory=dict)
+    teacher_model_path: str | None
+    teacher_num_gpus: int
+    teacher_port: int
+    teacher_timeout: float
+    teacher_options: Mapping[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
-class StorageSection:
+class StorageSection(SettingsSection):
     """Artifact, record, data, coordination, segment, and task-file storage fields of ``ServiceSettings``.
 
-    Values: matches the 21 ``storage.*`` fields of ``ServiceSettings``. Backend
+    Values: matches the ``storage.*`` fields of ``ServiceSettings``. Backend
     selections, PostgreSQL URLs/schemas, retention bounds, worker counts, and
     plugin references satisfy the same constraints as ``ServiceSettings``.
-    Purpose: ``ServiceSettings.storage`` constructs and validates this view, and
-    ``ServiceSettings.from_sections`` reads it.
     """
 
-    artifact_backend: str | Mapping[str, Any] = "git_lfs"
-    artifact_repository: str = ".reef/artifacts.git"
-    artifact_work_dir: str = ".reef/artifact-work"
-    artifact_cache_dir: str = ".reef/artifact-cache"
-    artifact_sources: tuple[str | Mapping[str, Any], ...] = ()
-    agent_record_dir: str = ".reef/agent-record"
-    record_backend: str = "sqlite"
-    data_store: str | None = None
-    data_database_url: str | None = None
-    data_database_schema: str = "reef_data"
-    coordination_backend: str | None = None
-    work_max_attempts: int = 3
-    work_retention_s: float = 604800.0
-    job_directory_ttl_s: float = JOB_DIRECTORY_TTL_SECONDS
-    job_data_writers: int = JOB_DATA_WRITERS
-    task_file_backend: str | Mapping[str, Any] = "local"
-    segment_backend: str | Mapping[str, Any] | None = None
-    task_file_dir: str = ".reef/task-files"
-    record_database_url: str | None = None
-    record_database_schema: str = "reef_records"
-    agent_record_retention_max_bytes: int = 21474836480
+    artifact_backend: str | Mapping[str, Any]
+    artifact_repository: str
+    artifact_work_dir: str
+    artifact_cache_dir: str
+    artifact_sources: tuple[str | Mapping[str, Any], ...]
+    agent_record_dir: str
+    record_backend: str
+    data_store: str | None
+    data_database_url: str | None
+    data_database_schema: str
+    coordination_backend: str | None
+    work_max_attempts: int
+    work_retention_s: float
+    job_directory_ttl_s: float
+    job_data_writers: int
+    task_file_backend: str | Mapping[str, Any]
+    segment_backend: str | Mapping[str, Any] | None
+    task_file_dir: str
+    record_database_url: str | None
+    record_database_schema: str
+    agent_record_retention_max_bytes: int
 
     def __post_init__(self) -> None:
         retained_bytes = self.agent_record_retention_max_bytes
@@ -307,19 +307,18 @@ class StorageSection:
 
 
 @dataclass(frozen=True, slots=True)
-class DataSection:
+class DataSection(SettingsSection):
     """Data-service and Harbor task-import fields of ``ServiceSettings``.
 
-    Values: matches the ``data.*`` field and the 2 ``task_import.*`` fields of
+    Values: matches the ``data.*`` and ``task_import.*`` fields of
     ``ServiceSettings``. ``max_task_archive_bytes`` is a positive integer (not
     bool). ``task_import_manifest`` and ``task_import_tasks_root`` are either
-    both None or both non-empty strings. Purpose: ``ServiceSettings.data``
-    constructs and validates this view, and ``ServiceSettings.from_sections`` reads it.
+    both None or both non-empty strings.
     """
 
-    max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES
-    task_import_manifest: str | None = None
-    task_import_tasks_root: str | None = None
+    max_task_archive_bytes: int
+    task_import_manifest: str | None
+    task_import_tasks_root: str | None
 
     def __post_init__(self) -> None:
         archive_bytes = self.max_task_archive_bytes
@@ -332,32 +331,30 @@ class DataSection:
 
 
 @dataclass(frozen=True, slots=True)
-class EvaluationSection:
+class EvaluationSection(SettingsSection):
     """Evaluation-service and sandbox fields of ``ServiceSettings``.
 
-    Values: matches the 8 ``evaluation.*`` fields and 4 ``sandbox.*`` fields of
+    Values: matches the ``evaluation.*`` and ``sandbox.*`` fields of
     ``ServiceSettings``. ``task_sandbox_provider`` passes
     ``checked_task_environment``. ``harness_run_sandbox``,
     ``harness_agent_sandbox`` and ``recipe_round_sandbox`` are mappings (or None for
     the last two).
     ``evaluation_max_sandboxes`` is a positive integer (not bool).
-    Purpose: ``ServiceSettings.evaluation`` constructs and validates this view,
-    and ``ServiceSettings.from_sections`` reads it.
     """
 
-    evaluation_agent_host: str = "host.docker.internal"
-    task_sandbox_provider: str = "docker"
-    harness_run_sandbox: Mapping[str, Any] = field(default_factory=dict)
-    harness_agent_sandbox: Mapping[str, Any] | None = None
-    recipe_round_sandbox: Mapping[str, Any] | None = None
-    evaluation_max_sandboxes: int = 4
-    evaluation_on_stop: str = "requeue"
-    evaluation_finish_timeout_s: float | None = None
-    evaluation_trial_observer: str | Mapping[str, Any] | None = None
-    evaluation_task_template_builder: str | Mapping[str, Any] | None = None
-    evaluation_require_prepared_templates: bool = False
-    evaluation_pin_task_files: bool = False
-    evaluation_require_pinned_inputs: bool = False
+    evaluation_agent_host: str
+    task_sandbox_provider: str
+    harness_run_sandbox: Mapping[str, Any]
+    harness_agent_sandbox: Mapping[str, Any] | None
+    recipe_round_sandbox: Mapping[str, Any] | None
+    evaluation_max_sandboxes: int
+    evaluation_on_stop: str
+    evaluation_finish_timeout_s: float | None
+    evaluation_trial_observer: str | Mapping[str, Any] | None
+    evaluation_task_template_builder: str | Mapping[str, Any] | None
+    evaluation_require_prepared_templates: bool
+    evaluation_pin_task_files: bool
+    evaluation_require_pinned_inputs: bool
 
     def __post_init__(self) -> None:
         checked_task_environment(self.task_sandbox_provider, "sandbox.tasks.provider")
@@ -396,22 +393,20 @@ class EvaluationSection:
 
 
 @dataclass(frozen=True, slots=True)
-class ObservabilitySection:
+class ObservabilitySection(SettingsSection):
     """Observability and harness pass-through fields of ``ServiceSettings``.
 
     Values: matches ``wandb_config``, ``tracing_config``, ``harness_inference_url`` and
     ``harness_settings`` of ``ServiceSettings``.
-    Purpose: ``ServiceSettings.observability`` constructs this view, and
-    ``ServiceSettings.from_sections`` reads it.
     """
 
-    wandb_config: Mapping[str, Any] = field(default_factory=dict)
-    tracing_config: Mapping[str, Any] = field(default_factory=dict)
-    harness_inference_url: str | None = None
-    harness_settings: Mapping[str, Any] | None = None
+    wandb_config: Mapping[str, Any]
+    tracing_config: Mapping[str, Any]
+    harness_inference_url: str | None
+    harness_settings: Mapping[str, Any] | None
 
 
-SERVICE_SECTION_TYPES: Mapping[str, type] = {
+SERVICE_SECTION_TYPES: Mapping[str, type[SettingsSection]] = {
     "server": ServerSection,
     "inference": InferenceSection,
     "training": TrainingSection,

@@ -522,7 +522,7 @@ These are the main keys. The loader refuses a key that it does not know:
    * - ``config``
      - The agent's config files and their defaults. It needs at least the target ``primary``
    * - ``install``, optional
-     - The pinned version of the agent
+     - The pinned version of the agent, and ``binary_path``, where its binary is below the install prefix
    * - ``dirs``, optional
      - Moves the agent's directories into the run
    * - ``run.layer``, optional
@@ -532,6 +532,13 @@ In ``python``, Reef may change only the program's modules. The model reaches the
 ``program/model.json``, which Reef writes at each run. Each config file is the ``defaults``, then the tree's
 ``config/<target>.json``, then the ``model`` binding; Reef writes it as TOML, YAML, ``.env`` or JSON, by the suffix of
 the path.
+
+Reef refuses to start with an ``install`` section that does not pin the agent. ``version``, the ``ref`` of a ``git``
+install, and the version of each entry of ``packages`` need a digit, so ``latest``, ``main`` and ``HEAD`` are refused.
+``binary_path`` must be a relative path without ``..``. The check cannot tell that a name with a digit moves: the owner
+of a repository can move a tag, and ``release-1`` can be a branch. For ``ref``, use a release tag that its owner does
+not move; Reef clones with ``git clone --branch``, which does not take a commit SHA. For an npm version, write all of
+its parts, because npm reads ``1`` as a range.
 
 The kind of file in ``evolve`` fixes its path in the tree and how Reef merges a person's change
 (`parts.py <../../reef/harness/adapters/parts.py>`__). ``rules``, ``skill``, ``command`` and ``memory`` merge by line.
