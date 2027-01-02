@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import psutil
 import pytest
 
 ROOT = Path(__file__).parents[2]
@@ -30,6 +31,16 @@ def test_the_journey_of_each_mapped_feature_passes_and_keeps_its_exchanges(featu
     exchanges = [json.loads(path.read_text()) for path in tmp_path.glob("*/reef/exchanges/*.json")]
     assert len(exchanges) == len(re.findall(r"\bcall [a-z]", journey))
     assert all(exchange["passed"] for exchange in exchanges)
+
+
+@pytest.mark.integration
+def test_a_failed_start_leaves_no_process(tmp_path):
+    command = [sys.executable, str(SKILL / "instance.py"), "start", str(tmp_path / "reef"), "--", "--no-such-option"]
+    done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=120)
+    instance = json.loads((tmp_path / "reef/instance.json").read_text())
+    assert done.returncode != 0
+    assert "reef did not become ready" in done.stderr
+    assert not psutil.pid_exists(instance["stub"]["pid"])
 
 
 def test_the_feature_index_lists_every_feature():

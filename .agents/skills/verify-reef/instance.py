@@ -96,11 +96,14 @@ def wait_for(instance: dict, name: str, ready: object) -> object:
         if running(instance[name]) is None:
             break
         time.sleep(0.2)
-    raise SystemExit(f"{name} did not become ready; read {instance['directory']}/{name}.log, then run stop")
+    raise SystemExit(f"{name} did not become ready; read {instance['directory']}/{name}.log")
 
 
 def start(arguments: argparse.Namespace) -> int:
-    """Start the stub and Reef. A stopped directory starts again on its data, which is how to check a restart."""
+    """Start the stub and Reef. A stopped directory starts again on its data, which is how to check a restart.
+
+    A failed start leaves no process behind.
+    """
     directory = arguments.directory.resolve()
     record = directory / "instance.json"
     if record.exists():
@@ -120,20 +123,26 @@ def start(arguments: argparse.Namespace) -> int:
         record.touch(mode=0o600)
         record.write_text(json.dumps(instance, indent=2))
 
-    instance["stub"] = spawn(
-        directory, "stub", [sys.executable, str(Path(__file__).resolve()), "stub", str(directory)], env
-    )
-    save()
-    upstream = wait_for(instance, "stub", lambda: address.exists() and address.read_text())
-    env |= {"REEF_TOKEN": instance["token"], "REEF_UPSTREAM_API_KEY": "stub-key"}
-    serve = ["serve", "--inference.upstream-url", str(upstream), "--reef.host", "127.0.0.1", "--reef.port", "0"]
-    log = directory / "reef.log"
-    offset = log.stat().st_size if log.exists() else 0
-    instance["reef"] = spawn(directory, "reef", [sys.executable, "-m", "reef.cli", *serve, *arguments.serve], env)
-    save()
-    instance["url"] = wait_for(instance, "reef", lambda: server_url(log, offset))
-    save()
-    return doctor(arguments)
+    healthy = False
+    try:
+        instance["stub"] = spawn(
+            directory, "stub", [sys.executable, str(Path(__file__).resolve()), "stub", str(directory)], env
+        )
+        save()
+        upstream = wait_for(instance, "stub", lambda: address.exists() and address.read_text())
+        env |= {"REEF_TOKEN": instance["token"], "REEF_UPSTREAM_API_KEY": "stub-key"}
+        serve = ["serve", "--inference.upstream-url", str(upstream), "--reef.host", "127.0.0.1", "--reef.port", "0"]
+        log = directory / "reef.log"
+        offset = log.stat().st_size if log.exists() else 0
+        instance["reef"] = spawn(directory, "reef", [sys.executable, "-m", "reef.cli", *serve, *arguments.serve], env)
+        save()
+        instance["url"] = wait_for(instance, "reef", lambda: server_url(log, offset))
+        save()
+        healthy = doctor(arguments) == 0
+    finally:
+        if not healthy and record.exists():
+            stop(arguments)
+    return 0 if healthy else 1
 
 
 def server_url(log: Path, offset: int) -> str | None:
