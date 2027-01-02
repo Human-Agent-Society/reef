@@ -21,14 +21,14 @@ from hypothesis import strategies as st
 from reef.artifact.backend import DefaultStart
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import recipe_sets
-from reef.control.recipe.rounds.models import fingerprint_of
+from reef.control.recipe.rounds.models import SetPlan, fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import round_request_id
-from reef.core.keyed_locks import KeyedLocks
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.report_context import ReportContext
+from reef.storage.data.items import NewItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.record_items import ItemRecordStore
 from tests.support.polling import became_true
@@ -265,48 +265,71 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
         again = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i4", "i5"]})
         assert again.status == 200 and await again.json() == done == {**done, "trajectory_count": 2, "skipped": []}
 
-        # A call stopped after its items, before its set: a later call makes the set without a record.
-        sets = dispatcher.data.store.stored_sets
-        create = sets.create
+        # A call that stopped before its set left no item. Retention then removed a record. The retry writes the
+        # items of the records that the scenario keeps, and its answer says so.
+        store = dispatcher.data.store
+        create_set = store.trajectory_writes.create_set
 
         def stopped(*args, **kwargs):
             raise ConnectionError("control stopped")
 
-        monkeypatch.setattr(sets, "create", stopped)
-        interrupted = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
-        assert interrupted.status == 500
-        monkeypatch.setattr(sets, "create", create)
-        with dispatcher.lifecycle.access.locked("s") as current:
-            plan = rounds.set_plan("k2")
-        assert plan is not None and dispatcher.data.store.query(
-            "s", ItemFilter(kind="trajectory", trajectory_set=plan.set_name)
-        )
-        # Another request may not take the key, although its set does not exist yet.
-        other = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i1"]})
-        assert other.status == 409
-        remove_records(dispatcher, "i3")
-        # The items are written, so the key alone makes the set that the stopped call did not make.
-        read = await client.get(f"{ROUND}/sets/k2", headers=src)
-        assert read.status == 200 and (await read.json())["set"] == plan.set_name
-        assert dispatcher.data.store.stored_sets.read("s", "trajectory_set", names=[plan.set_name])
-        finished = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
-        assert finished.status == 200 and (await finished.json())["set"] == plan.set_name
-
-        # A call stopped after its plan, before its items; retention then removed a record. The retry writes the
-        # items of the records that the scenario keeps, and its plan, and its answer, say so.
-        data_create = dispatcher.data.store.create
-        monkeypatch.setattr(dispatcher.data.store, "create", stopped)
-        body = {"key": "k4", "records": ["i1", "i2"]}
+        monkeypatch.setattr(store.trajectory_writes, "create_set", stopped)
+        body = {"key": "k2", "records": ["i1", "i2"]}
         assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
-        monkeypatch.setattr(dispatcher.data.store, "create", data_create)
-        assert (await client.get(f"{ROUND}/sets/k4", headers=src)).status == 404
+        monkeypatch.setattr(store.trajectory_writes, "create_set", create_set)
+        assert (await client.get(f"{ROUND}/sets/k2", headers=src)).status == 404
+        assert store.count("s", ItemFilter(kind="trajectory")) == done["trajectory_count"]
         remove_records(dispatcher, "i2")
         retried = await client.post(f"{ROUND}/sets", headers=src, json=body)
         assert retried.status == 200, await retried.text()
         result = await retried.json()
         assert (result["trajectory_count"], result["skipped"]) == (1, ["i2"])
-        assert len(dispatcher.data.store.query("s", ItemFilter(kind="trajectory", trajectory_set=result["set"]))) == 1
         assert await (await client.post(f"{ROUND}/sets", headers=src, json=body)).json() == result
+        assert await (await client.get(f"{ROUND}/sets/k2", headers=src)).json() == result
+        other = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i1"]})
+        assert other.status == 409
+
+        # An earlier release wrote the plan and the items before the set, and stopped in between. The key alone makes
+        # the set, although the record is gone.
+        request = {"key": "k4", "records": ["i3"], "title": "k4"}
+        plan = SetPlan(fingerprint_of(request), "earlier", 1, 1, (), "k4")
+        rounds.store.write_state_document(key=f"{rounds.prefix}set/k4", document=json.dumps(plan.document()))
+        assert (await client.get(f"{ROUND}/sets/k4", headers=src)).status == 404
+        (item,) = store.query("s", ItemFilter(kind="trajectory", trajectory_set=result["set"]))
+        metadata = {"kind": "trajectory", "scenarios": {"s": "train"}, "trajectory_sets": ["earlier"]}
+        store.create("s", [NewItem("recipe-round/earlier/i3.0", item.content, metadata)])
+        remove_records(dispatcher, "i3")
+        read = await client.get(f"{ROUND}/sets/k4", headers=src)
+        assert read.status == 200 and await read.json() == plan.result()
+        finished = await client.post(f"{ROUND}/sets", headers=src, json=request)
+        assert finished.status == 200 and await finished.json() == plan.result()
+        assert store.stored_sets.read("s", "trajectory_set", names=["earlier"])
+
+        # A plan of a release that kept no title takes the one of its request, and not the one of another request.
+        request = {"key": "k5", "records": ["i3"], "title": "mine"}
+        plan = SetPlan(fingerprint_of(request), "untitled", 1, 0, ("i3",))
+        rounds.store.write_state_document(key=f"{rounds.prefix}set/k5", document=json.dumps(plan.document()))
+        finished = await client.post(f"{ROUND}/sets", headers=src, json=request)
+        assert finished.status == 200 and await finished.json() == plan.result()
+        (made,) = store.stored_sets.read("s", "trajectory_set", names=["untitled"])
+        assert made.attributes["title"] == "mine"
+
+        # Another call makes the set of the key while this one finds the items of an earlier plan: its plan holds.
+        request = {"key": "k6", "records": ["i3"], "title": "k6"}
+        earlier = SetPlan(fingerprint_of(request), "restored", 1, 0, ("i3",), "k6")
+        held = SetPlan(fingerprint_of(request), "held", 2, 0, ("i3", "i4"), "k6")
+        rounds.store.write_state_document(key=f"{rounds.prefix}set/k6", document=json.dumps(earlier.document()))
+
+        def written(data, owner, _plan) -> bool:
+            rounds.write_set_plan("k6", held)
+            source = f"recipe-round:s:{rounds.run_id}:k6"
+            data.stored_sets.create(owner, "trajectory_set", name="held", source_key=source, attributes={})
+            return True
+
+        with monkeypatch.context() as patch:
+            patch.setattr(recipe_sets, "earlier_items_written", written)
+            answer = await client.post(f"{ROUND}/sets", headers=src, json=request)
+        assert answer.status == 200 and await answer.json() == held.result()
 
         # A title that the set refuses writes neither a plan nor an item.
         refused = await client.post(
@@ -314,30 +337,28 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
         )
         assert refused.status == 400
         with dispatcher.lifecycle.access.locked("s") as current:
-            assert rounds.set_plan("k3") is None
+            assert not rounds.store.state_document_keys(prefix=f"{rounds.prefix}set/k3")
 
     in_round(dispatcher, check)
 
 
 @pytest.mark.property
 @settings(max_examples=8, deadline=None)
-@given(st.integers(1, 3), st.sets(st.integers(0, 2)), st.sampled_from(["set_trajectories", "create"]), st.booleans())
-@example(1, {0}, "create", False)
-@example(1, {0}, "set_trajectories", True)
+@given(st.integers(1, 3), st.sets(st.integers(0, 2)), st.sampled_from(["set_trajectories", "create_set"]))
+@example(1, {0}, "create_set")
+@example(1, {0}, "set_trajectories")
 def test_calls_of_one_request_at_a_time_answer_the_set_that_they_wrote(
-    retries: int, lost: set[int], held: str, next_instance: bool
+    retries: int, lost: set[int], held: str
 ) -> None:
     """Retention removes the records ``lost`` and the client sends its request again, while the first call waits
-    before its plan (``set_trajectories``) or before its items (``create``). With ``next_instance``, the first call
-    lost the control lease before its plan, and another instance, which shares no lock with it, answers the retry."""
-    next_instance = next_instance and held == "set_trajectories"
-    retries = 1 if next_instance else retries
+    before its plan (``set_trajectories``) or before its set (``create_set``). The calls share no lock, so they also
+    stand for a control instance that lost the lease and for the next one."""
     names = ["i0", "i1", "i2"]
     answers: list[dict[str, object]] = []
     stored: list[str] = []
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         dispatcher = dispatcher_for(Path(directory))
-        owner = recipe_sets if held == "set_trajectories" else dispatcher.data.store
+        owner = recipe_sets if held == "set_trajectories" else dispatcher.data.store.trajectory_writes
         run, waits, go_on = getattr(owner, held), threading.Event(), threading.Event()
 
         def wait_once(*args, **kwargs):
@@ -357,22 +378,18 @@ def test_calls_of_one_request_at_a_time_answer_the_set_that_they_wrote(
             first = asyncio.create_task(client.post(f"{ROUND}/sets", headers=src, json=body))
             assert await asyncio.to_thread(waits.wait, 20)
             remove_records(dispatcher, *(names[number] for number in lost))
-            if next_instance:
-                patch.setattr(recipe_sets, "SET_CALLS", KeyedLocks())
-            others = [
-                asyncio.create_task(client.post(f"{ROUND}/sets", headers=src, json=body)) for _ in range(retries)
-            ]
-            # Time for a retry that does not wait for the first call to write its own plan and items.
-            await asyncio.wait(others, timeout=20 if next_instance else 0.5)
+            others = [client.post(f"{ROUND}/sets", headers=src, json=body) for _ in range(retries)]
+            responses = await asyncio.wait_for(asyncio.gather(*others), 20)
             go_on.set()
-            for response in await asyncio.gather(first, *others):
+            for response in (await first, *responses, await client.get(f"{ROUND}/sets/k", headers=src)):
                 assert response.status == 200, await response.text()
                 answers.append(await response.json())
-            in_set = ItemFilter(kind="trajectory", trajectory_set=str(answers[0]["set"]))
-            stored.extend(item.item_id for item in dispatcher.data.store.query("s", in_set))
+            # Every trajectory of the scenario: it would also train on one outside the set.
+            stored.extend(item.item_id for item in dispatcher.data.store.query("s", ItemFilter(kind="trajectory")))
 
         in_round(dispatcher, check)
-    assert len(answers) == retries + 1 and all(answer == answers[0] for answer in answers)
+    assert len(answers) == retries + 2 and all(answer == answers[0] for answer in answers)
+    assert all(item_id.startswith(f"recipe-round/{answers[0]['set']}/") for item_id in stored)
     assert answers[0]["trajectory_count"] == len(stored) == len(names) - len(answers[0]["skipped"])
 
 
@@ -811,16 +828,16 @@ def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path
         # Retention removed the call of r1: the record gives no trajectory.
         remove_records(dispatcher, "i1")
         body = {"key": "k", "records": ["r1"]}
-        sets = dispatcher.data.store.stored_sets
-        create = sets.create
+        sets = dispatcher.data.store.trajectory_writes
+        create_set = sets.create_set
 
         def stopped(*args, **kwargs):
             raise ConnectionError("control stopped")
 
         # The plan, of no item, is kept; the set is not made.
-        monkeypatch.setattr(sets, "create", stopped)
+        monkeypatch.setattr(sets, "create_set", stopped)
         assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
-        monkeypatch.setattr(sets, "create", create)
+        monkeypatch.setattr(sets, "create_set", create_set)
         remove_records(dispatcher, "r1")
         finished = await client.post(f"{ROUND}/sets", headers=src, json=body)
         assert finished.status == 200, await finished.text()

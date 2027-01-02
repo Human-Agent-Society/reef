@@ -216,15 +216,14 @@ class FiledEvaluation:
 
 @dataclass(frozen=True)
 class SetPlan:
-    """What a ``register_set`` request writes, kept once its records are read and before its first item is written.
+    """What one call of ``register_set`` writes, kept once its records are read and before its set is written.
 
     Values: ``request`` is the fingerprint of the request (``fingerprint_of``). ``set_name`` is the non-empty name of
     its trajectory set, which each of its items names. ``records`` is the number of records of the request, from 1;
     ``trajectory_count`` the number of the set's items, from 0; ``skipped`` the distinct records that gave
     no trajectory. ``title`` is the set's title, or None in a plan of a release that did not keep it. Purpose: the
-    first call of a request stores it in the run (``ScenarioRounds.write_set_plan``); a later call with the key compares
-    its fingerprint, writes the items or the set that a stopped call left unwritten, and answers ``result``; and
-    ``registered_set`` finds the set by it.
+    call stores it in the run (``ScenarioRounds.write_set_plan``); the set that exists for the key names its plan, and
+    each call and ``registered_set`` answer the ``result`` of that plan.
     """
 
     request: str

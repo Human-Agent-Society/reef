@@ -49,6 +49,8 @@ class TttdAlgorithm(SlimeAlgorithm):
     # Slime's advantage pass stays on: it computes the frozen-base log-probabilities and then calls
     # ``tttd_advantages``, which adds the KL penalty.
     allows_slime_advantage_computation = True
+    # ``tttd_advantages`` adds the KL penalty over each rollout's whole response.
+    supports_context_parallel = False
     # The ratio of the loss is not clipped, so a second pass over the data, which is off-policy, is refused.
     supports_multiple_epochs = False
     # GPU workers, in Slime's advantage pass: the KL penalty to the frozen base model on each token's advantage.

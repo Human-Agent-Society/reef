@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
@@ -442,6 +444,36 @@ def test_preparing_a_critic_separates_actor_and_critic_lambda():
         assert (args.sao_length_adaptive_lambda, args.lambd) == (adaptive, actor)
         family.apply_driver_options(args, None)
         assert (args.sao_length_adaptive_lambda, args.sao_lambda_alpha) == (False, 1.5)
+
+
+@pytest.mark.property
+@given(
+    untied=st.booleans(),
+    pipeline_stages=st.integers(1, 4),
+    lora_rank=st.sampled_from([0, 8]),
+    has_role_file=st.booleans(),
+)
+def test_a_critic_never_ties_its_value_head_to_the_embeddings(
+    tmp_path_factory: pytest.TempPathFactory, untied: bool, pipeline_stages: int, lora_rank: int, has_role_file: bool
+) -> None:
+    from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
+    from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
+
+    config_path = None
+    if has_role_file:
+        install_slime_parser_stubs()
+        config_path = tmp_path_factory.mktemp("roles") / "megatron.yaml"
+        config_path.write_text("megatron:\n  - name: critic\n    role: critic\n    overrides: {}\n")
+    args = critic_prep_args(
+        untie_embeddings_and_output_weights=untied,
+        pipeline_model_parallel_size=pipeline_stages,
+        megatron_lora_rank=lora_rank,
+        megatron_config_path=None if config_path is None else str(config_path),
+    )
+    configure_critic_args_hook(args)
+    # Megatron reduces the gradients of the two ends of the pipeline together exactly when the embeddings are tied.
+    assert prepare_critic_args(args).untie_embeddings_and_output_weights is True
+    assert args.untie_embeddings_and_output_weights is untied
 
 
 @pytest.mark.integration

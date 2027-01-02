@@ -400,6 +400,8 @@ def run_task(
         try:
             scope = CURRENT_PROCESS_SCOPE.get()
             if keep_dir is not None and (scope is None or not scope.closed):
+                # A run that hid its log and then failed must still end with its own failure.
+                repair_modes(root)
                 keep_trajectory(root / descriptor.trajectory_path, keep_dir)
         finally:
             remove_run_root(root)

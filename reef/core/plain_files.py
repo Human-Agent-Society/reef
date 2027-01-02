@@ -12,7 +12,7 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -111,13 +111,21 @@ def raise_unless_gone(error: OSError) -> None:
         raise error
 
 
-def copy_plain_tree(source: Path, target: Path, *, keep_links: bool = False) -> None:
+def copy_plain_tree(
+    source: Path,
+    target: Path,
+    *,
+    keep_links: bool = False,
+    enters: Callable[[tuple[str, ...]], bool] | None = None,
+) -> None:
     """Copy the directories and the regular files below ``source`` to the new directory ``target``, with their times,
     and with ``keep_links`` the links as links.
 
     Leave out every other entry, each one more than ``MAX_TREE_DEPTH`` directories down, and each one whose path is too
     long for this host. A ``source`` that is missing, is a link or is no directory gives no ``target``. ``OSError`` for
-    a ``target`` that exists, a file that cannot be read, and a copy that cannot be written."""
+    a ``target`` that exists, a file that cannot be read, and a copy that cannot be written.
+
+    ``enters`` says for the path of a directory below ``source``, as its parts, whether to copy it; by default all."""
     if source.is_symlink() or not source.is_dir():
         return
     directories: list[tuple[Path, os.stat_result]] = []
@@ -133,6 +141,8 @@ def copy_plain_tree(source: Path, target: Path, *, keep_links: bool = False) -> 
         # The walk holds a descriptor for each directory above, and another program chose how many there are.
         if len(place.parts) >= MAX_TREE_DEPTH:
             below.clear()
+        if enters is not None:
+            below[:] = [name for name in below if enters((*place.parts, name))]
     for copied, times in directories:
         os.utime(copied, ns=(times.st_atime_ns, times.st_mtime_ns))
 

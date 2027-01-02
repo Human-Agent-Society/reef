@@ -11,6 +11,7 @@ import threading
 import types
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
@@ -23,6 +24,7 @@ from reef.core.errors import ReefError
 from reef.execution.sandbox.config import build_executor, remote_executor
 from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
 from reef.execution.sandbox.process import (
+    ProcessOutcome,
     ProgramLaunchError,
     ProgramTimeoutError,
     SandboxProgram,
@@ -49,10 +51,10 @@ class Program(SandboxProgram):
 class Process:
     """A finished process with its exit status and output."""
 
-    def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+    def __init__(self, returncode: int = 0, stdout: bytes = b"", stderr: bytes = b"") -> None:
         self.returncode = returncode
-        self.stdout = io.StringIO(stdout)
-        self.stderr = io.StringIO(stderr)
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
 
     def wait(self) -> None:
         return None
@@ -319,6 +321,40 @@ def test_a_listing_that_fails_later_still_stops_the_leftovers_it_gave(monkeypatc
         ]
 
 
+class ShellSandbox(Sandbox):
+    """Runs each command of the SDK here, without the jail, and refuses what Modal's ``Sandbox.exec`` refuses."""
+
+    def exec(self, *args: str, text: bool = True, **options: Any) -> Process:
+        assert sum(len(arg.encode()) for arg in args) <= 65536, "Modal takes at most 64 KiB of arguments"
+        assert not text, "Modal's text mode fails for output that is not UTF-8"
+        with TemporaryDirectory() as directory:
+            command = args[-1]
+            for path, data in self.filesystem.files.items():
+                copied = Path(directory) / Path(path).name
+                copied.write_bytes(data)
+                command = command.replace(path, str(copied))
+            ran = subprocess.run([*args[:-1], command], capture_output=True)
+        return Process(ran.returncode, ran.stdout, ran.stderr)
+
+
+@pytest.mark.property
+@settings(max_examples=25, deadline=None)
+@given(st.text(st.characters(exclude_characters="\0", exclude_categories=["Cs"])), st.binary(max_size=20))
+@example("x == 'a'\n" * 2000, b"")
+@example("", b"done \xff")
+def test_a_program_gets_its_task_whole_and_its_output_comes_back_whatever_they_hold(task, output):
+    escaped = "".join(f"\\{byte:03o}" for byte in output)
+    program = ["/bin/sh", "-c", f"printf '%s' \"$1\"; printf '{escaped}' >&2", "sh", task]
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        patch.setattr(modal_sandbox, "protected_command", lambda command, *jail: f"exec {command}")
+        session = ModalSession(ShellSandbox())
+        patch.setattr(session, "push", lambda path: None)
+        patch.setattr(session, "pull", lambda path: None)
+        outcome = session.launch(program, root=root, workspace=root, env={}, timeout=30)
+    assert outcome == ProcessOutcome(0, task, output.decode("utf-8", "replace"))
+
+
 @pytest.mark.property
 def test_modal_timeout_requires_both_an_expired_budget_and_a_timeout_status(tmp_path, monkeypatch) -> None:
     from types import SimpleNamespace
@@ -340,8 +376,8 @@ def test_modal_timeout_requires_both_an_expired_budget_and_a_timeout_status(tmp_
             else:
                 assert session.launch(["pi"], **options).exit_code == status
             assert pulled == [root]
-    with pytest.raises(ProgramLaunchError, match="exited with 2: no such file"):
-        ModalSession(Sandbox(Process(2, stderr="no such file"))).run("false")
+    with pytest.raises(ProgramLaunchError, match="exited with 2: no such \ufffd"):
+        ModalSession(Sandbox(Process(2, stderr=b"no such \xff"))).run("false")
 
 
 @pytest.mark.integration
@@ -359,7 +395,7 @@ def test_modal_launch_sends_the_workspace_and_brings_back_only_the_selected_chan
                 workspace = self.base / options["workdir"].lstrip("/")
                 assert (workspace / "task.md").read_text() == "solve it"
                 (workspace / "out.txt").write_text("42")
-                return Process(0, "done", "note")
+                return Process(0, b"done", b"note")
             for path, data in self.filesystem.files.items():
                 (self.base / path.lstrip("/")).parent.mkdir(parents=True, exist_ok=True)
                 (self.base / path.lstrip("/")).write_bytes(data)
@@ -389,8 +425,9 @@ def test_modal_launch_sends_the_workspace_and_brings_back_only_the_selected_chan
     ((args, options),) = sandbox.commands
     command = shlex.split(args[-1])
     assert command[:4] == ["timeout", f"--kill-after={modal_sandbox.KILL_AFTER_S}", "30", "/bin/sh"]
-    jailed, *redirect = command[-3:]
+    script, *redirect = command[4:]
     assert redirect == ["<", "/dev/null"]
+    jailed = sandbox.filesystem.files[script].decode()
     assert jailed.startswith("exec bwrap") and f"{REMOTE_BASE}/run/workspace/out.txt" in jailed
     assert options["workdir"] == f"{REMOTE_BASE}/run/workspace"
     assert options["env"] == {"CALLER": "1", "DEPLOYMENT": "yes"}

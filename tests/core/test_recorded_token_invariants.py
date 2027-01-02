@@ -9,12 +9,12 @@ from itertools import pairwise
 from typing import Any
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.atif import TrajectoryBuilder, make_trajectory
 from reef.core.trajectory.rendering import RenderedTrajectory, TokenSources, render_trajectory, trajectory_segments
-from reef.core.trajectory.source_calls import source_calls
+from reef.core.trajectory.source_calls import sampled_tokens, source_calls
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TrajectorySample
 from tests.support.chat_templates import CharTemplate
@@ -91,6 +91,12 @@ def recorded(plan: Sequence[Turn]) -> tuple[list[AgentRecord], list[tuple[list[i
     return records, ids
 
 
+class SizedTemplate(CharTemplate):
+    """``CharTemplate`` of a tokenizer with ``vocabulary_size`` IDs."""
+
+    vocabulary_size = 0
+
+
 def trained(segments: Sequence[RenderedTrajectory]) -> list[int]:
     return [
         token
@@ -132,6 +138,85 @@ def test_each_finished_reply_trains_once_after_the_prompt_that_its_model_read(pl
         assert before.is_recorded != after.is_recorded or after.tokens[:prompt_length][: len(before.tokens)] != (
             before.tokens
         )
+
+
+@given(
+    st.lists(turns, min_size=1, max_size=6), st.sampled_from([ENGINE, ENGINE + 4, ENGINE + 1000]), st.integers(0, 20)
+)
+@example([Turn(), Turn(history="retry", prompt="same"), Turn(prompt="cut")], ENGINE + 1000, 1)
+def test_ids_stored_once_train_the_rows_of_whole_prompts(plan: list[Turn], vocabulary_size: int, lost: int) -> None:
+    records, _ = recorded(plan)
+    builder = TrajectoryBuilder()
+    for record in records:
+        builder.add(record)
+    whole = builder.sample().trajectory
+    once = json.loads(json.dumps(make_trajectory(records).trajectory))
+    assert [None if call is None else call.tokens() for call in sampled_tokens(once["steps"])] == [
+        None if call is None else call.tokens() for call in sampled_tokens(whole["steps"])
+    ]
+    template = SizedTemplate()
+    template.vocabulary_size = vocabulary_size
+    if any(turn.reason == "stop" for turn in plan):
+        rows = trajectory_segments(template, whole, use_recorded_ids=True)
+        assert trajectory_segments(template, once, use_recorded_ids=True) == rows
+    # A call that is not there any more takes the IDs that need it along: no wrong ones stand in.
+    lost %= len(once["steps"])
+    left = [*whole["steps"][:lost], *whole["steps"][lost + 1 :]]
+    found = sampled_tokens([*once["steps"][:lost], *once["steps"][lost + 1 :]])
+    for call, other in zip(found, sampled_tokens(left), strict=True):
+        assert call is None or (other is not None and call.tokens() == other.tokens())
+
+
+small_ids = st.lists(st.integers(0, 30), max_size=3) | st.sampled_from([[-1], [True], [1.0]])
+
+
+@settings(max_examples=400)
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from("abcdef"),
+            st.none() | st.tuples(st.sampled_from("abcd"), st.integers(-1, 8)),
+            small_ids,
+            small_ids,
+        ),
+        min_size=1,
+        max_size=6,
+    )
+)
+@example([("a", None, [30], [1]), ("b", ("a", 2), [1], [1]), ("c", ("a", 2), [2], [2]), ("d", ("b", 3), [1], [1])])
+@example([("a", None, [30], [1, 1]), ("b", ("a", 2), [1], [1]), ("c", ("a", 3), [], [1]), ("d", ("a", 4), [1], [1])])
+def test_a_prompt_can_start_with_the_tokens_of_any_call_before_it(
+    calls: list[tuple[str, tuple[str, int] | None, list[int], list[int]]],
+) -> None:
+    """Several calls can continue one call, or a part of it, and a name can come twice. Each call has the IDs of its
+    own list, or none."""
+    document = []
+    wholes: list[tuple[list[int], list[int]] | None] = []
+    named: dict[str, list[int]] = {}
+    for name, shared, new, completion in calls:
+        metrics: dict[str, Any] = {"completion_token_ids": completion}
+        reef: dict[str, Any] = {"agent_record_id": name}
+        start: list[int] | None = []
+        if shared is None:
+            metrics["prompt_token_ids"] = new
+        else:
+            parent, count = shared
+            reef["shared_prompt"] = {"agent_record_id": parent, "token_count": count, "new_token_ids": new}
+            start = named[parent][:count] if 0 < count <= len(named.get(parent, ())) else None
+        document.append({"source": "agent", "metrics": metrics, "extra": {"reef": reef}})
+        valid = start is not None and all(type(token) is int and token >= 0 for token in [*new, *completion])
+        prompt = [*(start or ()), *new]
+        wholes.append((prompt, completion) if valid and prompt and completion else None)
+        if (whole := wholes[-1]) is not None:
+            named[name] = [*whole[0], *whole[1]]
+    found = sampled_tokens(document)
+    kept = [(call, whole) for call, whole in zip(found, wholes, strict=True) if call is not None and whole is not None]
+    assert [call is None for call in found] == [whole is None for whole in wholes]
+    for call, (prompt, completion) in kept:
+        assert (call.tokens(), call.prompt_length) == ([*prompt, *completion], len(prompt))
+        assert [call.fits(size) for size in range(32)] == [max(call.tokens()) < size for size in range(32)]
+        for other, _ in kept:
+            assert call.extends(other) == (prompt[: other.length] == other.tokens())
 
 
 @given(st.lists(st.sampled_from(["stop", "length"]), min_size=1, max_size=6), st.booleans())

@@ -19,7 +19,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.harness.adapters import get_adapter
-from reef.harness.runs.run import TaskRunError, read_session, remove_run_root, run_task
+from reef.harness.runs.run import TaskRunError, TaskTimeoutError, read_session, remove_run_root, run_task
 from reef.harness.runs.trajectory import (
     CodexSessionReader,
     DeepseekSessionReader,
@@ -701,6 +701,20 @@ def test_missing_trajectory_reads_as_empty(tmp_path: Path) -> None:
 def test_unknown_trajectory_format_is_rejected() -> None:
     with pytest.raises(TrajectoryError, match="unknown trajectory format"):
         reader_for("acme-log")
+
+
+def test_a_timed_out_run_that_hides_its_log_still_counts_as_timed_out(tmp_path: Path) -> None:
+    # Root reads a file whatever its mode is, so this tests only as another user.
+    hide = (
+        "#!/bin/sh\n"
+        'mkdir -p "$PI_CODING_AGENT_SESSION_DIR" && cd "$PI_CODING_AGENT_SESSION_DIR"\n'
+        "echo '{}' > session.jsonl && chmod 000 session.jsonl .\n"
+        "exec sleep 60 > /dev/null 2>&1\n"
+    )
+    record = tmp_path / "record"
+    with pytest.raises(TaskTimeoutError):
+        run_task(get_adapter("pi"), pi_files(), "x", binary=fake_binary(tmp_path, hide), timeout=1.5, keep_dir=record)
+    assert (record / "session.jsonl").read_text() == "{}\n"
 
 
 def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:

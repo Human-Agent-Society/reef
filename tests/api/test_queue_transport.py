@@ -1488,3 +1488,23 @@ def test_evaluation_attempts_metadata_validates_across_data_service_transport(tm
                 assert retried is not None and rollout_attempts(retried)[1].outcome == "deferred"
 
     asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_only_control_drops_the_payload_of_a_final_item_over_http(tmp_path):
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, _), TestClient(server) as client:
+            with closing(remote(server, "control")) as control:
+                await asyncio.to_thread(control.append, job("a"))
+                assert not await asyncio.to_thread(control.maintenance.drop_payload, "jobs", "a")
+                await asyncio.to_thread(control.cancel, "jobs", "a", "Scenario stopped")
+                path, body = "/internal/v1/maintenance/drop-payload", {"resource": "/training/jobs", "id": "a"}
+                refused = await client.post(path, headers=headers("training", "drop"), json=body)
+                assert refused.status == 403, await refused.text()
+                unknown = await client.post(path, headers=headers(), json={**body, "resource": "/unknown"})
+                assert unknown.status == 422, await unknown.text()
+                assert await asyncio.to_thread(control.maintenance.drop_payload, "jobs", "a")
+                item = await asyncio.to_thread(control.read, "jobs", "a")
+                assert item is not None and item.payload == {} and item.error == "Scenario stopped"
+
+    asyncio.run(run())

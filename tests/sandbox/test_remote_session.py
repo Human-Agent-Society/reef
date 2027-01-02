@@ -5,7 +5,9 @@ from __future__ import annotations
 import http.client
 import random
 import socket
+import subprocess
 import sys
+import tarfile
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -290,6 +292,41 @@ def test_a_run_brings_back_its_whole_root_or_nothing_when_it_is_over_a_limit(siz
         assert not list(home.glob("reef-pull-*")) and not list(host.parent.glob("reef-copy-*"))
 
 
+class AgedSession(RunSession):
+    """``tar`` ends with ``status``, as GNU tar does with 1 when a file changed while it read it."""
+
+    def __init__(self, home: Path, status: int) -> None:
+        super().__init__(home)
+        self.status = status
+
+    def run(self, command: str, *, as_root: bool = False) -> None:
+        super().run(f'tar() {{ command tar "$@"; return {self.status}; }}; {command}', as_root=as_root)
+
+
+@pytest.mark.property
+@settings(max_examples=15, deadline=None)
+@given(st.dictionaries(st.sampled_from("abc"), st.binary(max_size=50)), st.sampled_from([0, 1, 2]))
+@example({"a": b"log"}, 1)
+@example({"a": b"log"}, 2)
+def test_a_file_that_changes_during_the_copy_does_not_lose_the_run(files, status):
+    with TemporaryDirectory() as directory:
+        host, home = Path(directory) / "host" / "run", Path(directory) / "home"
+        host.mkdir(parents=True)
+        (home / "run").mkdir(parents=True)
+        (host / "input").write_text("kept")
+        for name, data in files.items():
+            (home / "run" / name).write_bytes(data)
+        with closing(AgedSession(home, status)) as session:
+            if status == 2:
+                with pytest.raises(subprocess.CalledProcessError):
+                    session.pull(host)
+            else:
+                session.pull(host)
+        expected = {"input": b"kept"} if status == 2 else files
+        assert {path.name: path.read_bytes() for path in host.iterdir()} == expected
+        assert not list(home.glob("reef-pull-*"))
+
+
 def test_root_packs_the_root_of_a_run_and_no_directory_that_the_run_can_replace(tmp_path, monkeypatch):
     """A link to a directory of root, in place of the workspace, must lead to what the run itself could read."""
     (tmp_path / "home" / "run" / "workspace").mkdir(parents=True)
@@ -298,7 +335,7 @@ def test_root_packs_the_root_of_a_run_and_no_directory_that_the_run_can_replace(
         run = session.run
 
         def noted(command: str, *, as_root: bool = False) -> None:
-            if "tar czf" in command:
+            if "tar --use" in command:
                 packed.append(as_root)
             run(command, as_root=as_root)
 
@@ -306,6 +343,30 @@ def test_root_packs_the_root_of_a_run_and_no_directory_that_the_run_can_replace(
         session.pull(tmp_path / "run")
         session.pull(tmp_path / "run", "workspace")
     assert packed == [True, False]
+
+
+@pytest.mark.parametrize("options", ["--use-compress-program", "czf"])
+def test_a_tree_is_packed_with_the_tar_of_gnu_and_of_busybox(tmp_path, monkeypatch, options):
+    """BusyBox lists no option for a compression program in its help, and refuses it."""
+    tree = tmp_path / "a tree"
+    tree.mkdir()
+    (tree / "file").write_bytes(b"text")
+    tar = tmp_path / "bin" / "tar"
+    tar.parent.mkdir()
+    tar.write_text(
+        f"""#!/bin/sh
+case "$1" in
+  --help) echo "options: {options}" ;;
+  {options}*) PATH=/usr/bin:/bin exec tar "$@" ;;
+  *) echo "tar: unrecognized option" >&2; exit 1 ;;
+esac
+"""
+    )
+    tar.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tar.parent), prepend=":")
+    subprocess.run(["/bin/sh", "-c", remote.pack_command(str(tmp_path / "tree.tgz"), str(tree))], check=True)
+    with tarfile.open(tmp_path / "tree.tgz", "r:gz") as archive:
+        assert archive.extractfile("./file").read() == b"text"
 
 
 @pytest.mark.property
@@ -389,7 +450,7 @@ def test_a_partial_download_leaves_no_tree_and_retry_at_the_exact_limit_succeeds
 
             def changed(command, **options):
                 outcome = execute(command, **options)
-                if "tar czf" in command:
+                if "tar --use" in command:
                     return remote.ProcessOutcome(1, outcome.stdout, "file changed as we read it")
                 return outcome
 

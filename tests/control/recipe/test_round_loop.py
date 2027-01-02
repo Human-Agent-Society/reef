@@ -21,7 +21,7 @@ from hypothesis import strategies as st
 from sqlalchemy import event
 
 from reef.control.operations import recipe_actions
-from reef.control.operations.recipe_rounds import run_deadline
+from reef.control.operations.recipe_rounds import run_deadline, stop_recipe_run
 from reef.control.recipe.rounds import loop as round_loop_module
 from reef.control.recipe.rounds import worker as round_worker_module
 from reef.control.recipe.rounds.access import RoundClosedError, require_open_round
@@ -56,7 +56,7 @@ from reef.core.http.web import service_application
 from reef.core.recipe_rounds.round_task import RoundNetwork
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.records_types import RecordLoss
-from reef.core.work.evaluation import round_work_of
+from reef.core.work.evaluation import round_result_of, round_work_of
 from reef.core.work.recipe_rounds import (
     ISOLATED_RECIPE_ROUND_KIND,
     RECIPE_ROUND_KIND,
@@ -259,6 +259,58 @@ def test_a_run_whose_round_is_too_large_for_a_worker_fails_with_the_reason(tmp_p
             asyncio.run(asyncio.wait_for(poll(), 30))
         assert read_run().state == "failed"
         assert queue_requests.OVERSIZED_ITEM_ERROR in str(read_run().reason)
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_only_the_item_of_the_open_attempt_keeps_the_history_and_the_carried_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, WITH_TESTS)
+    queue = dispatcher.coordination.work_queue
+    notes = tmp_path / "notes"
+    notes.write_text("round 0\n")
+    decided = RoundTrialResult(
+        None, RoundCheckResult(None, "not better"), pack_carry({PurePosixPath("/work/notes"): notes})
+    )
+
+    def kept() -> set[str]:
+        return {item.id for item in queue.items(RECIPE_ROUNDS_QUEUE, kind=RECIPE_ROUND_KIND) if item.payload}
+
+    def stopped(*_args, **_kwargs):
+        raise RuntimeError("control stopped")
+
+    def step_stopped_before(write: str) -> None:
+        """Control stops right before the write that says that the attempt is over, and the next step repeats it."""
+        with monkeypatch.context() as patch:
+            patch.setattr(ScenarioRounds, write, stopped)
+            with pytest.raises(RuntimeError, match="control stopped"):
+                loop.step_scenario("s")
+        assert kept() == set()
+        loop.step_scenario("s")
+
+    try:
+        loop.step_scenario("s")
+        finish_trial(dispatcher, RoundTrialResult("src failed"))
+        step_stopped_before("open")
+        assert kept() == {round_item_id(run.run_id, 0, 2)}
+        finish_trial(dispatcher, decided)
+        step_stopped_before("advance")
+        assert rounds_of(dispatcher, run).current().stage == "decided" and kept() == set()
+        # The result stays, for a control instance that lost its lease and still reads the decided round.
+        assert round_result_of(queue.read(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, 0, 2))) == decided
+
+        loop.step_scenario("s")
+        assert kept() == {round_item_id(run.run_id, 1, 1)}
+        received = finish_trial(dispatcher, decided)
+        assert [summary.reason for summary in received.history] == ["not better"] and received.carry == decided.carry
+        loop.step_scenario("s")
+        loop.step_scenario("s")
+        assert kept() == {round_item_id(run.run_id, 2, 1)}
+        stop_recipe_run(dispatcher.lifecycle.access, "s", run.run_id)
+        step_stopped_before("advance")
+        assert rounds_of(dispatcher, run).current().stage == "decided" and kept() == set()
     finally:
         dispatcher.close()
 

@@ -40,6 +40,7 @@ from reef.storage.sql.data.tables import (
     use_id_prefix,
 )
 from reef.storage.sql.data.trajectory_nodes import NodeContent, TrajectoryNodes, row_line
+from reef.storage.sql.postgres_engine import NO_ANSWER
 from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import ScopedTable, batches
 
@@ -171,6 +172,7 @@ class SQLDataDatabase(ABC):
                 {"owner": owner, "scenario": name, "revision": uuid.uuid4().hex, "changed_at": now}
                 for owner, name in sorted(scopes)
             ],
+            execution_options=NO_ANSWER,
         )
 
     def mark_delete(self, connection: Connection) -> None:
@@ -278,14 +280,21 @@ class SQLDataDatabase(ABC):
         return {item_id: int(sequence) for item_id, sequence in sorted(written, key=itemgetter(1))}
 
     def lock_scenarios(
-        self, connection: Connection, owner: str, scenarios: Iterable[str], *, shared: Iterable[str] = ()
+        self,
+        connection: Connection,
+        owner: str,
+        scenarios: Iterable[str],
+        *,
+        shared: Iterable[str] = (),
+        held_now: bool = True,
     ) -> None:
         """Serialize the writes that name each of ``scenarios`` of ``owner``, until the transaction ends. Take the locks
         in sorted order, so that writers do not deadlock.
 
         Sequence order is then commit order, so a reader that pages with ``after`` misses no item. ``shared`` names
         the scenarios that this write locks shared (``shared_scenarios``): such writes do not wait for each other,
-        and each waits for the writes that lock that scenario alone. The default does nothing, for a store whose
+        and each waits for the writes that lock that scenario alone. The transaction holds the locks when this returns.
+        Without ``held_now``, it holds them from its next statement on, which saves a wait for the database. The default does nothing, for a store whose
         transactions already run one at a time.
         """
         return

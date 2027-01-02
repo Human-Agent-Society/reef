@@ -444,6 +444,9 @@ def test_requeue_schedules_follow_the_identity_of_an_unhashable_maintenance() ->
         def delete_final(self, *, finished_before, keep=None):
             return 0
 
+        def drop_payload(self, queue, item_id):
+            return False
+
     first = EqualMaintenance()
     second = EqualMaintenance()
     first_schedule = requeue_schedule_for(first)
