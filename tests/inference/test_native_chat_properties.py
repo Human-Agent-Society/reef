@@ -1,5 +1,6 @@
 """Generated chat contracts across both native engines and both provider request shapes."""
 
+import asyncio
 import json
 from copy import deepcopy
 from types import SimpleNamespace
@@ -19,9 +20,10 @@ from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat import CapturedGeneration, TokenNativeChatHandler
 from reef.inference.chat_streaming import _AnthropicEventWriter, _OpenAIChunkWriter, stored_stream_events
 from reef.inference.dialects import MessagesCall
-from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient
-from reef.inference.engines.vllm.chat import VLLMGenerateClient, VLLMStreamCapture
-from reef.inference.types import EngineAnswerError
+from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMGenerateClient, VLLMInferenceHandler, VLLMStreamCapture
+from reef.inference.http import HttpInferenceHandler
+from reef.inference.types import EngineAnswerError, InferenceArtifact, InferenceStream
 from reef.protocol.samples import TrajectorySample
 from reef.samples.student_call import student_call
 from tests.support.chat_templates import CharTemplate
@@ -434,3 +436,48 @@ def test_nontext_parts_are_refused_before_template_render_and_on_cached_followup
     with pytest.raises(ValueError, match="text-only"):
         engine._chat_call(CHAT, {**first, "messages": messages})
     assert engine._chat_call(CHAT, first).prompt_ids == prompt
+
+
+@pytest.mark.parametrize("engine", [SGLangInferenceHandler, VLLMInferenceHandler])
+def test_each_interrupted_stream_closes_once_and_keeps_its_capture_pending(monkeypatch, engine):
+    """Exercise all three ways to leave a stream before the engine sends a token."""
+    closed = []
+
+    async def upstream(self, artifact, path, payload):
+        async def timeout():
+            yield b": keepalive\n\n"
+            raise TimeoutError
+
+        async def close():
+            closed.append(path)
+
+        return InferenceStream(status=200, headers={}, chunks=timeout(), close=close)
+
+    def cancelled(prompt_ids):
+        raise asyncio.CancelledError
+
+    async def run():
+        backend = engine("http://engine.invalid", model_path="m", tokenizer=FakeTokenizer())
+        monkeypatch.setattr(HttpInferenceHandler, "inference_stream", upstream)
+        for index, interruption in enumerate(("unread", "cancelled", "timed out"), start=1):
+            stream = await backend.inference_stream(InferenceArtifact("artifact"), CHAT, dict(BODY))
+            if interruption == "cancelled":
+                with monkeypatch.context() as patch:
+                    patch.setattr(backend, "reasoning_is_pre_opened", cancelled)
+                    with pytest.raises(asyncio.CancelledError):
+                        await anext(stream.chunks)
+            elif interruption == "timed out":
+                wire = bytearray()
+                with pytest.raises(TimeoutError):
+                    async for chunk in stream.chunks:
+                        wire.extend(chunk)
+                assert (b"the engine's stream timed out" in wire) is (engine is VLLMInferenceHandler)
+                assert b"[DONE]" not in wire
+            if interruption != "unread":
+                assert len(closed) == index
+            await stream.close()
+            await stream.close()
+            assert len(closed) == index
+            assert stream.record_response_pending and stream.record_response is None
+
+    asyncio.run(run())
