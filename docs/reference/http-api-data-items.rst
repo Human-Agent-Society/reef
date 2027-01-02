@@ -1597,7 +1597,8 @@ that serves the data routes: an upgraded process can answer the read, and an old
 
 Processes that share one database need a coordinated upgrade instead: stop the older ones first. A hold that an older
 process makes after the upgrade has no valid ``generation``, and each read of the scenario's holds then fails. To repair
-it, find the hold with this query in the database, end it without ``If-Match``, and hold the set again:
+it, find the hold with this query in the database, end it without ``If-Match``, and hold the set again. On PostgreSQL,
+qualify the table with ``storage.data-database-schema``, normally ``reef_data.data_scenario_hold``:
 
 .. code:: sql
 
