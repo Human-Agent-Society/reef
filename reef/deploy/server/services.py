@@ -395,7 +395,9 @@ class TrainingApp(ServiceApp):
             # The job worker starts the component's jobs first (``TrainingComponent.start_jobs``).
             for worker in (*workers, *check_workers):
                 worker.start()
-            app = service_application(settings.tokens, authorizer=authorizer)
+            app = service_application(
+                settings.tokens, health_check=ServiceWorkers([*workers, *check_workers]).health, authorizer=authorizer
+            )
             configure_browser_access(
                 app, settings.console_origins, allowed_hosts=settings.allowed_hosts, bind_host=settings.host
             )
