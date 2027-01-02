@@ -302,8 +302,8 @@ class Relay:
     the open requests that ``/next`` can give out, oldest first. ``given`` maps each open request that ``/next`` gave
     out, and that has no reply piece yet, to the monotonic time it went out and the request. No ID is in both
     ``waiting`` and ``given``. ``departed`` holds the IDs of the requests that Reef took and whose process left, until
-    Reef knows that (``take_departed``); it stays empty while nobody asks (``tells_departures``), and
-    ``forgotten`` counts the ones that it held before. ``lock`` guards them all,
+    Reef knows that (``take_departed``), and ``forgotten`` counts the ones that it held before. The bridge of a Harbor
+    run never asks, and the IDs of its few departures stay. ``lock`` guards them all,
     ``request_ready`` signals a new waiting request, and ``process_left`` a new departure.
 
     Purpose: ``local_handler`` adds a request and removes it when its answer ends; ``tunnel_handler`` gives requests
@@ -318,7 +318,6 @@ class Relay:
         self.given: dict[str, tuple[float, dict[str, str | dict[str, str]]]] = {}
         self.departed: list[str] = []
         self.forgotten = 0
-        self.tells_departures = False
         self.lock = threading.Lock()
         self.request_ready = threading.Condition(self.lock)
         self.process_left = threading.Condition(self.lock)
@@ -346,7 +345,7 @@ class Relay:
             self.given.pop(pending.id, None)
             self.open.pop(pending.id, None)
             pending.left = left
-            if left and pending.taken and self.tells_departures:
+            if left and pending.taken:
                 self.departed.append(pending.id)
                 self.process_left.notify()
 
@@ -357,7 +356,6 @@ class Relay:
         and tells the others again: their answer can be lost.
         """
         with self.lock:
-            self.tells_departures = True
             forgotten = min(max(known - self.forgotten, 0), len(self.departed))
             self.forgotten += forgotten
             self.departed = self.departed[forgotten:]

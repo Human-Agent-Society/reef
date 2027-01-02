@@ -122,20 +122,21 @@ def test_a_process_that_leaves_frees_its_place_when_every_place_is_taken(monkeyp
             assert waiting.getresponse().read() == b"done"
 
 
-def test_the_relay_keeps_departures_only_for_a_pump_that_asks(monkeypatch):
-    """The bridge of a Harbor run polls the same relay and knows only requests."""
+def test_the_relay_tells_each_departure_until_the_pump_knows_it(monkeypatch):
     monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.01)
     relay = Relay("secret")
-    for asks in (False, True):
-        if asks:
-            assert relay.take_departed(0) is None
+    left = []
+    for _ in range(2):
+        # The first process leaves before the pump asked for departures at all.
         pending = relay.enqueue("GET", "/", {}, b"")
         assert relay.take()["id"] == pending.id
         relay.close(pending, left=True)
-        assert relay.departed == ([pending.id] if asks else [])
-    # Reef did not get the first answer, so its next request names the same count.
-    assert relay.take_departed(0) == relay.take_departed(0) == {"departed": [pending.id], "count": 1}
-    assert relay.take_departed(1) is None
+        left.append(pending.id)
+        # The pump did not get the first answer, so its next request names the same count.
+        for _ in range(2):
+            known = len(left) - 1
+            assert relay.take_departed(known) == {"departed": left[known:], "count": len(left)}
+    assert relay.take_departed(2) is None
     never_taken = relay.enqueue("GET", "/", {}, b"")
     relay.close(never_taken, left=True)
     assert not relay.departed and not relay.waiting
