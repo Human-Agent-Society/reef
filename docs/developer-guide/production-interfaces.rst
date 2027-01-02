@@ -828,8 +828,9 @@ value, for example the revision of the preset. Reef calls it in the check that a
 queues the job with the result, so a retry or another worker trains the same values. The result must pass
 ``parameters_schema``, so the schema admits both forms. The job listing shows it under ``parameters``, and the
 names that the user sent under ``request.parameters``, so put no credential in it. A worker that cannot run a resolved value
-must refuse the job in ``submit``. ``check_draft`` still gets the names. Upgrade control, Data and the training service
-before you rely on it: with an older release of one, and for jobs that are in the queue already, the job keeps its names.
+must refuse the job in ``submit``. ``check_draft`` still gets the names. Upgrade Data and then control before you
+start a training service with such a component. An older Data Service refuses the answer, and the training request fails.
+An older control ignores the answer, and the job keeps its names, as a job that is in the queue already does.
 
 For work that survives a worker restart, subclass ``RecoverableTrainingComponent``. Give every
 worker that can recover the same attempts a stable, non-secret ``run_scope``. Upgrade control,
