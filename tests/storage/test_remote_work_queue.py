@@ -933,7 +933,10 @@ def test_maintenance_uses_resource_paths_and_bulk_cancellation_uses_ids():
     def respond(request):
         requests.append((request.url.path, json.loads(request.content)))
         return httpx.Response(
-            200, json={"items": []} if request.url.path.endswith("requeue-expired") else {"count": 2}
+            200,
+            json={"items": []}
+            if request.url.path.endswith("requeue-expired")
+            else {"count": 1 if request.url.path.endswith("drop-payload") else 2},
         )
 
     with remote_queue(respond) as queue:
@@ -945,6 +948,7 @@ def test_maintenance_uses_resource_paths_and_bulk_cancellation_uses_ids():
         stop = {"stop_reason": {"reason": "cancelled", "error": "stop"}}
         assert queue.cancel_items("evaluations", ["rollout-1"], "stop", metadata=stop) == 2
         assert queue.maintenance.requeue_expired() == ()
+        assert queue.maintenance.drop_payload("recipe_rounds", "run:0:1")
     assert requests == [
         (
             "/internal/v1/maintenance/retention",
@@ -956,6 +960,7 @@ def test_maintenance_uses_resource_paths_and_bulk_cancellation_uses_ids():
         ("/internal/v1/training/jobs/cancel-batch", {"ids": ["job-1", "job-2"], "reason": "scenario removed"}),
         ("/internal/v1/evaluations/cancel-batch", {"ids": ["rollout-1"], "reason": "stop", "metadata": stop}),
         ("/internal/v1/maintenance/requeue-expired", {}),
+        ("/internal/v1/maintenance/drop-payload", {"resource": "/recipes/rounds", "id": "run:0:1"}),
     ]
 
 
