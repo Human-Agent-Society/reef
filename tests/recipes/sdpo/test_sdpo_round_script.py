@@ -10,10 +10,10 @@ import pytest
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import recipe_actions
-from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.core.http.auth import RoundCredential
 from tests.support.records import inference, report
-from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
+from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round, set_plan
 from tests.support.stale_samples import StaleSampleTests
 
 
@@ -73,9 +73,7 @@ def test_a_round_trains_the_first_complete_step_and_leaves_an_older_incomplete_o
     accept_grid(reef, 1, 2, 2, as_float=True)
     run_id = run_round(tmp_path, reef, "sdpo", {"groups_per_step": 2, "rollouts_per_group": 2})
 
-    with reef.dispatcher.lifecycle.access.locked("s") as current:
-        rounds = scenario_recipe_rounds(current, run_id)
-        plan = rounds.set_plan("round-0-step")
+    plan = set_plan(reef, run_id, "round-0-step")
     assert plan is not None and plan.records == 4
     job = reef.wait_for_job()
     assert len(job.samples) == 4

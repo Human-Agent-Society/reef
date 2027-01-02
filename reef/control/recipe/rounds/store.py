@@ -339,17 +339,22 @@ class ScenarioRounds:
         """Forget what ``script`` filed under ``key``: its start was refused."""
         self.store.delete_state_document(key=f"{self.prefix}evaluation/{script}/{key}")
 
-    def set_plan(self, key: str) -> SetPlan | None:
-        """The plan of the ``register_set`` action ``key`` of the run, or None before its first call stored one."""
+    def set_plan(self, key: str, set_name: str) -> SetPlan | None:
+        """The plan that a call of the ``register_set`` action ``key`` of the run kept for the set ``set_name``."""
+        document = self.store.state_document(f"{self.prefix}set/{key}/{set_name}")
+        return self.earlier_set_plan(key) if document is None else SetPlan.from_document(json.loads(document))
+
+    def earlier_set_plan(self, key: str) -> SetPlan | None:
+        """The one plan that an earlier release kept for the ``register_set`` action ``key``, or None."""
         document = self.store.state_document(f"{self.prefix}set/{key}")
         return None if document is None else SetPlan.from_document(json.loads(document))
 
     def write_set_plan(self, key: str, plan: SetPlan) -> None:
-        """Keep ``plan`` as the plan of the ``register_set`` action ``key``."""
+        """Keep ``plan`` of a call of the ``register_set`` action ``key``. Each call plans a set name of its own."""
         document = json.dumps(plan.document())
         if len(document.encode()) > MAX_STATE_VALUE_BYTES:
             raise ValueError("the request skips more records than one set plan holds: register fewer records")
-        self.store.write_state_document(key=f"{self.prefix}set/{key}", document=document)
+        self.store.write_state_document(key=f"{self.prefix}set/{key}/{plan.set_name}", document=document)
 
     def task_set_plan(self, key: str) -> TaskSetPlan | None:
         """The plan of the ``register_tasks`` action ``key`` of the run, or None before its first call stored one."""

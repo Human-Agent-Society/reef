@@ -621,3 +621,52 @@ def test_a_retired_item_that_is_deleted_meanwhile_changes_nothing(retired, delet
         store.trajectory_writes.publish("acme", ["s"], [trajectory("new")], [], sorted(retired))
         assert members(store) == {"new"}
         assert members(store, "other") == retired - deleted
+
+
+def test_a_new_set_has_all_its_items_or_does_not_exist(store):
+    store.holds.hold("acme", "coding", "trajectory_set", "s", "train")
+    made, created = store.trajectory_writes.create_set(
+        "acme", "s", "source", {"title": "S"}, [trajectory("a", scenarios={"math": "train"}), trajectory("b")]
+    )
+    assert created and store.stored_sets.read("acme", "trajectory_set", source_key="source") == (made,)
+    assert members(store) == {"a", "b"}
+    # The scenario that holds the set uses its items, and so does the one that an item names.
+    assert {use.item.item_id for use in store.uses.page("acme", "coding", kinds=("trajectory",))} == {"a", "b"}
+    assert {use.item.item_id for use in store.uses.page("acme", "math", kinds=("trajectory",))} == {"a"}
+
+    # An item that the owner stores with other content: neither the set nor another item is stored.
+    before = state(store)
+    with pytest.raises(ItemConflictError):
+        store.trajectory_writes.create_set("acme", "t", "other", {}, [trajectory("c"), trajectory("a", "changed")])
+    with pytest.raises(ValueError, match="not a trajectory"):
+        store.trajectory_writes.create_set("acme", "t", "other", {}, [NewItem("x", {}, {"kind": "task"})])
+    assert state(store) == before and store.stored_sets.read("acme", "trajectory_set") == (made,)
+    empty, created = store.trajectory_writes.create_set("acme", "t", "other", {}, [])
+    assert created and members(store, empty.name) == set()
+
+
+@pytest.mark.parametrize("bytes_for_segment", [1, 1 << 30])
+def test_of_several_writers_of_one_source_one_writes_its_whole_set(open_store, monkeypatch, bytes_for_segment):
+    """Each writer has a store of its own, as the control instances of two processes do."""
+    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", bytes_for_segment)
+    stores = [open_store() for _ in range(4)]
+    start = threading.Barrier(len(stores))
+
+    def write(number: int) -> tuple[str, bool]:
+        items = [trajectory(f"{number}/{index}", f"{number}") for index in range(number + 1)]
+        start.wait(20)
+        made, created = stores[number].trajectory_writes.create_set("acme", f"set-{number}", "source", {}, items)
+        return made.name, created
+
+    try:
+        with ThreadPoolExecutor(len(stores)) as pool:
+            answers = list(pool.map(write, range(len(stores))))
+        (winner,) = {name for name, _ in answers}
+        assert [created for _, created in answers].count(True) == 1
+        number = int(winner.removeprefix("set-"))
+        expected = {f"{number}/{index}" for index in range(number + 1)}
+        assert members(stores[0], winner) == expected
+        assert {item.item_id for item in stores[0].query("acme", ItemFilter(kind="trajectory"))} == expected
+    finally:
+        for opened in {id(opened): opened for opened in stores}.values():
+            opened.close()

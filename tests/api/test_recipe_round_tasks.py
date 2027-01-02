@@ -9,14 +9,19 @@ import io
 import tarfile
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from aiohttp.test_utils import TestClient
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.ingest import resolve_selection
 from reef.control.operations import recipe_tasks
-from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.models import TaskSetPlan
+from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
+from reef.core.http.auth import RoundCredential
 from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.protocol.training import request_sets
@@ -378,3 +383,35 @@ def test_a_script_reaches_the_tasks_of_its_scenario_and_run_alone(tmp_path: Path
         assert [task["name"] for task in (await later.listed(kept["set"]))["tasks"]] == ["two"]
 
     with_round(tmp_path, check)
+
+
+@settings(max_examples=6, deadline=None)
+@given(st.sets(st.sampled_from(["one", "two", "three"]), min_size=1), st.sampled_from([None, "train", "eval"]))
+@example({"one", "two"}, None)
+def test_two_control_instances_make_one_benchmark_of_a_request(names: set[str], split: str | None) -> None:
+    """A control instance reads that the key has no plan and then loses the lease. The next instance answers the
+    client's retry, and then the first one goes on."""
+    answers: list[dict[str, object]] = []
+    members: list[str] = []
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+
+        async def check(opened: Round) -> None:
+            store = opened.dispatcher.data.store
+            write = ScenarioRounds.write_task_set_plan
+            credential = RoundCredential("s", opened.run_id, 0, 1, "src", 2**40)
+            body = {"key": "k", "split": split, "archive": packed(Path(directory), *sorted(names))}
+
+            def write_after_the_next_instance(rounds: ScenarioRounds, key: str, plan: TaskSetPlan) -> None:
+                patch.setattr(ScenarioRounds, "write_task_set_plan", write)
+                answers.append(recipe_tasks.register_tasks(opened.dispatcher, credential, body))
+                write(rounds, key, plan)
+
+            patch.setattr(ScenarioRounds, "write_task_set_plan", write_after_the_next_instance)
+            answers.append(await opened.register(**body))
+            benchmark = str(answers[0]["set"])
+            members.extend(item.item_id for item in store.query("s", ItemFilter(kind="task", benchmark=benchmark)))
+            assert len(store.stored_sets.read("s", "benchmark")) == 1
+
+        with_round(Path(directory), check)
+    assert answers[0] == answers[1]
+    assert sorted(members) == sorted(answers[0]["tasks"].values()) and set(answers[0]["tasks"]) == names
