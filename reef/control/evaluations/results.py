@@ -14,7 +14,6 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Callable
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -55,7 +54,6 @@ from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork
 from reef.evaluation.service.policy import SERVE_POLL_S, SERVE_WAIT_S
 from reef.protocol.base import ReefError
-from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 
@@ -66,25 +64,20 @@ class ResultReader:
     """Own one polling thread and its stop event.
 
     The queue, timer schedule and activation retries outlive each reader. Only the running
-    thread holds callbacks for startup reconciliation and transactional settlement.
+    thread uses the settlement service passed to open.
     """
 
-    def __init__(self, queue: WorkQueue, schedule: SettlementSchedule, activations: EvaluationActivations) -> None:
-        self.queue = queue
-        self.schedule = schedule
-        self.activations = activations
+    def __init__(self) -> None:
         self.thread: threading.Thread | None = None
         self.stopped = threading.Event()
 
-    def open(
-        self, reconcile: Callable[[tuple[str, ...] | None], tuple[str, ...]], settle: Callable[[str, str], bool]
-    ) -> None:
+    def open(self, results: EvaluationResults) -> None:
         """Start the thread that ends evaluations; a second call does nothing."""
         if self.thread is not None:
             return
         self.stopped.clear()
         self.thread = threading.Thread(
-            target=self.read_results, args=(reconcile, settle), name="reef-evaluation-results", daemon=True
+            target=self.read_results, args=(results,), name="reef-evaluation-results", daemon=True
         )
         self.thread.start()
 
@@ -97,12 +90,11 @@ class ResultReader:
             self.thread.join()
             self.thread = None
 
-    def read_results(
-        self, reconcile: Callable[[tuple[str, ...] | None], tuple[str, ...]], settle: Callable[[str, str], bool]
-    ) -> None:
+    def read_results(self, results: EvaluationResults) -> None:
         """Fail the evaluations whose rollouts the queue lost (``fail_stopped``), then settle each evaluation whose
         rollouts changed, and each one whose due settle time came (``schedule``), until ``close``. A first read of
         the changes reads every item, so a new thread settles each evaluation, and finds the due times again."""
+        queue = results.reads.queue
         reconcile_at: float | None = 0.0
         retry_scenarios: tuple[str, ...] | None = None
         cursor = SettlementCursor()
@@ -110,19 +102,19 @@ class ResultReader:
         while not self.stopped.is_set():
             if reconcile_at is not None and time.time() >= reconcile_at:
                 try:
-                    retry_scenarios = reconcile(retry_scenarios)
+                    retry_scenarios = results.fail_stopped(retry_scenarios)
                 except (SQLAlchemyError, ReefError, OSError, RuntimeError):
                     logger.exception("could not reconcile stopped evaluations")
                     reconcile_at = time.time() + polling.DUE_SETTLE_RETRY_SECONDS
                 else:
                     reconcile_at = time.time() + polling.DUE_SETTLE_RETRY_SECONDS if retry_scenarios else None
-            self.activations.reconcile_due(self.stopped)
+            results.activations.reconcile_due(self.stopped)
             if self.stopped.is_set():
                 return
             if replay_preparations_at is not None and time.time() >= replay_preparations_at:
                 # Failure of this scan must not stall ordinary rollout settlement.
                 try:
-                    starts = self.queue.items(
+                    starts = queue.items(
                         SERVING_QUEUE, id_prefix=PREPARATION_PREFIX, states=("failed", "finished"), payload=False
                     )
                 except Exception:
@@ -130,20 +122,20 @@ class ResultReader:
                     replay_preparations_at = time.time() + polling.DUE_SETTLE_RETRY_SECONDS
                 else:
                     for start in starts:
-                        self.schedule.settle_after(
-                            start.scenario, start.id.removeprefix(PREPARATION_PREFIX), self.queue.current_time()
+                        results.schedule.settle_after(
+                            start.scenario, start.id.removeprefix(PREPARATION_PREFIX), queue.current_time()
                         )
                     replay_preparations_at = None
             try:
-                changes = self.queue.read_changes(EVALUATIONS_QUEUE, cursor.sequence, payload=False)
+                changes = queue.read_changes(EVALUATIONS_QUEUE, cursor.sequence, payload=False)
             except Exception:
                 # The store can fail for a moment; the thread reads again after its poll time.
                 logger.exception("could not read the evaluations queue")
                 self.stopped.wait(polling.RESULT_POLL_SECONDS)
                 continue
-            cursor.apply(changes, settle, self.schedule, self.queue, polling.DUE_SETTLE_RETRY_SECONDS)
-            activations = self.schedule.apply_due(
-                self.queue.current_time(), self.activations, settle, polling.DUE_SETTLE_RETRY_SECONDS
+            cursor.apply(changes, results.settle_changed, results.schedule, queue, polling.DUE_SETTLE_RETRY_SECONDS)
+            activations = results.schedule.apply_due(
+                queue.current_time(), results.activations, results.settle_changed, polling.DUE_SETTLE_RETRY_SECONDS
             )
             for activation_key, retry in activations.items():
                 if self.stopped.is_set():
@@ -151,7 +143,7 @@ class ResultReader:
                 # A failed activation of a waiting request ends no evaluation: the reader goes on with the
                 # other evaluations, and logs the failure as ``settle_changed`` logs a failed settle.
                 try:
-                    self.activations.activate_due(activation_key, retry)
+                    results.activations.activate_due(activation_key, retry)
                 except Exception:
                     logger.exception("could not activate artifact %s of %s", activation_key[2], activation_key[0])
             if not changes:
@@ -185,12 +177,12 @@ class EvaluationResults:
         self.reads = reads
         self.schedule = SettlementSchedule()
         self.activations = EvaluationActivations(self.access, serving, self.schedule.lock)
-        self.automatic = AutomaticOwnership()
+        self.ownership = AutomaticOwnership()
         self.cleanup = EvaluationCleanup(reads, self.schedule, work_retention_seconds)
-        self.reader = ResultReader(reads.queue, self.schedule, self.activations)
+        self.reader = ResultReader()
 
     def open(self) -> None:
-        self.reader.open(self.fail_stopped, self.settle_changed)
+        self.reader.open(self)
 
     def close(self) -> None:
         self.reader.close()
@@ -214,7 +206,7 @@ class EvaluationResults:
             updated = plan.apply(current.store, self.reads.queue, stored)
             # A retry can finish here through settlement or a repeated request after a lost reply.
             if updated.request.component is not None:
-                self.automatic.release_automatic_ownership(
+                self.ownership.release_automatic_ownership(
                     current.name, updated.request.component, stored.evaluation_id
                 )
         plan.complete(current.store, stored.evaluation_id)

@@ -15,6 +15,7 @@ from hypothesis import strategies as st
 
 from reef.control.api.app import assemble_evaluations
 from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
+from reef.control.evaluations.reruns import AutomaticOwnership
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
@@ -711,7 +712,7 @@ def test_automatic_work_after_an_uncertain_commit_follows_the_journal_in_order(o
         access = SimpleNamespace(
             registry=registry, locked=lambda name: contextlib.nullcontext(SimpleNamespace(store=session))
         )
-        reader = AutomaticEvaluations(SimpleNamespace(access=access))
+        reader = AutomaticEvaluations(SimpleNamespace(access=access), SimpleNamespace(ownership=AutomaticOwnership()))
         delivered = []
         complete = threading.Event()
 
@@ -790,7 +791,9 @@ def test_recovery_notice_without_a_journal_cannot_drop_waiting_publications(monk
     from reef.control.evaluations.admission import ModelNotReadyError
 
     registry = SimpleNamespace(storage=SimpleNamespace(journals_automatic_evaluations=False))
-    reader = AutomaticEvaluations(SimpleNamespace(access=SimpleNamespace(registry=registry)))
+    reader = AutomaticEvaluations(
+        SimpleNamespace(access=SimpleNamespace(registry=registry)), SimpleNamespace(ownership=AutomaticOwnership())
+    )
     observer = NewArtifacts()
     attempts = []
 

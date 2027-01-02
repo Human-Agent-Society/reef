@@ -11,11 +11,9 @@ from typing import Literal
 from reef.control.evaluation_progress import planned_rollout, rollout_work, template_work
 from reef.control.evaluations import scheduling as evaluation_scheduling
 from reef.control.evaluations.results import EvaluationResults
-from reef.control.scenario.access import ScenarioAccess
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, EvaluationRollout, candidate_work
 from reef.core.work.queue import NewWork
-from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStart,
@@ -73,9 +71,9 @@ class EvaluationPlan:
 class AcceptedEvaluations:
     """Publish an admitted plan in the order required for crash recovery and worker visibility."""
 
-    def __init__(self, access: ScenarioAccess, queue: WorkQueue, results: EvaluationResults) -> None:
-        self.access = access
-        self.queue = queue
+    def __init__(self, results: EvaluationResults) -> None:
+        self.access = results.access
+        self.queue = results.reads.queue
         self.results = results
 
     def replay(

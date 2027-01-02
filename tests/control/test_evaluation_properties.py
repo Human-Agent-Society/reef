@@ -49,7 +49,7 @@ def test_an_active_route_must_keep_its_weight_version_and_its_serving_settings(w
     )
     admission = EvaluationAdmission(
         None,
-        SimpleNamespace(access=None, reads=SimpleNamespace(queue=None)),
+        SimpleNamespace(access=None),
         None,
         task_sandbox_provider="docker",
         sources=None,

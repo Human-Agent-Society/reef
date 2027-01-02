@@ -14,7 +14,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
 from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
-from reef.control.evaluations.reruns import PENDING_RERUNS, RELEASED_AUTOMATIC, AutomaticOwnership
+from reef.control.evaluations.reruns import PENDING_RERUNS, RELEASED_AUTOMATIC
+from reef.control.evaluations.results import EvaluationResults
 from reef.control.evaluations.tasks import MissingEvaluationTasksError
 from reef.core.errors import RequestStatusError, ServiceUnavailableError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
@@ -75,8 +76,9 @@ class AutomaticEvaluations:
     releases automatic ownership when an operator resumes or retries an evaluation.
     """
 
-    def __init__(self, admission: EvaluationAdmission, ownership: AutomaticOwnership | None = None) -> None:
-        self.ownership = ownership if ownership is not None else AutomaticOwnership()
+    def __init__(self, admission: EvaluationAdmission, results: EvaluationResults) -> None:
+        self.results = results
+        self.ownership = results.ownership
         self.automatic_lock = self.ownership.automatic_lock
         self.automatic_evaluations = self.ownership.automatic_evaluations
         self.pending_cancel_cleanup = self.ownership.pending_cancel_cleanup
@@ -271,7 +273,7 @@ class AutomaticEvaluations:
         else:
             accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued", start=start)
             if accepted.state in ("queued", "running"):
-                self.admission.results.settle(new.scenario, accepted.evaluation_id)
+                self.results.settle(new.scenario, accepted.evaluation_id)
         if accepted is None:
             return None
         _, component = accepted.request.evaluated_artifact()
@@ -329,8 +331,8 @@ class AutomaticEvaluations:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state != "failed" or evaluation_stop_reason(stored) != "cancelled":
                 return
-            self.admission.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
-            self.admission.results.cleanup.cancel_rollouts(scenario, current.store.evaluations, stored)
+            self.results.reads.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
+            self.results.cleanup.cancel_rollouts(scenario, current.store.evaluations, stored)
 
     def retry_pending_cancel_cleanup(self, scenario: str, component: str) -> tuple[set[str], set[str]]:
         """Retry unfinished cancellation cleanup and resolve pending state inspections."""
@@ -457,7 +459,7 @@ class AutomaticEvaluations:
                         continue
                     if candidate.state != "queued" and not still_tracked and evaluation_id not in recovered:
                         continue
-                    self.admission.results.cleanup.cancel_active(scenario, current.store.evaluations, evaluation_id)
+                    self.results.cleanup.cancel_active(scenario, current.store.evaluations, evaluation_id)
             except Exception:
                 failed_cancel.add(evaluation_id)
                 logger.exception(
