@@ -315,13 +315,16 @@ class ServedModelsPublisher(IntervalWorker):
 
     def run_once(self, *, now: float | None = None) -> bool:
         """Renew the lease and hand every loaded scenario to the publish threads, which also retries the failed
-        requests that are due; return whether this instance holds the lease. The call does not wait for a publish."""
-        moment = time.time() if now is None else now
+        requests that are due; return whether this instance holds the lease. The call does not wait for a publish.
+
+        The renewals are a third of the lease apart on the monotonic clock, so a step of the host's clock neither
+        delays nor repeats them. The lease store has its own clock for the end of the lease."""
+        moment = time.monotonic() if now is None else now
         # A fresh epoch requires a fresh dispatcher. Never carry loaded trainers across an expiry.
         if self.lease is None:
             return False
         if moment >= self.next_lease_extend_at:
-            state = self.coordination.control_lease.extend(self.instance_id, now=moment)
+            state = self.coordination.control_lease.extend(self.instance_id, now=now)
             if state is None or state.number != self.lease.number:
                 self.lease = None
                 self.stopped.set()

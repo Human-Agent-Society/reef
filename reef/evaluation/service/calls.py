@@ -25,7 +25,7 @@ from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary, Ev
 from reef.core.model_calls import reply_summary
 from reef.core.trajectory.atif_calls import TRUNCATED_FINISH_REASONS
 from reef.core.work.evaluation import EvaluationRollout
-from reef.evaluation.service.artifact_endpoint import refusal_limit
+from reef.evaluation.service.artifact_endpoint import BINDING_REFUSED_STATUS, refusal_limit
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.harness.capture import CaptureObserver, call_answered
 from reef.protocol.base import JsonValue, finite_float
@@ -330,8 +330,9 @@ class RolloutCalls(CaptureObserver):
     (``has_tools``); ``tool_answered`` and ``tool_refusals`` count those tool-bearing calls alone. ``answered`` and
     ``refusal`` read the tool-bearing counts when ``tool_calls_seen`` is True, else the all-call counts, so auxiliary
     calls without tools (such as title generation) neither mask a main-loop refusal nor fail a completed main loop.
-    ``service_failures`` is the number of calls that the inference service failed: an HTTP status of 500 or more, or
-    a status of 200 without a complete answer, such as a stream that an error event or a closed connection ended.
+    ``service_failures`` is the number of calls that the inference service failed: an HTTP status of 500 or more,
+    ``BINDING_REFUSED_STATUS`` (the engine no longer holds the model), or a status of 200 without a complete answer,
+    such as a stream that an error event or a closed connection ended.
     ``service_failure_seconds`` their total duration, and ``last_failed`` whether the call captured last was one.
     ``first_started_at`` and ``last_ended_at`` bound the calls in wall-clock seconds; both are None before the first.
 
@@ -429,7 +430,9 @@ class RolloutCalls(CaptureObserver):
             started = turn.at - turn.duration_s
             self.first_started_at = started if self.first_started_at is None else min(self.first_started_at, started)
             self.last_ended_at = turn.at if self.last_ended_at is None else max(self.last_ended_at, turn.at)
-            self.last_failed = turn.status >= 500 or (turn.status == 200 and not answered)
+            self.last_failed = (
+                turn.status >= 500 or turn.status == BINDING_REFUSED_STATUS or (turn.status == 200 and not answered)
+            )
             if self.last_failed:
                 self.service_failures += 1
                 self.service_failure_seconds += turn.duration_s

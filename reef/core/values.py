@@ -21,6 +21,15 @@ def reject_json_constant(name: str) -> float:
     raise ValueError(f"JSON constant {name} is not allowed")
 
 
+def finite_json(text: str | bytes) -> object:
+    """Decode one JSON value as ``json.loads`` does, refusing NaN and infinite numbers with ``ValueError``.
+
+    JSON has no such numbers: ``json.loads`` takes them, and another reader refuses the whole document that they are
+    written back to.
+    """
+    return json.loads(text, parse_float=finite_json_number, parse_constant=reject_json_constant)
+
+
 def strict_json_object(data: bytes | str) -> dict[str, object]:
     """Decode one JSON object, refusing repeated keys and non-finite numbers.
 
@@ -105,6 +114,7 @@ __all__ = [
     "check_finite_numbers",
     "check_no_nul",
     "deep_merge",
+    "finite_json",
     "finite_json_number",
     "reject_json_constant",
     "strict_json_object",

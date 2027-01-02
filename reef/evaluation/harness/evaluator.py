@@ -381,13 +381,11 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         again: list[int] = []
         for first in range(0, len(records), 2):
             old, candidate = records[first + current], records[first + 1 - current]
-            if (
-                old.run_id in new
-                and candidate.run_id not in new
-                and not old.is_reusable
-                and not old.score.is_failed
-                and candidate.score.value > old.score.value
-            ):
+            stopped = old.run_id in new and not old.is_reusable
+            if candidate.run_id in new or not stopped:
+                continue
+            old_value, value = old.score.value, candidate.score.value
+            if old_value is not None and value is not None and value > old_value:
                 again += first, first + 1
         rerun = self.run([requests[index] for index in again], step=step, use_cache=False)
         for index, record in zip(again, rerun, strict=True):

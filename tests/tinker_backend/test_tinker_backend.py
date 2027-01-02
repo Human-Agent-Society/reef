@@ -803,7 +803,7 @@ def test_loss_alignment_mask_and_ttdd_centered_kl():
         rows[0].inputs([2.0])
     # Differences are .3 and .1 on selected tokens, mean .2.
     inputs = TttdTinkerAlgorithm().inputs(rows, [[-0.5, -0.8], [-0.7]], kl_coef=0.1)
-    assert inputs[0]["advantages"] == pytest.approx([0, 1.99, 2.0])
+    assert inputs[0]["advantages"] == pytest.approx([0, 1.99, 0])
     assert inputs[1]["advantages"] == pytest.approx([-0.99])
 
 

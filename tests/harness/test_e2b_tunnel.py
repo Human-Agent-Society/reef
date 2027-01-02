@@ -890,6 +890,10 @@ def test_sandbox_round_trip_preserves_tree_bytes_and_shell_argument_boundaries(
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             archive.addfile(tarfile.TarInfo("../escape"), io.BytesIO(b""))
+            for name in (".config", ".config/pulse", "pi-agent", "pi-agent/sessions"):
+                directory = tarfile.TarInfo(name)
+                directory.type = tarfile.DIRTYPE
+                archive.addfile(directory)
             link = tarfile.TarInfo(".config/pulse/abc-runtime")
             link.type, link.linkname = tarfile.SYMTYPE, "/tmp/pulse-xyz"
             archive.addfile(link)

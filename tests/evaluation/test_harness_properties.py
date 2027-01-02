@@ -27,8 +27,14 @@ from reef.execution.sandbox.process import (
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult
+from reef.harness.runs.trajectory import (
+    TRAJECTORY_READERS,
+    TrajectoryError,
+    final_assistant_text,
+    read_pi_session,
+    reader_for,
+)
 from reef.harness.tree.tree import TreePatch
-from reef.harness.runs.trajectory import final_assistant_text, reader_for
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from tests.support.harness_jobs import PI_SEED, changed_rules, harness_backend
 
@@ -225,12 +231,13 @@ def test_a_changed_task_directory_never_reuses_the_score_of_its_earlier_files(ve
 @settings(max_examples=25, deadline=None)
 @given(
     st.lists(st.tuples(*[st.sampled_from(["solves", "misses", "hangs"])] * 3), min_size=1, max_size=3),
-    st.lists(st.tuples(st.sampled_from([1, 2]), st.booleans()), min_size=1, max_size=4),
+    st.lists(st.tuples(st.booleans(), st.sampled_from([1, 2]), st.booleans()), min_size=1, max_size=4),
 )
-@example([("solves", "solves", "misses")], [(1, False), (2, True)])
-@example([("solves", "hangs", "misses"), ("misses", "solves", "misses")], [(1, False), (1, True)])
+@example([("solves", "solves", "misses")], [(True, 1, False), (False, 1, True)])
+@example([("solves", "hangs", "misses"), ("misses", "solves", "misses")], [(False, 1, False), (False, 1, True)])
 def test_a_slow_model_never_makes_a_candidate_win_with_a_cached_score(behaviours, jobs):
-    """Each task names what the current tree and two candidates do with it. In a slow job every run passes its limit."""
+    """Each task names what the current tree and two candidates do with it. Each job is
+    whether the candidate runs alone, its number, and whether the model is so slow that every run passes its limit."""
     trees = [PI_SEED, *(PI_SEED.apply(TreePatch(changed_rules(f"candidate {number}\n"))) for number in (1, 2))]
     tasks = [str(task) for task in range(len(behaviours))]
     with TemporaryDirectory() as root:
@@ -252,10 +259,17 @@ def test_a_slow_model_never_makes_a_candidate_win_with_a_cached_score(behaviours
                 return BatchRuns(len(requests), scored, None)
 
             evaluator.run_batch = batch
-            for step, (number, slow) in enumerate(jobs, start=1):
+            for step, (alone, number, slow) in enumerate(jobs, start=1):
                 candidate = HarnessCandidate(
-                    f"{step}", candidate_tree=trees[number], current_tree=PI_SEED, evaluation_tasks=tuple(tasks), step=step
+                    f"{step}",
+                    candidate_tree=trees[number],
+                    current_tree=PI_SEED,
+                    evaluation_tasks=tuple(tasks),
+                    step=step,
                 )
+                if alone:
+                    evaluator.evaluate(candidate, sides=("candidate",))
+                    continue
                 metrics = evaluator.evaluate(candidate).metrics
                 sides = [RolloutScores.from_json(metrics[f"{side}_scores"]) for side in ("candidate", "current")]
                 compared = compare_scores(*sides)
@@ -417,3 +431,55 @@ def test_a_run_that_passes_its_time_limit_loses_and_one_that_cannot_start_is_dro
     dropped = sum("cannot start" in pair for pair in pairs)
     wins, losses = pairs.count(("answers", "hangs")), pairs.count(("hangs", "answers"))
     assert compare_scores(*sides) == ScoreComparison(wins, losses, len(pairs) - dropped - wins - losses, dropped)
+
+
+@pytest.mark.property
+@settings(max_examples=40, deadline=None)
+@given(st.text(min_size=1, max_size=6), st.integers(0, 5))
+@example("caf\u00e9", 1)
+@example("a\U0001f600", 2)
+def test_a_log_cut_at_any_byte_keeps_its_complete_events(text, complete):
+    """A killed agent can stop a write at any byte, also inside a character. The same bytes in mid-log are corrupt."""
+    event = json.dumps({"type": "message", "text": text}, ensure_ascii=False).encode("utf-8", "surrogatepass")
+    with TemporaryDirectory() as directory:
+        log = Path(directory) / "session.jsonl"
+        for cut in range(1, len(event)):
+            log.write_bytes(b'{"type": "session"}\n' * complete + event[:cut])
+            assert read_pi_session(Path(directory)) == ({"type": "session"},) * complete
+            log.write_bytes(event[:cut] + b'\n{"type": "session"}\n')
+            with pytest.raises(TrajectoryError, match="corrupt event at line 1"):
+                read_pi_session(Path(directory))
+
+
+WORDS = ["type", "data", "message", "usage", "content", "reason", "error", "agent", "text", "role", "kind", "payload"]
+TYPES = ["session", "message", "assistant/message", "turn/end", "stage/exit", "tool/result", "response_item", "text"]
+LOG_VALUE = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.floats() | st.sampled_from([*TYPES, "assistant", "toolResult"]),
+    lambda inner: st.lists(inner, max_size=3) | st.dictionaries(st.sampled_from(WORDS), inner, max_size=5),
+    max_leaves=12,
+)
+LOG_EVENT = st.dictionaries(st.sampled_from(WORDS), LOG_VALUE, max_size=6).map(
+    lambda event: {**event, "type": event["type"] if isinstance(event.get("type"), str) else "session"}
+)
+
+
+@pytest.mark.property
+@settings(max_examples=150, deadline=None)
+@given(st.sampled_from(sorted(TRAJECTORY_READERS)), st.lists(LOG_EVENT, max_size=6))
+@example("native-jsonl", [{"type": "session", "data": "x"}])
+@example(
+    "pi-session-jsonl", [{"type": "session"}, {"type": "message", "message": {"role": "assistant", "content": 1}}]
+)
+@example("pi-session-jsonl", [{"role": "assistant", "content": ["text"]}])
+def test_no_event_of_an_agent_stops_the_evaluation_of_its_run(format_, events):
+    """The agent writes its log, so the log can hold any JSON object."""
+    worker = TaskEvaluationWorker(
+        replace(get_adapter("pi"), trajectory_format=format_), ZeroScorer(), None, 30.0, LocalExecutor(), False
+    )
+    scored = worker.score_result(TaskResult(0, "", "", tuple(events), ()), "task", None)
+    assert scored.score.is_failed or scored.score.value == 0
+
+
+class ZeroScorer(TaskScorer):
+    def score(self, task: str, result: TaskResult) -> float:
+        return 0.0
