@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence, Sized
 from dataclasses import dataclass, field, replace
-from itertools import groupby, pairwise
+from itertools import pairwise
 from typing import Any
 
 from reef.core.chat_requests import prompt_text_parts
@@ -247,7 +247,8 @@ class AgentTurn:
     recorded call that generated it, or None when the trajectory does not name one, as an older or an imported one.
     ``settings`` are those of ``call``; without one, they are the agent's ``tool_definitions`` and the arguments of the
     last recorded call (``recorded_template_arguments``). ``sampled`` holds the token IDs of its call when the step
-    carries valid ones, else None. ``is_trained`` says whether the turn trains (``trained_turns``).
+    carries valid ones, else None. ``ends_reply`` says whether the step names its call itself, as the last step of each
+    reply does. ``is_trained`` says whether the turn trains (``trained_turns``).
     Purpose: ``agent_turns`` makes one for each agent step; ``render_trajectory`` renders the trained ones.
     """
 
@@ -255,6 +256,7 @@ class AgentTurn:
     call: SourceCall | None
     settings: CallSettings
     sampled: SampledTokens | None
+    ends_reply: bool
     is_trained: bool
 
 
@@ -313,6 +315,7 @@ def agent_turns(
             call,
             unnamed if call is None else call.settings,
             None if call is None else SampledTokens.of_step(step),
+            isinstance(reef_extension(step).get("agent_record_id"), str),
             not is_copied and not is_abnormal,
         )
         for position, step, call, is_copied, is_abnormal in zip(
@@ -389,13 +392,17 @@ def reply_tokens(
     ``use_recorded_ids``, else each turn of the call rendered as ``render_trajectory`` says."""
     conversation, turns = agent_turns(trajectory)
     # A reply with several steps has one prompt and one completion in the record.
-    for _, group in groupby(turns, key=lambda turn: turn.position if turn.call is None else turn.call.agent_record_id):
-        call_turns = list(group)
+    call_turns: list[AgentTurn] = []
+    for turn in turns:
+        call_turns.append(turn)
+        if turn.call is not None and not turn.ends_reply:
+            continue
         recorded = recorded_reply(call_turns, template) if use_recorded_ids else None
         if recorded is not None:
             yield recorded
         else:
             yield from (rendered_turn(template, conversation, turn) for turn in call_turns if turn.is_trained)
+        call_turns = []
 
 
 def rendered_turn(template: ChatTemplate, conversation: Sequence[Mapping[str, Any]], turn: AgentTurn) -> TurnTokens:

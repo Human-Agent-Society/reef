@@ -20,9 +20,10 @@ def recorded_artifact_id(record: object) -> str | None:
     none, as for a call that a provider's model answered under a routing policy."""
     if not isinstance(record, Mapping):
         return None
-    payload = record.get("payload")
-    # A trajectory stored before records carried ``artifact_id`` names the artifact in the payload only.
-    recorded = record.get("artifact_id") or (payload.get("artifact_id") if isinstance(payload, Mapping) else None)
+    # A trajectory stored before records carried ``artifact_id`` names the artifact in the payload only. In a newer one
+    # the payload's field is what the client wrote, and proves nothing.
+    source = record if "artifact_id" in record else record.get("payload")
+    recorded = source.get("artifact_id") if isinstance(source, Mapping) else None
     return recorded if isinstance(recorded, str) and recorded else None
 
 

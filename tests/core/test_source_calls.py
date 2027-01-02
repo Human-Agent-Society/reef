@@ -99,6 +99,16 @@ def test_a_call_holds_its_tools_only_when_they_change() -> None:
     assert [record.get("tool_definitions") for record in changed] == [[tool("read")], None, [], None, [tool("write")]]
 
 
+def test_tools_whose_schemas_differ_only_in_key_order_are_other_tools() -> None:
+    def ordered(*keys: str) -> dict[str, Any]:
+        function = {"name": "f", "parameters": {"properties": {key: {} for key in keys}}}
+        return {"tools": [{"type": "function", "function": function}]}
+
+    records = make_trajectory(conversation(ordered("x", "y"), ordered("y", "x"))).metadata["records"]
+    properties = [record["tool_definitions"][0]["function"]["parameters"]["properties"] for record in records]
+    assert [list(keys) for keys in properties] == [["x", "y"], ["y", "x"]]
+
+
 def without_source_calls(sample: TrajectorySample) -> dict[str, Any]:
     """The trajectory as Reef wrote it before a step named its call."""
     steps = [{key: value for key, value in step.items() if key != "extra"} for step in sample.trajectory["steps"]]

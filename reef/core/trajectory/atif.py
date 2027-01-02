@@ -9,6 +9,7 @@ A training component renders the steps into the tokens that it trains (``reef.co
 from __future__ import annotations
 
 import itertools
+import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -327,7 +328,8 @@ class TrajectoryBuilder:
         if self.include_records:
             self.kept.append(call_summary(record))
             tools = self.agent_tools.get("tool_definitions", [])
-            same = bool(self.call_tools) and canonical_json(tools) == canonical_json(self.call_tools[-1])
+            # A chat template can write a schema in its key order, so tools with another key order are other tools.
+            same = bool(self.call_tools) and json.dumps(tools) == json.dumps(self.call_tools[-1])
             self.call_tools.append(self.call_tools[-1] if same else tools)
         if self.first is None:
             self.first = record
