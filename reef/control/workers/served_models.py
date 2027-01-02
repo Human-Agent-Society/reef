@@ -60,8 +60,9 @@ def wait_for_control_lease(
     lease: ControlLease, instance_id: str, *, poll_seconds: float | None = None
 ) -> ControlLeaseState:
     """Take the control lease for ``instance_id``, waiting while another instance holds a lease that has not
-    expired; return the state. ``poll_seconds`` is the time between tries, a third of the lease by default."""
-    interval = lease.lease_seconds / 3 if poll_seconds is None else poll_seconds
+    expired; return the state. ``poll_seconds`` is the time between tries, 1 second by default: a try is one short
+    transaction, and nobody serves control between the release of the lease and the next try."""
+    interval = min(1.0, lease.lease_seconds / 3) if poll_seconds is None else poll_seconds
     state = lease.acquire(instance_id)
     if state is None:
         holder = lease.current()
