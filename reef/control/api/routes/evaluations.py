@@ -48,7 +48,7 @@ def register_evaluation_reads(app: web.Application, *, evaluation_reads: Evaluat
 
 
 def register_evaluation_list_reads(app: web.Application, *, evaluation_reads: EvaluationReads) -> None:
-    """The routes that list the newest evaluations of a scenario, and read one evaluation."""
+    """The routes that list the newest evaluations of a scenario, read one evaluation, and find one by its start ID."""
 
     async def newest(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
@@ -83,6 +83,14 @@ def register_evaluation_list_reads(app: web.Application, *, evaluation_reads: Ev
         )
         return web.json_response(view, headers={"Cache-Control": "no-store"})
 
+    async def find_start(request: web.Request) -> web.Response:
+        scenario, start_id = request.match_info["scenario"], request.match_info["start_id"]
+        found = await asyncio.to_thread(evaluation_reads.find_start, scenario, start_id)
+        if found is None:
+            raise MissingResourceError(f"no evaluation start {start_id!r}")
+        return web.json_response(found.to_json(), headers={"Cache-Control": "no-store"})
+
+    add_public_route(app, "evaluations.get_start", find_start)
     add_public_route(app, "evaluations.get_newest", newest)
     add_public_route(app, "evaluations.get_evaluation", evaluation)
 

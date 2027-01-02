@@ -136,8 +136,10 @@ class ArtifactEvaluations:
 
     def capabilities(self, scenario: str, *, harbor_packages: bool) -> dict[str, object]:
         """The store's start support and, on request, the default sandbox's package policy."""
+        keyed = self.supports_keyed_start(scenario)
         result: dict[str, object] = {
-            "evaluation_start_id": self.supports_keyed_start(scenario),
+            "evaluation_start_id": keyed,
+            "evaluation_start_lookup": keyed,
             "expected_inputs_digest": True,
             "automatic_inputs_digest": True,
         }
