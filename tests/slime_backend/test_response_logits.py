@@ -792,7 +792,12 @@ def check_teacher_schedule(monkeypatch, schedule, temperature):
         monkeypatch.setattr(teacher_mod, "pack_forward_schedule", lambda _lengths, _budget: schedule)
 
         actor = SimpleNamespace(
-            args=Namespace(seq_length=32, max_tokens_per_gpu=64, rollout_temperature=temperature),
+            args=Namespace(
+                seq_length=32,
+                max_tokens_per_gpu=64,
+                rollout_temperature=temperature,
+                openclawrl_subset_mode="student",
+            ),
             model=None,
             weights_backuper=SimpleNamespace(backup=lambda _tag: None),
             _switch_model=lambda _tag: None,

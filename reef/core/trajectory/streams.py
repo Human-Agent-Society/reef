@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from reef_client.provider_protocol import StreamFold, stream_events
@@ -31,19 +31,27 @@ def recorded_response(response: Mapping[str, Any]) -> Mapping[str, Any]:
     return without_partial_tool_calls(folded) if unfinished else folded
 
 
+def recorded_events(response: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    """The events of a recorded stream, read one at a time. None for a record without readable bytes."""
+    body, encoded = response.get("body"), response.get("body_base64")
+    try:
+        if isinstance(body, str):
+            content = body.encode("utf-8")
+        else:
+            content = base64.b64decode(encoded) if isinstance(encoded, str) else b""
+    except ValueError:
+        # A client can import any record, and a damaged one must not stop its reader.
+        return
+    yield from stream_events([content])
+
+
 def folded_response(response: Mapping[str, Any], *, unfinished: bool) -> Mapping[str, Any] | None:
     """The response that a recorded stream adds up to, ``response`` itself when it is no recorded stream, or None for
     a stream whose events build no reply or are malformed. With ``unfinished``, an Anthropic tool block without its
     ``content_block_stop`` is left out."""
     if response.get("stream") is not True:
         return response
-    if isinstance(response.get("body"), str):
-        body = response["body"].encode("utf-8")
-    elif isinstance(response.get("body_base64"), str):
-        body = base64.b64decode(response["body_base64"])
-    else:
-        return None
-    events = list(stream_events([body]))
+    events = list(recorded_events(response))
     fold = StreamFold()
     try:
         open_tools = open_tool_blocks(events) if unfinished else frozenset()
@@ -54,7 +62,7 @@ def folded_response(response: Mapping[str, Any], *, unfinished: bool) -> Mapping
         # A terminal event that holds output items holds the whole reply.
         is_whole = fold.terminal_response is not None and bool(fold.terminal_response.get("output"))
         if unfinished and not is_whole and folded is not None and isinstance(folded.get("output"), list):
-            folded = {**folded, "output": [*finished_items(events), *open_text_items(events)]}
+            folded = {**folded, "output": sent_items(events)}
     except (AttributeError, KeyError, TypeError):
         # Reef relays any bytes that an engine sends. A malformed event must not stop the reader of the records.
         return None
@@ -82,29 +90,25 @@ def open_tool_blocks(events: list[dict[str, Any]]) -> frozenset[int]:
     )
 
 
-def finished_items(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The output items of a Responses stream that ``events`` finish, in output order."""
-    items = {
+def sent_items(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The output items of a Responses stream that broke off, in output order: each finished item, and an assistant
+    message with the text so far for each item that got text and did not finish. The fold keeps such text only when no
+    message finished before it."""
+    finished = {
         event.get("output_index", 0): event["item"]
         for event in events
         if event.get("type") == "response.output_item.done" and isinstance(event.get("item"), dict)
     }
-    return [items[index] for index in sorted(items)]
-
-
-def open_text_items(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """An assistant message for each output item of a Responses stream that got text in ``events`` and did not finish,
-    in output order. The fold keeps such text only when no message finished before it."""
-    finished = {event.get("output_index", 0) for event in events if event.get("type") == "response.output_item.done"}
     texts: dict[int, str] = {}
     for event in events:
         index = event.get("output_index", 0)
         if event.get("type") == "response.output_text.delta" and index not in finished:
             texts[index] = texts.get(index, "") + event["delta"]
-    return [
-        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": texts[index]}]}
-        for index in sorted(texts)
-    ]
+    open_items = {
+        index: {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+        for index, text in texts.items()
+    }
+    return [item for _, item in sorted({**finished, **open_items}.items())]
 
 
 def without_partial_tool_calls(response: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -135,4 +139,4 @@ def has_whole_arguments(call: object) -> bool:
         return False
 
 
-__all__ = ["recorded_response"]
+__all__ = ["recorded_events", "recorded_response"]

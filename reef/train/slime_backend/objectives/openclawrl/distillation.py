@@ -4,7 +4,8 @@
 reads what ``openclawrl_actor_pre_train`` left in the batch:
 
 - the student's top-K ids at each token of the reply (``S^q``), from the weights that the step starts from;
-- for each teacher candidate, the frozen teacher's log-probabilities at those ids (``teacher.py``).
+- for each teacher candidate, the frozen teacher's log-probabilities at those ids, or at the candidate's own top-K ids
+  (``S^p``) when ``subset_mode`` is ``overlap`` or ``teacher`` (``teacher.py``).
 
 It selects one candidate for each token (``selection.py``). Then ``opd_one_sample`` computes a PPO-style surrogate
 on the K ids: the advantage of an id is how much more probable the teacher makes it than the student does, weighted
@@ -58,7 +59,7 @@ def opd_one_sample(
     logits_chunk: torch.Tensor,
     *,
     student_indices: torch.Tensor,  # [R, Kq] long, GLOBAL vocab ids
-    student_captured_lp: torch.Tensor,  # [R, Kq] the pre-train hook's log-probs (monitor only)
+    student_captured_lp: torch.Tensor | None,  # [R, Kq] the pre-train hook's log-probs (monitor only)
     teacher_indices: torch.Tensor,  # [R, Kp] long
     teacher_lp: torch.Tensor,  # [R, Kp] log pi_T(v) for v in teacher_indices
     eps_lo: float,
@@ -155,8 +156,10 @@ def opd_one_sample(
     ell_old = ell_cur.detach()  # [R, Kq]
     ell_T = teacher_lp_aligned  # [R, Kq]
     # Monitor only: how far the pre-train hook's log-probs sit from this
-    # forward.
-    capture_drift = (student_captured_lp.float() - ell_old).abs()  # [R, Kq]
+    # forward. None: the hook scored other ids than these, and the drift is 0.
+    capture_drift = (
+        torch.zeros_like(ell_old) if student_captured_lp is None else (student_captured_lp.float() - ell_old).abs()
+    )  # [R, Kq]
 
     # 4) Detached IS weight w_v = softmax(ell_old | S_t).
     #    Built from ell_old alone, so the diff_clip below does NOT change w.
@@ -256,35 +259,25 @@ def distillation_term(
         and len(student_topk_idx) > 0
     )
 
-    # The teacher tensors are EITHER cand-suffixed (multi-cand path,
-    # subset in {student, overlap}) OR plain single-cand (actor-side
-    # collapsed, subset == teacher). Pick which side to read once.
-    use_cand_keys = subset_mode != "teacher"
-    if use_cand_keys:
-        teacher_topk_lp_any = batch.get("prm_teacher_topk_log_probs_cand")
-        teacher_topk_idx_any = batch.get("prm_teacher_topk_indices_cand")
-        teacher_native_idx_cand = batch.get("prm_teacher_native_topk_indices_cand")
-    else:
-        teacher_topk_lp_any = batch.get("prm_teacher_topk_log_probs")
-        teacher_topk_idx_any = batch.get("prm_teacher_topk_indices")
-        teacher_native_idx_cand = None
+    teacher_topk_lp_cand = batch.get("prm_teacher_topk_log_probs_cand")
+    teacher_topk_idx_cand = batch.get("prm_teacher_topk_indices_cand")
+    teacher_native_idx_cand = batch.get("prm_teacher_native_topk_indices_cand")
 
     have_teacher = (
-        teacher_topk_lp_any is not None
-        and teacher_topk_idx_any is not None
-        and len(teacher_topk_lp_any) > 0
-        and len(teacher_topk_idx_any) > 0
+        teacher_topk_lp_cand is not None
+        and teacher_topk_idx_cand is not None
+        and len(teacher_topk_lp_cand) > 0
+        and len(teacher_topk_idx_cand) > 0
     )
 
     step_spans_per_sample = batch.get("step_wise_step_token_spans")
 
     if not (have_student and have_teacher):
-        cand_suffix = "_cand" if use_cand_keys else ""
         raise RuntimeError(
             "openclaw_topk_select_loss requires both student top-K "
             "(topk_log_probs / topk_indices) and the teacher top-K "
-            f"(prm_teacher_topk_log_probs{cand_suffix} / "
-            f"prm_teacher_topk_indices{cand_suffix}) in the batch. "
+            "(prm_teacher_topk_log_probs_cand / "
+            "prm_teacher_topk_indices_cand) in the batch. "
             "Confirm the pre-train hook computed the student top-K and "
             "the teacher pass filled the per-candidate teacher top-K tensors."
         )
@@ -292,7 +285,7 @@ def distillation_term(
     # established this above.
     if student_topk_lp is None or student_topk_idx is None:
         raise RuntimeError("student top-K tensors disappeared after validation")
-    if teacher_topk_lp_any is None or teacher_topk_idx_any is None:
+    if teacher_topk_lp_cand is None or teacher_topk_idx_cand is None:
         raise RuntimeError("teacher top-K tensors disappeared after validation")
     # Selection signal sanity for student/{token,sequence}_optimal.
     if (
@@ -310,18 +303,18 @@ def distillation_term(
         )
 
     prepared: list[
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ] = []
     lengths: list[int] = []
     for i, (logits_chunk, _tokens_chunk) in enumerate(responses):
         s_idx = student_topk_idx[i].to(device=logits_chunk.device, dtype=torch.long)
-        s_lp = student_topk_lp[i].to(device=logits_chunk.device, dtype=torch.float32)
+        s_lp: torch.Tensor | None = student_topk_lp[i].to(device=logits_chunk.device, dtype=torch.float32)
         R = logits_chunk.size(0)
         if s_idx.dim() != 2 or s_idx.size(0) != R:
             raise ValueError(f"student topk shape mismatch: s_idx={tuple(s_idx.shape)} vs R={R}")
 
-        t_lp_any_i = teacher_topk_lp_any[i].to(device=logits_chunk.device, dtype=torch.float32)
-        t_idx_any_i = teacher_topk_idx_any[i].to(device=logits_chunk.device, dtype=torch.long)
+        t_lp_any_i = teacher_topk_lp_cand[i].to(device=logits_chunk.device, dtype=torch.float32)
+        t_idx_any_i = teacher_topk_idx_cand[i].to(device=logits_chunk.device, dtype=torch.long)
 
         # 2. The token selection: of the sample's teacher candidates, the one whose distribution each token of
         #    the reply learns from, k*(t). ``hint_selection`` names the rule (``selection.py``).
@@ -331,9 +324,7 @@ def distillation_term(
             else None
         )
         spans_i = (
-            step_spans_per_sample[i]
-            if use_cand_keys and step_spans_per_sample is not None and i < len(step_spans_per_sample)
-            else None
+            step_spans_per_sample[i] if step_spans_per_sample is not None and i < len(step_spans_per_sample) else None
         )
         t_idx_sel, t_lp_sel, overlap_sel_per_token, k_star_per_token = select_teacher_topk(
             s_idx,
@@ -344,6 +335,9 @@ def distillation_term(
             native_teacher_indices=native_indices,
             step_token_spans=spans_i,
         )
+        if subset_mode == "teacher":
+            # The selected teacher's own ids are the whole subset. The hook scored the student at S^q only.
+            s_idx, s_lp = t_idx_sel, None
         prepared.append((logits_chunk, s_idx, s_lp, t_idx_sel, t_lp_sel, overlap_sel_per_token, k_star_per_token))
         lengths.append(R)
 

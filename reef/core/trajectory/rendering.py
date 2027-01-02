@@ -15,14 +15,14 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence, Sized
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import pairwise
 from typing import Any
 
 from reef.core.chat_requests import prompt_text_parts
-from reef.core.prompt_encoding import PromptEncoder, copied_prompt_encoder, shapes_only_text
+from reef.core.prompt_encoding import PromptEncoder, PromptTokens, copied_prompt_encoder, shapes_only_text
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
 from reef.core.trajectory.payloads import arguments_value, reef_extension, wrapped_arguments
@@ -165,6 +165,18 @@ class ChatTemplate(ABC):
         """The token IDs of ``messages`` with ``tools``; with ``prompt``, followed by the generation prompt of the
         next assistant turn. ``ValueError``: the template cannot render them."""
 
+    def render_next(
+        self,
+        tokens: PromptTokens,
+        messages: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]] | None,
+        *,
+        prompt: bool,
+    ) -> list[int] | None:
+        """Make ``tokens`` those of ``render``. Returns the IDs that it had when the new ones do not start with them,
+        else None."""
+        return tokens.replace(0, self.render(messages, tools, prompt=prompt))
+
     @abstractmethod
     def with_arguments(self, arguments: Mapping[str, Any]) -> ChatTemplate:
         """This template with ``arguments`` over its own template arguments, key by key, as a request's
@@ -199,8 +211,8 @@ class TokenizerChatTemplate(ChatTemplate):
     ``{"enable_thinking": False}``. They must equal the arguments that the serving engine rendered with.
     ``shared_encoder`` is the ``TemplateEncoder`` of ``tokenizer``; by default the template makes one.
 
-    Each turn of a trajectory renders the conversation before it again. When the tokenizer allows it, a render encodes
-    only the text that no earlier one held, with the IDs of one full encode (``reef.core.prompt_encoding``).
+    Each turn of a trajectory renders the conversation before it again. When the tokenizer allows it, ``render_next``
+    encodes only the text after that, with the IDs of one full encode (``reef.core.prompt_encoding``).
     """
 
     def __init__(
@@ -226,6 +238,18 @@ class TokenizerChatTemplate(ChatTemplate):
     def render(
         self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None, *, prompt: bool
     ) -> list[int]:
+        tokens = PromptTokens()
+        self.render_next(tokens, messages, tools, prompt=prompt)
+        return tokens.ids
+
+    def render_next(
+        self,
+        tokens: PromptTokens,
+        messages: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]] | None,
+        *,
+        prompt: bool,
+    ) -> list[int] | None:
         encoder = self.shared_encoder.encoder
         if encoder is not None and not shapes_only_text(self.tokenizer.apply_chat_template, self.template_kwargs):
             encoder = None
@@ -241,7 +265,9 @@ class TokenizerChatTemplate(ChatTemplate):
                 return_dict=False,
                 **self.template_kwargs,
             )
-            return [int(token) for token in rendered] if encoder is None else encoder.encode(rendered)
+            if encoder is None:
+                return tokens.replace(0, [int(token) for token in rendered])
+            return encoder.encode_next(tokens, rendered)
         except Exception as exc:
             raise ValueError(f"the chat template cannot render the conversation: {exc}") from exc
 
@@ -397,61 +423,87 @@ def render_trajectory(template: ChatTemplate, trajectory: Mapping[str, Any]) -> 
     return trajectory_segments(template, trajectory, use_recorded_ids=False)
 
 
-@dataclass(frozen=True)
-class TurnTokens:
-    """The tokens that train one reply: ``tokens`` is its prompt, of ``prompt_length`` > 0 tokens, and then the reply.
-    ``is_recorded`` says whether they are the IDs that the engine recorded, and not rendered text."""
-
-    tokens: list[int]
-    prompt_length: int
-    is_recorded: bool
-
-
-def recorded_reply(turns: Sequence[AgentTurn], template: ChatTemplate) -> TurnTokens | None:
+def recorded_reply(turns: Sequence[AgentTurn], template: ChatTemplate) -> SampledTokens | None:
     """The recorded tokens of the call whose turns are ``turns``, or None when the call trains on its text: when the
     scenario's own model did not answer it (``SourceCall.artifact_id``), when one of its turns does not train, or when
     it has no valid IDs of the template's vocabulary."""
     call, sampled = turns[-1].call, turns[-1].sampled
     if call is None or call.artifact_id is None or sampled is None or not all(turn.is_trained for turn in turns):
         return None
-    if not sampled.fits(template.vocabulary_size):
-        return None
-    return TurnTokens([*sampled.prompt, *sampled.completion], len(sampled.prompt), is_recorded=True)
+    return sampled if sampled.fits(template.vocabulary_size) else None
 
 
-def reply_tokens(
-    template: ChatTemplate, trajectory: Mapping[str, Any], *, use_recorded_ids: bool
-) -> Iterator[TurnTokens]:
-    """The tokens of each trained reply of ``trajectory``, in order: those of ``recorded_reply`` with
-    ``use_recorded_ids``, else each turn of the call rendered as ``render_trajectory`` says."""
-    conversation, turns = agent_turns(trajectory)
-    # A reply with several steps has one prompt and one completion in the record.
-    call_turns: list[AgentTurn] = []
+def replies(turns: Iterable[AgentTurn]) -> Iterator[list[AgentTurn]]:
+    """``turns`` by the reply that they belong to, in order. A reply with several steps has one prompt and one
+    completion in the record."""
+    reply: list[AgentTurn] = []
     for turn in turns:
-        call_turns.append(turn)
-        if turn.call is not None and not turn.ends_reply:
-            continue
-        recorded = recorded_reply(call_turns, template) if use_recorded_ids else None
-        if recorded is not None:
-            yield recorded
-        else:
-            yield from (rendered_turn(template, conversation, turn) for turn in call_turns if turn.is_trained)
-        call_turns = []
+        reply.append(turn)
+        if turn.call is None or turn.ends_reply:
+            yield reply
+            reply = []
 
 
-def rendered_turn(template: ChatTemplate, conversation: Sequence[Mapping[str, Any]], turn: AgentTurn) -> TurnTokens:
-    """The tokens of ``turn`` rendered with the settings of its call; ``ValueError`` when ``template`` does not render
-    it after its own generation prompt."""
-    arguments, tools = turn.settings.arguments, turn.settings.tools
-    call_template = template.with_arguments(arguments) if arguments else template
-    prompt_ids = call_template.render(conversation[: turn.position], tools, prompt=True)
-    turn_ids = call_template.render(conversation[: turn.position + 1], tools, prompt=False)
-    if turn_ids[: len(prompt_ids)] != prompt_ids or len(turn_ids) <= len(prompt_ids):
-        raise ValueError(
-            "the chat template does not render each turn as a prefix extension of its generation prompt, "
-            "so its agent turns cannot all train"
-        )
-    return TurnTokens(turn_ids, len(prompt_ids), is_recorded=False)
+def rendered_segment(tokens: list[int], spans: Sequence[tuple[int, int]], *, is_recorded: bool) -> RenderedTrajectory:
+    """The segment ``tokens`` whose trained turns are at ``spans``, in order."""
+    prompt_length = spans[0][0]
+    loss_mask = [0] * (len(tokens) - prompt_length)
+    for start, end in spans:
+        loss_mask[start - prompt_length : end - prompt_length] = [1] * (end - start)
+    return RenderedTrajectory(tokens, loss_mask, is_recorded)
+
+
+class TrajectorySegments:
+    """The segments of one trajectory, made from its trained replies in order.
+
+    Values: ``finished`` are the segments that no later reply continues. ``spans`` are the trained turns of the open
+    segment, each with its first and its last position in the tokens; empty before the first reply. Its tokens are
+    ``recorded``, or the IDs of ``rendered`` when that is None. ``rendered`` holds the last rendered turn, so that the
+    next one renders only what comes after it.
+    Use: ``add_recorded`` or ``add_rendered`` for each reply, then ``all`` once.
+    """
+
+    def __init__(self) -> None:
+        self.finished: list[RenderedTrajectory] = []
+        self.spans: list[tuple[int, int]] = []
+        self.recorded: list[int] | None = None
+        self.rendered = PromptTokens()
+
+    def finish(self, rendered: list[int]) -> None:
+        """End the open segment; ``rendered`` are its tokens when it is not recorded."""
+        if self.spans:
+            is_recorded = self.recorded is not None
+            tokens = rendered if self.recorded is None else self.recorded
+            self.finished.append(rendered_segment(tokens, self.spans, is_recorded=is_recorded))
+        self.spans, self.recorded = [], None
+
+    def add_recorded(self, sampled: SampledTokens) -> None:
+        earlier = self.recorded
+        if earlier is None or sampled.prompt[: len(earlier)] != earlier:
+            self.finish(list(self.rendered.ids))
+        self.recorded = [*sampled.prompt, *sampled.completion]
+        self.spans.append((len(sampled.prompt), len(self.recorded)))
+
+    def add_rendered(self, template: ChatTemplate, conversation: Sequence[Mapping[str, Any]], turn: AgentTurn) -> None:
+        """Add ``turn`` rendered with the settings of its call; ``ValueError`` when ``template`` does not render it
+        after its own generation prompt."""
+        arguments, tools = turn.settings.arguments, turn.settings.tools
+        call_template = template.with_arguments(arguments) if arguments else template
+        earlier = call_template.render_next(self.rendered, conversation[: turn.position], tools, prompt=True)
+        if earlier is not None or self.recorded is not None:
+            self.finish(earlier or [])
+        prompt_length = len(self.rendered.ids)
+        prompt = call_template.render_next(self.rendered, conversation[: turn.position + 1], tools, prompt=False)
+        if prompt is not None or len(self.rendered.ids) <= prompt_length:
+            raise ValueError(
+                "the chat template does not render each turn as a prefix extension of its generation prompt, "
+                "so its agent turns cannot all train"
+            )
+        self.spans.append((prompt_length, len(self.rendered.ids)))
+
+    def all(self) -> tuple[RenderedTrajectory, ...]:
+        self.finish(self.rendered.ids)
+        return tuple(self.finished)
 
 
 def trajectory_segments(
@@ -463,28 +515,17 @@ def trajectory_segments(
     does not render (``recorded_reply``). A reply continues the segment before it only when its prompt starts with all
     tokens of that segment and both come from the same source, so no segment mixes recorded and rendered tokens.
     ``ValueError``: as for ``render_trajectory``."""
-    # Each segment is its last reply, which holds all its tokens, and the spans of its trained turns.
-    segments: list[tuple[TurnTokens, list[tuple[int, int]]]] = []
-    for reply in reply_tokens(template, trajectory, use_recorded_ids=use_recorded_ids):
-        span = (reply.prompt_length, len(reply.tokens))
-        last = segments[-1][0] if segments else None
-        if (
-            last is not None
-            and last.is_recorded == reply.is_recorded
-            and len(last.tokens) <= reply.prompt_length
-            and reply.tokens[: len(last.tokens)] == last.tokens
-        ):
-            segments[-1] = (reply, [*segments[-1][1], span])
-        else:
-            segments.append((reply, [span]))
-    rendered = []
-    for reply, spans in segments:
-        prompt_length = spans[0][0]
-        loss_mask = [0] * (len(reply.tokens) - prompt_length)
-        for start, end in spans:
-            loss_mask[start - prompt_length : end - prompt_length] = [1] * (end - start)
-        rendered.append(RenderedTrajectory(reply.tokens, loss_mask, reply.is_recorded))
-    return tuple(rendered)
+    conversation, turns = agent_turns(trajectory)
+    segments = TrajectorySegments()
+    for reply in replies(turns):
+        recorded = recorded_reply(reply, template) if use_recorded_ids else None
+        if recorded is not None:
+            segments.add_recorded(recorded)
+            continue
+        for turn in reply:
+            if turn.is_trained:
+                segments.add_rendered(template, conversation, turn)
+    return segments.all()
 
 
 @dataclass(frozen=True)

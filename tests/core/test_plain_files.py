@@ -282,3 +282,22 @@ def test_a_failure_leaves_the_directory_as_it_was(
         keep_plain_files(directory)
     assert (directory / "below" / "file").read_text(encoding="utf-8") == "agent"
     assert list(tmp_path.iterdir()) == [directory]
+
+
+@pytest.mark.integration
+def test_a_kept_directory_loses_what_is_too_deep_or_has_too_long_a_path(tmp_path: Path) -> None:
+    directory = tmp_path / "directory"
+    for name, levels in (("d", 1500), ("n" * 250, 20)):
+        directory.mkdir(exist_ok=True)
+        opened = [os.open(directory, os.O_RDONLY)]
+        for _ in range(levels):
+            os.mkdir(name, dir_fd=opened[-1])
+            opened.append(os.open(name, os.O_RDONLY, dir_fd=opened[-1]))
+            os.close(opened.pop(-2))
+        os.close(os.open("file", os.O_CREAT | os.O_WRONLY, 0, dir_fd=opened[-1]))
+        os.fchmod(opened[-1], 0)
+        os.close(opened[-1])
+    (directory / "file").write_text("agent", encoding="utf-8")
+    keep_plain_files(directory)
+    assert [path for path in directory.rglob("*") if not path.is_dir()] == [directory / "file"]
+    assert list(tmp_path.iterdir()) == [directory]

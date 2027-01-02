@@ -12,8 +12,12 @@ import os
 import shutil
 import stat
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
+from uuid import uuid4
 
+#: The most directories between the top of a copied tree and a file in it.
+MAX_TREE_DEPTH = 100
 #: What ``open`` answers for a missing entry, a link and a socket.
 NO_PLAIN_FILE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP})
 
@@ -107,51 +111,111 @@ def raise_unless_gone(error: OSError) -> None:
         raise error
 
 
-def copy_plain_tree(source: Path, target: Path) -> None:
-    """Copy the directories and the regular files below ``source`` to the new directory ``target``, with their times.
-    Leave out every other entry. A ``source`` that is missing, is a link or is no directory gives no ``target``."""
+def copy_plain_tree(source: Path, target: Path, *, keep_links: bool = False) -> None:
+    """Copy the directories and the regular files below ``source`` to the new directory ``target``, with their times,
+    and with ``keep_links`` the links as links.
+
+    Leave out every other entry, each one more than ``MAX_TREE_DEPTH`` directories down, and each one whose path is too
+    long for this host. A ``source`` that is missing, is a link or is no directory gives no ``target``. ``OSError`` for
+    a ``target`` that exists, a file that cannot be read, and a copy that cannot be written."""
     if source.is_symlink() or not source.is_dir():
         return
     directories: list[tuple[Path, os.stat_result]] = []
-    for directory, _, names, dir_fd in os.fwalk(source, onerror=raise_unless_gone, follow_symlinks=False):
-        copied = target / Path(directory).relative_to(source)
-        copied.mkdir(parents=True)
-        directories.append((copied, os.fstat(dir_fd)))
-        for name in names:
-            descriptor = open_plain(name, dir_fd)
-            if descriptor is None:
-                continue
-            with os.fdopen(descriptor, "rb") as file, (copied / name).open("xb") as copy:
-                shutil.copyfileobj(file, copy)
-                times = os.fstat(file.fileno())
-            os.utime(copied / name, ns=(times.st_atime_ns, times.st_mtime_ns))
+    for directory, below, names, dir_fd in os.fwalk(source, onerror=raise_unless_gone, follow_symlinks=False):
+        place = Path(directory).relative_to(source)
+        copied = target / place
+        with skip_long_path():
+            copied.mkdir(parents=True)
+            directories.append((copied, os.fstat(dir_fd)))
+            for name in [*below, *names] if keep_links else names:
+                with skip_long_path():
+                    copy_plain_entry(name, dir_fd, copied / name, keep_links)
+        # The walk holds a descriptor for each directory above, and another program chose how many there are.
+        if len(place.parts) >= MAX_TREE_DEPTH:
+            below.clear()
     for copied, times in directories:
         os.utime(copied, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
+def copy_plain_entry(name: str, dir_fd: int, copied: Path, keep_links: bool) -> None:
+    """Copy the regular file ``name`` of the directory ``dir_fd``, or with ``keep_links`` the link. Leave out any
+    other entry."""
+    if keep_links:
+        try:
+            link = os.readlink(name, dir_fd=dir_fd)
+        except OSError:
+            pass  # no link
+        else:
+            os.symlink(link, copied)
+            return
+    descriptor = open_plain(name, dir_fd)
+    if descriptor is None:
+        return
+    with os.fdopen(descriptor, "rb") as file, copied.open("xb") as copy:
+        shutil.copyfileobj(file, copy)
+        times = os.fstat(file.fileno())
+    os.utime(copied, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+@contextlib.contextmanager
+def skip_long_path() -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+
+
+def remove_any_tree(root: Path) -> None:
+    """Remove the directory ``root``, whatever its permissions are and however deep it is.
+
+    ``shutil.rmtree`` enters one directory within another, so a deep enough tree stops it. This moves each directory up
+    to ``root`` before it enters it.
+    """
+    root.chmod(stat.S_IRWXU)
+    waiting = [root]
+    while waiting:
+        directory = waiting.pop()
+        with os.scandir(directory) as entries:
+            for entry in list(entries):
+                if entry.is_dir(follow_symlinks=False):
+                    # The move of a directory also writes its entry for the one above.
+                    os.chmod(entry.path, stat.S_IRWXU)
+                    moved = root / f"reef-removed-{uuid4().hex}"
+                    os.rename(entry.path, moved)
+                    waiting.append(moved)
+                else:
+                    os.unlink(entry.path)
+        if directory != root:
+            directory.rmdir()
+    root.rmdir()
+
+
 def unlock_entries(directory: Path) -> None:
-    """Give the owner of ``directory`` access to it, to each directory below it, and to read each regular file there.
-    A link is not followed. An unreadable file with another hard link outside ``directory`` keeps its rights, and its
-    name below ``directory`` goes away."""
-    directory.chmod(0o700)
+    """Give the owner of ``directory`` access to it, and to what ``copy_plain_tree`` copies of it: to enter each
+    directory, and to read each regular file. A link is not followed. An unreadable file with another hard link outside
+    ``directory`` keeps its rights, and its name below ``directory`` goes away."""
+    directory.chmod(stat.S_IRWXU)
     closed: dict[tuple[int, int], list[Path]] = {}
-    for parent, directories, files in os.walk(directory):
-        for name in directories:
-            child = Path(parent) / name
-            if not child.is_symlink():
-                child.chmod(0o700)
-        for name in files:
-            child = Path(parent) / name
-            status = child.lstat()
-            if stat.S_ISREG(status.st_mode) and not status.st_mode & stat.S_IRUSR:
-                closed.setdefault((status.st_dev, status.st_ino), []).append(child)
-    for names in closed.values():
-        status = names[0].lstat()
-        if status.st_nlink == len(names):
-            names[0].chmod(stat.S_IMODE(status.st_mode) | stat.S_IRUSR)
-            continue
-        for name in names:
-            name.unlink()
+    status: dict[tuple[int, int], os.stat_result] = {}
+    for parent, below, names, dir_fd in os.fwalk(directory, follow_symlinks=False):
+        if len(Path(parent).relative_to(directory).parts) >= MAX_TREE_DEPTH:
+            below.clear()
+        for name in [*below, *names]:
+            entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISDIR(entry.st_mode):
+                os.chmod(name, stat.S_IRWXU, dir_fd=dir_fd)
+            elif stat.S_ISREG(entry.st_mode) and not entry.st_mode & stat.S_IRUSR:
+                file = (entry.st_dev, entry.st_ino)
+                closed.setdefault(file, []).append(Path(parent) / name)
+                status[file] = entry
+    for file, paths in closed.items():
+        for path in paths:
+            with skip_long_path():
+                if status[file].st_nlink == len(paths):
+                    path.chmod(stat.S_IMODE(status[file].st_mode) | stat.S_IRUSR)
+                else:
+                    path.unlink()
 
 
 def keep_plain_files(directory: Path) -> None:
@@ -179,7 +243,7 @@ def keep_plain_files(directory: Path) -> None:
             replaced.rename(directory)
             backup.rmdir()
             raise
-        shutil.rmtree(backup)
+        remove_any_tree(backup)
 
 
 __all__ = [
@@ -188,5 +252,6 @@ __all__ = [
     "open_plain",
     "read_plain_bytes_below",
     "read_plain_text",
+    "remove_any_tree",
     "write_new_text",
 ]

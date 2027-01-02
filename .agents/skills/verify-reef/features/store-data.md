@@ -24,7 +24,7 @@ call upload POST '/reef/namespaces/demo/data/trajectories?metadata=%7B%22kind%22
 call stored GET /reef/namespaces/demo/data/t-1 --contains Hello
 call delete DELETE /reef/namespaces/demo/data/t-1
 call gone GET /reef/namespaces/demo/data/t-1 --expect 404 --contains item_not_found
-call deleted-items GET /reef/namespaces/demo/deleted-items --contains '"id": "t-1"'
+call deleted-items GET /reef/namespaces/demo/deleted-items --contains '"t-1"'
 call restore POST /reef/namespaces/demo/deleted-items/restore '{"ids": ["t-1"]}'
 call restored GET /reef/namespaces/demo/data/t-1 --contains Hello
 ```

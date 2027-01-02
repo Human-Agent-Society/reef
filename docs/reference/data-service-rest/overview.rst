@@ -157,8 +157,9 @@ How work completes
    to the operations that role can claim. Set ``wait_seconds`` up to 25.
    Each entry of ``assignments`` includes the typed input and its private lease.
    If the batch exceeds the response limit, Data retries one assignment at a
-   time. An assignment that cannot fit by itself stays queued for a worker with
-   direct SQL access. Later work with a different ordering key can still run.
+   time. An item that alone exceeds the 64 MiB limit of a response ends as
+   ``failed``, and the claim returns no assignment. Claim again for the next item.
+   A worker with direct SQL access has no such limit, and can take the item if it claims first.
    After an empty response, wait for ``poll_after_seconds`` and use a new key.
 3. Under the resource ID, POST ``/start`` and renew via ``/heartbeat`` before
    expiry. Send ``claim`` on each worker write. Report numbered ``/progress``
@@ -184,8 +185,6 @@ How work completes
    Recovery commits even when a single SQL resource is too large to return.
    Data logs its sequence, omits that resource from the response and returns
    ``has_more: true``. Continue until ``has_more`` is false, even on an empty page.
-   A claim ends an item that alone exceeds the 64 MiB limit of a response as ``failed``
-   and returns no assignment. Claim again for the next item.
 
 Message fields
 --------------
