@@ -123,12 +123,19 @@ def fsync_file(path: Path) -> None:
         os.close(descriptor)
 
 
+def raise_error(error: OSError) -> None:
+    raise error
+
+
 def fsync_tree(root: Path, *, skip_files: Collection[Path] = ()) -> None:
-    """Flush every regular file and directory under ``root``, bottom-up, before renaming it into place."""
+    """Flush every regular file and directory under ``root``, bottom-up, before renaming it into place.
+
+    It raises the ``OSError`` of a directory that it cannot list, whose files it cannot flush.
+    """
     if os.name == "nt":
         return
     skipped = set(skip_files)
-    for directory, _, files in os.walk(root, topdown=False):
+    for directory, _, files in os.walk(root, topdown=False, onerror=raise_error):
         directory_path = Path(directory)
         for name in files:
             file_path = directory_path / name

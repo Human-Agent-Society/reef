@@ -15,6 +15,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import takewhile
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import unquote, urlparse
@@ -272,7 +273,7 @@ class LocalDirectoryStore(DirectoryStore):
 
     def read_directory_uri(self, key: str) -> str | None:
         path = self.directory_path(key)
-        return path.as_uri() if path.is_dir() else None
+        return self.durable_uri(path) if path.is_dir() else None
 
     def write_directory(self, key: str, source: Path) -> str:
         target = self.directory_path(key)
@@ -288,9 +289,19 @@ class LocalDirectoryStore(DirectoryStore):
                     # Another writer of the same key renamed its copy into place first.
                     if not target.is_dir():
                         raise
-            # Before the caller stores the URI.
-            fsync_dir(target.parent)
-        return target.as_uri()
+        return self.durable_uri(target)
+
+    def durable_uri(self, path: Path) -> str:
+        """The URI of the directory ``path`` of this store, after a flush of each name from the store's root to it.
+
+        The caller stores the URI, so the names must survive a power loss. The flush is here also for a directory that
+        was there before: the writer that made it can have failed at its own flush, or not be there yet.
+        """
+        outside = self.root.resolve().parent
+        for parent in takewhile(lambda parent: parent != outside, path.parents):
+            fsync_dir(parent)
+        fsync_dir(outside)
+        return path.as_uri()
 
     def open_directory(self, uri: str) -> Path:
         parsed = urlparse(uri)
