@@ -13,6 +13,7 @@ import requests
 from reef.inference.engine_contracts import InferenceEngine
 from reef.inference.engines.process import (
     check_server_owner,
+    engine_session,
     local_gpu_id,
     node_address_and_port,
     ports_in_use,
@@ -39,7 +40,7 @@ class ReefSGLangEngine(InferenceEngine):
         self.router_port: int | None = None
         self.server_host = ""
         self.server_port = 0
-        self.http_session = requests.Session()
+        self.http_session = engine_session()
 
     def init(
         self,

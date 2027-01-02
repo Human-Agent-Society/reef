@@ -13,18 +13,26 @@ import os
 import subprocess
 import threading
 import time
-import urllib.request
 import uuid
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
+
+import requests
 
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import model_directory
 from reef.core.config import config_option
 from reef.inference.contracts import InferenceRuntime
-from reef.inference.engines.process import ENGINE_PROCESS_TOKEN_ENV, PRESERVE_ENVIRON_ENV, stop_process_tree
+from reef.inference.engines.process import (
+    ENGINE_PROCESS_TOKEN_ENV,
+    PRESERVE_ENVIRON_ENV,
+    PortConflictError,
+    check_server_owner,
+    engine_session,
+    stop_process_tree,
+)
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, config_string
 from reef.inference.startup import StartupFailedError, redeploying
@@ -124,20 +132,42 @@ class LocalEngineRuntime(InferenceProxyRuntime):
             if process.poll() is not None:
                 stop_process(process, token=token)
                 raise StartupFailedError(f"the local engine for model {model!r} exited with code {process.returncode}")
-            # URLError, a refused connection and a timeout are all OSError: the engine is not ready yet.
-            with (
-                suppress(OSError),
-                urllib.request.urlopen(self.health_url, timeout=HEALTH_INTERVAL_SECONDS) as response,
-            ):
-                if response.status == 200:
-                    self.process, self.process_token, self.serving_model = process, token, model
-                    return
+            try:
+                ready = self.is_ready(process)
+            except PortConflictError as error:
+                stop_process(process, token=token)
+                raise StartupFailedError(
+                    f"the local engine for model {model!r} cannot serve: {error}. Stop that process, or give the "
+                    "engine another port"
+                ) from error
+            if ready:
+                self.process, self.process_token, self.serving_model = process, token, model
+                return
             time.sleep(HEALTH_INTERVAL_SECONDS)
         stop_process(process, token=token)
         raise StartupFailedError(
             f"the local engine for model {model!r} was not ready in {self.ready_timeout_seconds:g} seconds; "
             "read the engine's log in the Reef server's output"
         )
+
+    def is_ready(self, process: subprocess.Popen[bytes]) -> bool:
+        """Whether ``process`` answers 200 on the health URL; ``PortConflictError`` when another process answers."""
+        with engine_session() as session:
+            try:
+                response = session.get(self.health_url, timeout=HEALTH_INTERVAL_SECONDS)
+            except requests.RequestException:
+                return False
+        if response.status_code != 200:
+            return False
+        url = urlsplit(self.health_url)
+        try:
+            check_server_owner(url.hostname or "", url.port or 80, process.pid)
+        except PortConflictError:
+            raise
+        except RuntimeError:
+            # The engine exited or closed its port after the answer; the next look at the process reports it.
+            return False
+        return True
 
     def shutdown(self) -> None:
         """Stop the engine, if it started."""

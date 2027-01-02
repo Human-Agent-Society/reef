@@ -94,14 +94,19 @@ def check_server_owner(address: str, port: int, server_pid: int) -> None:
     load, and on Linux another server can bind the same port and listen first.
     Call this after the server answers. A listener with no visible process,
     such as one in another container on the host network, counts as another
-    process.
+    process. Without ``psutil``, or when it cannot read the socket table, the
+    check logs a warning and passes.
 
     Raises:
         PortConflictError: Another process listens on ``address:port`` or on a wildcard address.
         RuntimeError: Nothing listens on the port, or the server process exited. The engine
             failed, and the port check of :class:`EngineStartup` decides whether to relaunch it.
     """
-    import psutil
+    try:
+        import psutil
+    except ModuleNotFoundError:
+        logger.warning("psutil is not installed, so the owner of port %d is not checked", port)
+        return
 
     resolved = {info[4][0] for info in socket.getaddrinfo(address.strip("[]"), port, type=socket.SOCK_STREAM)}
     addresses = {"0.0.0.0", "::", *resolved}
@@ -503,6 +508,17 @@ def stop_process_tree(
     require_stopped(process, remaining, timeout=timeout)
 
 
+def engine_session() -> requests.Session:
+    """An HTTP session for an engine's own address, which ignores the proxies of the environment.
+
+    An engine listens on this host or next to it. A proxy from ``http_proxy`` cannot reach that address, or answers
+    for it.
+    """
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
 def wait_ready(url: str, process: Any, timeout: float, *, path: str = "/health_generate") -> None:
     """Poll ``url + path`` until it answers 200, the process dies, or ``timeout`` seconds pass."""
     deadline = time.monotonic() + timeout
@@ -515,7 +531,7 @@ def wait_ready(url: str, process: Any, timeout: float, *, path: str = "/health_g
             raise RuntimeError(f"inference process timed out waiting for readiness at {url}")
         return budget
 
-    with requests.Session() as session:
+    with engine_session() as session:
         while True:
             try:
                 response = session.get(url + path, timeout=min(5, remaining()))
@@ -701,6 +717,7 @@ __all__ = [
     "PortConflictError",
     "RayHealthProbe",
     "check_server_owner",
+    "engine_session",
     "has_live_processes",
     "local_gpu_id",
     "node_address_and_port",

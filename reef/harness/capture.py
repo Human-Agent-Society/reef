@@ -72,10 +72,13 @@ class CaptureError(InternalError):
 
 
 def wait_for_proxy(port: int, timeout_s: float = 5.0) -> bool:
+    """Whether the capture proxy on this host's ``port`` answers within ``timeout_s`` seconds."""
     deadline = time.monotonic() + timeout_s
+    # A proxy of the environment cannot reach this host's loopback address, or answers for it.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}{PROXY_HEALTH_PATH}", timeout=0.5):
+            with opener.open(f"http://127.0.0.1:{port}{PROXY_HEALTH_PATH}", timeout=0.5):
                 return True
         except OSError:
             time.sleep(0.05)

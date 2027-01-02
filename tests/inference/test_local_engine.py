@@ -12,17 +12,22 @@ import threading
 import time
 import urllib.request
 import weakref
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any
 
 import psutil
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from reef.harness.capture import wait_for_proxy
 from reef.inference.engines import process as shared_process
+from reef.inference.engines.process import wait_ready
 from reef.inference.local_engine import LocalEngineRuntime, LocalEngineSettings, stop_process
 from reef.inference.startup import StartupFailedError, serving_work
 
@@ -624,3 +629,80 @@ def test_the_settings_need_the_model_fields_of_the_command() -> None:
                 LocalEngineSettings(command=command, base_url=url)
             with pytest.raises(ValueError, match="needs the fields"):
                 LocalEngineRuntime(command=command, base_url=url, health_path="/health", ready_timeout_seconds=5)
+
+
+class Answering(BaseHTTPRequestHandler):
+    """Another server of this host, or a proxy: it answers ``status`` on every path and counts the requests."""
+
+    status = 200
+    requests = 0
+
+    def do_GET(self) -> None:
+        type(self).requests += 1
+        self.send_response(self.status)
+        self.end_headers()
+
+    def log_message(self, *arguments: object) -> None:
+        pass
+
+
+@contextmanager
+def answering(status: int) -> Iterator[tuple[type[Answering], int]]:
+    """Serve ``status`` on a free loopback port; yield the handler and the port."""
+    handler = type("Handler", (Answering,), {"status": status})
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield handler, server.server_port
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.integration
+def test_another_server_on_the_port_does_not_make_the_engine_ready(tmp_path: Path) -> None:
+    runtime, _ = engine_runtime(tmp_path, "import time; time.sleep(60)")
+    with answering(200) as (_, port):
+        runtime.health_url = f"http://127.0.0.1:{port}/health"
+        with pytest.raises(StartupFailedError, match="another process listens"):
+            runtime.endpoint_model_name("math", str(tmp_path))
+    assert runtime.process is None and runtime.serving_model is None
+
+
+@pytest.mark.property
+@settings(max_examples=25, deadline=None)
+@given(
+    proxy=st.sampled_from([200, 403, 502]),
+    names=st.sets(st.sampled_from(["http_proxy", "HTTP_PROXY", "all_proxy"]), min_size=1),
+    server=st.sampled_from([200, 503]),
+)
+def test_readiness_checks_ask_this_host_whatever_proxy_the_environment_names(
+    proxy: int, names: set[str], server: int
+) -> None:
+    """A proxy must neither hide a server that is ready nor answer for one that is not."""
+    with (
+        answering(proxy) as (asked, proxy_port),
+        answering(server) as (_, port),
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        for name in ("no_proxy", "NO_PROXY"):
+            patch.delenv(name, raising=False)
+        for name in names:
+            patch.setenv(name, f"http://127.0.0.1:{proxy_port}")
+        runtime = LocalEngineRuntime(
+            command=["engine", "{model_path}", "{served_model_name}"],
+            base_url=f"http://127.0.0.1:{port}",
+            health_path="/health",
+            ready_timeout_seconds=1,
+        )
+        ready = server == 200
+        this_process: Any = SimpleNamespace(pid=os.getpid(), is_alive=lambda: True)
+        assert runtime.is_ready(this_process) is ready
+        assert wait_for_proxy(port, 0.02) is ready
+        if ready:
+            wait_ready(runtime.base_url, this_process, 1, path="/health")
+        else:
+            with pytest.raises(RuntimeError, match="timed out"):
+                wait_ready(runtime.base_url, this_process, 0.02, path="/health")
+        assert asked.requests == 0

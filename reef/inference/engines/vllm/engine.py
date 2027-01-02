@@ -16,7 +16,13 @@ from typing import Any
 import requests
 
 from reef.inference.engine_contracts import InferenceEngine
-from reef.inference.engines.process import check_server_owner, node_address_and_port, ports_in_use, wait_ready
+from reef.inference.engines.process import (
+    check_server_owner,
+    engine_session,
+    node_address_and_port,
+    ports_in_use,
+    wait_ready,
+)
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.process import EngineProcess, launch_server
 
@@ -45,7 +51,7 @@ class ReefVLLMEngine(InferenceEngine):
         self.process: EngineProcess | None = None
         self.server_host = ""
         self.server_port = 0
-        self.http_session = requests.Session()
+        self.http_session = engine_session()
 
     def node_address_and_port(self, start_port: int = 15000) -> tuple[str, int]:
         """This actor's node address and a free serving port, chosen where the server will bind."""
