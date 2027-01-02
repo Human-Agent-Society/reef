@@ -457,7 +457,8 @@ class ItemWrites:
         with_calls = [pending for pending in batch if pending.calls]
         parents = with_calls[0].parents if len(with_calls) == 1 else None
         with transaction as connection:
-            holds = self.item_uses.lock_uses(connection, owner, [metadata for _, metadata, _ in prepared])
+            # Only statements follow until the commit, and each sees the database after the locks.
+            holds = self.item_uses.lock_uses(connection, owner, [metadata for _, metadata, _ in prepared], False)
             # The items of each checked set name it, so lock_uses took HOLDS_LOCK, and no stored set changes here.
             for pending in batch:
                 if pending.expected_instance_ids is not None:
@@ -506,7 +507,7 @@ class ItemWrites:
             metadata_of = {entry[0].item_id: entry[1] for entry in reversed(prepared)}
             inserted = {item_id: (sequence, metadata_of[item_id]) for item_id, sequence in sequences.items()}
             if write_uses:
-                self.item_uses.write_uses(connection, owner, inserted, holds)
+                self.item_uses.write_uses(connection, owner, inserted, holds, inserted=True)
             self.item_sets.insert_sets(connection, owner, inserted)
             self.call_totals.add_call_totals(connection, owner, [metadata for _, metadata in inserted.values()])
             self.database.trajectory_nodes(owner).append_many(

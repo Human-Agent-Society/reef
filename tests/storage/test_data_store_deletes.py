@@ -328,9 +328,9 @@ def test_purge_locks_deleted_rows_after_scenarios_and_counts_locked_rows(store, 
     vanish_ids: set[str] = set()
     simulating_vanish = False
 
-    def record_lock_scenarios(connection, owner, scenarios, *, shared=()):
+    def record_lock_scenarios(connection, owner, scenarios, *, shared=(), **options):
         events.append(("lock_scenarios", sorted(scenarios)))
-        return original_lock_scenarios(connection, owner, scenarios, shared=shared)
+        return original_lock_scenarios(connection, owner, scenarios, shared=shared, **options)
 
     def record_deleted_rows(connection, owner, item_ids, *, lock=False):
         nonlocal simulating_vanish
@@ -473,9 +473,9 @@ def test_purge_skips_replacement_row_from_another_scenario_without_releasing_nod
     released_sequences: list[list[int]] = []
     replacement: dict | None = None
 
-    def record_lock_scenarios(connection, owner, scenarios, *, shared=()):
+    def record_lock_scenarios(connection, owner, scenarios, *, shared=(), **options):
         locked_scenarios.append(sorted(scenarios))
-        return original_lock_scenarios(connection, owner, scenarios, shared=shared)
+        return original_lock_scenarios(connection, owner, scenarios, shared=shared, **options)
 
     def replace_before_lock(connection, owner, item_ids, *, lock=False):
         nonlocal replacement

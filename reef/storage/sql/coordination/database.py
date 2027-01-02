@@ -63,8 +63,8 @@ from reef.storage.sql.coordination.schema import (
     backlog_view_query,
     coordination_tables,
 )
+from reef.storage.sql.postgres_engine import postgres_engine
 from reef.storage.sql.setup import (
-    POSTGRES_POOL_SIZE,
     advisory_lock_key,
     advisory_lock_namespace_of,
     configure_sqlite_wal,
@@ -516,13 +516,7 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
         metadata = MetaData(schema=schema)
         super().__init__(coordination_tables(metadata, sqlite=False))
         try:
-            self.engine: Engine | None = create_engine(
-                postgres_url(database_url),
-                pool_pre_ping=True,
-                hide_parameters=True,
-                pool_size=POSTGRES_POOL_SIZE,
-                max_overflow=0,
-            )
+            self.engine: Engine | None = postgres_engine(postgres_url(database_url))
             self.clock_engine = create_engine(postgres_url(database_url), poolclass=NullPool, hide_parameters=True)
         except ModuleNotFoundError:
             raise ReefError("the PostgreSQL coordination database requires the reef-infra[postgres] extra") from None
@@ -598,7 +592,9 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
         # for read transactions that must see a consistent generation across their statements.
         isolation = "REPEATABLE READ" if repeatable_read else "AUTOCOMMIT"
         with self.engine.connect() as raw:
-            yield raw.execution_options(isolation_level=isolation)
+            connection = raw.execution_options(isolation_level=isolation, postgresql_readonly=repeatable_read)
+            with connection.begin():
+                yield connection
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return column.collate("C")
