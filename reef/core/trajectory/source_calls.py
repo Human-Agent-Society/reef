@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.trajectory.payloads import reef_extension
-from reef.protocol.samples import recorded_artifact_id
 
 
 @dataclass(frozen=True)
@@ -128,8 +127,12 @@ def recorded_calls(trajectory: Mapping[str, Any]) -> dict[str, SourceCall]:
             tools = function_tools(record["tool_definitions"])
         record_id = record.get("agent_record_id")
         if isinstance(record_id, str) and record_id:
+            # An ``artifact_id`` in the payload is what the client wrote, and does not say who answered.
+            artifact_id = record.get("artifact_id")
             calls[record_id] = SourceCall(
-                record_id, CallSettings(recorded_arguments(record), tools), recorded_artifact_id(record)
+                record_id,
+                CallSettings(recorded_arguments(record), tools),
+                artifact_id if isinstance(artifact_id, str) and artifact_id else None,
             )
     return calls
 

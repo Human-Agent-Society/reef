@@ -15,18 +15,6 @@ SampleKind = Literal["trajectory", "task"]
 FILES_DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
-def recorded_artifact_id(record: object) -> str | None:
-    """The artifact that answered the call of ``record``, an entry of ``extra.reef.records``, or None when it names
-    none, as for a call that a provider's model answered under a routing policy."""
-    if not isinstance(record, Mapping):
-        return None
-    # A trajectory stored before records carried ``artifact_id`` names the artifact in the payload only. In a newer one
-    # the payload's field is what the client wrote, and proves nothing.
-    source = record if "artifact_id" in record else record.get("payload")
-    recorded = source.get("artifact_id") if isinstance(source, Mapping) else None
-    return recorded if isinstance(recorded, str) and recorded else None
-
-
 @dataclass(frozen=True)
 class TrajectorySample:
     """An ATIF document and its grouping within one job's data and record references.
@@ -108,7 +96,13 @@ class TrajectorySample:
         if isinstance(named, str) and named:
             return named
         records = self.metadata.get("records")
-        return recorded_artifact_id(records[-1]) if isinstance(records, list) and records else None
+        last = records[-1] if isinstance(records, list) and records else None
+        if not isinstance(last, Mapping):
+            return None
+        payload = last.get("payload")
+        # A trajectory stored before records carried ``artifact_id`` names the artifact in the payload only.
+        recorded = last.get("artifact_id") or (payload.get("artifact_id") if isinstance(payload, Mapping) else None)
+        return recorded if isinstance(recorded, str) and recorded else None
 
     def with_metadata(self, **fields: Any) -> TrajectorySample:
         """Return a new document with updated Reef metadata, preserving other extensions."""
