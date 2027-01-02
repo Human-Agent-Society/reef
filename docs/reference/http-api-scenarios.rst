@@ -84,8 +84,9 @@ An existing scenario ignores ``component``, ``serves`` and ``activation``, and a
        The started run. Only when the request holds ``recipe_run``.
 
 When the answer of a creation is lost, send the same request again without ``recipe_run``, which would start another
-run. A 200 whose ``start`` is the one that you asked for confirms the creation. A 201 means that the first request did
-not arrive. The `list of recipe runs <http-api-recipe-runs.rst#list-the-recipe-runs>`__ shows whether the run started.
+run. A 200 or 201 confirms that the scenario exists with the ``start`` in the answer. The `list of recipe runs
+<http-api-recipe-runs.rst#list-the-recipe-runs>`__ shows the runs that started; the first request can still start its run
+while Reef works on it.
 ``serves`` and ``activation`` can change after the creation: read them in the `settings <#read-settings>`__.
 
 The first artifacts are also the training starts. The `artifact list
