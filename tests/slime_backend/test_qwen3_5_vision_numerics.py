@@ -22,8 +22,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import example, given
-from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
@@ -145,17 +143,6 @@ def test_local_rope_apply_matches_sglang():
     sglang_q, sglang_k = apply_rotary_pos_emb_native(q, k, angles.cos(), angles.sin())
     assert torch.equal(local_q, sglang_q)
     assert torch.equal(local_k, sglang_k)
-
-
-@pytest.mark.property
-@given(patch=st.integers(0, 999))
-@example(patch=0)  # Transformers 5.19.0 was rejected by the legacy version gate.
-@example(patch=1)
-@example(patch=17)
-def test_supported_vision_apis_ignore_patch_version(patch):
-    for major, minor in product(range(4, 7), range(11, 21)):
-        version = f"{major}.{minor}.{patch}"
-        assert numerics.transformers_api_supported(version) is (major == 5 and minor in {12, 13, 19}), version
 
 
 @pytest.mark.integration

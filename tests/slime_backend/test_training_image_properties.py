@@ -5,7 +5,7 @@ import shlex
 import subprocess
 import sys
 from functools import lru_cache
-from itertools import accumulate
+from itertools import accumulate, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -57,6 +57,19 @@ def test_single_rank_packed_indices_are_identity_for_even_and_odd_sequences(patc
     bounds[-1] -= 1
     with pytest.raises(ValueError, match="divisible"):
         utils.get_packed_cp_local_indices(bounds, cp_size=2, cp_rank=0, device=torch.device("cpu"))
+
+
+@pytest.mark.property
+@given(patch=st.integers(0, 999))
+@example(patch=0)  # Transformers 5.19.0 was rejected by the legacy version gate.
+@example(patch=1)
+@example(patch=17)
+def test_supported_vision_apis_ignore_patch_version(patch):
+    pytest.importorskip("torch")
+    numerics = load_file(DOCKER / "patch/slime_qwen3_5_vision_numerics.py")
+    for major, minor in product(range(4, 7), range(11, 21)):
+        version = f"{major}.{minor}.{patch}"
+        assert numerics.transformers_api_supported(version) is (major == 5 and minor in {12, 13, 19}), version
 
 
 # Fixes: 41898a9fa, 3d77a9ad8
