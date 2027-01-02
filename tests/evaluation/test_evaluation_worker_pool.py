@@ -333,14 +333,12 @@ def test_pool_waits_for_batch_scope_cleanup_after_cancellation(tmp_path: Path, p
             raise KeyboardInterrupt
 
     class CancellingExecutor(UniProcExecutor):
-        submitted = False
-
         def rpc(self, *args, **kwargs):
-            if self.submitted:
-                cancel_during_run(self)
-            pending = super().rpc(*args, **kwargs)
-            self.submitted = True
-            return InterruptingFuture() if phase == "collection" else pending
+            super().rpc(*args, **kwargs)
+            if phase == "collection":
+                return InterruptingFuture()
+            cancel_during_run(self)
+            return super().rpc(*args, **kwargs)
 
     executor = CancellingExecutor.from_workers([GraceSubprocessWorker(0.5)], owned=True)
     pool.executor = executor
@@ -348,7 +346,7 @@ def test_pool_waits_for_batch_scope_cleanup_after_cancellation(tmp_path: Path, p
     try:
         if phase == "submission":
             with pytest.raises(RuntimeError, match="executor is shut down"):
-                pool.run_batch([task, task], None)
+                pool.run_batch([task], None)
         else:
             with pytest.raises(KeyboardInterrupt):
                 pool.run_batch([task], None)

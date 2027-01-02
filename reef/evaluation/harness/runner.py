@@ -34,6 +34,7 @@ from reef.execution.executor.config import (
     worker_requirements,
 )
 from reef.execution.executor.failure import ExecutorFailedError
+from reef.execution.executor.idle import run_on_idle_workers
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.execution.executor.uniproc import UniProcExecutor
@@ -401,6 +402,8 @@ class EvaluationWorkerPool:
     def run_batch(self, task_runs: Sequence[TaskRun], models: ModelBindings) -> BatchRuns:
         """Run every run and return the batch: the runs that finished, and the first error of a run that raised.
 
+        Each run goes to the first idle worker (``run_on_idle_workers``).
+
         A batch drains before the next one starts, scorer errors included. An error that is no run's error is
         raised: a closed pool, an executor that does not start, and a submission that fails.
         """
@@ -455,34 +458,12 @@ class EvaluationWorkerPool:
                     if aborted:
                         stop_batch(executor)
                         raise RuntimeError("evolution worker pool is closed")
-                pending = []
                 try:
-                    for index, task_run in enumerate(task_runs):
-                        pending.append(
-                            executor.rpc(
-                                index % self.requirements.workers,
-                                "run",
-                                args=(task_run, models),
-                                non_block=True,
-                            )
-                        )
+                    outcomes = run_on_idle_workers(
+                        executor, self.requirements.workers, "run", [(task_run, models) for task_run in task_runs]
+                    )
                 except BaseException:
-                    # A partial submission cannot be run again safely, so the pool retires.
-                    with self.state_lock:
-                        self.closed = True
-                    stop_batch(executor)
-                    raise
-                finished: dict[int, ScoredRun] = {}
-                first_error: Exception | None = None
-                try:
-                    for position, future in enumerate(pending):
-                        try:
-                            finished[position] = future.result()
-                        except Exception as exc:
-                            if first_error is None:
-                                first_error = exc
-                except BaseException:
-                    # An error that is no ``Exception``, such as an interrupt, retires the pool.
+                    # A batch that stopped partway cannot be run again safely, so the pool retires.
                     with self.state_lock:
                         self.closed = True
                     stop_batch(executor)
@@ -492,7 +473,8 @@ class EvaluationWorkerPool:
                 if closed:
                     stop_batch(executor)
                     raise RuntimeError("evolution worker pool is closed")
-                return BatchRuns(len(pending), finished, first_error)
+                first_error = outcomes.errors[min(outcomes.errors)] if outcomes.errors else None
+                return BatchRuns(len(task_runs), outcomes.results, first_error)
             finally:
                 CURRENT_PROCESS_SCOPE.reset(scope_token)
                 with self.state_lock:
