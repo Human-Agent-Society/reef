@@ -158,7 +158,7 @@ def test_readers_follow_updates_and_deletion_but_never_expose_overrides_their_ru
         before = reader.artifacts.serving_artifacts("math")
         assert before is not None and before[1] == {}
         values = {"temperature": 0.3}
-        control.settings.set_serving_config("math", {"weights": values})
+        control.settings.change_settings("math", {"serving_config": {"weights": values}})
         assert reader.artifacts.serving_artifacts("math") == (before[0], values)
         reader.close()
         reader = service("data", StubInferenceRuntime())
@@ -271,7 +271,7 @@ def test_evaluation_and_an_independent_reader_follow_the_latest_request_before_p
         expected = []
         for replicas in (2, 4, 1):
             config = {"min_replicas": replicas}
-            control.settings.set_serving_config("math", {"weights": config})
+            control.settings.change_settings("math", {"serving_config": {"weights": config}})
             settings = data.settings.scenario_settings("math")
             assert settings["serving_config"] == {"weights": config}
             assert settings["effective_serving_config"] == {"weights": {**config, "temperature": 1.0}}
@@ -342,7 +342,9 @@ def test_refused_settings_leave_the_live_route_untouched_until_repair_and_republ
     )
     try:
         control.lifecycle.create_scenario("math")
-        control.settings.set_serving_config("math", {"weights": {"min_replicas": 2, "temperature": 0.3}})
+        control.settings.change_settings(
+            "math", {"serving_config": {"weights": {"min_replicas": 2, "temperature": 0.3}}}
+        )
         assert worker.run_once()
         published_request = coordination.serving_requests.current_request("math")
         assert published_request is not None
@@ -391,7 +393,9 @@ def test_refused_settings_leave_the_live_route_untouched_until_repair_and_republ
             assemble_evaluations(restarted).admission.checked(scenario, None, eval_settings)
 
         # Updating to a valid config clears the refusal and publishes the new request.
-        restarted.settings.set_serving_config("math", {"weights": {"min_replicas": None, "temperature": None}})
+        restarted.settings.change_settings(
+            "math", {"serving_config": {"weights": {"min_replicas": None, "temperature": None}}}
+        )
         assert scenario.serving_config_refusal is None
         updated_request = restarted_coordination.serving_requests.current_request("math")
         assert updated_request is not None and updated_request.id != published_request.id
@@ -444,10 +448,10 @@ def test_a_switch_checks_the_override_against_the_artifact_that_it_activates(tmp
         runtime.limits = {small: 64, large: 128}
 
         # Only the override changes: the artifact that serves already gets it, and nothing activates.
-        control.settings.set_serving_config("math", {"weights": {"target": 50}})
+        control.settings.change_settings("math", {"serving_config": {"weights": {"target": 50}}})
         assert settled("finished") == [("config", small, 50)]
 
-        control.settings.set_serving_config("math", {"weights": {"target": 96}})
+        control.settings.change_settings("math", {"serving_config": {"weights": {"target": 96}}})
         assert settled("failed") == []
         assert table.read_scenario("math")["active"].artifact_id == small
 

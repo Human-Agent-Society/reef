@@ -384,7 +384,7 @@ def test_an_evaluation_activates_no_artifact_that_a_round_imported(percent, roun
 def compare_evaluations(tmp_path: Path, score: float, round_first: bool) -> None:
     dispatcher = pi_dispatcher(tmp_path)
     # A rule that reads scores needs the evaluation of each new artifact.
-    dispatcher.settings.set_evaluation_and_activation(
+    dispatcher.settings.change_settings(
         "s",
         {
             "artifact_evaluation": ArtifactEvaluationSettings(model="served").to_json(),

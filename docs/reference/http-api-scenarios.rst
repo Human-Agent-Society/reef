@@ -56,8 +56,8 @@ Creates a scenario, or returns the existing one of that name.
        the body of that route. Reef checks it first, so a refused run creates no scenario. Only the service token
        starts one.
 
-An existing scenario ignores ``artifact_id``, ``component``, ``serves`` and ``activation``, and applies ``owner`` and
-``recipe_run``. A ``model`` must be its own model.
+An existing scenario ignores ``component``, ``serves`` and ``activation``, and applies ``owner`` and ``recipe_run``. An
+``artifact_id`` or a ``model`` must be the one that the scenario was created from.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with:
 
@@ -75,8 +75,19 @@ An existing scenario ignores ``artifact_id``, ``component``, ``serves`` and ``ac
    ``artifact_id`` : string
        The active artifact. Only when there is one component.
 
+   ``start`` : object
+       What the scenario was created from. It never changes. ``{"kind": "item", "item", "uri", "version"}`` is an
+       artifact item, with the source that its files came from. ``{"kind": "default", "inputs"}`` is the requested
+       ``model`` or the deployment's start: ``inputs`` names the model, when there is one.
+
    ``recipe_run`` : object
        The started run. Only when the request holds ``recipe_run``.
+
+When the answer of a creation is lost, send the same request again without ``recipe_run``, which would start another
+run. A 200 or 201 confirms that the scenario exists with the ``start`` in the answer. The `list of recipe runs
+<http-api-recipe-runs.rst#list-the-recipe-runs>`__ shows the runs that started; the first request can still start its run
+while Reef works on it.
+``serves`` and ``activation`` can change after the creation: read them in the `settings <#read-settings>`__.
 
 The first artifacts are also the training starts. The `artifact list
 <http-api-artifacts.rst#get-reef-scenarios-scenario-artifacts>`__ shows them with ``operation`` ``creation``.
@@ -94,6 +105,7 @@ The first artifacts are also the training starts. The `artifact list
    .. code:: json
 
       {"scenario": "hello-reef", "owner": "hello-reef", "components": {"weights": "artifact:a1"},
+       "start": {"kind": "default", "inputs": {"model": "Qwen/Qwen2.5-1.5B-Instruct"}},
        "artifact_id": "artifact:a1"}
 
 **Errors:** A refused request creates no scenario. When the new scenario is registered but its first load fails, the
@@ -114,8 +126,8 @@ A refused ``recipe_run`` changes nothing of an existing scenario either.
    404
        An unknown item.
    409
-       ``reef.max-scenarios`` reached, a deleted scenario's name, a ``model`` other than the existing scenario's, or a
-       ``recipe_run`` on a scenario that runs a recipe.
+       ``reef.max-scenarios`` reached, a deleted scenario's name, an ``artifact_id`` or a ``model`` other than the
+       existing scenario's, or a ``recipe_run`` on a scenario that runs a recipe.
    501
        ``recipe_run``, when the deployment sets no ``reef.recipe-api-url`` or no ``reef.recipe-sources``.
    503
@@ -217,7 +229,7 @@ Reads the settings of a scenario: the values that an update stored, and the valu
 
 **Request:** no body.
 
-**Response:** 200 with ``Cache-Control: no-store`` and:
+**Response:** 200 with ``Cache-Control: no-store``, an ``ETag`` for a conditional `update <#update-settings>`__, and:
 
 .. container:: config
 
@@ -226,6 +238,9 @@ Reads the settings of a scenario: the values that an update stored, and the valu
 
    ``model`` : string or null
        The model that the scenario named when it was created; null for the deployment's.
+
+   ``start`` : object
+       What the scenario was created from, as in `Create a scenario`_.
 
    ``artifact_evaluation`` : object or null
        The stored settings of the automatic evaluations; null when there are none.
@@ -243,12 +258,20 @@ Reads the settings of a scenario: the values that an update stored, and the valu
    ``effective_serving_config`` : object
        The serving fields that apply, with the deployment's values filled in.
 
+   ``serves`` : boolean
+       Whether the scenario serves. ``false`` after a creation with ``serves`` false, or an update with an empty
+       ``served``.
+
    ``served`` : object
        The served artifacts of each component, each with its weight.
 
    ``job_parameters`` : object
        The training backend's default parameters of a job, by sample kind. The ``parameters`` of a training merge into
        them.
+
+The ``ETag`` is a strong, quoted digest of the values that an update can change: ``artifact_evaluation``,
+``activation``, ``serving_config``, ``serves`` and ``served``. The same values have the same ``ETag``. It changes also
+when training activates a new artifact.
 
 **Example:**
 
@@ -263,7 +286,8 @@ Reads the settings of a scenario: the values that an update stored, and the valu
       {"scenario": "hello-reef", "artifact_evaluation": null, "activation": null,
        "effective_activation": {"module": "always", "config": {}},
        "serving_config": {}, "effective_serving_config": {"weights": {}},
-       "served": {"weights": {"artifact:a1": 100}}, "model": null,
+       "serves": true, "served": {"weights": {"artifact:a1": 100}}, "model": null,
+       "start": {"kind": "default", "inputs": {}},
        "job_parameters": {"trajectory": {}, "task": {}}}
 
 **Errors:**
@@ -343,7 +367,9 @@ Update settings
 Changes one or more settings of a scenario: which new artifacts become active, how Reef evaluates
 them, and what the scenario serves.
 
-**Request:** a JSON object with one or more of these keys. A left-out key changes nothing.
+**Request:** optional header ``If-Match`` with the ``ETag`` of the `settings <#read-settings>`__ that you read: Reef
+then changes nothing when they are different now. A service without this check sends no ``ETag`` and ignores the header,
+so look for the ``ETag`` first. The body is a JSON object with one or more of these keys. A left-out key changes nothing.
 
 .. container:: config
 
@@ -362,6 +388,11 @@ them, and what the scenario serves.
        hold every member at both checks. Without either condition, tasks may arrive later. Deployments with ``evaluation.require-pinned-inputs`` require
        a digest for every policy. Save existing policies again with verified inputs before enabling this setting.
 
+       Each automatic evaluation keeps the ``labels`` of the policy that started it, also after you change the policy.
+       To tell two publications of a policy apart, give each its own label, such as
+       ``{"policy-revision": "2026-11-29.1"}``. Set ``labels`` only once every Reef service of the deployment runs a
+       version that takes them: an older one refuses the stored policy and starts no automatic evaluation with it.
+
    ``activation`` : object or null
        Which new artifacts become active. See `Activation rules <#activation-rules>`__. null restores the default,
        ``always``.
@@ -378,8 +409,10 @@ them, and what the scenario serves.
    ``component`` : string
        The component of ``served``. Needed when the scenario has several, not allowed with ``{}``.
 
-Reef applies ``artifact_evaluation`` and ``activation`` first, both or neither, then ``serving_config`` and ``served``.
-When a key fails, the keys before it stay changed.
+Reef checks every key before it changes anything, so a refused update changes nothing. Then it stores
+``artifact_evaluation``, ``activation`` and ``serving_config`` in one write, and applies ``served`` after it. When Reef
+stops between the two, or a training result arrives there (409 ``commit_pending``), the settings stay changed. Send the
+same keys again to complete the update. With ``If-Match``, read the new ``ETag`` first.
 
 **Response:** 200 with ``scenario`` and each changed setting under its own key:
 
@@ -418,13 +451,16 @@ When a key fails, the keys before it stay changed.
    400
        An empty body, an unknown key or an invalid value; the rule ``evaluated`` without ``artifact_evaluation``; an
        ``artifact_evaluation`` that the runtime cannot run; a field that the runtime refuses; ``served`` that the
-       runtime cannot hold at once, or whose bytes are missing; or a service without control.
+       runtime cannot hold at once, or whose bytes are missing; an ``If-Match`` that is not one strong quoted
+       ``ETag``; or a service without control.
    404
        An unknown scenario, or an unknown artifact in ``served``.
    409
        ``served`` while a training commit waits. Try again after the commit.
        ``evaluation_inputs_required`` means that the policy needs a digest. For ``evaluation_inputs_changed``,
        review the inputs and save the policy with the new digest.
+   412
+       The settings changed since you read the ``ETag`` of ``If-Match`` (``precondition_failed``). Read them again.
 
 Activation rules
 ~~~~~~~~~~~~~~~~

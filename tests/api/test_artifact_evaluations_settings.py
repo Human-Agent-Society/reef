@@ -10,10 +10,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -310,6 +311,113 @@ def test_unacknowledged_automatic_work_survives_the_retention_window(terminal, r
         assert pending is None
 
 
+def published_again(dispatcher: Dispatcher, artifact_id: str) -> NewArtifact:
+    """Commit ``artifact_id`` of scenario ``s`` as the checkpoint of one more training step."""
+    with dispatcher.lifecycle.access.locked("s") as current:
+        snapshot = next(
+            row["snapshot"] for row in current.artifact_catalog.artifact_rows() if row["artifact_id"] == artifact_id
+        )
+        commit = CommitRecord(
+            scenario="s",
+            commit_number=current.commit_number + 1,
+            snapshot=snapshot,
+            selection=ArtifactSelection({"weights": artifact_id}),
+            checkpoint=True,
+            algorithm_state={},
+            high_water_sequence=0,
+            high_water_offset=0,
+        )
+        current.store.append_commit(expected_commit_number=current.commit_number, commit=commit)
+        current.commits.advance_to(commit)
+    [new] = NewArtifact.published(commit)
+    return new
+
+
+#: The automatic evaluation settings that a step of the same name stores.
+LABEL_POLICIES: dict[str, dict[str, Any] | None] = {
+    "policy a": {"harness": {"name": "terminus-2"}, "labels": {"policy-revision": "a"}},
+    "policy b": {"harness": {"name": "terminus-2"}, "labels": {"policy-revision": "b"}},
+    "no labels": {"harness": {"name": "terminus-2"}},
+    "no policy": None,
+}
+
+
+@pytest.mark.integration
+@settings(deadline=None, max_examples=25)
+@example(steps=["policy a", "publish", "policy b", "interrupt", "no policy", "restart", "deliver", "rerun", "repeat"])
+@example(steps=["policy a", "publish", "interrupt", "rerun", "interrupt"])
+@example(steps=["policy a", "publish", "policy b", "publish", "no labels", "publish", "no policy", "publish"])
+@given(
+    steps=st.lists(
+        st.sampled_from([*LABEL_POLICIES, "publish", "interrupt", "deliver", "repeat", "restart", "rerun"]),
+        max_size=14,
+    )
+)
+def test_an_automatic_evaluation_keeps_the_labels_of_the_policy_that_its_publication_saw(steps):
+    with (
+        TemporaryDirectory() as folder,
+        dispatcher_for(Path(folder), live=served_weights_live(ArtifactRuntime())) as dispatcher,
+    ):
+        service = assemble_evaluations(dispatcher)
+
+        async def setup() -> str:
+            app = create_app(dispatcher, tokens=TOKEN, evaluations=service, close_dispatcher=False)
+            async with TestClient(TestServer(app)) as client:
+                return await created(client, Path(folder), "add")
+
+        artifact_id = asyncio.run(setup())
+        with dispatcher.lifecycle.access.locked("s") as current:
+            store = current.store.evaluations
+            journal = current.store.states.open(PENDING_EVALUATIONS)
+        policy: dict[str, Any] | None = None
+        pending: list[tuple[NewArtifact, str, dict[str, str]]] = []
+        delivered: list[tuple[NewArtifact, str, dict[str, str]]] = []
+        # The labels of each evaluation, by the commit that published its artifact.
+        expected: dict[int | None, dict[str, str]] = {}
+        # Each publication that is still pending at the end is delivered.
+        for step in [*steps, *["deliver"] * steps.count("publish")]:
+            if step in LABEL_POLICIES:
+                policy = LABEL_POLICIES[step]
+                service.configure("s", {"artifact_evaluation": policy})
+            elif step == "publish":
+                new = published_again(dispatcher, artifact_id)
+                document = journal.state_document(new.key)
+                assert (document is None) == (policy is None)
+                if document is not None and policy is not None:
+                    pending.append((new, document, policy.get("labels", {})))
+            elif step == "interrupt" and pending:
+                # Control stores the evaluation and stops before it queues the first work. Work that a resume queued
+                # needs no second append, so its publication is acknowledged.
+                new, document, labels = pending[0]
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(service.queue, "append", Mock(side_effect=OSError("queue interrupted")))
+                    try:
+                        service.automatic.deliver(new)
+                    except OSError:
+                        assert journal.state_document(new.key) == document
+                    else:
+                        assert journal.state_document(new.key) is None
+                expected[new.commit_number] = labels
+            elif step == "deliver" and pending:
+                new, _, labels = pending[0]
+                service.automatic.deliver(new)
+                expected[new.commit_number] = labels
+                delivered.append(pending.pop(0))
+            elif step == "repeat" and delivered:
+                # Control stopped after the start and before it acknowledged the publication.
+                new, document, _ = delivered[-1]
+                journal.write_state_document(key=new.key, document=document)
+                service.automatic.deliver(new)
+            elif step == "restart":
+                service = assemble_evaluations(dispatcher)
+            elif step == "rerun" and store.active():
+                evaluation_id = store.active()[0].evaluation_id
+                service.cancel("s", evaluation_id)
+                service.run_again("s", evaluation_id, "resume")
+            oldest_first = sorted(store.newest(), key=lambda row: row.created_at)
+            assert [dict(row.labels) for row in oldest_first] == list(expected.values())
+
+
 def exercise_interrupted_start(
     dispatcher, tmp_path, monkeypatch, *, resume, terminal=False, expired=False, restart=False
 ):
@@ -322,35 +430,13 @@ def exercise_interrupted_start(
                 "s", {"artifact_evaluation": {"harness": {"name": "terminus-2"}, "supersede_older": True}}
             )
             with dispatcher.lifecycle.access.locked("s") as scenario:
-                snapshot = next(
-                    row["snapshot"]
-                    for row in scenario.artifact_catalog.artifact_rows()
-                    if row["artifact_id"] == artifact_id
-                )
                 store = scenario.store.evaluations
                 journal = scenario.store.states.open(PENDING_EVALUATIONS)
 
-            def publish() -> NewArtifact:
-                with dispatcher.lifecycle.access.locked("s") as current:
-                    commit = CommitRecord(
-                        scenario="s",
-                        commit_number=current.commit_number + 1,
-                        snapshot=snapshot,
-                        selection=ArtifactSelection({"weights": artifact_id}),
-                        checkpoint=True,
-                        algorithm_state={},
-                        high_water_sequence=0,
-                        high_water_offset=0,
-                    )
-                    current.store.append_commit(expected_commit_number=current.commit_number, commit=commit)
-                    current.commits.advance_to(commit)
-                    [new] = NewArtifact.published(commit)
-                    return new
-
-            evaluations.automatic.deliver(publish())
+            evaluations.automatic.deliver(published_again(dispatcher, artifact_id))
             [older] = store.active()
             store.begin(older.evaluation_id)
-            second = publish()
+            second = published_again(dispatcher, artifact_id)
             document = journal.state_document(second.key)
             assert document is not None
 
@@ -402,7 +488,7 @@ def exercise_interrupted_start(
                 journal.write_state_document(key=second.key, document=document)
             restarted = assemble_evaluations(dispatcher)
             restarted.automatic.deliver(second)
-            restarted.automatic.deliver(publish())
+            restarted.automatic.deliver(published_again(dispatcher, artifact_id))
             previous = store.read(replayed.evaluation_id)
             assert previous.state == ("running" if resume else "failed")
             assert len(store.newest()) == 3
@@ -596,8 +682,10 @@ def test_a_scenario_activation_overrides_the_default_rule_and_applies_again_afte
                 "effective_activation": {"module": "always", "config": {}},
                 "serving_config": {},
                 "effective_serving_config": {"weights": {}},
+                "serves": True,
                 "served": {"weights": {active: 100}},
                 "model": None,
+                "start": {"kind": "default", "inputs": {}},
                 "job_parameters": {"trajectory": {}, "task": {}},
             }
             rule = {"module": "never", "config": {}}
@@ -770,7 +858,7 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
         server, _ = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add")
-            dispatcher.settings.set_serving_config("s", {"weights": {"replicas": 2}})
+            dispatcher.settings.change_settings("s", {"serving_config": {"weights": {"replicas": 2}}})
             dispatcher.serving.set_served("s", {})
             routes = dispatcher.coordination.served_models
             assert routes.read_serving_config("s") == {}
@@ -787,7 +875,7 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
             response = await client.post(path, headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             accepted = await response.json()
-            dispatcher.settings.set_serving_config("s", {"weights": {"replicas": 3}})
+            dispatcher.settings.change_settings("s", {"serving_config": {"weights": {"replicas": 3}}})
             answer = await finished(client, accepted["evaluation_id"])
             assert answer["state"] == "finished", answer
             expected = override or {"replicas": 2}

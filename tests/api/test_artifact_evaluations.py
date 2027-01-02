@@ -11,9 +11,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from yarl import URL
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations, create_app
@@ -45,7 +47,12 @@ from reef.storage.data.local_tasks import files_digest
 from reef.storage.data.task_collections import TaskCollectionStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.automatic import NewArtifact
-from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, KeyedEvaluationStore
+from reef.storage.scenario.evaluations import (
+    AcceptedStart,
+    EvaluationStateConflictError,
+    EvaluationStore,
+    KeyedEvaluationStore,
+)
 from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 from tests.support.artifact_evaluations import (
@@ -116,6 +123,7 @@ def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_requ
             capability = await client.get("/reef/scenarios/s/evaluation-capabilities", headers=AUTH)
             assert capability.status == 200 and await capability.json() == {
                 "evaluation_start_id": True,
+                "evaluation_start_lookup": True,
                 "expected_inputs_digest": True,
                 "automatic_inputs_digest": True,
             }
@@ -153,6 +161,64 @@ def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_requ
             )
             assert separate.status == 202
             assert (await separate.json())["evaluation_id"] != evaluation_id
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_a_lost_start_response_is_found_by_its_start_id_without_new_work(dispatcher_stack, tmp_path: Path) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+
+            def starts(scenario: str, start_id: str) -> URL:
+                escaped = quote(start_id, safe="")
+                return URL(f"/reef/scenarios/{scenario}/evaluation-starts/{escaped}", encoded=True)
+
+            async def started(scenario: str, body: dict[str, object]) -> str:
+                response = await client.post(f"/reef/scenarios/{scenario}/evaluations", headers=AUTH, json=body)
+                assert response.status == 202, await response.text()
+                return (await response.json())["evaluation_id"]
+
+            body = {"artifact_id": await created(client, tmp_path, "add"), "harness": {"name": "terminus-2"}}
+            # Keys that a path can lose: separators, escapes, a query, a fragment and line breaks.
+            keys = ("nightly/1", "/a//b/", "a%2Fb", "a?b#c", "a+b c", "a\r\nb\n", "\u00e9\u2028", "x" * 256)
+            accepted = {key: await started("s", {**body, "start_id": key}) for key in keys}
+            other_artifact = await created(client, tmp_path / "other", "sort", scenario_name="other")
+            other = await started("other", {**body, "artifact_id": other_artifact, "start_id": "nightly/1"})
+            newest = await client.get("/reef/scenarios/s/evaluations?limit=1&summary=true", headers=AUTH)
+            [listed] = (await newest.json())["evaluations"]
+            assert listed["start_id"] != "nightly/1"
+
+            work = dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE)
+            for key in (*keys, *keys):
+                found = await client.get(starts("s", key), headers=AUTH)
+                assert found.status == 200, (key, await found.text())
+                assert found.headers["Cache-Control"] == "no-store"
+                assert await found.json() == {"start_id": key, "evaluation_id": accepted[key], "pending": False}
+            elsewhere = await client.get(starts("other", "nightly/1"), headers=AUTH)
+            assert (await elsewhere.json())["evaluation_id"] == other
+            assert (await client.get(starts("s", "nightly/1"))).status == 401
+            for scenario, key, status in (
+                ("s", "unknown", 404),
+                ("other", "a?b#c", 404),
+                ("missing", "nightly/1", 404),
+                ("s", "x" * 257, 400),
+                ("s", "a\0", 400),
+                ("s", " ", 400),
+            ):
+                assert (await client.get(starts(scenario, key), headers=AUTH)).status == status, (scenario, key)
+            assert dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE) == work
+
+            conflict = await client.post(
+                "/reef/scenarios/s/evaluations",
+                headers=AUTH,
+                json={**body, "start_id": "nightly/1", "rollouts_per_task": 2},
+            )
+            assert conflict.status == 409
+            assert (await client.delete("/reef/scenarios/other", headers=AUTH)).status < 300
+            assert (await client.get(starts("other", "nightly/1"), headers=AUTH)).status == 404
 
     asyncio.run(run())
 
@@ -216,7 +282,14 @@ def test_an_evaluation_answers_the_labels_of_its_start(
                 unkeyed = await answered(202, "POST", route, {**base, **serving, "labels": labels})
                 assert (await answered(200, "GET", f"{route}/{unkeyed['evaluation_id']}"))["labels"] == labels
             automatic = {"harness": {"name": "terminus-2"}, "labels": labels}
-            await answered(400, "POST", "/reef/scenarios/s/update", {"artifact_evaluation": automatic})
+            update = "/reef/scenarios/s/update"
+            for invalid in (None, {"Title": "Nightly math"}, {"title": 1}):
+                await answered(400, "POST", update, {"artifact_evaluation": {**automatic, "labels": invalid}})
+            stored = await answered(200, "POST", update, {"artifact_evaluation": automatic})
+            assert stored["artifact_evaluation"]["labels"] == labels
+            # A Reef that knows no labels of settings can still read settings without them.
+            plain = await answered(200, "POST", update, {"artifact_evaluation": {**automatic, "labels": {}}})
+            assert "labels" not in plain["artifact_evaluation"]
 
     asyncio.run(run())
 
@@ -254,12 +327,15 @@ def test_a_store_without_keyed_starts_keeps_unkeyed_evaluations(
             capability = await client.get("/reef/scenarios/s/evaluation-capabilities", headers=AUTH)
             assert capability.status == 200 and await capability.json() == {
                 "evaluation_start_id": False,
+                "evaluation_start_lookup": False,
                 "expected_inputs_digest": True,
                 "automatic_inputs_digest": True,
             }
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             unsupported = await client.post(route, headers=AUTH, json={**body, "start_id": "request-1"})
             assert unsupported.status == 501
+            lookup = await client.get("/reef/scenarios/s/evaluation-starts/request-1", headers=AUTH)
+            assert lookup.status == 501
             assert dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
             unkeyed = await client.post(route, headers=AUTH, json=body)
             assert unkeyed.status == 202
@@ -310,6 +386,13 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
                 with pytest.raises(RuntimeError, match="control stopped"):
                     evaluations.start("s", restored_body)
             [stored] = evaluation_reads.newest("s")
+            queued = dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
+            for _ in range(2):
+                # The lookup reports the unfinished start and leaves its recovery to control.
+                assert evaluation_reads.find_start("s", "request-1") == AcceptedStart(
+                    "request-1", stored.evaluation_id, pending=True
+                )
+            assert dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s") == queued
             if interruption == "after_append":
                 replay = evaluations.start("s", restored_body)
                 assert replay.evaluation_id == stored.evaluation_id
@@ -365,6 +448,9 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
             assert replay.status == 202
             assert (await replay.json())["evaluation_id"] == evaluation_id
             [rollout] = restarted.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
+            assert restored_evaluations.reads.find_start("s", "request-1") == AcceptedStart(
+                "request-1", evaluation_id, pending=False
+            )
             path = LocalCandidateEndpoints(restarted.lifecycle.candidates).task_version(rollout_of(rollout))[0]
             assert files_digest(path) == accepted_digest
 
@@ -1062,6 +1148,29 @@ def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(
             [rollout] = queue.items(EVALUATIONS_QUEUE, scenario="s", kind=EVALUATION_ROLLOUT_KIND)
             assert rollout.payload["task_name"] == "add"
             assert queue.read(EVALUATIONS_QUEUE, template_item_id(evaluation_id, 1)).state == "queued"
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_an_evaluation_runs_while_an_outside_service_builds_its_template(dispatcher_stack, tmp_path: Path) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    queue = dispatcher.coordination.work_queue
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "sandbox": "e2b"}
+            response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+            route = f"/reef/scenarios/s/evaluations/{(await response.json())['evaluation_id']}"
+            # Hold the scenario, so that control first sees the item after the whole check.
+            with dispatcher.lifecycle.access.locked("s"):
+                template = queue.take(EVALUATIONS_QUEUE, "w", [TASK_TEMPLATE_KIND])
+                later = queue.current_time() + 600
+                queue.give_back(EVALUATIONS_QUEUE, template.id, "w", available_at=later, deferred=True, claim=template)
+            async with asyncio.timeout(10):
+                while (await (await client.get(route, headers=AUTH)).json())["state"] != "running":
+                    await asyncio.sleep(0.02)
 
     asyncio.run(run())
 

@@ -53,7 +53,6 @@ from reef.core.evaluation.requests import (
     request_settings,
 )
 from reef.core.http.records import RECIPE_CALL_PREFIX
-from reef.core.labels import check_labels
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, item_position, rollout_of
 from reef.execution.sandbox.task_environment import package_capabilities
 from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
@@ -136,8 +135,10 @@ class ArtifactEvaluations:
 
     def capabilities(self, scenario: str, *, harbor_packages: bool) -> dict[str, object]:
         """The store's start support and, on request, the default sandbox's package policy."""
+        keyed = self.supports_keyed_start(scenario)
         result: dict[str, object] = {
-            "evaluation_start_id": self.supports_keyed_start(scenario),
+            "evaluation_start_id": keyed,
+            "evaluation_start_lookup": keyed,
             "expected_inputs_digest": True,
             "automatic_inputs_digest": True,
         }
@@ -172,10 +173,6 @@ class ArtifactEvaluations:
                 raise ValueError("serving_config must be an object on a manual evaluation")
             body = dict(body)
             body.pop("serving_config")
-        labels = None
-        if isinstance(body, Mapping) and "labels" in body:
-            labels = check_labels(body["labels"])
-            body = {key: value for key, value in body.items() if key != "labels"}
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
             return self.admission.accept(
@@ -185,7 +182,6 @@ class ArtifactEvaluations:
                 state="running",
                 recipe_call=recipe_call,
                 override=override,
-                labels=labels,
             )
 
         start_id = check_evaluation_start_id(body["start_id"])
@@ -193,8 +189,6 @@ class ArtifactEvaluations:
         identity: dict[str, object] = dict(payload)
         if override is not None:
             identity["serving_config"] = override
-        if labels is not None:
-            identity["labels"] = labels
         canonical = json.dumps(identity, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
         fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
         with self.access.locked(scenario) as current:
@@ -231,7 +225,6 @@ class ArtifactEvaluations:
                 recipe_call=recipe_call,
                 start=(start_id, fingerprint),
                 override=override,
-                labels=labels,
             )
         self.results.settle(scenario, stored.evaluation_id)
         return stored
@@ -418,27 +411,20 @@ class ArtifactEvaluations:
         return reopened
 
     def configure(self, scenario: str, changes: Mapping[str, object]) -> dict[str, object]:
-        """Store how Reef evaluates and activates each new artifact of ``scenario``, and return each changed
-        setting as stored.
+        """Check the settings ``changes`` of ``scenario`` and store them in one write
+        (``DispatcherSettings.change_settings``), and return each changed setting as stored.
 
-        ``changes`` holds ``artifact_evaluation``, ``activation``, or both:
-
-        - ``artifact_evaluation`` is the settings that Reef evaluates each new artifact with, or None to evaluate
-          none. Reef checks them against the scenario's active artifact, as it checks a client's request. The eval
-          tasks can still be missing.
-        - ``activation`` is the scenario's own built-in activation rule, or None for the default rule, ``always``.
-
-        A setting that ``changes`` leaves out keeps its stored value. Reef checks the two settings together, and
-        stores both or neither (``DispatcherSettings.set_evaluation_and_activation``). Raise ``ValueError`` or
-        ``ReefError`` for settings that the scenario cannot run.
+        ``changes`` holds one or more of ``artifact_evaluation``, ``activation`` and ``serving_config``.
+        ``artifact_evaluation`` is the settings that Reef evaluates each new artifact with, or None to evaluate none.
+        Reef checks them against the scenario's active artifact, as it checks a client's request. The eval tasks can
+        still be missing. Raise ``ValueError`` or ``ReefError`` for settings that the scenario cannot run; then
+        nothing is stored.
         """
         with self.access.locked(scenario) as current:
             checked = dict(changes)
             if "artifact_evaluation" in changes:
                 checked["artifact_evaluation"] = self.checked_automatic(current, changes["artifact_evaluation"])
-            artifact_evaluation, activation = self.settings.set_evaluation_and_activation(scenario, checked)
-        changed = {"artifact_evaluation": artifact_evaluation, "activation": activation}
-        return {key: changed[key] for key in changed if key in changes}
+            return self.settings.change_settings(scenario, checked)
 
     def checked_automatic(self, current: Scenario, value: object) -> Mapping[str, object] | None:
         """``value``, the ``artifact_evaluation`` of a request, as ``ScenarioSettings`` stores it; None evaluates none.
