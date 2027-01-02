@@ -10,10 +10,13 @@ the marker.
 from __future__ import annotations
 
 import json
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 import reef.evaluation.harness.runner as harness_runner
 from reef.core.tasks.harbor import HarborTask, write_harbor_task
@@ -464,6 +467,38 @@ def test_the_method_summary_and_notes_are_recorded_bounded(tmp_path: Path) -> No
     for bad in ({1: "x"}, {"score": float("nan")}, {"path": Path("notes")}):
         with pytest.raises(ValueError, match="notes must be a JSON object"):
             JobOutput(notes=bad)
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=20)
+@given(text=st.text(st.characters(exclude_categories=()), max_size=8).map(lambda text: f"say {text}!"))
+@example(text="say \ud83d!")
+def test_text_that_utf8_cannot_hold_does_not_lose_the_job(text: str) -> None:
+    """A model and a client can write half of a surrogate pair as a JSON escape."""
+    requires = [{"name": "speaker", "kind": "service", "check": text}]
+
+    def method(workspace: Workspace, services) -> None:
+        workspace.write_tree(HarnessTree(dict(changed_rules("marker\n"))))
+        workspace.write_output(text, {"tried": text})
+        (workspace.output / "requires.json").write_text(json.dumps(requires))
+
+    with tempfile.TemporaryDirectory() as root:
+        backend, _ = harness_backend(Path(root), method)
+        try:
+            payload = {"messages": [{"role": "user", "content": text}]}
+            samples = (recorded_trajectory("r", payload, 0.0, text),)
+            request = TrainingRequest(text="speak", session="s", artifact_id="a", id="ask")
+            result = backend_step(backend, JobData("demo:1", samples, request=request), HarnessState().to_json())
+            (trace,) = (Path(result.metrics["step_record"]) / "material" / "traces").iterdir()
+            assert json.loads((trace / "trace.json").read_text(encoding="utf-8"))["task"] == text
+        finally:
+            backend.close()
+    encodes = text.encode("utf-8", "replace").decode("utf-8") == text
+    assert result.artifact is not None
+    json.dumps(result.metrics, ensure_ascii=False, default=str).encode("utf-8")
+    assert not encodes or result.metrics["method_notes"]["tried"] == text
+    kept = result.metrics["training_request"]["requires"]
+    assert [item["check"] for item in kept] == ([text] if encodes else [])
 
 
 def test_the_requires_a_method_adds_join_the_persons_in_the_commit(tmp_path: Path) -> None:

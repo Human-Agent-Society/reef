@@ -86,6 +86,8 @@ class CoordinationDatabase(CoordinationResource):
     """
 
     open_queues: frozenset[str] | None = None
+    #: The file that the holder of the control lease keeps locked, when every control instance runs on one machine.
+    holder_lock_path: Path | None = None
 
     def __init__(self, tables: CoordinationTables) -> None:
         self.tables = tables
@@ -401,6 +403,7 @@ class SQLiteCoordinationDatabase(CoordinationDatabase):
         else:
             directory.mkdir(parents=True, exist_ok=True)
             database = str(directory / "coordination.sqlite3")
+            self.holder_lock_path = directory / "control-holder.lock"
         self.engine = create_engine(
             URL.create("sqlite+pysqlite", database=database),
             connect_args={"timeout": 30, "check_same_thread": False},

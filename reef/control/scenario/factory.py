@@ -16,6 +16,7 @@ from pathlib import Path
 from reef.artifact.backend import ArtifactBackend, RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
+from reef.artifact.temporary_contents import TEMPORARY_CONTENTS, TemporaryContents
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.factory_recovery import (
     RecoveredTrainerState,
@@ -372,6 +373,14 @@ class ScenarioFactory:
                 checkpoint=checkpoint,
                 repairs_head=self.control_writer is not None,
             )
+            if self.control_writer is not None and self.control_writer.writer_id is not None:
+                repository.temporary_contents = TemporaryContents(
+                    backend.contents, store.states.open(TEMPORARY_CONTENTS), self.control_writer.writer_id
+                )
+                abandoned = repository.temporary_contents.noted_by_others()
+                # The lease after the read: an instance that took over meanwhile can need what it noted.
+                if abandoned and self.control_writer.holds_lease():
+                    repository.temporary_contents.discard_abandoned(abandoned)
             root_artifacts = repository.selection(start_artifact, components.names or (RECORDS_COMPONENT,))
             trainers = self.recovered_trainers(
                 name,

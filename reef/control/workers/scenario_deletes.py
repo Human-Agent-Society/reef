@@ -156,20 +156,25 @@ class DeletedScenarioCleanup:
         self.answer_seconds = answer_seconds
         #: Held for one whole ``clean_up``, so two calls at once run one after the other.
         self.lock = threading.Lock()
-        #: Set by ``stop``: the wait of the running ``clean_up`` for the training services ends at once.
+        #: Set from ``stop`` until ``allow_waits``: no ``clean_up`` waits for the training services.
         self.stopping = threading.Event()
 
     def stop(self) -> None:
-        """End the wait of the running ``clean_up`` for the training services; its item waits for the next call.
-        The sweep calls it when its process stops. The next ``clean_up`` waits again."""
+        """End the wait of the running ``clean_up`` for the training services, and let no later one wait, until
+        ``allow_waits``; an item whose services have not answered waits for a later call. The sweep calls it when its
+        process stops."""
         self.stopping.set()
+
+    def allow_waits(self) -> None:
+        """Let each ``clean_up`` wait for the training services again. The sweep calls it before its thread starts:
+        a ``clean_up`` that did it itself could undo the ``stop`` that came just before."""
+        self.stopping.clear()
 
     def clean_up(self) -> int:
         """Queue each failed cleanup item again, then clean up the scenario of each queued item; return how many
         scenarios were cleaned up in full. A scenario whose step failed keeps its item, failed, for the next call."""
         cleaned = 0
         with self.lock:
-            self.stopping.clear()
             for ended in self.queue.items(DELETES_QUEUE, states=("failed",)):
                 self.queue.retry(DELETES_QUEUE, ended.id)
             while (item := self.queue.take(DELETES_QUEUE, self.worker_id, (DELETE_KIND,))) is not None:

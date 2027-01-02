@@ -19,10 +19,9 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from reef.artifact import git_lfs_local
 from reef.artifact.artifact import ArtifactPublicationError
 from reef.artifact.git_client import GitClient
-from reef.artifact.git_lfs_local import checkout_lock, exclusive_file_lock, fsync_tree
+from reef.artifact.git_lfs_local import checkout_lock, exclusive_file_lock
 from reef.artifact.git_lfs_objects import LFS_ATTRIBUTES
 from reef.storage import durable_files
 
@@ -165,7 +164,7 @@ def configure_local_repository_fsync(repository: Path, git: GitClient) -> None:
                 git.run((*git_dir, "config", "--local", key, value))
                 changed = True
         if changed:
-            git_lfs_local.fsync_file(resolved / "config")
+            durable_files.fsync_file(resolved / "config")
             durable_files.fsync_dir(resolved)
 
 
@@ -175,7 +174,7 @@ def initialize_local_repository(repository: Path, git: GitClient) -> None:
     try:
         git.run(("git", "init", "--bare", str(temporary)), source_error=True)
         configure_local_repository_fsync(temporary, git)
-        fsync_tree(temporary)
+        durable_files.fsync_tree(temporary)
         try:
             temporary.rename(repository)
         except OSError:

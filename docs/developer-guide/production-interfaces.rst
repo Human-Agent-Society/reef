@@ -1561,6 +1561,9 @@ One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 b
   ``RemoteExecutor`` plugs into the harness runs only.
 - The settings ``egress_hosts`` and ``limits`` of the local sandbox do not apply to a cloud sandbox: E2B and Modal
   refuse them.
+- A cloud sandbox image that holds ``reef-native`` needs the one of the Reef release that runs it: build the image again
+  when you upgrade Reef. Older releases do not read the task from standard input, so each run exits with an error before
+  it starts the task, and Reef still scores it.
 - The tests of CI use stand-ins for Docker, E2B and Modal. Only the opt-in tests start a real sandbox.
 
 Harness adapter

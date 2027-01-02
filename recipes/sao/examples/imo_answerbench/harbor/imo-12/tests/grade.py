@@ -12,6 +12,23 @@ from pathlib import Path
 
 GOLD_ANSWER = r"$\frac{1}{2}$"
 MAX_POWER_BITS = 100_000
+#: A number as a reply writes it: a sign, groups of thousands, decimals or a fraction. A full stop can end its sentence.
+INTEGER = r"(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)"
+NUMBER = re.compile(rf"(?<![\d.])(?:(?<![\w)}}\]])[-\u2212])?{INTEGER}(?:\.\d+|/{INTEGER})?(?!\d|\.\d)")
+#: A number that starts a line as the number of a list item does.
+LIST_MARKER = re.compile(r"^[ \t]*(\d{1,3})\.[ \t]+(?=\S)", re.MULTILINE)
+#: A LaTeX relation or arrow: a minus sign after it starts a number, while one after a symbol such as \pi subtracts.
+RELATION = re.compile(
+    r"\\(?:approx|cong|equiv|geq?|geqslant|gets|iff|implies|leq?|leqslant|neq?|sim|simeq|to|[lL]eftarrow|[rR]ightarrow)(?![a-zA-Z])"
+)
+
+
+def without_list_numbers(text: str) -> str:
+    """``text`` without the numbers of list items, which are no answers: an item has a neighbor in the list."""
+    numbers = {int(marker[1]) for marker in LIST_MARKER.finditer(text)}
+    return LIST_MARKER.sub(
+        lambda marker: "" if numbers & {int(marker[1]) - 1, int(marker[1]) + 1} else marker.group(), text
+    )
 
 
 def arithmetic_value(node):
@@ -95,8 +112,9 @@ def extract_answer(text):
             candidate = text[start : i - 1].strip()
             if candidate:
                 return candidate
-    tail_ints = re.findall(r"(?<![\d.])(\d+)(?![\d.])", text[-400:])
-    return tail_ints[-1] if tail_ints else None
+    prose = RELATION.sub(r"\g<0> ", without_list_numbers(text))
+    numbers = [found.group() for found in NUMBER.finditer(prose) if found.end() > len(prose) - 400]
+    return numbers[-1].replace(",", "").replace("\u2212", "-") if numbers else None
 
 
 def main():

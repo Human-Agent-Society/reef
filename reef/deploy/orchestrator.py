@@ -527,6 +527,7 @@ def run_service(config_path: str | Path | None = None) -> int:
         raise SystemExit("[reef] ERROR: the Reef server process requires REEF_CONFIG")
     raise_open_file_limit()
     settings = service_config_from_mapping(load_config(selected_config))
+    from reef.deploy.server.process_key import answer_with_process_key
     from reef.deploy.server.startup import build_app
     from reef.execution.sandbox.task_environment import service_trial_sandboxes
     from reef.routing.lifecycle import LifecycleSettings
@@ -539,6 +540,7 @@ def run_service(config_path: str | Path | None = None) -> int:
     listener = inherited_listener(os.environ)
     with service_trial_sandboxes(settings.task_sandbox_provider, Path(settings.artifact_work_dir)):
         app = build_app(settings, lifecycle=lifecycle)
+        answer_with_process_key(app, os.environ)
         from aiohttp import web
 
         if lifecycle is None:
