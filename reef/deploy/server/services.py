@@ -321,8 +321,10 @@ class TrainingApp(ServiceApp):
         if composes_components(settings):
             live = replace(
                 live,
+                # A harness job calls the evaluation routes of inference, which every process opens with this token.
                 served_endpoint=ServedEndpoint(
-                    url=settings.served_url or default_served_url(settings.host, settings.port), token=None
+                    url=settings.served_url or default_served_url(settings.host, settings.port),
+                    token=evaluation_token_for(settings.tokens),
                 ),
             )
         try:
