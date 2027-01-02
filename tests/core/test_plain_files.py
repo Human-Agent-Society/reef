@@ -224,3 +224,34 @@ def test_a_file_below_a_directory_is_read_through_no_link(depth: int, linked: in
             entry.symlink_to(outside.joinpath(*names[: linked + 1]))
         assert read_plain_bytes_below(root, "/".join(names)) == (None if is_linked else b"agent")
         assert read_plain_bytes_below(root, "/".join([*names[:-1], "missing"])) is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("failing", ["list", "install"])
+def test_a_failure_leaves_the_directory_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    directory = tmp_path / "directory"
+    (directory / "below").mkdir(parents=True)
+    (directory / "below" / "file").write_text("agent", encoding="utf-8")
+    rename, fwalk = Path.rename, os.fwalk
+
+    def failing_rename(path: Path, target: Path) -> Path:
+        if path.name == "copied":
+            raise OSError(errno.EIO, "no disk")
+        return rename(path, target)
+
+    def failing_walk(top, *args, onerror=None, **kwargs):
+        for entry in fwalk(top, *args, onerror=onerror, **kwargs):
+            yield entry
+            if onerror is not None:
+                onerror(OSError(errno.EMFILE, "too many files"))
+
+    if failing == "install":
+        monkeypatch.setattr(Path, "rename", failing_rename)
+    else:
+        monkeypatch.setattr(os, "fwalk", failing_walk)
+    with pytest.raises(OSError):
+        keep_plain_files(directory)
+    assert (directory / "below" / "file").read_text(encoding="utf-8") == "agent"
+    assert list(tmp_path.iterdir()) == [directory]

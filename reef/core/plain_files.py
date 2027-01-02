@@ -100,13 +100,20 @@ def write_new_text_below(root: Path, relative: PurePosixPath, text: str) -> None
         os.close(directory)
 
 
+def raise_unless_gone(error: OSError) -> None:
+    """Raise the ``error`` of a directory that could not be listed, such as a full descriptor table. One that another
+    program took away, replaced or closed meanwhile is no directory to copy."""
+    if error.errno not in NO_PLAIN_FILE and error.errno != errno.EACCES:
+        raise error
+
+
 def copy_plain_tree(source: Path, target: Path) -> None:
     """Copy the directories and the regular files below ``source`` to the new directory ``target``, with their times.
     Leave out every other entry. A ``source`` that is missing, is a link or is no directory gives no ``target``."""
     if source.is_symlink() or not source.is_dir():
         return
     directories: list[tuple[Path, os.stat_result]] = []
-    for directory, _, names, dir_fd in os.fwalk(source, follow_symlinks=False):
+    for directory, _, names, dir_fd in os.fwalk(source, onerror=raise_unless_gone, follow_symlinks=False):
         copied = target / Path(directory).relative_to(source)
         copied.mkdir(parents=True)
         directories.append((copied, os.fstat(dir_fd)))
@@ -139,14 +146,25 @@ def keep_plain_files(directory: Path) -> None:
     The copy also parts a hard link from the file that it shares. A ``directory`` that is missing, is a link or is no
     directory becomes an empty one. Each directory gets the access rights of a new one."""
     with tempfile.TemporaryDirectory(prefix=".plain-", dir=directory.parent) as temporary:
-        copied, replaced = Path(temporary) / "copied", Path(temporary) / "replaced"
+        copied = Path(temporary) / "copied"
         if directory.is_dir() and not directory.is_symlink():
             unlock_directories(directory)
         copy_plain_tree(directory, copied)
         copied.mkdir(exist_ok=True)
-        if os.path.lexists(directory):
-            directory.rename(replaced)
-        copied.rename(directory)
+        if not os.path.lexists(directory):
+            copied.rename(directory)
+            return
+        # No automatic cleanup holds the only copy of the files, so a failure never loses them.
+        backup = Path(tempfile.mkdtemp(prefix=".replaced-", dir=directory.parent))
+        replaced = backup / "replaced"
+        directory.rename(replaced)
+        try:
+            copied.rename(directory)
+        except OSError:
+            replaced.rename(directory)
+            backup.rmdir()
+            raise
+        shutil.rmtree(backup)
 
 
 __all__ = [
