@@ -64,8 +64,8 @@ def test_real_hermes_run_renders_runs_and_cleans_up() -> None:
 
 
 def test_real_hermes_reads_the_scanner_off_and_finds_the_commands_beside_a_run_home(tmp_path) -> None:
-    """hermes's own config readers, run in its venv on the rendered home: the tirith scanner is off (it would download
-    at boot), and the commands root is found beside the run home. It is still found when the tree sets
+    """hermes's own config readers, run in its venv on the rendered home: the tirith scanner and the installs at run
+    time are off (both would download at boot), and the commands root is found beside the run home. It is still found when the tree sets
     skills.external_dirs itself, empty or to a directory of its own."""
     descriptor = get_adapter("hermes")
     binding = ModelBinding(base_url="http://127.0.0.1:9", model=MODEL, api_key="smoke-key-1234")
@@ -73,8 +73,10 @@ def test_real_hermes_reads_the_scanner_off_and_finds_the_commands_beside_a_run_h
     probe = (
         "import json\n"
         "from agent.skill_utils import get_external_skills_dirs\n"
+        "from tools.lazy_deps import _allow_lazy_installs\n"
         "from tools.tirith_security import _load_security_config\n"
-        "print(json.dumps([_load_security_config()['tirith_enabled'], [str(p) for p in get_external_skills_dirs()]]))\n"
+        "switches = [_load_security_config()['tirith_enabled'], _allow_lazy_installs()]\n"
+        "print(json.dumps([switches, [str(p) for p in get_external_skills_dirs()]]))\n"
     )
     env = {name: value for name, value in os.environ.items() if name != "TIRITH_ENABLED"}
     extra = tmp_path / "extra-skills"
@@ -93,7 +95,7 @@ def test_real_hermes_reads_the_scanner_off_and_finds_the_commands_beside_a_run_h
             timeout=120,
         )
         assert result.returncode == 0, (tree, result.stderr)
-        assert json.loads(result.stdout.splitlines()[-1]) == [False, found], tree
+        assert json.loads(result.stdout.splitlines()[-1]) == [[False, False], found], tree
 
 
 def test_real_hermes_tools_leave_no_background_review_or_residue() -> None:
