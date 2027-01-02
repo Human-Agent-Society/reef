@@ -19,6 +19,8 @@ from reef.storage.durable_files import read_json
 from reef.train.component import ScenarioRoot
 from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
 from reef.train.slime_backend.checkpoints import (
+    BASE_START,
+    JOBS_DIRECTORY,
     PUBLISHED_START,
     START_STATE,
     STARTS_DIRECTORY,
@@ -40,7 +42,6 @@ from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.training_job.storage import latest_megatron_iteration
 from reef.train.slime_backend.rollouts import check_task_job_options
-from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import TooManyRolloutsFailedError, task_name
 
@@ -96,7 +97,7 @@ class SlimeJobs(LocalJobComponent):
     start of the startup weights, which holds its ``start.json`` alone. A job trains only from a start in
     ``reef-starts/``, whose checkpoints this save root holds. ``SlimeTrainingComponent`` (the component
     Reef calls) and ``SlimeJobRunner`` (the driver that trains a job) are the
-    two subclasses, over the same directories. A subclass says which starts a job may continue,
+    two implementations over the same directories. A subclass says which starts a job may continue,
     ``check_start``, and with which arguments workers train a job's loss family and algorithm options,
     ``loss_family_args``.
     ``facts`` are the ``SlimeFacts`` of ``args``, made with the component: the name, the artifact format (full

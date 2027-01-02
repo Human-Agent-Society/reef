@@ -54,7 +54,7 @@ from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, JobPu
 from reef.train.service.worker import TrainingJobWorker
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend import driver
+from reef.train.slime_backend import driver, driver_handoff
 from reef.train.slime_backend import runner as slime_runner
 from reef.train.slime_backend.arguments import (
     NO_ROLLOUT_ENGINES,
@@ -65,6 +65,7 @@ from reef.train.slime_backend.arguments import (
 from reef.train.slime_backend.checkpoints import (
     PUBLISHED_START,
     ROOT_ID_FILE,
+    SCENARIO_ROOTS,
     SlimeRound,
     SlimeStart,
     ensure_root_id,
@@ -74,14 +75,11 @@ from reef.train.slime_backend.checkpoints import (
 )
 from reef.train.slime_backend.component import (
     ARCHIVED_SCENARIO_ROOTS,
-    DRIVER_LOCK_FILE,
-    DRIVER_REQUEST_FILE,
     SCENARIO_FILE,
-    SCENARIO_ROOTS,
-    SERVING_LOG,
     SlimeTrainingComponent,
     scenario_save_root,
 )
+from reef.train.slime_backend.driver_handoff import DRIVER_LOCK_FILE, DRIVER_REQUEST_FILE, SERVING_LOG
 from reef.train.slime_backend.jobs import (
     DRIVER_ERROR_FILE,
     DRIVER_FILE,
@@ -1050,13 +1048,13 @@ def test_cancellation_at_every_prelaunch_boundary_leaves_nothing_to_replay_after
     for step in steps:
         with monkeypatch.context() as patch:
             if step == "waiting":
-                lock = slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE)
+                lock = driver_handoff.locked_file(stepped.root / DRIVER_LOCK_FILE)
 
                 def cancel_then_release(seconds, descriptor=lock):
                     stepped.cancel("waiting")
                     os.close(descriptor)
 
-                patch.setattr(slime_component, "time", types.SimpleNamespace(sleep=cancel_then_release))
+                patch.setattr(driver_handoff, "time", types.SimpleNamespace(sleep=cancel_then_release))
             else:
                 stop_at(stepped, patch, step, lambda job_id=step: stepped.cancel(job_id))
             cancelled = ran(stepped, sft_job(stepped, step))
@@ -1152,7 +1150,7 @@ def test_repeated_failed_launches_never_displace_the_original_workers(reusing, m
     assert ended(reusing, sft_job(reusing)).state == "finished"
     service = reusing if is_local else new_service()
     process = reusing.idle_driver.process
-    is_ready = slime_component.StandbyDriver.is_ready
+    is_ready = driver_handoff.StandbyDriver.is_ready
     failures = (
         ("write files", "no space left on device"),
         ("cancel after files", "cancelled"),
@@ -1206,7 +1204,7 @@ def test_repeated_failed_launches_never_displace_the_original_workers(reusing, m
             elif moment == "cancel during import":
                 (directory / "held-import").touch()
             elif moment == "cancel once ready":
-                patch.setattr(slime_component.StandbyDriver, "is_ready", cancel_once_ready)
+                patch.setattr(driver_handoff.StandbyDriver, "is_ready", cancel_once_ready)
             elif moment == "storage":
                 patch.setattr(slime_component, "prepare_checkpoint_storage", refuse_storage)
             else:
@@ -1439,7 +1437,7 @@ def test_bidirectional_handoff_retains_one_checkpoint_chain_per_scenario_under_r
 def take_request(component: SlimeTrainingComponent) -> int:
     """Take the lock of ``DRIVER_REQUEST_FILE`` as another service on the save root of ``component`` does for its job
     ``waiting``, which has no result. The caller closes the descriptor."""
-    request = slime_component.locked_file(component.root / DRIVER_REQUEST_FILE)
+    request = driver_handoff.locked_file(component.root / DRIVER_REQUEST_FILE)
     assert request is not None
     os.write(request, b"waiting")
     return request
@@ -1464,7 +1462,7 @@ def test_a_request_arriving_during_publication_gets_the_lock_only_after_the_cont
         # The next job of this service cannot come first.
         assert stepped.idle_driver is None and stepped.driver_lock is None
         # The waiting participant can take the actual lock while it still owns the request.
-        lock = slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE)
+        lock = driver_handoff.locked_file(stepped.root / DRIVER_LOCK_FILE)
         assert lock is not None
         os.close(lock)
     finally:
@@ -1560,9 +1558,7 @@ def test_cancelled_request_cannot_be_revived_by_redelivery_before_the_next_poll(
                 patch.setattr(other, "take_driver_lock", take_then_cancel)
                 other.submit(replace(sft_job(other, "job-1"), scenario="other"))
             else:
-                patch.setattr(
-                    slime_component, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=hold_look)
-                )
+                patch.setattr(driver_handoff, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=hold_look))
                 # The thread of the first service that looks for requests needs this lock.
                 with reusing.idle_driver_lock:
                     other.submit(replace(sft_job(other, "job-1"), scenario="other"))
@@ -1651,7 +1647,7 @@ def test_competing_recovery_attempts_observe_one_result_and_leave_the_original_w
 @pytest.mark.integration
 @pytest.mark.parametrize("first", ["handoff", "failure"])
 def test_racing_launch_failure_and_idle_handoff_publish_one_durable_winner(stepped, monkeypatch, caplog, first):
-    caplog.set_level("INFO", logger=slime_component.logger.name)
+    caplog.set_level("INFO", logger=driver_handoff.logger.name)
     assert ran(stepped, sft_job(stepped)).state == "finished"
     idle, other = stepped.idle_driver, new_service()
     directory = stepped.job_directory("job-1")
@@ -1724,7 +1720,7 @@ def test_launch_failure_and_terminated_idle_driver_release_only_after_their_dura
     process, record, synced = stepped.idle_driver.process, stepped.root / UNRELEASED_DRIVER_FILE, []
     process.terminate()
     process.wait()
-    monkeypatch.setattr(slime_component, "fsync_dir", lambda path: synced.append((path, record.exists())))
+    monkeypatch.setattr(driver_handoff, "fsync_dir", lambda path: synced.append((path, record.exists())))
     # No new driver starts for the job, which could replace the record.
     stop_at(stepped, monkeypatch, "continued_driver", lambda: stepped.cancel("job-1"))
     assert ran(stepped, continuing_job(stepped, "first", "job-1")).error == "cancelled"
@@ -1855,7 +1851,7 @@ def test_archive_wait_releases_only_the_uncancelled_job_and_preserves_the_idle_o
     original = stepped.idle_driver.process
     save_root, job_thread = scenario_save_root(stepped.root, "other"), threading.get_ident()
     scenario_lock = slime_component.scenario_lock_file(stepped.root, "other")
-    archives = [slime_component.locked_file(scenario_lock)]
+    archives = [driver_handoff.locked_file(scenario_lock)]
     waiting = []
 
     def end_wait(seconds):
@@ -1872,7 +1868,7 @@ def test_archive_wait_releases_only_the_uncancelled_job_and_preserves_the_idle_o
 
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(slime_component, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=end_wait))
+            patch.setattr(driver_handoff, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=end_wait))
             cancelled = ran(stepped, replace(sft_job(stepped, "job-1"), scenario="other"))
             assert cancelled.error == "cancelled" and not save_root.exists()
             assert stepped.idle_driver.job.job_id == "job-0" and stepped.idle_driver.process is original
@@ -1893,7 +1889,7 @@ def test_archive_defers_through_unknown_driver_records_and_moves_once_after_rele
     save_root.mkdir(parents=True)
     sentinel = save_root / "data"
     sentinel.write_text("still training")
-    driver_lock = slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE)
+    driver_lock = driver_handoff.locked_file(stepped.root / DRIVER_LOCK_FILE)
     try:
         for record in ("missing", "unknown job", "unreadable"):
             if record == "unknown job":
@@ -1965,7 +1961,7 @@ def test_every_group_and_other_umask_only_affects_lock_creation(stepped):
         return [(path.stat().st_ino, path.stat().st_mode & 0o777) for path in paths]
 
     def take_and_drop() -> None:
-        lock_file = slime_component.open_lock_file(stepped.root / DRIVER_LOCK_FILE)
+        lock_file = driver_handoff.open_lock_file(stepped.root / DRIVER_LOCK_FILE)
         try:
             assert stepped.take_driver_lock(lock_file) is not None
         finally:
@@ -2236,7 +2232,7 @@ def test_archive_at_completion_isolates_recreated_scenarios_even_when_rollout_nu
 
     if moment == "before the driver is kept":
         # driver_metrics has read the result of the job and takes the lock next.
-        monkeypatch.setattr(slime_component, "read_json", read_then_archive)
+        monkeypatch.setattr(driver_handoff, "read_json", read_then_archive)
     else:
         monkeypatch.setattr(stepped, "driver_metrics", keep_then_archive)
 
@@ -2272,7 +2268,7 @@ def test_archive_at_completion_isolates_recreated_scenarios_even_when_rollout_nu
 def test_cancellation_winner_is_durable_across_duplicate_delivery_and_a_second_continuation(
     stepped, monkeypatch, moment
 ):
-    idle_driver = slime_component.IdleDriver
+    idle_driver = driver_handoff.IdleDriver
     driver_metrics = stepped.driver_metrics
 
     def cancel_then_keep(process, requests, job):
@@ -2289,7 +2285,7 @@ def test_cancellation_winner_is_durable_across_duplicate_delivery_and_a_second_c
 
     with monkeypatch.context() as patch:
         if moment == "before the driver is kept":
-            patch.setattr(slime_component, "IdleDriver", cancel_then_keep)
+            patch.setattr(driver_handoff, "IdleDriver", cancel_then_keep)
         else:
             patch.setattr(stepped, "driver_metrics", keep_then_cancel)
         cancelled = ran(stepped, sft_job(stepped))
@@ -2568,7 +2564,7 @@ def test_preparation_protects_only_a_continuation_against_its_own_scenario_archi
         def request():
             with stepped.idle_driver_lock:
                 if archive:
-                    lock = slime_component.locked_file(slime_component.scenario_lock_file(stepped.root, "s"))
+                    lock = driver_handoff.locked_file(slime_component.scenario_lock_file(stepped.root, "s"))
                 else:
                     lock = take_request(stepped)
                 try:
@@ -3379,7 +3375,7 @@ def test_session_disposal_releases_only_the_driver_lock_even_with_a_surviving_ch
         return [(path.stat().st_ino, path.stat().st_mode) for path in stepped.root.glob(earlier_lock.name)]
 
     created = earlier_locks()
-    lock_file = slime_component.open_lock_file(stepped.root / DRIVER_LOCK_FILE)
+    lock_file = driver_handoff.open_lock_file(stepped.root / DRIVER_LOCK_FILE)
     assert stepped.take_driver_lock(lock_file) is not None and not session.exists()
     os.close(lock_file)
     monkeypatch.setattr(slime_runner, "serving_session", lambda args: "rollout:abc")
@@ -3433,7 +3429,7 @@ service.close()
 
 def is_lock_taken(path: Path) -> bool:
     """Whether another open file holds the lock of the file ``path``."""
-    lock = slime_component.locked_file(path)
+    lock = driver_handoff.locked_file(path)
     if lock is not None:
         os.close(lock)
     return lock is None
@@ -3497,7 +3493,7 @@ def test_timed_out_disposal_leaves_the_lease_retryable_exactly_once(stepped, mon
     with monkeypatch.context() as patch:
         if hang == "interpreter":
             patch.setattr(stepped, "disposal", "import time; time.sleep(600)")
-            patch.setattr(slime_component, "DISPOSAL_TIMEOUT_S", 0.1)
+            patch.setattr(driver_handoff, "DISPOSAL_TIMEOUT_S", 0.1)
             with pytest.raises(subprocess.TimeoutExpired) as timeout:
                 stepped.close()
             command = timeout.value.cmd
@@ -3505,7 +3501,7 @@ def test_timed_out_disposal_leaves_the_lease_retryable_exactly_once(stepped, mon
             for name in ("held-disposal", "short-deadline"):
                 (stepped.root / name).touch()
             # The internal deadline must fire before the parent's timeout.
-            patch.setattr(slime_component, "DISPOSAL_TIMEOUT_S", 120)
+            patch.setattr(driver_handoff, "DISPOSAL_TIMEOUT_S", 120)
             with pytest.raises(subprocess.CalledProcessError) as raised:
                 stepped.close()
             assert raised.value.returncode == -signal.SIGALRM
@@ -3601,7 +3597,7 @@ def refuse_signals(patch: pytest.MonkeyPatch) -> None:
         raise PermissionError("the driver takes no signal")
 
     patch.setattr(os, "killpg", _refuse)
-    patch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 0.1)
+    patch.setattr(driver_handoff, "DRIVER_STOP_TIMEOUT_S", 0.1)
 
 
 def prevent_stop(component: SlimeTrainingComponent, patch: pytest.MonkeyPatch) -> None:
@@ -3643,7 +3639,7 @@ def test_retrying_close_only_disposes_the_original_lease(stepped, monkeypatch, f
     assert disposals.read_text().splitlines() == [original["lease"]] * int(has_session)
 
     (stepped.root / "unreachable").unlink(missing_ok=True)
-    monkeypatch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(driver_handoff, "DRIVER_STOP_TIMEOUT_S", 0.1)
     # Other components can replace the session before any of the retries. The name stays the same.
     for generation in range(1, 4):
         newer = {**original, "lease": str(generation) * 32}
@@ -3810,7 +3806,7 @@ def test_cancellation_fences_a_surviving_driver_until_the_next_service_disposes_
         # The old session is disposed. The driver can still change the record, so the close leaves it.
         assert drivers[0].poll() is None and driver_events(stepped)[-1][1] == "disposed"
         assert read_json(session) == record
-        assert slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE) is None
+        assert driver_handoff.locked_file(stepped.root / DRIVER_LOCK_FILE) is None
     finally:
         for process in drivers:
             process.kill()
@@ -3875,7 +3871,7 @@ def test_refused_stop_blocks_both_continuations_and_new_scenarios_across_restart
 
     # Retrying SIGTERM during cleanup cannot make the driver report a successful release.
     with monkeypatch.context() as patch:
-        patch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 0.1)
+        patch.setattr(driver_handoff, "DRIVER_STOP_TIMEOUT_S", 0.1)
         for job_id in ("job-1", "job-2"):
             status = ran(stepped, continuing_job(stepped, "job-0", job_id))
             assert status.state == "failed" and f"exit status {-signal.SIGKILL};" in status.error
@@ -3925,7 +3921,7 @@ def test_failed_release_blocks_other_scenarios_and_survives_restart(stepped, mon
     failure = f"driver of job job-0 did not confirm the release of its workers .exit status {exit_status};"
     with monkeypatch.context() as patch:
         if marker == "stuck":
-            patch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 0.1)
+            patch.setattr(driver_handoff, "DRIVER_STOP_TIMEOUT_S", 0.1)
         with pytest.raises(RuntimeError, match=failure) as raised:
             calls[caller]()
 
@@ -4053,7 +4049,7 @@ if sys.argv[1] != "cooperative":
 """
     send = os.killpg
     observed = []
-    monkeypatch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 2 if ending == "cooperative" else 0.05)
+    monkeypatch.setattr(driver_handoff, "DRIVER_STOP_TIMEOUT_S", 2 if ending == "cooperative" else 0.05)
     with subprocess.Popen(
         [sys.executable, "-c", script, ending], stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True
     ) as child:
@@ -4071,11 +4067,11 @@ if sys.argv[1] != "cooperative":
             assert child.stdout.readline() == b"ready\n"
             if ending == "refused":
                 with pytest.raises(PermissionError, match="SIGKILL"):
-                    slime_component.stop_driver(child)
+                    driver_handoff.stop_driver(child)
                 assert child.poll() is None and child.stdin.closed
                 assert observed == [(signal.SIGTERM, False), (signal.SIGKILL, refuse_term)]
                 monkeypatch.setattr(os, "killpg", send)
-            assert slime_component.stop_driver(child)
+            assert driver_handoff.stop_driver(child)
             assert child.stdin.closed
             assert child.returncode == (
                 (0 if refuse_term else signal.SIGTERM) if ending == "cooperative" else -signal.SIGKILL
@@ -4083,7 +4079,7 @@ if sys.argv[1] != "cooperative":
             assert observed == [(signal.SIGTERM, False)] + (
                 [] if ending == "cooperative" else [(signal.SIGKILL, refuse_term)]
             )
-            assert not slime_component.stop_driver(child)
+            assert not driver_handoff.stop_driver(child)
         finally:
             if child.poll() is None:
                 child.kill()
@@ -4101,7 +4097,7 @@ def test_only_documented_driver_exit_codes_release_persisted_ownership(stepped, 
     )
     for status in exits:
         process = FakeDriver("release", refused=("SIGTERM", "SIGKILL"), status=status)
-        stepped.idle_driver = slime_component.IdleDriver(process, process.stdin, job)
+        stepped.idle_driver = driver_handoff.IdleDriver(process, process.stdin, job)
         stepped.release_failure = None
         record.touch()
         with monkeypatch.context() as patch:
@@ -4201,7 +4197,7 @@ def test_handover_retries_a_refused_stop_only_while_a_relevant_service_waits(wai
         component = new_service()
         process = FakeDriver("release", refused=("SIGTERM", "SIGKILL"))
         patch.setattr(os, "killpg", process.signal_group)
-        component.idle_driver = slime_component.IdleDriver(process, process.stdin, sft_job(component))
+        component.idle_driver = driver_handoff.IdleDriver(process, process.stdin, sft_job(component))
         try:
             for index, request in enumerate([*requests, "waiting"]):
                 before = len(process.steps)
@@ -4210,7 +4206,7 @@ def test_handover_retries_a_refused_stop_only_while_a_relevant_service_waits(wai
                     descriptor = take_request(component)
                 elif request != "none":
                     scenario = "s" if request == "waiting" else "other"
-                    descriptor = slime_component.locked_file(
+                    descriptor = driver_handoff.locked_file(
                         slime_component.scenario_lock_file(component.root, scenario)
                     )
                 try:
@@ -4701,7 +4697,7 @@ def test_stop_driver_handles_missing_process_group_and_closes_stdin(monkeypatch)
             raise ProcessLookupError
 
         monkeypatch.setattr(slime_component.os, "killpg", exit_before_signal)
-        assert slime_component.stop_driver(child) is False
+        assert driver_handoff.stop_driver(child) is False
         assert child.returncode == 0 and stream.closed
 
 
@@ -4842,7 +4838,7 @@ def test_refusal_from_another_driver_wins_even_if_local_preparation_fails(
         monkeypatch.setattr(component, "prepare_driver_files", unavailable)
         expected = "may still be training on another Slime driver"
     # The driver of an earlier component has the lock of the drivers.
-    lock = slime_component.locked_file(component.root / DRIVER_LOCK_FILE)
+    lock = driver_handoff.locked_file(component.root / DRIVER_LOCK_FILE)
     assert lock is not None
     try:
         try:
@@ -4875,7 +4871,7 @@ def test_only_an_untouched_job_can_move_from_a_dead_warm_driver_to_a_new_one(par
             (path.parent / "polled-after-error").touch()
         return value
 
-    monkeypatch.setattr(slime_component, "read_json", read_and_signal)
+    monkeypatch.setattr(driver_handoff, "read_json", read_and_signal)
     component = Component(SETTINGS)
     metrics = {"trained_steps": 0}
     payload: dict[str, Any] = {"metrics": metrics}
@@ -5355,7 +5351,7 @@ def check_base_submission(
     monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", real_prepare_storage)
     monkeypatch.setattr(slime_component, "job_slime_arguments", lambda *_a, **_kw: (launch_args, None, retention))
     files = slime_component.DriverFiles(None, component.save_root_settings(save_root, source_hf), None)
-    driver_lock = slime_component.locked_file(component.root / DRIVER_LOCK_FILE)
+    driver_lock = driver_handoff.locked_file(component.root / DRIVER_LOCK_FILE)
     assert driver_lock is not None
     try:
         component.driver_lock = driver_lock
@@ -5480,7 +5476,7 @@ def check_live_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal:
     launch_args = copy.copy(make_args())
     monkeypatch.setattr(slime_component, "job_slime_arguments", lambda *_a, **_kw: (launch_args, None, retention))
     files = slime_component.DriverFiles(None, settings, None)
-    driver_lock = slime_component.locked_file(restarted.root / DRIVER_LOCK_FILE)
+    driver_lock = driver_handoff.locked_file(restarted.root / DRIVER_LOCK_FILE)
     assert driver_lock is not None
     try:
         restarted.driver_lock = driver_lock
@@ -5687,7 +5683,7 @@ def fail_job_publication_once(monkeypatch, component, directory):
             raise OSError("temporary storage error")
         original_write(path, value)
 
-    monkeypatch.setattr(slime_component, "write_json", fail_first_job_file)
+    monkeypatch.setattr(driver_handoff, "write_json", fail_first_job_file)
     retried = threading.Event()
     retry_snapshot: dict[str, Any] = {}
     original_retry = component.retry_job
@@ -5773,7 +5769,7 @@ def test_job_publication_uses_the_submitting_hosts_paths_under_the_driver_lock(t
     host_b_start = component.base_start
     held_lock = None
     if mode != "retry":
-        held_lock = slime_component.locked_file(component.root / DRIVER_LOCK_FILE)
+        held_lock = driver_handoff.locked_file(component.root / DRIVER_LOCK_FILE)
         assert held_lock is not None
     component.start_jobs(resume_existing=False)
     try:
@@ -6070,7 +6066,7 @@ def test_published_start_stays_immutable_across_interleaved_polls_and_resolves_p
 
     held_lock = None
     if not ended:
-        held_lock = slime_component.locked_file(component_b.root / DRIVER_LOCK_FILE)
+        held_lock = driver_handoff.locked_file(component_b.root / DRIVER_LOCK_FILE)
         assert held_lock is not None
     try:
         # Host B reads status (even while DRIVER_LOCK_FILE is held for an unfinished job).

@@ -7,8 +7,10 @@ owns start.json, its validated values, and the snapshot layout of saved starts.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
+import re
 import shutil
 import uuid
 from collections.abc import Mapping
@@ -20,6 +22,12 @@ from reef.core.weight_layout import ADAPTER_DIR
 from reef.storage.durable_files import fsync_dir, read_json, write_json
 from reef.train.learning_rate import LearningRateScheduleState
 
+#: Under the component's save root, the save root of each scenario that trains from the startup weights.
+SCENARIO_ROOTS = "reef-scenarios"
+#: The name of the start that holds the startup weights.
+BASE_START = "base"
+#: The directory of the jobs under a save root.
+JOBS_DIRECTORY = "reef-jobs"
 #: The starts under the shared save root.
 STARTS_DIRECTORY = "reef-starts"
 #: A start directory's description of the weights a later job continues from.
@@ -32,6 +40,26 @@ START_STATE = "start.json"
 PUBLISHED_START = "reef-slime-start.json"
 #: Immutable identifier file created once per shared component save root.
 ROOT_ID_FILE = "reef-root-id.json"
+
+
+def scenario_save_root(root: Path, scenario: str) -> Path:
+    """The save root of ``scenario`` under the component's save root ``root``: ``SCENARIO_ROOTS/<name>-<digest>``.
+
+    ``<name>`` is the scenario with each character outside ``[A-Za-z0-9_.-]`` replaced by ``-``, at most 48 of them,
+    and ``<digest>`` the first 12 hexadecimal digits of the scenario's SHA-256, so no two scenarios share a root.
+    """
+    name = re.sub(r"[^A-Za-z0-9_.-]", "-", scenario)[:48]
+    return root / SCENARIO_ROOTS / f"{name}-{hashlib.sha256(scenario.encode()).hexdigest()[:12]}"
+
+
+def scenario_lock_file(root: Path, scenario: str) -> Path:
+    """In the component's save root ``root``, the empty file whose ``flock`` an archive of ``scenario`` holds until it
+    ends. The component with an idle driver of the scenario then stops the driver (``hand_over_idle_driver``), and a
+    job of the scenario waits before it writes (``wait_for_archive``). A job that replaces an idle driver holds the
+    lock until that driver stopped, and one that continues in it until the driver has the job. An archive waits
+    meanwhile, and so does a component that failed to launch a job of the scenario. That component holds the lock
+    shared while it records the failure (``failure_lock``). The file is not in the save root, which moves."""
+    return root / f"reef-scenario-{scenario_save_root(root, scenario).name}.lock"
 
 
 def check_objective_state(objective: str | None, algorithm_state: Mapping[str, Any], owner: str) -> None:
