@@ -231,6 +231,11 @@ def training_rollout_failure_cause(rollout: TaskRollout) -> str:
 
 #: The longest wait of a rollout without a slot before it looks again, in seconds.
 SLOT_LOOK_S = 1.0
+DRIVER_REPLACED_ERROR = "a newer driver of the job replaced this rollout's driver"
+
+
+class SessionClosedError(RuntimeError):
+    """The session closed before the work had a slot, so the work never started."""
 
 
 class HarborRolloutSession:
@@ -276,6 +281,7 @@ class HarborRolloutSession:
         #: The calls that wait for a slot, first come first served. Only Slime's event loop uses these two.
         self.next_slot = asyncio.Lock()
         self.slot_freed = asyncio.Event()
+        self.closed = False
         self.builds: dict[Path, tuple[int, asyncio.Future[tuple[str, str | None]]]] = {}
         self.endpoint = ChatEndpoint(chat)
         self.endpoint.__enter__()
@@ -289,13 +295,25 @@ class HarborRolloutSession:
         )
 
     def close(self) -> None:
+        # A rollout that still waits for a slot would otherwise start on threads that take no more work.
+        self.closed = True
+        self.slot_freed.set()
         self.endpoint.__exit__()
         self.threads.shutdown(wait=False)
 
     async def run(
         self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None = None
     ) -> RolloutFields:
-        """One rollout of ``task``, called on Slime's event loop."""
+        """One rollout of ``task``, called on Slime's event loop. A rollout or build without a slot when the session
+        closes gives ``RolloutFields.removed`` and no result."""
+        try:
+            return await self.built_rollout(task, task_path, group_index, sampling_params)
+        except SessionClosedError:
+            return RolloutFields.removed(DRIVER_REPLACED_ERROR, self.top_k)
+
+    async def built_rollout(
+        self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None
+    ) -> RolloutFields:
         build_error, build_cause = await self.built(task_path, group_index)
         if build_error:
             return self.finish(
@@ -412,7 +430,11 @@ class HarborRolloutSession:
 
     async def take_slot(self) -> None:
         async with self.next_slot:
-            while not self.slot_limit.take():
+            while True:
+                if self.closed:
+                    raise SessionClosedError("the session closed before the work had a slot")
+                if self.slot_limit.take():
+                    break
                 self.slot_freed.clear()
                 # A limit that is due to rise frees a slot without an event.
                 with contextlib.suppress(TimeoutError):
@@ -548,7 +570,7 @@ async def generate_task_rollout(
     """
     session = task_session(args, sample.metadata["token"])
     if session is None:
-        fields = RolloutFields.removed("a newer driver of the job replaced this rollout's driver", head_count(args))
+        fields = RolloutFields.removed(DRIVER_REPLACED_ERROR, head_count(args))
     else:
         fields = await session.run(
             sample.metadata["task"], Path(sample.metadata["path"]), sample.group_index, sampling_params

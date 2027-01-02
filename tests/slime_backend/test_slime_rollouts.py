@@ -459,18 +459,21 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
 class QuotaLab(AgentLab):
     """A lab of a provider that runs at most ``quota`` sandboxes and refuses more.
 
-    ``started`` holds the routes of the tasks in the order of their starts, refused ones too. Each accepted rollout ends
-    once ``release`` is set.
+    ``started`` holds the names of the tasks in the order of their starts, refused ones too. The first ``together``
+    rollouts ask the provider once all of them have started. Each accepted rollout ends once ``release`` is set.
     """
 
-    def __init__(self, quota: int) -> None:
+    def __init__(self, quota: int, together: int = 1) -> None:
         super().__init__()
+        self.first = [threading.Barrier(together, timeout=30)] * together
         self.quota = threading.BoundedSemaphore(quota)
         self.release = threading.Event()
         self.started: list[str] = []
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         self.started.append(task_path.name)
+        if self.first:
+            self.first.pop().wait()
         if not self.quota.acquire(blocking=False):
             raise SandboxCapacityError("no capacity")
         try:
@@ -490,7 +493,7 @@ def test_a_provider_that_refuses_more_loses_few_rollouts_and_the_others_wait_in_
         task = tmp_path / "tasks" / f"task-{index:02}"
         shutil.copytree(path, task)
         tasks.append(task)
-    lab = QuotaLab(quota=2)
+    lab = QuotaLab(quota=2, together=4)
     session = sessions(source, lab)
 
     async def scenario() -> list[RolloutFields]:
@@ -515,6 +518,34 @@ def test_a_provider_that_refuses_more_loses_few_rollouts_and_the_others_wait_in_
     rows = read_task_rollout_results(tmp_path / "job")
     assert [row.cause for row in rows].count("sandbox_capacity") == 2 and len(rows) == len(tasks)
     assert session.slot_limit.taken == 0
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("builds", [False, True], ids=["rollouts", "builds"])
+def test_closing_a_session_removes_what_still_waits_for_a_slot(tmp_path, sessions, monkeypatch, builds) -> None:
+    source = source_of(tmp_path, concurrency=1)
+    ((_, path),) = source.tasks
+    lab = QuotaLab(quota=1)
+    session = sessions(source, lab)
+
+    async def scenario() -> list[RolloutFields]:
+        running = asyncio.create_task(session.run("running", Path(path), 0))
+        while not lab.started:
+            await asyncio.sleep(0.01)
+        # From here on a task needs a build first, which waits for a slot like a rollout.
+        monkeypatch.setattr(session.runner, "builds_environment_first", lambda task_path: builds)
+        waiting = [asyncio.create_task(session.run(f"waiting-{index}", Path(path), 0)) for index in range(3)]
+        await asyncio.sleep(0.05)
+        session.close()
+        fields = await asyncio.wait_for(asyncio.gather(*waiting), 10)
+        lab.release.set()
+        await running
+        return fields
+
+    fields = asyncio.run(scenario())
+    assert all(value.is_removed and "newer driver" in value.error for value in fields)
+    assert len(lab.started) == 1 and session.slot_limit.taken == 0
+    assert [row.task for row in read_task_rollout_results(Path(source.job_directory))] == ["running"]
 
 
 @pytest.mark.integration
