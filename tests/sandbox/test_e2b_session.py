@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -369,6 +369,42 @@ def test_a_program_keeps_its_output_and_its_time_over_each_drop_of_its_stream(pi
         assert outcome == ProcessOutcome(exit_code, "".join(f"{text}\n" for text, _ in pieces), "one\ntwo\nthree\n")
         assert len(provider.commands.started) == 1 and provider.commands.started[0].wait(10) == exit_code
         assert provider.commands.options == [{"user": None, "cwd": f"/home/user/reef/{home.name}/.", "timeout": 60}]
+
+
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(st.sets(st.sampled_from(["out", "err", "mkfifo"])), st.integers(0, 3))
+@example({"out"}, 0)
+@example({"err"}, 0)
+@example({"mkfifo"}, 0)
+@example(set(), 3)
+def test_a_program_whose_output_the_sandbox_could_not_copy_has_no_result(failing, exit_code) -> None:
+    """A full disk fails the copy of a stream, or the pipes themselves. TMPDIR plays no part in where they stand."""
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        home = Path(directory)
+        (home / "bin").mkdir()
+        fail = "\n".join(f'case "$1" in *.{name}) /bin/cat "$1" >/dev/null; exit 1;; esac' for name in failing)
+        tools = {"setsid": SETSID, "cat": f'#!/bin/sh\n{fail}\nexec /bin/cat "$@"\n'}
+        if "mkfifo" in failing:
+            tools["mkfifo"] = "#!/bin/sh\nexit 1\n"
+        for name, text in tools.items():
+            (home / "bin" / name).write_text(text)
+            (home / "bin" / name).chmod(0o755)
+        (home / "a b").mkdir()
+        patch.setattr(executor, "protected_command", lambda command, *jail: command)
+        with closing(E2BSession(Sandbox(home))) as session:
+            patch.setattr(session, "push", lambda root: None)
+            patch.setattr(session, "pull", lambda root: None)
+            with pytest.raises(ProgramLaunchError, match="output") if failing else nullcontext():
+                outcome = session.launch(
+                    ["/bin/sh", "-c", f"echo done; echo wrong >&2; exit {exit_code}"],
+                    root=home,
+                    workspace=home,
+                    env={"TMPDIR": str(home / "a b")},
+                    timeout=60,
+                )
+                assert outcome == ProcessOutcome(exit_code, "done\n", "wrong\n")
+        assert not records(home)
 
 
 def alive(pid: int) -> bool:

@@ -585,7 +585,7 @@ class E2BSession(RemoteSession, RecordedCommandIO):
         writable_paths: Sequence[Path] = (),
         readonly_paths: Sequence[Path] = (),
     ) -> ProcessOutcome:
-        from reef.execution.sandbox.e2b.commands import run_recorded, with_piped_output
+        from reef.execution.sandbox.e2b.commands import run_recorded
 
         command, envs = remote_command(argv, {**env, **self.env}, root)
         command = protected_command(command, envs, root, workspace, writable_paths, readonly_paths)
@@ -598,7 +598,7 @@ class E2BSession(RemoteSession, RecordedCommandIO):
             outcome = run_recorded(
                 self.sandbox,
                 self,
-                with_piped_output(command),
+                command,
                 envs,
                 timeout,
                 user=None,
@@ -606,6 +606,7 @@ class E2BSession(RemoteSession, RecordedCommandIO):
                 # The jail has a /tmp of its own, so the program cannot change its record.
                 directory="/tmp",
                 max_output=MAX_PROGRAM_OUTPUT_BYTES,
+                piped=True,
             )
             finished = True
             return outcome
