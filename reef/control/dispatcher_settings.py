@@ -213,7 +213,8 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         a load does. ``serves`` is the stored flag (``ScenarioSettings.serves``), and ``served`` is
         what the scenario serves, by component (``ScenarioServing.served_mapping``).
         ``model`` is the model that the scenario's root names
-        (``Scenario.model``), or None when it names none and the deployment's model answers. ``job_parameters`` are the parameters of a training job by the
+        (``Scenario.model``), or None when it names none and the deployment's model answers. ``start`` is what the
+        scenario was created from (``RootSource.to_dict``). ``job_parameters`` are the parameters of a training job by the
         kind of its samples: the training component's own
         defaults (``TrainingBackendFacts.job_defaults``), which is what a job of the kind trains with and what a
         request's ``parameters`` merge into. Raise
@@ -240,6 +241,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                 "serves": settings.serves,
                 "served": self.serving.served_mapping(current),
                 "model": current.model,
+                "start": current.start.to_dict(),
                 "job_parameters": {
                     kind: {} if component is None else dict(component.facts.job_defaults(kind))
                     for kind in SAMPLE_KINDS

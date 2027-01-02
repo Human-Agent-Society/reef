@@ -56,8 +56,8 @@ Creates a scenario, or returns the existing one of that name.
        the body of that route. Reef checks it first, so a refused run creates no scenario. Only the service token
        starts one.
 
-An existing scenario ignores ``artifact_id``, ``component``, ``serves`` and ``activation``, and applies ``owner`` and
-``recipe_run``. A ``model`` must be its own model.
+An existing scenario ignores ``component``, ``serves`` and ``activation``, and applies ``owner`` and ``recipe_run``. An
+``artifact_id`` or a ``model`` must be the one that the scenario was created from.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with:
 
@@ -75,8 +75,17 @@ An existing scenario ignores ``artifact_id``, ``component``, ``serves`` and ``ac
    ``artifact_id`` : string
        The active artifact. Only when there is one component.
 
+   ``start`` : object
+       What the scenario was created from. It never changes. ``{"kind": "item", "item", "uri", "version"}`` is an
+       artifact item, with the source that its files came from. ``{"kind": "default", "inputs"}`` is the requested
+       ``model`` or the deployment's start: ``inputs`` names the model, when there is one.
+
    ``recipe_run`` : object
        The started run. Only when the request holds ``recipe_run``.
+
+When the answer of a creation is lost, send the same request again. A 200 whose ``start`` is the one that you asked for
+confirms it. ``serves`` and ``activation`` can change after the creation: read them in the `settings
+<#read-settings>`__.
 
 The first artifacts are also the training starts. The `artifact list
 <http-api-artifacts.rst#get-reef-scenarios-scenario-artifacts>`__ shows them with ``operation`` ``creation``.
@@ -94,6 +103,7 @@ The first artifacts are also the training starts. The `artifact list
    .. code:: json
 
       {"scenario": "hello-reef", "owner": "hello-reef", "components": {"weights": "artifact:a1"},
+       "start": {"kind": "default", "inputs": {"model": "Qwen/Qwen2.5-1.5B-Instruct"}},
        "artifact_id": "artifact:a1"}
 
 **Errors:** A refused request creates no scenario. When the new scenario is registered but its first load fails, the
@@ -114,8 +124,8 @@ A refused ``recipe_run`` changes nothing of an existing scenario either.
    404
        An unknown item.
    409
-       ``reef.max-scenarios`` reached, a deleted scenario's name, a ``model`` other than the existing scenario's, or a
-       ``recipe_run`` on a scenario that runs a recipe.
+       ``reef.max-scenarios`` reached, a deleted scenario's name, an ``artifact_id`` or a ``model`` other than the
+       existing scenario's, or a ``recipe_run`` on a scenario that runs a recipe.
    501
        ``recipe_run``, when the deployment sets no ``reef.recipe-api-url`` or no ``reef.recipe-sources``.
    503
@@ -227,6 +237,9 @@ Reads the settings of a scenario: the values that an update stored, and the valu
    ``model`` : string or null
        The model that the scenario named when it was created; null for the deployment's.
 
+   ``start`` : object
+       What the scenario was created from, as in `Create a scenario`_.
+
    ``artifact_evaluation`` : object or null
        The stored settings of the automatic evaluations; null when there are none.
 
@@ -272,6 +285,7 @@ when training activates a new artifact.
        "effective_activation": {"module": "always", "config": {}},
        "serving_config": {}, "effective_serving_config": {"weights": {}},
        "serves": true, "served": {"weights": {"artifact:a1": 100}}, "model": null,
+       "start": {"kind": "default", "inputs": {}},
        "job_parameters": {"trajectory": {}, "task": {}}}
 
 **Errors:**

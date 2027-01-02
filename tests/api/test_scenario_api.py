@@ -24,6 +24,7 @@ from reef.control.scenario.registration import ModelStart
 from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
+from reef.core.snapshot import RootSource
 from reef.core.work.queue import NewWork
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, job_records_content
@@ -411,10 +412,13 @@ def test_a_scenarios_http_model_is_stable_through_conflicts_and_reload(dispatche
             assert created.status == 201
             settings = await (await client.get("/reef/scenarios/support/settings")).json()
             assert settings["model"] == "provider/small"
+            start = (await created.json())["start"]
+            assert start == settings["start"] == {"kind": "default", "inputs": {MODEL_INPUT: "provider/small"}}
             # Creation is idempotent with the same model; a scenario's model is set when it is created.
-            assert (
-                await client.post("/reef/scenarios", json={"name": "support", "model": "provider/small"})
-            ).status == 200
+            again = await client.post("/reef/scenarios", json={"name": "support", "model": "provider/small"})
+            assert again.status == 200 and (await again.json())["start"] == start
+            from_item = await client.post("/reef/scenarios", json={"name": "support", "artifact_id": "item"})
+            assert from_item.status == 409 and "not created from an artifact item" in await from_item.text()
             other = await client.post("/reef/scenarios", json={"name": "support", "model": "provider/large"})
             assert other.status == 409 and "serves the model 'provider/small'" in await other.text()
             both = await client.post("/reef/scenarios", json={"name": "x", "model": "m", "artifact_id": "item"})
@@ -751,11 +755,13 @@ def test_public_request_decoders_preserve_receipts_and_item_names():
     from reef.core.http import scenarios
     from reef.core.http.records import request_identifier
 
+    start = RootSource("default")
+
     assert scenarios.creation_fields({"name": " demo "}) == ("demo", None, None, None, True, None)
     assert scenarios.artifact_import({"source": " uri "}) == ("source", "uri")
     assert scenarios.artifact_import({"item": " opaque "}) == ("item", " opaque ")
-    assert scenarios.scenario_response("s", "o", {"main": "a"})["artifact_id"] == "a"
-    assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"})
+    assert scenarios.scenario_response("s", "o", {"main": "a"}, start)["artifact_id"] == "a"
+    assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"}, start)
     with pytest.raises(ValueError, match="reserved"):
         request_identifier({"agent_record_id": "recipe:round:1:r"}, training=True)
 

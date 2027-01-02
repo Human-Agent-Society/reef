@@ -17,6 +17,7 @@ from reef.control.operations.scenario_update import settings_digest, update_scen
 from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, RecipeSources, check_source_digest
 from reef.control.scenario.registration import ItemStart, ModelStart
+from reef.control.scenario.scenario import Scenario
 from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError, ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
 from reef.core.http.errors import error_response
@@ -48,6 +49,24 @@ def if_match_digest(request: web.Request) -> str | None:
     if match is None or len(headers) > 1:
         raise ValueError("If-Match must be the single strong quoted ETag of the scenario's settings")
     return match.group(1)
+
+
+def require_same_start(scenario: Scenario, item_id: str | None, model: str | None) -> None:
+    """Raise ``ResourceConflictError`` when a creation request names another start than that of the existing
+    ``scenario``: the artifact item ``item_id``, or the ``model``. None is a start that the request does not name."""
+    if model is not None and scenario.model != model:
+        has = "was created without a model" if scenario.model is None else f"serves the model {scenario.model!r}"
+        raise ResourceConflictError(
+            f"scenario {scenario.name!r} {has}; a scenario's model is set when it is created: send no model, or "
+            "use another scenario"
+        )
+    if item_id is not None and scenario.start.item != item_id:
+        item = scenario.start.item
+        has = "was not created from an artifact item" if item is None else f"was created from the item {item!r}"
+        raise ResourceConflictError(
+            f"scenario {scenario.name!r} {has}; a scenario's start is set when it is created: send no artifact_id, "
+            "or use another scenario"
+        )
 
 
 def register_scenario_reads(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -181,8 +200,10 @@ def register_scenario_changes(
                 raise RequestStatusError("only the service token starts a recipe run", code="forbidden", status=403)
             run_start = await asyncio.to_thread(check_recipe_run, dispatcher.live, name, payload["recipe_run"])
         target = None if component is None else component.strip()
-        # An existing scenario keeps its root: creation is idempotent.
-        item_id = artifact_id.strip() if isinstance(artifact_id, str) and not dispatcher.scenarios.has(name) else None
+        requested_item = None if artifact_id is None else artifact_id.strip()
+        requested_model = None if model is None else model.strip()
+        # An existing scenario keeps its root, so its item is not read again: it can be gone.
+        item_id = None if dispatcher.scenarios.has(name) else requested_item
 
         # Create, set the owner and start the run in one worker call, so that a client disconnect
         # cannot stop midway.
@@ -192,24 +213,15 @@ def register_scenario_changes(
                 # The root snapshot holds the item, read from the owner whose data items the scenario uses (RFC #1028).
                 start = imports.item_start(dispatcher, owner or name, target, item_id)
             else:
-                start = None if model is None else ModelStart(model.strip())
+                start = None if requested_model is None else ModelStart(requested_model)
             # One hold of the lock from the first check to the start of the run: no other request can start a run
             # that refuses this one after it changed the scenario.
             with dispatcher.lifecycle.registry.lock_for(name):
                 scenario, created = dispatcher.lifecycle.create_scenario(
                     name, start, serves=serves, owner=owner, activation=activation
                 )
-                if isinstance(start, ModelStart) and scenario.model != start.model:
-                    # An existing scenario keeps the model of its root.
-                    has = (
-                        "was created without a model"
-                        if scenario.model is None
-                        else f"serves the model {scenario.model!r}"
-                    )
-                    raise ResourceConflictError(
-                        f"scenario {name!r} {has}; a scenario's model is set when it is created: send no model, or "
-                        "use another scenario"
-                    )
+                if not created:
+                    require_same_start(scenario, requested_item, requested_model)
                 if run_start is not None and not created:
                     # Refuse the run before the scenario changes.
                     scenario_recipe_runs(scenario).require_no_run()
@@ -218,7 +230,9 @@ def register_scenario_changes(
                     dispatcher.settings.set_scenario_owner(name, owner)
                     scenario = dispatcher.lifecycle.registry.require(name)
                 components = scenario.active_artifact_ids()
-                answer = scenario_response(scenario.name, dispatcher.settings.scenario_owner(name), components)
+                answer = scenario_response(
+                    scenario.name, dispatcher.settings.scenario_owner(name), components, scenario.start
+                )
                 if run_start is not None:
                     answer["recipe_run"] = start_recipe_run(dispatcher.lifecycle.access, name, run_start).document()
                 return answer, 201 if created else 200

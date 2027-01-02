@@ -599,6 +599,7 @@ def test_a_scenario_activation_overrides_the_default_rule_and_applies_again_afte
                 "serves": True,
                 "served": {"weights": {active: 100}},
                 "model": None,
+                "start": {"kind": "default", "inputs": {}},
                 "job_parameters": {"trajectory": {}, "task": {}},
             }
             rule = {"module": "never", "config": {}}

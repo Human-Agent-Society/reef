@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import cast
 
+from reef.core.snapshot import RootSource
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
 
@@ -102,12 +103,16 @@ def creation_fields(payload: Mapping[str, object]) -> tuple[str, str | None, str
     return name, owner, cast(str | None, artifact_id), cast(str | None, component), serves, model
 
 
-def scenario_response(name: str, owner: str | None, components: dict[str, str]) -> dict[str, object]:
-    """Include the legacy artifact ID only for a single component."""
+def scenario_response(
+    name: str, owner: str | None, components: dict[str, str], start: RootSource
+) -> dict[str, object]:
+    """The answer of a creation. ``start`` is what the scenario was created from, so a client whose first answer was
+    lost can check it. The legacy artifact ID is there only for a single component."""
     answer: dict[str, object] = {
         "scenario": name,
         "owner": owner,
         "components": components,
+        "start": start.to_dict(),
     }
     if len(components) == 1:
         answer["artifact_id"] = next(iter(components.values()))
