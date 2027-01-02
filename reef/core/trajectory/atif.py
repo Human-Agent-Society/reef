@@ -1,7 +1,8 @@
 """ATIF construction and projections shared by the makers of samples and their consumers.
 
 No I/O or model calls live here. The standard steps hold the conversation. ``extra.reef.records`` holds a summary of
-each captured call (``call_summary``): its ID, its time, its artifact and its settings, without the conversation.
+each captured call (``call_summary``): its ID, its time, its artifact and its settings, without the conversation. Each
+generated reply names its call there (``reef.core.trajectory.source_calls``).
 A training component renders the steps into the tokens that it trains (``reef.core.trajectory.rendering``).
 """
 
@@ -25,6 +26,7 @@ from reef.core.trajectory import payloads
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, plain_message, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
 from reef.core.trajectory.payloads import ANTHROPIC, OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
+from reef.core.trajectory.source_calls import with_source_call
 from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import canonical_json, finite_float
 from reef.protocol.records import AgentRecord
@@ -209,7 +211,9 @@ class TrajectoryBuilder:
     each time. ``kept`` holds the summaries of the records when ``include_records`` is true and is empty otherwise.
     ``record_ids`` holds the ID of each record added, in order;
     ``first`` and ``last`` are the first and the last record added, both None exactly when none was added.
-    ``agent_tools`` holds the last request's tools in the engine's chat dialect.
+    ``agent_tools`` holds the last request's tools in the engine's chat dialect. ``call_tools`` holds the function tools
+    of each record of ``kept``, in the same order; a record with the tools of the record before it holds the same list
+    object.
     ``unfinished_entries`` is the number of entries at the end of ``entries`` that hold the last record's reply when
     that reply is unfinished (``unfinished_reason``), else 0. ``last_replies`` holds the reply messages of the last
     record when its reply is finished, which are then the end of ``history``, and is empty otherwise.
@@ -230,12 +234,14 @@ class TrajectoryBuilder:
     unfinished_entries: int = 0
     last_replies: list[Mapping[str, Any]] = field(default_factory=list)
     agent_tools: dict[str, Any] = field(default_factory=dict)
+    call_tools: list[list[dict[str, Any]]] = field(default_factory=list)
     history_provider: str = OPENAI_CHAT
 
     def add(self, record: AgentRecord) -> None:
         """Add the messages of ``record`` that the last record did not have, and its responses. The last agent step
         of the responses carries the ATIF ``metrics`` of the record's response (``response_metrics``): its token
-        counts, and its token IDs and log probabilities when the response has them.
+        counts, and its token IDs and log probabilities when the response has them. That step
+        also names its record (``with_source_call``).
 
         An unfinished reply, such as one that the user interrupted, has its ``unfinished_reason`` as finish reason, so
         it trains nothing. It stays only at the end of the trajectory: the request of the next record holds what the
@@ -307,6 +313,7 @@ class TrajectoryBuilder:
             metrics = {**(metrics or {}), "extra": ended}
         if metrics and reply and reply[-1] and reply[-1][-1].get("source") == "agent":
             reply[-1][-1] = {**reply[-1][-1], "metrics": metrics}
+        reply = with_source_call(reply, record.agent_record_id)
         self.entries.extend(reply)
         self.unfinished_entries = 0 if reason is None else len(reply)
         self.last_replies = list(responses) if reason is None else []
@@ -319,9 +326,27 @@ class TrajectoryBuilder:
         self.record_ids.append(record.agent_record_id)
         if self.include_records:
             self.kept.append(call_summary(record))
+            tools = self.agent_tools.get("tool_definitions", [])
+            same = bool(self.call_tools) and canonical_json(tools) == canonical_json(self.call_tools[-1])
+            self.call_tools.append(self.call_tools[-1] if same else tools)
         if self.first is None:
             self.first = record
         self.last = record
+
+    def records(self) -> list[dict[str, Any]]:
+        """``extra.reef.records``: the summary of each call. When the calls have different tools, the first summary and
+        each one whose tools differ from those of the call before it also hold them as ``tool_definitions``, an empty
+        list for a call without tools. When all calls have the same tools, the agent's ``tool_definitions`` are
+        those of each call."""
+        changed = [
+            index == 0 or tools is not self.call_tools[index - 1] for index, tools in enumerate(self.call_tools)
+        ]
+        if sum(changed) <= 1:
+            return list(self.kept)
+        return [
+            {**summary, "tool_definitions": tools} if is_changed else summary
+            for summary, tools, is_changed in zip(self.kept, self.call_tools, changed, strict=True)
+        ]
 
     def sample(self, reward: float | None = None, feedback: str | Mapping[str, Any] | None = None) -> TrajectorySample:
         """The ATIF trajectory of the records added, with ``reward`` and ``feedback``. Its ``schema_version`` is
@@ -343,7 +368,7 @@ class TrajectoryBuilder:
         agent.update(self.agent_tools)
         reef: dict[str, Any] = {"source_agent_record_id": primary, "reward": reward, "feedback": feedback}
         if self.include_records:
-            reef["records"] = list(self.kept)
+            reef["records"] = self.records()
         return TrajectorySample(
             {
                 "schema_version": "ATIF-v1.7",

@@ -21,7 +21,8 @@ from typing import Any
 from reef.core.chat_requests import prompt_text_parts
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
-from reef.core.trajectory.payloads import arguments_value, wrapped_arguments
+from reef.core.trajectory.payloads import arguments_value, reef_extension, wrapped_arguments
+from reef.core.trajectory.source_calls import CallSettings, function_tools, recorded_arguments, source_calls
 from reef.protocol.base import ReefError
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.images import IMAGE_TYPES, check_training_image
@@ -214,8 +215,23 @@ class RenderedTrajectory:
 def trajectory_tools(trajectory: Mapping[str, Any]) -> list[dict[str, Any]] | None:
     """The tools of an ATIF trajectory, as a chat template takes them: its agent's ``tool_definitions``, or None."""
     agent = trajectory.get("agent")
-    tools = agent.get("tool_definitions") if isinstance(agent, Mapping) else None
-    return [dict(tool) for tool in tools] if isinstance(tools, list) and tools else None
+    return function_tools(agent.get("tool_definitions")) if isinstance(agent, Mapping) else None
+
+
+@dataclass(frozen=True)
+class AgentTurn:
+    """One agent step of a trajectory as a turn of its chat conversation.
+
+    Values: ``position`` is the index of its message in the conversation, at least 0. ``settings`` are those of
+    the recorded call that generated it. When the trajectory does not name that call, as in an older or an imported
+    one, they are the agent's ``tool_definitions`` and the arguments of the last recorded call
+    (``recorded_template_arguments``). ``is_trained`` says whether the turn trains (``trained_turns``).
+    Purpose: ``agent_turns`` makes one for each agent step; ``render_trajectory`` renders the trained ones.
+    """
+
+    position: int
+    settings: CallSettings
+    is_trained: bool
 
 
 def trained_turns(
@@ -235,6 +251,14 @@ def trained_turns(
     is not a boolean; the trajectory has no agent step that trains, or its first trained step has no step before it. A trajectory that passes may still fail to render, with a chat template that
     does not render a trained turn after its own generation prompt.
     """
+    conversation, turns = agent_turns(trajectory, keep_images=keep_images)
+    return conversation, [turn.position for turn in turns if turn.is_trained]
+
+
+def agent_turns(
+    trajectory: Mapping[str, Any], *, keep_images: bool = False
+) -> tuple[list[dict[str, Any]], list[AgentTurn]]:
+    """The chat messages of ``trained_turns`` and every agent turn among them, in order, with the same errors."""
     steps = trajectory.get("steps") or []
     conversation = normalize_messages_for_template(
         atif_messages(trajectory, fold_replies=True), keep_images=keep_images
@@ -257,12 +281,15 @@ def trained_turns(
         invalid or step_finish_reason(step) in ABNORMAL_FINISH_REASONS
         for step, invalid in zip(agent_steps, invalid_arguments, strict=True)
     ]
-    agent_turns = [index for index, message in enumerate(conversation) if message["role"] == "assistant"]
-    trained = [
-        index
-        for index, is_copied, is_abnormal in zip(agent_turns, copied, abnormal, strict=True)
-        if not is_copied and not is_abnormal
+    positions = [index for index, message in enumerate(conversation) if message["role"] == "assistant"]
+    unnamed = CallSettings(last_call_arguments(trajectory), trajectory_tools(trajectory))
+    turns = [
+        AgentTurn(position, unnamed if call is None else call.settings, not is_copied and not is_abnormal)
+        for position, call, is_copied, is_abnormal in zip(
+            positions, source_calls(trajectory), copied, abnormal, strict=True
+        )
     ]
+    trained = [turn.position for turn in turns if turn.is_trained]
     if not trained:
         reasons = sorted(
             {
@@ -277,7 +304,7 @@ def trained_turns(
         )
     if trained[0] == 0:
         raise ValueError("a trajectory needs a system or user step before its first trained agent step")
-    return conversation, trained
+    return conversation, turns
 
 
 def render_trajectory(template: ChatTemplate, trajectory: Mapping[str, Any]) -> tuple[RenderedTrajectory, ...]:
@@ -285,10 +312,12 @@ def render_trajectory(template: ChatTemplate, trajectory: Mapping[str, Any]) -> 
 
     Each agent step that is not copied context trains, unless its call ended abnormally (``trained_turns``). An
     agent step with ``is_copied_context: true`` (ATIF's mark for a step copied from earlier context), or whose call
-    ended abnormally, is context: it renders, and it trains nothing. The tools are the agent's
-    ``tool_definitions``. The steps after the last trained turn train nothing and are left out.
+    ended abnormally, is context: it renders, and it trains nothing. The steps after the last trained turn train nothing
+    and are left out.
 
-    Each trained turn renders as its call did: the conversation before it with the generation prompt, then the turn.
+    Each trained turn renders as its call did: the conversation before it with the generation prompt, then the turn,
+    with the tools of that call and its ``chat_template_kwargs`` over the arguments of ``template``
+    (``AgentTurn.settings``).
     A turn continues the segment of the turn before it when its call's prompt extends that segment's tokens. Else it
     starts a new segment, as with a template that drops earlier turns' reasoning. Each segment's loss mask covers
     the tokens after its first generation prompt (``RenderedTrajectory``). A template that renders each turn as a
@@ -298,13 +327,16 @@ def render_trajectory(template: ChatTemplate, trajectory: Mapping[str, Any]) -> 
     trained step has no step before it; or the chat template does not render a trained turn after its own generation
     prompt.
     """
-    conversation, trained = trained_turns(trajectory)
-    tools = trajectory_tools(trajectory)
+    conversation, turns = agent_turns(trajectory)
     # Each segment is its tokens and the spans of its trained turns.
     segments: list[tuple[list[int], list[tuple[int, int]]]] = []
-    for index in trained:
-        prompt_ids = template.render(conversation[:index], tools, prompt=True)
-        turn_ids = template.render(conversation[: index + 1], tools, prompt=False)
+    for turn in turns:
+        if not turn.is_trained:
+            continue
+        arguments, tools = turn.settings.arguments, turn.settings.tools
+        call_template = template.with_arguments(arguments) if arguments else template
+        prompt_ids = call_template.render(conversation[: turn.position], tools, prompt=True)
+        turn_ids = call_template.render(conversation[: turn.position + 1], tools, prompt=False)
         if turn_ids[: len(prompt_ids)] != prompt_ids or len(turn_ids) <= len(prompt_ids):
             raise ValueError(
                 "the chat template does not render each turn as a prefix extension of its generation prompt, "
@@ -417,11 +449,13 @@ def teacher_candidates(sample: TrajectorySample) -> tuple[tuple[str, TeacherRequ
 def recorded_template_arguments(sample: TrajectorySample) -> Mapping[str, Any]:
     """The ``chat_template_kwargs`` of the request of the last call that ``sample`` recorded (``extra.reef.records``),
     or none: the arguments with which the serving engine rendered that call over its own."""
-    records = sample.metadata.get("records")
-    last = records[-1] if isinstance(records, list) and records else None
-    payload = last.get("payload") if isinstance(last, Mapping) else None
-    arguments = payload.get("chat_template_kwargs") if isinstance(payload, Mapping) else None
-    return arguments if isinstance(arguments, Mapping) else {}
+    return last_call_arguments(sample.trajectory)
+
+
+def last_call_arguments(trajectory: Mapping[str, Any]) -> Mapping[str, Any]:
+    """``recorded_template_arguments`` of an ATIF document."""
+    records = reef_extension(trajectory).get("records")
+    return recorded_arguments(records[-1]) if isinstance(records, list) and records else {}
 
 
 def needs_rendering(data: JobData) -> bool:
@@ -445,8 +479,8 @@ def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, t
     candidate's hint and teacher sequence; a candidate whose request fails to render drops, and a sample whose
     candidates all drop is left out. A teacher reads one student reply, so a sample with a teacher request or teacher
     candidates that renders as several segments is left out. A trajectory with tokens, such as a task rollout of the
-    component, and a task sample stay as they are. For text samples, the last request's ``chat_template_kwargs``
-    override the template's own arguments (``recorded_template_arguments``). Samples that share one document, as the
+    component, and a task sample stay as they are. A teacher's request renders with the
+    last request's ``chat_template_kwargs`` over the template's own arguments (``recorded_template_arguments``). Samples that share one document, as the
     times that a job trains one trajectory do (``read_job_data``), render once and share the result.
     """
     rendered = render_job_data(data, template)
@@ -574,7 +608,7 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
         segments: tuple[RenderedTrajectory, ...] = (sampled_student_sequence(sample.trajectory),)
     else:
         try:
-            segments = render_trajectory(sample_template, sample.trajectory)
+            segments = render_trajectory(template, sample.trajectory)
         except ValueError as exc:
             raise SampleLeftOutError(str(exc)) from exc
     max_tokens = sample.metadata.get("max_tokens")

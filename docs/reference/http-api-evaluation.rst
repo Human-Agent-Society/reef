@@ -1245,7 +1245,10 @@ calls; a read of one conversation leaves these files out. Each trajectory has th
 
    ``records`` : list
        One entry for each call: ``agent_record_id``, ``created_at``, ``artifact_id`` (null) and ``payload``. The payload
-       is without the conversation, the tools and the response, which the steps hold.
+       is without the conversation, the tools and the response, which the steps hold. When the calls have different
+       tools, the first entry and each entry whose tools differ from those of the entry before it also have
+       ``tool_definitions``, an empty list for a call without tools. Else ``agent.tool_definitions`` are the tools of
+       every call. The last agent step of each reply names its entry in ``extra.reef.agent_record_id``.
 
    ``reward`` : number or null
        The score, on each scored conversation of the last attempt. With several conversations, the call with which a
