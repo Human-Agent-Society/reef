@@ -217,7 +217,7 @@ Reads the settings of a scenario: the values that an update stored, and the valu
 
 **Request:** no body.
 
-**Response:** 200 with ``Cache-Control: no-store`` and:
+**Response:** 200 with ``Cache-Control: no-store``, an ``ETag`` for a conditional `update <#update-settings>`__, and:
 
 .. container:: config
 
@@ -243,12 +243,20 @@ Reads the settings of a scenario: the values that an update stored, and the valu
    ``effective_serving_config`` : object
        The serving fields that apply, with the deployment's values filled in.
 
+   ``serves`` : boolean
+       Whether the scenario serves. ``false`` after a creation with ``serves`` false, or an update with an empty
+       ``served``.
+
    ``served`` : object
        The served artifacts of each component, each with its weight.
 
    ``job_parameters`` : object
        The training backend's default parameters of a job, by sample kind. The ``parameters`` of a training merge into
        them.
+
+The ``ETag`` is a strong, quoted digest of the values that an update can change: ``artifact_evaluation``,
+``activation``, ``serving_config``, ``serves`` and ``served``. The same values have the same ``ETag``. It changes also
+when training activates a new artifact.
 
 **Example:**
 
@@ -263,7 +271,7 @@ Reads the settings of a scenario: the values that an update stored, and the valu
       {"scenario": "hello-reef", "artifact_evaluation": null, "activation": null,
        "effective_activation": {"module": "always", "config": {}},
        "serving_config": {}, "effective_serving_config": {"weights": {}},
-       "served": {"weights": {"artifact:a1": 100}}, "model": null,
+       "serves": true, "served": {"weights": {"artifact:a1": 100}}, "model": null,
        "job_parameters": {"trajectory": {}, "task": {}}}
 
 **Errors:**
@@ -343,7 +351,9 @@ Update settings
 Changes one or more settings of a scenario: which new artifacts become active, how Reef evaluates
 them, and what the scenario serves.
 
-**Request:** a JSON object with one or more of these keys. A left-out key changes nothing.
+**Request:** optional header ``If-Match`` with the ``ETag`` of the `settings <#read-settings>`__ that you read: Reef
+then changes nothing when they are different now. A service without this check sends no ``ETag`` and ignores the header,
+so look for the ``ETag`` first. The body is a JSON object with one or more of these keys. A left-out key changes nothing.
 
 .. container:: config
 
@@ -378,8 +388,10 @@ them, and what the scenario serves.
    ``component`` : string
        The component of ``served``. Needed when the scenario has several, not allowed with ``{}``.
 
-Reef applies ``artifact_evaluation`` and ``activation`` first, both or neither, then ``serving_config`` and ``served``.
-When a key fails, the keys before it stay changed.
+Reef checks every key before it changes anything, so a refused update changes nothing. Then it stores
+``artifact_evaluation``, ``activation`` and ``serving_config`` in one write, and applies ``served`` after it. When Reef
+stops between the two, or a training result arrives there (409 ``commit_pending``), the settings stay changed. Send the
+same keys again to complete the update. With ``If-Match``, read the new ``ETag`` first.
 
 **Response:** 200 with ``scenario`` and each changed setting under its own key:
 
@@ -418,13 +430,16 @@ When a key fails, the keys before it stay changed.
    400
        An empty body, an unknown key or an invalid value; the rule ``evaluated`` without ``artifact_evaluation``; an
        ``artifact_evaluation`` that the runtime cannot run; a field that the runtime refuses; ``served`` that the
-       runtime cannot hold at once, or whose bytes are missing; or a service without control.
+       runtime cannot hold at once, or whose bytes are missing; an ``If-Match`` that is not one strong quoted
+       ``ETag``; or a service without control.
    404
        An unknown scenario, or an unknown artifact in ``served``.
    409
        ``served`` while a training commit waits. Try again after the commit.
        ``evaluation_inputs_required`` means that the policy needs a digest. For ``evaluation_inputs_changed``,
        review the inputs and save the policy with the new digest.
+   412
+       The settings changed since you read the ``ETag`` of ``If-Match`` (``precondition_failed``). Read them again.
 
 Activation rules
 ~~~~~~~~~~~~~~~~

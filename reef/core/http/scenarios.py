@@ -11,6 +11,9 @@ from reef.protocol.base import ReefError
 
 #: The number of buckets for conversations. A weight is a number of buckets.
 BUCKET_COUNT = 100
+#: The keys of an update that change a scenario's stored settings. The update stores them in one write, and the ETag
+#: of the settings covers them.
+UPDATED_SETTINGS = ("artifact_evaluation", "activation", "serving_config")
 
 
 @dataclass(frozen=True)
@@ -113,8 +116,7 @@ def scenario_response(name: str, owner: str | None, components: dict[str, str]) 
 
 def check_update(payload: Mapping[str, object]) -> None:
     """Reject an empty body and unknown keys."""
-    settings = {"artifact_evaluation", "activation", "serving_config", "served", "component"}
-    if not payload or set(payload) - settings:
+    if not payload or set(payload) - {*UPDATED_SETTINGS, "served", "component"}:
         raise ValueError("expected artifact_evaluation, activation, serving_config or served settings")
 
 

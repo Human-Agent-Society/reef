@@ -4,6 +4,7 @@ scenario, its uploaded recipe directories and its training work."""
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from aiohttp import web
@@ -12,6 +13,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.recipe_rounds import check_recipe_run, start_recipe_run
+from reef.control.operations.scenario_update import settings_digest, update_scenario
 from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, RecipeSources, check_source_digest
 from reef.control.scenario.registration import ItemStart, ModelStart
@@ -21,7 +23,6 @@ from reef.core.http.errors import error_response
 from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.scenarios import (
     ScenarioRequestError,
-    TrafficWeights,
     artifact_selection,
     check_update,
     creation_fields,
@@ -32,6 +33,21 @@ from reef.core.http.scenarios import (
 from reef.core.http.web import add_public_route
 from reef.protocol.records import RequestType
 from reef.train.service.job_queue import cancel_scenario_job
+
+#: A strong quoted validator. The digest of a scenario's settings is one.
+STRONG_ETAG_PATTERN = re.compile(r'"([\x21\x23-\x7e]+)"')
+
+
+def if_match_digest(request: web.Request) -> str | None:
+    """The one strong quoted validator of the ``If-Match`` header of ``request``, without its quotes, or None without
+    the header. Raise ``ValueError`` for a weak or unquoted validator, a wildcard, a list, or a repeated header."""
+    headers = request.headers.getall("If-Match", ())
+    if not headers:
+        return None
+    match = STRONG_ETAG_PATTERN.fullmatch(headers[0].strip())
+    if match is None or len(headers) > 1:
+        raise ValueError("If-Match must be the single strong quoted ETag of the scenario's settings")
+    return match.group(1)
 
 
 def register_scenario_reads(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -46,7 +62,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
         result = await asyncio.to_thread(
             request_handling.dispatcher.settings.scenario_settings, request.match_info["scenario"]
         )
-        return web.json_response(result, headers={"Cache-Control": "no-store"})
+        return web.json_response(result, headers={"Cache-Control": "no-store", "ETag": f'"{settings_digest(result)}"'})
 
     async def list_artifacts(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
@@ -210,32 +226,21 @@ def register_scenario_changes(
         answer, status = await asyncio.to_thread(run_create)
         return web.json_response(answer, status=status)
 
-    async def update_scenario(request: web.Request) -> web.Response:
+    async def post_update(request: web.Request) -> web.Response:
         payload = await read_object(request)
         check_update(payload)
         component = update_component(payload)
-        name = request.match_info["scenario"]
-        dispatcher = request_handling.dispatcher
-
-        # A disconnected client can cancel the await, but cannot interrupt
-        # the ordered update between two accepted settings.
-        def apply_update() -> dict[str, object]:
-            result: dict[str, object] = {"scenario": name}
-            changes: dict[str, object] = {
-                key: payload[key] for key in ("artifact_evaluation", "activation") if key in payload
-            }
-            if changes:
-                result.update(evaluations.configure(name, changes))
-            if "serving_config" in payload:
-                result.update(dispatcher.settings.set_serving_config(name, payload["serving_config"]))
-            if "served" in payload:
-                if not isinstance(payload["served"], dict):
-                    raise ValueError("served must map artifact IDs to weights that sum to 100, or be empty")
-                served = TrafficWeights.from_json(payload["served"]).by_artifact
-                result.update(dispatcher.serving.set_served(name, served, component))
-            return result
-
-        return web.json_response(await asyncio.to_thread(apply_update))
+        # A disconnected client can cancel the await, but cannot interrupt the update between its two writes.
+        result = await asyncio.to_thread(
+            update_scenario,
+            request_handling.dispatcher,
+            evaluations,
+            request.match_info["scenario"],
+            payload,
+            component,
+            expected_digest=if_match_digest(request),
+        )
+        return web.json_response(result)
 
     async def delete_scenario(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(
@@ -266,7 +271,7 @@ def register_scenario_changes(
         )
 
     add_public_route(app, "scenarios.post_create_scenario", create_scenario)
-    add_public_route(app, "scenarios.post_update_scenario", update_scenario)
+    add_public_route(app, "scenarios.post_update_scenario", post_update)
     add_public_route(app, "scenarios.delete_scenario", delete_scenario)
     add_public_route(app, "scenarios.post_restore_selection", restore_selection)
     add_public_route(app, "scenarios.post_train_from_artifact", train_from_artifact)

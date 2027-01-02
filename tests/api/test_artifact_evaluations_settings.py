@@ -596,6 +596,7 @@ def test_a_scenario_activation_overrides_the_default_rule_and_applies_again_afte
                 "effective_activation": {"module": "always", "config": {}},
                 "serving_config": {},
                 "effective_serving_config": {"weights": {}},
+                "serves": True,
                 "served": {"weights": {active: 100}},
                 "model": None,
                 "job_parameters": {"trajectory": {}, "task": {}},
@@ -770,7 +771,7 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
         server, _ = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add")
-            dispatcher.settings.set_serving_config("s", {"weights": {"replicas": 2}})
+            dispatcher.settings.change_settings("s", {"serving_config": {"weights": {"replicas": 2}}})
             dispatcher.serving.set_served("s", {})
             routes = dispatcher.coordination.served_models
             assert routes.read_serving_config("s") == {}
@@ -787,7 +788,7 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
             response = await client.post(path, headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             accepted = await response.json()
-            dispatcher.settings.set_serving_config("s", {"weights": {"replicas": 3}})
+            dispatcher.settings.change_settings("s", {"serving_config": {"weights": {"replicas": 3}}})
             answer = await finished(client, accepted["evaluation_id"])
             assert answer["state"] == "finished", answer
             expected = override or {"replicas": 2}
