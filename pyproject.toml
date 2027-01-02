@@ -33,6 +33,7 @@ dependencies = [
     # of a stream when the model writes "[DONE]" (BerriAI/litellm#47832). From 1.115.0 it gives its logging worker an
     # ``on_discard`` callback, which the Slime rollouts' thread logging worker passes on.
     "litellm>=1.115.0",
+    "orjson>=3.10",  # Token IDs of engine requests and the events of token streams (reef.inference).
     "pyyaml",
     "reef-client>=0.20",
     "reef-eval>=0.1.1",

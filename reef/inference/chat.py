@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import jinja2
+import orjson
 
 from reef.core.chat_requests import prompt_text_parts
 from reef.core.errors import UpstreamStatusError
@@ -128,6 +129,20 @@ def engine_request_id(meta: Mapping[str, Any]) -> str | None:
     ``id`` or vLLM's ``request_id``, as a string; None when ``meta`` names neither."""
     value = meta.get("id") or meta.get("request_id")
     return None if value is None else str(value)
+
+
+def encode_native_request(payload: Mapping[str, Any]) -> bytes:
+    """``payload`` as JSON. Its own lists, which hold a prompt's token IDs, take a fifth of the time of ``json``.
+
+    The rest keeps ``json``'s encoding, which also has a form for NaN and for an int above 64 bits, so that an
+    engine sees and refuses such a sampling value."""
+    fields = (
+        json.dumps(name).encode()
+        + b": "
+        + (orjson.dumps(value) if type(value) is list else json.dumps(value).encode())
+        for name, value in payload.items()
+    )
+    return b"{" + b", ".join(fields) + b"}"
 
 
 class NativeGenerateClient(ABC):
@@ -335,6 +350,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
     def post_arguments(self, artifact: InferenceArtifact | None, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Forward ``REQUEST_SESSION_KEY`` to token-native engines for session-aware routing."""
         arguments = super().post_arguments(artifact, path, payload)
+        arguments.pop("json")
+        arguments["data"] = encode_native_request(payload)
+        arguments["headers"] = {"Content-Type": "application/json", **arguments["headers"]}
         session_key = REQUEST_SESSION_KEY.get()
         if session_key:
             headers = dict(arguments["headers"])
