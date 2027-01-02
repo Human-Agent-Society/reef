@@ -66,10 +66,11 @@ def test_a_separate_verifier_environment_belongs_to_its_trial():
 
 
 @pytest.mark.integration
-def test_a_docker_that_fails_or_is_missing_leaves_a_warning(tmp_path, monkeypatch, caplog):
-    stand_in(tmp_path, ["stuck__a__env"])
+def test_a_sandbox_that_stays_does_not_keep_the_others_and_a_missing_docker_is_logged(tmp_path, monkeypatch, caplog):
+    left = stand_in(tmp_path, ["stuck__a__env", "task__b__env"])
     monkeypatch.setenv("PATH", str(tmp_path))
-    assert remove_leftover_trials(["stuck__a"]) == []
+    assert remove_leftover_trials(["stuck__a", "task__b"]) == ["task__b__env"]
+    assert left.read_text() == "stuck__a__env" and "could not remove the sandbox stuck__a__env" in caplog.text
     (tmp_path / "docker").unlink()
     assert remove_leftover_trials(["stuck__a"]) == []
-    assert caplog.text.count("could not remove the sandboxes of killed trials") == 2
+    assert "could not look for the sandboxes of killed trials" in caplog.text

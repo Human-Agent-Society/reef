@@ -39,8 +39,8 @@ def remove_leftover_trials(trials: Collection[str]) -> list[str]:
     """Remove the containers, networks and volumes that the ended trials named ``trials`` left, and return their
     Compose projects.
 
-    Call it only for trials that no process runs. A Docker failure is logged and stops the removal: a leftover costs
-    resources, and the caller's own trials report a Docker that does not work.
+    Call it only for trials that no process runs. A Docker failure is logged, and the other projects are still removed:
+    a leftover costs resources, and the caller's own trials report a Docker that does not work.
     """
     removed: list[str] = []
     if not trials:
@@ -51,11 +51,16 @@ def remove_leftover_trials(trials: Collection[str]) -> list[str]:
             *docker("ps", "--all", "--filter", f"label={PROJECT_LABEL}", "--format", label).split(),
             *docker("network", "ls", "--filter", f"label={PROJECT_LABEL}", "--format", label).split(),
         ]
-        for project in trial_projects(found, trials):
-            docker("compose", "--project-name", project, "down", "--volumes", "--remove-orphans")
-            removed.append(project)
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("could not remove the sandboxes of killed trials: %s", exc)
+        logger.warning("could not look for the sandboxes of killed trials: %s", exc)
+        return removed
+    for project in trial_projects(found, trials):
+        try:
+            docker("compose", "--project-name", project, "down", "--volumes", "--remove-orphans")
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("could not remove the sandbox %s of a killed trial: %s", project, exc)
+        else:
+            removed.append(project)
     if removed:
         logger.info("removed the sandboxes of %d killed trials: %s", len(removed), ", ".join(removed))
     return removed
