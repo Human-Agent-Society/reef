@@ -115,6 +115,10 @@ PROCESS_ID = secrets.token_hex(16)
 REAP_LOCK = threading.Lock()
 #: The most bytes of each output stream that :meth:`RemoteSession.execute` returns: the last ones.
 MAX_OUTPUT_BYTES = 1024 * 1024
+#: The most bytes, packed or unpacked, and the most files, directories and links that a run can leave in its root. The
+#: copy is on the Reef host, and the run chooses its content: a gzip archive unpacks to a thousand times its size.
+MAX_RUN_BYTES = 2 * 1024**3
+MAX_RUN_FILES = 200_000
 #: The most seconds that a sandbox takes to pack or unpack a tree. The read or the write of a packed one has no limit of
 #: its own: the owner of the session ends it with :meth:`RemoteSession.close`.
 TREE_COPY_S = 1800.0
@@ -187,25 +191,17 @@ def pack(directory: Path) -> bytes:
     return buffer.getvalue()
 
 
-def keep_safe(member: tarfile.TarInfo, path: str) -> tarfile.TarInfo | None:
-    """tarfile's ``data`` filter, skipping what it refuses instead of failing the whole copy: a process leaves
-    such things in its home (pulseaudio's runtime link to an absolute path), and the rest must still come back."""
-    try:
-        return tarfile.data_filter(member, path)
-    except tarfile.FilterError:
-        logger.debug("left %s in the sandbox: it would land outside the copy", member.name)
-        return None
-
-
 def unpack(data: bytes, directory: Path) -> None:
-    """Replace ``directory``'s contents with the archive's; a member that would land outside it, or link there,
-    is left out."""
+    """Replace ``directory``'s contents with the archive's, within ``MAX_RUN_BYTES`` and ``MAX_RUN_FILES``.
+
+    A member that would land outside it, or link there, is left out (:func:`unpack_untrusted`): a process leaves such
+    things in its home, as pulseaudio does with its runtime link to an absolute path, and the rest must still come
+    back. Raise :class:`UntrustedArchiveError` for an archive over a limit, and keep ``directory`` as it was.
+    """
     directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="reef-copy-", dir=directory.parent) as temporary:
         staged = Path(temporary) / "root"
-        staged.mkdir()
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-            archive.extractall(staged, filter=keep_safe)
+        unpack_untrusted(io.BytesIO(data), staged, max_bytes=MAX_RUN_BYTES, max_files=MAX_RUN_FILES)
         if directory.exists():
             shutil.rmtree(directory)
         staged.replace(directory)
@@ -408,7 +404,11 @@ class RemoteExecutor(ProgramExecutor):
                 readonly_paths=readonly_paths,
             )
         finally:
-            session.close()
+            # The program's own end is the outcome. A sandbox that the provider did not stop ends at its timeout.
+            try:
+                session.close()
+            except ProgramLaunchError as exc:
+                logger.warning("%s: %s", exc, exc.__cause__)
 
 
 class RemoteSession(ProgramExecutor):
@@ -671,14 +671,24 @@ class RemoteSession(ProgramExecutor):
         )
 
     def pull(self, root: Path, relative: str = "") -> None:
-        """Replace ``root / relative`` with what the sandbox holds there now."""
+        """Replace ``root / relative`` with what the sandbox holds there now.
+
+        The run chose what that is, so the copy has limits. Raise :class:`UntrustedArchiveError`, and keep
+        ``root / relative`` as it was, for more than ``MAX_RUN_BYTES``, packed or unpacked, or ``MAX_RUN_FILES``.
+        """
         remote = remote_root(root) + (f"/{relative}" if relative else "")
         archive = f"/tmp/reef-pull-{secrets.token_hex(6)}.tgz"
-        self.run(f"tar czf {archive} -C {shlex.quote(remote)} .")
         try:
+            # An archive over the limit comes back empty, so the host never holds more than the limit of it.
+            self.run(
+                f"tar czf {archive} -C {shlex.quote(remote)} . &&"
+                f' if [ "$(wc -c < {archive})" -gt {MAX_RUN_BYTES} ]; then : > {archive}; fi'
+            )
             data = self.read_file(archive)
         finally:
             self.run(f"rm -f {archive}")
+        if not data:
+            raise UntrustedArchiveError(f"its archive holds more than {MAX_RUN_BYTES} bytes")
         unpack(data, root / relative if relative else root)
 
     def stop_pumps(self) -> None:

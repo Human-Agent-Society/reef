@@ -360,7 +360,7 @@ def test_only_the_implicit_binary_resolves_once_and_mounts_its_vendor_tree_reado
     seen = []
 
     def launch(executor, argv, **kwargs):
-        seen.append(executor.bwrap_argv(argv, **{k: v for k, v in kwargs.items() if k != "timeout"}))
+        seen.append(executor.bwrap_argv(argv, **{k: v for k, v in kwargs.items() if k not in ("timeout", "env")}))
         return LocalExecutor().launch(argv, **kwargs)
 
     monkeypatch.setattr(BwrapExecutor, "launch", launch)

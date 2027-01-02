@@ -234,9 +234,17 @@ class ScenarioRegistry:
         with self._lock:
             return dict(self._preload_errors)
 
-    def record_preload_error(self, scenario: str, error: str) -> None:
+    def record_preload_error(self, scenario: str, error: str) -> bool:
+        """Keep ``error`` as why ``scenario`` does not preload, until it loads or is deleted. Return whether it differs
+        from the error that was kept."""
         with self._lock:
+            changed = self._preload_errors.get(scenario) != error
             self._preload_errors[scenario] = error
+        return changed
+
+    def forget_preload_error(self, scenario: str) -> None:
+        with self._lock:
+            self._preload_errors.pop(scenario, None)
 
     def touch(self, scenario: str) -> None:
         """Record a use of a loaded scenario. A scenario that is not loaded is ignored."""
@@ -739,6 +747,7 @@ class ScenarioRegistry:
         with self._lock:
             self._scenarios[scenario] = current
             self.last_used_at[scenario] = time.monotonic()
+            self._preload_errors.pop(scenario, None)
         self.lifecycle.scenario_loaded(current)
         return current
 

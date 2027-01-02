@@ -248,7 +248,8 @@ Tell Reef the addresses that others use, and keep the engine addresses private:
      - An inference address that harness clients reach
    * - ``reef.served-url``
      - For the rounds of a recipe, ``reef.recipe-api-url``
-     - An inference address that the other services and the sandboxes of the rounds reach
+     - An inference address that the other services and the sandboxes of the rounds reach. Their requests carry a
+       token, so use HTTPS where the network between them is not private
    * - ``reef.recipe-api-url``
      - Unset: Reef refuses the start of a run
      - A control address that the sandboxes of the rounds reach

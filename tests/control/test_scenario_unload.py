@@ -218,6 +218,38 @@ def test_queued_work_keeps_its_instance_until_the_running_job_commits(tmp_path, 
         dispatcher.close()
 
 
+@pytest.mark.property
+@settings(max_examples=15, deadline=None)
+@given(
+    st.lists(st.tuples(st.sampled_from(["request", "load", "unload"]), st.sampled_from(["a", "b", "c"])), max_size=8)
+)
+@example([("request", "a"), ("load", "b")])
+@example([("request", "a"), ("unload", "a")])
+def test_a_scenario_stays_loaded_until_its_trainer_took_every_queued_request(steps):
+    with TemporaryDirectory() as root:
+        dispatcher = make_dispatcher(
+            Path(root), backend=StepJobs(Path(root) / "c"), admission=ScenarioLimits(max_loaded_scenarios=2)
+        )
+        try:
+            # No worker runs, so each request is only in the queue, as in the moment before its worker reads it.
+            dispatcher.stop_local_cycles()
+            waiting: set[str] = set()
+            for index, (step, name) in enumerate(steps):
+                try:
+                    if step == "unload":
+                        assert not (dispatcher.lifecycle.unload_if_idle(name) and name in waiting)
+                    else:
+                        dispatcher.lifecycle.create_scenario(name)
+                        if step == "request":
+                            dispatcher.records.accept_request(name, train_body(), request_id=f"request-{index}")
+                            waiting.add(name)
+                except ScenarioCapacityFullError:
+                    assert len(waiting) == 2 and name not in waiting
+                assert waiting <= set(loaded_names(dispatcher))
+        finally:
+            dispatcher.close()
+
+
 @pytest.mark.integration
 def test_recipe_rounds_and_inflight_locks_delay_eviction_until_every_owner_is_done(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path)

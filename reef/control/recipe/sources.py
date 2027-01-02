@@ -10,12 +10,15 @@ starts (``reef.control.recipe.directory``).
 
 from __future__ import annotations
 
+import errno
+import gzip
 import hashlib
 import io
 import os
 import re
 import tarfile
 import tempfile
+import zlib
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
@@ -33,6 +36,11 @@ MAX_UNPACKED_BYTES = 64 * 1024 * 1024
 MAX_SOURCE_ENTRIES = 10_000
 #: A source's name: the SHA-256 of its bytes, as 64 lowercase hexadecimal digits.
 SOURCE_DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
+#: The errors of a write that the names in a source cause on every machine: a name that is too long, a name that is both
+#: a file and a directory, and a name that the file system refuses.
+UNUSABLE_NAME_ERRNOS = frozenset(
+    {errno.ENAMETOOLONG, errno.EEXIST, errno.ENOTDIR, errno.EISDIR, errno.EINVAL, errno.EILSEQ}
+)
 
 
 class RecipeSourceError(ConfigError):
@@ -70,8 +78,9 @@ def unpack_source(data: bytes, directory: Path) -> None:
 
     Only regular files and directories unpack, each inside ``directory`` (``tarfile``'s ``data`` filter), at most
     ``MAX_SOURCE_ENTRIES`` entries and ``MAX_UNPACKED_BYTES`` of files. ``RecipeSourceError`` for anything else, such
-    as a link, a device, a path out of the directory, or bytes that are no ``tar.gz``. The recipe process calls it;
-    control never does.
+    as a link, a device, a path out of the directory, names that no directory can hold, or bytes that are no
+    ``tar.gz``. An ``OSError`` says nothing about the source: this machine could not write it, such as on a full
+    disk, and the same source can unpack later.
     """
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
@@ -84,7 +93,11 @@ def unpack_source(data: bytes, directory: Path) -> None:
                 if not (member.isfile() or member.isdir()):
                     raise RecipeSourceError(f"recipe source entry {member.name!r} is not a file or a directory")
             archive.extractall(directory, members=members, filter="data")
-    except (tarfile.TarError, EOFError, OSError) as exc:
+    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
+        raise RecipeSourceError(f"the recipe source does not unpack: {exc}") from exc
+    except OSError as exc:
+        if exc.errno not in UNUSABLE_NAME_ERRNOS:
+            raise
         raise RecipeSourceError(f"the recipe source does not unpack: {exc}") from exc
 
 
