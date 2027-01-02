@@ -273,6 +273,8 @@ def message_field(
     leaves the key out of the JSON when the field equals ``default``. ``null_is_missing`` reads null as a missing key.
     ``key_required`` refuses JSON without the key although the constructor has a default.
     """
+    # The caller can change its object later. The declaration keeps the value of now.
+    default, missing = copy.deepcopy(default), copy.deepcopy(missing)
     declaration = FieldDeclaration(
         json_key,
         codec,
@@ -284,6 +286,8 @@ def message_field(
     metadata = {FIELD_DECLARATION: declaration}
     if default is ABSENT:
         return dataclasses.field(metadata=metadata)
+    # A wrong default fails here, also one that ``missing`` does not hold.
+    declaration.settle(default)
     # A copy for each message, so that no two share a mutable default.
     return dataclasses.field(default_factory=lambda: copy.deepcopy(default), metadata=metadata)
 
