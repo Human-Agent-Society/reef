@@ -25,7 +25,7 @@ call stream POST /v1/chat/completions '{"model": "active", "stream": true, "mess
   -H 'x-reef-scenario: demo' --contains READY --contains agent_record_id --contains '[DONE]'
 call unknown POST /v1/chat/completions '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}' -H 'x-reef-scenario: missing' --expect 404
 call record GET "/reef/scenarios/demo/records/$receipt" --contains '"content": "Hi"' --contains READY
-test "$(wc -l < "$D/provider-calls.jsonl")" = 2
+test "$(wc -l < "$D/provider-calls.jsonl")" -eq 2
 ```
 
 ## Gotchas
