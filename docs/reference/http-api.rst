@@ -464,6 +464,8 @@ Start, read, cancel, retry and resume evaluations; read their rollouts, calls an
      - Find an evaluation by its start ID
    * - `GET /reef/scenarios/{scenario}/evaluations <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations>`__
      - List evaluations
+   * - `GET /reef/namespaces/{owner}/evaluations <http-api-evaluation.rst#get-reef-namespaces-owner-evaluations>`__
+     - List the evaluations of an owner
    * - `GET /reef/scenarios/{scenario}/evaluations/{evaluation_id} <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations-evaluation-id>`__
      - Read an evaluation
    * - `GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations-evaluation-id-rollouts>`__

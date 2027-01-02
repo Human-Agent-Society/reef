@@ -36,7 +36,10 @@ from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.evaluations import (
     AcceptedStart,
+    EvaluationKey,
+    EvaluationPosition,
     EvaluationSource,
+    EvaluationState,
     KeyedEvaluationStore,
     StoredEvaluation,
     check_evaluation_start_id,
@@ -122,6 +125,11 @@ def agent_counts(totals: RolloutCallTotals) -> dict[int, int]:
     return {attempt: found.count for (attempt, caller), found in totals.items() if caller == "agent"}
 
 
+def next_position(keys: Sequence[EvaluationKey], limit: int) -> EvaluationPosition | None:
+    """The ``before`` of the page after ``keys``, a page of at most ``limit``: None after the last evaluation."""
+    return keys[-1].position if len(keys) == limit else None
+
+
 class EvaluationReads(EvaluationCallReads):
     """Reads the artifact evaluations of a service's scenarios, their rollouts, and the calls of their rollouts.
 
@@ -133,9 +141,9 @@ class EvaluationReads(EvaluationCallReads):
     guards ``ended_summaries``.
 
     Purpose: service assembly shares one reader across evaluation queries and result processing. The read routes
-    call ``get``, ``find_start``, ``newest``, ``newest_for_list``, ``status_json``, ``summaries_json``, ``rollout_page_json``,
-    ``rollouts_json``, ``calls_json``, ``call_json``, ``trajectories_json``, ``exported_rollouts`` and
-    ``rollout_trajectories``. No method changes an evaluation or a rollout. ``status_json`` caches saved progress.
+    call ``get``, ``find_start``, ``newest``, ``page_json``, ``status_json``, ``summaries_json``,
+    ``rollout_page_json``, ``rollouts_json``, ``calls_json``, ``call_json``, ``trajectories_json``,
+    ``exported_rollouts`` and ``rollout_trajectories``. No method changes an evaluation or a rollout. ``status_json`` caches saved progress.
     ``rollout_views`` caches the call totals of an ended rollout.
     """
 
@@ -433,55 +441,74 @@ class EvaluationReads(EvaluationCallReads):
             view = {**stored.to_json(include_task_digests=include_task_digests), "progress": progress}
             yield view, entry is not None and entry.saved
 
-    def summaries_json(self, scenario: str, *, limit: int = 50) -> list[dict[str, object]]:
-        """At most ``limit`` evaluations of ``scenario``, newest first, each as its ``evaluation_summary`` with its
-        ``progress`` and its ``start_id``: the ID of the start that made it, null for a start without an ID.
+    def page_json(
+        self,
+        scenario: str,
+        *,
+        limit: int,
+        state: EvaluationState | None = None,
+        before: EvaluationPosition | None = None,
+        summary: bool = False,
+    ) -> tuple[list[dict[str, object]], EvaluationPosition | None]:
+        """At most ``limit`` evaluations of ``scenario`` in ``state`` and after ``before``, newest first, and the
+        ``before`` of the next page: None after the last one. Each is its ``summaries_json`` with ``summary``, else its
+        ``status_json``. An evaluation that leaves ``state`` during the read is not in the page."""
+        with self.source.evaluation_store(scenario) as store:
+            keys = store.newest_keys(limit=limit, state=state, before=before)
+            read = () if summary else store.read_for_list([key.evaluation_id for key in keys])
+        if summary:
+            views = self.summaries_json(scenario, keys)
+        else:
+            by_id = {stored.evaluation_id: stored for stored in read}
+            views = self.status_json(
+                scenario, [by_id[key.evaluation_id] for key in keys if key.evaluation_id in by_id]
+            )
+        return [view for view in views if state in (None, view["state"])], next_position(keys, limit)
+
+    def summaries_json(self, scenario: str, keys: Sequence[EvaluationKey] | None = None) -> list[dict[str, object]]:
+        """The evaluations ``keys`` of ``scenario``, by default its 50 newest, each as its ``evaluation_summary`` with
+        its ``progress`` and its ``start_id``: the ID of the start that made it, null for a start without an ID.
 
         The summary of an ended evaluation does not change until a retry or a resume gives it a new
         ``finished_at``. ``ended_summaries`` keeps it under ``(scenario, evaluation_id, finished_at)``, once
         ``ended_progress`` holds its saved progress, for at most ``ENDED_PROGRESS_ENTRIES`` evaluations in the order of
         their last use. So a list reads and parses the request and the result of an ended evaluation once.
         """
-        with self.source.evaluation_store(scenario) as store:
-            ends = store.newest_ends(limit=limit)
-            with self.ended_summaries_lock:
-                kept = {
-                    evaluation_id: self.ended_summaries[key]
-                    for evaluation_id, finished_at in ends
-                    if finished_at is not None
-                    and (key := (scenario, evaluation_id, finished_at)) in self.ended_summaries
-                }
-                for evaluation_id, finished_at in ends:
-                    if evaluation_id in kept:
-                        self.ended_summaries.move_to_end((scenario, evaluation_id, cast(float, finished_at)))
-            read = store.read_for_list([evaluation_id for evaluation_id, _ in ends if evaluation_id not in kept])
-            listed = [evaluation_id for evaluation_id, _ in ends]
-            start_ids = store.start_ids(listed) if isinstance(store, KeyedEvaluationStore) else {}
-        for stored, (view, saved) in zip(read, self.status_views(scenario, read), strict=True):
-            summary = kept[stored.evaluation_id] = evaluation_summary(view)
-            if stored.finished_at is not None and saved:
-                with self.ended_summaries_lock:
-                    self.ended_summaries[(scenario, stored.evaluation_id, stored.finished_at)] = summary
-                    if len(self.ended_summaries) > ENDED_PROGRESS_ENTRIES:
-                        self.ended_summaries.popitem(last=False)
+        if keys is None:
+            with self.source.evaluation_store(scenario) as store:
+                keys = store.newest_keys()
+        kept: dict[str, dict[str, object]] = {}
+        with self.ended_summaries_lock:
+            for listed in keys:
+                if listed.finished_at is None:
+                    continue
+                key = (scenario, listed.evaluation_id, listed.finished_at)
+                if key in self.ended_summaries:
+                    kept[listed.evaluation_id] = self.ended_summaries[key]
+                    self.ended_summaries.move_to_end(key)
+        unread = [listed.evaluation_id for listed in keys if listed.evaluation_id not in kept]
+        if unread:
+            with self.source.evaluation_store(scenario) as store:
+                read = store.read_for_list(unread)
+                start_ids = store.start_ids(unread) if isinstance(store, KeyedEvaluationStore) else {}
+            for stored, (view, saved) in zip(read, self.status_views(scenario, read), strict=True):
+                summary = {**evaluation_summary(view), "start_id": start_ids.get(stored.evaluation_id)}
+                kept[stored.evaluation_id] = summary
+                if stored.finished_at is not None and saved:
+                    with self.ended_summaries_lock:
+                        self.ended_summaries[(scenario, stored.evaluation_id, stored.finished_at)] = summary
+                        if len(self.ended_summaries) > ENDED_PROGRESS_ENTRIES:
+                            self.ended_summaries.popitem(last=False)
         # An evaluation that was deleted between the two reads is not listed.
-        return [
-            {**kept[evaluation_id], "start_id": start_ids.get(evaluation_id)}
-            for evaluation_id in listed
-            if evaluation_id in kept
-        ]
+        return [dict(kept[listed.evaluation_id]) for listed in keys if listed.evaluation_id in kept]
 
     def newest(self, scenario: str, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
         """At most ``limit`` evaluations of ``scenario``, newest first."""
         with self.source.evaluation_store(scenario) as store:
             return store.newest(limit=limit)
 
-    def newest_for_list(self, scenario: str, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
-        """At most ``limit`` evaluations of ``scenario`` for an HTTP list, newest first."""
-        with self.source.evaluation_store(scenario) as store:
-            return store.newest_for_list(limit=limit)
-
 
 __all__ = [
     "EvaluationReads",
+    "next_position",
 ]

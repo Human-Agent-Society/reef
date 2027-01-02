@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -20,7 +20,7 @@ from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
-from reef.storage.scenario.evaluations import EvaluationStore
+from reef.storage.scenario.evaluations import EvaluationKey, EvaluationPosition, EvaluationState, EvaluationStore
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.records import AppendResult, RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainingState
@@ -302,6 +302,30 @@ class OwnerReads(ABC):
         """The owner of each of ``scenarios`` that has stored state: the owner in its settings, or its own name when
         they give none. A scenario that is archived, or that has no stored state yet, is left out."""
 
+    @abstractmethod
+    def newest_evaluations(
+        self,
+        scenarios: Collection[str],
+        *,
+        limit: int,
+        state: EvaluationState | None = None,
+        before: EvaluationPosition | None = None,
+    ) -> tuple[tuple[str, EvaluationKey], ...]:
+        """The first ``limit`` keys of the merged ``EvaluationStore.newest_keys`` of ``scenarios``, each with its
+        scenario. A scenario without stored state has none."""
+
+    @abstractmethod
+    def evaluation_reads(self, scenario: str) -> AbstractContextManager[EvaluationStore]:
+        """The evaluation store of ``scenario`` for reads, valid until the block ends. ``ScenarioNotFoundError`` for a
+        scenario without stored state, such as an archived one."""
+
+
+def owner_reads(storage: ScenarioStorage) -> OwnerReads:
+    """``storage`` as ``OwnerReads``; ``NotImplementedError`` without the capability."""
+    if not isinstance(storage, OwnerReads):
+        raise NotImplementedError("this scenario storage cannot list the scenarios of an owner")
+    return storage
+
 
 __all__ = [
     "OwnerReads",
@@ -310,4 +334,5 @@ __all__ = [
     "ScenarioStore",
     "ScenarioStoreConflictError",
     "StoredRecipeError",
+    "owner_reads",
 ]
