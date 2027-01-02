@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
 from argparse import Namespace
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -164,6 +165,22 @@ def replace_adapter_task_weights_from_backup(adapter_tasks, backup_weights):
     return BackupAdapterTasks(adapter_tasks, backup_weights)
 
 
+@torch.no_grad()
+def scale_split_adapter_inputs(model: torch.nn.Module) -> None:
+    """Give a split LoRA-A matrix the values' scale of the whole matrix.
+
+    Bridge draws each GPU's part of LoRA-A with ``xavier_normal_``, whose standard deviation follows the size of the
+    tensor it gets. A part of a matrix that is split by its input features would start too large, by almost the
+    square root of the number of parts.
+    """
+    for name, module in model.named_modules():
+        if not is_megatron_lora_parameter(name) or not name.endswith(".linear_in"):
+            continue
+        weight = module.weight
+        if getattr(weight, "tensor_model_parallel", False):
+            weight.mul_(math.sqrt(sum(weight.shape) / (module.input_size + module.output_size)))
+
+
 def apply_megatron_lora(
     model: torch.nn.Module,
     args: Namespace,
@@ -191,6 +208,9 @@ def apply_megatron_lora(
         lora_kwargs["target_modules"] = list(target_modules)
 
     model = lora_cls(**lora_kwargs)(model, training=True)
+    # With CPU initialization, Megatron draws the whole matrix and splits it.
+    if not getattr(args, "use_cpu_initialization", False):
+        scale_split_adapter_inputs(model)
     trainable = [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
     if not trainable:
         raise RuntimeError("Megatron Bridge LoRA produced no trainable parameters")
@@ -209,41 +229,42 @@ def apply_megatron_lora(
 
 
 @torch.no_grad()
-def collect_lora_train_metrics(model: Sequence[torch.nn.Module]) -> dict[str, float]:
-    """Summarize adapter-only trainability and the post-step LoRA-B update with one host sync per device."""
+def count_lora_parameters(
+    model: Sequence[torch.nn.Module], counts_here: Callable[[torch.nn.Parameter], bool]
+) -> torch.Tensor:
+    """Count this rank's part of the adapter, without a host sync.
 
-    adapter_parameters = 0
-    base_trainable_parameters = 0
-    device_totals: dict[torch.device, list[torch.Tensor]] = {}
+    Values: ``counts_here`` is false for a parameter that another tensor-parallel rank holds too and counts. The
+    result has a row for the parameters of the model-parallel group and one for those of the expert group. Each row
+    holds the trainable adapter values, the trainable base values, and the nonzero count and L1 norm of LoRA-B.
+    Purpose: the sum of each row over its group describes the whole model (``lora_train_metrics``).
+    """
+    totals: torch.Tensor | None = None
     for model_chunk in model:
         for name, parameter in model_chunk.named_parameters():
+            if totals is None:
+                totals = torch.zeros(2, 4, dtype=torch.float64, device=parameter.device)
+            if not counts_here(parameter):
+                continue
+            # Megatron marks the parameters of the expert topology with ``allreduce=False``.
+            row = totals[0 if getattr(parameter, "allreduce", True) else 1]
             is_adapter = is_megatron_lora_parameter(name)
             if parameter.requires_grad:
-                if is_adapter:
-                    adapter_parameters += parameter.numel()
-                else:
-                    base_trainable_parameters += parameter.numel()
+                row[0 if is_adapter else 1] += parameter.numel()
             if is_adapter and ".linear_out." in name:
                 detached = parameter.detach()
-                dev = detached.device
-                nonzero = torch.count_nonzero(detached)
-                l1 = detached.abs().sum(dtype=torch.float32)
-                if dev not in device_totals:
-                    device_totals[dev] = [nonzero, l1]
-                else:
-                    device_totals[dev][0] = device_totals[dev][0] + nonzero
-                    device_totals[dev][1] = device_totals[dev][1] + l1
+                row[2] += torch.count_nonzero(detached).to(totals.device)
+                row[3] += detached.abs().sum(dtype=torch.float32).to(totals.device)
+    return torch.zeros(2, 4, dtype=torch.float64) if totals is None else totals
 
-    lora_b_nonzero = 0.0
-    lora_b_l1 = 0.0
-    for nonzero, l1 in device_totals.values():
-        pair = torch.stack([nonzero.to(torch.float64), l1.to(torch.float64)]).tolist()
-        lora_b_nonzero += pair[0]
-        lora_b_l1 += pair[1]
 
+def lora_train_metrics(totals: torch.Tensor) -> dict[str, float]:
+    """Summarize adapter-only trainability and the post-step LoRA-B update with one host sync."""
+
+    adapter, base, nonzero, l1 = totals.sum(dim=0).tolist()
     return {
-        "train/lora_trainable_parameters": float(adapter_parameters),
-        "train/lora_base_trainable_parameters": float(base_trainable_parameters),
-        "train/lora_b_nonzero": lora_b_nonzero,
-        "train/lora_b_l1": lora_b_l1,
+        "train/lora_trainable_parameters": adapter,
+        "train/lora_base_trainable_parameters": base,
+        "train/lora_b_nonzero": nonzero,
+        "train/lora_b_l1": l1,
     }

@@ -22,6 +22,7 @@ monkey_patch_torch_dist()
 
 # isort: split
 from megatron.core import mpu
+from megatron.core.tensor_parallel import param_is_not_tensor_parallel_duplicate
 from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
@@ -42,7 +43,8 @@ from reef.train.slime_backend.reef_adapters.megatron.attention_backend import (
 )
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
-    collect_lora_train_metrics,
+    count_lora_parameters,
+    lora_train_metrics,
     megatron_lora_enabled,
     zero_megatron_lora_adapters,
 )
@@ -262,7 +264,10 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             # Slime backed up the actor's weights at the end of the rollout, which the teacher can compare.
             self.self_teacher.record_skipped_rollout(self.weights_backuper.get)
         if megatron_lora_enabled(self.args):
-            record_worker_metrics(collect_lora_train_metrics(self.model))
+            totals = count_lora_parameters(self.model, param_is_not_tensor_parallel_duplicate)
+            torch.distributed.all_reduce(totals[0], group=mpu.get_model_parallel_group())
+            torch.distributed.all_reduce(totals[1], group=mpu.get_expert_tensor_model_pipeline_parallel_group())
+            record_worker_metrics(lora_train_metrics(totals))
         return result
 
     def _get_rollout_data(self, rollout_data_ref):

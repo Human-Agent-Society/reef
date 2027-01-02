@@ -102,6 +102,9 @@ def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
     )
     _StubTimer.reset()
     _stub_module(monkeypatch, "megatron.core", mpu=types.SimpleNamespace(get_data_parallel_group=lambda: "dp"))
+    _stub_module(
+        monkeypatch, "megatron.core.tensor_parallel", param_is_not_tensor_parallel_duplicate=lambda _parameter: True
+    )
     _stub_module(monkeypatch, "slime.observability.timer", timer=_stub_timer_decorator, Timer=_StubTimer)
     _stub_module(
         monkeypatch, "torch_memory_saver", torch_memory_saver=types.SimpleNamespace(disable=lambda: nullcontext())
@@ -109,7 +112,8 @@ def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
     _stub_module(
         monkeypatch,
         "reef.train.slime_backend.reef_adapters.megatron.lora",
-        collect_lora_train_metrics=lambda _model: {},
+        count_lora_parameters=lambda _model, _counts_here: torch.zeros(2, 4),
+        lora_train_metrics=lambda _totals: {},
         megatron_lora_enabled=lambda _args: False,
         zero_megatron_lora_adapters=lambda _model: None,
     )
