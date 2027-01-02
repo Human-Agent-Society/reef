@@ -109,8 +109,8 @@ class SQLWorkClaims(SQLWorkPart):
 
     @cached_property
     def ready(self) -> ColumnElement[bool]:
-        """Whether an item waits for no more than a worker: it is queued, available at ``look_moment``, and has no
-        earlier open item of its serial key."""
+        """Whether an item waits for no more than a worker: it is queued, available at ``look_moment``, and its
+        serial key has no earlier open item and no held one."""
         return ready_item(self.table, bindparam("look_moment"))
 
     @cached_property
