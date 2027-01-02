@@ -507,9 +507,9 @@ def test_a_tokenizer_that_encodes_control_tokens_in_a_message_as_text_keeps_the_
     tokenizer.sanitize_control_tokens = True
     template = TokenizerChatTemplate(tokenizer)
     assert template.shared_encoder.encoder is None
-    sanitized = template.render(messages, None, prompt=True)
-    end = tokenizer.convert_tokens_to_ids("<|im_end|>")
-    assert sanitized.count(end) == plain.count(end) - 1
+    assert template.render(messages, None, prompt=True) == plain
+    # Only the end of the turn, which the template writes.
+    assert plain.count(tokenizer.convert_tokens_to_ids("<|im_end|>")) == 1
 
 
 def test_a_tokenizer_without_an_exact_copy_keeps_the_full_encode(monkeypatch) -> None:
