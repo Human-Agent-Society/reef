@@ -1,8 +1,9 @@
 """The sampling values that SGLang's ``/generate`` can take without harm to other calls.
 
 SGLang 0.5 checks few of them itself. It answers 500 for an unknown field and for some unexpected types. It accepts
-others in its HTTP process, and its scheduler process then fails to decode or use them, which stops the engine with
-every call that it runs. So Reef checks the whole object before it sends one.
+others in its HTTP process, and its scheduler process then fails to use them, which stops the engine with every call
+that it runs. So Reef checks the whole object before it sends one. The types are those of ``SamplingParams``, which
+the scheduler's message decoder also requires once ``SGLANG_USE_PICKLE_IPC`` is off.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ FLOAT32_MAX = (2 - 2**-23) * 2.0**127
 class NumberRange:
     """The numbers from ``low`` to ``high``, which are finite. ``whole`` allows only ints.
 
-    A bool is not a number here. An int has at most 64 bits, because SGLang's processes exchange MessagePack."""
+    A bool is not a number here. An int has at most 64 bits, the limit of MessagePack between SGLang's processes."""
 
     low: float
     high: float
