@@ -967,6 +967,60 @@ def test_a_group_that_starts_for_an_artifact_checks_the_override_before_it_loads
             serving.shutdown()
 
 
+@settings(max_examples=12, deadline=None)
+@given(adapters=st.booleans(), failed_stops=st.integers(0, 2))
+@example(adapters=True, failed_stops=0)
+@example(adapters=True, failed_stops=1)
+@example(adapters=False, failed_stops=1)
+def test_a_new_group_that_refuses_its_override_gives_its_gpus_back(adapters, failed_stops):
+    stops: list[str] = []
+
+    class RefusingGroup(ArtifactServingConfigurer):
+        def apply_artifact_serving_config(self, scenario, artifact, override):
+            if override["refused"]:
+                raise ValueError("refused")
+
+    class FullGroup(RefusingGroup, FullWeightServingRuntime):
+        pass
+
+    class AdapterGroup(RefusingGroup, AdapterServingRuntime):
+        pass
+
+    class OneGroupLauncher(GroupLauncher):
+        def start_group(self, name, model):
+            url = f"{GROUPS_URL}/groups/{name}"
+            handler = self.handler_for(url)
+            if adapters:
+                return opened(AdapterGroup(RunningEngines(Engines()), handler, model_path=model, adapter_capacity=1))
+            return opened(FullGroup(GroupEngines(url), handler, model_path=model))
+
+        def stop_group(self, name, group):
+            stops.append(name)
+            if len(stops) <= failed_stops:
+                raise ReefError("the component did not answer")
+            group.shutdown()
+
+    serving = opened((AdapterGroupsRuntime if adapters else EngineGroupsRuntime)(OneGroupLauncher(capacity=1)))
+    serving.set_scenario_model("code", "other-model")
+    with TemporaryDirectory() as directory:
+        save = saved_adapter if adapters else saved_full_weights
+        artifact = published_snapshot(save(Path(directory) / "a"), "a")
+        try:
+            serving.apply_artifact_serving_config("math", artifact, {"refused": True})
+            with pytest.raises(ValueError, match="refused"):
+                serving.activate_checkpoint(artifact, scenario="math")
+            # The refused start stopped the group once. Each later start stops it again until a stop succeeds.
+            for _ in range(failed_stops - 1):
+                with pytest.raises(ReefError, match="did not stop"):
+                    serving.activate_checkpoint(artifact, scenario="code")
+            serving.activate_checkpoint(artifact, scenario="code")
+            assert serving.served_artifact("a", "code") is not None
+            assert len(stops) == failed_stops + 1 and len(set(stops)) == 1
+            assert len(serving.named_groups()) == 1
+        finally:
+            serving.shutdown()
+
+
 def test_an_idle_group_stops_only_when_a_group_of_another_model_needs_its_gpus(tmp_path):
     launcher = GroupLauncher(capacity=3)
     serving = opened(EngineGroupsRuntime(launcher))
