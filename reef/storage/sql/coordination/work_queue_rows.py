@@ -18,11 +18,12 @@ from sqlalchemy import ColumnElement, Select, Table, case, delete, exists, func,
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, RowMapping
 
-from reef.core.work.queue import WORK_STATES, WorkItem
+from reef.core.work.queue import WORK_STATES, WorkItem, WorkOutcome
 from reef.core.work.training import JOBS_QUEUE
 from reef.protocol.base import ReefError, canonical_json, require_integer
 from reef.storage.coordination.work_queue import (
     PrefixChanges,
+    QueueOutcomes,
     WorkQueue,
     check_id_prefix,
     check_page,
@@ -133,7 +134,7 @@ class SQLWorkPart:
     database: CoordinationDatabase
 
 
-class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
+class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes):
     """Read work items and update individual rows in one coordination database.
 
     The concrete queue binds ``database`` to its coordination database and ``table`` to
@@ -302,6 +303,30 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
                 state: (count, largest, bool(has_marker))
                 for state, count, largest, has_marker in connection.execute(query)
             }
+
+    @queue_operation
+    def prefix_outcomes(self, queue: str, *, scenario: str, kind: str, id_prefix: str) -> tuple[WorkOutcome, ...]:
+        check_prefix_changes(queue, 0, scenario=scenario, kind=kind, id_prefix=id_prefix)
+        c = self.table.c
+        query = select(c.item_id, c.state, c.result_json, c.error, c.metadata_json, c.changed_sequence).where(
+            c.queue == queue,
+            c.scenario == scenario,
+            c.kind == kind,
+            prefix_range(self.database.code_point_order(c.item_id), id_prefix),
+        )
+        with self.database.read() as connection, connection.execute(query) as rows:
+            return tuple(
+                WorkOutcome(
+                    item_id,
+                    kind,
+                    state,
+                    None if result is None else json.loads(result),
+                    error,
+                    json.loads(metadata),
+                    sequence,
+                )
+                for item_id, state, result, error, metadata, sequence in rows
+            )
 
     @queue_operation
     def prefix_changes(

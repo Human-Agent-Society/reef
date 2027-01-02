@@ -390,7 +390,6 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
         first = add(1, 0, "failed")
         add(2, 0, 0.5)
         add(0, 0, 0.5)
-        assert page()["rollouts"][0]["task"] == "a"
         read_items = queue.read_items
         fetched = []
 
@@ -399,8 +398,15 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
             return read_items(name, ids, payload=payload)
 
         monkeypatch.setattr(queue, "read_items", read_page)
+        # Cold SQL ranking needs the outcomes, but only this page needs full items.
+        projected = Mock(wraps=queue.prefix_outcomes)
+        monkeypatch.setattr(queue, "prefix_outcomes", projected)
+        assert page()["rollouts"][0]["task"] == "a"
+        assert len(fetched) == 1
+        fetched.clear()
         assert page(True)["total"] == 2
         assert fetched == [first]
+        projected.assert_called_once()
         # Remote reads advance a queue-wide cursor even for changes to another evaluation.
         other = add(0, 0, 0.5, "e2")
         scanned = []

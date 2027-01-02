@@ -41,6 +41,27 @@ ATTEMPT_STARTED_AT = "reef_attempt_started_at"
 TAKE_RESERVED_METADATA = frozenset({RUN_SCOPE, ATTEMPT_STARTED_AT})
 
 
+@dataclass(frozen=True, slots=True)
+class WorkOutcome:
+    """One item's result and retry state for ranking without reading its lease, payload or progress.
+
+    The queue supplies the kind from the prefix filter. The sequence lets readers
+    check that the ranking still describes the requested page.
+    """
+
+    id: str
+    kind: str
+    state: WorkState
+    result: Mapping[str, JsonValue] | None
+    error: str | None
+    metadata: Mapping[str, JsonValue]
+    changed_sequence: int
+
+    @property
+    def final(self) -> bool:
+        return self.state in FINAL_STATES
+
+
 @dataclass(frozen=True)
 class WorkItem:
     """One item of work in a queue.
@@ -322,7 +343,7 @@ class WorkKind(Generic[PayloadT, ResultT, ProgressT]):
         self.check(item)
         return self.payload.from_json(item.payload)
 
-    def result_of(self, item: WorkItem) -> ResultT | None:
+    def result_of(self, item: WorkItem | WorkOutcome) -> ResultT | None:
         """The result message of ``item``; None while it has no result."""
         self.check(item)
         return None if item.result is None else self.result.from_json(item.result)
@@ -332,7 +353,7 @@ class WorkKind(Generic[PayloadT, ResultT, ProgressT]):
         self.check(item)
         return tuple(self.progress.from_json(entry) for entry in item.progress)
 
-    def check(self, item: WorkItem) -> None:
+    def check(self, item: WorkItem | WorkOutcome) -> None:
         """Raise ``MessageError`` unless ``item`` is of this kind."""
         if not self.matches(item.kind):
             raise MessageError(f"item {item.id} of kind {item.kind!r} is not a {self.kind!r} item")
