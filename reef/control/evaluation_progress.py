@@ -7,9 +7,10 @@ these functions. ``evaluation_reads``, ``artifact_evaluations`` and ``automatic_
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import cast
 
+from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.evaluation.scores import (
     OTHER_FAILURE_CAUSE,
@@ -263,6 +264,37 @@ def archived_attempt_metadata(item: WorkItem) -> dict[str, JsonValue]:
     return {ATTEMPTS_METADATA: recorded_attempt_metadata(item, item.attempt_count, current)}
 
 
+@dataclass(frozen=True)
+class RolloutCounts:
+    """Time-independent counts and the finish times that can contribute to a live ETA."""
+
+    counts: dict[str, JsonValue]
+    benchmarks: list[JsonValue]
+    finish_times: tuple[float, ...]
+    task_names: tuple[str, ...]
+    width: int
+    collection: EvaluationCollection | None
+
+    def matches(self, request: ArtifactEvaluationRequest) -> bool:
+        return (
+            self.width == request.rollouts_per_task
+            and self.task_names == request.task_names
+            and self.collection == request.collection
+        )
+
+    def view(self, stored: StoredEvaluation, now: float) -> dict[str, JsonValue]:
+        """An unchanged queue still has a moving ETA window."""
+        window = min(ETA_WINDOW_SECONDS, now - stored.created_at)
+        eta = None
+        if stored.state in ("queued", "running") and window > 0:
+            since = now - window
+            recent = sum(end >= since for end in self.finish_times)
+            if recent:
+                remaining = cast(int, self.counts["total"]) - cast(int, self.counts["ended"])
+                eta = remaining * window / recent
+        return {**self.counts, "eta_seconds": eta, "benchmarks": self.benchmarks}
+
+
 def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now: float) -> dict[str, JsonValue]:
     """The progress of ``stored`` from ``items``, its rollouts in the queue (RFC #1287): ``{total, ended, scored,
     failed, failed_by_cause, scored_share, cancelled, running, trial_end_known, timed_out, truncated, mean_score,
@@ -285,6 +317,11 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
     the same counts and ``mean_score`` for the rollouts of the benchmark's tasks. A task in two benchmarks counts
     in both. It is empty without a collection.
     """
+    return count_rollouts(stored, items).view(stored, now)
+
+
+def count_rollouts(stored: StoredEvaluation, items: Sequence[WorkItem]) -> RolloutCounts:
+    """Decode results once per queue snapshot, including overlapping benchmark membership."""
     request = stored.request
     # Each item is judged once, and its result is read once: a benchmark counts the rollouts of its tasks again.
     ended_ids: set[str] = set()
@@ -339,10 +376,7 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
             "mean_score": mean_score(scores),
         }
 
-    window = min(ETA_WINDOW_SECONDS, now - stored.created_at)
-    recent = sum(
-        item.id in ended_ids and item.ended_at is not None and item.ended_at >= now - window for item in items
-    )
+    finish_times = tuple(item.ended_at for item in items if item.id in ended_ids and item.ended_at is not None)
     # Older requests have no task list. Their result or retained rollout positions give the plan.
     task_count = len(request.task_names)
     if not task_count:
@@ -351,9 +385,6 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
         else:
             task_count = max((item_position(item.id)[1] + 1 for item in items), default=0)
     counts = _counts(items, task_count)
-    eta = None
-    if stored.state in ("queued", "running") and recent and window > 0:
-        eta = (cast(int, counts["total"]) - cast(int, counts["ended"])) * window / recent
     benchmarks: list[JsonValue] = []
     if request.collection is not None:
         # The ID gives the rollout's task: the items can come without their payload (``EvaluationResults.rollouts``).
@@ -368,7 +399,9 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
             benchmark_means.append(cast(float | None, benchmark_counts["mean_score"]))
         if request.collection.average == "benchmark":
             counts["mean_score"] = mean_benchmark_score(benchmark_means)
-    return {**counts, "eta_seconds": eta, "benchmarks": benchmarks}
+    return RolloutCounts(
+        counts, benchmarks, finish_times, request.task_names, request.rollouts_per_task, request.collection
+    )
 
 
 def planned_rollout(

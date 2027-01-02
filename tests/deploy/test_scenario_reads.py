@@ -183,9 +183,9 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
             whole_reads = Mock(wraps=queue.items)
             monkeypatch.setattr(queue, "items", whole_reads)
 
-            def progress() -> dict:
+            def progress(*, score_levels: bool = False) -> dict:
                 whole_reads.reset_mock()
-                (status,) = reader.status_json("math", [stored])
+                (status,) = reader.status_json("math", [stored], score_levels=score_levels)
                 whole_reads.assert_not_called()
                 assert reader.running_rollouts("e1", "math") == reader.rollouts("e1", "math", payload=False)
                 current = status["progress"]
@@ -196,8 +196,24 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
             taken = queue.take(EVALUATIONS_QUEUE, "worker", [kind.kind])
             assert taken is not None and item_position(taken.id)[1:] == tuple(order[0])
             assert progress()["running"] == 1
-            queue.finish(EVALUATIONS_QUEUE, taken.id, "worker", {"score": RolloutScore(score).to_json()})
+            finished = queue.finish(EVALUATIONS_QUEUE, taken.id, "worker", {"score": RolloutScore(score).to_json()})
             assert (progress()["ended"], progress()["running"], progress()["mean_score"]) == (1, 0, score)
+            # The last completion counts exactly at the window edge, then ages out without a queue write.
+            with monkeypatch.context() as poll:
+                clock = Mock()
+                poll.setattr("reef.control.evaluation_reads.time", clock)
+                clock.time.return_value = finished.ended_at + 1200
+                first = progress(score_levels=True)
+                assert first["eta_seconds"] == 3600
+                first["ended"] = first["score_levels"]["pending"] = 99
+                first["failed_by_cause"]["unexpected"] = 1
+                again = progress(score_levels=True)
+                assert (again["ended"], again["score_levels"]["pending"], again["failed_by_cause"]) == (1, 3, {})
+                clock.time.return_value += 1
+                assert progress()["eta_seconds"] is None
+            queue.write_metadata(EVALUATIONS_QUEUE, taken.id, RETRY_WAIT_METADATA, True)
+            assert progress()["ended"] == 0
+            queue.write_metadata(EVALUATIONS_QUEUE, taken.id, RETRY_WAIT_METADATA, False)
             # A rollout that comes later takes its place in the order.
             add(1, 1)
             assert progress()["ended"] == 1
