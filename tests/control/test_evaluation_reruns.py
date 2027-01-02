@@ -16,8 +16,8 @@ from hypothesis import strategies as st
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations
-from reef.control.evaluation_progress import CANCELLED_ERROR, rollout_work, template_work
-from reef.control.evaluations.reruns import PENDING_RERUNS
+from reef.control.evaluations.progress import CANCELLED_ERROR, rollout_work, template_work
+from reef.control.evaluations.reruns.reruns import PENDING_RERUNS
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
@@ -317,7 +317,7 @@ def test_startup_retries_a_failed_rerun_scan_with_no_queue_rows(read, outages):
                 return read(journal, **kwargs)
 
             monkeypatch.setattr(SQLStateStore, read.__name__, interrupted)
-            monkeypatch.setattr("reef.control.evaluations.polling.DUE_SETTLE_RETRY_SECONDS", 0.02)
+            monkeypatch.setattr("reef.control.evaluations.settlement.polling.DUE_SETTLE_RETRY_SECONDS", 0.02)
             control.open()
             try:
                 wait_until(lambda: len(rows(control.queue)) == 1)

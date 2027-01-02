@@ -28,9 +28,9 @@ from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.evaluation_progress import CANCELLED_ERROR, FAILURES_ERROR, ROLLOUTS_LOST_ERROR, rollout_work
-from reef.control.evaluation_reads import EvaluationReads
-from reef.control.evaluations.settlement import FAILURE_CHECK_ROLLOUTS
+from reef.control.evaluations.progress import CANCELLED_ERROR, FAILURES_ERROR, ROLLOUTS_LOST_ERROR, rollout_work
+from reef.control.evaluations.reads.reads import EvaluationReads
+from reef.control.evaluations.settlement.settlement import FAILURE_CHECK_ROLLOUTS
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
@@ -224,7 +224,7 @@ def test_a_repeated_cancel_after_retention_expires_finishes_cleanup_without_savi
 
             # Second cancel arrives after retention expired: cleanup finishes, no incomplete snapshot is saved.
             monkeypatch.setattr(
-                "reef.control.evaluations.cleanup.time",
+                "reef.control.evaluations.settlement.cleanup.time",
                 SimpleNamespace(time=lambda: finished_at + evaluations.results.cleanup.work_retention_seconds + 1.0),
             )
             second = await client.post(f"{route}/cancel", headers=AUTH)
@@ -302,7 +302,7 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The reads of every rollout take the calls of the evaluation in one pass, as for a large evaluation.
-    monkeypatch.setattr("reef.control.evaluation_reads.SINGLE_ROLLOUT_READS", 0)
+    monkeypatch.setattr("reef.control.evaluations.reads.reads.SINGLE_ROLLOUT_READS", 0)
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
@@ -1052,7 +1052,7 @@ def test_an_artifact_item_that_cannot_run_is_refused_before_any_rollout(dispatch
 def test_evaluation_admission_selects_adapter_dialect_from_multi_protocol_runtime(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    from reef.control.evaluations.admission import select_adapter_api
+    from reef.control.evaluations.admission.admission import select_adapter_api
     from reef.harness.adapters import get_adapter
 
     assert select_adapter_api(get_adapter("pi"), ("openai", "responses", "anthropic")) == "openai"
@@ -1703,7 +1703,7 @@ def test_a_changed_rollout_of_a_deleted_scenario_is_no_failure(tmp_path: Path, c
     dispatcher = dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime()))
     try:
         evaluations = assemble_evaluations(dispatcher)
-        with caplog.at_level(logging.ERROR, logger="reef.control.evaluations.results"):
+        with caplog.at_level(logging.ERROR, logger="reef.control.evaluations.settlement.results"):
             evaluations.results.settle_changed("deleted-scenario", "evaluation-1")
         assert caplog.records == []
     finally:

@@ -17,8 +17,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.evaluation_progress import CANCELLED_ERROR, STOPPED_ERROR, rollout_work
-from reef.control.evaluation_reads import EvaluationReads
+from reef.control.evaluations.progress import CANCELLED_ERROR, STOPPED_ERROR, rollout_work
+from reef.control.evaluations.reads.reads import EvaluationReads
 from reef.core.errors import ServiceUnavailableError
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.evaluation.policy import PolicyModel
@@ -1040,7 +1040,7 @@ def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_it
 def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(
     dispatcher_stack, tmp_path: Path, monkeypatch
 ) -> None:
-    monkeypatch.setattr("reef.control.evaluations.scheduling.TEMPLATE_TASKS_AHEAD", 1)
+    monkeypatch.setattr("reef.control.evaluations.settlement.scheduling.TEMPLATE_TASKS_AHEAD", 1)
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
@@ -1764,7 +1764,7 @@ def test_an_evaluation_with_num_samples_runs_that_many_tasks_chosen_by_their_nam
 def test_rollout_views_expose_per_attempt_outcomes_across_deferrals_failures_and_retries(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    from reef.control.evaluation_progress import AGENT_TIMEOUT_EXCEPTION
+    from reef.control.evaluations.progress import AGENT_TIMEOUT_EXCEPTION
     from reef.core.work.evaluation import (
         ATTEMPTS_METADATA,
         CAPACITY_WAIT_ERROR,

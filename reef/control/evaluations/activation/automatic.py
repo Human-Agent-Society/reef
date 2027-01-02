@@ -12,11 +12,11 @@ from dataclasses import replace
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
-from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
-from reef.control.evaluations.reruns import PENDING_RERUNS, RELEASED_AUTOMATIC
-from reef.control.evaluations.results import EvaluationResults
-from reef.control.evaluations.tasks import MissingEvaluationTasksError
+from reef.control.evaluations.admission.admission import EvaluationAdmission, ModelNotReadyError
+from reef.control.evaluations.admission.tasks import MissingEvaluationTasksError
+from reef.control.evaluations.progress import CANCELLED_ERROR, evaluation_stop_reason
+from reef.control.evaluations.reruns.reruns import PENDING_RERUNS, RELEASED_AUTOMATIC
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.core.errors import RequestStatusError, ServiceUnavailableError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
