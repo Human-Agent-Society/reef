@@ -13,8 +13,8 @@ job with the ``ChatTemplate`` of the model, and ``render_trajectory`` renders on
 A training image can publish the files of one attempt with ``write_checkpoint_atomic``. Its backend checks the
 ``CheckpointManifest`` and the files with ``verify_checkpoint`` before accepting the result.
 
-The base classes of this kind: ``ChatTemplate``, ``TrainingComponent``, ``RecoverableTrainingComponent``, ``TrainingComponentFactory``,
-``TrainingBackendFacts``, ``TrainingDeployment``.
+The base classes of this kind: ``ChatTemplate``, ``TrainingComponent``, ``RecoverableTrainingComponent``,
+``JobParameterResolver``, ``TrainingComponentFactory``, ``TrainingBackendFacts``, ``TrainingDeployment``.
 """
 
 from reef.artifact.artifact import (
@@ -89,6 +89,7 @@ from reef.train.component import (
     JobCheckPendingError,
     JobDraft,
     JobFailedWithMetricsError,
+    JobParameterResolver,
     RecoverableTrainingComponent,
     ScenarioRoot,
     TrainingBackendFacts,
@@ -145,6 +146,7 @@ __all__ = [
     "JobDataRef",
     "JobDraft",
     "JobFailedWithMetricsError",
+    "JobParameterResolver",
     "JobPayload",
     "JobRequestSummary",
     "JobRow",

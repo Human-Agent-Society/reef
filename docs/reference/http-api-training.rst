@@ -345,7 +345,8 @@ A request with ``limit`` or ``before`` reads a page, newest first. Without both,
        Why the job failed.
 
    ``parameters`` : object
-       The job parameters: those of the request, over the defaults of the backend.
+       The job parameters: those of the request, over the defaults of the backend. A backend can replace a name among
+       them, such as a preset, with the exact value that trains. ``request.parameters`` keeps the name.
 
    ``sample_count`` : integer
        The samples that train. A repeated trajectory counts each time.
