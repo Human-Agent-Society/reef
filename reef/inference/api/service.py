@@ -38,13 +38,17 @@ Rules:
   A replica that cannot read ``served_models`` and has no recent cached read answers 503.
 - An engine that refuses the request with a 4xx: that status and the engine's message, which an agent reads to
   repair its next call; an engine that fails otherwise or cannot be reached: 502; one that does not answer within
-  the timeout: 504. A refusal of the selected model name (HTTP 421) is the exception: the next rule retries it.
-- A non-streaming answer that the engine aborted, and an engine's refusal of the selected model name (HTTP 421)
-  before any output, are retried once after the replica reads the row again, without running the split again. A
-  request that selected its artifact keeps it: the split's artifact, the named row, or the artifact whose ID is the
-  request's ``model``. When no row serves that artifact at the retry: 503 with ``Retry-After``. Any other request
-  reads the row for its model again, so its retry can reach a new active artifact. A second abort: 409; a second
-  refusal: 503 with ``Retry-After``. A stream is never retried after its response started.
+  the timeout: 504. A refusal of the selected model name (HTTP 421) is the exception: the next rule holds the call.
+- An engine refuses the selected model name (HTTP 421) before any output, as while it loads weights. The replica holds
+  such a call and tries it again, at once and then after growing waits, until the engine accepts it. After
+  ``REFUSAL_HOLD_SECONDS``, or at the call's own time limit when that is earlier: 503 with ``Retry-After``. A hold
+  ends when the client disconnects. A call with binding headers is not held: its first refusal is the 503.
+- A non-streaming answer that the engine aborted is retried once, also after a hold. A second abort: 409.
+- Before each of these retries the replica reads the row again, without running the split again. A request that
+  selected its artifact keeps it: the split's artifact, the named row, or the artifact whose ID is the request's
+  ``model``. When no row serves that artifact at the retry: 503 with ``Retry-After`` at once. Any other request
+  reads the row for its model again, so its retry can reach a new active artifact. A stream is never retried after
+  its response started.
 - A scenario's traffic split (``TrafficWeights``) selects the row of a request that means ``active``: the replica puts
   the conversation in a bucket, and each bucket belongs to one artifact. A request without an identified conversation,
   a rollout's call and a request that names a row skip the split. The replica selects the model. The engine of the
@@ -117,6 +121,12 @@ from reef.storage.scenario.store import ScenarioStorage
 logger = logging.getLogger(__name__)
 #: How often a non-streaming call looks whether its client is still connected, while it waits for the engine.
 CLIENT_CHECK_SECONDS = 1.0
+#: The longest time that the replica holds a call that the engine refuses, as during a weight load. Loads of large
+#: models are not measured: measure one before you raise this.
+REFUSAL_HOLD_SECONDS = 60.0
+#: The wait before the second retry of a refused call. Each later wait doubles, up to ``MAX_REFUSAL_WAIT_SECONDS``.
+FIRST_REFUSAL_WAIT_SECONDS = 0.05
+MAX_REFUSAL_WAIT_SECONDS = 1.0
 #: The status of a call whose client disconnected before the engine answered. No client reads it; the access log does.
 CLIENT_CLOSED_REQUEST_STATUS = 499
 #: The operations of the model routes that an inference replica answers: the model calls, and Anthropic's token count.
@@ -148,6 +158,32 @@ async def answer_while_connected(
         return running.result()
     finally:
         running.cancel()
+
+
+@dataclass
+class RefusalHold:
+    """The time for which the replica holds one call that the engine refuses.
+
+    Values: ``call_ends_at`` is when the call's own time limit ends, on the running loop's clock. ``ends_at`` is when
+    the hold ends: None before the first refusal. ``next_wait`` is the wait before the next retry, in seconds.
+
+    Purpose: ``InferenceReplica.answer`` makes one for each call and waits in it after each refusal.
+    """
+
+    call_ends_at: float
+    ends_at: float | None = None
+    next_wait: float = 0.0
+
+    async def wait(self) -> bool:
+        """Wait until the next retry is due and return True, or return False at once when the hold has ended."""
+        now = asyncio.get_running_loop().time()
+        if self.ends_at is None:
+            self.ends_at = min(now + REFUSAL_HOLD_SECONDS, self.call_ends_at)
+        if now >= self.ends_at:
+            return False
+        await asyncio.sleep(min(self.next_wait, self.ends_at - now))
+        self.next_wait = min(max(2 * self.next_wait, FIRST_REFUSAL_WAIT_SECONDS), MAX_REFUSAL_WAIT_SECONDS)
+        return True
 
 
 @dataclass
@@ -219,8 +255,8 @@ class InferenceReplica:
         4xx keeps its status and message; a 5xx, an unreachable engine or an answer that is not usable (no JSON
         object, or one without a usable sample or another field that the handler reads) is 502, and an engine
         that does not answer in time 504.
-        ``RuntimeLoadMismatchError`` when the engine refuses the row's model name (421); ``answer`` then retries
-        once."""
+        ``RuntimeLoadMismatchError`` when the engine refuses the row's model name (421); ``answer`` then holds
+        the call."""
         try:
             async with self.rows.cache.hold(scenario, served, tracked=call.handler.tracks_requests):
                 return await asyncio.wait_for(
@@ -312,12 +348,13 @@ class InferenceReplica:
         body_names_artifact = kept_row is None and model != ACTIVE and model == served.artifact_id
         kept_artifact = served.artifact_id if body_names_artifact else None
         # Each attempt builds its body and handler from its row: a row read again can name another engine.
-        attempts = 1 if strict else 2
+        hold = RefusalHold(asyncio.get_running_loop().time() + self.timeout_seconds)
+        aborted = False
         # The handler reads the key in this task, or in a copy of its context: the engine call and a thread copy it
         # when they start, so the key is set before them.
         session = REQUEST_SESSION_KEY.set(session_key)
         try:
-            for attempt in range(attempts):
+            while True:
                 call = self.model_call(served, path, payload, serving_config)
                 try:
                     # A bound attempt runs at most once, so no handler sends it again after a lost connection.
@@ -347,17 +384,17 @@ class InferenceReplica:
                         return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
                     response = answered
                 except RuntimeLoadMismatchError as exc:
-                    if attempt == attempts - 1:
+                    if strict or not await hold.wait():
                         # Keep HTTPServiceUnavailable so Retry-After is preserved.
                         raise web.HTTPServiceUnavailable(text=str(exc), headers={"Retry-After": "1"}) from exc
-                    served, serving_config = await self.rows.row_for_retry(
-                        parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
-                    )
-                    continue
-                if not inference_aborted(response):
-                    break
-                if attempt == attempts - 1:
-                    raise ResourceConflictError(INFERENCE_ABORT_ERROR)
+                    if request.transport is None:
+                        return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
+                else:
+                    if not inference_aborted(response):
+                        break
+                    if strict or aborted:
+                        raise ResourceConflictError(INFERENCE_ABORT_ERROR)
+                    aborted = True
                 served, serving_config = await self.rows.row_for_retry(
                     parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
                 )
