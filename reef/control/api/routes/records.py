@@ -18,12 +18,14 @@ from reef.protocol.records import RequestType
 def register_record_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
     async def import_record(request: web.Request) -> web.Response:
         body = await read_object(request.clone(client_max_size=MAX_RECORD_IMPORT_BYTES))
-        item = await asyncio.to_thread(request_handling.import_record, request.headers, body)
+        item = await request_handling.persist(asyncio.to_thread(request_handling.import_record, request.headers, body))
         return web.json_response(record_receipt(item))
 
     async def import_records(request: web.Request) -> web.Response:
         body = await read_object(request.clone(client_max_size=MAX_RECORD_IMPORT_BYTES))
-        items = await asyncio.to_thread(request_handling.import_records, request.headers, body)
+        items = await request_handling.persist(
+            asyncio.to_thread(request_handling.import_records, request.headers, body)
+        )
         return web.json_response({"records": [record_receipt(item) for item in items]})
 
     async def accept_report(request: web.Request) -> web.Response:
@@ -48,8 +50,8 @@ def register_record_routes(app: web.Application, *, request_handling: RequestHan
         ``request_id``, and also as ``agent_record_id``, the name in the request body."""
         payload = await read_object(request)
         request_id = request_identifier(payload, training=True)
-        scenario, accepted_id = await asyncio.to_thread(
-            request_handling.accept_request, request.headers, payload, request_id=request_id
+        scenario, accepted_id = await request_handling.persist(
+            asyncio.to_thread(request_handling.accept_request, request.headers, payload, request_id=request_id)
         )
         # A training request has a page; its link carries a page key in place of the token.
         path = ROUTES["system.get_request_page"].path.format(record_id=quote(accepted_id, safe=""))

@@ -37,6 +37,7 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.cancellation import cancel_and_wait
 from reef.core.http.auth import RequestAuthorizer, normalize_tokens
 from reef.core.http.cors import configure_browser_access
+from reef.core.http.drain import finish_requests_on_stop
 from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
 from reef.core.http.web import add_public_route, service_application
 from reef.harness.adapters import adapter_stream_rewrites
@@ -234,6 +235,7 @@ def create_harness_app(
     )
 
     own_dispatcher(app, dispatcher)
+    finish_requests_on_stop(app)
     return app
 
 
@@ -635,6 +637,9 @@ def create_app(
 
         app.on_shutdown.append(stop_local_cycles)
         own_dispatcher(app, dispatcher)
+    if lifecycle is None:
+        # A managed child has its own end of requests (``serve_managed_lifecycle``).
+        finish_requests_on_stop(app)
     return app
 
 

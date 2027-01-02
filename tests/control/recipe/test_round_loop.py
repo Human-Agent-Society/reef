@@ -3,13 +3,16 @@ trial, decides it from what the trial left, and tries a failed round again befor
 
 from __future__ import annotations
 
+import errno
 import json
+import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from unittest.mock import patch
 
 import pytest
 from hypothesis import example, given
@@ -1066,5 +1069,22 @@ def test_close_unwedges_stored_ended_run_with_bad_reason_without_cancelling_fina
         loop.step_scenario("s")
         queued = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
         assert following.state == "running" and queued is not None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_full_disk_while_a_source_unpacks_leaves_the_run_running(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with patch.object(tarfile.TarFile, "makefile", side_effect=full):
+            loop.run_round()
+        assert rounds_of(dispatcher, run).current() is None
+        loop.run_round()
+        kept = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).read(run.run_id)
+        assert kept is not None and kept.state == "running"
+        record = rounds_of(dispatcher, run).current()
+        assert record is not None and (record.round, record.attempt) == (0, 1)
     finally:
         dispatcher.close()
