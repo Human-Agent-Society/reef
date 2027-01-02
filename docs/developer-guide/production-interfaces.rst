@@ -364,7 +364,8 @@ of the serving itself.
    * - ``InferenceRuntime.activate_checkpoint(artifact, *, scenario=None)``
      - Yes
      - Before traffic goes to a version: at a commit that activates it, at an activation, and at a start. The
-       versions that the scenario serves beside it start first.
+       versions that the scenario serves beside it start first. Only for a scenario without a route, a runtime with
+       more than one of ``serving_slots`` can get both at once.
      - The runtime load ID that serves the version. A raise reports a failed activation. Leave every version that
        serves beside this one as it is, also one that was active until now.
    * - ``InferenceRuntime.served_artifact(artifact_id, scenario)``

@@ -512,6 +512,41 @@ def test_every_published_route_still_serves_after_a_startup_that_fails_beside_th
             serving.shutdown()
 
 
+@settings(max_examples=8, deadline=None)
+@given(slots=st.sampled_from([1, 3]), sides=st.integers(0, 1), again=st.booleans())
+@example(slots=1, sides=0, again=True)
+def test_an_active_artifact_that_is_also_listed_beside_needs_no_engine_group_of_its_own(slots, sides, again):
+    class Groups(EngineGroupsRuntime):
+        serving_slots = slots
+
+    # No room for more than one group for each artifact.
+    serving = opened(Groups(GroupLauncher(capacity=1 + sides)))
+    worker = ServingWorker(Mock(runtime=serving), Mock(), Mock(), worker_id="inference")
+    published: dict[str, ServedArtifact] = {}
+    worker.routes.read_scenario.side_effect = lambda scenario: published
+    item = SimpleNamespace(id="item", scenario="math", kind=SERVING_KIND, progress={})
+    with TemporaryDirectory() as directory:
+        saved = {artifact.artifact_id: artifact for artifact in checkpoints(Path(directory))}
+        worker.repository = lambda scenario: Mock(select=lambda selection: saved[selection.components["weights"]])
+        components = Mock(loaded_component="weights", component_artifact=lambda artifact, name: artifact)
+        try:
+            with patch.object(serving_module, "scenario_components", return_value=components):
+                for active in "ab" + "b" * again:
+                    names = (active, *"c"[:sides])
+                    beside = {
+                        name: ServedBesideArtifact("weights", name, ArtifactSelection({"weights": name}))
+                        for name in names
+                    }
+                    request = ServeRequest(active, ArtifactSelection({"weights": active}), (), beside, {})
+                    published = dict(worker.start_request(item, request, serving, lambda: None).routes)
+                    assert set(published) == {"active", *names} and published[active] == published["active"]
+                    for route in published.values():
+                        assert serving.served_artifact(route.artifact_id, "math") == route
+                    assert len(serving.bindings) == len(names)
+        finally:
+            serving.shutdown()
+
+
 def test_a_failed_startup_leaves_the_next_activation_in_the_group_of_the_active_checkpoint(tmp_path):
     serving = opened(EngineGroupsRuntime(GroupLauncher()))
     a, b, c = checkpoints(tmp_path)

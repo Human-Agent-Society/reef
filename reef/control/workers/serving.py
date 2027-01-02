@@ -753,7 +753,8 @@ class ServingWorker(QueueWorker):
         beside_artifacts: dict[str, Artifact] = {
             name: components.component_artifact(repository.select(served.selection), served.component)
             for name, served in request.beside.items()
-            if served.component == components.loaded_component
+            # The activation serves the selected artifact, and a start of its own would need another engine.
+            if served.component == components.loaded_component and name != artifact_id
         }
 
         def activate() -> None:
