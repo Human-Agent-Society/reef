@@ -32,6 +32,7 @@ from tests.support.inference_app import build_inference_app
 from tests.support.sglang_chat_capture import FakeTokenizer, generate_server
 
 PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+CAPTURE_FIELDS = ("tokens", "prompt_length")
 TOKEN_FIELDS = ("token_ids", "prompt_token_ids", "training")
 
 
@@ -179,5 +180,8 @@ def test_a_call_without_usable_token_ids_keeps_its_text(capture):
     assert "training" not in answer
     kept = record.payload["response"]
     assert kept["choices"][0]["message"] == answer["choices"][0]["message"]
-    for call in sampled_tokens(make_trajectory([record]).trajectory["steps"]):
-        assert call is None or call.tokens() == capture["tokens"]
+    tokens, prompt_length = (capture.get(name) if isinstance(capture, dict) else None for name in CAPTURE_FIELDS)
+    usable = isinstance(tokens, list) and type(prompt_length) is int and 0 < prompt_length < len(tokens)
+    recorded = {"prompt_token_ids": tokens[:prompt_length], "token_ids": tokens[prompt_length:]} if usable else {}
+    found = {**kept, **kept["choices"][0]}
+    assert {name: found[name] for name in TOKEN_FIELDS if name in found} == recorded

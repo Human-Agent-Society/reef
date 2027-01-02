@@ -192,6 +192,22 @@ def test_a_reply_trains_on_its_text_after_an_edit_of_its_conversation(plan: list
     assert after == [*before[:place], *[None] * (len(edited) - place)]
 
 
+@pytest.mark.parametrize(
+    ("place", "change"),
+    [
+        (0, {"source": "system"}),
+        (1, {"reasoning_content": "Z"}),
+        (1, {"tool_calls": [{"tool_call_id": "c", "function_name": "f", "arguments": {}}]}),
+        (1, {"observation": {"results": [{"content": "Z"}]}}),
+    ],
+)
+def test_an_edit_of_any_text_that_a_template_renders_is_an_edit(place: int, change: dict[str, Any]) -> None:
+    steps = list(make_trajectory(recorded([Turn(), Turn()])[0]).trajectory["steps"])
+    assert sampled_tokens(steps)[3] is not None
+    steps[place] = {**steps[place], **change}
+    assert sampled_tokens(steps)[3] is None
+
+
 small_ids = st.lists(st.integers(0, 30), max_size=3) | st.sampled_from([[-1], [True], [1.0]])
 
 

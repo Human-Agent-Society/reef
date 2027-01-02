@@ -319,7 +319,7 @@ def test_a_request_that_was_sent_often_reads_as_few_candidates_as_one_that_was_s
                 "limits": [2**63 - 1, -(2**63), 2**64 - 1] * 50,
                 "over": [2**64] * 200,
                 "mixed": [True, 1] * 100,
-                "fractions": [1e16, 1] * 100,
+                "fractions": [1e16, 1e-7, 1] * 100,
                 "numbers": {1: "a key that is no string"},
             },
         },
