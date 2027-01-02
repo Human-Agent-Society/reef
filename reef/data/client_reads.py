@@ -291,7 +291,7 @@ class RemoteWorkReads(WorkQueue):
 
         def whole_set(sequence: int) -> PrefixChanges:
             found = self.items(queue, scenario=scenario, kind=kind, id_prefix=id_prefix, payload=False)
-            return PrefixChanges(len(found), found, sequence)
+            return PrefixChanges(len(found), found, sequence, complete=True)
 
         if after_sequence == 0:
             try:

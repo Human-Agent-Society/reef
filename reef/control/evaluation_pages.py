@@ -253,8 +253,9 @@ class RolloutOrders:
             )
             sequence = changes.sequence
             if previous is None or changes.items or changes.count != previous.count:
-                # A busy remote feed can supply every row. Reuse it instead of querying twice.
-                if changes.count == len(changes.items):
+                # A delta may have the same size as the retained prefix and contain different rows.
+                # Only a first read or an explicit full response can replace the entire order.
+                if (previous is None or changes.complete) and changes.count == len(changes.items):
                     items = changes.items
                 entry = None
         if entry is None:
