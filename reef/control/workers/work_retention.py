@@ -83,6 +83,11 @@ class EndedWorkSweeper(IntervalWorker):
         #: Held for one whole sweep, so a sweep that a caller runs waits for the one that the thread runs.
         self.sweep_lock = threading.Lock()
 
+    def start(self) -> None:
+        if self.thread is None and self.deletions is not None:
+            self.deletions.allow_waits()
+        super().start()
+
     def begin_stop(self) -> None:
         """Let the thread end after its current sweep, and end the wait of a running cleanup of deleted scenarios."""
         super().begin_stop()
