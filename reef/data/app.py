@@ -23,6 +23,7 @@ from reef.control.evaluations.reads.reads import EvaluationReads
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.core.http.auth import RequestAuthorizer
 from reef.core.http.cors import configure_browser_access
+from reef.core.http.drain import finish_requests_on_stop
 from reef.core.http.web import service_application
 from reef.data.routes import register_internal_routes
 
@@ -67,6 +68,7 @@ def create_data_app(
         )
     maintain_data_store(app, dispatcher)
     own_dispatcher(app, dispatcher)
+    finish_requests_on_stop(app)
     return app
 
 
