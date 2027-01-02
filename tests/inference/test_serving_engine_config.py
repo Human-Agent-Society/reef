@@ -127,6 +127,38 @@ def test_adapter_artifacts_size_the_engines_adapter_table_from_the_artifact_form
     assert engine_input("my.engines:create", artifact_format=artifact) == engine_input(artifact_format=artifact)
 
 
+@pytest.mark.property
+@given(st.integers(1, 16), st.integers(0, 16), st.booleans())
+@example(1, 2, True)
+def test_sglang_batch_limit_does_not_resize_the_adapter_table(limit, extra, quoted):
+    options = {"max-loras-per-batch": str(limit) if quoted else limit, "enable-lora-overlap-loading": "false"}
+    values = engine_input(artifact_format=ADAPTER, adapter_capacity=limit + extra, options=options)
+    config = SGLangInferenceService.from_config(values).config
+    assert config.options["max_loaded_loras"] == limit + extra
+    assert config.options["max_loras_per_batch"] == limit
+
+
+@pytest.mark.parametrize("limit", [True, 0, -1, 1.5, "1.5", 4])
+def test_lora_batch_limit_must_fit_the_adapter_table(limit):
+    with pytest.raises(ValueError, match="max-loras-per-batch"):
+        engine_input(artifact_format=ADAPTER, adapter_capacity=3, options={"max-loras-per-batch": limit})
+
+
+@pytest.mark.parametrize("overlap", [True, "true"])
+def test_sglang_overlap_loading_caps_the_table_at_twice_the_batch_limit(overlap):
+    options = {"max-loras-per-batch": 1, "enable-lora-overlap-loading": overlap}
+    with pytest.raises(ValueError, match="enable-lora-overlap-loading"):
+        engine_input(artifact_format=ADAPTER, adapter_capacity=3, options=options)
+    values = engine_input(artifact_format=ADAPTER, adapter_capacity=2, options=options)
+    assert values["options"]["max_loaded_loras"] == 2
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_full_weights_reject_the_lora_batch_limit(engine):
+    with pytest.raises(ValueError, match="max-loras-per-batch"):
+        engine_input(engine, options={"max-loras-per-batch": 1})
+
+
 @pytest.mark.parametrize("adapter_scoped", [True, False])
 def test_retracting_adapter_engines_share_prefixes_only_when_sglang_keys_them_by_adapter(monkeypatch, adapter_scoped):
     """One engine holds several scenarios' adapters; the engine must keep their prefix-cache entries apart."""
